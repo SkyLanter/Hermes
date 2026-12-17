@@ -38,6 +38,7 @@ Write the design doc for <game-name> in build/<slug>/design.md: core loop, numbe
 ## 6. Self-check
 - Numbers ledger in progress.md: every count, size, score and time in result.md comes from a command or file; re-add all totals.
 - One fresh full re-read of result.md, design.md and done.json after the last change: no contradictions, math checks out.
+- Real playtest when a prototype is in scope: run the harness and play the loop start -> run -> game over -> one more try.
 - At least 5 loops: test, honest score /10, fix the weakest point, commit; self-score >= 9 only when proven.
 
 ## 7. done.json (job root)

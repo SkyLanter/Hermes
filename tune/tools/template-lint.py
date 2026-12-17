@@ -157,6 +157,17 @@ def check_done_json(text, kind, problems):
         problems.append("done.json status must be complete|incomplete|blocked")
     if not isinstance(data.get("files"), list) or not data.get("files"):
         problems.append("done.json files must be a non-empty list")
+    loops = data.get("loops")
+    if not isinstance(loops, int) or isinstance(loops, bool) or loops < 5:
+        problems.append("done.json loops must be an integer >= 5")
+    score = data.get("self_score")
+    if not isinstance(score, (int, float)) or isinstance(score, bool) or not (0 <= score <= 10):
+        problems.append("done.json self_score must be a number 0..10")
+    ls = data.get("loop_scores")
+    if not isinstance(ls, list) or not ls:
+        problems.append("done.json loop_scores must be a non-empty list")
+    elif isinstance(loops, int) and len(ls) != loops:
+        problems.append(f"done.json loop_scores has {len(ls)} entries, loops is {loops}")
     if kind in HARNESS_KINDS:
         if not data.get("build_dir"):
             problems.append("done.json build_dir is required for game kinds")
@@ -285,6 +296,8 @@ def lint_file(path: Path, expected_kind_for_file, skill_names):
 
     low = text.lower()
     if kind in GAME_KINDS:
+        if "playtest" not in sec6:
+            problems.append("game self-check missing: real playtest")
         for needed in ("crazygames sdk v3", "poki", "natural pauses", "rewarded ads optional",
                        "muted", "ads fail"):
             if needed not in low:
