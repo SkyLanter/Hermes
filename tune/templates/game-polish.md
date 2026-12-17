@@ -61,5 +61,5 @@ Polish <game-name> in build/<slug>/ to fix <listed defects> and pass rules R1-R9
   Completed N loops
 
 ## 9. Stop conditions
-- Stop and report status "blocked" instead of guessing: missing input, Boss login/payment/portal upload needed, provider limits or tool outage.
+- Stop and report status "blocked" instead of guessing: missing input, Boss login/payment/upload needed, provider limits or tool outage.
 - Never Nebius or uncensored models; no portal uploads, no Slack unless the brief says so, no secrets in files; stop your own servers/browsers/node (processes_stopped: true).

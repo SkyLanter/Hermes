@@ -66,5 +66,5 @@ Build test-dummy as a complete playable HTML5 game in build/test-dummy/ (index.h
   Completed N loops
 
 ## 9. Stop conditions
-- Stop and report status "blocked" instead of guessing: missing input, Boss login/payment/portal upload needed, provider limits or tool outage.
+- Stop and report status "blocked" instead of guessing: missing input, Boss login/payment/upload needed, provider limits or tool outage.
 - Never Nebius or uncensored models; no portal uploads, no Slack unless the brief says so, no secrets in files; stop your own servers/browsers/node (processes_stopped: true).

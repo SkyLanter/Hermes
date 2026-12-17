@@ -310,7 +310,8 @@ def lint_file(path: Path, expected_kind_for_file, skill_names):
             problems.append("vision merge / done-qa commands missing")
         if "SELFREVIEW PASS" not in text:
             problems.append("harness pass line missing")
-    for needed in ("portal uploads", "slack", "unless the brief says so"):
+    for needed in ("portal uploads", "slack", "unless the brief says so", "login", "payment",
+                   "upload needed", "provider limits"):
         if needed not in low:
             problems.append(f"stop conditions missing: {needed}")
 
