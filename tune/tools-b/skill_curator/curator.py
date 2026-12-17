@@ -183,6 +183,7 @@ def load_config(path: Path | None) -> dict:
 def read_inbox(inbox_dir: Path) -> tuple[list[dict], list[str]]:
     lessons: list[dict] = []
     malformed: list[str] = []
+    seen: set[str] = set()
     files = sorted(Path(inbox_dir).glob("*.jsonl")) if Path(inbox_dir).is_dir() else []
     for f in files:
         for ln, line in enumerate(f.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
@@ -198,9 +199,16 @@ def read_inbox(inbox_dir: Path) -> tuple[list[dict], list[str]]:
                 malformed.append(f"{f.name}:{ln}: missing lesson")
                 continue
             lesson = " ".join(str(obj.get("lesson", "")).split())
+            if len(lesson) > 1000:
+                malformed.append(f"{f.name}:{ln}: lesson too long ({len(lesson)} chars, max 1000)")
+                continue
             lid = hashlib.sha1(
                 f"{obj.get('ts', '')}|{obj.get('job_id', '')}|{lesson}".encode("utf-8")
             ).hexdigest()[:12]
+            if lid in seen:
+                malformed.append(f"{f.name}:{ln}: duplicate lesson ignored")
+                continue
+            seen.add(lid)
             lessons.append({
                 "id": lid, "ts": str(obj.get("ts", "") or ""), "job_id": str(obj.get("job_id", "") or ""),
                 "kind": str(obj.get("kind", "") or ""), "source": str(obj.get("source", "") or ""),

@@ -340,6 +340,28 @@ class CuratorTests(unittest.TestCase):
         self.assertNotEqual(before["SKILL.md"], tree_hashes(self.skills / "job-runbook")["SKILL.md"])
         print("  ok unmatched cluster -> new rule line on fallback skill job-runbook")
 
+    # 17 -----------------------------------------------------------------
+    def test_17_bad_inbox_lines_skipped_and_not_counted_as_repeat(self):
+        self.inbox.mkdir(parents=True, exist_ok=True)
+        good = {"ts": "2026-12-16T23:00:00-08:00", "job_id": "j-dup", "kind": "k", "source": "review",
+                "lesson": "condor backfill cursors must be flushed before the warehouse snapshot starts", "skill_hint": "job-runbook"}
+        with open(self.inbox / "messy.jsonl", "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("{not json\n")
+            fh.write(json.dumps({"ts": "x", "job_id": "j1", "kind": "k", "source": "review"}) + "\n")
+            fh.write(json.dumps({"ts": "x", "job_id": "j2", "kind": "k", "source": "review", "lesson": "z" * 1500}) + "\n")
+            fh.write(json.dumps(good) + "\n")
+            fh.write(json.dumps(good) + "\n")  # exact duplicate line
+        before = tree_hashes(self.skills)
+        r = run_curator(self.skills, self.tmp)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("new=1", r.stdout, r.stdout)
+        self.assertNotIn("[APPLIED]", r.stdout)
+        rep = json.loads(next((self.tmp / "reports").glob("*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(len(rep["inbox"]["malformed"]), 4, rep["inbox"]["malformed"])
+        self.assertEqual(rep["clusters"][0]["status"], "waiting")
+        self.assertEqual(before, tree_hashes(self.skills))
+        print("  ok inbox: bad JSON, missing lesson, 1500-char lesson and duplicate line skipped; single waits")
+
     # 9 ------------------------------------------------------------------
     def test_09_skill_save_rules_skill_present_and_linted(self):
         rules = DEPLOYED_SKILLS / "skill-save-rules" / "SKILL.md"

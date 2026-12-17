@@ -40,6 +40,10 @@ before scheduling:
 
     powershell -NoProfile -ExecutionPolicy Bypass -File C:\AI\shared\hermes-tuning\tools-B\skill_curator\nightly-curator.ps1
 
+Tested on Dec 16 2026 against a temp copy: `-SkillsRoot <temp copy>` exited 0 and wrote
+`b\curator\logs\curator-2026-12-16.log` (start line, NO_CHANGES because the state was
+already processed, exit 0).
+
 ## Task Scheduler (only at merge; NOT created now)
 
     schtasks /Create /TN "Hermes nightly skill curator" /SC DAILY /ST 05:30 ^
