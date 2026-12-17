@@ -38,12 +38,18 @@ def main(argv=None):
     p = Path(a.heartbeat)
     try:
         hb = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(hb, dict):
+            raise ValueError("heartbeat is not a JSON object")
+        if hb.get("at") is None:
+            raise ValueError("heartbeat has no at field")
+        age = time.time() - float(hb["at"])
     except Exception as e:
         out = {"ok": False, "reason": "missing_or_bad_heartbeat", "heartbeat": str(p), "error": repr(e)[:200]}
         print(json.dumps(out) if a.json else f"STALE {p} ({out['reason']}: {out['error']})")
         return 1
-    age = time.time() - float(hb.get("at") or 0)
-    recent = hb.get("recent_tick_s") or ([hb.get("tick_s")] if hb.get("tick_s") is not None else [])
+    recent = hb.get("recent_tick_s")
+    if not isinstance(recent, list):
+        recent = [hb.get("tick_s")] if hb.get("tick_s") is not None else []
     ok = age <= a.max_age
     out = {"ok": ok, "heartbeat": str(p), "age_s": round(age, 2), "max_age_s": a.max_age,
            "last_tick": hb.get("last_tick"), "tick_s": hb.get("tick_s"), "ticks": hb.get("ticks"),

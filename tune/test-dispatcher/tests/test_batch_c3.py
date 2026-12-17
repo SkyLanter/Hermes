@@ -340,6 +340,18 @@ def test_dispatcher_health_script_exit_codes():
     p4 = subprocess.run([PY, str(tool), "--heartbeat", str(fresh), "--json"], capture_output=True, text=True, timeout=30)
     d = json.loads(p4.stdout)
     assert d["ok"] is True and d["p95_tick_s"] == 0.06 and d["age_s"] < 60
+    # malformed / wrong-shape heartbeats exit 1 with a clean STALE line (no traceback)
+    for name, body in (("array", "[1,2]"), ("garbage", "{not json"), ("no_at", '{"tick_s": 0.1}')):
+        bad = TMP / f"hb_bad_{name}.json"
+        bad.write_text(body, encoding="utf-8")
+        pb = subprocess.run([PY, str(tool), "--heartbeat", str(bad)], capture_output=True, text=True, timeout=30)
+        assert pb.returncode == 1 and "STALE" in pb.stdout and "Traceback" not in pb.stderr, (name, pb.returncode, pb.stdout, pb.stderr)
+    # --max-age override: 40 s old is stale at 30, fresh at 60
+    mid = TMP / "hb_mid.json"
+    mid.write_text(json.dumps({"at": now - 40, "last_tick": now - 40, "tick_s": 0.01, "recent_tick_s": [0.01]}), encoding="utf-8")
+    pm1 = subprocess.run([PY, str(tool), "--heartbeat", str(mid), "--max-age", "30"], capture_output=True, text=True, timeout=30)
+    pm2 = subprocess.run([PY, str(tool), "--heartbeat", str(mid), "--max-age", "60"], capture_output=True, text=True, timeout=30)
+    assert pm1.returncode == 1 and pm2.returncode == 0, (pm1.returncode, pm2.returncode)
 
 
 def test_supervisor_dry_run_reports_without_acting():
