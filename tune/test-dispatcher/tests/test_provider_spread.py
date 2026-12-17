@@ -190,6 +190,7 @@ def test_all_limited_hold():
                         "goat": {"state": "ok"}}, "all_limited": True}
     res2 = PS.choose(["a"], h2, NOW_BEFORE)
     check("all_limited flag holds", res2["hold"] is True and res2["held"] == ["a"], str(res2["held"]))
+    check("all_limited flag reason", res2["reason"] == "all providers limited", res2["reason"])
 
 
 def test_nebius_refused():
@@ -327,6 +328,39 @@ def test_fixed_running_pins():
           res["mode"] == "empty" and res["hold"] is False and res["assignments"] == [], str(res["mode"]))
 
 
+def test_three_to_twenty_all_three_used():
+    for now in (NOW_BEFORE, NOW_AFTER):
+        for n in range(3, 21):
+            res = PS.choose(["j%d" % i for i in range(n)], OK_ALL, now)
+            if sum(res["counts"].values()) != n:
+                check("n=%d sum" % n, False, str(res["counts"]))
+            if set(res["providers_used"]) != {"openkodo", "opencode_go", "goat"}:
+                check("n=%d all 3 used (now=%s)" % (n, now), False, str(res["counts"]))
+            if res["counts"]["openkodo"] != 1:
+                check("n=%d kodo 1 slot" % n, False, str(res["counts"]))
+            if any(a["model"] != MODEL for a in res["assignments"]):
+                check("n=%d model" % n, False, str([a["model"] for a in res["assignments"]]))
+
+
+def test_custom_prefix_and_unknown_provider():
+    check("custom:openkodo normalizes", PS.normalize_provider("custom:openkodo") == "openkodo")
+    check("opencode-go normalizes", PS.normalize_provider("opencode-go") == "opencode_go")
+    check("commandcode normalizes", PS.normalize_provider("commandcode") == "goat")
+    check("unknown provider -> None", PS.normalize_provider("openai") is None)
+    raised = False
+    try:
+        PS.choose([{"id": "a", "provider": "openai"}], OK_ALL, NOW_BEFORE)
+    except ValueError as e:
+        raised = "unknown provider" in str(e)
+    check("subjob unknown provider raises ValueError", raised)
+    raised = False
+    try:
+        PS.pin_for("openai")
+    except ValueError:
+        raised = True
+    check("pin_for unknown provider raises ValueError", raised)
+
+
 TESTS = [
     test_1_concurrent,
     test_2_concurrent,
@@ -343,6 +377,8 @@ TESTS = [
     test_pin_args,
     test_openkodo_capacity_clamped,
     test_fixed_running_pins,
+    test_three_to_twenty_all_three_used,
+    test_custom_prefix_and_unknown_provider,
 ]
 
 

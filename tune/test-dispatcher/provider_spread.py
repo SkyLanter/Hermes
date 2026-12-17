@@ -130,11 +130,13 @@ def normalize_provider(provider):
     """Provider id -> openkodo|opencode_go|goat, or None. Raises NebiusRefused for Nebius."""
     _check_nebius(provider, "provider name")
     s = str(provider or "").strip().lower().replace("-", "_").replace(" ", "_")
-    if s in ("openkodo", "kodo", "custom:openkodo"):
+    if s.startswith("custom:"):
+        s = s[len("custom:"):]
+    if s in ("openkodo", "kodo"):
         return OPENKODO
-    if s in ("opencode_go", "opencode", "opencodego", "custom:opencode_go"):
+    if s in ("opencode_go", "opencode", "opencodego"):
         return OPENCODE_GO
-    if s in ("goat", "commandcode", "command_code", "custom:commandcode"):
+    if s in ("goat", "commandcode", "command_code"):
         return GOAT
     return None
 
@@ -373,9 +375,10 @@ def choose(subjobs, health=None, now=None, *, openkodo_capacity=None):
     if isinstance(health, dict) and health.get("all_limited") is True:
         avail = []
     if not avail:
+        all_limited = (isinstance(health, dict) and health.get("all_limited") is True) or all(
+            s == "limited" for s in states.values())
         result.update(mode="hold", hold=True, held=ids,
-                      reason="all providers limited" if all(
-                          s == "limited" for s in states.values()) else "all providers unavailable")
+                      reason="all providers limited" if all_limited else "all providers unavailable")
         result["line"] = ("PROVIDER-SPREAD n=%d ratio=%s HOLD reason=%s health=%s"
                           % (n, ratio_label, result["reason"],
                              ",".join("%s:%s" % (p, states[p]) for p in PROVIDERS)))
