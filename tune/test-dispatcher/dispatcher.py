@@ -420,14 +420,16 @@ def _remote_manifest(dev, rdir, timeout):
 
 
 def _remote_file_size(dev, rpath, timeout):
-    """R1-C C1: size in bytes of one remote file, or None when it does not exist / cannot be read."""
+    """R1-C C1: size in bytes of one remote file; None when it does not exist; -1 when the SSH probe failed
+    (transport error - must never be read as 'missing')."""
     rp = str(rpath).replace("/", "\\")
     ps = ("$ErrorActionPreference='SilentlyContinue';"
           "$p='" + rp.replace("'", "''") + "';"
           "if (Test-Path -LiteralPath $p -PathType Leaf) { [string](Get-Item -LiteralPath $p).Length } else { 'MISSING' }")
     rc, out, err = run_transfer(SSH + [dev.get("ssh", ""), _ps_command(ps)], timeout)
     if rc != 0:
-        return None
+        log(f"DELIVERY-SIZE-ERR {dev.get('ssh')}:{rpath}: rc={rc} {(err or out).strip()[:200]}")
+        return -1
     for ln in reversed(out.strip().splitlines()):
         ln = ln.strip()
         if ln.isdigit():
@@ -592,12 +594,20 @@ def pull_results(name, dev, key, dest, cap_mb=None, c=None, transport=None):
         if not good:
             summary["ok"] = False; summary["incomplete"].append(dname)
     for f in DELIVER_FILES:
-        rpath = ""; rsz = None
+        rpath = ""; rsz = None; serr = False
         for cand in (f"{rbase}/{f}", f"{rbase}/work/{f}"):
             szf = tr.size(dev, cand, mto)
-            if szf is not None:
-                rpath, rsz = cand, int(szf)
+            if szf is None:
+                continue
+            if int(szf) < 0:               # R1-C C1: SSH probe failed -> not the same as "file missing"
+                serr = True
                 break
+            rpath, rsz = cand, int(szf)
+            break
+        if serr:
+            log(f"DELIVERY-INCOMPLETE {key} {f}: remote size probe failed - NOT delivered (not treated as missing)")
+            summary["ok"] = False; summary["incomplete"].append(f)
+            continue
         if rpath == "":
             continue
         if rsz > budget:

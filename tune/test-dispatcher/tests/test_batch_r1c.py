@@ -194,10 +194,11 @@ class FakeTransport:
     """Local stand-in for RealTransport: 'remote' is <root>/jobs-local/<key>/...; copies are real file copies."""
 
     def __init__(self, root, partial_tree_times=0, error_tree_times=0, cut_file=None, cut_file_times=0, cut_bytes=10,
-                 manifest_fail_times=0):
+                 manifest_fail_times=0, size_fail_times=0):
         self.root = Path(root)
         self.calls = []
         self.manifest_fail_times = manifest_fail_times
+        self.size_fail_times = size_fail_times
         self.partial_tree_times = partial_tree_times
         self.error_tree_times = error_tree_times
         self.cut_file = cut_file
@@ -220,6 +221,9 @@ class FakeTransport:
 
     def size(self, dev, rpath, timeout):
         self.calls.append(("size", rpath, timeout))
+        if self.size_fail_times > 0:              # ssh probe failure -> -1 (same contract as RealTransport)
+            self.size_fail_times -= 1
+            return -1
         p = self._p(rpath)
         return p.stat().st_size if p.is_file() else None
 
@@ -358,11 +362,35 @@ def test_c1_transport_parsing_unit():
         assert D._remote_file_size({"ssh": "scar"}, "C:/x/result.md", 120.0) is None
         D.run_transfer = fake(0, "banner\r\n789\r\n")
         assert D._remote_file_size({"ssh": "scar"}, "C:/x/result.md", 120.0) == 789
+        LOGS.clear()
         D.run_transfer = fake(255, "", "timeout")
-        assert D._remote_file_size({"ssh": "scar"}, "C:/x/result.md", 120.0) is None
+        assert D._remote_file_size({"ssh": "scar"}, "C:/x/result.md", 120.0) == -1
+        assert any("DELIVERY-SIZE-ERR scar" in x for x in LOGS), LOGS
         assert seen[-1][1] == 120.0
     finally:
         D.run_transfer, D.SSH = old_rt, old_ssh
+
+
+def test_c1_size_probe_failure_is_flagged():
+    root = TMP / "sfail"
+    key = "sim-sfail__a1"
+    _mkjob(root, key, files={"result.md": b"R" * 77})     # file-only job: no build/upload/qa dirs
+    dest = TMP / "sfaildest"
+    dest.mkdir(parents=True, exist_ok=True)
+    tr = FakeTransport(root, size_fail_times=1)
+    LOGS.clear()
+    res = D.pull_results("sim-sfail", {"ssh": "scar"}, key, dest, c={}, transport=tr)
+    # the first probed file (progress.md) failed its SSH size probe -> flagged, never read as "missing";
+    # the later result.md probe succeeds and is delivered, but the pull is still not ok
+    assert res["ok"] is False and res["incomplete"] == ["progress.md"], res
+    assert not (dest / "progress.md").exists()
+    assert (dest / "result.md").stat().st_size == 77
+    assert any("DELIVERY-INCOMPLETE sim-sfail__a1 progress.md: remote size probe failed" in m for m in LOGS), LOGS
+    dest2 = TMP / "sfaildest2"
+    dest2.mkdir(parents=True, exist_ok=True)
+    LOGS.clear()
+    res2 = D.pull_results("sim-sfail", {"ssh": "scar"}, key, dest2, c={}, transport=FakeTransport(root))
+    assert res2["ok"] is True and res2["files"] == 1 and res2["bytes"] == 77, res2
 
 
 def test_c1_large_400mb_copy_verified():
@@ -640,6 +668,7 @@ TESTS = [
     ("c1_interrupted_single_file_retried_and_flagged", test_c1_interrupted_single_file_retried_and_flagged),
     ("c1_cap_skip_is_reported", test_c1_cap_skip_is_reported),
     ("c1_remote_listing_failure_is_not_treated_as_missing", test_c1_remote_listing_failure_is_not_treated_as_missing),
+    ("c1_size_probe_failure_is_flagged", test_c1_size_probe_failure_is_flagged),
     ("c2_laptop_profile_package_and_docs", test_c2_laptop_profile_package_and_docs),
     ("c3_single_task_name_everywhere", test_c3_single_task_name_everywhere),
 ]
