@@ -16,6 +16,10 @@ Results: C:\AI\shared\jobs-tune\<id>\ (brief.md, status.json, result.md, output.
 Failures / lost / offline devices: re-queued up to max_retries (2). Kill switch: config.json "enabled": false
 or the file C:\AI\shared\hermes-tuning\test-dispatcher\STOP (running jobs finish, nothing new starts).
 Model choice is NOT made here: every machine runs the same refusal-router plugin (synced), OpenKodo first.
+Done.json gate: legacy = job queued before the gate went live (queued_at < gate_since, epoch seconds). gate_since is
+taken from dispatcher-state.json when present, else config.json "gate_since" (test dispatcher: 1797485499 =
+2026-12-16 21:31:39 PT), else now; the first start persists it in dispatcher-state.json and later starts reuse it.
+The hermes-done/1 contract marker is informational only: a missing marker alone does NOT make a job legacy.
 """
 import ctypes, json, os, re, shutil, sqlite3, subprocess, sys, time
 from pathlib import Path
