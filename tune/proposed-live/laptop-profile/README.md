@@ -200,7 +200,7 @@ refused; both are single-file links with no secret copy.
 ## NUC verification (R2-CRED rework, 2026-12-17; laptops untouched - read-only only)
 
 - `test-laptop-profile.ps1` (sandbox in `%TEMP%`, synthetic `HARD` profile with placeholder keys and CRLF `.env`
-  like the laptops): `SELFTEST_ALL_PASS` (46 `SELFTEST_OK` checks, exit 0), including:
+  like the laptops): `SELFTEST_ALL_PASS` (47 `SELFTEST_OK` checks, exit 0), including:
   `dryrun_source_env_stable`, `apply_env_is_link_to_HARD_not_a_copy`, `apply_env_copy_absent_verify`,
   `apply_auth_json_not_copied`, `apply_no_credential_values_copied`, `apply_no_auth_secret_files_in_profile`,
   `apply_source_env_unchanged`, `apply_backup_contains_no_secret_values`, `apply_manifest_env_link_only`,
@@ -209,7 +209,7 @@ refused; both are single-file links with no secret copy.
   `second_apply_env_link_ok`, `second_apply_no_change`, `rollback_worker_json_exact`, `rollback_profile_removed`,
   `rollback_keeps_source_env`, `rollback_keeps_foreign_dir`, `hardlink_mode_apply`,
   `hardlink_rollback_keeps_source_env`, `symlink_mode_link_or_clean_refusal`, `old_copied_env_profile_refused`,
-  `unstable_source_env_refused`, `sandbox_cleaned`.
+  `old_copied_env_no_job_profile_refused`, `unstable_source_env_refused`, `sandbox_cleaned`.
   In the NUC session (not elevated) `Auto` chose `hardlink`; the forced-`Symlink` case is accepted either as a
   real symlink on a privileged run or a clean refusal with unchanged `worker.json` and no profile dir.
 - Earlier R1-C NUC suite results (unchanged by this rework, re-run after the fix): dispatcher suites c1 36/36,

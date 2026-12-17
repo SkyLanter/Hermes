@@ -338,6 +338,10 @@ if ($exists -and $createdByUs -and $hasKey -and $curVal -eq $TargetProfile) {
     exit 0
 }
 
+$preLinkState = Get-EnvLinkState $srcEnvPath $dstEnvPath
+if ($Apply -and -not $DryRun -and $exists -and $preLinkState.dst_exists -and -not $preLinkState.ok) {
+    Fail ("existing profile $dst has $envName kind=" + $preLinkState.kind + " (not a link to $srcEnvPath) - run -Rollback then -Apply")
+}
 $wp = Get-WorkerPid
 if ($Apply -and $wp -ne 0 -and -not $AllowRunning) {
     Fail "device-router worker.py is running (pid $wp); stop the laptop worker during the merge window first (or pass -AllowRunning)"
@@ -383,16 +387,21 @@ if ($srcEnvExists -and -not $srcEnvStable) {
 }
 
 $bk = New-Backup $stamp
+$dstExistedBefore = $exists
 New-Item -ItemType Directory -Path $dst -Force | Out-Null
-try {
-    $envKind = New-EnvLink $srcEnvPath $dstEnvPath $EnvLinkMode
-} catch {
-    try { Remove-Item -LiteralPath $dst -Recurse -Force } catch { }
-    Fail ("env link failed: " + $_.Exception.Message + " - refusing to copy " + $envName + " (no secret copies); profile not created")
+if ($preLinkState.ok -and $preLinkState.dst_exists) {
+    $envKind = $preLinkState.kind
+} else {
+    try {
+        $envKind = New-EnvLink $srcEnvPath $dstEnvPath $EnvLinkMode
+    } catch {
+        if (-not $dstExistedBefore) { try { Remove-Item -LiteralPath $dst -Recurse -Force } catch { } }
+        Fail ("env link failed: " + $_.Exception.Message + " - refusing to copy " + $envName + " (no secret copies); profile not created")
+    }
 }
 $envState = Get-EnvLinkState $srcEnvPath $dstEnvPath
 if (-not $envState.ok) {
-    try { Remove-Item -LiteralPath $dst -Recurse -Force } catch { }
+    if (-not $dstExistedBefore) { try { Remove-Item -LiteralPath $dst -Recurse -Force } catch { } }
     Fail ("env link verification failed (kind=" + $envState.kind + "); profile not created")
 }
 $bk.manifest.created_profile = $true

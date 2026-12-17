@@ -299,6 +299,16 @@ print("DRYCHECK base_url=" + str(r.get("base_url")))
     Check 'old_copied_env_profile_refused' ($r.code -eq 2 -and $r.out -match 'SLAVE-REFUSED' -and $r.out -match 'not a link' -and
         (Test-Path (Join-Path $slave '.env')) -and ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $shaCopied)) ("rc=" + $r.code + " " + $r.out)
 
+    # 7b. copied .env in a created profile whose worker.json has no job_profile is refused too (not silently replaced/deleted)
+    $wjNoJp = '{"hermes_home":"C:\\hermes\\home","hermes_cmd":["C:\\x\\python.exe"]}'
+    WriteText $wj $wjNoJp
+    $shaNoJp = (Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash
+    $copyShaBefore = (Get-FileHash -LiteralPath (Join-Path $slave '.env') -Algorithm SHA256).Hash
+    $r = RunSetup @('-Apply', '-AllowRunning')
+    Check 'old_copied_env_no_job_profile_refused' ($r.code -eq 2 -and $r.out -match 'SLAVE-REFUSED' -and $r.out -match 'not a link' -and
+        (Test-Path (Join-Path $slave '.env')) -and ((Get-FileHash -LiteralPath (Join-Path $slave '.env') -Algorithm SHA256).Hash -eq $copyShaBefore) -and
+        ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $shaNoJp)) ("rc=" + $r.code + " " + $r.out)
+
     # 8. a source .env Hermes would rewrite on load (trailing spaces) is refused; a link would become a copy
     Remove-Item -LiteralPath $slave -Recurse -Force
     WriteText $wj $wjJson
