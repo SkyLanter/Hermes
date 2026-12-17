@@ -1,0 +1,106 @@
+{
+  "job": "20261216-193027-baseline-game-lantern-drift",
+  "kind": "game",
+  "state_status_json": "needs-review",
+  "state_dispatcher": "needs-review",
+  "queued_at": "2026-12-16 19:30:27",
+  "started": "2026-12-16 19:30:27",
+  "ended": "2026-12-16 20:40:17",
+  "wall_time_min": 69.8,
+  "attempts": 1,
+  "review_loops": 0,
+  "model_calls": 200,
+  "input_tokens": 19243668,
+  "output_tokens": 243340,
+  "cache_read_tokens": 18877697,
+  "cost_usd_usage_json": 0.0,
+  "cost_usd_session_db": 0.0,
+  "model": [
+    "deepseek-v4.1-flash-1214"
+  ],
+  "provider_usage_json": [
+    "custom"
+  ],
+  "billing_provider_session_db": [
+    "custom"
+  ],
+  "provider_footer_in_output": [
+    "OpenKodo"
+  ],
+  "self_scores_in_order": [
+    9.0
+  ],
+  "first_self_score": 6.0,
+  "final_self_score": 9.0,
+  "loops_logged": 5,
+  "result_md_present": true,
+  "result_status_agree": false,
+  "repeat_mistakes_mentions": {
+    "R2 overlap/offscreen mentions": [
+      "1. **14 px text floor on desktop.** `render.js` `txt()` now clamps every label: `!PORT && size < 14 → 14`, `PORT && size < 11 → 11`. Re-ran qa-headless (5 viewp",
+      "| 1 | Baseline = attempt-2 build copied from `C:\\AI\\jobs-local\\...lantern-drift__a2` (read-only source); `qa-headless` on the copy; first bot runs and screensho",
+      "- Loop 1 — recovery + baseline QA. Copied a2 build, qa-headless on copy (5 viewports ok), first bot runs → died ~5:11, first desktop shots reviewed (low-contras"
+    ]
+  },
+  "sessions": [
+    {
+      "id": "local-959f6693ad8322f912407e4b8e5d96a41f7b72bf6daa485c21a83b961ef3ae4e",
+      "model": "deepseek-v4.1-flash-1214",
+      "billing_provider": "custom",
+      "billing_base_url": "https://api.openkodo.ai/v1",
+      "api_calls": 182,
+      "tool_calls": 52,
+      "input_tokens": 349393,
+      "output_tokens": 133770,
+      "cache_read_tokens": 18877697,
+      "estimated_cost_usd": 0.0,
+      "actual_cost_usd": null,
+      "started": "2026-12-16 19:30:37",
+      "ended": null
+    }
+  ],
+  "game": {
+    "playwright_or_qa_reports_present": true,
+    "viewports_evidenced": [
+      "1280x720",
+      "1920x1080",
+      "390x844",
+      "844x390"
+    ],
+    "five_viewports": true,
+    "console_error_counts_mentioned": [
+      "0"
+    ],
+    "ads_js_present": true,
+    "ads_mentioned_in_result": true,
+    "upload_kit_dir_present": true,
+    "upload_game_zip": true,
+    "upload_covers": 6,
+    "upload_video_or_gif": true,
+    "submission_checklist": true,
+    "files_count": 356,
+    "qa_headless_viewports": [
+      "desktop 1280x720",
+      "desktop-xl 1920x1080",
+      "tablet 1024x768",
+      "mobile 390x844",
+      "mobile-sm 360x640"
+    ],
+    "build_and_upload_in_shared_job_folder": false,
+    "build_and_upload_location": "jobs-local attempt folder only (jobs-tune\\jobs-local\\...__a1\\build and \\upload); NOT copied to the shared job folder C:\\AI\\shared\\jobs-tune\\<id>\\ which holds only brief/result/status/usage/output",
+    "qa_headless_all_ok_zero_errors": true
+  },
+  "loop_self_scores": [
+    6.0,
+    7.0,
+    8.0,
+    8.5,
+    9.0
+  ],
+  "cost_usd_cost_footer": 0.2579,
+  "cost_note": "usage.json and session db report estimated_cost_usd 0 (cost_status unknown); cost taken from the Hermes cost footer in output.txt",
+  "dispatcher_self_review": "left in needs-review: 'no self-score found in result.md or status.json' - the self-score is written as 'Honest status: 9/10' and in the loop table, which the gate's patterns do not match",
+  "status_note": "status.json = needs-review although result.md reports the build complete with self-score 9/10; caused by the self-review gate not recognising the score wording",
+  "continued_from_prior_live_build": "yes - copied the earlier live attempt-2 build (C:\\AI\\jobs-local\\20261216-110230-build-pick-01-lantern-drift__a2, read-only) as the brief's retry note instructs",
+  "repeat_mistakes_note": "Loop 1 screenshots showed low-contrast HUD and overlapping elements on the landscape title (lessons R1/R2); fixed in loops 2-5 and final qa-headless reported smallFonts [] and the result reports 0 overlaps. Counted as found-and-fixed, not left repeated."
+}
