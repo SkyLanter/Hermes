@@ -175,8 +175,10 @@ def classify(brief_text: str) -> str:
     kind = _header_value(text, "kind")
     if kind:
         k = kind.strip().strip('"').strip("'").lower()
-        mapped = _KIND_ALIASES.get(k) or (k if k in known else None)
-        if mapped and mapped != "default" and mapped in known:
+        norm = re.sub(r"[\s_]+", "-", k)
+        mapped = (_KIND_ALIASES.get(k) or _KIND_ALIASES.get(norm)
+                  or (k if k in known else None) or (norm if norm in known else None))
+        if mapped and mapped in known:
             return mapped
 
     game = _header_value(text, "game")

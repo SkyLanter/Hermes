@@ -23,7 +23,7 @@ Supporting probes (same prompt):
 | h f + mcp-playwright | 14,761 | playwright MCP = 390 tokens |
 | i game-build toolsets + 5 skills (old list), no mcp | 21,636 | 5 skills = 7,265 |
 
-Per-skill cost over f: job-runbook +1,245,
+Per-skill cost over f (each run = f's toolsets + one skill): job-runbook +1,245,
 phaser-arcade-build +1,640, playwright-game-qa +1,294, game-self-review +2,032,
 self-check-before-submit +1,054. Sum 7,265 = i - f, so the skill cost is linear.
 
@@ -33,9 +33,10 @@ self-check-before-submit +1,054. Sum 7,265 = i - f, so the skill cost is linear.
    servers (claude-mem, github, playwright, artex) = 21,862 tokens. A trimmed `-t` list
    alone (no sentinel) is 13,718: toolsets/MCP trimming saves 8,144 tokens (37%).
 2. MCP servers do NOT load when `-t` is an explicit list that names no `mcp-<server>`:
-   probe e (no `no_mcp`) equals the sentinel runs. So no `--ignore-user-config`, no new
-   profile and no per-type profile overlay is needed to drop claude-mem/github/artex;
-   `build_args` still appends the harmlessly named `no_mcp` sentinel for empty lists.
+   probe e (no `no_mcp`, no skills) is 13,718, the same base that b reaches by subtraction
+   (14,963 - 1,245 job-runbook = 13,718). So no `--ignore-user-config`, no new profile and
+   no per-type profile overlay is needed to drop claude-mem/github/artex; `build_args`
+   still appends the harmlessly named `no_mcp` sentinel for empty lists.
 3. `mcp-playwright` costs only 390 tokens (config already limits it to 19 browser_*
    tools), so game types get it and nobody else does.
 4. The real cost driver is preloaded skills: 1.0-2.0k tokens each, paid on every call.

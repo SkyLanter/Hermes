@@ -86,6 +86,10 @@ S = {
     "kw_garbage": ("zzzz qqqq 12345", "default"),
     "kw_empty": ("", "default"),
     "game_slug_header_falls_to_kw": (brief("", "Lantern Drift", "game: lantern-drift\nbuild a playable phaser game", "hard"), "game-build"),
+    "kind_underscore": (brief("game_build", "Lantern Drift", "phaser"), "game-build"),
+    "kind_alias_docs": (brief("docs", "Release notes", "write it"), "writing"),
+    "kind_explicit_default": (brief("default", "Misc", "commit the fix"), "default"),
+    "kind_quoted": (brief('"review"', "Read-only review", "audit"), "review"),
 }
 
 
