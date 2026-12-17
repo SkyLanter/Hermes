@@ -11,8 +11,7 @@ Protocol (schema notes for the swarm-planner skill):
       the plan to <SHARED>/<parent_id>/swarm.json; the dispatcher validates and fans out (swarm.tick).
   child outputs: one absolute shared folder per child job:
       <SHARED>/<parent_id>/children/<child job id>/out/
-      A child writes each declared output there (or in its work folder, same relative path - the worker copies it
-      up). A child counts as passed only when every declared output exists in that shared folder on the dispatcher
+      A child writes declared outputs under work/ and the worker publishes a verified snapshot. A child counts as passed only when every declared output exists in that shared folder on the dispatcher
       machine. A git output "branch:<name>" is delivered as the bundle file out/_branches/<name>.bundle.
   devices: the folder has the same absolute path on every machine, but each machine has its own disk and Syncthing
       mirrors it with a delay nobody controls. So after a child finishes on a laptop the dispatcher copies its
@@ -23,6 +22,9 @@ Protocol (schema notes for the swarm-planner skill):
 
 All paths are passed in (no module-level constants) so tests can run against temp folders.
 """
+import hashlib
+import json
+import tempfile
 import os
 import re
 import shutil
@@ -160,11 +162,11 @@ def ensure_brief_paths(shared, jobs, j):
         if MARK_OUT not in text:
             block = [MARK_OUT, "",
                      "The device router collects your declared outputs across devices into this one shared folder.",
-                     "Write each declared output here (absolute path; create the folders you need):",
+                     "Write outputs under work/ using the declared relative paths. Published destinations:",
                      str(od), "",
                      "Your outputs:"] + _abs_lines(od, outs) + [
                      "",
-                     "You may also write them inside your work folder at the same relative paths; the worker copies "
+                     "Only files from this attempt are accepted. The worker copies "
                      "them to the shared folder. This job counts as passed only when every declared output exists in "
                      "the shared folder above."]
             if len("\n".join(block)) > MAX_SECTION_BYTES:
@@ -224,43 +226,60 @@ def _rm(p):
         p.unlink()
 
 
-def pull_child_outputs(shared, j, dev, tr, manifest, timeout, retries=1, log=lambda m: None):
-    """Copy a finished child's declared outputs from the laptop that ran it into the shared out folder here.
+def fingerprint(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return [path.stat().st_size, digest.hexdigest()]
 
-    tr: dispatcher transport (manifest/copy_tree); manifest(path): local {rel: size}; timeout(bytes): seconds.
-    Fresh copies replace older ones from an earlier attempt; outputs the laptop does not have are left alone.
-    Returns {"ok": bool, "files": n, "why": str}; ok=False means a transfer problem, never "output missing"."""
+
+def pull_plan(dst, dev, tr, expected, timeout):
+    if not expected:
+        return False
+    with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
+        stage = Path(tmp) / dst.name
+        if not tr.copy_file(dev, _posix(dst), stage, timeout(expected[0])) or fingerprint(stage) != expected:
+            return False
+        os.replace(stage, dst)
+        return True
+
+
+def inventory(root):
+    return {f.relative_to(root).as_posix(): fingerprint(f)
+            for f in root.rglob("*") if f.is_file()}
+
+
+def verified(root, receipt):
+    files = inventory(root)
+    encoded = json.dumps(files, sort_keys=True, separators=(",", ":")).encode("ascii")
+    return (len(files) == receipt.get("count") and sum(v[0] for v in files.values()) == receipt.get("bytes")
+            and hashlib.sha256(encoded).hexdigest() == receipt.get("sha256"))
+
+
+def pull_child_outputs(shared, j, dev, tr, manifest, timeout, retries=1, log=lambda m: None, receipt=None):
+    """Promote only the exact tree attested by this attempt's worker."""
     od = child_out_dir(shared, j.get("swarm_parent"), j["id"])
-    rels = [r for r in (out_rel(o) for o in (j.get("outputs") or [])) if r]
-    man = tr.manifest(dev, _posix(od), timeout(0))
-    if man is None:
-        return {"ok": False, "files": 0, "why": "remote listing of the child's out folder failed"}
-
-    def under(f, rel):
-        return f.lower() == rel.lower() or f.lower().startswith(rel.lower() + "/")
-
-    want = {f: n for f, n in man.items() if ".sync-conflict-" not in f and any(under(f, r) for r in rels)}
-    if not want:
-        return {"ok": True, "files": 0, "why": "nothing on the device"}
-    staging = od.parent / (OUT + ".part")
-    od.mkdir(parents=True, exist_ok=True)
-    try:
-        for attempt in range(1, int(retries) + 2):
-            _rm(staging)
-            ok = tr.copy_tree(dev, _posix(od), staging, timeout(sum(man.values())))
-            got = manifest(staging) if staging.is_dir() else {}
-            if ok and all(got.get(f) == n for f, n in want.items()):
-                for r in rels:
-                    if any(under(f, r) for f in want):
-                        _rm(od / r)
-                for f in want:
-                    (od / f).parent.mkdir(parents=True, exist_ok=True)
-                    os.replace(staging / f, od / f)
-                return {"ok": True, "files": len(want), "why": ""}
-            log(f"SWARM-PULL-INCOMPLETE {j['id']} attempt {attempt}: expected {len(want)} file(s), got {len(got)}")
-        return {"ok": False, "files": 0, "why": "copy from the device was incomplete"}
-    finally:
-        _rm(staging)
+    failure = {"ok": False, "files": 0, "why": "missing or incomplete attempt output receipt"}
+    if not receipt or receipt.get("error") or not j.get("key") or receipt.get("key") != j["key"]:
+        return failure
+    od.parent.mkdir(parents=True, exist_ok=True)
+    for attempt in range(int(retries) + 1):
+        try:
+            with tempfile.TemporaryDirectory(dir=od.parent) as tmp:
+                stage = Path(tmp) / OUT
+                if receipt["count"]:
+                    if not tr.copy_tree(dev, _posix(od), stage, timeout(receipt["bytes"])):
+                        continue
+                else:
+                    stage.mkdir()
+                if verified(stage, receipt):
+                    _rm(od)
+                    os.replace(stage, od)
+                    return {"ok": True, "files": receipt["count"], "why": ""}
+        except OSError as exc:
+            log(f"SWARM-PULL-INCOMPLETE {j['id']} attempt {attempt + 1}: {exc}")
+    return failure
 
 
 def input_ids(jobs, j):
@@ -284,56 +303,40 @@ def push_inputs(shared, jobs, j, dev, tr, manifest, timeout):
     return True, ""
 
 
-def collect_child_outputs(shared, jobs_local, j):
-    """Collect a finished child's declared outputs into its shared output folder.
-
-    Already-there outputs are kept; missing ones are copied from the delivered job folder (<SHARED>/<child id>/ and
-    its work/ subfolder) or from this machine's jobs-local attempt folder. Returns a summary dict.
-    """
-    shared = Path(shared)
+def collect_child_outputs(shared, jobs_local, j, receipt=None):
+    """Accept a verified worker delivery or stage from the keyed local attempt."""
     od = child_out_dir(shared, j.get("swarm_parent"), j["id"])
-    outs = [o.strip() for o in (j.get("outputs") or []) if isinstance(o, str) and o.strip()]
-    delivered = shared / j["id"]
-    locals_ = []
-    try:
-        if jobs_local and j.get("key"):
-            locals_.append(Path(jobs_local) / j["key"])
-    except Exception:
-        pass
-    found, missing, copied = [], [], []
-    for o in outs:
-        rel = out_rel(o)
-        if not rel:
-            missing.append(o)
-            continue
-        target = od / rel
-        if out_exists(target):
-            found.append(o)
-            continue
-        src = None
-        for base in [delivered] + locals_:
-            for cand in (base / rel, base / "work" / rel):
-                try:
-                    if cand.exists():
-                        src = cand
+    outs = j.get("outputs") or []
+    found, copied = [], []
+    if receipt and j.get("key") and receipt.get("key") == j["key"] and verified(od, receipt):
+        found = [o for o in outs if out_rel(o) and out_exists(od / out_rel(o))]
+    elif jobs_local and j.get("key") and receipt is None:
+        base = Path(jobs_local) / j["key"]
+        od.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=od.parent) as tmp:
+            stage = Path(tmp) / OUT
+            stage.mkdir()
+            for o in outs:
+                rel = out_rel(o)
+                if not rel:
+                    continue
+                for src in (base / "work" / rel, base / rel):
+                    if out_exists(src):
+                        dst = stage / rel
+                        _copy_out(src, dst)
+                        if src.is_file():
+                            ok = fingerprint(src) == fingerprint(dst)
+                        else:
+                            ok = inventory(dst) == inventory(src)
+                        if not ok:
+                            raise IOError("attempt output copy mismatch")
+                        found.append(o)
+                        copied.append(o)
                         break
-                except OSError:
-                    pass
-            if src is not None:
-                break
-        if src is not None:
-            try:
-                od.mkdir(parents=True, exist_ok=True)
-                _copy_out(src, target)
-            except Exception:
-                src = None
-        if out_exists(target):
-            found.append(o)
-            if src is not None:
-                copied.append(o)
-        else:
-            missing.append(o)
-    return {"out_dir": str(od), "outputs": outs, "found": found, "missing": missing, "copied": copied}
+            _rm(od)
+            os.replace(stage, od)
+    return {"out_dir": str(od), "outputs": outs, "found": found,
+            "missing": [o for o in outs if o not in found], "copied": copied}
 
 
 def has_shared_plan(shared, job_id):

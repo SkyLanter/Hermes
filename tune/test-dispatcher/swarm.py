@@ -71,7 +71,9 @@ Flow (tick):
 No plan -> swarm.tick is a no-op and single-job behaviour is unchanged. Config keys (DEFAULT_CFG):
 swarm_enabled (true), max_subjobs (8), swarm_min_split (2).
 """
+import hashlib
 import json
+import shutil
 import re
 import sys
 import time
@@ -649,7 +651,11 @@ def _make_child(d, c, dm, p, r, cid):
 
 def _start_swarm(d, p, c, dm, pdir, pfile):
     try:
-        plan = json.loads(pfile.read_text(encoding="utf-8-sig"))
+        raw = pfile.read_bytes()
+        expected = p.get("verified_plan_digest")
+        if expected and expected != [len(raw), hashlib.sha256(raw).hexdigest()]:
+            return _reject(d, p, c, dm, "swarm.json changed after verified transfer")
+        plan = json.loads(raw.decode("utf-8-sig"))
     except Exception as e:
         return _reject(d, p, c, dm, f"swarm.json is not valid JSON: {e}")
     prev = p.get("swarm") if isinstance(p.get("swarm"), dict) else {}
@@ -784,7 +790,7 @@ def _create_reassemble(d, p, c, dm):
     base_re = "\n".join(headers) + "\n\n" + body + "\n\n" + note
     j = dm.make_job(rid, "swarm-reassemble", base_re, c, parent=p)
     unreal = bool(unreal or j.get("unreal"))
-    j.update({"swarm_parent": p["id"], "swarm_role": "reassemble", "priority": p.get("priority", "normal"),
+    j.update({"swarm_parent": p["id"], "swarm_role": "reassemble", "game": p.get("game"), "priority": p.get("priority", "normal"),
               "unreal": unreal, "is_build": is_build_kind(rkind)})
     if unreal and not j.get("unreal_marker"):
         j["unreal_marker"] = "swarm reassemble unreal label"
@@ -808,30 +814,49 @@ def _mirror_proof(d, p, c, dm, r):
     delivery contract (a parent job is still a job; Retard/QA can gate_check it directly)."""
     src = dm.SHARED / r["id"]
     dst = dm.SHARED / p["id"]
-    try:
-        if dst.resolve() == src.resolve():
-            return
-        dst.mkdir(parents=True, exist_ok=True)
-        for name in ("result.md", "gate.json", "review.md"):
-            f = src / name
-            if f.is_file():
-                (dst / name).write_text(f.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
-        dj = src / "done.json"
-        if dj.is_file():
-            done = json.loads(dj.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(done, dict):
-                done["job_id"] = p["id"]
-                done["swarm_reassemble_job"] = r["id"]
-                done["swarm_children"] = list((p.get("swarm") or {}).get("children") or [])
-                (dst / "done.json").write_text(json.dumps(done, indent=1), encoding="utf-8")
-        dm.log(f"SWARM PROOF {p['id']}: copied result.md/done.json (job_id={p['id']}) from reassemble {r['id']}")
-    except Exception as e:  # pragma: no cover - defensive
-        dm.log(f"SWARM PROOF-ERR {p['id']}: {e!r}")
+    if dst.resolve() == src.resolve():
+        raise ValueError("invalid proof source")
+    done = json.loads((src / "done.json").read_text(encoding="utf-8"))
+    gate = json.loads((src / "gate.json").read_text(encoding="utf-8"))
+    if done.get("job_id") != r["id"] or gate.get("job_id") != r["id"] or gate.get("pass") is not True:
+        raise ValueError("invalid reassemble proof")
+    if not dm.gate_check(src, c.get("review") or {}).get("pass"):
+        raise ValueError("reassemble proof no longer passes")
+    if done.get("kind") in dm.GAME_KINDS:
+        for name in ("build", "qa", "upload", "upload.zip"):
+            source = src / name
+            if source.is_dir():
+                if (dst / name).exists():
+                    shutil.rmtree(dst / name)
+                shutil.copytree(source, dst / name)
+            elif source.is_file():
+                shutil.copy2(source, dst / name)
+    done.update(job_id=p["id"], swarm_reassemble_job=r["id"], swarm_children=p["swarm"]["children"])
+    gate.update(job_id=p["id"])
+    proof = {"done.json": json.dumps(done, indent=1), "gate.json": json.dumps(gate, indent=1)}
+    for name in ("result.md", "review.md"):
+        proof[name] = (src / name).read_text(encoding="utf-8")
+    for name, body in proof.items():
+        path = dst / name
+        path.write_text(body, encoding="utf-8")
+        if not body.strip() or path.read_text(encoding="utf-8") != body:
+            raise IOError("invalid parent " + name)
+    result = dm.gate_check(dst, c.get("review") or {})
+    if not result.get("pass"):
+        raise ValueError(result.get("missing"))
 
 
 def _complete_parent(d, p, c, dm, r):
     now = time.time()
     sw = p.setdefault("swarm", {})
+    try:
+        _mirror_proof(d, p, c, dm, r)
+    except Exception as exc:
+        p["gate_pass"] = False
+        p["reason"] = f"waiting for reassemble proof: {exc}"
+        dm.log(f"SWARM PROOF-ERR {p['id']}: {exc!r}")
+        d.jstatus(p)
+        return
     sw["closed"] = True
     p["state"] = DONE_STATE
     p["ended"] = r.get("ended") or now
@@ -845,7 +870,6 @@ def _complete_parent(d, p, c, dm, r):
                                         "self_score": p.get("self_score"), "self_loops": p.get("self_loops")})
     dm.log(f"SWARM COMPLETE {p['id']}: reassemble {r['id']} gate PASS (self-score {p.get('self_score')}/10, "
            f"{p.get('self_loops')} loops) -> ready-for-qa")
-    _mirror_proof(d, p, c, dm, r)
     try:
         dm.slack(c, f"[device-router] SWARM COMPLETE {p.get('title')}: reassemble gate passed - ready for Retard QA", p)
     except Exception:
@@ -870,7 +894,10 @@ def _fail_parent(d, p, c, dm, reason):
         if not ch or ch.get("state") in (DONE_STATE,) + FAIL_STATES:
             continue
         why = f"swarm parent {p['id']} needs-retard: {p['reason']}"[:400]
-        if ch.get("state") in ("queued", "running"):
+        if ch.get("state") == "publish-unknown":
+            ch["cancel_requested"] = why
+            d.jstatus(ch)
+        elif ch.get("state") in ("queued", "running"):
             try:
                 d.cancel_job(c, ch, "cancelled", why, notify=False)
             except Exception as e:  # pragma: no cover - defensive
@@ -882,6 +909,7 @@ def _fail_parent(d, p, c, dm, reason):
             ch["ended"] = now
             ch.setdefault("history", []).append({"t": now, "event": "cancelled", "reason": why})
             d.jstatus(ch)
+    d.save()
     try:
         dm.notify_thread(c, f"[device-router] SWARM FAILED {p.get('title', p['id'])}: {p['reason']}", p)
     except Exception:
@@ -946,6 +974,8 @@ def tick(d, c, dm=None):
             pdir = dm.SHARED / p["id"]
             pfile = pdir / "swarm.json"
             if not pfile.is_file():
+                if p.get("verified_plan_digest"):
+                    _reject(d, p, c, dm, "verified swarm.json disappeared")
                 continue
             p["swarm_checked"] = True
             try:

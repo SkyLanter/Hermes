@@ -427,7 +427,7 @@ def push_brief(name, dev, key, src, c=None, stage=None):
     return True if rc == 0 and out.strip() == "published" else None
 
 
-def fence_stage(name, dev, stage, key):
+def fence_stage(name, dev, stage, key, cancel_pending=False):
     # Only one same-directory rename can win. Keep the cancellation receipt
     # so losing the fence acknowledgement is itself recoverable.
     if not re.fullmatch(r"[0-9a-f]{32}\.tmp", stage or ""):
@@ -435,7 +435,10 @@ def fence_stage(name, dev, stage, key):
     inbox = REMOTE_INBOX if name == "scar" else "C:/AI/device-router/inbox"
     src = inbox + "/" + stage
     dst = inbox + "/" + key.replace("'", "''") + ".md"
-    ps = (f"$ErrorActionPreference='Stop'; "
+    # Use the same durable receipt if publication won but the worker has yet to pick it up.
+    pending = (f"if ([IO.File]::Exists('{dst}')) {{[IO.File]::Move('{dst}', '{src}.cancelled')}}; "
+               if cancel_pending else "")
+    ps = (f"$ErrorActionPreference='Stop'; {pending}"
           f"if ([IO.File]::Exists('{src}')) {{[IO.File]::Move('{src}', '{src}.cancelled')}}; "
           f"if ([IO.File]::Exists('{src}.cancelled') -and !(Test-Path -LiteralPath '{dst}')) {{'fenced'}}")
     rc, out, _ = run(SSH + [dev["ssh"], _ps_command(ps)], 10)
@@ -828,6 +831,8 @@ def pull_results(name, dev, key, dest, cap_mb=None, c=None, transport=None):
         if not good:
             summary["ok"] = False; summary["incomplete"].append(dname)
     for f in DELIVER_FILES:
+        if f == "swarm.json":
+            continue  # verified separately using the planner receipt
         rpath = ""; rsz = None; serr = False
         for cand in (f"{rbase}/{f}", f"{rbase}/work/{f}"):
             szf = tr.size(dev, cand, mto)
@@ -924,6 +929,7 @@ def kill_pid(dev, pid):
         rc, _, err = run(SSH + [dev.get("ssh", ""), f"taskkill /T /F /PID {pid}"], 30)
     if rc != 0 and "not found" not in (err or "").lower():
         log(f"KILL-FAIL pid={pid} dev={dev.get('ssh', 'nuc')} rc={rc} {err.strip()[:120]}")
+        return False
     return True
 
 
@@ -2538,7 +2544,7 @@ class D:
         if rep["ram"] >= float(dev.get("ram_gate_pct", 85)):
             return False, f"RAM {rep['ram']}% >= {dev.get('ram_gate_pct')}%"
         mj = dev.get("max_jobs")
-        running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
+        running = sum(1 for j in self.jobs.values() if j["state"] in ("running", "publish-unknown") and j.get("device") == name)
         if mj and running >= int(mj):
             return False, f"max_jobs {mj}"
         return True, "ok"
@@ -2557,15 +2563,15 @@ class D:
                   "ram": rep.get("ram") if rep else None,
                   "ram_gb": ((rep or {}).get("ram_gb") or (rep or {}).get("total_gb") or dev.get("ram_gb") or 16.0),
                   "disabled": bool(dev.get("disabled")),
-                  "running": sum(1 for x in self.jobs.values() if x.get("state") == "running" and x.get("device") == name),
+                  "running": sum(1 for x in self.jobs.values() if x.get("state") in ("running", "publish-unknown") and x.get("device") == name),
                   "pending_pct": 0.0, "last_launch": last}
             if scar_guard(c, name):
                 st.update({k: rep[k] for k in ("busy_app", "unreal_or_blender_running") if rep and k in rep})
             pend = 0.0
             for x in self.jobs.values():
-                if x.get("state") == "running" and x.get("device") == name:
+                if x.get("state") in ("running", "publish-unknown") and x.get("device") == name:
                     started = float(x.get("started") or 0)
-                    if started and now - started < settle:
+                    if x["state"] == "publish-unknown" or (started and now - started < settle):
                         pend += ram_cost_pct(x, c)
             st["pending_pct"] = pend
             states[name] = st
@@ -2612,6 +2618,8 @@ class D:
             log(f"PROVIDER-SPREAD-ERR {j.get('id')}: {e!r}")
             return None, {"hold": True, "reason": f"provider spread error: {e}",
                           "line": f"PROVIDER-SPREAD-ERR {j.get('id')}: {e!r}"}
+        for provider in res.get("unverified", []):
+            log(f"OWNER QUESTION: verify {provider} resolves to {ps.MODEL} before assignment")
         if res.get("line"):
             log(res["line"])
         if res.get("hold") or not res.get("assignments"):
@@ -2652,8 +2660,14 @@ class D:
         return True
 
     # ---- launch / collect ---------------------------------------------------------------------------------
+    def swarm_cancel_reason(self, j):
+        parent = self.jobs.get(j.get("swarm_parent"), {})
+        if (parent.get("swarm") or {}).get("closed"):
+            return "swarm parent closed"
+        return j.get("cancel_requested")
+
     def launch(self, c, j, name, route_res=None):
-        if j.get("state") == "publish-unknown":
+        if j.get("state") == "publish-unknown" or self.swarm_cancel_reason(j):
             return False
         if route_res is None:
             route_res = j.pop("_route_res", None)
@@ -2699,7 +2713,12 @@ class D:
         new_key = f"{j['id']}__a{attempt_total}"
         # B7d: swarm sub-jobs get a provider pin from provider_spread.choose() before the brief is pushed.
         pin = None
-        if j.get("swarm_parent") and c.get("provider_pin_enabled", True):
+        if j.get("swarm_parent"):
+            if not c.get("provider_pin_enabled", True):
+                j["hold_reason"] = "swarm requires verified provider pins"
+                log(f"OWNER QUESTION: {j['hold_reason']} for {j['id']}")
+                self.jstatus(j)
+                return False
             pin, sp = self.spread_pick(c, j)
             if pin is None:
                 why = "provider spread hold: " + str(sp.get("reason") or "no provider available")
@@ -2771,6 +2790,14 @@ class D:
             self.reports.pop(name, None)
             return False
         return self.commit_launch(c, j, name, new_key, route_res, pin)
+
+    def cancel_publication(self, j, reason):
+        j.pop("publication", None)
+        j.pop("pending_provider_pin", None)
+        j.update(state="cancelled", reason=reason, ended=time.time())
+        j.setdefault("history", []).append(dict(t=j["ended"], event="cancelled", reason=reason))
+        self.save()
+        self.jstatus(j)
 
     def release_publication(self, j):
         previous = j.pop("publication")["previous"]
@@ -2888,18 +2915,32 @@ class D:
             if j["state"] == "publish-unknown":
                 rep = self.reports.get(j["device"]) or {}
                 key = j["key"]
+                cancel = self.swarm_cancel_reason(j)
+                if cancel and key in rep.get("jobs", {}):
+                    status = rep["jobs"][key]
+                    if status.get("state") == "running":
+                        dev = c["devices"][j["device"]]
+                        if not status.get("pid") or not kill_pid(dev, status["pid"]):
+                            continue
+                    elif status.get("state") not in ("done", "failed", "cancelled", "lost"):
+                        continue
+                    self.cancel_publication(j, cancel)
+                    continue
                 # Absence can mean pickup between the inbox and state snapshots.
-                if key in rep.get("pending", []) or key in rep.get("jobs", {}):
+                if not cancel and (key in rep.get("pending", []) or key in rep.get("jobs", {})):
                     self.commit_launch(c, j, j["device"], key, pin=j.get("pending_provider_pin", None))
                 elif rep and j.get("publication"):
                     name = j["device"]
                     dev = c["devices"][name]
-                    if fence_stage(name, dev, j["publication"]["stage"], key):
+                    if fence_stage(name, dev, j["publication"]["stage"], key, cancel_pending=bool(cancel)):
                         fresh = report(name, dev)
                         if (fresh and isinstance(fresh.get("jobs"), dict)
                                 and isinstance(fresh.get("pending"), list)
                                 and key not in fresh["jobs"] and key not in fresh["pending"]):
-                            self.release_publication(j)
+                            if cancel:
+                                self.cancel_publication(j, cancel)
+                            else:
+                                self.release_publication(j)
                 continue
             if j["state"] != "running":
                 continue
@@ -2998,7 +3039,10 @@ class D:
             if scar_guard(c, name) and (busy_reason(rep) or (j.get("swarm_role") and
                     scar_busy(c, dev, rep) is not False)):
                 continue
-            deliv = pull_results(name, dev, j["key"], dest, c=c)
+            remote_plan = js.get("outcome") == "swarm-planned" and not dev.get("local")
+            # A planner hands off only the plan and its digest. Generic result copying
+            # would expose the jobs-local copy before verification.
+            deliv = None if remote_plan else pull_results(name, dev, j["key"], dest, c=c)
             out = (dest / "output.txt").read_text(encoding="utf-8", errors="replace").strip() if (dest / "output.txt").exists() else ""
             if PAUSED.exists():
                 self.pause_job(c, j, f"hustle paused; worker state={st} exit={js.get('exit')}")
@@ -3015,12 +3059,24 @@ class D:
                 si = swarm_io_mod()
             except Exception:
                 si = None
-            planned = False
-            if si and c.get("swarm_enabled", True) and not j.get("swarm_role") and not j.get("swarm_checked"):
+            if remote_plan:
                 try:
-                    planned = si.has_shared_plan(SHARED, j["id"]) or js.get("outcome") == "swarm-planned"
-                except Exception:
-                    planned = js.get("outcome") == "swarm-planned"
+                    if scar_guard(c, name) and scar_busy(c, dev, rep) is not False:
+                        continue
+                    if not si.pull_plan(dest / "swarm.json", dev, RealTransport(), js.get("plan_digest"),
+                                        lambda n: transfer_timeout(n, c)):
+                        log(f"HOLD {j['key']}: waiting for verified swarm.json")
+                        continue
+                except Exception as exc:
+                    log(f"HOLD {j['key']}: swarm.json transfer failed {exc!r}")
+                    continue
+                j["verified_plan_digest"] = js["plan_digest"]
+            planned = (si and c.get("swarm_enabled", True) and not j.get("swarm_role")
+                       and not j.get("swarm_checked") and (remote_plan or
+                       (dev.get("local") and si.has_shared_plan(SHARED, j["id"]))))
+            if not si and j.get("swarm_role") == "subjob":
+                log(f"HOLD {j['key']}: output verification unavailable")
+                continue
             if si and j.get("swarm_role") == "subjob" and st == "done":
                 # B7y item 2: one absolute shared output folder per child; a child passes only when EVERY declared
                 # output exists there (collected from its device's work dir / delivered job folder).
@@ -3029,7 +3085,8 @@ class D:
                         continue
                     pr = si.pull_child_outputs(SHARED, j, dev, RealTransport(), _local_manifest,
                                                lambda n: transfer_timeout(n, c),
-                                               retries=int(c.get("transfer_retries", TRANSFER_RETRIES)), log=log)
+                                               retries=int(c.get("transfer_retries", TRANSFER_RETRIES)), log=log,
+                                               receipt=js.get("output_receipt"))
                     if not pr["ok"]:
                         why = f"result delivery incomplete: swarm outputs from {name}: {pr['why']}"
                         log(f"DELIVERY-INCOMPLETE {j['id']} on {name} key={j['key']} ({why}) - requeue class=infra")
@@ -3037,7 +3094,8 @@ class D:
                                              "key": j["key"], "incomplete": ["swarm outputs"]})
                         self.requeue(c, j, why, cls="infra")
                         continue
-                oinfo = si.collect_child_outputs(SHARED, JOBS_LOCAL, j)
+                oinfo = si.collect_child_outputs(SHARED, JOBS_LOCAL if dev.get("local") else None, j,
+                                                 js.get("output_receipt"))
                 # An output the worker could not deliver from this attempt never passes on an older attempt's copy.
                 oinfo["missing"] += [o for o in (js.get("swarm_outputs_missing") or []) if o not in oinfo["missing"]]
                 j["swarm_outputs"] = oinfo
@@ -3206,6 +3264,15 @@ class D:
             if not c.get("swarm_enabled", True) or j.get("swarm_role") or j.get("swarm_checked"):
                 continue
             d = SHARED / j["id"]
+            if j.get("verified_plan_digest"):
+                try:
+                    valid = swarm_io_mod().fingerprint(d / "swarm.json") == j["verified_plan_digest"]
+                except OSError:
+                    valid = False
+                if not valid:
+                    j["state"] = "running"  # repeat verified transfer from the same attempt
+                    self.jstatus(j)
+                    continue
             if not (d / "swarm.json").is_file():
                 continue
             j["state"] = "queued"
@@ -3309,7 +3376,7 @@ class D:
         launched = []
         max_b = c.get("max_builds"); max_b = 2 if max_b is None else int(max_b)
         max_g = c.get("max_builds_per_game"); max_g = 1 if max_g is None else int(max_g)
-        running = [x for x in self.jobs.values() if x.get("state") == "running"]
+        running = [x for x in self.jobs.values() if x.get("state") in ("running", "publish-unknown")]
         now = time.time()
         h = provider_health(c, now) if c.get("provider_health_enabled", True) else None
         if h is not None and h.get("unknown") and not h.get("all_limited"):
@@ -3357,6 +3424,8 @@ class D:
                 running.append(j)
             else:
                 j.pop("_route_res", None)
+                if j["state"] == "publish-unknown":
+                    running.append(j)
         return launched
 
     # B7 swarm hook -----------------------------------------------------------------------------------------

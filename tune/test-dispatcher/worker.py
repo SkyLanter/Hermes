@@ -18,6 +18,8 @@ changed files in its job folder / work tree). A wedged or silent job stops refre
 dispatcher's stall reaper can tell a slow-but-working job from a stuck one without ever killing a
 healthy job. The report includes last_activity for the reaper.
 """
+import hashlib
+import tempfile
 import ctypes, json, os, re, subprocess, sys, time, shutil, sqlite3, threading
 from pathlib import Path
 try:
@@ -202,29 +204,17 @@ def _swarm_bundle(d: Path, branch: str, target: Path) -> bool:
     return False
 
 
-def _swarm_copy(src: Path, target: Path, since: float) -> int:
-    """[B7y] Copy src (file or folder) to target file by file; returns the number of files copied. This attempt's work
-    copy replaces an earlier attempt's output. A target the child wrote itself during this attempt (after since) and
-    that is newer than its work copy is kept."""
-    if src.is_file():
-        pairs = [(src, target)]
-    else:
-        pairs = []
-        for root, dirs, files in os.walk(src):
-            dirs[:] = [x for x in dirs if x not in ("node_modules", ".git")]
-            pairs += [(Path(root) / f, target / os.path.relpath(Path(root) / f, src)) for f in files]
-    n = 0
-    for a, b in pairs:
-        if b.is_file():
-            x, y = a.stat(), b.stat()
-            if x.st_size == y.st_size and a.read_bytes() == b.read_bytes():
-                continue
-            if y.st_mtime > since and y.st_mtime > x.st_mtime:
-                continue
-        b.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(a, b)
-        n += 1
-    return n
+def _fingerprint(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return [path.stat().st_size, digest.hexdigest()]
+
+
+def _inventory(root):
+    return {f.relative_to(root).as_posix(): _fingerprint(f)
+            for f in root.rglob("*") if f.is_file()}
 
 
 def collect_swarm_outputs(d: Path, meta=None):
@@ -240,51 +230,51 @@ def collect_swarm_outputs(d: Path, meta=None):
     outs = [o.strip() for o in (meta.get("outputs") or []) if isinstance(o, str) and o.strip()]
     if not out_dir or not outs:
         return None
-    try:
-        since = (d / SWARM_CHILD_META).stat().st_mtime  # the sidecar arrives just before the attempt starts
-    except OSError:
-        since = 0.0
     od = Path(out_dir)
-    found, missing, copied = [], [], []
-    for o in outs:
-        branch = _swarm_branch(o)
-        rel = _swarm_rel(o if branch is None else branch)
-        if not rel:
-            missing.append(o)
-            continue
-        if branch is not None:
-            rel = f"_branches/{rel}.bundle"
-        target = od / rel
-        n = 0
-        try:
+    od.parent.mkdir(parents=True, exist_ok=True)
+    found, missing = [], []
+    with tempfile.TemporaryDirectory(dir=od.parent) as tmp:
+        stage = Path(tmp) / "out"
+        stage.mkdir()
+        for o in outs:
+            branch = _swarm_branch(o)
+            rel = _swarm_rel(o if branch is None else branch)
+            if not rel:
+                missing.append(o)
+                continue
+            if branch is not None:
+                rel = f"_branches/{rel}.bundle"
+            target = stage / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
             src = next((x for x in (d / "work" / rel, d / rel) if x.exists()), None)
-            if src is not None:
-                n = _swarm_copy(src, target, since)
+            if src and src.is_dir():
+                ignore = shutil.ignore_patterns(".git", "node_modules")
+                shutil.copytree(src, target, ignore=ignore)
+                expected = {f.relative_to(src).as_posix(): _fingerprint(f)
+                            for f in src.rglob("*") if f.is_file() and
+                            not {".git", "node_modules"}.intersection(f.relative_to(src).parts)}
+                if _inventory(target) != expected:
+                    raise IOError("directory copy mismatch")
+            elif src:
+                shutil.copy2(src, target)
+                if _fingerprint(src) != _fingerprint(target):
+                    raise IOError("file copy mismatch")
             elif branch is not None:
-                n = int(_swarm_bundle(d, branch, target))
-        except Exception as e:
-            # A half-copied output must not count as delivered: drop it here so the child is not passed.
-            log(f"OUTPUTS-COPY-ERR {d.name} {o}: {e!r}")
-            missing.append(o)
-            try:
-                shutil.rmtree(target) if target.is_dir() else target.unlink(missing_ok=True)
-            except OSError:
-                pass
-            continue
-        if _swarm_out_exists(target):
-            found.append(o)
-            if n:
-                copied.append(o)
-        else:
-            missing.append(o)
-    rec = {"schema": "hermes-swarm-outputs/1", "at": time.time(), "job_key": d.name,
+                _swarm_bundle(d, branch, target)
+            (found if _swarm_out_exists(target) else missing).append(o)
+        inventory = _inventory(stage)
+        if od.exists():
+            shutil.rmtree(od)
+        os.replace(stage, od)
+    copied = list(found)
+    rec = {"schema": "hermes-swarm-outputs/1", "at": time.time(), "job_key": d.name, "files": inventory,
            "child_id": meta.get("child_id"), "out_dir": out_dir, "outputs": outs,
            "copied": copied, "found": found, "missing": missing}
     try:
         save_json(d / "outputs_collected.json", rec)
     except Exception as e:
         log(f"OUTPUTS-REC-ERR {d.name}: {e!r}")
-    log(f"OUTPUTS {d.name}: collected {len(copied)} copied, {len(found) - len(copied)} already there, "
+    log(f"OUTPUTS {d.name}: published {len(copied)}, "
         f"{len(missing)} missing -> {out_dir}")
     return rec
 
@@ -295,6 +285,7 @@ def finish_swarm_io(key: str, s: dict) -> None:
     try:
         pub = publish_swarm_plan(key, JOBS / key)
         if pub:
+            s["plan_digest"] = _fingerprint(Path(pub["src"]))
             s["swarm_plan_copied"] = pub["dst"]
             s["outcome"] = "swarm-planned"
             log(f"SWARM-PLANNED {key}: plan {pub['src']} -> {pub['dst']}")
@@ -303,11 +294,17 @@ def finish_swarm_io(key: str, s: dict) -> None:
     try:
         rec = collect_swarm_outputs(JOBS / key)
         if rec is not None:
+            # Reports include historical jobs. Keep full manifests in the attempt folder.
+            files = rec["files"]
+            encoded = json.dumps(files, sort_keys=True, separators=(",", ":")).encode("ascii")
+            s["output_receipt"] = {"key": key, "count": len(files), "bytes": sum(v[0] for v in files.values()),
+                                   "sha256": hashlib.sha256(encoded).hexdigest()}
             if rec.get("missing"):
                 s["swarm_outputs_missing"] = list(rec["missing"])
             else:
                 s.pop("swarm_outputs_missing", None)
     except Exception as e:
+        s["output_receipt"] = {"key": key, "error": True}
         log(f"OUTPUTS-ERR {key}: {e!r}")
 
 
@@ -552,6 +549,9 @@ def report() -> dict:
         # [B7y] planner handoff / child output collection results for the dispatcher's collect()
         if s.get("outcome"):
             jobs[f.stem]["outcome"] = s.get("outcome")
+        for field in ("plan_digest", "output_receipt"):
+            if field in s:
+                jobs[f.stem][field] = s[field]
         if s.get("swarm_plan_copied"):
             jobs[f.stem]["swarm_plan_copied"] = s.get("swarm_plan_copied")
         if "swarm_outputs_missing" in s:

@@ -838,6 +838,12 @@ verify each package inventory matches its before snapshot, move folders that are
 gateway does not come back, use `hermes --profile default gateway start`, then the launcher
 `C:\hermes\gateway-service\Hermes_Gateway.cmd`.
 
+### Verify provider revisions before dispatcher startup
+
+Keep PAUSED in place. For each configured provider in `provider_spread.ENDPOINTS`, confirm the deployed URL and CLI slug match the mapping. Use a models-list lookup or a tiny pinned call and inspect authoritative resolved revision metadata. An alias echo or model self-report is insufficient. Only accept DeepSeek V4.1 Flash 1214. Leave ambiguous providers out and raise an owner question. Never use Nebius.
+
+Write operator-controlled `provider-verification.json` beside the deployed `provider_spread.py`. Key each record by `openkodo`, `opencode_go` or `goat`. Record `endpoint`, `cli_provider`, `cli_model`, `resolved_model` (exactly `deepseek-v4.1-flash-1214`), `verified_at` (UTC Unix seconds) and `method` (`models-list` or `pinned-call`). Do not include credentials or copy test fixtures. Invalidate records before endpoint or alias changes and repeat verification at each merge. Confirm missing records hold assignments before unpausing.
+
 ## 7. Start order and gate_since cutover (with PAUSED still in place)
 
 Prerequisites: section 5 installed (`$newDispHash`), section 6 reconciled (`$reconciledCfgHash`), section 12 worker
@@ -1823,7 +1829,7 @@ before the NUC start in section 7; stage both laptops in 12.1c then run 12.2 on 
 
 ```powershell
 $srcW = 'C:\AI\shared\hermes-tuning\repo\tune\proposed-live\worker-reconciled.py'
-$wantW = '5d00aec718c154ce994aba3c91aa99efe67eeaaff54c95d9348d3f42ebcb121a'   # section 16 source hash
+$wantW = '5e18ea7a13230e69c4f11022ee47e3d620514f58bb2eb449cba3419734931d19'   # section 16 source hash
 $gotW = (Get-FileHash $srcW -Algorithm SHA256).Hash.ToLower()
 if ($gotW -ne $wantW) { throw "worker-reconciled.py source hash mismatch: $gotW" }
 $t = [System.IO.File]::ReadAllText($srcW, [System.Text.Encoding]::UTF8)
@@ -2255,14 +2261,14 @@ Step 0 file over the live path). Never merge forward after a failed step without
 
 **Final-integration hashes populated by the operator (Retard, 2026-12-17) for the integrated tree; the merge source is repo tune fast-forwarded to this integrated commit. Re-verify with `test_source_hash_lines_match_all_files` and `test_merge_plan_source_hashes_match_files` before merging (section 2 row 1); any later code change requires refreshing these lines.**
 
-- `C:\AI\shared\hermes-tuning\repo\tune\test-dispatcher\dispatcher.py` = `f36537f42cbe7b0de2a16cf8d49c628c3f98e1ec3d4de9c047aba121c06fca85`
+- `C:\AI\shared\hermes-tuning\repo\tune\test-dispatcher\dispatcher.py` = `451dde541e105beec41bebbfa7926054dfceed3cbcf1b5b375470c9ece447465`
 - `tune\proposed-live\laptop-profile\setup-laptop-slave-profile.ps1` = `6efb7a3c7f36567b69f45dc1d20fbc80089cf7528134f6fc43399186c2729d7e`
 - `tune\test-dispatcher\config.json` = `534cfce211ae6c5f77cd26c320be7df574fe65761edbe7524129d087a3d40b31` (test config, NOT copied live)
 - `tune\proposed-live\build-live-dispatcher.ps1` = `ea068e693bb17a7e66eaa8e5d1e7a1f54d5d192067f99feb2630c4db4ef9d90c`
 - `tune\templates\examples\game-build-example.md` = `9f75c853ee999612a7ed573c311f86e8ce410ca37700a4cb476d7403c5798b9f`
-- `tune\proposed-live\worker-reconciled.py` = `5d00aec718c154ce994aba3c91aa99efe67eeaaff54c95d9348d3f42ebcb121a` (body sha256 `e9980567cba32b043b25b36bf8262a5faa83dc126c8c1079acead8d8fe0ef219`)
+- `tune\proposed-live\worker-reconciled.py` = `5e18ea7a13230e69c4f11022ee47e3d620514f58bb2eb449cba3419734931d19` (body sha256 `e9980567cba32b043b25b36bf8262a5faa83dc126c8c1079acead8d8fe0ef219`)
 - `repo-B\tune\tools-b\jobtypes.py` = `1b08d251fd7cd27089ea44c9d819fa93a7cecdd950c8db2cd88dcbf8df64fe85` (live `C:\AI\device-router\tools\jobtypes.py`, section 12.1b)
 - `repo-B\tune\config-b\job-types.json` = `6c8623395461f922d0fb3ecfe14e90babf2693c1fd524e6fb799b2c3c6e5c2d9` (live `C:\AI\device-router\tools\job-types.json`, section 12.1b)
-- `tune\test-dispatcher\swarm.py` = `4e64b1d3372d4dd560f1a0039ce73eb1abbf143ce3aa2bbce749fec1e4d39c3e`
-- `tune\test-dispatcher\swarm_io.py` = `a423b9ed1911888f81b560b9043acd5d1121cbc591a1a1d942ba803705b3f713`
-- `tune\test-dispatcher\provider_spread.py` = `9953d7317dad4ac943d9b2f0a77b93e7b1d24c77b759bcc5bb6da93da2d2a603`
+- `tune\test-dispatcher\swarm.py` = `3747f3a9142590c6e3750539d27eb09d1dac9f0c85c91fa095a85ac73dfc4a57`
+- `tune\test-dispatcher\swarm_io.py` = `7e607df0fdbc20748c4f28a80dfc5334b25acf52c8b8743cf7d834e92b108d1a`
+- `tune\test-dispatcher\provider_spread.py` = `b5f6835b98afac6ee05e3006c127d996354a5873ce0f338e40916085542a46e4`

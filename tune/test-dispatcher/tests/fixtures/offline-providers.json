@@ -1,0 +1,26 @@
+{
+  "openkodo": {
+    "cli_provider": "openkodo",
+    "cli_model": "deepseek-v4.1-flash-1214",
+    "method": "models-list",
+    "verified_at": 1,
+    "resolved_model": "deepseek-v4.1-flash-1214",
+    "endpoint": "https://api.openkodo.ai/v1"
+  },
+  "opencode_go": {
+    "cli_provider": "opencode-go",
+    "cli_model": "deepseek-v4.1-flash",
+    "method": "models-list",
+    "verified_at": 1,
+    "resolved_model": "deepseek-v4.1-flash-1214",
+    "endpoint": "https://opencode.ai/inference/go/openai/v1"
+  },
+  "goat": {
+    "cli_provider": "commandcode",
+    "cli_model": "deepseek/deepseek-v4.1-flash",
+    "method": "models-list",
+    "verified_at": 1,
+    "resolved_model": "deepseek-v4.1-flash-1214",
+    "endpoint": "https://api.commandcode.ai/provider/v1"
+  }
+}

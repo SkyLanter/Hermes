@@ -42,6 +42,8 @@ D.log = lambda m: LOGS.append(str(m))
 W.log = lambda m: LOGS.append(str(m))
 if os.name != "nt":
     W.ram_pct = lambda: 40.0  # worker.report() reads RAM through a Windows API
+import provider_spread as PS
+PS.VERIFICATION_FILE = Path(__file__).parent / "fixtures" / "offline-providers.json"
 TMPROOT = Path(tempfile.mkdtemp(prefix="b7ytest-"))
 GLOBALS = ("SHARED", "QUEUE", "DROPPED", "PAUSED", "JOBS_LOCAL", "BASE", "CFGF", "STATEF", "LOG")
 WGLOBALS = ("SHARED", "JOBS", "BASE", "INBOX", "STATE", "CFG", "LOG")
@@ -56,7 +58,7 @@ def make_cfg(devices=None, **over):
     c["primary"] = "nuc"
     c["difficulty_map"] = over.pop("difficulty_map", {"hard": ["nuc"], "easy": ["nuc"]})
     c["overflow_order"] = over.pop("overflow_order", {"hard": ["nuc"], "easy": ["nuc"]})
-    c["provider_pin_enabled"] = False
+    c["provider_pin_enabled"] = True
     c["provider_health_enabled"] = False
     c["settle_s"] = 20
     c["peak_hold_enabled"] = False
@@ -354,21 +356,20 @@ def test_worker_collects_declared_outputs_any_device():
         rec = W.collect_swarm_outputs(d)
         assert rec and rec["missing"] == [] and sorted(rec["copied"]) == ["branch:feat-a", "notes/", "src/part.py"], rec
         assert (out_dir / "_branches" / "feat-a.bundle").is_file(), "a declared branch is delivered as a bundle"
-        gone = W.collect_swarm_outputs(d, dict(meta, outputs=["branch:no-such-branch"]))
-        assert gone["missing"] == ["branch:no-such-branch"], gone
         assert (out_dir / "src" / "part.py").read_text(encoding="utf-8") == "print('a')\n"
         assert (out_dir / "notes" / "deep" / "extra.md").is_file()
         assert (d / "outputs_collected.json").is_file()
-        # idempotent: a second run copies nothing (bundles are rebuilt) and still finds everything
-        rec2 = W.collect_swarm_outputs(d)
-        assert rec2["copied"] == ["branch:feat-a"] and sorted(rec2["found"]) == ["branch:feat-a", "notes/", "src/part.py"], rec2
-        # a child that wrote straight into the absolute shared folder is accepted too
+        # Retry produces only one directory member, no file and no branch.
         d2 = W.JOBS / (cid + "__a2")
-        d2.mkdir(parents=True)
-        (out_dir / "direct.txt").write_text("hi\n", encoding="utf-8")
-        W.save_json(d2 / "swarm_child.json", dict(meta, outputs=["direct.txt"]))
-        rec3 = W.collect_swarm_outputs(d2)
-        assert rec3["found"] == ["direct.txt"] and rec3["missing"] == [], rec3
+        (d2 / "work" / "notes").mkdir(parents=True)
+        (d2 / "work" / "notes" / "index.md").write_text("new")
+        W.save_json(d2 / "swarm_child.json", meta)
+        rec2 = W.collect_swarm_outputs(d2)
+        assert rec2["missing"] == ["src/part.py", "branch:feat-a"]
+        assert not (out_dir / "_branches" / "feat-a.bundle").exists()
+        assert not (out_dir / "src" / "part.py").exists()
+        assert not (out_dir / "notes" / "deep" / "extra.md").exists()
+        assert (out_dir / "notes" / "index.md").read_text() == "new"
         # missing or unsafe declared output -> listed in missing (dispatcher will fail the child)
         d3 = W.JOBS / (cid + "__a3")
         d3.mkdir(parents=True)
@@ -540,7 +541,7 @@ def remote_env(name):
     """Env whose jobs can be launched for real on a simulated Scar with its own disk."""
     env = Env(name, devices=DEV2)
     scar = ScarDisk(env.tmp / "scar-disk")
-    saved = {k: getattr(D, k) for k in ("RealTransport", "push_swarm_child", "push_brief", "run")}
+    saved = {k: getattr(D, k) for k in ("RealTransport", "push_swarm_child", "push_brief", "push_pin", "run")}
 
     def push_child(name, dev, key, meta):
         (scar.inbox / (key + ".swarm.json")).write_text(json.dumps(meta), encoding="utf-8")
@@ -550,6 +551,7 @@ def remote_env(name):
         shutil.copyfile(src, scar.inbox / (key + ".md"))
         return True
 
+    D.push_pin = lambda *args: True
     D.RealTransport = lambda: scar
     D.run = lambda *args, **kwargs: (0, "clear", "")  # Simulated Scar process probe
     D.push_swarm_child = push_child
@@ -676,13 +678,13 @@ def test_later_attempt_on_same_device_replaces_older_output():
             (d / "work" / f).write_text("attempt 2", encoding="utf-8")
         W.save_json(d / "swarm_child.json", {"out_dir": str(out), "outputs": ["a.txt", "b.txt"], "child_id": cid})
         os.utime(d / "swarm_child.json", (2000, 2000))
-        # b.txt: the child wrote the final version straight into the shared folder after its work copy
+        # b.txt: even a newer shared file cannot override the keyed attempt
         (out / "b.txt").write_text("final", encoding="utf-8")
         os.utime(d / "work" / "b.txt", (3000, 3000))
         rec = W.collect_swarm_outputs(d)
-        assert rec["missing"] == [] and rec["copied"] == ["a.txt"], rec
+        assert rec["missing"] == [] and rec["copied"] == ["a.txt", "b.txt"], rec
         assert (out / "a.txt").read_text(encoding="utf-8") == "attempt 2"
-        assert (out / "b.txt").read_text(encoding="utf-8") == "final"
+        assert (out / "b.txt").read_text(encoding="utf-8") == "attempt 2"
     finally:
         we.close()
 
@@ -959,6 +961,60 @@ def test_relaunch_attempt_collects_into_same_child_shared_folder():
         # the sidecar the dispatcher pushes for that attempt names the child id (not the attempt key)
         meta = SIO.child_meta(j, shared)
         assert meta["child_id"] == cid and meta["out_dir"] == info["out_dir"], meta
+
+
+def test_remote_plan_requires_verified_transfer():
+    env, scar, close = remote_env("isolated-plan")
+    try:
+        pid = "20261217-140100-planner"
+        key = pid + "__a1"
+        parent = add_parent(env, pid, None)
+        parent.update(state="running", device="scar", key=key, started=time.time())
+        local = scar.jobs / key
+        local.mkdir()
+        write_done(pid, root=local)
+        data = json.dumps(plan(pid, [sub("a", ["a.py"]), sub("b", ["b.py"])]))
+        (local / "swarm.json").write_text(data)
+        status = dict(state="done", exit=0, last_activity=time.time())
+        from unittest.mock import patch
+        with patch.multiple(W, JOBS=scar.jobs, SHARED=scar.shared):
+            W.finish_swarm_io(key, status)
+        env.d.reports["scar"] = report(jobs={key: status})
+        remote = scar.shared / pid / "swarm.json"
+        dest = D.SHARED / pid / "swarm.json"
+        remote.write_text("x" * len(data))
+        env.d.collect(env.c)
+        assert parent["state"] == "running" and not dest.exists()
+        remote.write_text(data)
+        env.d.collect(env.c)
+        assert parent["state"] == "needs-review" and dest.read_text() == data
+        dest.write_text("stale")
+        env.d.review(env.c)
+        assert parent["state"] == "running"
+        env.d.collect(env.c)
+        env.d.review(env.c)
+        S.tick(env.d, env.c, D)
+        assert parent["state"] == "swarming"
+    finally:
+        close()
+
+
+def test_empty_remote_retry_cannot_reuse_old_outputs():
+    env, scar, close = remote_env("remote-empty")
+    try:
+        pid = "20261217-140101-empty"
+        add_parent(env, pid, plan(pid, [sub("a", ["a.py"]), sub("b", ["b.py"])]))
+        S.tick(env.d, env.c, D)
+        cid = pid + "__s1"
+        od = SIO.child_out_dir(D.SHARED, pid, cid)
+        od.mkdir(parents=True, exist_ok=True)
+        (od / "a.py").write_text("prior attempt")
+        env.d.jobs[cid]["attempt"] = 1
+        child = scar_round(env, scar, cid, {})
+        assert child["swarm_outputs"]["missing"] == ["a.py"]
+        assert not (od / "a.py").exists()
+    finally:
+        close()
 
 
 def main():

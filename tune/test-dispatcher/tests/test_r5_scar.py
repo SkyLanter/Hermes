@@ -29,6 +29,59 @@ class Scar(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+    def test_unknown_reserves_capacity(self):
+        for name, gate in (("nuc", 80), ("scar", 85), ("acer", 85)):
+            self.cfg["devices"] = {name: dict(ram_gate_pct=gate)}
+            job = dict(state="publish-unknown", device=name, difficulty="easy", started=1)
+            self.router.jobs = {"a": job}
+            cost = d.ram_cost_pct(job, self.cfg)
+            self.router.reports[name] = dict(worker_alive=True, busy_app=False, ram=gate-cost-0.1, ram_gb=64)
+            st = self.router.device_states(self.cfg, now=500)[name]
+            self.assertEqual((st["running"], st["pending_pct"]), (1, cost))
+            self.assertTrue(d.device_check(self.cfg, job, name, dict(st, pending_pct=0), 500)[0])
+            self.assertFalse(d.device_check(self.cfg, job, name, st, 500)[0])
+            self.cfg["devices"][name]["max_jobs"] = 1
+            self.assertIn("max_jobs", d.device_check(self.cfg, job, name, dict(st, ram=10), 500)[1])
+
+    def test_cancel_unknown_after_restart(self):
+        import swarm
+        key = "child__a1"
+        for positive in (True, False):
+            parent = dict(id="parent", state="swarming", swarm=dict(children=["child", "sibling"]))
+            child = dict(id="child", state="publish-unknown", swarm_parent="parent", device="scar",
+                         key=key, publication=dict(previous=dict(state="queued"), stage="a"*32+".tmp"))
+            with patch.multiple(d, STATEF=self.root / "saved", cfg=lambda: self.cfg, notify_thread=Mock(),
+                                kill_pid=Mock(return_value=True), fence_stage=Mock(return_value=True),
+                                report=Mock(return_value=dict(pending=[], jobs={}))):
+                router = d.D()
+                router.jstatus = Mock()
+                router.jobs = dict(parent=parent, child=child, sibling=dict(state="failed"))
+                swarm.tick(router, self.cfg, d)
+                restarted = d.D()
+                restarted.jstatus = Mock()
+                held = restarted.jobs["child"]
+                self.assertTrue(held["cancel_requested"])
+                restarted.reports["scar"] = dict(pending=[], jobs={key: dict(state="running", pid=3)} if positive else {})
+                restarted.collect(self.cfg)
+                self.assertEqual(held["state"], "cancelled")
+                self.assertEqual(d.kill_pid.called, positive)
+                self.assertFalse(restarted.launch(self.cfg, held, "scar"))
+
+    def test_cancel_pending_retries_lost_fence_ack(self):
+        key = "child__a1"
+        child = dict(id="child", state="publish-unknown", device="scar", key=key,
+                     swarm_parent="parent", publication=dict(stage="a"*32+".tmp"))
+        self.router.jobs = dict(child=child, parent=dict(state="needs-retard", swarm=dict(closed=True)))
+        self.router.reports["scar"]["pending"] = [key]
+        with patch.object(d, "run", side_effect=[(1, "", ""), (0, "fenced", "")]) as run, \
+                patch.object(d, "report", return_value=dict(pending=[], jobs={})):
+            self.router.collect(self.cfg)
+            self.assertEqual(child["state"], "publish-unknown")
+            self.router.reports["scar"]["pending"] = []
+            self.router.collect(self.cfg)
+            self.assertEqual(child["state"], "cancelled")
+            self.assertEqual(run.call_count, 2)
+
     def test_minimum(self):
         self.cfg["scar_guard_processes"] = ["bLeNDer.EXE", "Other.eXe"]
         self.assertEqual(d.validate_scar_guard(self.cfg), (*w.SCAR_MINIMUM, "Other"))

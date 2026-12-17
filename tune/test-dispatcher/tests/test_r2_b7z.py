@@ -16,7 +16,6 @@ import traceback
 from pathlib import Path
 from urllib.parse import urlparse
 
-import yaml
 
 HERE = Path(__file__).resolve().parent
 DISP_DIR = HERE.parent
@@ -24,6 +23,7 @@ REPO = HERE.parents[2]
 sys.path.insert(0, str(DISP_DIR))
 import dispatcher as D  # noqa: E402
 import provider_spread as PS  # noqa: E402
+PS.VERIFICATION_FILE = Path(__file__).parent / "fixtures" / "offline-providers.json"
 import worker as W  # noqa: E402
 
 LOGS = []
@@ -355,6 +355,7 @@ def test_split_unchanged_1_of_10():
 
 # ---- 5. router config / live-router merge gate -------------------------------------------------------------
 def load_router(path):
+    import yaml
     return yaml.safe_load(Path(path).read_text(encoding="utf-8"))
 
 

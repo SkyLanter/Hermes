@@ -15,6 +15,7 @@ HERE = Path(__file__).resolve().parent
 DISP_DIR = HERE.parent
 sys.path.insert(0, str(DISP_DIR))
 import provider_spread as PS  # noqa: E402
+PS.VERIFICATION_FILE = Path(__file__).parent / "fixtures" / "offline-providers.json"
 
 MODEL = "deepseek-v4.1-flash-1214"
 OK_ALL = {"providers": {"openkodo": {"state": "ok"}, "opencode": {"state": "ok"},
@@ -401,7 +402,24 @@ def test_b7z_failover_api():
     check("b7z failover refuses nebius", refused)
 
 
+def test_revision_evidence():
+    import tempfile
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as tmp:
+        evidence = Path(tmp) / "records.json"
+        records = json.loads(PS.VERIFICATION_FILE.read_text())
+        with patch.object(PS, "VERIFICATION_FILE", evidence), patch.object(PS.logger, "warning") as warn:
+            assert PS.choose(["job"])["hold"] and warn.called
+            records[PS.GOAT]["resolved_model"] = "unversioned"
+            records[PS.OPENCODE_GO].pop("verified_at")
+            evidence.write_text(json.dumps(records))
+            result = PS.choose(["a", "b", "c"])
+            assert result["providers_used"] == [PS.OPENKODO]
+            assert PS.failover(PS.OPENKODO, "429 rate limit")["hold"]
+
+
 TESTS = [
+    test_revision_evidence,
     test_1_concurrent,
     test_2_concurrent,
     test_3_concurrent_all_three_used,

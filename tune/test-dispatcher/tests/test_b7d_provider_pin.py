@@ -18,6 +18,7 @@ DISP_DIR = HERE.parent
 sys.path.insert(0, str(DISP_DIR))
 import dispatcher as D  # noqa: E402
 import provider_spread as PS  # noqa: E402
+PS.VERIFICATION_FILE = Path(__file__).parent / "fixtures" / "offline-providers.json"
 import worker as W  # noqa: E402
 
 LOGS = []
@@ -345,7 +346,7 @@ def test_all_limited_holds_without_launch():
         env.close()
 
 
-def test_non_swarm_job_and_disabled_flag_are_not_pinned():
+def test_plain_job_unpinned_and_disabled_swarm_held():
     env = Env("d5")
     try:
         c = env.c
@@ -355,7 +356,8 @@ def test_non_swarm_job_and_disabled_flag_are_not_pinned():
         assert any("PROVIDER-SPREAD" not in x for x in ["tick"])
         c2 = dict(c, provider_pin_enabled=False)
         k = add_child(env, "par__s2")
-        assert env.d.launch(c2, k, "nuc") is True
+        assert env.d.launch(c2, k, "nuc") is False
+        assert "verified" in k["hold_reason"]
         assert "provider_pin" not in k and pin_files(env) == []
     finally:
         env.close()
@@ -383,7 +385,7 @@ TESTS = [
     test_pin_pushed_before_brief,
     test_limited_openkodo_moves_slots_to_fallbacks,
     test_all_limited_holds_without_launch,
-    test_non_swarm_job_and_disabled_flag_are_not_pinned,
+    test_plain_job_unpinned_and_disabled_swarm_held,
     test_reassemble_job_pinned_and_spread_disabled_path,
 ]
 

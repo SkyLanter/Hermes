@@ -582,6 +582,36 @@ def test_depends_on_ordering_and_brief_file():
         env.close()
 
 
+def test_reassemble_game_build_cap():
+    env = Env("reassemble-game")
+    try:
+        pid = "20261217-090401-game"
+        reassemble = dict(brief="Combine parts", checks=["check"], kind="game-build", difficulty="hard")
+        p = add_parent(env, pid, plan(pid, [sub("a", ["a.py"]), sub("b", ["b.py"])], reassemble))
+        p["game"] = "same-game"
+        S.tick(env.d, env.c, D)
+        for cid in p["swarm"]["children"]:
+            pass_gate(env.d, env.c, cid)
+        S.tick(env.d, env.c, D)
+        rid = p["swarm"]["reassemble_id"]
+        r = env.d.jobs[rid]
+        assert r["game"] == p["game"] and D.is_build_job(r)
+        other = dict(id="other", state="publish-unknown", game=p["game"], is_build=True, device="scar")
+        env.d.jobs["other"] = other
+        env.d.schedule(env.c)
+        assert r["state"] == "queued" and "same-game" in r["build_wait_note"]
+        other["game"] = "different"
+        env.c["max_builds"] = 1
+        env.d.schedule(env.c)
+        assert "max_builds" in r["build_wait_note"]
+        other["state"] = "cancelled"
+        pass_gate(env.d, env.c, rid, kind="game-build")
+        S.tick(env.d, env.c, D)
+        assert p["state"] == "ready-for-qa" and D.gate_check(D.SHARED / pid)["pass"]
+    finally:
+        env.close()
+
+
 def test_reassemble_only_after_all_children_pass_and_parent_completes_on_reassemble_gate():
     env = Env("t_reassemble", devices=DEV1, difficulty_map={"hard": ["nuc"], "easy": ["nuc"]},
               overflow_order={"hard": ["nuc"], "easy": ["nuc"]})
@@ -624,6 +654,27 @@ def test_reassemble_only_after_all_children_pass_and_parent_completes_on_reassem
         assert p["state"] == "swarming", p["state"]
         # only the reassemble gate pass completes the parent, copying its gate fields
         pass_gate(env.d, env.c, rid, kind="coding", score=9.5, loops=5)
+        proof = D.SHARED / rid / "done.json"
+        original = proof.read_bytes()
+        proof.unlink()
+        for invalid in (None, b"{", original.replace(b'"ledger_ok": true', b'"ledger_ok": false')):
+            if invalid:
+                proof.write_bytes(invalid)
+            S.tick(env.d, env.c, D)
+            assert p["state"] == "swarming" and not p["swarm"].get("closed") and not p["gate_pass"]
+        proof.write_bytes(original)
+        from unittest.mock import patch
+        write = Path.write_text
+
+        def locked(path, *args, **kwargs):
+            if path == D.SHARED / pid / "done.json":
+                raise PermissionError("locked")
+            return write(path, *args, **kwargs)
+
+        with patch.object(Path, "write_text", locked):
+            S.tick(env.d, env.c, D)
+        assert p["state"] == "swarming" and not p["swarm"].get("closed")
+        assert not any(e["event"] == "swarm-complete" for e in p["history"])
         S.tick(env.d, env.c, D)
         assert p["state"] == "ready-for-qa", p["state"]
         assert p.get("gate_pass") is True

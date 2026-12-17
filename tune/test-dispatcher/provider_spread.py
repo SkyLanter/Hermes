@@ -73,6 +73,8 @@ B7z failover (mid-run limit/error on a pinned GOAT or OpenCode Go child):
 """
 from __future__ import annotations
 
+import json
+from pathlib import Path
 import logging
 import re
 import time
@@ -109,7 +111,7 @@ REFUSED_PROVIDERS = ("nebius",)
 #   config.yaml") and -m/--model MODEL; worker.py build_hermes_cmd builds the same argv.
 #   openkodo     -> user-defined providers.openkodo (config.yaml model.provider custom:openkodo),
 #                   model slug deepseek-v4.1-flash-1214.
-#   opencode-go  -> Hermes built-in provider registry, model slug deepseek-v4.1-flash (= 1214).
+#   opencode-go  -> Hermes built-in provider registry, model slug deepseek-v4.1-flash (requires endpoint verification).
 #   commandcode  -> Hermes built-in provider registry, model slug deepseek/deepseek-v4.1-flash.
 _PINS = {
     OPENKODO: {"cli_provider": "openkodo", "cli_model": "deepseek-v4.1-flash-1214",
@@ -415,6 +417,35 @@ def _fill_slots(norm, avail, counts, ratio_opencode, ratio_goat):
     return assigned
 
 
+ENDPOINTS = {
+    OPENKODO: "https://api.openkodo.ai/v1",
+    OPENCODE_GO: "https://opencode.ai/inference/go/openai/v1",
+    GOAT: "https://api.commandcode.ai/provider/v1",
+}
+VERIFICATION_FILE = Path(__file__).with_name("provider-verification.json")
+
+
+def verified_providers(at):
+    try:
+        data = json.loads(VERIFICATION_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    verified = set()
+    for provider, pin in _PINS.items():
+        row = data.get(provider) if isinstance(data, dict) else None
+        if not isinstance(row, dict):
+            continue
+        stamp = row.get("verified_at")
+        if (type(stamp) in (float, int) and 0 < stamp <= at
+                and row.get("endpoint") == ENDPOINTS[provider]
+                and row.get("method") in ("models-list", "pinned-call")
+                and row.get("cli_provider") == pin["cli_provider"]
+                and row.get("cli_model") == pin["cli_model"]
+                and row.get("resolved_model") == MODEL):
+            verified.add(provider)
+    return verified
+
+
 def choose(subjobs, health=None, now=None, *, openkodo_capacity=None, avoid=None):
     """Assign each concurrently-running sub-job a provider. Deterministic, logged, pure.
 
@@ -460,8 +491,14 @@ def choose(subjobs, health=None, now=None, *, openkodo_capacity=None, avoid=None
         logger.info(result["line"])
         return result
 
-    avail = [p for p in PROVIDERS if _available(health, p) and p not in avoided]
+    verified = verified_providers(at)
+    result["unverified"] = [p for p in PROVIDERS if p not in verified]
+    for provider in result["unverified"]:
+        logger.warning("OWNER QUESTION: verify %s endpoint resolves to %s before assignment", provider, MODEL)
+    avail = [p for p in PROVIDERS if p in verified and _available(health, p) and p not in avoided]
     if isinstance(health, dict) and health.get("all_limited") is True:
+        avail = []
+    if any(s["fixed"] and s["fixed"] not in verified for s in norm):
         avail = []
     if not avail:
         all_limited = (isinstance(health, dict) and health.get("all_limited") is True) or all(
