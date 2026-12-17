@@ -524,6 +524,7 @@ def test_reject_hard_or_unreal_on_acer_and_bad_fields():
         ("unknown_re_key", lambda pl: pl["reassemble"].__setitem__("check", ["x"]), "unknown key 'check'"),
         ("dup_dep", lambda pl: pl["subjobs"][1].__setitem__("depends_on", ["a", "a"]),
          "depends_on lists 'a' twice"),
+        ("re_device", lambda pl: pl["reassemble"].__setitem__("device", "nuc"), "unknown key 'device'"),
     ):
         env = Env("t_rej_re_" + name, devices=DEV3)
         try:
@@ -709,6 +710,40 @@ def test_gate_dropped_child_and_failed_reassemble_mark_parent_needs_retard():
         S.tick(env.d, env.c, D)
         assert p["state"] == "needs-retard" and "reassemble" in p["reason"], p["reason"]
         assert p["state"] != "ready-for-qa"
+    finally:
+        env.close()
+    # reassemble job missing from the dispatcher state -> parent needs-retard (never stuck in swarming)
+    env = Env("t_remissing", devices=DEV1, difficulty_map={"hard": ["nuc"], "easy": ["nuc"]},
+              overflow_order={"hard": ["nuc"], "easy": ["nuc"]})
+    try:
+        pid = "20261217-090530-swarm-remissing"
+        p = add_parent(env, pid, plan(pid, [sub("a", ["a.py"]), sub("b", ["b.py"])]))
+        S.tick(env.d, env.c, D)
+        ka, kb, rid = pid + "__s1", pid + "__s2", pid + "__reassemble"
+        pass_gate(env.d, env.c, ka)
+        pass_gate(env.d, env.c, kb)
+        S.tick(env.d, env.c, D)
+        assert env.d.jobs[rid]["state"] == "queued"
+        del env.d.jobs[rid]
+        S.tick(env.d, env.c, D)
+        assert p["state"] == "needs-retard" and "missing from dispatcher state" in p["reason"], p["reason"]
+    finally:
+        env.close()
+    # a sibling sitting in needs-review (gate fix loop) is cancelled too when another child fails
+    env = Env("t_review_fail", devices=DEV1, difficulty_map={"hard": ["nuc"], "easy": ["nuc"]},
+              overflow_order={"hard": ["nuc"], "easy": ["nuc"]})
+    try:
+        pid = "20261217-090540-swarm-reviewfail"
+        p = add_parent(env, pid, plan(pid, [sub("a", ["a.py"]), sub("b", ["b.py"])]))
+        S.tick(env.d, env.c, D)
+        ka, kb = pid + "__s1", pid + "__s2"
+        env.d.schedule(env.c)
+        env.d.jobs[kb]["state"] = "needs-review"
+        env.d.jobs[ka]["state"] = "failed"
+        env.d.jobs[ka]["reason"] = "worker exit 9"
+        S.tick(env.d, env.c, D)
+        assert p["state"] == "needs-retard", p["state"]
+        assert env.d.jobs[kb]["state"] == "cancelled", env.d.jobs[kb]["state"]
     finally:
         env.close()
 

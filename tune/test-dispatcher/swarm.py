@@ -12,7 +12,7 @@ Hermes's planner (B7c). Schema "hermes-swarm/1":
        "title": "Alpha part",
        "difficulty": "easy" | "hard",
        "kind": "coding",                              # any dispatcher kind (coding/writing/research/game-build...)
-       "brief": "text..." | {"file": "subjobs/alpha.md"},   # file = relative path inside the parent job folder
+       "brief": "text..." | {"file": "subjobs/alpha.md"} | {"text": "..."},  # file = relative path inside the parent job folder
        "outputs": ["src/a.py", "branch:feat-alpha"],  # relative paths and/or branch:<name>; must not overlap
        "depends_on": ["beta"],                        # sub-job ids; a child runs only after they pass the gate
        "unreal": false,                               # optional label (or "unreal" in kind/title) for the router
@@ -21,6 +21,10 @@ Hermes's planner (B7c). Schema "hermes-swarm/1":
     ],
     "reassemble": {"brief": "...", "checks": ["..."], "kind": "coding", "difficulty": "hard"}
   }
+
+Keys are strict (like B7c's swarm-plan-lint): unknown keys are rejected so a typo such as "depend_on" cannot
+silently drop a dependency. Schema-compatible with the B7c planner/linter; the optional B7a extras are root
+"unreal", sub-job device hints and reassemble kind/difficulty/unreal.
 
 Rules enforced here (validate_plan):
   * schema + parent_id match, unique sub-job ids, 1..max_subjobs sub-jobs, difficulty easy|hard, kind present,
@@ -67,8 +71,7 @@ ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,40}$")
 ROOT_KEYS = ("schema", "parent_id", "subjobs", "reassemble", "unreal")
 SUBJOB_KEYS = ("id", "title", "difficulty", "kind", "brief", "outputs", "depends_on", "unreal",
                "device", "target", "machine", "target_device", "host")
-REASSEMBLE_KEYS = ("brief", "checks", "kind", "difficulty", "unreal",
-                   "device", "target", "machine", "target_device", "host")
+REASSEMBLE_KEYS = ("brief", "checks", "kind", "difficulty", "unreal")
 
 
 def _now():
@@ -260,8 +263,7 @@ def validate_plan(plan, parent_id, c, job_dir=None):
                     "brief_text": btext or "", "brief_ref": bref if isinstance(bref, str) else "",
                     "outputs": norm_outs,
                     "outputs_raw": [str(x) for x in outs_raw] if isinstance(outs_raw, list) else [],
-                    "depends_raw": dep_list, "unreal": unreal,
-                    "device_hint": dev_hint, "type": str(s.get("type") or "").strip().lower()})
+                    "depends_raw": dep_list, "unreal": unreal, "device_hint": dev_hint})
     # outputs must not overlap between sub-jobs
     for a in range(len(raw)):
         for b in range(a + 1, len(raw)):
@@ -328,13 +330,6 @@ def validate_plan(plan, parent_id, c, job_dir=None):
         if rdiff and rdiff not in ("easy", "hard"):
             errors.append("reassemble.difficulty must be easy or hard when set")
         runreal = bool(is_unreal(re_, plan_unreal))
-        rhint = ""
-        for k in ("device", "target", "machine", "target_device", "host"):
-            if isinstance(re_.get(k), str) and re_.get(k).strip():
-                rhint = re_.get(k).strip().lower()
-                break
-        if rhint == "acer" and (rdiff == "hard" or runreal):
-            errors.append("reassemble: hard/Unreal reassemble cannot target acer")
         norm_re = {"brief_text": rb or "", "brief_ref": rref if isinstance(rref, str) else "",
                    "checks": list(checks), "kind": rkind, "difficulty": rdiff,
                    "unreal": runreal}
@@ -376,8 +371,6 @@ def _make_child(d, c, dm, p, r, cid):
     diff, kind, title = r["difficulty"], r["kind"], _one_line(r["title"]) or r["id"]
     headers = [f"difficulty: {diff}", f"kind: {kind}", f"title: {title}",
                f"notify: {'yes' if p.get('notify', True) else 'no'}"]
-    if r.get("type") in getattr(dm, "JOB_TYPES", ()):
-        headers.append(f"type: {r['type']}")
     outs = r.get("outputs_raw") or [("branch:" + o[1]) if o[0] == "branch" else o[1] for o in r["outputs"]]
     deps_txt = ", ".join(r.get("depends_raw") or []) or "none"
     body = (r.get("brief_text") or "").strip()
@@ -402,9 +395,6 @@ def _make_child(d, c, dm, p, r, cid):
               # (B7c's game-polish example). The reassemble job stays a normal job, so the build caps still
               # apply to the merged result. RAM gates, max_jobs and provider routing are unchanged.
               "is_build": False})
-    if r.get("unreal") and "unreal" not in kind:
-        # keep the label visible to the router in the job dict (kind header keeps the planner's kind)
-        j["unreal"] = True
     if r.get("device_hint"):
         j["swarm_device_hint"] = r["device_hint"]
     j["game"] = p.get("game") or j.get("game", "")
@@ -577,7 +567,8 @@ def _fail_parent(d, p, c, dm, reason):
                 d.cancel_job(c, ch, "cancelled", why, notify=False)
             except Exception as e:  # pragma: no cover - defensive
                 dm.log(f"SWARM CANCEL-ERR {tid}: {e!r}")
-        elif ch.get("state") == "waiting-deps":
+        elif ch.get("state") in ("waiting-deps", "needs-review"):
+            # no live process to kill (waiting on deps / worker finished, gate review pending): mark cancelled
             ch["state"] = "cancelled"
             ch["reason"] = why
             ch["ended"] = now
@@ -606,6 +597,8 @@ def _advance(d, p, c, dm):
     r = d.jobs.get(rid) if rid else None
     if r is not None and r.get("state") in FAIL_STATES:
         return _fail_parent(d, p, c, dm, f"reassemble job {rid} {r.get('state')}: {r.get('reason') or ''}")
+    if sw.get("reassemble_created") and r is None:
+        return _fail_parent(d, p, c, dm, f"reassemble job {rid} missing from dispatcher state")
     # unblock children whose dependencies all passed their gate
     for cid in kids:
         ch = d.jobs[cid]
