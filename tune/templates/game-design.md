@@ -25,11 +25,15 @@ Write the design doc for <game-name> in build/<slug>/design.md: core loop, numbe
 - Design doc exists at build/<slug>/design.md and is listed in done.json "files".
 - Every mechanic number has a formula or table; pacing, currency and star gates add up (checker output saved in work/).
 - Rules answered in the doc: R1 text sizes, R2 overlap, R3 ?debug=1, R4 first action < 5 s, R5 original, R6 13+, R7 daily challenge + one-more-try card, R8 level 1 cannot be lost, R9 QA gate.
-- Portal ads requirement stated: one CrazyGames SDK v3 / Poki adapter, breaks only at natural pauses, rewarded ads optional, audio muted during ads, safe if ads fail.
 - If a playable prototype is in scope, run the harness from the job root:
   NODE=/c/hermes/home/tools/node-26.12.1-win32-x64/node.exe
   "$NODE" C:/AI/shared/hermes-tuning/tools/game-selfreview/selfreview.js --build <build-dir> --out qa --config selfreview.config.json --seconds 20
   Needs 5 viewports passed, 0 console errors, ad break ok, failed ad ok, and 5+ screenshots vision-checked with vision_analyze (DeepSeek V4.1 Flash 1214 only).
+
+### Portal ads (Boss's rule)
+- One ads.js adapter owns every CrazyGames SDK v3 and Poki SDK call.
+- Ad breaks only at natural pauses, never mid-action; rewarded ads optional.
+- Audio muted during ads; safe if ads fail (game keeps running, no stuck flag).
 
 ## 6. Self-check
 - Numbers ledger in progress.md: every count, size, score and time in result.md comes from a command or file; re-add all totals.
@@ -55,5 +59,4 @@ Write the design doc for <game-name> in build/<slug>/design.md: core loop, numbe
 
 ## 9. Stop conditions
 - Stop and report status "blocked" instead of guessing: missing input, Boss login/payment/portal upload needed, provider limits or tool outage.
-- Never Nebius or uncensored models, no portal uploads, no Slack posts, no secrets in files.
-- Stop your own servers, browsers and node at the end (processes_stopped: true).
+- Never Nebius or uncensored models; no portal uploads, no Slack unless the brief says so, no secrets in files; stop your own servers/browsers/node (processes_stopped: true).

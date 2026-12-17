@@ -7,8 +7,7 @@ kind: game-packaging
 game: <game-slug>
 
 ## 2. Goal
-Package finished <game-name> from build/<slug>/ into a portal-ready upload kit in upload/.
-<1-2 lines: target portals and their requirements, no gameplay changes unless listed>.
+Package finished <game-name> from build/<slug>/ into a portal-ready upload kit in upload/ (target portals and their requirements, no gameplay changes unless listed).
 
 ## 3. Inputs
 - Brief: <job-root>/brief.md
@@ -23,7 +22,6 @@ Package finished <game-name> from build/<slug>/ into a portal-ready upload kit i
 - `self-check-before-submit` - prove it before submitting
 
 ## 5. Acceptance tests
-- Upload kit complete: upload/game.zip (index.html at zip root), upload/covers/ (icon 512x512, cover 1280x720, 1:1 and 16:9), upload/gameplay.mp4 (gameplay video), upload/descriptions.md (short + long, 13+ tone, no banned claims), upload/checklist.md (submission checklist, one line per portal requirement).
 - Zip check: unpack upload/game.zip into a clean temp folder and run the harness on the unpacked copy.
 - Run the harness from the job root:
   NODE=/c/hermes/home/tools/node-26.12.1-win32-x64/node.exe
@@ -37,6 +35,13 @@ Package finished <game-name> from build/<slug>/ into a portal-ready upload kit i
 - Rewarded ads optional; the normal continue button always works without them.
 - Audio muted when the ad starts and during the ad; game pauses and resumes after.
 - If ads fail or the SDK is missing, the game keeps running with no stuck flag and no error.
+
+### Upload kit
+- upload/game.zip: build/<slug>/ contents zipped with index.html at zip root
+- upload/covers/: icon 512x512, cover 1280x720, 1:1 and 16:9 sizes
+- upload/gameplay.mp4: short gameplay video (or its link in upload/descriptions.md)
+- upload/descriptions.md: short and long descriptions, 13+ tone, no banned claims
+- upload/checklist.md: submission checklist, one line per portal requirement
 
 ## 6. Self-check
 - Numbers ledger in progress.md: every count, size, score and time in result.md comes from a command or file; re-add all totals.
@@ -63,4 +68,4 @@ Package finished <game-name> from build/<slug>/ into a portal-ready upload kit i
 
 ## 9. Stop conditions
 - Stop and report status "blocked" instead of guessing: missing input, Boss login/payment/portal upload needed, provider limits or tool outage.
-- Never Nebius or uncensored models; no portal uploads, no Slack posts, no secrets; stop your own servers/browsers/node (processes_stopped: true).
+- Never Nebius or uncensored models; no portal uploads, no Slack unless the brief says so, no secrets in files; stop your own servers/browsers/node (processes_stopped: true).

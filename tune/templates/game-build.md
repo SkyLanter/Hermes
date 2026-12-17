@@ -67,4 +67,4 @@ Build <game-name> as a complete playable HTML5 game in build/<slug>/ (index.html
 
 ## 9. Stop conditions
 - Stop and report status "blocked" instead of guessing: missing input, Boss login/payment/portal upload needed, provider limits or tool outage.
-- Never Nebius or uncensored models; no portal uploads, no Slack posts, no secrets; stop your own servers/browsers/node (processes_stopped: true).
+- Never Nebius or uncensored models; no portal uploads, no Slack unless the brief says so, no secrets in files; stop your own servers/browsers/node (processes_stopped: true).

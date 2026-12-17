@@ -51,5 +51,4 @@ Write <deliverable> in <format> about <topic>.
 
 ## 9. Stop conditions
 - Stop and report status "blocked" instead of guessing: missing input, Boss login/payment/approval needed, provider limits or tool outage.
-- Never Nebius or uncensored models, no portal uploads, no Slack posts, no secrets in files.
-- Stop your own servers, browsers and node at the end (processes_stopped: true).
+- Never Nebius or uncensored models; no portal uploads, no Slack unless the brief says so, no secrets in files; stop your own servers/browsers/node (processes_stopped: true).

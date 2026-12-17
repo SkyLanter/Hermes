@@ -168,6 +168,16 @@ def check_done_json(text, kind, problems):
                       "ad_fail_ok", "vision_checked", "vision_fail"):
                 if k not in qa:
                     problems.append(f"done.json qa missing: {k}")
+            if isinstance(qa.get("viewports_passed"), (int, float)) and qa["viewports_passed"] < 5:
+                problems.append("done.json qa.viewports_passed must be >= 5")
+            if qa.get("console_errors") != 0:
+                problems.append("done.json qa.console_errors must be 0")
+            if qa.get("ad_break_ok") is not True or qa.get("ad_fail_ok") is not True:
+                problems.append("done.json qa ad_break_ok and ad_fail_ok must be true")
+            if isinstance(qa.get("vision_checked"), (int, float)) and qa["vision_checked"] < 5:
+                problems.append("done.json qa.vision_checked must be >= 5")
+            if qa.get("vision_fail") != 0:
+                problems.append("done.json qa.vision_fail must be 0")
     else:
         for k in ("build_dir", "upload_zip", "qa"):
             if data.get(k) not in (None,):
@@ -289,8 +299,37 @@ def lint_file(path: Path, expected_kind_for_file, skill_names):
         for needed in ("game.zip", "covers", "gameplay", "descriptions", "submission checklist"):
             if needed not in low:
                 problems.append(f"upload kit missing: {needed}")
+    if kind in GAME_KINDS and not re.search(r"^###\s+Portal ads", text, re.M):
+        problems.append("missing '### Portal ads' subsection")
+    if kind in UPLOAD_KINDS and not re.search(r"^###\s+Upload kit", text, re.M):
+        problems.append("missing '### Upload kit' subsection")
+    if kind in HARNESS_KINDS:
+        if not re.search(r"selfreview\.js\s+--build\s+\S+.*--out\s+qa\b.*--seconds\s+\d+", text):
+            problems.append("harness command must run selfreview.js --build <dir> --out qa ... --seconds N")
+        if "vision-merge.js --qa qa" not in text or "done-qa.js --qa qa" not in text:
+            problems.append("vision merge / done-qa commands missing")
+        if "SELFREVIEW PASS" not in text:
+            problems.append("harness pass line missing")
+    for needed in ("portal uploads", "slack", "unless the brief says so"):
+        if needed not in low:
+            problems.append(f"stop conditions missing: {needed}")
 
     return problems
+
+
+def check_readme(tdir: Path, problems):
+    rp = tdir / "README.md"
+    if not rp.is_file():
+        problems.append("README.md: missing index")
+        return
+    text = rp.read_text(encoding="utf-8", errors="replace")
+    low = text.lower()
+    for name in sorted(EXPECTED):
+        if name not in text:
+            problems.append(f"README.md: does not list {name}")
+    for needed in ("placeholder", "template-lint.py", "parse_headers", "examples/game-build-example.md"):
+        if needed.lower() not in low:
+            problems.append(f"README.md: missing {needed}")
 
 
 def main():
@@ -319,6 +358,7 @@ def main():
             problems_all.append(f"{name}: missing template")
         else:
             targets.append(p)
+    check_readme(tdir, problems_all)
     ex_dir = tdir / "examples"
     if ex_dir.is_dir():
         targets.extend(sorted(ex_dir.glob("*.md")))
