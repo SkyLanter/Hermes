@@ -414,6 +414,16 @@ def test_unreal_retry_infra_and_offline_reroute_obey_rule():
         with fake_time(NOW + 61):
             launched = dh.schedule(c)
         assert [x["id"] for x in launched] == ["jh"] and jh["device"] == "scar", jh
+        # ordinary retry (job failure, no infra avoid): the job keeps unreal=True and routes Scar, not Acer
+        jr = job("jr", difficulty="easy", unreal=True, state="running", device="nuc", key="jr__a1",
+                 counted_attempts=0, _counted_this_attempt=True)
+        dr = make_d([jr], reports={"nuc": st(70), "scar": st(50), "acer": st(50)})
+        with fake_time(NOW):
+            dr.requeue(c, jr, "tests failed")
+        assert jr["state"] == "queued" and jr.get("unreal") is True, jr
+        with fake_time(NOW + 5):
+            launched = dr.schedule(c)
+        assert [x["id"] for x in launched] == ["jr"] and jr["device"] == "scar", jr
         # offline rerouting through collect()'s requeue path (device offline -> infra requeue -> route again)
         jo = job("jo", difficulty="easy", unreal=True, state="running", device="nuc", key="jo__a1",
                  counted_attempts=1, _counted_this_attempt=True, started=NOW)
@@ -461,6 +471,13 @@ def test_unreal_launch_guards_on_acer():
             ok = d.launch(c, j1, "acer")
         assert ok is False and j1["state"] == "queued", j1
         assert any("ROUTE-FORBIDDEN" in m and "unreal easy" in m for m in LOGS), LOGS
+        # a forced route_res (e.g. stubbed pick()) cannot bypass the NUC/Scar eligibility check either
+        j1c = job("l1c", difficulty="easy", unreal=True)
+        d1c = make_d([j1c], reports={"nuc": st(50), "scar": st(50), "acer": st(50)}, real_launch=True)
+        LOGS.clear()
+        with fake_time(NOW):
+            ok = d1c.launch(c, j1c, "acer", route_res={"device": "acer"})
+        assert ok is False and j1c["state"] == "queued" and "nuc is eligible" in "\n".join(LOGS), (j1c, LOGS)
         # ... while Scar is eligible is refused too (only NUC/scar both ineligible allows Acer)
         j1b = job("l1b", difficulty="easy", unreal=True)
         d1b = make_d([j1b], reports={"nuc": st(70), "scar": st(50), "acer": st(50)}, real_launch=True)

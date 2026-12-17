@@ -2154,14 +2154,15 @@ class D:
             if j.get("difficulty") != "easy":
                 log(f"ROUTE-FORBIDDEN {j['id']}: unreal job refused on {name} (Acer is last resort for easy Unreal only)")
                 return False
-            if route_res is None:
-                tnow = time.time()
-                sts = self.device_states(c, tnow)
-                for other in ("nuc", "scar"):
-                    ok, why, _ = device_check(c, j, other, sts.get(other), tnow)
-                    if ok:
-                        log(f"ROUTE-FORBIDDEN {j['id']}: unreal easy job refused on {name} while {other} is eligible ({why})")
-                        return False
+            # Always verify at launch time (also closes a stubbed pick() / forced route_res bypass): Acer is only
+            # allowed while NUC and Scar are both ineligible right now.
+            tnow = time.time()
+            sts = self.device_states(c, tnow)
+            for other in ("nuc", "scar"):
+                ok, why, _ = device_check(c, j, other, sts.get(other), tnow)
+                if ok:
+                    log(f"ROUTE-FORBIDDEN {j['id']}: unreal easy job refused on {name} while {other} is eligible ({why})")
+                    return False
         dev = c["devices"][name]
         if j.get("state") == "dropped" or (SHARED / j["id"] / "DROPPED.md").exists():
             j["state"] = "dropped"
