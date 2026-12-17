@@ -933,22 +933,33 @@ def kill_pid(dev, pid):
     if pid <= 0:
         return False
     if dev.get("local"):
-        rc, _, err = run(["taskkill", "/T", "/F", "/PID", str(pid)], 30)
+        rc, out, err = run(["taskkill", "/T", "/F", "/PID", str(pid)], 30)
     else:
-        rc, _, err = run(SSH + [dev.get("ssh", ""), f"taskkill /T /F /PID {pid}"], 30)
-    if rc != 0 and not pid_absent(pid, err):
+        rc, out, err = run(SSH + [dev.get("ssh", ""), f"taskkill /T /F /PID {pid}"], 30)
+    if rc != 0 and not pid_absent(pid, err, rc=rc, out=out):
         log(f"KILL-FAIL pid={pid} dev={dev.get('ssh', 'nuc')} rc={rc} {(err or '').strip()[:120]}")
         return False
     return True
 
 
-def pid_absent(pid, err):
-    """True only for taskkill's definitive answer that THIS pid does not exist ('ERROR: The process "<pid>" not
-    found.'). Any other failure - a missing taskkill/ssh/powershell ('command not found', 'is not recognized'), a
-    host lookup error, access denied, a timeout - is ambiguous: the process may still be alive, so callers keep the
-    cancellation intent and the job's reservations and retry later."""
-    text = " ".join(str(err or "").split())
-    return bool(re.search(r'(?i)\berror: the process "?%d"? not found\.?' % int(pid), text))
+TASKKILL_NOT_FOUND_RC = 128  # [B7h] taskkill's exit code for "process not found"
+
+
+def pid_absent(pid, err, rc=TASKKILL_NOT_FOUND_RC, out=""):
+    """True only for taskkill's definitive answer that THIS pid does not exist: exit code 128 AND the whole output is
+    exactly one 'ERROR: The process "<pid>" not found.' line (stdout empty). Any other failure - a missing
+    taskkill/ssh/powershell ('command not found', 'is not recognized'), a host lookup error, access denied, a
+    timeout, a transport exit code (ssh 255) or extra diagnostics next to the expected line ('ssh: connection
+    unexpectedly closed') - is ambiguous: the process may still be alive, so callers keep the cancellation intent and
+    the job's reservations and retry later."""
+    try:
+        if int(rc) != TASKKILL_NOT_FOUND_RC or str(out or "").strip():
+            return False
+        pid = int(pid)
+    except Exception:
+        return False
+    lines = [" ".join(x.split()) for x in str(err or "").splitlines() if x.strip()]
+    return len(lines) == 1 and bool(re.fullmatch(r'(?i)error: the process "%d" not found\.' % pid, lines[0]))
 
 
 def slug_tokens(s):

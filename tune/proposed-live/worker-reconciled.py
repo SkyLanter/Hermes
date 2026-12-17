@@ -1,7 +1,7 @@
-# [B7d2] Synced from repo-B7 tune/test-dispatcher/worker.py on tune-B7 integrating tune d16a236 (2026-12-17, B7g fixes).
+# [B7d2] Synced from repo-B7 tune/test-dispatcher/worker.py on tune-B7 integrating tune d16a236 (2026-12-17, B7h fixes).
 # This proposed-live copy includes Scar admission, heartbeat fields, provider pins and swarm I/O.
 # Body (all lines after this 5-line header) is byte-identical to that repo-B7 file, sha256:
-# 744eb6f5cca1f183ec42985cd987e96e3cf29fc2c42326f4bac9de94f492553e
+# 86a255de9ccb6e3ab53bece5b8298529cc69fcccbdf028037e96970ddb3c8ac4
 # Source of truth is repo-B7 tune-B7. Edit the source and regenerate this copy.
 # [R1-B] RECONCILED worker: ONE worker.py with B4/B4b/B5 hooks + C3 resolve_job_profile + C5 profile allowlist + B2 configurable tool paths.
 # Single source: repo-B tune/test-dispatcher/worker.py; copied to repo tune/proposed-live/worker-reconciled.py only (never a second edit).
@@ -241,6 +241,54 @@ def verify_swarm_inputs(meta):
                 rec.get("count"), rec.get("bytes"), rec.get("sha256")):
             bad.append(name)
     return bad
+
+
+# [B7h] Brief markers written by the dispatcher (swarm.py / swarm_io.ensure_brief_paths) for jobs that consume
+# accepted swarm outputs: a dependent sub-job and the reassemble job. Kept in sync with swarm_io.MARK_IN/MARK_RE_IN.
+_SWARM_INPUT_HEADINGS_RE = re.compile(
+    r"(?m)^## (?:Swarm reassemble|Inputs from dependencies \(absolute paths\)"
+    r"|Shared inputs from all sub-jobs \(absolute paths\))[ \t]*\r?$")
+_SWARM_SUBJOB_RE = re.compile(r"(?m)^## Swarm sub-job[ \t]*\r?$")
+_SWARM_DEPENDS_RE = re.compile(r"(?mi)^-[ \t]*depends_on:[ \t]*(.*?)[ \t]*\r?$")
+_SWARM_REASSEMBLE_KEY_RE = re.compile(r"__reassemble(?:__|$)")
+
+
+def swarm_inputs_required(key, brief_text):
+    """[B7h] Why this job must verify accepted swarm inputs before it starts ('' = not required). Decided from the
+    job key and the brief alone - never from the optional sidecar - so a missing/unreadable sidecar cannot turn
+    verification off: reassemble jobs (key or brief heading), and sub-jobs whose brief lists dependencies (or the
+    dependency input section). A sub-job heading without a readable depends_on line fails closed (required)."""
+    if _SWARM_REASSEMBLE_KEY_RE.search(str(key or "")):
+        return "reassemble job"
+    text = str(brief_text or "")
+    m = _SWARM_INPUT_HEADINGS_RE.search(text)
+    if m:
+        return "brief section " + m.group(0).strip()
+    m = _SWARM_SUBJOB_RE.search(text)
+    if m:
+        dep = _SWARM_DEPENDS_RE.search(text, m.end())
+        if dep is None:
+            return "swarm sub-job without a depends_on line"
+        if dep.group(1).strip().lower() not in ("", "none"):
+            return "dependent swarm sub-job (depends_on: " + dep.group(1).strip()[:120] + ")"
+    return ""
+
+
+def require_swarm_inputs(meta, why):
+    """[B7h] A job that requires input verification needs valid sidecar metadata with a non-empty "inputs" list of
+    {dir, receipt} objects. Raises ValueError (brief stays queued: HOLD, never START against an unverified tree)."""
+    if not isinstance(meta, dict):
+        raise ValueError(f"swarm input verification required ({why}) but the swarm_child sidecar is missing or "
+                         "unreadable; holding the job")
+    inputs = meta.get("inputs")
+    if not isinstance(inputs, list) or not inputs:
+        raise ValueError(f"swarm input verification required ({why}) but the swarm_child sidecar has no inputs; "
+                         "holding the job")
+    for item in inputs:
+        if not (isinstance(item, dict) and str(item.get("dir") or "").strip() and isinstance(item.get("receipt"), dict)):
+            raise ValueError(f"swarm input verification required ({why}) but the swarm_child sidecar has a malformed "
+                             "input entry; holding the job")
+    return inputs
 
 
 def collect_swarm_outputs(d: Path, meta=None):
@@ -1194,7 +1242,15 @@ def start_job(key: str, brief: Path, cfg: dict) -> bool:
         shutil.move(str(src_pin), str(dst_pin))
     # [B7y] swarm child output sidecar dropped by the dispatcher next to the brief (absolute shared out dir +
     # declared outputs): validate BEFORE anything moves, then move it into the job folder for the exit hook.
+    # [B7h] whether this job must verify accepted swarm inputs is decided from the key + brief (independent of the
+    # optional sidecar). An unreadable brief cannot be classified: hold it (fail closed) rather than guess.
+    try:
+        brief_text = brief.read_text(encoding="utf-8", errors="replace")
+    except Exception as e:
+        raise ValueError(f"brief is not readable; cannot decide swarm input verification: {e}")
+    inputs_why = swarm_inputs_required(key, brief_text)
     src_sc = brief.with_name(brief.stem + ".swarm.json")
+    swarm_meta, swarm_meta_err = None, ""
     if src_sc.is_file():
         try:
             _meta = json.loads(src_sc.read_text(encoding="utf-8-sig"))
@@ -1210,15 +1266,24 @@ def start_job(key: str, brief: Path, cfg: dict) -> bool:
         if dst_sc.exists():
             dst_sc.unlink()
         shutil.move(str(src_sc), str(dst_sc))
+        swarm_meta = _meta  # [B7h] reuse the validated parse; never a silent optional re-read
+    elif (d / SWARM_CHILD_META).exists():
+        # retry after a hold: the sidecar was already moved into the job folder; read it strictly
+        try:
+            swarm_meta = json.loads((d / SWARM_CHILD_META).read_text(encoding="utf-8-sig"))
+            if not isinstance(swarm_meta, dict):
+                raise ValueError("not a JSON object")
+        except Exception as e:
+            swarm_meta, swarm_meta_err = None, f"{type(e).__name__}: {e}"
+    if inputs_why:
+        require_swarm_inputs(swarm_meta, inputs_why + (f"; sidecar error {swarm_meta_err}" if swarm_meta_err else ""))
+    elif swarm_meta_err:
+        raise ValueError(f"swarm_child sidecar in the job folder is unreadable ({swarm_meta_err}); holding the job")
     # [B7g] accepted swarm inputs are re-verified on THIS disk right before the job may read them: a delayed sync
     # that restored an older attempt's file (or added an obsolete one) fails the attempt instead of feeding it.
-    _inputs_bad = verify_swarm_inputs(load_json(d / SWARM_CHILD_META, None))
+    _inputs_bad = verify_swarm_inputs(swarm_meta) if isinstance(swarm_meta, dict) else []
     if _inputs_bad:
         raise IOError("swarm inputs do not match their accepted outputs: " + ", ".join(_inputs_bad))
-    try:
-        brief_text = brief.read_text(encoding="utf-8", errors="replace")
-    except Exception:
-        brief_text = ""
     # [R1-B B4] build + validate the command BEFORE moving the brief: a HoldJob leaves it queued in the inbox.
     cmd = build_hermes_cmd(cfg, brief_text, d)
     (d / "work").mkdir(parents=True, exist_ok=True)
