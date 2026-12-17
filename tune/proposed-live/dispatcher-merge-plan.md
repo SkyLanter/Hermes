@@ -55,7 +55,7 @@ Expected output (verified in the R1-A tests): `SYNTAX OK`, `WROTE C:\AI\device-r
 Confirm the generated file before swapping (read-only):
 
 ```powershell
-python -c "t=open(r'C:\AI\device-router\dispatcher.py.new',encoding='utf-8').read(); print(all(s in t for s in ['BASE = Path(r\"C:\AI\device-router\")','SHARED = Path(r\"C:\AI\shared\jobs\")','JOBS_LOCAL = Path(r\"C:\AI\jobs-local\")','WORKER = r\"C:\AI\device-router\worker.py\"','def inject_completion_contract','CONTRACT_HEADING'])); print('jobs-tune' in t, 'hermes-tuning\\test-dispatcher' in t)"
+python -W ignore -c "t=open(r'C:\AI\device-router\dispatcher.py.new',encoding='utf-8').read(); print(all(s in t for s in ['BASE = Path(r\"C:\AI\device-router\")','SHARED = Path(r\"C:\AI\shared\jobs\")','JOBS_LOCAL = Path(r\"C:\AI\jobs-local\")','WORKER = r\"C:\AI\device-router\worker.py\"','def inject_completion_contract','CONTRACT_HEADING'])); print('jobs-tune' in t, 'hermes-tuning\\test-dispatcher' in t)"
 ```
 
 must print `True` then `False False`.
@@ -133,8 +133,9 @@ Never stop the Hermes gateway/slave or any other process; never reboot; no Windo
 ## 4. Install step (between stop and start)
 
 ```powershell
-# backup exists and both router processes are stopped
-Copy-Item C:\AI\device-router\dispatcher.py "$bk\dispatcher.py" -Force   # no-op safety copy if $bk still in scope
+# backup exists and both router processes are stopped; live files must still match the backup taken in section 2
+if ((Get-FileHash C:\AI\device-router\dispatcher.py).Hash -ne (Get-FileHash "$bk\dispatcher.py").Hash) { throw "live dispatcher changed since backup: $bk" }
+if ((Get-FileHash C:\AI\device-router\config.json).Hash -ne (Get-FileHash "$bk\config.json").Hash) { throw "live config changed since backup: $bk" }
 Move-Item -Force C:\AI\device-router\dispatcher.py.new C:\AI\device-router\dispatcher.py
 Remove-Item C:\AI\device-router\__pycache__\dispatcher.*.pyc -ErrorAction SilentlyContinue
 # make sure gate_since is NOT frozen (must be absent or null); do not write a number
