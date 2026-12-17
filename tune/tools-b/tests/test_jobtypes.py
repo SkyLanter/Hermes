@@ -512,10 +512,63 @@ class TestWorkerHook(unittest.TestCase):
         spec.loader.exec_module(cls.worker)
         cls.tmp = tempfile.TemporaryDirectory()
         cls.worker.LOG = Path(cls.tmp.name) / "worker.log"  # never write into test-dispatcher
+        # [R1-B B2] hook tools dir is configurable; point the unit test at the repo tools-b copy
+        cls._old_jobtypes_dir = os.environ.get("HERMES_JOBTYPES_DIR")
+        os.environ["HERMES_JOBTYPES_DIR"] = str(TOOLS_DIR)
 
     @classmethod
     def tearDownClass(cls):
+        if cls._old_jobtypes_dir is None:
+            os.environ.pop("HERMES_JOBTYPES_DIR", None)
+        else:
+            os.environ["HERMES_JOBTYPES_DIR"] = cls._old_jobtypes_dir
         cls.tmp.cleanup()
+
+    def test_b2_tools_dir_default_is_live_and_configurable(self):
+        old = os.environ.pop("HERMES_JOBTYPES_DIR", None)
+        try:
+            self.assertEqual(self.worker.LIVE_TOOLS_DIR, r"C:\AI\device-router\tools")
+            self.assertEqual(self.worker._b4_tools_dir(), r"C:\AI\device-router\tools")
+            self.assertEqual(self.worker._b4_tools_dir({}), r"C:\AI\device-router\tools")
+            self.assertNotIn("tools-B", self.worker._b4_tools_dir())
+            self.assertEqual(self.worker._b4_tools_dir({"tools_dir": str(TOOLS_DIR)}), str(TOOLS_DIR))
+            os.environ["HERMES_JOBTYPES_DIR"] = str(TOOLS_DIR)
+            self.assertEqual(self.worker._b4_tools_dir({"tools_dir": r"C:\elsewhere"}), str(TOOLS_DIR))
+            os.environ.pop("HERMES_JOBTYPES_DIR")
+            cfg = {"hermes_cmd": ["hermes"], "job_profile": "hermes-tune", "tools_dir": str(TOOLS_DIR)}
+            cmd = self.worker.build_hermes_cmd(cfg, brief("writing", "Blog post", "write an article"), Path("jobs") / "jobkey")
+            self.assertIn("-t", cmd)
+            self.assertEqual(cmd[cmd.index("-t") + 1], ",".join(jobtypes.toolsets_for("writing")))
+        finally:
+            if old is None:
+                os.environ.pop("HERMES_JOBTYPES_DIR", None)
+            else:
+                os.environ["HERMES_JOBTYPES_DIR"] = old
+
+    def test_b2_worker_has_no_hardcoded_test_tools_dir(self):
+        src = WORKER_PY.read_text(encoding="utf-8", errors="replace")
+        code = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("#"))
+        self.assertIn("LIVE_TOOLS_DIR", src)
+        self.assertNotIn("tools-B", code, "worker code must not hardcode the test tools-B path")
+
+    def test_c5_profile_allowlist(self):
+        rp = self.worker.resolve_job_profile
+        self.assertEqual(self.worker.ALLOWED_JOB_PROFILES, ("hermes-slave", "hermes-tune"))
+        for ok in ("hermes-slave", "hermes-tune"):
+            self.assertEqual(rp({"job_profile": ok}), ok)
+        self.assertEqual(rp({"job_profile": " hermes-tune "}), "hermes-tune")
+        for bad in ("hermes-other", "hard", "default", "", "   ", None, "../hermes-slave",
+                    "hermes-slave/../x", "hermes_slave", "HERMES-SLAVE", "hermes-slave\\..\\x",
+                    "profiles/hermes-tune", "hermes-slave.exe"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    rp({"job_profile": bad})
+        cfg = {"hermes_cmd": ["hermes"], "job_profile": "hermes-slave"}
+        cmd = self.worker.build_hermes_cmd(cfg, brief("writing", "Blog post", "write an article"), Path("jobs") / "jobkey")
+        self.assertEqual(cmd[1:3], ["-p", "hermes-slave"])
+        cfg2 = {"hermes_cmd": ["hermes"], "job_profile": "wiki-bot"}
+        with self.assertRaises(ValueError):
+            self.worker.build_hermes_cmd(cfg2, brief("writing", "Blog post", "write an article"), Path("jobs") / "jobkey")
 
     def test_hook_adds_args_for_real_brief(self):
         text = brief("coding", "BATCH X - coding", "edit repo, commit, unit tests pass")

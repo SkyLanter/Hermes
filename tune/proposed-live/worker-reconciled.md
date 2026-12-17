@@ -1,0 +1,44 @@
+# worker-reconciled (R1-B B2) - ONE worker.py for every machine
+
+Status: PROPOSED (test copy only). Nothing merged or deployed to the live router by this job.
+
+## Single source
+
+- Source of truth: `C:\AI\shared\hermes-tuning\repo-B\tune\test-dispatcher\worker.py` (branch `tune-B`).
+- In `repo` (branch `tune`) it exists ONLY as `tune\proposed-live\worker-reconciled.py`, a byte-identical
+  copy of the source (tag `[R1-B]` in the header; sha256 recorded below). Do not edit the copy.
+- REWORK1 C reported that it made **no** `worker.py` change (`tune\proposed-live\worker-patch-from-R1-C.md`:
+  C1/C4 are dispatcher + tools, C2 is the laptop profile script). The C3 `resolve_job_profile` already in
+  repo tune's worker is carried in this file, together with the B4/B4b/B5 hooks and the C5 allowlist,
+  so the 156-line divergence between the two worker copies disappears.
+- At merge the live `C:\AI\device-router\worker.py` is replaced by this file (same content as
+  `worker-reconciled.py`); NUC + laptops use the same worker.
+
+## Contents
+
+| block | what it does |
+|---|---|
+| B4 tool trim `_b4_tooltrim_args` | `-t`/`-s` args from `jobtypes.build_args(classify(brief))`; any error -> `[]` (old cmd) |
+| B4b call budget `_b4b_budget_line` | appends `[Call budget: N calls for this <type> job. At <80%> calls, checkpoint and wrap up: progress.md, result.md, done.json.]`; error -> no line |
+| B5 reasoning `_b5_reasoning_args` / `_b5_assert_hard_max` | `--reasoning max` for hard types/briefs; fail-closed: classification error or provider reject of `reasoning_effort` raises `HoldJob` BEFORE the brief moves (brief stays queued, never marked failed); hard jobs are retried with max up to `B5_MAX_REASONING_RETRIES=2`, then held `B5_HOLD_BACKOFF_S=300` s; there is NO retry without `--reasoning max` |
+| C3 `resolve_job_profile` | `-p <job_profile>` for every job; missing/empty/`default` refused |
+| C5 `ALLOWED_JOB_PROFILES` | `("hermes-slave", "hermes-tune")` only. Live NUC queue jobs = `hermes-slave`; REWORK1 C C2 gave Scar/Acer the same cloned `hermes-slave` profile; TEST copy = `hermes-tune`. Anything else (unknown, `hard`, path-like/traversal names, wrong case) raises `ValueError` -> CONFIG-FAIL log, brief stays queued, never marked failed |
+| B2 hook/tool path | `_b4_tools_dir(cfg)`: env `HERMES_JOBTYPES_DIR` > `worker.json` `"tools_dir"` > `LIVE_TOOLS_DIR = C:\AI\device-router\tools`. No hardcoded `tools-B` in code |
+
+## Live tool location (default at merge)
+
+- Default tools dir: `C:\AI\device-router\tools` holding `jobtypes.py` + `job-types.json` (the live copy of
+  `tune\tools-b\jobtypes.py` and `tune\config-b\job-types.json`). `jobtypes._candidate_paths()` checks
+  `HERMES_JOB_TYPES`, then `job-types.json` next to `jobtypes.py`, then the old deploy path and the repo copy.
+- Override precedence: env `HERMES_JOBTYPES_DIR` (tests/rehearsals) > `worker.json` `"tools_dir"` > live default.
+- TEST copy override: `worker.json` `{"tools_dir": "C:\\AI\\shared\\hermes-tuning\\tools-B"}` or the env var.
+- Live `worker.json` at merge: `hermes_cmd`, `hermes_home` (`C:\hermes\home`), `job_profile`
+  (`hermes-slave`), optional `tools_dir` (omit to use the live default).
+- `worker.py --print-cmd <brief> --config <worker.json>` prints `job_profile`, `tools_dir`, the exact argv.
+
+## Proof (real queue job, own temp dispatcher + worker)
+
+See the R1-B result.md for the job key, the log lines (`TOOLTRIM`, `BUDGET`, `REASONING`, `START ... profile=`),
+the commit hash and the sha256 of this copy. The temp instance lived under the job's `work\proof-instance`
+(temp base/inbox/state/queue/jobs-local, copies of dispatcher.py + the reconciled worker with only the
+path constants repointed, temp `worker.json` with `job_profile: hermes-tune` and `tools_dir: tools-B`).
