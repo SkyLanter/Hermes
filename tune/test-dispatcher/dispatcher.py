@@ -20,8 +20,38 @@ Done.json gate: legacy = job queued before the gate went live (queued_at < gate_
 taken from dispatcher-state.json when present, else config.json "gate_since" (test dispatcher: 1797485499 =
 2026-12-16 21:31:39 PT), else now; the first start persists it in dispatcher-state.json and later starts reuse it.
 The hermes-done/1 contract marker is informational only: a missing marker alone does NOT make a job legacy.
+
+Routing core (Batch C1, audit F3-4 / F3-6 / F3-7 / E-6). Every feature has a config key with a safe default:
+  * F3-4 projected RAM: projected = current RAM% + ram_cost_pct[type] + pending, where pending = ram_cost_pct of jobs
+    already launched on that device inside the settle window (settle_s) whose RAM is not yet in the reading. A device is
+    eligible only if projected < ram_gate_pct (nuc 80, laptops 85) AND the RAM still free at that projection is >=
+    reserve_gb (default 2 GB for gateway + dispatcher). Device size = report "ram_gb"/"total_gb", else
+    devices.<name>.ram_gb, else 16. Blocked jobs stay queued with hold_reason.
+  * F3-6 provider health (read-only usage files; never Nebius, never uncensored): all_limited when OpenKodo
+    (cost-footer usage-openkodo.json: h5/d7/plan >= 100), OpenCode Go (cost-footer usage-opencode.json: fiveHour /
+    weekly / monthly percent >= 100 or a limited status) AND GOAT (refusal-router usage-state-commandcode.json:
+    real.*.exceeded true or credits >= cap, or forced window in the future) are all limited, or the router's
+    limit-state-<name>.json (refusal-router) has until > now. A missing or stale file (older than provider_stale_s) is
+    "provider health unknown" and never blocks. All limited -> job stays queued with hold reason "all providers limited".
+    No provider switching by clock ever happens here.
+  * F3-7 types, priorities, retries: brief headers type: design|prototype|build|polish|packaging|writing|research|
+    coding|review|ops, priority: high|normal|low (default normal), urgent: yes|no. Without a valid type header job_type()
+    falls back to the kind header, then the game build rule, else "coding" (tuning jobs: difficulty hard without a game
+    build kind are coding = not heavy and never peak-held). Queue order = priority (high, normal, low), then queued_at
+    (FIFO), then id. Retry classes (classify_failure): limit (provider limited / 429 / quota) -> wait limit_retry_s and
+    retry later, never counts against max_attempts; infra (worker died, ssh failed, crash with no output, job vanished,
+    stalled, timeout, device offline) -> requeue and avoid the failed device for infra_avoid_s so it retries on another
+    eligible device; quality (gate fail) -> the existing review() fix loop.
+  * ROUTE log: one line per routing decision in dispatcher.log, e.g.
+    "ROUTE <id> type=build prio=normal -> nuc | nuc ram 72% projected 77% < 80 | scar offline | reason=ok"
+    logged when the decision or reason changes, and always immediately before every START line.
+  * E-6 peak-aware scheduling: peak = Mon-Fri 01:00-04:00 and 06:00-10:00 UTC (= 5-8 PM and 10 PM-2 AM Pacific, i.e.
+    Sunday 5 PM through Friday 2 AM PT, the UTC day offset handled by evaluating the fixed UTC windows). Weekends are
+    off-peak all day. With peak_hold_enabled true (DEFAULT FALSE in the test config) a NEW heavy job (heavy_types:
+    design, prototype, build, polish) is held during peak unless >= peak_min_offpeak (0.70) of its expected_minutes[type]
+    falls in off-peak; brief header urgent: yes bypasses the hold. Running jobs continue; providers never change.
 """
-import ctypes, json, os, re, shutil, sqlite3, subprocess, sys, time
+import ctypes, datetime, json, os, re, shutil, sqlite3, subprocess, sys, time
 from pathlib import Path
 
 BASE = Path(r"C:\AI\shared\hermes-tuning\test-dispatcher")
@@ -55,7 +85,43 @@ DEFAULT_CFG = {
     # Epoch seconds when the done.json gate first went live. Used on the first start of the gate code and
     # persisted in dispatcher-state.json ("gate_since"); later starts reuse the persisted value.
     "gate_since": None,
+    # ---- routing core (Batch C1). Safe defaults: with only the legacy keys a config behaves exactly as before. ----
+    # F3-4: expected extra RAM% per job type; ram_cost_pct["default"] is the fallback.
+    "ram_cost_pct": {"design": 4, "prototype": 8, "build": 15, "polish": 10, "packaging": 4,
+                     "writing": 2, "research": 3, "coding": 6, "review": 2, "ops": 2, "default": 5},
+    "reserve_gb": 2.0,             # free RAM that must remain at the projected load (gateway + dispatcher)
+    # F3-6: read-only provider usage files (missing/stale -> "provider health unknown", never blocks).
+    "provider_health_enabled": True,
+    "provider_stale_s": 1800,
+    "provider_files": {"openkodo": r"C:\hermes\home\plugins\cost-footer\usage-openkodo.json",
+                       "opencode": r"C:\hermes\home\plugins\cost-footer\usage-opencode.json",
+                       "goat": r"C:\hermes\home\plugins\refusal-router\usage-state-commandcode.json"},
+    "limit_state_dir": r"C:\hermes\home\plugins\refusal-router",
+    "limit_state_files": {"openkodo": "limit-state-openkodo.json",
+                          "opencode": "limit-state-opencode_go.json",
+                          "goat": "limit-state-commandcode.json"},
+    # F3-7: Boss's machine order (nuc first while under its gate, then overflow by difficulty), configurable.
+    "nuc_first": True,
+    "overflow_order": {"hard": ["scar", "acer"], "easy": ["acer", "scar"]},
+    "limit_retry_s": 600,          # limit class: wait this long before retrying (does not count against attempts)
+    "infra_avoid_s": 60,           # infra class: keep the job off the device that just failed it for this long
+    # E-6: peak-aware scheduling. peak_hold_enabled is FALSE by default (tuning jobs run during peak).
+    "peak_hold_enabled": False,
+    "peak_windows_utc": [[1, 4], [6, 10]],   # Mon-Fri 01:00-04:00 and 06:00-10:00 UTC
+    "peak_days_utc": [0, 1, 2, 3, 4],        # Monday=0 .. Friday=4 (UTC weekday)
+    "peak_min_offpeak": 0.70,
+    "heavy_types": ["design", "prototype", "build", "polish"],
+    "expected_minutes": {"design": 25, "prototype": 45, "build": 120, "polish": 60, "packaging": 20,
+                         "writing": 15, "research": 20, "coding": 30, "review": 10, "ops": 5, "default": 30},
 }
+
+# ---- Batch C1 routing vocabulary ---------------------------------------------------------------------------
+JOB_TYPES = ("design", "prototype", "build", "polish", "packaging", "writing", "research", "coding", "review", "ops")
+PRIORITIES = ("high", "normal", "low")
+PRIO_RANK = {"high": 0, "normal": 1, "low": 2}
+HEAVY_TYPES = ("design", "prototype", "build", "polish")
+KIND_TO_TYPE = {"game-design": "design", "game-build": "build", "game-polish": "polish", "game-packaging": "packaging"}
+FAILURE_CLASSES = ("infra", "limit", "quality")
 
 
 def log(m):
@@ -359,26 +425,36 @@ def write_drop_marker(slug, state="dropped", reason="", job_id=""):
 
 
 def parse_headers(text):
-    """Header lines at the top of a brief: difficulty, review, notify, title, stage, kind, game."""
+    """Header lines at the top of a brief: difficulty, review, notify, title, stage, kind, game,
+    type, priority, urgent (Batch C1 routing headers)."""
     meta = {}
     for line in (text or "").lstrip("\ufeff").splitlines()[:12]:
-        m = re.match(r"^\s*(difficulty|review|notify|title|stage|kind|game)\s*:\s*(.+?)\s*$", line, re.I)
+        m = re.match(r"^\s*(difficulty|review|notify|title|stage|kind|game|type|priority|urgent)\s*:\s*(.+?)\s*$", line, re.I)
         if m:
             meta[m.group(1).lower()] = m.group(2).strip()
     return meta
 
 
 def make_job(jid, stem, text, c):
-    """Job dict from a brief text (used by intake and tests): headers kind/game feed the build-limit rule."""
+    """Job dict from a brief text (used by intake and tests): headers kind/game feed the build-limit rule,
+    headers type/priority/urgent feed routing (Batch C1)."""
     meta = parse_headers(text)
     diff, review, notify, title = parse_brief(text, c)
     kind = (meta.get("kind") or "").strip().lower()
     game_hdr = (meta.get("game") or "").strip()
     game_slug = "-".join(slug_tokens(game_hdr)) if game_hdr else derive_game_slug(title or stem, jid)
     is_build = kind in GAME_KINDS or (diff == "hard" and bool(game_hdr))
+    jtype = (meta.get("type") or "").strip().lower()
+    if jtype not in JOB_TYPES:
+        jtype = ""  # absent or unknown -> job_type() falls back to kind/difficulty
+    prio = (meta.get("priority") or "").strip().lower()
+    if prio not in PRIORITIES:
+        prio = "normal"
+    urgent = (meta.get("urgent") or "").strip().lower() in ("yes", "true", "1")
     return {"id": jid, "title": title or stem, "difficulty": diff, "review": review, "notify": notify,
             "state": "queued", "attempt": 0, "counted_attempts": 0, "retries": 0, "review_loops": 0, "stage": _stage_of(text),
             "queued_at": time.time(), "game": game_slug, "kind": kind, "game_header": game_hdr, "is_build": is_build,
+            "type": jtype, "priority": prio, "urgent": urgent,
             "contract": CONTRACT_MARK, "history": [], "attempts": []}
 
 
@@ -868,6 +944,348 @@ def _stage_of(text):
     return ""
 
 
+# =====================================================================================================================
+# Routing core (Batch C1): pure functions shared by the dispatcher and tune\tools\route-replay.py. No dispatcher loop,
+# no global state; time and device states are arguments so tests and the replay tool can use a fake clock.
+# =====================================================================================================================
+def job_type(j, c=None):
+    """Job type from the brief type: header, else the kind header, else the game build rule, else 'coding'.
+    Tuning jobs (difficulty hard, no game build kind) fall back to 'coding' so they are never heavy/peak-held."""
+    t = str(j.get("type") or "").strip().lower()
+    if t in JOB_TYPES:
+        return t
+    kind = str(j.get("kind") or "").strip().lower()
+    if kind in KIND_TO_TYPE:
+        return KIND_TO_TYPE[kind]
+    if kind in JOB_TYPES:
+        return kind
+    if j.get("difficulty") == "hard" and j.get("game_header") and not j.get("kind"):
+        return "build"
+    return "coding"
+
+
+def job_priority(j):
+    p = str(j.get("priority") or "normal").strip().lower()
+    return p if p in PRIORITIES else "normal"
+
+
+def queue_key(j):
+    """Queue order: priority first (high, normal, low), then FIFO (queued_at), then id."""
+    return (PRIO_RANK[job_priority(j)], float(j.get("queued_at") or 0), str(j.get("id") or ""))
+
+
+def ram_cost_pct(j, c):
+    tbl = (c or {}).get("ram_cost_pct") or DEFAULT_CFG["ram_cost_pct"]
+    return float(tbl.get(job_type(j, c), tbl.get("default", 5)))
+
+
+def expected_minutes(j, c):
+    tbl = (c or {}).get("expected_minutes") or DEFAULT_CFG["expected_minutes"]
+    return float(tbl.get(job_type(j, c), tbl.get("default", 30)))
+
+
+def _fmt_ts(ts):
+    return datetime.datetime.fromtimestamp(float(ts), datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+
+
+def is_peak(ts, c=None):
+    """True inside a peak window: Mon-Fri 01:00-04:00 and 06:00-10:00 UTC (peak_windows_utc / peak_days_utc).
+    In Pacific time (UTC-8) that is 5-8 PM and 10 PM-2 AM, Sunday 5 PM through Friday 2 AM PT. Evaluating the fixed
+    UTC windows on the UTC weekday handles the day offset and DST (the windows are defined in UTC by policy).
+    Weekends (UTC Sat/Sun, i.e. Friday 2 AM PT through Sunday 5 PM PT) are off-peak all day."""
+    c = c or {}
+    wins = c.get("peak_windows_utc", [[1, 4], [6, 10]])
+    days = c.get("peak_days_utc", [0, 1, 2, 3, 4])
+    dt = datetime.datetime.fromtimestamp(float(ts), datetime.timezone.utc)
+    if dt.weekday() not in days:
+        return False
+    h = dt.hour + dt.minute / 60.0 + dt.second / 3600.0
+    return any(float(a) <= h < float(b) for a, b in wins)
+
+
+def offpeak_fraction(ts, minutes, c=None):
+    """Fraction of a run of `minutes` starting at `ts` that falls in off-peak (1-minute resolution)."""
+    minutes = float(minutes)
+    if minutes <= 0:
+        return 0.0 if is_peak(ts, c) else 1.0
+    n = max(1, int(round(minutes)))
+    peak_min = sum(1 for i in range(n) if is_peak(float(ts) + i * 60.0, c))
+    return max(0.0, min(1.0, (n - peak_min) / float(n)))
+
+
+def peak_hold(j, c, now):
+    """E-6: should this NEW job be held right now? -> (held: bool, why: str).
+    Off when peak_hold_enabled is false (default). Never holds urgent jobs, non-heavy types, or anything off-peak."""
+    if not (c or {}).get("peak_hold_enabled"):
+        return False, "peak_hold_enabled=false"
+    if j.get("urgent"):
+        return False, "urgent"
+    t = job_type(j, c)
+    heavy = tuple(c.get("heavy_types") or HEAVY_TYPES)
+    if t not in heavy:
+        return False, f"type {t} not heavy"
+    if not is_peak(now, c):
+        return False, "off-peak"
+    exp = expected_minutes(j, c)
+    frac = offpeak_fraction(now, exp, c)
+    need = float(c.get("peak_min_offpeak", 0.70))
+    if frac + 1e-9 >= need:
+        return False, f"offpeak {frac * 100:.0f}% >= {need * 100:.0f}%"
+    return True, f"peak hold: {t} expected {exp:g} min, only {frac * 100:.0f}% off-peak (< {need * 100:.0f}%)"
+
+
+# ---- F3-6 provider health ----------------------------------------------------------------------------------
+def _provider_from_usage(name, path, now, stale):
+    """Read ONE usage file (read-only). -> (state, why); state in ok|limited|unknown. Missing/stale -> unknown."""
+    try:
+        d = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return "unknown", "file missing"
+    except Exception:
+        return "unknown", "unreadable"
+    if not isinstance(d, dict):
+        return "unknown", "bad shape"
+    fresh = lambda at: isinstance(at, (int, float)) and not isinstance(at, bool) and 0 <= now - float(at) <= stale
+    if name == "openkodo":
+        if not fresh(d.get("at")):
+            return "unknown", "stale"
+        vals = {k: d.get(k) for k in ("h5", "d7", "plan") if isinstance(d.get(k), (int, float))}
+        if not vals:
+            return "unknown", "no window fields"
+        hi = [f"{k}={v:g}%" for k, v in vals.items() if v >= 100]
+        return ("limited", ",".join(hi)) if hi else ("ok", "")
+    if name == "opencode":
+        if not fresh(d.get("at")):
+            return "unknown", "stale"
+        hits = []
+        for w in ("fiveHour", "weekly", "monthly"):
+            wv = d.get(w)
+            if not isinstance(wv, dict):
+                continue
+            pct = wv.get("percent")
+            stt = str(wv.get("status") or "").strip().lower()
+            if (isinstance(pct, (int, float)) and pct >= 100) or stt in ("limited", "exceeded", "blocked",
+                                                                           "rate_limited", "over_limit", "error"):
+                hits.append(w)
+        return ("limited", ",".join(hits)) if hits else ("ok", "")
+    if name == "goat":
+        real = d.get("real") if isinstance(d.get("real"), dict) else {}
+        at = real.get("at") if fresh(real.get("at")) else d.get("updated")
+        if not fresh(at):
+            return "unknown", "stale"
+        hits = []
+        for w in ("fiveHour", "weekly", "monthly"):
+            rw = real.get(w)
+            if isinstance(rw, dict) and rw.get("exceeded"):
+                hits.append(w)
+        for w, wv in (d.get("windows") or {}).items():
+            if isinstance(wv, dict):
+                cap, cr = wv.get("cap"), wv.get("credits")
+                if isinstance(cap, (int, float)) and cap > 0 and isinstance(cr, (int, float)) and cr >= cap:
+                    hits.append(w)
+        for w, until in (d.get("forced") or {}).items():
+            if isinstance(until, (int, float)) and float(until) > now and w in ("fiveHour", "weekly", "monthly"):
+                hits.append(w + " forced")
+        return ("limited", ",".join(hits)) if hits else ("ok", "")
+    return "unknown", "no rule"
+
+
+def provider_health(c, now=None):
+    """F3-6: read the usage files the router/cost-footer already write. -> {providers{}, all_limited, unknown, detail}.
+    Provider is limited when refusal-router's limit-state-<name>.json has until > now, or the usage file says so.
+    Missing/stale file -> unknown (never blocks). Only ALL THREE limited (openkodo, opencode, goat) blocks launches."""
+    now = time.time() if now is None else float(now)
+    stale = float((c or {}).get("provider_stale_s", 1800))
+    files = (c or {}).get("provider_files") or {}
+    ldir = Path(str((c or {}).get("limit_state_dir") or r"C:\hermes\home\plugins\refusal-router"))
+    lfiles = (c or {}).get("limit_state_files") or {}
+    out = {"providers": {}, "all_limited": False, "unknown": False, "detail": "", "at": now}
+    for name in ("openkodo", "opencode", "goat"):
+        state, why = "unknown", ""
+        lf = ldir / str(lfiles.get(name, f"limit-state-{name}.json"))
+        try:
+            ld = json.loads(lf.read_text(encoding="utf-8-sig"))
+            until = float(ld.get("until") or 0)
+            if until > now:
+                state, why = "limited", f"router limit until {_fmt_ts(until)}"
+        except FileNotFoundError:
+            pass
+        except Exception:
+            pass
+        if state == "unknown":
+            fp = files.get(name)
+            state, why = _provider_from_usage(name, fp, now, stale) if fp else ("unknown", "no path")
+        out["providers"][name] = {"state": state, "why": why}
+    states = [v["state"] for v in out["providers"].values()]
+    out["all_limited"] = all(s == "limited" for s in states)
+    out["unknown"] = any(s == "unknown" for s in states)
+    out["detail"] = " ".join(f"{n}={v['state']}" + (f"({v['why']})" if v["why"] else "")
+                             for n, v in out["providers"].items())
+    return out
+
+
+# ---- F3-7 failure classes ------------------------------------------------------------------------------------
+_LIMIT_RE = re.compile(r"\b429\b|provider limited|all providers limited|rate[ _-]?limit|usage limit|quota|"
+                       r"credit limit|out of credits|too many requests", re.I)
+_QUALITY_RE = re.compile(r"gate fail|gate failed|self[- ]?score|quality|low score|review fail|missing proof", re.I)
+
+
+def classify_failure(why="", out=""):
+    """Retry class of a failed attempt (F3-7):
+      limit   - provider limited / HTTP 429 / quota / out of credits: wait limit_retry_s, retry later, never counts
+                against max_attempts.
+      quality - gate fail / low self-score: the existing review() fix loop owns it (never requeued here).
+      infra   - everything else: worker died, ssh failed, crash with no output, job vanished, stalled, timeout,
+                device offline. The job is requeued and kept off the failed device (infra_avoid_s) so it retries on
+                another eligible device."""
+    hay = str(why or "")
+    tail = str(out or "")[-2000:]
+    if _LIMIT_RE.search(hay) or _LIMIT_RE.search(tail):
+        return "limit"
+    if _QUALITY_RE.search(hay):
+        return "quality"
+    return "infra"
+
+
+# ---- F3-4 / F3-7 routing decision (pure) ---------------------------------------------------------------------
+def route_order(c, j, states=None):
+    """Device order for this job: primary (NUC) first while nuc_first is true, then overflow_order[difficulty]
+    (config; legacy difficulty_map is the fallback). Only devices configured in c["devices"] (or present in states)."""
+    prim = (c or {}).get("primary", "nuc")
+    ov = ((c or {}).get("overflow_order") or {}).get(j.get("difficulty"))
+    if not ov:
+        ov = [d for d in ((c or {}).get("difficulty_map") or {}).get(j.get("difficulty", "hard"), []) if d != prim]
+    known = set(((c or {}).get("devices") or {}).keys()) or set((states or {}).keys())
+    order = []
+    if (c or {}).get("nuc_first", True) and prim not in ov:
+        order.append(prim)
+    for d in ov:
+        if d not in order:
+            order.append(d)
+    if not order:
+        order = [prim]
+    return [d for d in order if d in known] or list(known)[:1]
+
+
+def _dev_ram_gb(st):
+    for k in ("ram_gb", "total_gb"):
+        v = (st or {}).get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+            return float(v)
+    return None
+
+
+def device_check(c, j, name, st, now, cost=None):
+    """F3-4 check of one device for one job -> (True eligible | False full/offline | None settling, text, info).
+    text is the ROUTE fragment, e.g. 'ram 72% projected 77% < 80' or 'offline'."""
+    dev = ((c or {}).get("devices") or {}).get(name, {}) or {}
+    if dev.get("disabled"):
+        return False, "disabled", {}
+    if not st or not st.get("online"):
+        return False, "offline", {}
+    if st.get("worker_alive") is False:
+        return False, "worker not running", {}
+    av = (j.get("avoid") or {}).get(name, 0)
+    if av and float(av) > now:
+        return False, f"avoided after infra failure until {_fmt_ts(av)}", {}
+    gate = float(dev.get("ram_gate_pct", 80 if name == (c or {}).get("primary", "nuc") else 85))
+    cost = ram_cost_pct(j, c) if cost is None else float(cost)
+    ram = st.get("ram")
+    if not isinstance(ram, (int, float)):
+        return False, "ram unknown", {}
+    pending = float(st.get("pending_pct") or 0)
+    projected = float(ram) + cost + pending
+    txt = f"ram {float(ram):g}% projected {projected:g}%" + (f" (+{pending:g}% pending)" if pending else "")
+    if projected >= gate:
+        return False, f"{txt} >= {gate:g}", {"projected": projected}
+    rg = _dev_ram_gb(st)
+    reserve = float((c or {}).get("reserve_gb", 2.0))
+    if rg:
+        free = rg * (100.0 - projected) / 100.0
+        if free < reserve:
+            return False, f"{txt} free {free:.1f}GB < {reserve:g}GB reserve", {"projected": projected, "free_gb": free}
+    settle = float((c or {}).get("settle_s", 20))
+    last = float(st.get("last_launch") or 0)
+    if st.get("settling") or (last and now - last < settle):
+        return None, f"{txt} settling", {"projected": projected}
+    mj = dev.get("max_jobs")
+    if mj and int(st.get("running") or 0) >= int(mj):
+        return False, f"{txt} max_jobs {int(mj)}", {"projected": projected}
+    return True, f"{txt} < {gate:g}", {"projected": projected}
+
+
+def route_line(j, res):
+    """ROUTE log line for a decision:
+    ROUTE <id> type=<type> prio=<prio> -> <device|none> | <dev status> | ... | reason=<reason>"""
+    parts = res.get("parts") or []
+    dev = res.get("device") or "none"
+    return (f"ROUTE {j.get('id')} type={res.get('type') or job_type(j)} prio={res.get('prio') or job_priority(j)} "
+            f"-> {dev} | " + " | ".join(parts) + f" | reason={res.get('reason') or 'ok'}")
+
+
+def _parts(c, j, states, now, cost=None):
+    return [f"{n} {device_check(c, j, n, (states or {}).get(n), now, cost)[1]}" for n in route_order(c, j, states)]
+
+
+def route(c, j, states, now=None, health=None):
+    """THE routing function (dispatcher + route-replay). Pure. states: {name: {online, worker_alive, ram, ram_gb,
+    disabled, running, settling, pending_pct, last_launch}}. Returns dict with device (name or None), held, wait,
+    hold_class, reason, parts, type, prio, line."""
+    now = time.time() if now is None else float(now)
+    c = c or DEFAULT_CFG
+    typ, prio = job_type(j, c), job_priority(j)
+    cost = ram_cost_pct(j, c)
+    res = {"device": None, "type": typ, "prio": prio, "wait": False, "held": False, "hold_class": "",
+           "reason": "", "parts": [], "cost_pct": cost, "now": now}
+    # 1) per-job / global holds that do not depend on any device
+    rnb = float(j.get("retry_not_before") or 0)
+    if rnb > now:
+        res.update(held=True, hold_class="limit", reason=f"provider limited: wait and retry after {_fmt_ts(rnb)}")
+        res["parts"] = _parts(c, j, states, now, cost)
+        res["line"] = route_line(j, res)
+        return res
+    h = health
+    if h is None and (c or {}).get("provider_health_enabled", True):
+        h = provider_health(c, now)
+    if h is not None:
+        res["health"] = h
+        if h.get("all_limited"):
+            res.update(held=True, hold_class="limit", reason="all providers limited")
+            res["parts"] = _parts(c, j, states, now, cost)
+            res["line"] = route_line(j, res)
+            return res
+    held, why = peak_hold(j, c, now)
+    if held:
+        res.update(held=True, hold_class="peak", reason=why)
+        res["parts"] = _parts(c, j, states, now, cost)
+        res["line"] = route_line(j, res)
+        return res
+    # 2) devices in order (NUC first, then overflow by difficulty)
+    order = route_order(c, j, states)
+    for i, name in enumerate(order):
+        ok, why, _info = device_check(c, j, name, states.get(name), now, cost)
+        res["parts"].append(f"{name} {why}")
+        if ok is True:
+            res["device"] = name
+            res["reason"] = "ok"
+            # informational status of the remaining devices (same format as the brief's example line)
+            for other in order[i + 1:]:
+                res["parts"].append(f"{other} {device_check(c, j, other, states.get(other), now, cost)[1]}")
+            break
+        if ok is None:
+            res["wait"] = True
+    if res["device"] is None:
+        res["held"] = True
+        if res["wait"]:
+            res["hold_class"] = "settling"
+            res["reason"] = "settling: waiting for fresh RAM reading"
+        else:
+            res["hold_class"] = "capacity"
+            res["reason"] = "no device room"
+    res["line"] = route_line(j, res)
+    return res
+
+
 class D:
     def __init__(self):
         st = lj(STATEF, {})
@@ -1108,6 +1526,7 @@ class D:
 
     # ---- device eligibility ----------------------------------------------------------------------------------
     def can_take(self, c, name):
+        """Legacy pre-C1 capacity check (kept for callers/tests that do not pass a job). New routing uses route()."""
         dev = c["devices"].get(name)
         if not dev or dev.get("disabled"):
             return False, "disabled"
@@ -1127,19 +1546,49 @@ class D:
             return False, f"max_jobs {mj}"
         return True, "ok"
 
+    def device_states(self, c, now=None):
+        """Routing snapshot of every configured device for route(): the report plus F3-4 pending_pct = ram_cost_pct
+        of jobs already launched on that device inside the settle window whose RAM is not in the reading yet."""
+        now = time.time() if now is None else float(now)
+        settle = float(c.get("settle_s", 20))
+        states = {}
+        for name, dev in (c.get("devices") or {}).items():
+            rep = self.reports.get(name)
+            last = float(self.last_launch.get(name, 0) or 0)
+            st = {"online": rep is not None,
+                  "worker_alive": bool(rep.get("worker_alive")) if rep else False,
+                  "ram": rep.get("ram") if rep else None,
+                  "ram_gb": ((rep or {}).get("ram_gb") or (rep or {}).get("total_gb") or dev.get("ram_gb") or 16.0),
+                  "disabled": bool(dev.get("disabled")),
+                  "running": sum(1 for x in self.jobs.values() if x.get("state") == "running" and x.get("device") == name),
+                  "settling": False, "pending_pct": 0.0, "last_launch": last}
+            if rep and last and now - last < settle and float(rep.get("at", 0) or 0) < last + settle:
+                st["settling"] = True
+            pend = 0.0
+            for x in self.jobs.values():
+                if x.get("state") == "running" and x.get("device") == name:
+                    started = float(x.get("started") or 0)
+                    if started and now - started < settle:
+                        pend += ram_cost_pct(x, c)
+            st["pending_pct"] = pend
+            states[name] = st
+        return states
+
+    def route_job(self, c, j, now=None, health=None):
+        """F3-4/F3-6/F3-7: routing decision for one job through the shared pure route() function."""
+        now = time.time() if now is None else float(now)
+        if health is None and c.get("provider_health_enabled", True):
+            health = provider_health(c, now)
+        return route(c, j, self.device_states(c, now), now, health=health)
+
     def pick(self, c, j):
-        """-> device name, or None (wait). NUC first; settling means wait for a fresh reading, not overflow."""
-        order = [c["primary"]] + [d for d in c["difficulty_map"].get(j["difficulty"], []) if d != c["primary"]]
-        for name in order:
-            ok, why = self.can_take(c, name)
-            if ok:
-                return name
-            if ok is None:
-                return None  # this device may still have room; re-read its RAM first
-        return None
+        """-> device name or None (wait/hold). NUC first while it is under its gate; overflow by difficulty
+        (hard -> scar, acer; easy -> acer, scar) while the laptop is under 85%; none when every device is full."""
+        res = self.route_job(c, j)
+        return res.get("device")
 
     # ---- launch / collect ---------------------------------------------------------------------------------
-    def launch(self, c, j, name):
+    def launch(self, c, j, name, route_res=None):
         dev = c["devices"][name]
         if j.get("state") == "dropped" or (SHARED / j["id"] / "DROPPED.md").exists():
             j["state"] = "dropped"
@@ -1176,23 +1625,44 @@ class D:
             j["review_loop_pending"] = False
         else:
             j["counted_attempts"] = old_counted + 1
+        j["_counted_this_attempt"] = not review_launch
         key = new_key
         j.update({"state": "running", "device": name, "key": key, "started": time.time(), "last_progress": time.time()})
-        j.pop("stalled", None)
-        j.pop("stall_flagged", None)
-        j.pop("stall_flag_act", None)
+        for k in ("stalled", "stall_flagged", "stall_flag_act", "hold_reason", "hold_class", "retry_not_before", "avoid"):
+            j.pop(k, None)
         self.mark_attempt(j, key, "running", {"attempt": j["attempt"], "device": name, "started": time.time()})
         j["history"].append({"t": time.time(), "event": "start", "device": name, "key": key,
                              "ram": (self.reports.get(name) or {}).get("ram"),
                              "counted_attempt": j.get("counted_attempts"), "review_loop": review_launch})
         self.last_launch[name] = time.time()
         self.jstatus(j); self.save()
+        # ROUTE line immediately before every START (F3-7). schedule() passes the decision it just made (job key
+        # _route_res); a direct launch() call (tests, manual) computes it here so the guarantee holds either way.
+        if route_res is None:
+            route_res = j.pop("_route_res", None)
+        if route_res is None:
+            try:
+                route_res = self.route_job(c, j)
+            except Exception:
+                route_res = None
+        if route_res is None:
+            route_res = {"device": name, "type": job_type(j, c), "prio": job_priority(j), "reason": "ok", "parts": []}
+        route_res = dict(route_res)
+        route_res["device"] = name
+        log(route_line(j, route_res))
         log(f"START {j['id']} on {name} (key {key}, difficulty {j['difficulty']}, RAM {(self.reports.get(name) or {}).get('ram')}%, "
             f"counted_attempt={j.get('counted_attempts')}, review_loop={review_launch})")
         slack(c, f"[device-router] START {j['title']} on {name.upper()} ({j['difficulty']}, attempt {j.get('counted_attempts')})", j)
         return True
 
-    def requeue(self, c, j, why):
+    def requeue(self, c, j, why, cls=None):
+        """Requeue/fail a job after an attempt. F3-7 retry classes:
+          limit   -> provider limited / 429: wait limit_retry_s, retry later, never counts against max_attempts
+          infra   -> worker died / ssh failed / crash with no output / stalled / timeout / offline: requeue and avoid
+                     the device that failed it for infra_avoid_s, so it retries on another eligible device
+          quality -> gate fail: owned by review()'s fix loop (if it ever arrives here it uses the legacy counted path)"""
+        cls = cls or classify_failure(why)
+        j["retry_class"] = cls
         if PAUSED.exists():
             self.pause_job(c, j, why)
             return
@@ -1202,8 +1672,26 @@ class D:
             j["ended"] = time.time()
             self.jstatus(j)
             return
+        if cls == "limit":
+            # Wait and retry later: refund the attempt counter so a provider limit never uses up max_attempts.
+            if j.pop("_counted_this_attempt", False) and int(j.get("counted_attempts", 0)) > 0:
+                j["counted_attempts"] = int(j.get("counted_attempts", 0)) - 1
+            wait_s = float(c.get("limit_retry_s", 600))
+            j["retry_not_before"] = time.time() + wait_s
+            j["state"] = "queued"
+            j["review_loop_pending"] = False
+            j["hold_reason"] = "provider limited: wait and retry later"
+            j["history"].append({"t": time.time(), "event": "requeue", "class": "limit", "why": why,
+                                 "device": j.get("device"), "retry_not_before": j["retry_not_before"]})
+            log(f"REQUEUE {j['id']} class=limit ({why}) not counted, retry after {_fmt_ts(j['retry_not_before'])} "
+                f"counted_attempts={int(j.get('counted_attempts', 0))}/{int(c.get('max_attempts', 2))}")
+            self.jstatus(j)
+            return
         j["retries"] = int(j.get("retries", 0)) + 1
-        j["history"].append({"t": time.time(), "event": "requeue", "why": why, "device": j.get("device")})
+        if cls == "infra" and j.get("device"):
+            av = j.setdefault("avoid", {})
+            av[j["device"]] = time.time() + float(c.get("infra_avoid_s", 60))
+        j["history"].append({"t": time.time(), "event": "requeue", "class": cls, "why": why, "device": j.get("device")})
         cap = int(c.get("max_attempts", 2))
         counted = int(j.get("counted_attempts", 0))
         if counted >= cap:
@@ -1211,12 +1699,13 @@ class D:
             j["reason"] = why
             j["ended"] = time.time()
             j["history"].append({"t": time.time(), "event": "failed", "why": why, "device": j.get("device")})
-            log(f"FAILED {j['id']} ({why}), max attempts ({cap}) reached")
+            log(f"FAILED {j['id']} class={cls} ({why}), max attempts ({cap}) reached")
             notify_thread(c, f"[device-router] FAILED {j['title']} on {str(j.get('device')).upper()}: {why} (max {cap} attempts reached)", j)
         else:
             j["state"] = "queued"
             j["review_loop_pending"] = False
-            log(f"REQUEUE {j['id']} ({why}) retry {j['retries']} counted_attempts={counted}/{cap}")
+            av_note = f" avoid={j.get('avoid')}" if cls == "infra" else ""
+            log(f"REQUEUE {j['id']} class={cls} ({why}) retry {j['retries']} counted_attempts={counted}/{cap}{av_note}")
         self.jstatus(j)
 
     def collect(self, c):
@@ -1327,7 +1816,8 @@ class D:
                 self.jstatus(j)
             else:
                 self.mark_attempt(j, j["key"], "failed", {"exit": js.get("exit"), "ended": time.time()})
-                self.requeue(c, j, f"{st} exit={js.get('exit')}" + ("" if out else " (no output)"))
+                why = f"{st} exit={js.get('exit')}" + ("" if out else " (no output)")
+                self.requeue(c, j, why, cls=classify_failure(why, out))
 
     # ---- Opus review gate ---------------------------------------------------------------------------------
     @staticmethod
@@ -1490,8 +1980,9 @@ class D:
                 self.jstatus(j)
                 continue
             why = "gate failed: " + "; ".join(missing)
-            j["history"].append({"t": time.time(), "event": "gate-fail", "missing": missing})
-            log(f"GATE FAIL {j['id']}: " + "; ".join(missing))
+            j["retry_class"] = "quality"
+            j["history"].append({"t": time.time(), "event": "gate-fail", "class": "quality", "missing": missing})
+            log(f"GATE FAIL {j['id']} class=quality: " + "; ".join(missing))
             if int(j.get("review_loops", 0)) < max_loops:
                 j["review_loops"] = int(j.get("review_loops", 0)) + 1
                 j["review_loop_pending"] = True
@@ -1525,15 +2016,26 @@ class D:
             self.drop_job(c, j, d, "parked", reason,
                           f"[device-router] GATE FAIL {j['title']}: {len(missing)} missing item(s) after {j['review_loops']} fix loops - parked, needs Retard")
 
-    # ---- scheduling: FIFO, build limits (max_builds, max_builds_per_game) ------------------------------------
+    # ---- scheduling: priority then FIFO, routing core (C1), build limits (max_builds, max_builds_per_game) --------
     def schedule(self, c):
-        """Launch queued jobs in FIFO order. Build jobs over the build limit are skipped (continue) so non-build jobs
-        behind them are never blocked; a device with no room stops the FIFO (break). Returns launched jobs."""
+        """Launch queued jobs: priority first (high, normal, low), then FIFO (queued_at). Each job goes through
+        route() (F3-4 projected RAM, F3-6 provider health, F3-7 types, E-6 peak hold) and every launch writes a ROUTE
+        line immediately before its START line. A job held globally (all providers limited, limit retry window, peak
+        hold) is skipped so lighter jobs behind it can run; a job with no device room stops the pass (break, as
+        before). Build jobs over the build limit are skipped (continue). Returns launched jobs."""
         launched = []
         max_b = c.get("max_builds"); max_b = 2 if max_b is None else int(max_b)
         max_g = c.get("max_builds_per_game"); max_g = 1 if max_g is None else int(max_g)
         running = [x for x in self.jobs.values() if x.get("state") == "running"]
-        queued = sorted([x for x in self.jobs.values() if x.get("state") == "queued"], key=lambda x: x.get("queued_at", 0))
+        now = time.time()
+        h = provider_health(c, now) if c.get("provider_health_enabled", True) else None
+        if h is not None and h.get("unknown") and not h.get("all_limited"):
+            if getattr(self, "_ph_sig", None) != h["detail"]:
+                self._ph_sig = h["detail"]
+                log(f"PROVIDER-HEALTH unknown ({h['detail']}) - not blocking launches")
+        elif h is not None:
+            self._ph_sig = None
+        queued = sorted([x for x in self.jobs.values() if x.get("state") == "queued"], key=queue_key)
         for j in queued:
             bld = is_build_job(j)
             if bld:
@@ -1543,9 +2045,27 @@ class D:
                         j["build_wait_note"] = why
                         log(f"BUILD-WAIT {j['id']}: {why}")
                     continue
-            name = self.pick(c, j)
+            res = route(c, j, self.device_states(c, now), now, health=h)
+            name = res.get("device")
             if not name:
-                break  # FIFO: wait for capacity / fresh RAM reading
+                # Compatibility: a test or caller that stubbed pick() (pre-C1 style) still gets its device choice.
+                if getattr(self.pick, "__func__", None) is not D.pick:
+                    alt = self.pick(c, j)
+                    if alt:
+                        name = alt
+                        res = dict(res, device=alt, held=False, hold_class="", reason="ok")
+            if not name:
+                if j.get("hold_reason") != res["reason"] or j.get("hold_class") != res.get("hold_class"):
+                    log(res["line"])
+                    self.jstatus(j)  # expose hold_reason/hold_class in status.json for the dashboard
+                j["hold_reason"] = res["reason"]
+                j["hold_class"] = res.get("hold_class", "")
+                if res.get("hold_class") in ("peak", "limit", "settling"):
+                    continue  # global/per-job hold: let other queued jobs behind it try
+                break  # no device room: stop the pass (FIFO, as before)
+            j.pop("hold_reason", None)
+            j.pop("hold_class", None)
+            j["_route_res"] = dict(res, device=name)
             if self.launch(c, j, name):
                 j.pop("build_wait_note", None)
                 launched.append(j)

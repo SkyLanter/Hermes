@@ -1,45 +1,118 @@
 ﻿{
-    "enabled":  true,
-    "poll_s":  15,
-    "poll_busy_s":  5,
-    "settle_s":  20,
-    "devices":  {
-                    "nuc":  {
-                                "local":  true,
-                                "ram_gate_pct":  80,
-                                "max_jobs":  2
-                            }
-                },
-    "primary":  "nuc",
-    "difficulty_map":  {
-                           "hard":  [
-                                        "nuc"
-                                    ],
-                           "easy":  [
-                                        "nuc"
-                                    ]
-                       },
-    "max_retries":  2,
-    "offline_requeue_s":  90,
-    "job_timeout_min":  240,
-    "slack":  {
-                  "enabled":  false,
-                  "target":  "",
-                  "progress_min":  10,
-                  "status_min":  30
-              },
-    "review":  {
-                   "enabled":  true,
-                   "pass_score":  9,
-                   "max_loops":  2,
-                   "mode":  "hermes-self",
-                   "min_loops":  5
-               },
-    "gate_since":  1797485499,
-    "max_attempts":  2,
-    "max_builds":  2,
-    "max_builds_per_game":  1,
-    "heartbeat_s":  60,
-    "stall_flag_min":  45,
-    "stall_kill_min":  90
+    "enabled": true,
+    "poll_s": 15,
+    "poll_busy_s": 5,
+    "settle_s": 20,
+    "devices": {
+        "nuc": {
+            "local": true,
+            "ram_gate_pct": 80,
+            "max_jobs": 2
+        }
+    },
+    "primary": "nuc",
+    "difficulty_map": {
+        "hard": [
+            "nuc"
+        ],
+        "easy": [
+            "nuc"
+        ]
+    },
+    "max_retries": 2,
+    "offline_requeue_s": 90,
+    "job_timeout_min": 240,
+    "slack": {
+        "enabled": false,
+        "target": "",
+        "progress_min": 10,
+        "status_min": 30
+    },
+    "review": {
+        "enabled": true,
+        "pass_score": 9,
+        "max_loops": 2,
+        "mode": "hermes-self",
+        "min_loops": 5
+    },
+    "gate_since": 1797485499,
+    "max_attempts": 2,
+    "max_builds": 2,
+    "max_builds_per_game": 1,
+    "heartbeat_s": 60,
+    "stall_flag_min": 45,
+    "stall_kill_min": 90,
+    "ram_cost_pct": {
+        "design": 4,
+        "prototype": 8,
+        "build": 15,
+        "polish": 10,
+        "packaging": 4,
+        "writing": 2,
+        "research": 3,
+        "coding": 6,
+        "review": 2,
+        "ops": 2,
+        "default": 5
+    },
+    "reserve_gb": 2.0,
+    "provider_health_enabled": true,
+    "provider_stale_s": 1800,
+    "limit_state_dir": "C:\\hermes\\home\\plugins\\refusal-router",
+    "provider_files": {
+        "openkodo": "C:\\hermes\\home\\plugins\\cost-footer\\usage-openkodo.json",
+        "opencode": "C:\\hermes\\home\\plugins\\cost-footer\\usage-opencode.json",
+        "goat": "C:\\hermes\\home\\plugins\\refusal-router\\usage-state-commandcode.json"
+    },
+    "nuc_first": true,
+    "overflow_order": {
+        "hard": [
+            "scar",
+            "acer"
+        ],
+        "easy": [
+            "acer",
+            "scar"
+        ]
+    },
+    "limit_retry_s": 600,
+    "infra_avoid_s": 60,
+    "peak_hold_enabled": false,
+    "peak_windows_utc": [
+        [
+            1,
+            4
+        ],
+        [
+            6,
+            10
+        ]
+    ],
+    "peak_days_utc": [
+        0,
+        1,
+        2,
+        3,
+        4
+    ],
+    "peak_min_offpeak": 0.7,
+    "heavy_types": [
+        "design",
+        "prototype",
+        "build",
+        "polish"
+    ],
+    "expected_minutes": {
+        "design": 25,
+        "prototype": 45,
+        "build": 120,
+        "polish": 60,
+        "packaging": 20,
+        "writing": 15,
+        "research": 20,
+        "coding": 30,
+        "review": 10,
+        "ops": 5,
+        "default": 30
+    }
 }
