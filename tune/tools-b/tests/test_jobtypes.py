@@ -332,8 +332,9 @@ class TestWorkerHook(unittest.TestCase):
         self.assertEqual(cmd[-2:], ["--usage-file", str(d / "usage.json")])
         self.assertNotIn("-t", cmd)
         self.assertNotIn("-s", cmd)
-        self.assertNotIn("[Call budget:", cmd[3])
-        self.assertTrue(cmd[3].endswith("===== END JOB BRIEF ====="))
+        prompt = cmd[4]
+        self.assertNotIn("[Call budget:", prompt)
+        self.assertTrue(prompt.endswith("===== END JOB BRIEF ====="))
 
     def test_hook_survives_missing_config(self):
         old = os.environ.get("HERMES_JOB_TYPES")
