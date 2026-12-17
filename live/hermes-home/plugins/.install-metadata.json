@@ -1,0 +1,185 @@
+{
+  "advanced-delegation": {
+    "catalog": {
+      "name": "advanced-delegation",
+      "pin": "a2cd37a61a887b9f82125be046bb7e096e349610",
+      "repo": "https://github.com/NousResearch/hermes-official-plugins",
+      "sha": "a2cd37a61a887b9f82125be046bb7e096e349610",
+      "tier": "official"
+    },
+    "pinned": true,
+    "revision": "a2cd37a61a887b9f82125be046bb7e096e349610",
+    "source": "https://github.com/NousResearch/hermes-official-plugins#advanced-delegation"
+  },
+  "agent-importers": {
+    "catalog": {
+      "name": "agent-importers",
+      "pin": "f814c83d070944b376f16b20379867d64cef3d4b",
+      "repo": "https://github.com/NousResearch/hermes-official-plugins",
+      "sha": "f814c83d070944b376f16b20379867d64cef3d4b",
+      "tier": "official"
+    },
+    "pinned": true,
+    "revision": "f814c83d070944b376f16b20379867d64cef3d4b",
+    "source": "https://github.com/NousResearch/hermes-official-plugins#agent-importers"
+  },
+  "claude-subscription-directsdk-experimental": {
+    "catalog": {
+      "name": "claude-subscription-directsdk",
+      "pin": "6e95f2cbbd02617fecf21ffdd85e635cf18b7887",
+      "repo": "https://github.com/NousResearch/hermes-official-plugins",
+      "sha": "6e95f2cbbd02617fecf21ffdd85e635cf18b7887",
+      "tier": "official"
+    },
+    "pinned": true,
+    "revision": "6e95f2cbbd02617fecf21ffdd85e635cf18b7887",
+    "source": "https://github.com/NousResearch/hermes-official-plugins#claude-subscription-directsdk"
+  },
+  "google": {
+    "catalog": {
+      "name": "google",
+      "pin": "b39209a8450d8c67adcc25a6f988574574681da1",
+      "repo": "https://github.com/NousResearch/hermes-official-plugins",
+      "sha": "b39209a8450d8c67adcc25a6f988574574681da1",
+      "tier": "official"
+    },
+    "pinned": true,
+    "revision": "b39209a8450d8c67adcc25a6f988574574681da1",
+    "source": "https://github.com/NousResearch/hermes-official-plugins#google"
+  },
+  "hermes-mobile-app-connector": {
+    "catalog": {
+      "name": "hermes-mobile-app-connector",
+      "pin": "b9edfe2e231aa896917703dc7c968cf51a7ac322",
+      "repo": "https://github.com/NousResearch/hermes-official-plugins",
+      "sha": "b9edfe2e231aa896917703dc7c968cf51a7ac322",
+      "tier": "official"
+    },
+    "pinned": true,
+    "revision": "b9edfe2e231aa896917703dc7c968cf51a7ac322",
+    "source": "https://github.com/NousResearch/hermes-official-plugins#hermes-mobile-app-connector"
+  },
+  "hermes-monid": {
+    "pinned": false,
+    "revision": "c319740db6a2350ce22b6672b2acf4d16ab191f4",
+    "source": "https://github.com/Adolanium/hermes-monid-plugin.git"
+  },
+  "hermes-security": {
+    "catalog": {
+      "name": "hermes-security",
+      "pin": "f814c83d070944b376f16b20379867d64cef3d4b",
+      "repo": "https://github.com/NousResearch/hermes-official-plugins",
+      "sha": "f814c83d070944b376f16b20379867d64cef3d4b",
+      "tier": "official"
+    },
+    "pinned": true,
+    "revision": "f814c83d070944b376f16b20379867d64cef3d4b",
+    "source": "https://github.com/NousResearch/hermes-official-plugins#hermes-security"
+  },
+  "hermes-telemetry": {
+    "catalog": {
+      "name": "hermes-telemetry",
+      "pin": "ce308e32a4a35257b686c613bfff998ca43edee5",
+      "repo": "https://github.com/nujovich/hermes-telemetry",
+      "sha": "ce308e32a4a35257b686c613bfff998ca43edee5",
+      "tier": "community"
+    },
+    "pinned": true,
+    "revision": "ce308e32a4a35257b686c613bfff998ca43edee5",
+    "source": "https://github.com/nujovich/hermes-telemetry"
+  },
+  "hwiki": {
+    "catalog": {
+      "name": "hwiki",
+      "pin": "d1961956eaafbd64fef71cb7135d475efcc8f954",
+      "repo": "https://github.com/ottosulin/hwiki",
+      "sha": "d1961956eaafbd64fef71cb7135d475efcc8f954",
+      "tier": "community"
+    },
+    "pinned": true,
+    "revision": "d1961956eaafbd64fef71cb7135d475efcc8f954",
+    "source": "https://github.com/ottosulin/hwiki"
+  },
+  "inbox": {
+    "catalog": {
+      "name": "inbox",
+      "pin": "f9fd3a3f3990369e7a8b01eccc7fd2eba9f10bc7",
+      "repo": "https://github.com/NousResearch/hermes-labs-plugins",
+      "sha": "f9fd3a3f3990369e7a8b01eccc7fd2eba9f10bc7",
+      "tier": "community"
+    },
+    "pinned": true,
+    "revision": "f9fd3a3f3990369e7a8b01eccc7fd2eba9f10bc7",
+    "source": "https://github.com/NousResearch/hermes-labs-plugins#inbox"
+  },
+  "mcp-serve": {
+    "catalog": {
+      "name": "mcp-serve",
+      "pin": "a2cd37a61a887b9f82125be046bb7e096e349610",
+      "repo": "https://github.com/NousResearch/hermes-official-plugins",
+      "sha": "a2cd37a61a887b9f82125be046bb7e096e349610",
+      "tier": "official"
+    },
+    "pinned": true,
+    "revision": "a2cd37a61a887b9f82125be046bb7e096e349610",
+    "source": "https://github.com/NousResearch/hermes-official-plugins#mcp-serve"
+  },
+  "memory-wiki": {
+    "catalog": {
+      "name": "hermes-memory-wiki",
+      "pin": "a2cd37a61a887b9f82125be046bb7e096e349610",
+      "repo": "https://github.com/NousResearch/hermes-official-plugins",
+      "sha": "a2cd37a61a887b9f82125be046bb7e096e349610",
+      "tier": "official"
+    },
+    "pinned": true,
+    "revision": "a2cd37a61a887b9f82125be046bb7e096e349610",
+    "source": "https://github.com/NousResearch/hermes-official-plugins#memory-wiki"
+  },
+  "planning-with-files": {
+    "pinned": false,
+    "revision": "e19a7a10a201e7affea7ff00c1a6bfb21a2444e5",
+    "source": "https://github.com/OthmanAdi/planning-with-files.git#.hermes/plugins/planning-with-files"
+  },
+  "qqbot": {
+    "catalog": {
+      "name": "qqbot",
+      "pin": "a2cd37a61a887b9f82125be046bb7e096e349610",
+      "repo": "https://github.com/NousResearch/hermes-official-plugins",
+      "sha": "a2cd37a61a887b9f82125be046bb7e096e349610",
+      "tier": "official"
+    },
+    "pinned": true,
+    "revision": "a2cd37a61a887b9f82125be046bb7e096e349610",
+    "source": "https://github.com/NousResearch/hermes-official-plugins#qqbot"
+  },
+  "rehearse": {
+    "catalog": {
+      "name": "rehearse",
+      "pin": "0de3a679eb80f2c3a8f4a2dd5e215ba29bbc1570",
+      "repo": "https://github.com/flamiinngo/rehearse",
+      "sha": "0de3a679eb80f2c3a8f4a2dd5e215ba29bbc1570",
+      "tier": "community"
+    },
+    "pinned": true,
+    "revision": "0de3a679eb80f2c3a8f4a2dd5e215ba29bbc1570",
+    "source": "https://github.com/flamiinngo/rehearse"
+  },
+  "superpowers": {
+    "pinned": false,
+    "revision": "522986dabe61efd8bee711a6ffe30df679cf6195",
+    "source": "https://github.com/obra/superpowers.git"
+  },
+  "weixin": {
+    "catalog": {
+      "name": "weixin",
+      "pin": "53b5b5b543e65c27c110bb985a7b36117d85274e",
+      "repo": "https://github.com/NousResearch/hermes-official-plugins",
+      "sha": "53b5b5b543e65c27c110bb985a7b36117d85274e",
+      "tier": "official"
+    },
+    "pinned": true,
+    "revision": "53b5b5b543e65c27c110bb985a7b36117d85274e",
+    "source": "https://github.com/NousResearch/hermes-official-plugins#weixin"
+  }
+}

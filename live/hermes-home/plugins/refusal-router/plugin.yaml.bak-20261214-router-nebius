@@ -1,0 +1,13 @@
+name: refusal-router
+version: "1.3.0"
+manifest_version: 2
+description: >-
+  Smart router. Every main-agent model call goes to GOAT (Command Code, DeepSeek V4.1 Flash) first. When GOAT
+  hits a 5-hour/weekly/credit limit the call goes to OpenCode Go (when its key exists), and when a provider
+  refuses, errors, times out, or every provider is limited, the SAME call is re-sent once on Hermes's own default
+  model (OpenUncensored). Refusals never move down the chain. Limits are persisted per provider with their reset
+  times, the router returns to the first provider on its own, pings Retard once per limit transition, and writes
+  plan-window usage for the cost-footer. Zero extra model calls for detection; works with cost-footer.
+author: Retard
+kind: standalone
+provides_hooks: []

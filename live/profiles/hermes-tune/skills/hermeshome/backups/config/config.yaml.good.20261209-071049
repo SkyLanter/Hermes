@@ -1,0 +1,8 @@
+plugins:
+  enabled:
+    - google
+    - hermes-mobile-app-connector
+    - qqbot
+  disabled: []
+_default_plugins_installed:
+  - google

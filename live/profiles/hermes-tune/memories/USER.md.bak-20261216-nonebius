@@ -1,0 +1,13 @@
+Owner is Boss (Tien), Pacific time, prefers short plain replies. Retard (Grok Bot) messages here on his behalf.
+§
+Wants maximum-quality media: original files, no resolution or frame-rate caps, no thumbnail substitutes.
+§
+Wants specs, research and analysis captured in his Obsidian vault (HermesVault), not left only in chat.
+§
+Resolves limits himself from the documented policy; don't raise a ceiling the policy already settles - decide and say which way you went.
+§
+Media jobs: when he drops a bare link with no context, default action is to download the photos and videos from it - no clarifying questions. Otherwise wants the COMPLETE archive downloaded locally - every file, originals, no resolution/FPS caps, no thumbnail substitutes, grouped one folder per source domain with the model nested inside. The R2/CalcPad vault is the curated top slice, not everything, so say so plainly when he asks for 'all of it in CalcPad'.
+§
+Subscribes to models directly through their own stores/pages rather than through mirror or aggregator sites; he states this when it comes up.
+§
+Standing model routing: coding (CalcPad/shop) on Nebius deepseek-ai/DeepSeek-V4.1-Flash-1017 (+Opus when active); non-coding/personal on local LM Studio alias local-qwen (huihui-qwen3.5-9b-abliterated @localhost:1234/v1, provider lmstudio, loaded >=64K ctx); go local-only once site coding is done.

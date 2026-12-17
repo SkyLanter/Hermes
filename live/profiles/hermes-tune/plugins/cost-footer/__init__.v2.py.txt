@@ -1,0 +1,340 @@
+"""cost-footer: exact per-turn cost/usage lines on top of every Hermes reply. Zero extra model/tool calls.
+
+Footer (2 short lines):
+  \U0001F4B0 $0.0087 this task (31.2k in / 0.6k out, 2 calls, 14.6k cached) · today $0.41 · session $0.06
+  \U0001F9E0 deepseek-1214 · ctx 2%
+
+How it works (all in-process, no LLM or network calls):
+  * post_api_request fires after EVERY provider call in a turn (tool-loop calls included): we add its real
+    usage (prompt+cache tokens, output tokens, cached tokens) to a per-turn accumulator and remember the
+    last call's prompt size and the model's context length (for ctx %).
+  * transform_llm_output fires once with the final reply: we pop the turn totals, add them to the running
+    today/session totals persisted in usage.json (next to this file), and return footer + reply.
+  * llm_request middleware strips old footers out of assistant messages in the request that is SENT to the
+    model, so footers never cost input tokens on later turns (stored chat history is untouched).
+Every entry point is wrapped: on any failure the reply/request goes through unchanged.
+
+Prices/format are constants below; override without restart via $HERMES_HOME/cost-footer.json, e.g.
+  {"price_in_per_m": 0.28, "price_out_per_m": 1.0, "position": "top", "enabled": true}
+No cache discount is applied: cached tokens are billed at the input price.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import threading
+import time
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+# ---- easy-to-change settings ------------------------------------------------------------
+PRICE_IN_PER_M = 0.28    # USD per 1M input tokens  (OpenUncensored deepseek-v4.1-flash-1214)
+PRICE_OUT_PER_M = 1.00   # USD per 1M output tokens
+POSITION = "top"         # "top" or "bottom"
+ENABLED = True
+SHOW_TOTALS = True       # today / session running totals (persisted in usage.json)
+SHOW_MODEL_LINE = True   # second line: model short name + context fill
+STRIP_FROM_HISTORY = True  # remove old footers from what is sent to the model
+MODEL_ALIASES = {"deepseek-v4.1-flash-1214-uncensored": "deepseek-1214"}
+MARKER = "\U0001F4B0 $"  # money bag + "$"; start of line 1 (also used to avoid double footers)
+MODEL_MARK = "\U0001F9E0 "
+CONFIG_FILENAME = "cost-footer.json"
+USAGE_FILENAME = "usage.json"
+KEEP_DAYS = 45
+KEEP_SESSIONS = 300
+# -----------------------------------------------------------------------------------------
+
+_LOCK = threading.Lock()
+_TURNS: dict = {}          # key -> accumulator dict
+_MAX_AGE_S = 3600
+_MAX_ENTRIES = 500
+
+_START_RE = re.compile(r"^\s*\U0001F4B0 ~?\$\d[^\n]* this task \(")
+_FOOTER_RE = re.compile(r"^\s*\U0001F4B0 ~?\$\d[^\n]*\n(?:\U0001F9E0 [^\n]*\n)?\n?")
+_FOOTER_BOTTOM_RE = re.compile(r"\n+\U0001F4B0 ~?\$\d[^\n]* this task \([^\n]*(?:\n\U0001F9E0 [^\n]*)?\s*$")
+
+
+def _home() -> Path:
+    home = os.environ.get("HERMES_HOME")
+    if not home:
+        from hermes_constants import get_hermes_home
+        home = str(get_hermes_home())
+    return Path(home)
+
+
+def _settings() -> dict:
+    cfg = {"price_in_per_m": PRICE_IN_PER_M, "price_out_per_m": PRICE_OUT_PER_M,
+           "position": POSITION, "enabled": ENABLED, "show_totals": SHOW_TOTALS,
+           "show_model_line": SHOW_MODEL_LINE, "strip_from_history": STRIP_FROM_HISTORY}
+    try:
+        p = _home() / CONFIG_FILENAME
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for k in cfg:
+                    if k in data:
+                        cfg[k] = data[k]
+    except Exception:
+        logger.debug("cost-footer: config read failed", exc_info=True)
+    return cfg
+
+
+def _int(v) -> int:
+    try:
+        return max(0, int(v or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _usage_tokens(usage):
+    """(prompt_tokens, output_tokens, cached_tokens) from a post_api_request usage dict, or None."""
+    if not isinstance(usage, dict):
+        return None
+    cache_read = _int(usage.get("cache_read_tokens"))
+    tin = _int(usage.get("input_tokens")) + cache_read + _int(usage.get("cache_write_tokens"))
+    if not tin and usage.get("prompt_tokens"):
+        tin = _int(usage.get("prompt_tokens"))
+    tout = _int(usage.get("output_tokens"))
+    if not tin and not tout:
+        return None
+    return tin, tout, cache_read
+
+
+def _fmt_k(n: int) -> str:
+    if n <= 0:
+        return "0k"
+    k = round(n / 1000.0, 1)
+    return "<0.1k" if k == 0 else f"{k:.1f}k"
+
+
+def _money(x: float) -> str:
+    """Running totals: 2 decimals from $0.10, otherwise 4 decimals with trailing zeros trimmed (min 2)."""
+    if x >= 0.10:
+        return f"${x:.2f}"
+    s = f"{x:.4f}"
+    return "$" + (s[:-2] if s.endswith("00") else s[:-1] if s.endswith("0") else s)
+
+
+def _cost(tin: int, tout: int, price_in: float, price_out: float) -> float:
+    return (tin * float(price_in) + tout * float(price_out)) / 1_000_000.0
+
+
+def short_model(model) -> str:
+    m = str(model or "").strip()
+    if not m:
+        return ""
+    if m in MODEL_ALIASES:
+        return MODEL_ALIASES[m]
+    m = m.split("/")[-1]
+    return MODEL_ALIASES.get(m, m[: -len("-uncensored")] if m.endswith("-uncensored") else m)
+
+
+def format_footer(tin: int, tout: int, calls: int, missing: int = 0, cached: int = 0,
+                  price_in: float = PRICE_IN_PER_M, price_out: float = PRICE_OUT_PER_M,
+                  today=None, session=None, model: str = "", ctx_pct=None) -> str:
+    approx = "~" if missing else ""
+    word = "call" if calls == 1 else "calls"
+    detail = f"{_fmt_k(tin)} in / {_fmt_k(tout)} out, {calls} {word}"
+    if cached:
+        detail += f", {_fmt_k(cached)} cached"
+    line1 = f"{MARKER[:-1]}{approx}${_cost(tin, tout, price_in, price_out):.4f} this task ({detail})"
+    if today is not None:
+        line1 += f" · today {_money(today)}"
+    if session is not None:
+        line1 += f" · session {_money(session)}"
+    parts = []
+    if model:
+        parts.append(model)
+    if ctx_pct is not None:
+        parts.append("ctx " + (f"{ctx_pct:.0f}%" if ctx_pct >= 10 else f"{ctx_pct:.1f}%"))
+    return line1 + (f"\n{MODEL_MARK}" + " · ".join(parts) if parts else "")
+
+
+# ---- persisted running totals -----------------------------------------------------------
+def _usage_path() -> Path:
+    return Path(__file__).resolve().parent / USAGE_FILENAME
+
+
+def _load_usage(path: Path) -> dict:
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(d, dict):
+            d.setdefault("days", {})
+            d.setdefault("sessions", {})
+            return d
+    except Exception:
+        pass
+    return {"days": {}, "sessions": {}}
+
+
+def _add(bucket: dict, cost: float, tin: int, tout: int, calls: int) -> float:
+    bucket["cost"] = round(float(bucket.get("cost", 0.0)) + cost, 8)
+    bucket["in"] = int(bucket.get("in", 0)) + tin
+    bucket["out"] = int(bucket.get("out", 0)) + tout
+    bucket["calls"] = int(bucket.get("calls", 0)) + calls
+    return bucket["cost"]
+
+
+def record_usage(session_id: str, cost: float, tin: int, tout: int, calls: int, path=None, now=None):
+    """Add this turn to today's and the session's totals; returns (today_cost, session_cost) or (None, None)."""
+    try:
+        path = Path(path) if path else _usage_path()
+        now = now or time.time()
+        day = time.strftime("%Y-%m-%d", time.localtime(now))
+        d = _load_usage(path)
+        today = _add(d["days"].setdefault(day, {}), cost, tin, tout, calls)
+        sess = None
+        if session_id:
+            s = d["sessions"].setdefault(str(session_id), {})
+            sess = _add(s, cost, tin, tout, calls)
+            s["ts"] = now
+        for old in sorted(d["days"])[:-KEEP_DAYS]:
+            d["days"].pop(old, None)
+        if len(d["sessions"]) > KEEP_SESSIONS:
+            keep = sorted(d["sessions"].items(), key=lambda kv: kv[1].get("ts", 0))[-KEEP_SESSIONS:]
+            d["sessions"] = dict(keep)
+        tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(d, indent=1), encoding="utf-8")
+        os.replace(tmp, path)
+        return today, sess
+    except Exception:
+        logger.debug("cost-footer: usage persist failed", exc_info=True)
+        return None, None
+
+
+# ---- hooks --------------------------------------------------------------------------------
+def _prune(now: float) -> None:
+    for k in [k for k, v in _TURNS.items() if now - v["ts"] > _MAX_AGE_S]:
+        _TURNS.pop(k, None)
+    while len(_TURNS) > _MAX_ENTRIES:
+        _TURNS.pop(next(iter(_TURNS)), None)
+
+
+def _key(turn_id, session_id) -> str:
+    return str(turn_id) if turn_id else f"s:{session_id or ''}"
+
+
+def post_api_request(session_id="", turn_id="", usage=None, model="", context_length=None, **_kw):
+    try:
+        now = time.time()
+        got = _usage_tokens(usage)
+        with _LOCK:
+            _prune(now)
+            e = _TURNS.setdefault(_key(turn_id, session_id), {
+                "in": 0, "out": 0, "cached": 0, "calls": 0, "missing": 0, "ts": now,
+                "last_prompt": 0, "ctx_len": 0, "model": ""})
+            e["calls"] += 1
+            e["ts"] = now
+            if model:
+                e["model"] = str(model)
+            if got is None:
+                e["missing"] += 1
+            else:
+                e["in"] += got[0]
+                e["out"] += got[1]
+                e["cached"] += got[2]
+                e["last_prompt"] = got[0]
+            if context_length:
+                e["ctx_len"] = _int(context_length)
+    except Exception:
+        logger.debug("cost-footer: post_api_request failed", exc_info=True)
+    return None
+
+
+def transform_llm_output(response_text="", session_id="", turn_id="", model="", **_kw):
+    try:
+        cfg = _settings()
+        with _LOCK:
+            e = _TURNS.pop(_key(turn_id, session_id), None)
+            if e is None and turn_id:
+                e = _TURNS.pop(_key("", session_id), None)
+        if not cfg.get("enabled") or not e or e["calls"] <= 0:
+            return None
+        if not isinstance(response_text, str) or not response_text.strip():
+            return None
+        if _START_RE.match(response_text):
+            return None
+        pin, pout = cfg["price_in_per_m"], cfg["price_out_per_m"]
+        today = sess = None
+        if cfg.get("show_totals"):
+            with _LOCK:
+                today, sess = record_usage(session_id, _cost(e["in"], e["out"], pin, pout),
+                                           e["in"], e["out"], e["calls"])
+        ctx_pct = None
+        if e["ctx_len"] and e["last_prompt"]:
+            ctx_pct = 100.0 * e["last_prompt"] / e["ctx_len"]
+        line = format_footer(e["in"], e["out"], e["calls"], e["missing"], e["cached"], pin, pout,
+                             today, sess,
+                             short_model(e["model"] or model) if cfg.get("show_model_line") else "",
+                             ctx_pct if cfg.get("show_model_line") else None)
+        if str(cfg.get("position")).lower() == "bottom":
+            return response_text.rstrip() + "\n\n" + line
+        return line + "\n\n" + response_text
+    except Exception:
+        logger.debug("cost-footer: transform_llm_output failed", exc_info=True)
+        return None
+
+
+def strip_footer(text):
+    """Remove a leading (or trailing) cost footer from text; returns the input unchanged if none."""
+    if not isinstance(text, str) or "this task (" not in text:
+        return text
+    out = _FOOTER_RE.sub("", text, count=1) if _START_RE.match(text) else text
+    return _FOOTER_BOTTOM_RE.sub("", out, count=1)
+
+
+def strip_request_footers(request):
+    """Return a copy of an LLM request with footers removed from assistant messages, or None if unchanged."""
+    if not isinstance(request, dict) or not isinstance(request.get("messages"), list):
+        return None
+    changed = False
+    msgs = []
+    for m in request["messages"]:
+        if isinstance(m, dict) and m.get("role") == "assistant":
+            c = m.get("content")
+            if isinstance(c, str):
+                n = strip_footer(c)
+                if n != c:
+                    m = {**m, "content": n}
+                    changed = True
+            elif isinstance(c, list):
+                parts = []
+                for p in c:
+                    if isinstance(p, dict) and isinstance(p.get("text"), str):
+                        n = strip_footer(p["text"])
+                        if n != p["text"]:
+                            p = {**p, "text": n}
+                            changed = True
+                    parts.append(p)
+                m = {**m, "content": parts}
+        msgs.append(m)
+    if not changed:
+        return None
+    return {**request, "messages": msgs}
+
+
+def llm_request_middleware(request=None, **_kw):
+    try:
+        if not _settings().get("strip_from_history"):
+            return None
+        new = strip_request_footers(request)
+        if new is None:
+            return None
+        return {"request": new, "source": "cost-footer", "reason": "strip old cost footers from sent history"}
+    except Exception:
+        logger.debug("cost-footer: llm_request middleware failed", exc_info=True)
+        return None
+
+
+def register(ctx) -> None:
+    ctx.register_hook("post_api_request", post_api_request)
+    ctx.register_hook("transform_llm_output", transform_llm_output)
+    try:
+        ctx.register_middleware("llm_request", llm_request_middleware)
+    except Exception:
+        logger.warning("cost-footer: could not register llm_request middleware; footers stay in history",
+                       exc_info=True)

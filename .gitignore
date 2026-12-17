@@ -1,0 +1,28 @@
+# secrets - never tracked
+.env
+.env.*
+auth.json
+auth.json.*
+*key*
+*token*
+*secret*
+*credential*
+*.pem
+.secrets/
+credentials/
+# runtime data
+sessions/
+logs/
+cache/
+*_cache/
+*.log
+*.lock
+*.db
+*.db-*
+*.sqlite
+*.pid
+__pycache__/
+*.pyc
+node_modules/
+.skills_prompt_snapshot.json
+state.db*

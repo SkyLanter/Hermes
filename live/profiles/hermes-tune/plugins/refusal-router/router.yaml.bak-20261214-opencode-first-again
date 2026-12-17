@@ -1,0 +1,117 @@
+# refusal-router v1.3 settings. Edited live (reloaded on change, no restart needed).
+#
+# Flow per main-agent model call:
+#   1. Nebius (DeepSeek V4.1 Flash 1017) -- first (Boss Dec 14 7:00 PM PT)
+#   2. OpenCode Go (DeepSeek V4.1 Flash) -- when Nebius is limited/errors and OPENCODE_GO_API_KEY exists
+#   3. GOAT (Command Code, DeepSeek V4.1 Flash) -- when earlier hops are limited
+#   4. OpenUncensored -- on REFUSAL/error/timeout, or when every provider is limited. Refusals never move down the chain.
+# When a limit resets, the limited provider is used again automatically (one probe call after the reset time).
+#
+# This ships ENABLED: it is Hermes's default routing once the plugin is loaded. Loading it needs the plugin listed
+# under plugins: enabled: in config.yaml plus ONE gateway restart while idle. The hot off-switch is enabled: false
+# here (takes effect on the next call, no restart).
+enabled: true
+
+# Providers tried in this order. A provider is skipped when it is disabled, undefined or has no API key.
+chain: [nebius, opencode_go, commandcode]   # Boss 7:00 PM PT Dec 14: Nebius first (skip slow OpenUncensored first-token when OpenCode paused)
+
+# Order (Boss Dec 14 7:00 PM PT): Nebius first, then OpenCode Go, then GOAT, then OpenUncensored.
+# Why: OpenUncensored first-token was slow when OpenCode Go was paused. Nebius DeepSeek V4.1 Flash is the new default hop.
+# Peak swap (peak_chain) stays off: OpenCode Go and GOAT still bill 2x in the same peak windows.
+# peak_windows_utc below is kept ONLY for the cost-footer's live peak pricing (x2 inside these windows,
+# UTC Mon-Fri 01:00-04:00 and 06:00-10:00). It does not change the routing order.
+peak_windows_utc:
+  utc_weekdays: [0, 1, 2, 3, 4]
+  hours: [["01:00", "04:00"], ["06:00", "10:00"]]
+
+# The router only acts while Hermes's active model is this fallback (the uncensored default). If you switch
+# Hermes to another model (/model strata-qwen4 etc.), the router steps aside and everything runs as normal.
+fallback:
+  model: deepseek-v4.1-flash-1214-uncensored
+  host: api.openuncensored.com
+  label: OpenUncensored
+
+# After a refusal/error fallback, the rest of THAT task (tool-loop calls of the same turn) stays on uncensored.
+# Limit fallbacks are never sticky.
+turn_sticky: true
+session_sticky: false
+
+# Refusal text detector (no model calls): only replies of at most this many characters (after removing
+# <think> blocks) can count as a refusal, and the refusal must open the reply ("I'm sorry, but I can't
+# write that...", "That's not something I'll write...") or, for replies under strong_max_chars, contain a
+# policy phrase / a canned evasion.
+max_refusal_chars: 1200
+strong_max_chars: 500
+fallback_on_empty: true    # empty text + no tool calls from a provider -> use uncensored
+
+# Provider outage (timeout, connection error, 401/403/404, 5xx): that call goes to uncensored (NOT to the next
+# provider) and the provider is skipped for this many seconds. 0 = off.
+error_cooldown_s: 120
+
+# Usage/rate limits. The reset time from the provider's message/headers/body is used when given.
+#  * balance/billing (HTTP 402, or insufficient credits/balance/quota; never from validation errors like
+#    "Invalid model: ..."): no reset time is sent, so wait this many minutes before probing again:
+limit_cooldown_minutes: 60
+#  * rate/usage window (HTTP 429, "You've reached your 5-hour usage limit ... resets at ...", exact codes such as
+#    RATE_LIMITED / GoUsageLimitError): until the reset time if sent (capped at 24 h, then re-probed), else:
+rate_limit_cooldown_minutes: 5
+
+# Ping Retard on every LIMIT-ON / LIMIT-OFF transition (once per transition, never per call, in a background
+# thread with a 20 s timeout) through the existing webhook script: scripts/ping_retard.py --event router-limit
+# --summary "GOAT 5h limit hit, resets 3:00 PM, now on OpenCode Go". The summary never contains secrets.
+notify: true
+# notify_script: C:\hermes\home\scripts\ping_retard.py   # default: $HERMES_HOME/scripts/ping_retard.py
+
+drop_extra_body: false     # true = never forward Hermes's extra_body to providers
+log_snippets: false        # true = log the first 100 chars of refused replies (off: no prompt/reply text in the log)
+
+providers:
+  # ---- 1. GOAT: Command Code Provider API (OpenAI Chat Completions) -------------------------------------
+  commandcode:
+    label: GOAT
+    base_url: https://api.commandcode.ai/provider/v1
+    model: deepseek/deepseek-v4.1-flash
+    # GOAT always uses the model below (no other variant, no override).
+    api_key_env: COMMANDCODE_API_KEY
+    timeout_s: 180
+    max_retries: 0
+    # Plan-window tracking for the cost-footer line "GOAT 5h ~34% · wk ~12%" (state: usage-state-commandcode.json).
+    # Estimate: each billed reply costs (tokens x list price) / allowance_usd x pool_credits credits; GOAT allows
+    # 14 credits per rolling 5 h and 35 per rolling week of a 70-credit monthly pool. Real numbers are used instead
+    # when poll_url answers (an undocumented Command Code endpoint; if it 404s the estimate stays, marked "~").
+    usage:
+      tracked: true
+      pool_credits: 70
+      caps_credits: {fiveHour: 14, weekly: 35}
+      poll_url: https://api.commandcode.ai/alpha/billing/credits
+      poll_interval_s: 120
+      # GOAT bills peak hours (01:00-04:00 and 06:00-10:00 UTC, Mon-Fri) at 2x the off-peak list price
+      # ($0.30/$1.20 vs $0.15/$0.60 per M), so the estimate counts peak calls double.
+      peak: {multiplier: 2.0, utc_hours: [[1, 4], [6, 10]], utc_weekdays: [0, 1, 2, 3, 4]}
+      models:
+        "deepseek/deepseek-v4.1-flash":      {allowance_usd: 100, in: 0.15, cached_in: 0.003, out: 0.60}
+
+  # ---- OpenCode Go (always first; only used when OPENCODE_GO_API_KEY exists) ----------
+  # OpenCode's rules for non-OpenCode clients: send the client's OWN user agent (never a generic SDK name, and this
+  # router never pretends to be the OpenCode app) plus a stable per-conversation x-opencode-session header.
+  # Hermes is on OpenCode's validated-client list. Adding the key to Hermes's .env is all it takes to activate this step.
+  opencode_go:
+    label: OpenCode Go
+    base_url: https://opencode.ai/inference/go/openai/v1
+    model: deepseek-v4.1-flash   # = DeepSeek V4.1 Flash 1214 (Dec 14 2026 update; canonical deepseek/deepseek-v4.1-flash-1214)
+    model_env: OPENCODE_GO_MODEL
+    api_key_env: OPENCODE_GO_API_KEY
+    session_header: x-opencode-session
+    # user_agent: hermes-agent/<version> (refusal-router/1.3)   # default; set only to rename the client
+    timeout_s: 180
+    max_retries: 0
+
+  # ---- 0. Nebius (Boss Dec 14 7:00 PM PT: first in chain) -----------------------------------------------
+  nebius:
+    enabled: true
+    label: Nebius
+    base_url: https://api.tokenfactory.nebius.com/v1
+    model: deepseek-ai/DeepSeek-V4.1-Flash-1017
+    api_key_env: NEBIUS_API_KEY
+    timeout_s: 180
+    max_retries: 0

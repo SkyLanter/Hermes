@@ -1,0 +1,17 @@
+HERMES PARALLEL RUN PROTOCOL (rewritten Dec 14 2026, 11:35 PM PT; supersedes the old single hermes.lock rule)
+Boss (Dec 14 2026, 11:27-11:30 PM PT): Retard directs Hermes. Headless jobs run IN PARALLEL. Only jobs that need the real screen/mouse take turns.
+
+1. There is NO global hermes.lock any more. Do not create or wait on it. (The old C:\hermes\home\jobs\hermes.lock was removed.)
+2. Headless jobs (file work, coding, headless QA, writing) run concurrently. Max per queue: games\concurrency.txt (default 5), marketing-dec14\concurrency.txt (default 3). Edit the number any time; runners re-read it every 30 s, no restart.
+3. Memory guard: a runner starts a new job only if RAM used < jobs\ram-limit.txt (default 85, % of 16 GB, available-memory based) or if it has no job running. Starts are spaced 60 s apart. Running jobs are never killed for memory.
+4. Error back-off: each failed job in the last 30 min lowers that queue's effective max by 1 (min 1). A job that exits non-zero or in under 2 minutes gets one retry after 10 min.
+5. Token pacing: a runner does not start a job when OpenCode Go AND GOAT are both limited (so Nebius pay-per-use is not burned), or when OpenCode weekly use is 25+ points ahead of the week's pace while GOAT is limited.
+6. gui.lock (C:\hermes\home\jobs\gui.lock): only for jobs that need the visible desktop/mouse. Exclusive create (fail if it exists), first line pid=<runner pid>, second line job=<job>. At most one such job at a time across all queues. Stale if the pid is gone. Release when the job ends.
+7. Site locks (C:\hermes\home\jobs\locks\site-<name>.lock): for headless browser jobs (Hermes browser tool or Playwright headless). At most ONE job per site/account at a time (name = pinterest, reddit, x, medium, gumroad...), and at most 3 browser jobs in total. Each browser job uses its OWN profile/user-data folder (C:\hermes\home\jobs\browser-profiles\<job>), never the shared Hermes browser profile. Never type passwords, card or ID details; if a site has no saved login, skip it and say so in the report.
+8. Declaring a job's needs: put a sidecar file next to the brief, <brief file name>.meta, containing one line, e.g.
+     RUNNER-META: site=pinterest        (headless browser on Pinterest)
+     RUNNER-META: gui=1                 (needs the real screen; takes gui.lock)
+   Briefs without a .meta file are plain headless jobs. Game jobs must NOT use the browser tool: they QA with kit\qa-headless.js (own server, fresh headless Edge, no shared profile) and a per-job port (8940 + job number).
+9. Runners: games\... and marketing-dec14\... both run C:\hermes\home\jobs\parallel-runner.ps1 -Name games|marketing. They rescan the briefs folder every 30 s; drop a new G*.md / H*.txt brief in and it is picked up. A job with <job>.done is skipped. Adopt-on-start: a runner restarted while a job is running adopts it instead of starting a duplicate.
+10. No alternation waits between queues. No job may start the Hermes gateway, change Hermes config or models, or touch another job's folder.
+11. Stop a runner: create <queue>\STOP (no new jobs; running jobs finish; the runner exits when none are left). Delete STOP and run the .cmd to start again. Pause without stopping: set concurrency.txt to 0.

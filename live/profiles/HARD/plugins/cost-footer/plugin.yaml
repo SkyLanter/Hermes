@@ -1,0 +1,14 @@
+name: cost-footer
+version: "3.3.0"
+manifest_version: 2
+description: >-
+  Adds an exact cost/usage footer (task cost priced per model, tokens in/out/cached, API calls, today and
+  session totals, model(s), context fill and, with the refusal-router, GOAT 5h/weekly plan usage) to the top of every reply from real API usage. No extra model
+  or tool calls; prices come from an editable table plus a cached background refresh from the provider;
+  strips old footers from what is sent to the model so they cost no input tokens.
+author: Retard
+kind: standalone
+provides_hooks:
+  - post_api_request
+  - post_auxiliary_call
+  - transform_llm_output

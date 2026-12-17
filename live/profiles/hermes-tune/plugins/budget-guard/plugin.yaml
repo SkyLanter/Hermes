@@ -1,0 +1,17 @@
+name: budget-guard
+version: "1.1.0"
+manifest_version: 2
+description: >-
+  Daily dollar cap (default 3 USD/day, warn at 80% in the cost footer, block new paid turns at 100%) and a
+  per-task runaway stopper (default 60 model calls or 0.75 USD per task: further tool calls are blocked and
+  the model is told to stop and report). Overrides: #nolimit / #overbudget in the message. No extra model
+  calls, no prompt injection; uses cost-footer prices and its usage.json daily totals. Fails open.
+author: Retard
+kind: standalone
+provides_hooks:
+  - pre_llm_call
+  - post_api_request
+  - post_auxiliary_call
+  - pre_tool_call
+  - on_session_end
+  - subagent_start

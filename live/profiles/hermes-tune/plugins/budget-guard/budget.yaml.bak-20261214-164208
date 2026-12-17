@@ -1,0 +1,8 @@
+# budget-guard settings. Re-read automatically when this file changes (no restart needed).
+enabled: true
+daily_cap_usd: 0           # USD per day (local time, resets at midnight). 0 = no daily cap.
+warn_pct: 80               # show a warning line in the reply footer from this % of the cap
+task_max_api_calls: 60     # one task (one user message) may make at most this many model calls
+task_max_cost_usd: 0.75    # ... or cost at most this much. 0 = no cost limit per task
+override_runaway_tag: "#nolimit"      # put this in a message to let that one task ignore the per-task limits
+override_budget_tag: "#overbudget"    # put this in a message to let that one task run past the daily cap

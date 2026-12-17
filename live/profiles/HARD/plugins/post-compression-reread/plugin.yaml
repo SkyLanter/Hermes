@@ -1,0 +1,15 @@
+name: post-compression-reread
+version: "1.0.0"
+manifest_version: 2
+description: >-
+  After every committed context compaction, force the job to reread its progress.md (or brief.md
+  and result.md when there is no progress.md) plus the lessons file before continuing. Device-router
+  jobs (HERMES_DEVICE_ROUTER_JOB set) get a pre_tool_call block until both reads are attempted;
+  normal chat gets the same instruction injected on the next turn. Fails open.
+author: Retard
+kind: standalone
+provides_hooks:
+  - post_compaction
+  - pre_tool_call
+  - pre_llm_call
+  - on_session_end

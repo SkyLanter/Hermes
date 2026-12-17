@@ -1,0 +1,6 @@
+plugins:
+  enabled:
+    - google
+  disabled: []
+_default_plugins_installed:
+  - google

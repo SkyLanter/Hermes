@@ -1,0 +1,7 @@
+plugins:
+  enabled:
+    - google
+    - hermes-mobile-app-connector
+  disabled: []
+_default_plugins_installed:
+  - google

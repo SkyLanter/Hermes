@@ -1,0 +1,153 @@
+"""cost-footer: exact per-turn cost line on top of every Hermes reply.
+
+How it works (zero extra model/tool calls):
+  * post_api_request fires after EVERY provider call in a turn (tool-loop calls included).
+    We add the call's real usage (prompt+cache tokens, output tokens) to a per-turn accumulator.
+  * transform_llm_output fires once with the final reply text. We pop the turn's totals and
+    return "<footer>\n\n<reply>" (or reply + footer if POSITION == "bottom").
+Everything is wrapped so a failure here can never break or alter a reply (we return None).
+
+Prices/format live in the constants below; they can be overridden without a restart by a
+JSON file at $HERMES_HOME/cost-footer.json, e.g.
+  {"price_in_per_m": 0.28, "price_out_per_m": 1.0, "position": "top", "enabled": true}
+No cache discount is applied: cached tokens are billed at the input price.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+import time
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+# ---- easy-to-change settings ------------------------------------------------------------
+PRICE_IN_PER_M = 0.28    # USD per 1M input tokens  (OpenUncensored deepseek-v4.1-flash-1214)
+PRICE_OUT_PER_M = 1.00   # USD per 1M output tokens
+POSITION = "top"         # "top" or "bottom"
+ENABLED = True
+MARKER = "\U0001F4B0 Task cost:"   # money-bag emoji; also used to avoid double footers
+CONFIG_FILENAME = "cost-footer.json"
+# -----------------------------------------------------------------------------------------
+
+_LOCK = threading.Lock()
+_TURNS: dict = {}          # key -> {"in": int, "out": int, "calls": int, "missing": int, "ts": float}
+_MAX_AGE_S = 3600
+_MAX_ENTRIES = 500
+
+
+def _settings() -> dict:
+    cfg = {"price_in_per_m": PRICE_IN_PER_M, "price_out_per_m": PRICE_OUT_PER_M,
+           "position": POSITION, "enabled": ENABLED}
+    try:
+        home = os.environ.get("HERMES_HOME")
+        if not home:
+            from hermes_constants import get_hermes_home
+            home = str(get_hermes_home())
+        p = Path(home) / CONFIG_FILENAME
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for k in cfg:
+                    if k in data:
+                        cfg[k] = data[k]
+    except Exception:
+        logger.debug("cost-footer: config read failed", exc_info=True)
+    return cfg
+
+
+def _int(v) -> int:
+    try:
+        return max(0, int(v or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _usage_tokens(usage):
+    """(prompt_tokens, output_tokens) from a post_api_request usage dict, or None if unusable."""
+    if not isinstance(usage, dict):
+        return None
+    tin = _int(usage.get("input_tokens")) + _int(usage.get("cache_read_tokens")) + _int(usage.get("cache_write_tokens"))
+    if not tin and usage.get("prompt_tokens"):
+        tin = _int(usage.get("prompt_tokens"))
+    tout = _int(usage.get("output_tokens"))
+    if not tin and not tout:
+        return None
+    return tin, tout
+
+
+def _fmt_k(n: int) -> str:
+    if n <= 0:
+        return "0k"
+    k = round(n / 1000.0, 1)
+    return "<0.1k" if k == 0 else f"{k:.1f}k"
+
+
+def format_footer(tin: int, tout: int, calls: int, missing: int = 0,
+                  price_in: float = PRICE_IN_PER_M, price_out: float = PRICE_OUT_PER_M) -> str:
+    cost = (tin * float(price_in) + tout * float(price_out)) / 1_000_000.0
+    approx = "~" if missing else ""
+    word = "call" if calls == 1 else "calls"
+    return f"{MARKER} {approx}${cost:.4f} ({_fmt_k(tin)} tokens in, {_fmt_k(tout)} out, {calls} {word})"
+
+
+def _prune(now: float) -> None:
+    for k in [k for k, v in _TURNS.items() if now - v["ts"] > _MAX_AGE_S]:
+        _TURNS.pop(k, None)
+    while len(_TURNS) > _MAX_ENTRIES:
+        _TURNS.pop(next(iter(_TURNS)), None)
+
+
+def _key(turn_id, session_id) -> str:
+    return str(turn_id) if turn_id else f"s:{session_id or ''}"
+
+
+def post_api_request(session_id="", turn_id="", usage=None, **_kw):
+    try:
+        now = time.time()
+        got = _usage_tokens(usage)
+        with _LOCK:
+            _prune(now)
+            e = _TURNS.setdefault(_key(turn_id, session_id),
+                                  {"in": 0, "out": 0, "calls": 0, "missing": 0, "ts": now})
+            e["calls"] += 1
+            e["ts"] = now
+            if got is None:
+                e["missing"] += 1
+            else:
+                e["in"] += got[0]
+                e["out"] += got[1]
+    except Exception:
+        logger.debug("cost-footer: post_api_request failed", exc_info=True)
+    return None
+
+
+def transform_llm_output(response_text="", session_id="", turn_id="", **_kw):
+    try:
+        cfg = _settings()
+        with _LOCK:
+            e = _TURNS.pop(_key(turn_id, session_id), None)
+            if e is None and turn_id:
+                e = _TURNS.pop(_key("", session_id), None)
+        if not cfg.get("enabled") or not e or e["calls"] <= 0:
+            return None
+        if not isinstance(response_text, str) or not response_text.strip():
+            return None
+        if response_text.lstrip().startswith(MARKER):
+            return None
+        line = format_footer(e["in"], e["out"], e["calls"], e["missing"],
+                             cfg["price_in_per_m"], cfg["price_out_per_m"])
+        if str(cfg.get("position")).lower() == "bottom":
+            return response_text.rstrip() + "\n\n" + line
+        return line + "\n\n" + response_text
+    except Exception:
+        logger.debug("cost-footer: transform_llm_output failed", exc_info=True)
+        return None
+
+
+def register(ctx) -> None:
+    ctx.register_hook("post_api_request", post_api_request)
+    ctx.register_hook("transform_llm_output", transform_llm_output)

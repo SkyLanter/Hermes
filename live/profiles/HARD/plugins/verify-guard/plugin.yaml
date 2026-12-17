@@ -1,0 +1,19 @@
+name: verify-guard
+version: "1.0.0"
+manifest_version: 2
+description: >-
+  Fewer false "done" claims. (1) Self-check gate: when a turn that changed something ends with a reply
+  claiming done/fixed/working, the agent gets one extra step to verify with a tool (or downgrade the claim).
+  (2) Error tripwire: a reply claiming success while a tool call in the turn failed (non-zero exit, tool
+  error, final traceback) and was never fixed is sent back once to state what failed. (3) Thinking mode on
+  for hard asks (setup/coding/debugging/multi-step/long), DeepSeek V4.1 Flash 1214 only. (4) Lessons:
+  Boss's corrections append a one-line lesson to LESSONS.md, loaded at the start of each chat (capped).
+  (5) A verified multi-step success triggers Hermes's built-in background skill review so the steps get
+  saved as a skill. Chit-chat (no tool calls) never triggers extra calls. Settings: settings.yaml (hot).
+author: Retard
+kind: standalone
+provides_hooks:
+  - pre_llm_call
+  - post_llm_call
+  - post_tool_call
+  - on_session_end

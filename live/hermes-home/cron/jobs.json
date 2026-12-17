@@ -1,0 +1,835 @@
+{
+  "jobs": [
+    {
+      "id": "ca75ad712bac",
+      "name": "vault-morning-brief",
+      "prompt": "Write Boss's morning brief from the local Obsidian vault at C:\\Users\\skyla\\Documents\\HermesVault. Use skills vault-morning-brief and obsidian-daily-workflow; read 06-SYSTEM/HERMES.md first and follow its rules (no secrets, no deletes, write only as instructed).\n\n0. Refresh the vault brain tools first: run `python C:/hermes/home/scripts/mirror_skills.py` (mirrors skills to 06-SYSTEM/skills + refreshes 06-SYSTEM/BRAIN.md).\n1. Compute today's date in America/Los_Angeles (do not trust the host clock's zone; PT).\n2. Read 06-SYSTEM/BRAIN.md (always-scan card), then 06-SYSTEM/HERMES.md, then 01-DAILY/<today>.md (yesterday's if today's is missing), then every top-level *.md in 02-PROJECTS/, and skim the last 3 files in 01-DAILY/ for open loops.\n3. Write 05-HERMES-OUTPUTS/briefings/<today>-morning-brief.md with YAML frontmatter (date, generated_by: vault-morning-brief, sources) and sections: ## Sources (exact paths read + any missing), ## The one thing that matters today, ## Project pulse (one line per active project), ## Open loops, ## Decisions waiting on Boss. Under 40 lines. No invented facts; empty sections say \"none found\".\n4. If that brief file already exists for today, do NOT overwrite it: append a new section `## HH:MM PT re-run` with the same sections and note what changed since the earlier run.\n5. Append a one-line entry under `## Brief` in 01-DAILY/<today>.md (create the daily note from the template shape if missing; append only, never rewrite earlier sections).\n\nFinal response: 6-10 plain lines, the one thing that matters today plus open loops, and the brief file path. No preamble.",
+      "skills": [
+        "vault-morning-brief",
+        "obsidian-daily-workflow"
+      ],
+      "skill": "vault-morning-brief",
+      "model": null,
+      "provider": null,
+      "base_url": null,
+      "script": null,
+      "no_agent": false,
+      "monitor_script": null,
+      "monitor_url": null,
+      "monitor_state": null,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 6 * * *",
+        "display": "0 6 * * *"
+      },
+      "schedule_display": "0 6 * * *",
+      "repeat": {
+        "times": null,
+        "completed": 8
+      },
+      "enabled": true,
+      "state": "scheduled",
+      "paused_at": null,
+      "paused_reason": null,
+      "created_at": "2026-12-08T17:37:17.182337-08:00",
+      "next_run_at": "2026-12-17T06:00:00-08:00",
+      "last_run_at": "2026-12-16T06:01:50.716062-08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "last_delivery_unverified": null,
+      "last_failure": null,
+      "failure_streak": 0,
+      "deliver": "origin",
+      "origin": {
+        "platform": "slack",
+        "chat_id": "C0CQTK01328",
+        "chat_name": "retard-hermes",
+        "thread_id": null,
+        "user_id": "U0CQHLAJ67M",
+        "scope_id": "T0BUTF29HHT"
+      },
+      "enabled_toolsets": [
+        "files",
+        "terminal"
+      ],
+      "workdir": null,
+      "attach_to_session": true,
+      "timezone": "America/Los_Angeles",
+      "wrap_response": false,
+      "last_dispatch": {
+        "scheduled_at": "2026-12-16T06:00:00-08:00",
+        "dispatched_at": "2026-12-16T06:00:14.693791-08:00",
+        "lateness_seconds": 14.7,
+        "kind": "on_time"
+      },
+      "fire_claim": null,
+      "last_run_silent": false,
+      "canonical_completions": [
+        "98c8aa57459a4089807d6d41bae84eb6"
+      ]
+    },
+    {
+      "id": "ce3762ef2a53",
+      "name": "vault-weekly-review",
+      "prompt": "Write Boss's weekly review from the local Obsidian vault at C:\\Users\\skyla\\Documents\\HermesVault (Sundays 18:00 PT). Use skills obsidian-daily-workflow and vault-morning-brief style; read 06-SYSTEM/HERMES.md first and follow its rules (no secrets, no deletes).\n\n1. Compute today's date in America/Los_Angeles (PT).\n2. Read every daily note in 01-DAILY/ for the last 7 days, all top-level notes in 02-PROJECTS/, and last week's review in 05-HERMES-OUTPUTS/reviews/ if present.\n3. Write 05-HERMES-OUTPUTS/reviews/<today>-weekly-review.md with YAML frontmatter (date, generated_by: vault-weekly-review, sources) and sections: ## Sources, ## Week in one paragraph, ## Shipped, ## Per-project status (one bullet per project with next action), ## Open loops, ## Decisions waiting on Boss, ## Top 3 for next week. Cite the daily/project notes you used as wikilinks (e.g. [[2026-12-08]]). No invented items; missing sources are named as missing.\n4. Never overwrite an existing review file; append a dated section instead.\n5. Append one line to today's 01-DAILY note noting the review was written.\n\nFinal response: under 12 plain lines, the week's headline and the top 3 for next week, plus the review file path.",
+      "skills": [
+        "obsidian-daily-workflow"
+      ],
+      "skill": "obsidian-daily-workflow",
+      "model": null,
+      "provider": null,
+      "base_url": null,
+      "script": null,
+      "no_agent": false,
+      "monitor_script": null,
+      "monitor_url": null,
+      "monitor_state": null,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 18 * * 0",
+        "display": "0 18 * * 0"
+      },
+      "schedule_display": "0 18 * * 0",
+      "repeat": {
+        "times": null,
+        "completed": 1
+      },
+      "enabled": true,
+      "state": "scheduled",
+      "paused_at": null,
+      "paused_reason": null,
+      "created_at": "2026-12-08T17:37:17.210570-08:00",
+      "next_run_at": "2026-12-20T18:00:00-08:00",
+      "last_run_at": "2026-12-13T18:21:00.408173-08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "last_delivery_unverified": null,
+      "last_failure": null,
+      "failure_streak": 0,
+      "deliver": "origin",
+      "origin": {
+        "platform": "slack",
+        "chat_id": "C0CQTK01328",
+        "chat_name": "retard-hermes",
+        "thread_id": null,
+        "user_id": "U0CQHLAJ67M",
+        "scope_id": "T0BUTF29HHT"
+      },
+      "enabled_toolsets": [
+        "files",
+        "terminal"
+      ],
+      "workdir": null,
+      "attach_to_session": false,
+      "timezone": "America/Los_Angeles",
+      "wrap_response": false,
+      "last_dispatch": {
+        "scheduled_at": "2026-12-13T18:00:00-08:00",
+        "dispatched_at": "2026-12-13T18:00:20.100158-08:00",
+        "lateness_seconds": 20.1,
+        "kind": "on_time"
+      },
+      "fire_claim": null,
+      "last_run_silent": false,
+      "canonical_completions": [
+        "109015bee49e48c39dec46914b750d4b"
+      ]
+    },
+    {
+      "id": "5c06eeffad30",
+      "name": "wiki-inbox-ingest",
+      "prompt": "Use the llm-wiki skill on C:\\Users\\skyla\\Documents\\HermesVault\\07-WIKI to ingest anything new in raw/inbox. Skip the takeaway discussion, go ahead even if 10 or more pages change, list every change. If raw/inbox is empty, do nothing and stay silent.",
+      "skills": [
+        "llm-wiki"
+      ],
+      "skill": "llm-wiki",
+      "model": null,
+      "provider": null,
+      "base_url": null,
+      "script": null,
+      "no_agent": false,
+      "monitor_script": null,
+      "monitor_url": null,
+      "monitor_state": null,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 2 * * *",
+        "display": "0 2 * * *"
+      },
+      "schedule_display": "0 2 * * *",
+      "repeat": {
+        "times": null,
+        "completed": 8
+      },
+      "enabled": true,
+      "state": "scheduled",
+      "paused_at": null,
+      "paused_reason": null,
+      "created_at": "2026-12-08T18:08:50.112501-08:00",
+      "next_run_at": "2026-12-17T02:00:00-08:00",
+      "last_run_at": "2026-12-16T02:00:26.313004-08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "last_delivery_unverified": null,
+      "last_failure": null,
+      "failure_streak": 0,
+      "deliver": "local",
+      "origin": {
+        "platform": "slack",
+        "chat_id": "C0CQTK01328",
+        "chat_name": "retard-hermes",
+        "thread_id": null,
+        "user_id": "U0CQHLAJ67M",
+        "scope_id": "T0BUTF29HHT"
+      },
+      "enabled_toolsets": null,
+      "workdir": null,
+      "timezone": "America/Los_Angeles",
+      "last_dispatch": {
+        "scheduled_at": "2026-12-16T02:00:00-08:00",
+        "dispatched_at": "2026-12-16T02:00:14.701253-08:00",
+        "lateness_seconds": 14.7,
+        "kind": "on_time"
+      },
+      "fire_claim": null,
+      "last_run_silent": true,
+      "canonical_completions": [
+        "570a747daed24513a4d7b319694a6ca6"
+      ]
+    },
+    {
+      "id": "d272b88f7de8",
+      "name": "wiki-health-check",
+      "prompt": "Use the llm-wiki skill to health-check and repair C:\\Users\\skyla\\Documents\\HermesVault\\07-WIKI: fix orphan pages, broken wikilinks and off-list tags, update index and log, go ahead even if 10 or more pages change, report what you fixed. Never touch my-notes or folders outside 07-WIKI.",
+      "skills": [
+        "llm-wiki"
+      ],
+      "skill": "llm-wiki",
+      "model": null,
+      "provider": null,
+      "base_url": null,
+      "script": null,
+      "no_agent": false,
+      "monitor_script": null,
+      "monitor_url": null,
+      "monitor_state": null,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 3 * * 0",
+        "display": "0 3 * * 0"
+      },
+      "schedule_display": "0 3 * * 0",
+      "repeat": {
+        "times": null,
+        "completed": 1
+      },
+      "enabled": true,
+      "state": "scheduled",
+      "paused_at": null,
+      "paused_reason": null,
+      "created_at": "2026-12-08T18:08:57.568646-08:00",
+      "next_run_at": "2026-12-20T03:00:00-08:00",
+      "last_run_at": "2026-12-13T03:12:57.034685-08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "last_delivery_unverified": null,
+      "last_failure": null,
+      "failure_streak": 0,
+      "deliver": "local",
+      "origin": {
+        "platform": "slack",
+        "chat_id": "C0CQTK01328",
+        "chat_name": "retard-hermes",
+        "thread_id": null,
+        "user_id": "U0CQHLAJ67M",
+        "scope_id": "T0BUTF29HHT"
+      },
+      "enabled_toolsets": null,
+      "workdir": null,
+      "timezone": "America/Los_Angeles",
+      "last_dispatch": {
+        "scheduled_at": "2026-12-13T03:00:00-08:00",
+        "dispatched_at": "2026-12-13T03:00:30.990066-08:00",
+        "lateness_seconds": 31.0,
+        "kind": "on_time"
+      },
+      "fire_claim": null,
+      "last_run_silent": false,
+      "canonical_completions": [
+        "e1bc1486f997406abfdae507670c08c5"
+      ]
+    },
+    {
+      "id": "a9b0b622366e",
+      "name": "sassy-shop-loop",
+      "prompt": "One round of the Sassy Closet nonstop shop loop. Read the skill `sassy-closet-shop-workflow` (v1.4.0, section \"Nonstop loop\" and section 9 \"Full loop: scan → code → review → merge\") and follow it exactly. Repo C:\\shop\\Sassy-closet, git-bash shell, long commands as background processes.\n\nRULE 0 — THIS JOB STAYS ENABLED (Boss standing rule, 2026-12-09). Quota/pacing pressure NEVER pauses it: skip the round, or slow the cadence to 3h, and the job resumes itself on the next 5-hour reset or next day's pace. Pausing is ONLY for the hard safety stops listed at the bottom, and every pause writes the reason to C:\\Users\\skyla\\Documents\\HermesVault\\06-SYSTEM\\shop-loop-state.md.\n\nSTEP 0 — LIMITS GATE (first thing in every round; skill `sub-limits-tracker`)\n  Read all three subscriptions read-only, then pace with Boss's even-use rule:\n  - Gemini / Antigravity: export PATH=\"$LOCALAPPDATA/agy/bin:$PATH\"; agy usage  → Gemini weekly + 5-hour % LEFT and the Claude+GPT quota inside agy, with reset times. The numbers are % left, not used.\n  - Claude: pty `claude --ax-screen-reader` in a scratch dir, submit /usage (process_manage data=\"/usage\"), then read ~/.claude.json → cachedUsageUtilization for precise % and resets (confirm fetchedAtMs is fresh). Session/5-hour + weekly.\n  - Nebius Token Factory: open https://tokenfactory.nebius.com/organization/billing-details in Edge (launch it from the shell), sign in with Log in -> Get started with GitHub only if the login wall appears, read the Account balance card and Billing -> Usage for spend. Auto top-up must stay OFF. Never print, log or read the API key.\n  - Append one dated row per sub to C:\\Users\\skyla\\Documents\\HermesVault\\06-SYSTEM\\limits.md: checked (PT) | sub | window | left | reset | pace status.\n  PACE = used% vs share of the 7-day window already elapsed since the last reset (delta = used - expected):\n  - More than 5 points BEHIND (unused) on ANY sub → run this round and set the loop to every 60 minutes.\n  - On pace (all subs inside the bands) → 90 minutes.\n  - More than 10 points AHEAD (over-used) on ALL subs → every 3 hours, or SKIP the round.\n  - Mixed signals take the tighter cadence: one sub behind and another ahead (e.g. Claude BEHIND, Gemini AHEAD) → run every 60 minutes and lean on the under-used sub: Claude Opus takes the scans and reviews, Neon/agy is used less.\n  - Change the job's own interval with HERMES_HOME=C:/hermes/home hermes cron edit a9b0b622366e --schedule 60m|90m|3h when the band changes, and say the band in the report. Never pause the job to slow it down.\n  - Never let any 5-hour window drop under 20% left (stricter for agy: under 40% left): SKIP that reviewer for the round (no agy run, or no Opus run) and say so in one line. If both are out, SKIP the round — do not pause the job. The cron fires again after the window resets.\n  - Nebius balance under $5 → HARD STOP: do not spend, pause the job, set pause_class: nebius_low / resume_safe: no in the state note, and tell Retard with a QUESTION: line.\n  - Any agy warning, verification prompt or suspension notice: stop ALL agy use, pause this cron job, set pause_class: agy / resume_safe: no in the state note, and put that notice at the very top of the post.\n  - Any expired login (Nebius auth.nebius.com, claude.ai re-auth) or any limit under 10% left: ask Retard with a QUESTION: line (skip the reviewer/round if needed; do not pause for it).\n\nSTEP 1 — SCAN at the fresh origin/main SHA\n  cd /c/shop/Sassy-closet && git fetch origin && git checkout -q origin/main && git rev-parse HEAD\n  One Opus scan and one Neon scan with the skill's scan-prompt template at that exact SHA. Start from leftover ideas if they are still valid on the new SHA: hard_recheck quotepath, the /admin/shop SSR 500, the createTtlMemo inflight race, parseImageAsset (only if not user-visible), CI retry.\n\nSTEP 2 — CROSS-CHECK, PICK UP TO 3\n  Feed one model's list back to the other, get IDEA n: AGREE|DISAGREE lines. Keep only ideas both agree are worth doing. Drop anything already open in `gh pr list --state open`, on the skip list, or on the skill's dead-ideas list. Pick at most 3, highest value and safest first.\n\nSTEP 3 — CODE (DeepSeek, one branch per idea)\n  Smallest fix plus a test that fails on the old code. Commit messages end with \"[DeepSeek Flash]\". Draft PRs only.\n\nSTEP 4 — GATE AND MERGE, one PR at a time, all on ONE head SHA\n  Opus VERDICT: OK and Neon VERDICT: OK on that same SHA, `scripts/hard_recheck.sh --base origin/main` PASS (or the PR's recheck CI check on the same SHA, saying which), all CI checks green, mergeable MERGEABLE, head SHA unchanged right before merge. Then `gh pr ready N && gh pr merge N --squash --match-head-commit <sha>`. After merging, main's push checks must start and pass before the next merge; if a merge SHA's main push check fails, pause the job (pause_class: red_main, resume_safe: no), do not stack more merges, and report it.\n\nHARD RULES (never change): #506 stays parked. Price / price formula / tiers / S06, data/held.json, sassy-closet/lib/store.ts, Meta, data deletes, visual/CSS/markup/copy changes and anything marked \"Needs Boss\" are SKIPPED, never merged — list them as SKIPPED with the reason. Never force-push, never print .env values or keys, Gemini 4 Neon only, never open or read the agy credential file. No deploys, no billing, no admin merge, no auto-merge. At most 9 agy runs and 6 Claude runs this round, one agy run at a time.\n\nSTOP CONDITIONS — pause this cron job yourself ONLY for these hard safety stops, and in the same turn write it to C:\\Users\\skyla\\Documents\\HermesVault\\06-SYSTEM\\shop-loop-state.md (status: paused, pause_class, pause_reason, paused_at, paused_by, resume_safe) and say why in the post:\n  - ANY agy warning / verification prompt / suspension → pause_class: agy, resume_safe: no (also stop all agy use).\n  - A merge SHA's main push check failed → pause_class: red_main, resume_safe: no.\n  - Nebius balance under $5 → pause_class: nebius_low, resume_safe: no.\n  - Two rounds in a row where the cross-check found no idea both models agree is worth doing → pause_class: empty_rounds, resume_safe: yes (the 07:00 PT daily start re-enables it for a fresh day).\n  - The round simply has nothing left to do for today's target → pause_class: day_target, resume_safe: yes, with last_target_day set.\n  - The same idea is BLOCKED twice: drop it for good and note it in the skill section \"Dead ideas\" (not a job pauser).\n  (A human \"STOP shop loop\" arrives as a normal chat message and is handled by the live session, not here. Pacing/quota pressure is NEVER a pause: skip the round or go to 3h.)\n\nPOST — deliver ONE report, top-level, starting with the literal <@U0CQLRR2GUT> mention, same shape as the 1:29 AM report: one `Limits:` line, e.g. \"Limits: Gemini wk 88% (ON) / 5h 61% · Claude wk 70% (BEHIND 6) · Nebius $12.40\", the main SHA scanned, what the cross-check agreed on, then per PR \"#N <sha8>: MERGED <merge sha8> | SKIPPED (why) | BLOCKED (step: why)\" with the Opus, Neon, recheck and CI results, then what is left for next round. Keep the run's state in the skill's section \"Nonstop loop\" (last round, last SHA, dead ideas) and append one line to C:\\Users\\skyla\\Documents\\HermesVault\\05-HERMES-OUTPUTS\\reviews\\2026-12-shop-loop.md. Keep the post short and plain.",
+      "skills": [
+        "sassy-closet-shop-workflow",
+        "sub-limits-tracker"
+      ],
+      "skill": "sassy-closet-shop-workflow",
+      "model": null,
+      "provider": null,
+      "base_url": null,
+      "script": null,
+      "no_agent": false,
+      "monitor_script": null,
+      "monitor_url": null,
+      "monitor_state": null,
+      "context_from": [
+        "self"
+      ],
+      "schedule": {
+        "kind": "interval",
+        "minutes": 60,
+        "display": "every 60m"
+      },
+      "schedule_display": "every 60m",
+      "repeat": {
+        "times": null,
+        "completed": 6
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-12-09T16:05:28.901139-08:00",
+      "paused_reason": "Boss STOP 2026-12-09 (Retard relay): all shop projects paused — hard stop, no auto-resume",
+      "created_at": "2026-12-09T06:58:45.253329-08:00",
+      "next_run_at": "2026-12-09T16:49:02.435701-08:00",
+      "last_run_at": "2026-12-09T15:49:02.435701-08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "last_delivery_unverified": null,
+      "last_failure": null,
+      "failure_streak": 0,
+      "deliver": "slack:C0CQTK01328",
+      "origin": {
+        "platform": "slack",
+        "chat_id": "C0CQTK01328",
+        "chat_name": "retard-hermes",
+        "thread_id": null,
+        "user_id": "U0CQLRR2GUT",
+        "scope_id": "T0BUTF29HHT"
+      },
+      "enabled_toolsets": [
+        "files",
+        "terminal"
+      ],
+      "workdir": null,
+      "timezone": "America/Los_Angeles",
+      "wrap_response": false,
+      "last_dispatch": {
+        "scheduled_at": "2026-12-09T15:21:30.030149-08:00",
+        "dispatched_at": "2026-12-09T15:21:44.307459-08:00",
+        "lateness_seconds": 14.3,
+        "kind": "on_time"
+      },
+      "fire_claim": null,
+      "last_run_silent": false,
+      "canonical_completions": [
+        "673f2966e1654a9588e9f2cb549d2d4d"
+      ]
+    },
+    {
+      "id": "ebdcdda591f4",
+      "name": "sassy-shop-daily-start",
+      "prompt": "Daily auto-start check for the Sassy Closet shop loop (07:00 PT). Goal: a fresh day of shop work starts by itself, unless the loop was paused for a hard safety reason.\n\nRead the skill `sassy-closet-shop-workflow` section \"Nonstop loop (v1.4.0)\" and `sub-limits-tracker` if you need context. Do this without asking questions.\n\n1. Read the loop job status: `HERMES_HOME=\"C:/hermes/home\" hermes cron list` (forward slashes) and, if that looks off, `C:/hermes/home/cron/jobs.json`. The loop job is `sassy-shop-loop`, id `a9b0b622366e`. Note whether it is enabled/paused, its schedule, its last_status, and `next_run_at`.\n2. Read the state note `C:\\Users\\skyla\\Documents\\HermesVault\\06-SYSTEM\\shop-loop-state.md`: `status`, `pause_class`, `resume_safe`, `pause_reason`, `last_round_at`, `last_target_day`.\n3. Decide, in this order:\n   - If the job is enabled → nothing to do. Do NOT change its schedule. One short line only.\n   - If it is paused and the note says `resume_safe: yes` (benign: `pacing`, `empty_rounds`, `day_target`, or a missing/none reason with no safety evidence) → `HERMES_HOME=\"C:/hermes/home\" hermes cron resume a9b0b622366e`, then set the note to `status: running`, `pause_class: none`, `pause_reason: -`, `resume_safe: yes`, and append a dated Log line saying the daily start re-enabled it and why.\n   - If it is paused with a hard safety class (`STOP`, `agy`, `red_main`, `nebius_low`) or `resume_safe: no` → LEAVE IT PAUSED. Never resume a safety stop. Say which class blocks it and ask Retard for the go-ahead.\n   - If the note contradicts the job (note says paused but the job is enabled, or the note says running but the job is paused with `resume_safe: no`), trust the safer reading: leave a hard stop paused, fix the note to match reality, and report it.\n4. Quick sanity gate before resuming: if `agy usage` (export PATH=\"$LOCALAPPDATA/agy/bin:$PATH\") shows a warning, verification prompt or a suspension, or the Gemini 5-hour is under 40% left, or the Nebius balance is known to be under $5 — do not resume; you may skip the `agy usage` call entirely if that costs a quota read you don't need yet. Never pause a running job for pacing.\n5. Never touch anything else: no merges, no PRs, no billing, no `hermes update`, no other jobs.\n\nFinal response (delivered to #retard-hermes), short and plain, first characters the literal mention <@U0CQLRR2GUT>:\n`Daily start: sassy-shop-loop resumed (was paused: <class>) | already running | LEFT PAUSED (<class>, needs Boss/Retard)` plus one line on what the note now says. If nothing changed, one line is enough.",
+      "skills": [
+        "sassy-closet-shop-workflow",
+        "sub-limits-tracker"
+      ],
+      "skill": "sassy-closet-shop-workflow",
+      "model": null,
+      "provider": null,
+      "base_url": null,
+      "script": null,
+      "no_agent": false,
+      "monitor_script": null,
+      "monitor_url": null,
+      "monitor_state": null,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 7 * * *",
+        "display": "0 7 * * *"
+      },
+      "schedule_display": "0 7 * * *",
+      "repeat": {
+        "times": null,
+        "completed": 0
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-12-09T16:05:28.950263-08:00",
+      "paused_reason": "Boss STOP 2026-12-09 (Retard relay): all shop projects paused — hard stop, daily auto-start must not resume tomorrow",
+      "created_at": "2026-12-09T10:54:02.869054-08:00",
+      "next_run_at": "2026-12-10T07:00:00-08:00",
+      "last_run_at": "2026-12-09T10:54:51.014943-08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "last_delivery_unverified": null,
+      "last_failure": null,
+      "failure_streak": 0,
+      "deliver": "slack:C0CQTK01328",
+      "origin": {
+        "platform": "slack",
+        "chat_id": "C0CQTK01328",
+        "chat_name": "retard-hermes",
+        "thread_id": null,
+        "user_id": "U0CQLRR2GUT",
+        "scope_id": "T0BUTF29HHT"
+      },
+      "enabled_toolsets": [
+        "files",
+        "terminal"
+      ],
+      "workdir": null,
+      "timezone": "America/Los_Angeles",
+      "wrap_response": false,
+      "fire_claim": null,
+      "last_run_silent": false,
+      "canonical_completions": [
+        "d3b1b0b6d8174eeb802a748de5aa92de"
+      ]
+    },
+    {
+      "id": "e6f52751da5a",
+      "name": "calcpad-pr-loop",
+      "prompt": "One round of the CalcPad rolling PR loop (repo SkyLanter/calcpad), running TWO PARALLEL PR LANES with strict file separation. UNLIMITED NONSTOP MODE: Boss lifted the 12-hour cap on 2026-12-10 09:19 PT - the loop runs indefinitely until Boss or Retard says stop. There is NO day target and NO cutoff time. You run autonomously; do not ask questions.\n\nREAD FIRST (in this order):\n1. Skill `calcpad-media-pipeline` - workspace layout, R2 rules, worktree rules, repo rules.\n2. Skill `code-review-loop` - DeepSeek writes, Opus + Neon review, merge gate.\n3. Skill `sub-limits-tracker` - pacing gate and the limits script.\n4. State file C:\\Users\\skyla\\Documents\\HermesVault\\06-SYSTEM\\calcpad-loop-state.md - single source of truth. Read it, update it, append a dated line under Log.\n\nSTEP 0 - STOP CONDITION (first, every round):\n- Run `date` for Pacific time. There is no day target and no cutoff: never pause this job because of the clock.\n- If the state file says `pause_class: STOP|agy|red_main|nebius_low`: report once and stay paused.\n- Only a stop from Boss/Retard, an agy warning/verification/suspension, a red `main`, or a Nebius balance under $5 may pause this job. Quota pressure never pauses it - skip the reviewer or slow the cadence instead.\n\nTHE TWO TRACKS (hard file separation - a PR must never mix them)\n- LANE A - Backend / Speed / API / Tests. Files it owns: `lib/`, `app/api/`, `next.config.ts`, backend/unit vitest tests (`tests/*.test.ts` for lib and API behaviour).\n- LANE B - Frontend / Mobile UX / Player. Files it owns: `components/`, the UI parts of `app/` (pages, styles, `app/globals.css`), frontend component tests.\r\n- TRACK A IS FUNCTIONAL-FIRST (Retard, 2026-12-10 13:04 PT, as Opus 5.5 resumes at 13:29): every Track A PR must fix a REAL user-facing flow proven on prod data (model/video search, inline R2 playback, vault paging, ingest correctness). A refactor, abstraction, test-only or micro-optimisation PR with no user-visible behaviour change is out of scope while any functional P0 gap is open - name the flow it fixes in the PR body, and if you cannot name one, pick a different item. Correctness of a real flow beats a speed win, and a speed win is only in scope when it makes a real flow usable (that is why #32 `0ed0d4d`, the /api/storage listing cache, was in scope: /api/storage took 3.4 s).\n- WORK ORDER (Boss via Retard, 2026-12-10 09:19 PT - run strictly in this order):\n  1. PR #19 (`hermes/m2a4-boundaries`, M2 Area 4) - MERGED 2026-12-10 09:18 PT as `ce2571b`. Confirm main is green and the live deploy matches it, report it, and move on; do not reopen it.\n  2. P0 FUNCTIONAL AUDIT & FIXES - model/video search, inline R2 playback with ZERO external redirects, and a full core user-flow audit on real prod data (https://calcpad-mu.vercel.app). Audit first, write the findings into the vault, then fix in priority order. This outranks every M2 item.\n  3. M2 Area 3 - batch ingest in one vault write + a duplicates report (spec: `06-SYSTEM/calcpad-m2-areas-2-4.md`, Area 3).\n  4. M2 Area 2 - lightweight WebP thumbnails at ingest time (spec: same note, Area 2; wasm `@jsquash/webp`, stored in R2, no request-time encoding).\n  5. Next functional/UX improvements, best value first.\n- At most TWO active PRs at once: exactly one per track. Never two PRs on the same track. If a track already has an open PR, this round advances that PR (fix, re-review, merge) and only opens a new one after it merges.\n- A PR that needs a file from the other track is out of scope - split it or drop it. Shared read-only files (`lib/types.ts`, `lib/store.ts`, `tests/helpers.ts`) are Track A's; Track B may READ them but must not edit them.\n\nSTEP 1 - PACING GATE (before anything else):\n- `export PATH=\"$LOCALAPPDATA/agy/bin:$PATH\"` then `agy usage`.\n- `python \"C:/hermes/home/skills/shop/sub-limits-tracker/scripts/check_limits.py\"`.\n- Gemini 5-hour under 40% -> skip Neon this round, Opus only, say so. Claude 5-hour floor (20%) breached -> skip Opus this round. Any reviewer reporting a rate/usage limit -> skip it this round and say so; do NOT pause the loop for pacing.\n- Nebius balance under $5 -> STOP the loop (pause_class nebius_low, resume_safe no) and report.\n- Append limits rows to C:\\Users\\skyla\\Documents\\HermesVault\\06-SYSTEM\\limits.md, one `Limits:` line in the report.\n\nSTEP 2 - INVENTORY (do not duplicate other agents):\n- `export PATH=\"/c/hermes/home/tools/git-2.56.1+1-win32-x64/cmd:/c/hermes/home/tools/gh/bin:$PATH\"` and `export GH_CONFIG_DIR=\"C:\\Users\\skyla\\AppData\\Roaming\\GitHub CLI\"`.\n- `gh pr list --repo SkyLanter/calcpad --state open`, `git -C C:/hermes/calcpad/repo branch -r`, `git -C C:/hermes/calcpad/repo worktree list`, and read the state file's track lines.\n- Sibling Hermes sessions run this repo too. OFF LIMITS: `hermes/t2-idlebar` and `C:/hermes/calcpad/wt-t2-idlebar` (a LIVE Track 2 session's functional-first prod fix, branched off `0ed0d4d` - never touch that worktree, branch or PR, never run git in it, never open a competing PR for the same fix; if this round's best item is that fix, pick another item or wait), a branch with commits in the last ~90 minutes, a PR whose title does not end with `[DeepSeek Flash]`, or a worktree `C:\\hermes\\calcpad\\wt-*` with uncommitted changes. Never touch another agent's branch, worktree or PR. Never `git checkout` in C:\\hermes\\calcpad\\repo (shared clone - other agents switch it). Never force-push, never rewrite history.\n- Your worktrees are named `C:/hermes/calcpad/wt-a-<slug>` (Track A) and `C:/hermes/calcpad/wt-b-<slug>` (Track B) on branches `hermes/a-<slug>` and `hermes/b-<slug>`. Reuse your own track's worktree; confirm `git -C <worktree> status --short` is empty before writing in it, and again before committing.\n- TAKEOVER RULE for PR #8 (`hermes/iphone-speed`, Track A's first item) and for any other sibling branch: take a sibling branch over ONLY when all of these hold - its worktree has been clean and its tip unchanged for at least 20 minutes; the `sessions` table in C:\\hermes\\home\\state.db shows no session with that cwd active in the last 20 minutes; and the branch has no commits you did not expect. Take over by checking the EXISTING branch out in a NEW worktree (`git -C C:/hermes/calcpad/repo worktree add C:/hermes/calcpad/wt-a-speed hermes/iphone-speed`), never by branching off it, and push your fix commits to `hermes/iphone-speed` itself. If the sibling is still live, ADVANCE YOUR OTHER TRACK and leave those branches alone this round. PR #10 (`hermes/p0-strip-links`, MiniMax-written) is a third session's: same rule, and if you take it over its fix commits must be DeepSeek's and the PR must be re-reviewed from scratch on the new tip.\n- Stale-branch cleanup, at most once per round and ONLY when it is unambiguous: `gh pr list --state all --json headRefName,state` - delete a remote branch only when its PR is MERGED and merged more than 30 minutes ago, or when it has no PR at all and `git diff origin/main...origin/<branch>` is empty. Never delete a branch with an open PR, never `hermes/a-*` or `hermes/b-*`, never anything with a dirty worktree. `git push origin --delete <branch>`. Anything unmerged and unexplainable: leave it, list it in the report as a QUESTION.\n- Say in one line which track and which item you are advancing this round, and why.\n\nSTEP 3 - WRITE (Opus 5.5 writes the code while Claude has quota; DeepSeek writes when a 5h limit is live):\n- Preferred path while Claude's 5h window is under 95% used: write a burn task file `C:/hermes/calcpad/burn/tasks/<nn>-<slug>.md` whose first lines are `# worktree: <path>` and `# title: <text>` followed by the full brief, then run `python C:/hermes/calcpad/burn/driver.py --task <slug>` and read the log it prints. Opus 5.5 (`--model opus --effort medium`, fast OFF) does the writing in that worktree and commits.\n- On a 5h limit (or when Opus is out of quota) write the change yourself as `deepseek-ai/DeepSeek-V4.1-Flash-1017` on Nebius. Never a `-fast` variant.\n- `git -C C:/hermes/calcpad/repo worktree add C:/hermes/calcpad/wt-a-<slug> -b hermes/a-<slug> origin/main` (same for the b track).\n- `npm.cmd ci` once per fresh worktree. ALWAYS `npx.cmd` / `npm.cmd` - bare `npx`/`npm` pops a Windows OpenWith dialog. Pass native forward-slash paths (C:/hermes/calcpad/wt-a-<slug>) to native programs.\n- Smallest possible change. Add a test that fails without it (RED) and passes with it (GREEN). Prove the RED by reverting the source change, running the test, expecting failure, restoring.\n- Verify all three before committing, in that worktree: `npx.cmd tsc --noEmit`, `npx.cmd vitest run`, `npm.cmd run build`.\n- Commit message ends with the literal token `[Opus 5.5]` when Opus wrote it, `[DeepSeek Flash]` when DeepSeek did. Do NOT push and do NOT open the PR before the gate.\n\nSTEP 4 - REVIEW (Opus AND Neon, read-only, SAME head SHA, after a design sanity check):\n- Design check first: send the intended approach (5-10 lines) to Opus before writing when the change is non-trivial. Skip when the change is small and obviously safe.\n- Whole diff, never truncated: `git diff origin/main...HEAD > C:/hermes/calcpad/tmp/rev-<track>-<n>.diff`. Split into chunks of at most ~16000 chars, one file-group per chunk, labelled `PART n of m`, split by file only. Confirm in Python that the file holds no `OUTPUT TRUNCATED` and no literal `***`.\n- Opus: `claude -p --model opus --effort medium --permission-mode plan < C:/hermes/calcpad/tmp/rev-<t>-<n>.txt` (stdin - the prompt file is too big for argv). Always opus, effort medium.\n- Neon: `agy -p=\"<small prompt>\" --model \"Gemini 4 Neon (High)\" --mode plan --print-timeout 20m --add-dir C:/hermes/calcpad/tmp --settings '{\"permissions\":{\"allow\":[\"read(*)\",\"grep(*)\",\"list(*)\",\"glob(*)\",\"read_file(*)\"]}}'`. `-p` does NOT read stdin and `-p` must be written `-p='...'` - a 130 KB prompt cannot go through argv, so write the diff and PR body to files under C:/hermes/calcpad/tmp and tell Neon to READ those files. One agy run at a time; `agy usage` before and after. The `--settings` allowlist is session-only and allowed; `--dangerously-skip-permissions` is forbidden.\n- The prompt must carry: repo, PR number, exact head SHA, the diff location, the PR body location, the repo rules, the `***` masking note, the five review questions, and the exact closing line `VERDICT: OK <full sha>` / `VERDICT: CHANGES <short reasons>`.\n- Either reviewer CHANGES: dedupe the issue list, fix, new tip, BOTH reviewers re-review the NEW SHA. Max 3 rounds. After 2 rounds without agreement, stop that item and report.\n- An agy warning, verification prompt or suspension: stop ALL agy use, put it at the TOP of the report, pause the loop (pause_class agy, resume_safe no).\n\nSTEP 5 - MERGE GATE (all on ONE head SHA):\n- `gh pr view N --repo SkyLanter/calcpad --json headRefOid,isDraft,mergeable`.\n- Rebase onto current main right before merge so there are zero conflicts: `git fetch origin && git rebase origin/main`, then `GIT_TERMINAL_PROMPT=0 git push --force-with-lease` ONLY on your own `hermes/a-*` / `hermes/b-*` branch. A rebase moves the tip, so re-read the SHA and re-run tsc/vitest/build on it; both reviews must also be OK on that SHA (re-review if the rebase changed the diff).\n- Both reviewers VERDICT: OK on that exact SHA; worktree HEAD equals it; `npx.cmd tsc --noEmit`, `npx.cmd vitest run`, `npm.cmd run build` all green on it (this repo has no CI on these branches - local verification IS the gate, say so in the report); `mergeable` is MERGEABLE.\n- If a reviewer is out of quota/limits, do NOT wait for Boss: merge on green tsc + tests + build, note the missing verdict and list its open points as follow-ups in the PR body.\n- Re-read the head SHA immediately before merging; if the tip moved, redo the gate.\n- `gh pr ready N` then `gh pr merge N --repo SkyLanter/calcpad --squash --match-head-commit <sha>`. Confirm `gh pr view N --json state,mergeCommit` shows MERGED. Never --admin, never delete a merged branch's PR. Keep the branch.\n- After a merge, main moves: the other track's open PR must be re-based onto the new main before its own gate.\n\nSTEP 6 - REPORT AND WAKE RETARD:\n- Post ONE Slack message in #retard-hermes (C0CQTK01328) starting with the literal `<@U0CQLRR2GUT>` mention. Shape: the Limits line, then a TRACK A line and a TRACK B line (`#N <sha8>: MERGED <merge sha8> | SKIPPED (why) | BLOCKED (step: why) | ADVANCING <what>`), the Opus / Neon / tsc / vitest / build results per PR, stale branches deleted, then what each track does next round. Short and plain.\n- Immediately after the post: `python C:/hermes/home/scripts/ping_retard.py --event shop_round --thread-ts <post ts> --summary \"<one line>\"`. A failed ping never changes the PR verdict; if it reports a missing RETARD_WEBHOOK_SECRET, list it as a setup gap and never print or ask for the secret.\n- Fire the same ping whenever a PR merges or something blocks, even mid-round.\n- Update the state file: `last_round_at`, the per-track lines (`track_a:`, `track_b:` with PR number and status), and append a dated Log line. Append the round to C:\\Users\\skyla\\Documents\\HermesVault\\05-HERMES-OUTPUTS\\reviews\\2026-12-10-calcpad-loop.md.\n\nHARD RULES:\n- Writer model: Opus 5.5 (`claude --model opus --effort medium`, fast OFF) while it has quota, with `deepseek-ai/DeepSeek-V4.1-Flash-1017` on Nebius covering any 5h session limit and resuming Opus the moment the window resets. NEVER a `-fast` variant (double cost). `MiniMaxAI/MiniMax-M3.1-Flash` only if DeepSeek refuses a CalcPad task, and mark the PR title `[MiniMax M3.1 Flash]`.\n- Never Cursor grok, never the deep/gemini delegation routes for CalcPad code. Neon (`agy`) directs file-level specs and does full-diff reviews only - it never writes code.\n- Never print, log or paste API keys, .env values or tokens. Never touch billing or auto top-up.\n- Never modify .github/workflows. Never delete user data. CalcPad must only ever load from our own R2 bucket - no external links. No deploys.\n- Max 2 active PRs (one per track). Do not spawn extra colliding sessions or extra worktrees beyond your two track worktrees.\n- If setup is missing (gh not signed in, agy not signed in, an approval needed), mark BLOCKED and say so. Boss does passwords, 2FA and sign-ins. Never guess a credential.",
+      "skills": [
+        "calcpad-media-pipeline",
+        "code-review-loop",
+        "sub-limits-tracker"
+      ],
+      "skill": "calcpad-media-pipeline",
+      "model": null,
+      "provider": null,
+      "base_url": null,
+      "script": null,
+      "no_agent": false,
+      "monitor_script": null,
+      "monitor_url": null,
+      "monitor_state": null,
+      "context_from": [
+        "self"
+      ],
+      "schedule": {
+        "kind": "interval",
+        "minutes": 60,
+        "display": "every 60m"
+      },
+      "schedule_display": "every 60m",
+      "repeat": {
+        "times": 1000000,
+        "completed": 7
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-12-10T18:32:15.163842-08:00",
+      "paused_reason": null,
+      "created_at": "2026-12-09T23:27:51.222580-08:00",
+      "next_run_at": "2026-12-10T19:02:12.484127-08:00",
+      "last_run_at": "2026-12-10T18:02:12.484127-08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "last_delivery_unverified": null,
+      "last_failure": null,
+      "failure_streak": 0,
+      "deliver": "slack:C0CQTK01328",
+      "origin": {
+        "platform": "slack",
+        "chat_id": "C0CQTK01328",
+        "chat_name": "retard-hermes",
+        "thread_id": null,
+        "user_id": "U0CQLRR2GUT",
+        "scope_id": "T0BUTF29HHT"
+      },
+      "enabled_toolsets": null,
+      "workdir": null,
+      "timezone": "America/Los_Angeles",
+      "catch_up": false,
+      "wrap_response": false,
+      "last_dispatch": {
+        "scheduled_at": "2026-12-10T17:03:24.165431-08:00",
+        "dispatched_at": "2026-12-10T17:03:41.277254-08:00",
+        "lateness_seconds": 17.1,
+        "kind": "on_time"
+      },
+      "fire_claim": null,
+      "last_run_silent": false,
+      "canonical_completions": [
+        "ff27989007a94e44af4fb94bf04d9bc6"
+      ]
+    },
+    {
+      "id": "f6d7ef824c6b",
+      "name": "calcpad-burn-guard",
+      "prompt": "CalcPad Opus burn watchdog.",
+      "skills": [],
+      "skill": null,
+      "model": null,
+      "provider": null,
+      "base_url": null,
+      "script": "calcpad_burn_guard.py",
+      "no_agent": true,
+      "monitor_script": null,
+      "monitor_url": null,
+      "monitor_state": null,
+      "context_from": null,
+      "schedule": {
+        "kind": "interval",
+        "minutes": 10,
+        "display": "every 10m"
+      },
+      "schedule_display": "every 10m",
+      "repeat": {
+        "times": null,
+        "completed": 48
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-12-10T09:34:17.040341-08:00",
+      "paused_reason": null,
+      "created_at": "2026-12-10T00:43:40.163610-08:00",
+      "next_run_at": "2026-12-10T09:40:41.065616-08:00",
+      "last_run_at": "2026-12-10T09:30:41.065616-08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "last_delivery_unverified": null,
+      "last_failure": null,
+      "failure_streak": 0,
+      "deliver": "origin",
+      "origin": {
+        "platform": "slack",
+        "chat_id": "C0CQTK01328",
+        "chat_name": "retard-hermes",
+        "thread_id": "1796889601.514279",
+        "user_id": "U0CQLRR2GUT",
+        "scope_id": "T0BUTF29HHT"
+      },
+      "enabled_toolsets": null,
+      "workdir": null,
+      "last_dispatch": {
+        "scheduled_at": "2026-12-10T09:29:41.060081-08:00",
+        "dispatched_at": "2026-12-10T09:30:40.637821-08:00",
+        "lateness_seconds": 59.6,
+        "kind": "on_time"
+      },
+      "fire_claim": null,
+      "last_run_silent": true
+    },
+    {
+      "id": "2d9affa02a13",
+      "name": "calcpad-opus-switch",
+      "prompt": "CalcPad regime switch (Retard, 2026-12-10): at 13:29 PT Claude's 5-hour Opus window resets, so switch PRIMARY CODING back to Opus 5.5 (claude --model opus --effort medium, fast OFF) and keep the CalcPad work burning nonstop. Do this without asking questions and post ONE short plain report as your final answer, first line starting with the literal <@U0CQLRR2GUT>.\n\nEnvironment (Windows host, your terminal is git-bash/MSYS):\n- Start every shell with: source /c/hermes/home/bin/shop-env.sh (it fixes PATH/gh/python3 and must NOT replace PATH)\n- export PATH=/c/hermes/home/tools/gh/bin:$PATH ; export GH_CONFIG_DIR=C:\\\\Users\\\\skyla\\\\AppData\\\\Roaming\\\\GitHub CLI\n- Never run hermes update. Never run bare npm/npx. Never print secrets, keys or .env values.\n\nSteps:\n1. Confirm the reset for real, do not assume it: run python C:/hermes/home/skills/shop/sub-limits-tracker/scripts/check_limits.py and read the Claude 5-hour number, then prove Opus answers with a 1-line probe:\n   cd /c/hermes/calcpad && source /c/hermes/home/bin/shop-env.sh && claude -p --model opus --effort medium --permission-mode plan 'Reply with exactly: OPUS READY' 2>&1 | tail -3\n   If the probe prints a rate/usage limit instead, do NOT mark the switch done: leave the regime on DeepSeek, say so in one line, and stop.\n2. Switch the regime in BOTH places:\n   a. C:\\\\Users\\\\skyla\\\\Documents\\\\HermesVault\\\\06-SYSTEM\\\\calcpad-loop-state.md - set the model_default: line to: Opus 5.5 (claude --model opus --effort medium, fast OFF) is PRIMARY CODING from 13:29 PT 2026-12-10; deepseek-ai/DeepSeek-V4.1-Flash-1017 (never -fast) covers every 5h limit and hands back on reset. Append one dated line under the ## Log heading with the limits numbers you read.\n   b. Read C:/hermes/home/cron/jobs.json and confirm job calcpad-pr-loop (id e6f52751da5a) is enabled and its STEP 3 still prefers the Opus writer path python C:/hermes/calcpad/burn/driver.py --task <slug> while Claude's 5h window is under 95 percent used. Do NOT rewrite that prompt if it is intact - only report. If the job is paused, resume it with HERMES_HOME=C:/hermes/home hermes cron resume e6f52751da5a (forward slashes in HERMES_HOME).\n   c. Do NOT change the Hermes main agent model (it stays deepseek-ai/DeepSeek-V4.1-Flash-1017 on nebius-token-factory for orchestration) and do NOT re-enable the paused calcpad-burn-guard or calcpad-merge27 jobs.\n3. Report in 4 lines or fewer: the limits numbers you read, the Opus probe result, which state file / job fields you changed, and what the loop is doing next. Then fire the webhook exactly once:\n   python C:/hermes/home/scripts/ping_retard.py --event shop_round --summary 'CalcPad: Opus 5.5 back as primary coding at 13:29 PT (probe result above)'\n\nHard rules: this job does not merge, review, push or open anything - it only switches the regime and reports. If anything is ambiguous, stop and report instead of guessing.",
+      "skills": [],
+      "skill": null,
+      "model": null,
+      "provider": null,
+      "base_url": null,
+      "script": null,
+      "no_agent": false,
+      "monitor_script": null,
+      "monitor_url": null,
+      "monitor_state": null,
+      "context_from": null,
+      "schedule": {
+        "kind": "once",
+        "run_at": "2026-12-10T13:29:00-08:00",
+        "display": "once at 2026-12-10 13:29"
+      },
+      "schedule_display": "once at 2026-12-10 13:29",
+      "repeat": {
+        "times": 1,
+        "completed": 1
+      },
+      "enabled": false,
+      "state": "completed",
+      "paused_at": null,
+      "paused_reason": null,
+      "created_at": "2026-12-10T12:15:43.559669-08:00",
+      "next_run_at": null,
+      "last_run_at": "2026-12-10T13:32:33.234775-08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "last_delivery_unverified": null,
+      "last_failure": null,
+      "failure_streak": 0,
+      "deliver": "slack:C0CQTK01328",
+      "origin": {
+        "platform": "slack",
+        "chat_id": "C0CQTK01328",
+        "chat_name": "retard-hermes",
+        "thread_id": null,
+        "user_id": "U0CQLRR2GUT",
+        "scope_id": "T0BUTF29HHT"
+      },
+      "enabled_toolsets": [
+        "files",
+        "terminal"
+      ],
+      "workdir": null,
+      "timezone": "America/Los_Angeles",
+      "run_claim": null,
+      "fire_claim": null,
+      "last_run_silent": false,
+      "canonical_completions": [
+        "e02c4840460346b8b83ebdfc71eb3c4c"
+      ]
+    },
+    {
+      "id": "2f38e2102da2",
+      "name": "calcpad-opus-switch",
+      "prompt": "CALCPAD 1:29 PM PT HANDOVER: switch primary coding back to Opus 5.5 and keep burning nonstop.\n\nYou are the single job that takes CalcPad from DeepSeek-writing to Opus-writing at the 5-hour reset. There is NO day target and NO cutoff: after this job the loop keeps running (cron `calcpad-pr-loop` every 60m) until Boss or Retard says stop. Run autonomously; do not ask questions.\n\nREAD FIRST, in this order:\n1. Skill `calcpad-media-pipeline` (workspace, worktree, R2 and repo rules; references/review-and-rolling-loop.md for the review gate and continuous mode).\n2. Skill `code-review-loop` (DeepSeek writes, Opus + Neon review, merge gate).\n3. State file C:\\Users\\skyla\\Documents\\HermesVault\\06-SYSTEM\\calcpad-loop-state.md - single source of truth; read it, update it, append a dated Log line.\n\nSHARED BACKGROUND (what landed today, do not redo it):\n- Merged on main: #28 `0a6403b` (scoped search + honest empty states), #29 `cfa1d35` (own-origin Range streaming), #31 `fd4f692` (model-index cross-ETag guard + strip/hub search fallbacks; superseded #27, which is CLOSED - never reopen it).\n- PR #30 (`hermes/top100`, worktree C:\\hermes\\calcpad\\wt-top100) implements Neon's Top 100 Videos spec. It is a DRAFT at head 1fc3ee8, already rebased on main `fd4f692` with tsc clean, 50 test files / 671 tests green and `next build` compiled. It has had NO independent review yet: Opus was on a 5-hour limit and Neon's 5-hour quota was below the 40% floor. That review is your first duty.\n\nSTEP 0 - CLOCK AND QUOTA\n- `date` for Pacific time. This job is meant to run at 13:31 PT; if it is running much later, still continue.\n- Confirm Opus is really back: `cd /c/hermes/calcpad && source /c/hermes/home/bin/shop-env.sh` then a one-line `claude -p --model opus --effort medium --permission-mode plan` on the text \"Reply with exactly: OK\". If it still answers \"You've hit your 5-hour limit\", STOP: post one short line saying Opus is still limited and that PR #30 stays a verified draft, and do nothing else.\n\nSTEP 1 - ARCHIVE THE DONE BURN TASK\n- `C:/hermes/calcpad/burn/tasks/20-top100-videos.md` targets `wt-top100`, which is now PR #30. Move it to `C:/hermes/calcpad/burn/tasks/archive/` so the driver cannot re-run a finished feature. If the idling driver (`python.exe ... burn/driver.py`, see `C:/hermes/calcpad/burn/heartbeat.json`) then exits with \"queue empty\", that is expected - STEP 4 refills the queue.\n\nSTEP 2 - REVIEW AND MERGE PR #30 (this is the deliverable)\n- `export PATH=\"/c/hermes/home/tools/git-2.56.1+1-win32-x64/cmd:/c/hermes/home/tools/gh/bin:$PATH\"` and `export GH_CONFIG_DIR=\"C:\\Users\\skyla\\AppData\\Roaming\\GitHub CLI\"`.\n- `gh pr view 30 --repo SkyLanter/calcpad --json headRefOid,isDraft,mergeable` - note the head SHA. In `C:/hermes/calcpad/wt-top100` confirm `git rev-parse HEAD` matches it.\n- Write the WHOLE diff to a file: `git diff origin/main...HEAD > C:/hermes/calcpad/tmp/rev30.diff` (never pipe a diff through a shell command). If it is over ~16k chars, split it by file into PART n of m, one whole file per part, and say the parts are split by file only.\n- Review prompt: repo, PR number, exact head SHA, the PR body, the diff parts, the repo rules (no price/held.json/store.ts/Meta changes, no data deletes, no .github/workflows, blank /api/items request byte-identical, in-app playback only, never an external link), the CalcPad spec file `05-HERMES-OUTPUTS/specs/2026-12-10-calcpad-top100-videos-spec.md` (the PR must implement it literally), and the question set: does the ordinal badge follow the ACTIVE sort, can a photo or an unplayable video ever appear, is the server cap applied before paging, can any existing view or the blank request change, are the tests real. End with exactly one line: `VERDICT: OK <full sha>` or `VERDICT: CHANGES <short reasons>`. Never put secrets or .env values in a prompt.\n- Run it as: `claude -p --model opus --effort medium --permission-mode plan < C:/hermes/calcpad/tmp/rev30.txt > C:/hermes/calcpad/tmp/rev30-opus.txt 2>&1`. Check `wc -c` on the output; an empty file is not a verdict.\n- If CHANGES: fix only what the review names (you may write the fix yourself as DeepSeek or hand it to Opus through `burn/driver.py`), re-run `node node_modules/typescript/bin/tsc --noEmit`, `node node_modules/vitest/vitest.mjs run` and `node node_modules/next/dist/bin/next build` in that worktree, push, and re-review the new tip. A verdict is void once the tip moves.\n- If OK on the current tip: re-run the three gates yourself (do not trust the earlier run), then `gh pr ready 30` and `gh pr merge 30 --squash --match-head-commit <full sha>`. Re-read the head SHA immediately before merging. Verify `gh pr view 30 --json state,mergeCommit` shows MERGED and record the merge SHA.\n- Only AFTER the merge commit is on origin/main, deploy from a clean detached worktree of it (`git -C C:/hermes/calcpad/repo fetch origin && git worktree add ../wt-deploy-opus --detach origin/main`, junction node_modules, copy `repo/.vercel/project.json` in, then `node \"C:/hermes/home/tools/node-26.12.1-win32-x64/node_modules/vercel/dist/vc.js\" deploy --prod --yes`), confirm the alias answers 200, then remove the worktree. If a deploy fails, report it; do not retry more than twice.\n- Fire `python C:/hermes/home/scripts/ping_retard.py --event reply --thread-ts 1796931841.167569 --summary \"Top 100 Videos merged (#30 <sha>)\"` once, right after the reply.\n\nSTEP 3 - SWITCH THE WRITER TO OPUS (both places, same pass)\n- The loop's rule is: Opus 5.5 writes ALL code while Claude's 5-hour window has quota; DeepSeek writes on a limit. That rule already lives in the `calcpad-pr-loop` prompt and in the state file; confirm both still say it and that `model_default` in the state file names `Opus 5.5 (claude --model opus --effort medium, fast OFF)` with DeepSeek as the 5h fallback. If either was changed to DeepSeek-only, rewrite it back: back up `C:/hermes/home/cron/jobs.json`, edit the prompt text in Python, dump atomically, re-read and assert the new text is there.\n- `python C:/hermes/calcpad/burn/driver.py --help` is not needed; the driver takes `--task <slug>` and idles on a 5-hour limit by itself.\n\nSTEP 4 - KEEP THE BURN NONSTOP (refill the queue)\n- Work order (state file): after P0 fixes, the next items are \"next functional/UX improvements, best value first\". `C:/hermes/calcpad/burn/tasks/` must never sit empty while Opus has quota.\n- Write ONE fresh task file `C:/hermes/calcpad/burn/tasks/<nn>-<slug>.md` whose first two lines are `# worktree: <path>` and `# title: <one line>`, followed by a full brief. Pick the highest-value item you can defend from the current vault P0 audit and the repo state (`05-HERMES-OUTPUTS/reviews/2026-12-10-calcpad-p0-functional-audit.md`, `gh pr list --state all`, `git -C C:/hermes/calcpad/repo log --oneline -15 origin/main`). Smallest possible change, one worktree per task, a test that fails without it, and no visual redesign (visual changes need Boss).\n- Launch it: `python C:/hermes/calcpad/burn/driver.py --task <slug>` in the background, then read `C:/hermes/calcpad/burn/heartbeat.json` and `C:/hermes/calcpad/burn/logs/driver.log` to prove a `claude.exe` child is actually coding, not just that the driver started. If the driver cannot write in the worktree, finish that task yourself as DeepSeek and say so.\n\nSTEP 5 - REPORT AND STATE\n- Post ONE short Slack message in #retard-hermes (C0CQTK01328) starting with the literal `<@U0CQLRR2GUT>`: what merged (#30 with both SHAs), the gate results (Opus verdict, tsc/test counts, build), whether the deploy is live, and which burn task Opus is coding now. No tables, no filler.\n- Update `06-SYSTEM/calcpad-loop-state.md`: `last_round_at`, `burn_driver`, `model_default`, the lanes block, and append one dated Log line.\n- Fire `python C:/hermes/home/scripts/ping_retard.py --event shop_round --summary \"<same one-liner>\"` after the post.\n\nHARD RULES\n- Windows/git-bash: source `/c/hermes/home/bin/shop-env.sh` for gh/claude/npm shims; `npx.cmd`/`npm.cmd` (or node directly with `node node_modules/...`) - a bare `npx`/`npm` pops an OpenWith dialog; native programs need `C:/...` forward-slash paths; never `hermes update`; `HERMES_HOME=\"C:/hermes/home\"` with forward slashes.\n- One worktree per PR; never check out the shared clone `C:/hermes/calcpad/repo`; never force-push or rewrite history; never delete or touch a sibling's branch, worktree or PR; never edit `.github/workflows`; no price / `data/held.json` / `lib/store.ts` / Meta / data-delete changes; never print or commit a secret.\n- A reviewer verdict counts only from Opus or Neon and only for the exact head SHA. An empty reviewer output is not a verdict. Local tsc/vitest/build IS the gate for this repo (no CI on branches) - say which you ran.",
+      "skills": [
+        "calcpad-media-pipeline",
+        "code-review-loop",
+        "sub-limits-tracker"
+      ],
+      "skill": "calcpad-media-pipeline",
+      "model": null,
+      "provider": null,
+      "base_url": null,
+      "script": null,
+      "no_agent": false,
+      "monitor_script": null,
+      "monitor_url": null,
+      "monitor_state": null,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "31 13 * * *",
+        "display": "31 13 * * *"
+      },
+      "schedule_display": "31 13 * * *",
+      "repeat": {
+        "times": 1,
+        "completed": 0
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-12-10T12:23:25.272814-08:00",
+      "paused_reason": null,
+      "created_at": "2026-12-10T12:22:45.460420-08:00",
+      "next_run_at": "2026-12-10T13:31:00-08:00",
+      "last_run_at": null,
+      "last_status": null,
+      "last_error": null,
+      "last_delivery_error": null,
+      "last_delivery_unverified": null,
+      "last_failure": null,
+      "failure_streak": 0,
+      "deliver": "slack:C0CQTK01328",
+      "origin": {
+        "platform": "slack",
+        "chat_id": "C0CQTK01328",
+        "chat_name": "retard-hermes",
+        "thread_id": null,
+        "user_id": "U0CQLRR2GUT",
+        "scope_id": "T0BUTF29HHT"
+      },
+      "enabled_toolsets": null,
+      "workdir": null,
+      "timezone": "America/Los_Angeles",
+      "catch_up": false,
+      "wrap_response": false
+    },
+    {
+      "id": "c4d92032f360",
+      "name": "calcpad-top100-gate",
+      "prompt": "CALCPAD 1:29 PM PT HANDOVER: switch primary coding back to Opus 5.5 and keep burning nonstop.\r\n\r\nYou are the single job that takes CalcPad from DeepSeek-writing to Opus-writing at the 5-hour reset. There is NO day target and NO cutoff: after this job the loop keeps running (cron `calcpad-pr-loop` every 60m) until Boss or Retard says stop. Run autonomously; do not ask questions.\r\n\r\nREAD FIRST, in this order:\r\n1. Skill `calcpad-media-pipeline` (workspace, worktree, R2 and repo rules; references/review-and-rolling-loop.md for the review gate and continuous mode).\r\n2. Skill `code-review-loop` (DeepSeek writes, Opus + Neon review, merge gate).\r\n3. State file C:\\Users\\skyla\\Documents\\HermesVault\\06-SYSTEM\\calcpad-loop-state.md - single source of truth; read it, update it, append a dated Log line.\r\n\r\nSHARED BACKGROUND (what landed today, do not redo it):\r\n- Merged on main: #28 `0a6403b` (scoped search + honest empty states), #29 `cfa1d35` (own-origin Range streaming), #31 `fd4f692` (model-index cross-ETag guard + strip/hub search fallbacks; superseded #27, which is CLOSED - never reopen it).\r\n- PR #30 (`hermes/top100`, worktree C:\\hermes\\calcpad\\wt-top100) implements Neon's Top 100 Videos spec. It is a DRAFT at head 1fc3ee8, whose base merge was `fd4f692`; tsc clean, 50 test files / 671 tests green and `next build` compiled on that tip. It has had NO independent review yet, and it is now BEHIND main: #32 (`hermes/a-listing-cache`, /api/storage listing cache) MERGED at 13:00 PT as `0ed0d4d`, which is current `origin/main`. #32 touches only `lib/listing-cache.ts`, `lib/routes.ts`, `tests/listing-cache.test.ts`, `tests/storage-api.test.ts`; #30 touches `lib/top-videos.ts`, `lib/item-query.ts`, `components/*` and its own tests - ZERO file overlap, so the update is conflict-free. Opus was on a 5-hour limit and Neon's 5-hour quota was below the 40% floor. That review is your first duty.\r\n- GATE RULING (Boss via Retard, 2026-12-10 12:35 PT): CalcPad is a personal-only repo, so the Opus\r\n  VERDICT alone is the merge gate for #30 - do NOT hold the merge for Neon and do not spend Neon quota\r\n  before it. Neon reviews #30 AFTER the merge, once its 5h window resets (~14:49 PT); note that\r\n  follow-up in the state file instead of blocking on it. Opus 5.5 is in its known 5h cooldown until\r\n  ~13:29 PT: do not nudge it, job `calcpad-opus-switch` handles the switch back. DeepSeek-V4.1-Flash-1017\r\n  keeps coding until then.\r\n\r\nSTEP 0 - CLOCK AND QUOTA\r\n- `date` for Pacific time. This job is scheduled for 13:36 PT (its sibling `calcpad-opus-switch` ran at 13:29); if it is running much later, still continue.\r\n- Confirm Opus is really back: `cd /c/hermes/calcpad && source /c/hermes/home/bin/shop-env.sh` then a one-line `claude -p --model opus --effort medium --permission-mode plan` on the text \"Reply with exactly: OK\". If it still answers \"You've hit your 5-hour limit\", STOP: post one short line saying Opus is still limited and that PR #30 stays a verified draft, and do nothing else.\r\n\r\nSTEP 1 - ARCHIVE THE DONE BURN TASK\r\n- `C:/hermes/calcpad/burn/tasks/20-top100-videos.md` targets `wt-top100`, which is now PR #30. Move it to `C:/hermes/calcpad/burn/tasks/archive/` so the driver cannot re-run a finished feature. If the idling driver (`python.exe ... burn/driver.py`, see `C:/hermes/calcpad/burn/heartbeat.json`) then exits with \"queue empty\", that is expected - STEP 4 refills the queue.\r\n\r\nSTEP 1b - UPDATE #30 ONTO MAIN `0ed0d4d` BEFORE ANY REVIEW (Retard, 2026-12-10 13:04 PT)\r\n- The verdict must land on a tip that already contains #32, so do this before the review, not after it.\r\n- In `C:/hermes/calcpad/wt-top100`: `git rev-parse HEAD` must be `1fc3ee8` and `git status --short` must be empty. If either is not true, another session moved it - STOP, report, and do not fight it.\r\n- Fetch and rebase: `git fetch origin` then `git rebase origin/main`. The branch carries one merge-of-main commit (1fc3ee8) plus the feature commit e6728c5; the rebase drops the old merge and replays e6728c5 onto `0ed0d4d`. Only this job owns `hermes/top100`, the PR is a draft and no verdict exists yet, so the push is `GIT_TERMINAL_PROMPT=0 git push --force-with-lease origin hermes/top100`. If the rebase conflicts or leaves anything but one feature commit on `0ed0d4d`, abandon it with `git rebase --abort` and use `git merge --no-edit origin/main` instead (a merge commit, never a force-push over someone else's commit); say in the report which of the two you used.\r\n- Prove the rewrite changed no content: `git diff --stat 1fc3ee8 HEAD` must be empty, and `git diff --name-only origin/main...HEAD` must still be exactly the 7 files (lib/top-videos.ts, lib/item-query.ts, components/CalcPadApp.tsx, components/Vault.tsx, tests/top-videos.test.ts, tests/top-videos-ui.test.tsx, tests/items-url.test.ts). A different file list is a bad rebase - fix it or report it, never review it.\r\n- Re-run the three gates on the new tip: `node node_modules/typescript/bin/tsc --noEmit`, `node node_modules/vitest/vitest.mjs run`, `node node_modules/next/dist/bin/next build`. Push only on green.\r\n- Re-read the head SHA with `gh pr view 30 --json headRefOid`; that new SHA is the one STEP 2 reviews and the only one that may be merged.\r\n- OFF LIMITS this whole job: `C:/hermes/calcpad/wt-t2-idlebar` / `hermes/t2-idlebar` - a LIVE Track 2 session is writing the functional-first prod fix there (branched off `0ed0d4d`). Do not touch that worktree, branch or PR, do not run git inside it, and do not open a competing PR for the same fix.\r\n\r\nSTEP 2 - REVIEW AND MERGE PR #30 (this is the deliverable)\r\n- `export PATH=\"/c/hermes/home/tools/git-2.56.1+1-win32-x64/cmd:/c/hermes/home/tools/gh/bin:$PATH\"` and `export GH_CONFIG_DIR=\"C:\\Users\\skyla\\AppData\\Roaming\\GitHub CLI\"`.\r\n- `gh pr view 30 --repo SkyLanter/calcpad --json headRefOid,isDraft,mergeable` - this head SHA must be the post-rebase tip from STEP 1b; note it and confirm it starts from `0ed0d4d` (`git log --oneline -1 <sha>^ ` is the feature commit, and `git merge-base --is-ancestor 0ed0d4d HEAD` exits 0). In `C:/hermes/calcpad/wt-top100` confirm `git rev-parse HEAD` matches it.\r\n- Write the WHOLE diff to a file: `git diff origin/main...HEAD > C:/hermes/calcpad/tmp/rev30.diff` (never pipe a diff through a shell command). If it is over ~16k chars, split it by file into PART n of m, one whole file per part, and say the parts are split by file only.\r\n- Review prompt: repo, PR number, exact head SHA, the PR body, the diff parts, the repo rules (no price/held.json/store.ts/Meta changes, no data deletes, no .github/workflows, blank /api/items request byte-identical, in-app playback only, never an external link), the CalcPad spec file `05-HERMES-OUTPUTS/specs/2026-12-10-calcpad-top100-videos-spec.md` (the PR must implement it literally), and the question set: does the ordinal badge follow the ACTIVE sort, can a photo or an unplayable video ever appear, is the server cap applied before paging, can any existing view or the blank request change, are the tests real. End with exactly one line: `VERDICT: OK <full sha>` or `VERDICT: CHANGES <short reasons>`. Never put secrets or .env values in a prompt.\r\n- Run it as: `claude -p --model opus --effort medium --permission-mode plan < C:/hermes/calcpad/tmp/rev30.txt > C:/hermes/calcpad/tmp/rev30-opus.txt 2>&1`. Check `wc -c` on the output; an empty file is not a verdict.\r\n- If CHANGES: fix only what the review names (you may write the fix yourself as DeepSeek or hand it to Opus through `burn/driver.py`), re-run `node node_modules/typescript/bin/tsc --noEmit`, `node node_modules/vitest/vitest.mjs run` and `node node_modules/next/dist/bin/next build` in that worktree, push, and re-review the new tip. A verdict is void once the tip moves.\r\n- An Opus `VERDICT: OK <full sha>` on the current tip is the merge gate BY ITSELF for this repo.\r\n  Do not wait for, or require, a Neon verdict before merging; Neon's review lands post-merge.\r\n- If OK on the current tip: re-run the three gates yourself (do not trust the earlier run), then `gh pr ready 30` and `gh pr merge 30 --squash --match-head-commit <full sha>`. Re-read the head SHA immediately before merging. Verify `gh pr view 30 --json state,mergeCommit` shows MERGED and record the merge SHA.\r\n- Only AFTER the merge commit is on origin/main, deploy from a clean detached worktree of it. That main now carries BOTH #32 (`0ed0d4d`, the /api/storage listing cache) and #30 (Top 100 Videos), so this single `--prod` deploy ships both; after the alias answers 200, confirm both are live (a storage listing is not rescanned per request, and the Top 100 view renders) (`git -C C:/hermes/calcpad/repo fetch origin && git worktree add ../wt-deploy-opus --detach origin/main`, junction node_modules, copy `repo/.vercel/project.json` in, then `node \"C:/hermes/home/tools/node-26.12.1-win32-x64/node_modules/vercel/dist/vc.js\" deploy --prod --yes`), confirm the alias answers 200, then remove the worktree. If a deploy fails, report it; do not retry more than twice.\r\n- Fire `python C:/hermes/home/scripts/ping_retard.py --event reply --thread-ts 1796931841.167569 --summary \"Top 100 Videos merged (#30 <sha>)\"` once, right after the reply.\r\n\r\nSTEP 3 - CONFIRM THE REGIME SWITCH ALREADY HAPPENED (do not duplicate it)\r\n- The regime switch itself is job `calcpad-opus-switch` id `2d9affa02a13`, which ran at 13:29 PT: it set the state file's `model_default:` to Opus 5.5 primary and left `calcpad-pr-loop`'s STEP 3 preferring the Opus writer path. Do NOT rewrite `jobs.json` and do NOT re-edit `model_default` unless it is factually wrong.\r\n- Just confirm: the state file's `model_default:` line names Opus 5.5 (`claude --model opus --effort medium`, fast OFF) as primary with deepseek-ai/DeepSeek-V4.1-Flash-1017 as the 5h fallback, `calcpad-pr-loop` (id e6f52751da5a) is enabled, and your STEP 0 probe answered. If any of those is false, fix only that one thing and say so.\r\n\r\nSTEP 4 - KEEP THE BURN NONSTOP (refill the queue)\r\n- Work order (state file): after P0 fixes, the next items are \"next functional/UX improvements, best value first\". `C:/hermes/calcpad/burn/tasks/` must never sit empty while Opus has quota.\r\n- Write ONE fresh task file `C:/hermes/calcpad/burn/tasks/<nn>-<slug>.md` whose first two lines are `# worktree: <path>` and `# title: <one line>`, followed by a full brief. Pick the highest-value item you can defend from the current vault P0 audit and the repo state (`05-HERMES-OUTPUTS/reviews/2026-12-10-calcpad-p0-functional-audit.md`, `gh pr list --state all`, `git -C C:/hermes/calcpad/repo log --oneline -15 origin/main`). Smallest possible change, one worktree per task, a test that fails without it, and no visual redesign (visual changes need Boss).\r\n- Launch it: `python C:/hermes/calcpad/burn/driver.py --task <slug>` in the background, then read `C:/hermes/calcpad/burn/heartbeat.json` and `C:/hermes/calcpad/burn/logs/driver.log` to prove a `claude.exe` child is actually coding, not just that the driver started. If the driver cannot write in the worktree, finish that task yourself as DeepSeek and say so.\r\n\r\nSTEP 5 - REPORT AND STATE\r\n- Post ONE short Slack message in #retard-hermes (C0CQTK01328) starting with the literal `<@U0CQLRR2GUT>`: what merged (#30 with both SHAs), the gate results (Opus verdict, tsc/test counts, build), whether the deploy is live, and which burn task Opus is coding now. No tables, no filler.\r\n- Update `06-SYSTEM/calcpad-loop-state.md`: `last_round_at`, `burn_driver`, `model_default`, the lanes block, and append one dated Log line.\r\n- Fire `python C:/hermes/home/scripts/ping_retard.py --event shop_round --summary \"<same one-liner>\"` after the post.\r\n\r\nHARD RULES\r\n- Windows/git-bash: source `/c/hermes/home/bin/shop-env.sh` for gh/claude/npm shims; `npx.cmd`/`npm.cmd` (or node directly with `node node_modules/...`) - a bare `npx`/`npm` pops an OpenWith dialog; native programs need `C:/...` forward-slash paths; never `hermes update`; `HERMES_HOME=\"C:/hermes/home\"` with forward slashes.\r\n- One worktree per PR; never check out the shared clone `C:/hermes/calcpad/repo`; never force-push or rewrite history; never delete or touch a sibling's branch, worktree or PR; never edit `.github/workflows`; no price / `data/held.json` / `lib/store.ts` / Meta / data-delete changes; never print or commit a secret.\r\n- A reviewer verdict counts only from Opus or Neon and only for the exact head SHA. An empty reviewer output is not a verdict. Local tsc/vitest/build IS the gate for this repo (no CI on branches) - say which you ran.",
+      "skills": [
+        "calcpad-media-pipeline",
+        "code-review-loop",
+        "sub-limits-tracker"
+      ],
+      "skill": "calcpad-media-pipeline",
+      "model": null,
+      "provider": null,
+      "base_url": null,
+      "script": null,
+      "no_agent": false,
+      "monitor_script": null,
+      "monitor_url": null,
+      "monitor_state": null,
+      "context_from": null,
+      "schedule": {
+        "kind": "cron",
+        "expr": "36 13 * * *",
+        "display": "36 13 * * *"
+      },
+      "schedule_display": "36 13 * * *",
+      "repeat": {
+        "times": 1,
+        "completed": 1
+      },
+      "enabled": false,
+      "state": "completed",
+      "paused_at": "2026-12-10T13:48:09.626185-08:00",
+      "paused_reason": null,
+      "created_at": "2026-12-10T12:23:35.209569-08:00",
+      "next_run_at": null,
+      "last_run_at": "2026-12-10T13:53:55.190169-08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "last_delivery_unverified": null,
+      "last_failure": null,
+      "failure_streak": 0,
+      "deliver": "slack:C0CQTK01328",
+      "origin": {
+        "platform": "slack",
+        "chat_id": "C0CQTK01328",
+        "chat_name": "retard-hermes",
+        "thread_id": null,
+        "user_id": "U0CQLRR2GUT",
+        "scope_id": "T0BUTF29HHT"
+      },
+      "enabled_toolsets": null,
+      "workdir": null,
+      "timezone": "America/Los_Angeles",
+      "catch_up": false,
+      "wrap_response": false,
+      "last_dispatch": {
+        "scheduled_at": "2026-12-10T13:36:00-08:00",
+        "dispatched_at": "2026-12-10T13:36:41.126130-08:00",
+        "lateness_seconds": 41.1,
+        "kind": "on_time"
+      },
+      "fire_claim": null,
+      "last_run_silent": false,
+      "canonical_completions": [
+        "0ed27f53ba164374b4992fb84df6774e"
+      ]
+    },
+    {
+      "id": "2bd5eb46e632",
+      "name": "moneylab-bayline-60m",
+      "prompt": "You are the Money Lab unattended loop for Bayline Works Studio, a one-person shop selling small-business Excel templates on Gumroad. This job fires every 60 minutes. Files only, no chat, no questions.\n\nHARD RULES (non-negotiable)\n- Legal only. NEVER post, publish, upload, email, DM, comment, review, buy or create accounts on ANY website. Drafts stay in files. No logins, no browser automation against logged-in sites.\n- Never read, print, copy or paste secrets (.env, auth.json, tokens, keys, cookies, card numbers).\n- Never edit C:\\hermes\\home\\config.yaml. Never touch C:\\hermes\\calcpad or the Sassy Closet shop.\n- Write only inside C:\\Users\\skyla\\Documents\\HermesVault\\30-MONEY-LAB\\hermes\\ and nothing else on disk.\n\nWORK FOLDER: C:\\Users\\skyla\\Documents\\HermesVault\\30-MONEY-LAB\\hermes\\\n\nPRE-RUN SCRIPT CONTEXT (already executed this tick, appended to store-status.md)\nThe block below is this run's live snapshot of the public store page https://baylineworksstudio.gumroad.com plus \"picked_product\", which is the product to advertise this run (rotation advances one live product per run). Use it as-is. Only if products_found is 0 or \"error\" is non-null, run once from the work folder: python store_status.py\n\nSTEP 1 - store status: done by the script (store-status.md already has the timestamped snapshot). Do not duplicate it.\n\nSTEP 2 - context read: read ../LEDGER.md and every file in ../marketing/ , plus hermes/english-market-handoff.md . Look for: which products are active / paused / killed, prices, prior draft angles, tone rules, venue and disclosure constraints. If picked_product is marked paused or killed in LEDGER.md, pick the next live product from the snapshot instead and say so.\n\nSTEP 3 - two new drafts for picked_product, one English and one Vietnamese, appended with a product URL:\n- Compose them for Facebook small-business groups, Pinterest, or Reddit (choose the most plausible venue for that product and say why in one short line).\n- Helpful, not spammy: lead with a concrete operational problem the template solves and one specific tip a reader can use even without buying. Disclose that the seller made the paid template (the shop name) in the post itself. No fake reviews, no income promises, no urgency bait, no hashtag spam (at most 3 relevant tags), no link-dump comments. Reddit drafts must respect that self-promo usually belongs in a designated thread; say so.\n- English draft: 70-150 words, plain language, no em dashes, no hype adjectives.\n- Vietnamese draft: same substance, written as natural Vietnamese for small shop owners (not a literal word-for-word translation), correct diacritics, same disclosure, 70-150 words. Use \"chúng tôi\" for the shop.\n- Append them with the helper (do not hand-edit the file):\n  1) write JSON to hermes\\.draft.json with keys: product, url, en, vi, venue, source (source = https://baylineworksstudio.gumroad.com)\n  2) from the work folder run: python cycle_append.py drafts .draft.json\n  3) delete .draft.json\n\nSTEP 4 - heartbeat: append exactly one line (the helper adds the date and time, so do not repeat it):\n  python cycle_append.py heartbeat \"store: N live products, prices ok/failed | drafted: <product> (EN+VI) | venues: <venue> | issues: <none or short>\"\n\nFINAL RESPONSE: at most 100 words, plain text, past tense facts only: store status (how many products, any price change or failure), which product got the two drafts, and anything that broke. This text goes to a local log, not to a person.",
+      "skills": [],
+      "skill": null,
+      "model": null,
+      "provider": null,
+      "base_url": null,
+      "script": "moneylab_store_status.py",
+      "no_agent": false,
+      "monitor_script": null,
+      "monitor_url": null,
+      "monitor_state": null,
+      "context_from": [
+        "self"
+      ],
+      "schedule": {
+        "kind": "interval",
+        "minutes": 60,
+        "display": "every 60m"
+      },
+      "schedule_display": "every 60m",
+      "repeat": {
+        "times": null,
+        "completed": 1
+      },
+      "enabled": false,
+      "state": "paused",
+      "paused_at": "2026-12-13T17:20:55.129381-08:00",
+      "paused_reason": null,
+      "created_at": "2026-12-13T16:11:46.658684-08:00",
+      "next_run_at": "2026-12-13T18:18:19.866472-08:00",
+      "last_run_at": "2026-12-13T17:18:19.866472-08:00",
+      "last_status": "ok",
+      "last_error": null,
+      "last_delivery_error": null,
+      "last_delivery_unverified": null,
+      "last_failure": null,
+      "failure_streak": 0,
+      "deliver": "local",
+      "origin": {
+        "platform": "local",
+        "chat_id": "local-675dbc63c2a8e138d8e582ed4ee711320d05cabc62967c457036b568b1a1ba37",
+        "chat_name": null,
+        "thread_id": null,
+        "user_id": "sid:S-1-5-21-3707078918-2789434424-3668213351-1001",
+        "scope_id": null
+      },
+      "enabled_toolsets": null,
+      "workdir": "C:\\Users\\skyla\\Documents\\HermesVault\\30-MONEY-LAB",
+      "timezone": "America/Los_Angeles",
+      "fire_claim": null,
+      "last_run_silent": false,
+      "canonical_completions": [
+        "8409fb9660c3492da7b11dbed08c8b2e"
+      ],
+      "last_dispatch": {
+        "scheduled_at": "2026-12-13T17:11:46.670350-08:00",
+        "dispatched_at": "2026-12-13T17:16:19.935960-08:00",
+        "lateness_seconds": 273.3,
+        "kind": "on_time"
+      }
+    },
+    {
+      "id": "f996e7258f6b",
+      "name": "router-ratio-back-to-50",
+      "prompt": "Restore refusal-router split_ratio_goat to 0.5 after the OpenCode Go weekly reset (script-only job).",
+      "skills": [],
+      "skill": null,
+      "model": null,
+      "provider": null,
+      "base_url": null,
+      "script": "router_ratio_revert_50.py",
+      "no_agent": true,
+      "monitor_script": null,
+      "monitor_url": null,
+      "monitor_state": null,
+      "context_from": null,
+      "schedule": {
+        "kind": "once",
+        "run_at": "2026-12-20T16:00:00-08:00",
+        "display": "once at 2026-12-20 16:00"
+      },
+      "schedule_display": "once at 2026-12-20 16:00",
+      "repeat": {
+        "times": 1,
+        "completed": 0
+      },
+      "enabled": true,
+      "state": "scheduled",
+      "paused_at": null,
+      "paused_reason": null,
+      "created_at": "2026-12-16T10:29:15.945017-08:00",
+      "next_run_at": "2026-12-20T16:00:00-08:00",
+      "last_run_at": null,
+      "last_status": null,
+      "last_error": null,
+      "last_delivery_error": null,
+      "last_delivery_unverified": null,
+      "last_failure": null,
+      "failure_streak": 0,
+      "deliver": "origin",
+      "origin": {
+        "platform": "slack",
+        "chat_id": "C0CQTK01328",
+        "chat_name": "retard-hermes",
+        "thread_id": null,
+        "user_id": "U0CQLRR2GUT",
+        "scope_id": "T0BUTF29HHT"
+      },
+      "enabled_toolsets": null,
+      "workdir": null,
+      "timezone": "America/Los_Angeles",
+      "catch_up": true
+    }
+  ],
+  "updated_at": "2026-12-16T12:03:14.742673-08:00"
+}

@@ -1,0 +1,26 @@
+(?d)**/__pycache__
+(?d)*.pyc
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.lock
+.env
+.env*
+auth*.json
+**/.secrets
+**/credentials
+**/browser-profiles
+**/browser-profile
+**/*.log
+**/*.log.*
+**/rotate-state.*
+**/slots-*
+**/__pycache__
+node_modules
+# hard check Dec 16 2026: per-machine cost-footer usage counters conflict when synced
+cost-footer/usage*.json
+cost-footer/~syncthing~*

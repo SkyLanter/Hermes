@@ -1,0 +1,13 @@
+# cost-footer price table. USD per 1,000,000 tokens. EDIT FREELY (reloaded automatically, no restart).
+# Wins over the auto-refreshed cache (pricing-cache.json, from each provider's /v1/models pricing fields).
+# Key = model id (lowercase match), or scoped "<host>::<model>" / "<provider>::<model>" (scoped keys win).
+# Fields: in, out, cached_in (optional; defaults to in = no cache discount), short (name shown in the footer).
+# Local/loopback/private-LAN endpoints (localhost, 127.x, 192.168.x, 10.x ...) are $0 automatically.
+# Unknown models show "price ?" and are left out of today/session totals - never guessed.
+models:
+  # OpenUncensored: from https://api.openuncensored.com/v1/models (prompt 0.00000028, completion 0.000001; no cache price listed)
+  "api.openuncensored.com::deepseek-v4.1-flash-1214-uncensored": {in: 0.28, out: 1.00, short: deepseek-1214}
+  # Nebius Token Factory: from /v1/models?verbose=true (prompt 3e-7, input_cache_read 6e-9, completion 1.2e-6)
+  "api.tokenfactory.nebius.com::deepseek-ai/DeepSeek-V4.1-Flash-1017": {in: 0.30, cached_in: 0.006, out: 1.20, short: nebius-deepseek}
+  # Local Strata llama.cpp server (127.0.0.1:8080): free
+  "127.0.0.1::qwen4-35b-a3b-custom-sc117-qwen4-ud-iq4-xs": {in: 0, out: 0, short: strata-qwen4}

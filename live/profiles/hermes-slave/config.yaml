@@ -1,0 +1,272 @@
+model:
+  provider: custom:openkodo
+  default: deepseek-v4.1-flash-1214
+  api_mode: chat_completions
+_config_version: 59
+plugins:
+  enabled:
+    - advanced-delegation
+    - agent-importers
+    - budget-guard
+    - claude-subscription-directsdk-experimental
+    - cost-footer
+    - google
+    - hermes-mobile-app-connector
+    - hermes-telemetry
+    - hwiki
+    - inbox
+    - mcp-serve
+    - memory-wiki
+    - planning-with-files
+    - post-compression-reread
+    - refusal-router
+    - superpowers
+    - verify-guard
+  disabled:
+    - hermes-security
+    - qqbot
+    - rehearse
+    - weixin
+  entries:
+    hermes-telemetry:
+      settings:
+        mode: observe
+_default_plugins_installed:
+  - google
+  - hermes-mobile-app-connector
+  - qqbot
+  - weixin
+mcp_servers:
+  claude-mem:
+    command: C:\hermes\home\tools\node-26.12.1-win32-x64\node.exe
+    args:
+      - C:\Users\skyla\.claude\plugins\marketplaces\thedotmack\plugin\scripts\mcp-server.cjs
+    enabled: true
+  github:
+    url: https://api.githubcopilot.com/mcp/
+    auth: header
+    headers:
+      Authorization: Bearer ${GITHUB_TOKEN}
+  playwright:
+    command: C:/hermes/home/tools/node-26.12.1-win32-x64/node.exe
+    args:
+      - C:/hermes/home/tools/playwright-mcp/node_modules/@playwright/mcp/cli.js
+      - --browser
+      - chrome
+      - --user-data-dir
+      - C:/hermes/home/browser-profiles/playwright
+      - --output-dir
+      - C:/hermes/home/cache/playwright-mcp
+      - --idle-timeout
+      - '900000'
+    timeout: 180
+    connect_timeout: 60
+    tools:
+      include:
+        - browser_navigate
+        - browser_navigate_back
+        - browser_snapshot
+        - browser_find
+        - browser_click
+        - browser_type
+        - browser_fill_form
+        - browser_select_option
+        - browser_press_key
+        - browser_hover
+        - browser_drag
+        - browser_wait_for
+        - browser_tabs
+        - browser_file_upload
+        - browser_handle_dialog
+        - browser_take_screenshot
+        - browser_evaluate
+        - browser_close
+      resources: false
+      prompts: false
+  artex:
+    url: http://127.0.0.1:8787/mcp
+    headers:
+      Authorization: Bearer ${MCP_ARTEX_API_KEY}
+    enabled: true
+browser:
+  cloud_provider: local
+  use_real_profile: true
+platform_toolsets:
+  cli:
+    - browser
+    - clarify
+    - code_execution
+    - computer_use
+    - connections
+    - cronjob
+    - delegation
+    - file
+    - image_gen
+    - memory
+    - mobile_device
+    - session_search
+    - skills
+    - terminal
+    - todo
+    - tts
+    - vision
+    - web
+known_plugin_toolsets:
+  cli:
+    - a2a
+    - mobile_device
+known_builtin_toolsets:
+  cli:
+    - browser
+    - clarify
+    - code_execution
+    - computer_use
+    - connections
+    - context_engine
+    - cronjob
+    - delegation
+    - discord
+    - discord_admin
+    - file
+    - image_gen
+    - kanban
+    - memory
+    - session_search
+    - skills
+    - stt
+    - terminal
+    - todo
+    - tts
+    - video
+    - video_gen
+    - vision
+    - web
+    - x_search
+gateway:
+  bot_loop_guard:
+    bot_replies_expect_reply: true
+    max_hops: 20
+  service_install_choice: install
+  multiplex_profiles: true
+onboarding:
+  seen:
+    profile_build_offered: true
+    busy_input_prompt: true
+    tool_progress_prompt: true
+agent:
+  disabled_toolsets:
+    - tts
+    - image_gen
+    - video_gen
+  turn_liveness:
+    timeout_s: 5400
+    poll_s: 15
+tool_output:
+  max_bytes: 20000
+compression:
+  enabled: true
+  threshold: 0.5
+  tail_mode: legacy
+  proactive_prune_tokens: 30000
+  threshold_tokens: 128000
+  proactive_prune_min_result_chars: 2000
+skills:
+  index_desc_limit: 60
+  write_approval: false
+auxiliary:
+  vision:
+    provider: custom:openkodo
+    model: deepseek-v4.1-flash-1214
+    base_url: https://api.openkodo.ai/v1
+    fallback_chain:
+      - provider: opencode-go
+        model: deepseek-v4.1-flash
+      - provider: commandcode
+        model: deepseek/deepseek-v4.1-flash
+  compression:
+    provider: auto
+    model: ''
+  background_review:
+    enabled: true
+    max_input_tokens: 20000
+curator:
+  interval_hours: 24
+  enabled: true
+  consolidate: false
+approvals:
+  mode: 'off'
+  cron_mode: deny
+  single_query_mode: deny
+  unattended_mode: deny
+  approvers_only: true
+  approvers:
+    - U0BV1GJM1U4
+memory:
+  provider: hwiki
+  write_approval: false
+delegation:
+  auto_resume: true
+  backend: model_map
+  backends:
+    model_map:
+      default: fast
+      options:
+        - name: fast
+          description: Cheap and quick default; lookups, summaries, simple edits, routine code writing.
+          provider: custom:openkodo
+          model: deepseek-v4.1-flash-1214
+  model: deepseek-v4.1-flash-1214
+  provider: custom:openkodo
+_left_core_installed:
+  - google
+command_allowlist:
+  - cua:click:background
+  - cua:click:foreground
+  - cua:key:foreground
+  - cua:scroll:background
+  - cua:scroll:foreground
+  - cua:type:background
+  - cua:type:foreground
+platforms:
+  local:
+    enabled: true
+    home_channel:
+      platform: local
+      chat_id: local-07d07ace21cd354546113eac1c1c1562eee193a9118e41a6d2fa02fe1dd6f3d8
+      name: local-07d07ace21cd354546113eac1c1c1562eee193a9118e41a6d2fa02fe1dd6f3d8
+      user_id: sid:S-1-5-21-3707078918-2789434424-3668213351-1001
+  slack:
+    enabled: false
+model_aliases:
+  strata-qwen4:
+    model: qwen4-35b-a3b-custom-sc117-qwen4-ud-iq4-xs
+    provider: custom:strata
+    base_url: http://127.0.0.1:8080/v1
+    context_length: 131072
+custom_providers:
+  - name: strata
+    base_url: http://127.0.0.1:8080/v1
+    api_key: strata
+    models:
+      qwen4-35b-a3b-custom-sc117-qwen4-ud-iq4-xs:
+        context_length: 131072
+providers:
+  openkodo:
+    base_url: https://api.openkodo.ai/v1
+    api_mode: chat_completions
+    key_env: OPENKODO_API_KEY
+    models:
+      deepseek-v4.1-flash-1214:
+        context_length: 1000000
+voice:
+  voice_chat_mode: chained
+webapp:
+  enabled: true
+  host: 100.87.220.115
+  public_url: http://100.87.220.115:9121
+  port: 9121
+dashboard:
+  basic_auth:
+    username: admin
+    password_hash: <redacted>
+    secret: <redacted>
