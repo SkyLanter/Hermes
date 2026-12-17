@@ -116,6 +116,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tune\proposed-live\laptop-ru
 (`C:\AI\shared\hermes-tuning\tools\overflow-sim.py`). The patch was checked from a copy in the job folder:
 `git apply --check` and `patch --binary -p1` both apply it cleanly to a copy of live `dispatcher.py`.
 
+## Known limits (honest)
+
+- The install and uninstall scripts were NOT executed in the test job (merge-time only, laptops are read-only):
+  they were syntax-checked with `[scriptblock]::Create` and the task object was built on the NUC without
+  registering it (values recorded under step 0). Registering/starting the task is the first real test at merge.
+- Reboot/logoff survival cannot be tested without rebooting, so the post-reboot steps above are the merge-time
+  check list.
+- `restart-dead-worker.patch` was applied and compiled only on a COPY of live `dispatcher.py` in the job folder
+  (also `git apply --check` clean); it was not applied to live. It is off by default (`auto_restart_worker: false`)
+  until the config is changed at merge.
+- The laptop workers found at diagnosis time were started over SSH (no scheduled task), so without this package
+  a reboot or logoff leaves them down until restarted by hand.
+
 ## Rollback
 
 1. Dispatcher: stop it, restore `backup\dispatcher.py.<ts>` over `C:\AI\device-router\dispatcher.py`,
