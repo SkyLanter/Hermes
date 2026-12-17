@@ -578,6 +578,23 @@ Job folder `C:\AI\shared\jobs-tune\jobs-local\20261217-101749-r2-B7z-provider-ro
   (sha256 `953ee54c...`); its pre-B7d backup is `router.yaml.bak-20261217-b7d-hosttrigger`
   (`12b9a1f6...`, equals live).
 
+Verification run (B7z, 2026-12-17, Python 3.14.11, repo-B7 tune-B7):
+
+- `tests/test_r2_b7z.py`: 15/15 tests, 192 checks, `B7Z TESTS PASS`.
+- `tests/test_provider_spread.py`: 19 tests / 195 checks PASS (includes `test_b7z_failover_api`).
+- `tests/test_b7d_provider_pin.py`: 12/12 PASS.
+- All 16 files in `tune\test-dispatcher\tests`: 14 pass; `test_batch_r1u.py` 18/19 (known
+  merge-plan source-hash test `test_merge_plan_source_hashes_match_files`, pending final
+  integration) and `test_r2_plan.py` 1/11 (known, pending final integration).
+- Simulated failures through `Router.requeue`: GOAT `ERROR 429 rate limit exceeded` -> failover
+  switch, `class=limit` refund, retries 0, child requeued, parent stays `swarming`; OpenCode Go
+  `HTTP 502 Bad Gateway` -> failover switch, `class=limit` (without the hook the default `infra`
+  class counts a retry and fails the child at `max_attempts`, which is why the hook is required);
+  quality/gate failures -> `action=none` (no provider move).
+- Tiny identity calls 2026-12-17: `/models` 200 and tiny chat 200 on openkodo, opencode_go (zen and
+  router endpoints) and goat; openkodo + opencode_go resolve to DeepSeek V4.1 Flash 1214, goat slug
+  is labelled "(latest)" and cannot be proven to be 1214 from the API.
+
 Live-router smoke record (fill in at merge, before `provider_pin_enabled`):
 
 - date/time:
