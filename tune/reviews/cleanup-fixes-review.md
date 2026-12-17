@@ -213,7 +213,7 @@ None of the 20 missing names occurs in the slave `config.yaml` (count 0 each): t
 
 ---
 
-## Reproduce (read-only one-liners; the exact scripts used are in the job `work\` folder)
+## Reproduce (read-only one-liners; the exact scripts and raw outputs used are in the job root `evidence\` folder, copies of `work\`)
 
 1. Acer: `ssh -o BatchMode=yes acer "powershell -NoProfile -Command Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate','HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU','HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings','HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy\Settings' | fl; Get-Service wuauserv | fl Status,StartType; Get-ScheduledTask -TaskName 'Acer*' | ft TaskName,State; Get-ScheduledTask -TaskName 'AcerCMUpdateTask2.1.20072' | Get-ScheduledTaskInfo"`
 2. NUC: `powershell -NoProfile -Command "Get-Content C:\hermes\home\hwiki.json; Select-String -Path C:\hermes\home\config.yaml,C:\hermes\home\profiles\HARD\config.yaml,C:\hermes\home\profiles\hermes-slave\config.yaml -Pattern 'provider:'; Select-String -Path C:\hermes\home\logs\*.log,C:\hermes\home\profiles\HARD\logs\*.log,C:\hermes\home\profiles\hermes-slave\logs\*.log -Pattern 'hwiki.*unavailable'"` (same on Scar/Acer with `ssh`)
