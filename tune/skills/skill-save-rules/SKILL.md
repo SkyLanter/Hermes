@@ -31,10 +31,11 @@ Save or patch a skill ONLY:
 
 ## 3. Where new skills go: _staging
 
-New skills are written to `_staging\<name>\` INSIDE the skills pack root passed to the
+New skills are written to `_staging\<name>\` inside the skills pack root passed to the
 curator (`--skills-root`, the tuning pack folder - in the test profile
 `C:\hermes\home\profiles\hermes-tune\skills\tuning\_staging\<name>\`), never straight
-into the pack itself:
+into the pack itself. The curator also scans the sibling folder `skills\_staging\<name>\`
+(same level as the pack root), so either placement is picked up.
 
 - `SKILL.md` in the standard format (YAML frontmatter, name = folder name, <= 8,000 bytes).
 - `meta.json` with exactly these keys:

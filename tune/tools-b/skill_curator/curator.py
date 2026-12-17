@@ -767,9 +767,12 @@ def run(args) -> int:
         print(f"[{res['status']}] {target.name} x{len(cl)} via {src}: {res['detail']}")
 
     # ---------------- staging
-    staging_root = root / "_staging"
-    if staging_root.is_dir():
-        for staged in sorted(p for p in staging_root.iterdir() if p.is_dir()):
+    staged_paths: list[Path] = []
+    for staging_root in (root / "_staging", root.parent / "_staging"):
+        if staging_root.is_dir():
+            staged_paths.extend(sorted(p for p in staging_root.iterdir() if p.is_dir()))
+    if staged_paths:
+        for staged in staged_paths:
             sres = {"name": staged.name, "status": "planned", "detail": ""}
             meta_p = staged / "meta.json"
             meta = None

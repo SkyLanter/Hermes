@@ -362,6 +362,22 @@ class CuratorTests(unittest.TestCase):
         self.assertEqual(before, tree_hashes(self.skills))
         print("  ok inbox: bad JSON, missing lesson, 1500-char lesson and duplicate line skipped; single waits")
 
+    # 18 -----------------------------------------------------------------
+    def test_18_sibling_staging_folder_also_scanned(self):
+        sib = self.tmp / "_staging" / "demo-skill"
+        sib.mkdir(parents=True)
+        (sib / "SKILL.md").write_text(
+            "---\nname: demo-skill\ndescription: Demo staged skill for the sibling staging folder.\n---\n"
+            "# Demo\n\n- Keep the demo ledger numbers in demo-ledger.json before writing the summary.\n",
+            encoding="utf-8")
+        (sib / "meta.json").write_text(json.dumps({"source": "job", "job_id": "job-9", "calls": 12,
+                                                   "verified": True, "owner_skill": ""}), encoding="utf-8")
+        r = run_curator(self.skills, self.tmp)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("demo-skill", r.stdout, r.stdout)
+        self.assertTrue((self.skills / "demo-skill" / "SKILL.md").is_file() or "PROMOTED" in r.stdout or "REJECTED" in r.stdout)
+        print("  ok sibling skills/_staging folder is scanned too:", r.stdout.strip().splitlines()[-2][:120])
+
     # 9 ------------------------------------------------------------------
     def test_09_skill_save_rules_skill_present_and_linted(self):
         rules = DEPLOYED_SKILLS / "skill-save-rules" / "SKILL.md"
