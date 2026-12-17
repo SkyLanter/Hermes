@@ -1,0 +1,269 @@
+# Batch A dispatcher live merge plan (REWORK1 A, tag [R1-A])
+
+Status: PROPOSAL ONLY - nothing in this plan was executed against live by R1-A. Live paths below were verified
+READ-ONLY on 2026-12-17 from the process command lines, `C:\AI\device-router\dispatcher.py` (old copy, no
+`hermes-done` code), `config.json` (keys/values inspected, no secrets copied), `dispatcher-state.json` (35 jobs,
+no `gate_since`), `worker.py` (698 lines) and `worker.json` (no `job_profile` key).
+
+Scope: replace the live **dispatcher.py** with the path-rewritten `tune/test-dispatcher/dispatcher.py` and start
+it once with `gate_since` unset so the first start writes the real cutover time. **Do not copy `worker.py`** (owned
+by REWORK1 B/C; the live `worker.json` has no `job_profile`, so the tuned worker would refuse to start jobs) and
+**do not copy `tune/test-dispatcher/config.json`** (it is the nuc-only test config with slack disabled). This plan
+is Batch A's step inside the single integrated A/B/C/D run order Opus/Astra required - not a standalone merge.
+
+## 0. Verified live layout (read-only, 2026-12-17)
+
+Commands the operator can re-run to re-verify before merging (read-only):
+
+```powershell
+Get-CimInstance Win32_Process -Filter "ProcessId=812 or ProcessId=8768 or ProcessId=9948 or ProcessId=18592" |
+  Select-Object ProcessId,Name,CommandLine | Format-List
+Get-ChildItem C:\AI\device-router | Select-Object Name,Length,LastWriteTime
+python -c "import json; c=json.load(open(r'C:\AI\device-router\config.json',encoding='utf-8-sig')); print({k:c.get(k) for k in ('review','gate_since')}); s=json.load(open(r'C:\AI\device-router\dispatcher-state.json',encoding='utf-8')); print(len(s['jobs']), s.get('gate_since'), max(float(j.get('queued_at') or 0) for j in s['jobs'].values()))"
+```
+
+Observed:
+- pid 812: `pythonw.exe C:\AI\device-router\dispatcher.py` (live dispatcher; old code, has no gate).
+- pid 8768: `pythonw.exe C:\AI\device-router\worker.py` (live worker; keep it).
+- Live dispatcher constants: `BASE = C:\AI\device-router`, `SHARED = C:\AI\shared\jobs`, `JOBS_LOCAL = C:\AI\jobs-local`,
+  `WORKER = C:\AI\device-router\worker.py`; worker reads `C:\AI\jobs-local`, inbox `C:\AI\device-router\inbox`.
+- Live `config.json` already has `review = {enabled true, pass_score 9, min_loops 5, max_loops 2, mode hermes-self}`
+  and **no** `gate_since` key; `dispatcher-state.json` has 35 jobs, no `gate_since`; newest `queued_at` is
+  1797460537.66 (2026-12-16 ~19:15 PT).
+- Live `dispatcher.py`, live `worker.py`, live `config.json` and live `dispatcher-state.json` must each be backed up
+  in section 2 before any write.
+
+## 1. Files to generate / copy into C:\AI\device-router
+
+Only one code file changes: `C:\AI\device-router\dispatcher.py`. It is generated (never hand-edited) from the
+tune source by the R1-A script, which rewrites only the test path constants, refuses to emit if a test path
+survives, and syntax-checks the result:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File `
+  C:\AI\shared\hermes-tuning\repo\tune\proposed-live\build-live-dispatcher.ps1 `
+  -Out C:\AI\device-router\dispatcher.py.new
+```
+
+Expected output (verified in the R1-A tests): `SYNTAX OK`, `WROTE C:\AI\device-router\dispatcher.py.new`,
+`REPLACEMENTS 10`, `LIVE-MARKERS OK`. The rewrite pairs are:
+`C:\AI\shared\hermes-tuning\test-dispatcher` -> `C:\AI\device-router`;
+`C:\AI\shared\jobs-tune\jobs-local` -> `C:\AI\jobs-local`;
+`C:\AI\shared\jobs-tune` -> `C:\AI\shared\jobs`;
+`C:/AI/shared/jobs-tune/jobs-local/` -> `C:/AI/jobs-local/`; plus the line-1 TEST COPY header -> LIVE COPY header.
+
+Confirm the generated file before swapping (read-only):
+
+```powershell
+python -c "t=open(r'C:\AI\device-router\dispatcher.py.new',encoding='utf-8').read(); print(all(s in t for s in ['BASE = Path(r\"C:\AI\device-router\")','SHARED = Path(r\"C:\AI\shared\jobs\")','JOBS_LOCAL = Path(r\"C:\AI\jobs-local\")','WORKER = r\"C:\AI\device-router\worker.py\"','def inject_completion_contract','CONTRACT_HEADING'])); print('jobs-tune' in t, 'hermes-tuning\\test-dispatcher' in t)"
+```
+
+must print `True` then `False False`.
+
+Files copied/kept:
+
+| File | Action | Source |
+|---|---|---|
+| `C:\AI\device-router\dispatcher.py` | replace with generated LIVE file (section 4) | `tune/test-dispatcher/dispatcher.py` via `build-live-dispatcher.ps1` |
+| `C:\AI\device-router\config.json` | keep live config; only ensure `gate_since` absent or `null` (it already is absent) | live file (backup in section 2) |
+| `C:\AI\device-router\dispatcher-state.json` | keep live state untouched; new dispatcher adds `gate_since` on first start | live file (backup in section 2) |
+| `C:\AI\device-router\worker.py` | **KEEP as-is** (do not copy tune worker.py; REWORK1 B/C owns it) | live file (backup in section 2) |
+| `C:\AI\device-router\worker.json` | **KEEP as-is** | live file (backup in section 2) |
+| `tune/test-dispatcher/config.json` | **do not copy** (test nuc-only config) | not copied |
+| tools/templates/skills | deployed separately to test locations only by deploy-test.ps1; not part of this live dispatcher merge | n/a |
+
+Templates warning: including a `kind: game-build`/`writing` example that says `review: no` is harmless after A2
+(every deliverable job runs the gate), but the live merge must also carry the A3 example fix
+(`tune/templates/examples/game-build-example.md` -> `difficulty: hard`, `review: yes`) through the templates deploy.
+
+## 2. Pre-merge backup (timestamped copy of live files + config + state)
+
+```powershell
+$ts = Get-Date -Format 'yyyyMMdd-HHmmss'
+$bk = "C:\AI\device-router\backups\batchA-$ts"
+New-Item -ItemType Directory -Force -Path $bk | Out-Null
+Copy-Item C:\AI\device-router\dispatcher.py, C:\AI\device-router\config.json, `
+          C:\AI\device-router\dispatcher-state.json, C:\AI\device-router\worker.py, `
+          C:\AI\device-router\worker.json -Destination $bk
+Copy-Item C:\AI\shared\jobs\device-router-status.json $bk -ErrorAction SilentlyContinue
+Get-CimInstance Win32_Process -Filter "ProcessId=812 or ProcessId=8768" |
+  Select-Object ProcessId,Name,CommandLine | Out-File "$bk\processes.txt"
+Get-FileHash "$bk\dispatcher.py","$bk\config.json","$bk\dispatcher-state.json" -Algorithm SHA256 |
+  Format-Table Path,Hash -AutoSize | Out-File "$bk\hashes.txt"
+# record the tune source hash too
+Get-FileHash C:\AI\shared\hermes-tuning\repo\tune\test-dispatcher\dispatcher.py -Algorithm SHA256 |
+  Format-Table Path,Hash -AutoSize | Out-File "$bk\tune-source-hashes.txt"
+Write-Output "BACKUP=$bk"
+```
+
+Stop if the backup directory is missing any of the five live files or `dispatcher-state.json` fails `json.load`.
+Keep the backup until the post-merge checks pass and Boss/Retard accept; backups stay under `C:\AI\device-router`.
+
+## 3. Stop order of the live router processes
+
+Order matters: stop the dispatcher first (otherwise, while the worker is down, its tick can see the running job as
+offline and requeue it after `offline_requeue_s`); stop the worker only when no job is running.
+
+1. Pause intake (operator action, outside this merge's write set until merge is approved):
+   `New-Item C:\AI\shared\jobs\PAUSED`
+2. Wait until no live job is `running` (and the queue is quiet):
+   ```powershell
+   $s = Get-Content C:\AI\device-router\dispatcher-state.json -Raw | ConvertFrom-Json
+   @($s.jobs.PSObject.Properties.Value | Where-Object { $_.state -eq 'running' }).Count
+   ```
+   must print `0` (wait for the running jobs to finish; do not kill a running Hermes job).
+3. Stop the dispatcher (verify pid first from `C:\AI\device-router\dispatcher.pid`):
+   ```powershell
+   $dp = [int](Get-Content C:\AI\device-router\dispatcher.pid -Raw).Trim()
+   Get-CimInstance Win32_Process -Filter "ProcessId=$dp" | Select-Object ProcessId,CommandLine
+   Stop-Process -Id $dp -Force
+   Start-Sleep -Seconds 2
+   Get-Process -Id $dp -ErrorAction SilentlyContinue   # must print nothing
+   ```
+4. Stop the worker (only after step 2 printed 0):
+   ```powershell
+   $wp = [int](Get-Content C:\AI\device-router\worker.pid -Raw).Trim()
+   Get-CimInstance Win32_Process -Filter "ProcessId=$wp" | Select-Object ProcessId,CommandLine
+   Stop-Process -Id $wp -Force
+   Start-Sleep -Seconds 2
+   Get-Process -Id $wp -ErrorAction SilentlyContinue   # must print nothing
+   ```
+Never stop the Hermes gateway/slave or any other process; never reboot; no Windows Update.
+
+## 4. Install step (between stop and start)
+
+```powershell
+# backup exists and both router processes are stopped
+Copy-Item C:\AI\device-router\dispatcher.py "$bk\dispatcher.py" -Force   # no-op safety copy if $bk still in scope
+Move-Item -Force C:\AI\device-router\dispatcher.py.new C:\AI\device-router\dispatcher.py
+Remove-Item C:\AI\device-router\__pycache__\dispatcher.*.pyc -ErrorAction SilentlyContinue
+# make sure gate_since is NOT frozen (must be absent or null); do not write a number
+python -c "import json; p=r'C:\AI\device-router\config.json'; c=json.load(open(p,encoding='utf-8-sig')); assert c.get('review',{}).get('enabled') is True and c['review'].get('pass_score')==9 and c['review'].get('min_loops')==5; assert c.get('gate_since') is None, c.get('gate_since'); print('config ok: review enabled 9/5, gate_since unset')"
+# worker untouched and config/state not overwritten
+Get-FileHash C:\AI\device-router\worker.py -Algorithm SHA256
+Get-FileHash "$bk\worker.py" -Algorithm SHA256          # hashes must match
+```
+
+Also confirm the state file is the live one (not a test state): `dispatcher-state.json` still holds the 35 jobs.
+
+## 5. Start order and gate_since cutover
+
+Start the worker first, then the dispatcher (worker ready before the dispatcher's first tick routes jobs):
+
+```powershell
+Start-Process -FilePath "C:\Users\skyla\AppData\Local\Programs\Python\Python314\pythonw.exe" `
+  -ArgumentList '"C:\AI\device-router\worker.py"'
+Start-Sleep -Seconds 5
+Start-Process -FilePath "C:\Users\skyla\AppData\Local\Programs\Python\Python314\pythonw.exe" `
+  -ArgumentList '"C:\AI\device-router\dispatcher.py"'
+Start-Sleep -Seconds 5
+Get-Content C:\AI\device-router\dispatcher.pid
+Get-Content C:\AI\device-router\worker.pid
+```
+
+The new dispatcher's first start: state has no `gate_since`, config `gate_since` is null/absent -> it sets
+`gate_since = time.time()` (the actual cutover), saves it in `dispatcher-state.json`, and every later start reuses
+the persisted value (config is ignored once state has it). Keep `C:\AI\shared\jobs\PAUSED` in place until the
+smoke test passes.
+
+## 6. Smoke test after start (exact commands and expected results)
+
+Run all of these with `PAUSED` still in place, then remove `PAUSED` and re-check status.
+
+```powershell
+# 1) processes alive + heartbeat fresh + hashes match the generated live file
+Get-Content C:\AI\device-router\dispatcher.pid, C:\AI\device-router\worker.pid
+$h = Get-Content C:\AI\device-router\dispatcher-heartbeat.json -Raw | ConvertFrom-Json
+$h
+((Get-FileHash C:\AI\device-router\dispatcher.py -Algorithm SHA256).Hash.Substring(0,12).ToLower())
+# expect: $h.pid = dispatcher.pid, $h.at within 60s of now, $h.dispatcher_sha = hash above, $h.config_sha = config.json sha12
+# 2) dispatcher log has the startup line with pid + hashes, ticks, and no traceback
+Get-Content C:\AI\device-router\dispatcher.log -Tail 30
+# expect "dispatcher started pid=<pid> dispatcher_sha=<sha12> config_sha=<sha12>" and per-tick lines
+# 3) gate_since written at first start, persisted in state; jobs count preserved
+python -c "import json,time; s=json.load(open(r'C:\AI\device-router\dispatcher-state.json',encoding='utf-8')); gs=s.get('gate_since'); print('gate_since',gs, 'age_s', None if gs is None else round(time.time()-gs,1), 'jobs',len(s['jobs'])); print('legacy',sum(1 for j in s['jobs'].values() if float(j.get('queued_at') or 0)<gs))"
+# expect: gate_since is a float (not 1797485499), age_s small (<= 60), jobs 35, legacy 35
+# 4) old briefs untouched (legacy marker): list an existing live job dir and confirm its brief/status mtime is
+#    older than the merge start (new dispatcher never rewrites legacy briefs)
+Get-ChildItem C:\AI\shared\jobs -Directory | Where-Object { $_.Name -notmatch '^(queue|archive)$' } |
+  Sort-Object LastWriteTime | Select-Object -First 5 Name,LastWriteTime
+# 5) device status fresh after unpausing
+Remove-Item C:\AI\shared\jobs\PAUSED
+Start-Sleep -Seconds 35
+Get-Item C:\AI\shared\jobs\device-router-status.json | Select-Object LastWriteTime,Length
+python -c "import json; d=json.load(open(r'C:\AI\shared\jobs\device-router-status.json',encoding='utf-8')); print(d.get('enabled'), d.get('devices',{}).keys())"
+# 6) contract injection smoke with a real new brief: drop a small writing brief with NO done.json text in
+#    C:\AI\shared\jobs\queue\smoke-contract.md (title/difficulty easy/review no/notify no/kind writing), wait for intake, then:
+Select-String -Path C:\AI\shared\jobs\<new-id>\brief.md -SimpleMatch 'Completion contract - done.json (hermes-done/1) is REQUIRED for every job'
+# expect one match; the job then runs and MUST pass through the done.json gate even though its brief says review: no
+# 7) second-start persistence is proven by unit tests (never restart live just to test):
+#    tune/test-dispatcher/tests/test_batch_r1.py::test_gate_since_null_config_first_start_writes_wall_clock_and_persists
+#    plus test_batch_a.py::test_round3_pre_gate_fail_needs_retard_and_config_persisted
+```
+
+If any expected value differs: stop and roll back (section 7). Do not "fix forward" on live.
+
+## 7. Exact rollback commands
+
+```powershell
+$bk = "C:\AI\device-router\backups\batchA-<timestamp>"   # the BACKUP= path printed in section 2
+# 1) stop ONLY the new router processes (verify cmdline first; never stop gateway/slave)
+$dp = [int](Get-Content C:\AI\device-router\dispatcher.pid -Raw).Trim()
+Stop-Process -Id $dp -Force
+$wp = [int](Get-Content C:\AI\device-router\worker.pid -Raw).Trim()
+Stop-Process -Id $wp -Force
+Start-Sleep -Seconds 2
+# 2) restore the five backed-up live files byte-for-byte (config + state included)
+Copy-Item "$bk\dispatcher.py"          C:\AI\device-router\dispatcher.py -Force
+Copy-Item "$bk\config.json"            C:\AI\device-router\config.json -Force
+Copy-Item "$bk\dispatcher-state.json"  C:\AI\device-router\dispatcher-state.json -Force
+Copy-Item "$bk\worker.py"              C:\AI\device-router\worker.py -Force
+Copy-Item "$bk\worker.json"            C:\AI\device-router\worker.json -Force
+if (Test-Path "$bk\device-router-status.json") { Copy-Item "$bk\device-router-status.json" C:\AI\shared\jobs\device-router-status.json -Force }
+Remove-Item C:\AI\device-router\dispatcher.py.new, C:\AI\device-router\dispatcher-heartbeat.json -ErrorAction SilentlyContinue
+Remove-Item C:\AI\device-router\__pycache__\dispatcher.*.pyc -ErrorAction SilentlyContinue
+# verify restore
+Get-FileHash C:\AI\device-router\dispatcher.py, "$bk\dispatcher.py" -Algorithm SHA256   # equal
+# 3) start the old pair in the same order (worker, then dispatcher)
+Start-Process -FilePath "C:\Users\skyla\AppData\Local\Programs\Python\Python314\pythonw.exe" `
+  -ArgumentList '"C:\AI\device-router\worker.py"'
+Start-Sleep -Seconds 5
+Start-Process -FilePath "C:\Users\skyla\AppData\Local\Programs\Python\Python314\pythonw.exe" `
+  -ArgumentList '"C:\AI\device-router\dispatcher.py"'
+Start-Sleep -Seconds 5
+Get-Content C:\AI\device-router\dispatcher.log -Tail 10      # old dispatcher startup line, no traceback
+python -c "import json; s=json.load(open(r'C:\AI\device-router\dispatcher-state.json',encoding='utf-8')); print(len(s['jobs']), s.get('gate_since'))"
+# expect 35 jobs and gate_since None; keep PAUSED until the queue owner resumes it.
+```
+
+Rollback notes: the restored `dispatcher-state.json` is the pre-merge snapshot, so any briefs dropped and consumed
+between start and rollback exist as folders in `C:\AI\shared\jobs` but not in state - list `C:\AI\shared\jobs`
+dirs newer than `$bk` and re-drop their queue/brief files if the operator wants them retried. Jobs intaken by the
+new dispatcher carry extra fields (`contract`, `gate_*`) that the old dispatcher ignores if you choose a
+state-preserving restore instead of restoring the backup state.
+
+## 8. Live state migration and legacy marker
+
+- Paths are unchanged at live: briefs/results stay in `C:\AI\shared\jobs\<id>\`, worker attempts in
+  `C:\AI\jobs-local\<id>__aN\`, queue in `C:\AI\shared\jobs\queue\`. Existing live job folders are never rewritten.
+- State file stays `C:\AI\device-router\dispatcher-state.json`; the new dispatcher reads the 35 existing jobs and
+  only adds top-level `gate_since` on first start. `/status` fields are a superset of the old ones.
+- Legacy marker: `is_legacy_job(j, gate_since)` is **time-only** (`queued_at < gate_since`). The
+  `hermes-done/1` contract marker (`j["contract"]`) is informational. At merge, `gate_since` = first-start time,
+  all 35 existing jobs have `queued_at` older than it, so all 35 are legacy and keep working exactly as before:
+  a legacy job that reaches `needs-review` still gets `gate.json`/`status.json` gate fields, but a gate failure
+  parks it as `needs-retard` with no brief rewrite and no automatic fix loop/relaunch; a legacy pass goes
+  `ready-for-qa`. Jobs dropped after the cutover (`queued_at >= gate_since`) get the injected `hermes-done/1`
+  contract in `brief.md` and the mandatory gate + fix loop regardless of `review: no`.
+- The Lantern Drift attempt-a2 job (test queue `C:\AI\shared\jobs-tune`) is not part of live state and is untouched.
+
+## 9. Open items for the combined merge
+
+- Execute inside the single integrated A/B/C/D run order with one full backup and per-step rollback (Opus/Astra
+  condition); keep `PAUSED` until the post-merge checks (one game job, one writing job, one real overflow job per
+  laptop through the full gate) pass.
+- Do not merge `worker.py` from tune until REWORK1 B's reconciled worker is merged with a `worker.json` that
+  includes `job_profile`; Batch C patches live worker.py separately per its plan.
+- Keep the NUC administrator deferral, no Acer reboots, no Windows Update, live queue paused until accepted.
+- This plan does not touch the running test dispatcher (pid 9948) or test worker (pid 18592); the A1 end-to-end
+  proof uses the test queue/temp instance, not live.

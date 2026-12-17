@@ -1,7 +1,7 @@
 ## 1. Header
 title: test-dummy - tiny Phaser arcade tap game (example brief)
-difficulty: easy
-review: no
+difficulty: hard
+review: yes
 notify: no
 kind: game-build
 game: test-dummy

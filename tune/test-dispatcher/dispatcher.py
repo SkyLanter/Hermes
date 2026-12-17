@@ -4,7 +4,8 @@ r"""device-router dispatcher (NUC only). One brain, three sets of hands.
 Queue: drop a brief (markdown) into C:\AI\shared\jobs-tune\queue\<name>.md  (Syncthing folder ai-projects, so a brief
 dropped on any machine reaches the NUC). Optional header lines at the very top of the brief:
     difficulty: hard | easy      (default: hard if the brief mentions game/code/build/playwright..., else easy)
-    review: yes | no             (Hermes self-review gate, pass = self-score >= 9; default yes for hard, no for easy)
+    review: yes | no             (optional extra reviewer pass only; NEVER disables the done.json gate - every job
+                                  runs the mandatory hermes-done/1 gate; default yes for hard, no for easy)
     notify: yes | no             (Slack start/result posts in #retard-hermes; default yes)
 F3-5 supervision (Batch C3): startup logs pid + first 12 hex of sha256 for dispatcher.py and config.json; every
 main-loop tick measures its duration, writes C:\AI\shared\hermes-tuning\test-dispatcher\dispatcher-heartbeat.json
@@ -23,10 +24,15 @@ Results: C:\AI\shared\jobs-tune\<id>\ (brief.md, status.json, result.md, output.
 Failures / lost / offline devices: re-queued up to max_retries (2). Kill switch: config.json "enabled": false
 or the file C:\AI\shared\hermes-tuning\test-dispatcher\STOP (running jobs finish, nothing new starts).
 Model choice is NOT made here: every machine runs the same refusal-router plugin (synced), OpenKodo first.
-Done.json gate: legacy = job queued before the gate went live (queued_at < gate_since, epoch seconds). gate_since is
-taken from dispatcher-state.json when present, else config.json "gate_since" (test dispatcher: 1797485499 =
-2026-12-16 21:31:39 PT), else now; the first start persists it in dispatcher-state.json and later starts reuse it.
-The hermes-done/1 contract marker is informational only: a missing marker alone does NOT make a job legacy.
+Done.json gate: EVERY completed job goes to needs-review and through gate_check, regardless of the brief's
+"review:" header (review:no only skips an optional extra reviewer pass, never the 9+/5-loop gate). Legacy = job
+queued before the gate went live (queued_at < gate_since, epoch seconds). gate_since comes from dispatcher-state.json
+when present; else config.json "gate_since" only when it is a number (the shipped test config has null); else the
+current time - so at a live merge the first start of this code writes the ACTUAL cutover time and persists it in
+dispatcher-state.json, and later starts reuse that exact value. The hermes-done/1 contract marker is informational
+only: a missing marker alone does NOT make a job legacy.
+Every brief intaken gets the full hermes-done/1 completion contract appended (inject_completion_contract), whatever
+the original brief says, so the job knows exactly which done.json fields the gate checks.
 
 Routing core (Batch C1, audit F3-4 / F3-6 / F3-7 / E-6). Every feature has a config key with a safe default:
   * F3-4 projected RAM: projected = current RAM% + ram_cost_pct[type] + pending, where pending = ram_cost_pct of jobs
@@ -540,6 +546,73 @@ def parse_brief(text, c):
 CONTRACT_MARK = "hermes-done/1"  # gate/contract marker set on every job at intake; jobs without it are legacy (pre-gate)
 GAME_KINDS = ("game-build", "game-polish", "game-packaging")
 DONE_KINDS = ("game-design", "game-build", "game-polish", "game-packaging", "writing", "research", "coding", "review")
+CONTRACT_HEADING = "## Completion contract - done.json (hermes-done/1) is REQUIRED for every job"
+
+
+def completion_contract(jid, kind_hint=""):
+    """The universal done.json completion contract injected into EVERY brief at intake (Batch A rework A1).
+    States exactly what gate_check enforces, for every kind, whether or not the original brief mentions done.json."""
+    kinds = "|".join(DONE_KINDS)
+    if kind_hint in DONE_KINDS:
+        hint = f'For this job use "kind": "{kind_hint}".'
+    else:
+        hint = ('Set "kind" to the one matching this job: the brief\'s kind header when present, else '
+                'game-build / game-polish / game-packaging for a game build job, game-design for a design job, '
+                'writing / research / coding / review otherwise.')
+    return f"""{CONTRACT_HEADING}
+
+The device-router gate checks this after you finish, whatever this brief says above (even if it never mentions
+done.json). Missing or failing proof sends the job back for a fix loop, then parks it.
+
+Write `done.json` (valid JSON) in the job root next to `result.md`:
+
+```json
+{{
+  "schema": "hermes-done/1",
+  "job_id": "{jid}",
+  "kind": "{kinds.replace('|', '" | "')}",
+  "status": "complete",
+  "result_md": "result.md",
+  "self_score": 9.0,
+  "loops": 5,
+  "loop_scores": [6.0, 7.0, 8.0, 8.5, 9.0],
+  "ledger_ok": true,
+  "processes_stopped": true,
+  "build_dir": null,
+  "upload_zip": null,
+  "qa": null,
+  "commits": ["<hash> <message>"],
+  "open_items": []
+}}
+```
+
+The gate passes only when ALL of these hold:
+1. done.json is a JSON object with schema "hermes-done/1", status "complete", and a valid kind ({kinds}).
+2. self_score >= 9 and loops >= 5; loop_scores is a non-empty list of numbers (one score per loop).
+3. ledger_ok is true (numbers ledger + one fresh full re-read of result.md done after the last change) and
+   processes_stopped is true (a JSON boolean, not a string; stop every server/browser/node process you started).
+4. result.md exists, its self-score line equals done.json self_score, and it ends with exactly these two lines:
+   Self-score: X/10
+   Completed N loops
+   (X = self_score, N = loops; a score that appears only in a loop table does not count).
+5. Game kinds (game-build, game-polish, game-packaging):
+   - build_dir: relative path inside the job folder to the build directory, which must exist and contain index.html.
+   - qa: an object with selfreview_json (relative path to an existing qa/selfreview.json), viewports_passed >= 5,
+     console_errors == 0, ad_break_ok true, ad_fail_ok true, vision_checked >= 5, vision_fail == 0.
+   - game-build and game-packaging also need upload_zip (relative path to an existing zip, e.g. upload/game.zip);
+     game-polish keeps upload_zip null.
+6. game-design: files is a non-empty list and at least one listed file (the design doc) exists; build_dir,
+   upload_zip and qa are null.
+7. writing, research, coding and review: build_dir, upload_zip and qa are null; list your deliverables in files.
+Every path in done.json must be relative and stay inside the job folder. "status": "incomplete" or "blocked" is
+honest when you could not finish, but the gate then fails. {hint}"""
+
+
+def inject_completion_contract(text, jid, kind_hint=""):
+    """Append the universal contract block to a brief at intake unless it is already there (idempotent)."""
+    if CONTRACT_HEADING in (text or ""):
+        return text
+    return (text or "").rstrip() + "\n\n" + completion_contract(jid, kind_hint) + "\n"
 
 
 def _valid_score(v):
@@ -774,6 +847,9 @@ def gate_check(d, review_cfg=None):
         missing.append("done.json loops missing")
     elif int(dl) < min_loops:
         missing.append(f"loops {int(dl)} < {min_loops}")
+    ls = done.get("loop_scores")
+    if not isinstance(ls, list) or not ls or any(_gate_num(x) is None for x in ls):
+        missing.append("loop_scores missing or not a non-empty list of numbers")
     if done.get("ledger_ok") is not True:
         missing.append("ledger_ok is not true")
     if done.get("processes_stopped") is not True:
@@ -1350,7 +1426,7 @@ class D:
         self.jobs = st.get("jobs", {})          # id -> job dict
         self.last_launch = st.get("last_launch", {})
         # Gate start time (legacy = queued_at < gate_since). Order: persisted state, then config.json
-        # "gate_since" (test dispatcher: 2026-12-16 21:31:39 PT = 1797485499.0), then now.
+        # "gate_since" only when it is a number, then now (actual live cutover on first start).
         gs = None
         persisted = st.get("gate_since")
         if persisted is not None:
@@ -1553,21 +1629,20 @@ class D:
             d.mkdir(parents=True, exist_ok=True)
             text = f.read_text(encoding="utf-8", errors="replace")
             text = ensure_proto_header(text, f.stem)
-            (d / "brief.md").write_text(text, encoding="utf-8")
             f.unlink()
             meta = parse_headers(text)
             diff, review, notify, title = parse_brief(text, c)
             if "proto" in (jid + " " + str(title or f.stem)).lower():
-                btxt = (d / "brief.md").read_text(encoding="utf-8", errors="replace")
-                ntxt = ensure_proto_header(btxt, title or f.stem)
-                ntxt = ensure_proto_header(ntxt, jid)
-                if ntxt != btxt:
-                    (d / "brief.md").write_text(ntxt, encoding="utf-8")
-                    text = ntxt
-                stage = "prototype" if "proto" in (jid + " " + str(title or f.stem)).lower() else _stage_of(text)
+                text = ensure_proto_header(ensure_proto_header(text, title or f.stem), jid)
+                stage = "prototype"
             else:
                 stage = _stage_of(text)
             j = make_job(jid, f.stem, text, c)
+            # A1: every brief carries the full done.json contract, independently of what the original brief says.
+            hint = j.get("kind") if j.get("kind") in DONE_KINDS else (
+                f.stem.lower() if f.stem.lower() in DONE_KINDS else ("game-build" if j.get("is_build") else ""))
+            text = inject_completion_contract(text, jid, hint)
+            (d / "brief.md").write_text(text, encoding="utf-8")
             if stage and not j.get("stage"):
                 j["stage"] = stage
             stall_sec = parse_stall_sec(text)
@@ -1578,7 +1653,7 @@ class D:
                 j["thread"] = "slack:C0CQTK01328:" + m.group(1)
             self.jobs[jid] = j
             self.jstatus(j)
-            log(f"QUEUED {jid} difficulty={diff} review={review} game={j['game']}")
+            log(f"QUEUED {jid} difficulty={diff} review={review} game={j['game']} contract={CONTRACT_MARK}")
             if is_retry_job(j):
                 self.supersede_older(c, j)
 
@@ -1867,10 +1942,11 @@ class D:
                 j.update({"ended": time.time(), "exit": js.get("exit")})
                 j["history"].append({"t": time.time(), "event": "done", "device": name})
                 self.mark_attempt(j, j["key"], "done", {"ended": time.time()})
-                j["state"] = "needs-review" if j["review"] else "done"
-                log(f"DONE {j['id']} on {name} in {int(j['ended'] - j['started'])}s -> {j['state']}")
+                # A2: the done.json gate is mandatory for every deliverable job; "review: no" never bypasses it.
+                j["state"] = "needs-review"
+                log(f"DONE {j['id']} on {name} in {int(j['ended'] - j['started'])}s -> needs-review (done.json gate)")
                 slack(c, f"[device-router] DONE {j['title']} on {name.upper()} in {int((j['ended'] - j['started']) / 60)} min"
-                         + (" - waiting for Hermes self-review" if j["review"] else "") + f"\nResult: C:\\AI\\shared\\jobs\\{j['id']}", j)
+                         f" - waiting for Hermes self-review (done.json gate)\nResult: C:\\AI\\shared\\jobs\\{j['id']}", j)
                 self.jstatus(j)
             else:
                 self.mark_attempt(j, j["key"], "failed", {"exit": js.get("exit"), "ended": time.time()})
