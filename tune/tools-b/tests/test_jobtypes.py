@@ -13,6 +13,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -254,7 +255,7 @@ class TestReasoning(unittest.TestCase):
         samples = {
             "game-build": brief("game-build", "Build", "phaser game"),
             "game-polish": brief("game-polish", "Polish", "polish pass"),
-            "coding": brief("coding", "Code", "commit"),
+            "coding": brief("coding", "Code", "commit", difficulty="hard"),
             "review": brief("review", "Review", "audit"),
             "game-design": brief("game-design", "Design", "design doc"),
             "game-packaging": brief("game-packaging", "Pack", "upload kit"),
@@ -292,6 +293,20 @@ class TestReasoning(unittest.TestCase):
                 self.assertEqual(jobtypes.classify(text), "writing")
                 self.assertEqual(jobtypes.reasoning_args(text), [])
                 self.assertEqual(jobtypes.reasoning_for("writing"), "normal")
+
+    def test_easy_coding_normal_unless_hard_criteria(self):
+        easy = brief("coding", "Rename a variable", "Rename the local variable and update its docstring.", difficulty="easy")
+        self.assertEqual(jobtypes.classify(easy), "coding")
+        self.assertEqual(jobtypes.reasoning_for_brief(easy), "normal")
+        self.assertEqual(jobtypes.reasoning_args(easy), [])
+        self.assertEqual(jobtypes.reasoning_for("coding"), "max", "the coding TYPE itself stays max")
+        # hard-job criteria still force max even with difficulty: easy
+        hard_crit = brief("coding", "Debug the crash", "debug the traceback and fix the crash in the repo", difficulty="easy")
+        self.assertEqual(jobtypes.reasoning_args(hard_crit), ["--reasoning", "max"])
+        # no difficulty header -> ordinary coding stays max (conservative default)
+        no_hdr = "title: Rename a variable\nkind: coding\n\nRename the local variable and update its docstring.\n"
+        self.assertEqual(jobtypes.classify(no_hdr), "coding")
+        self.assertEqual(jobtypes.reasoning_args(no_hdr), ["--reasoning", "max"])
 
     def test_bad_reasoning_value_raises(self):
         # Same resolution as load_types(): env override, DEPLOY_PATH, then repo config-b copy,
@@ -380,9 +395,39 @@ class TestVerifyGuardEffort(unittest.TestCase):
         tail = "\n===== END JOB BRIEF =====\n"
         hard = head + "title: X\nkind: coding\n\ncommit the repo\n" + tail
         easy = head + "title: Y\nkind: writing\n\nwrite a blog article draft\n" + tail
+        easy_code = head + "title: Z\nkind: coding\ndifficulty: easy\n\nRename a local variable and its docstring.\n" + tail
         self.assertEqual(self.vg._job_prompt_effort(hard), "max")
         self.assertEqual(self.vg._job_prompt_effort(easy), "normal")
+        self.assertEqual(self.vg._job_prompt_effort(easy_code), "normal")
         self.assertIsNone(self.vg._job_prompt_effort("normal chat with Boss"))
+
+    def test_self_review_nudge_in_easy_job_gets_max(self):
+        self.vg._STATE.clear()
+        self.write_settings("max")
+        job = ("You are running a headless job dispatched by the NUC device-router.\n===== JOB BRIEF =====\n"
+               "title: Notes\nkind: writing\n\nwrite a blog article draft\n===== END JOB BRIEF =====")
+        self.vg.pre_llm_call(session_id="vg-sr1", turn_id="t1", user_message=job)
+        self.assertEqual(self.vg._STATE["vg-sr1"]["job_effort"], "normal")
+        res = self.vg.llm_request_middleware(request=self._req("medium"), session_id="vg-sr1", api_call_count=1)
+        self.assertEqual(res["request"]["reasoning_effort"], "medium", "easy job stays normal")
+        # verify-guard self-review nudge arrives inside the job session -> max effort, thinking on
+        nudge = dict(self._req("medium"))
+        nudge["messages"] = [{"role": "user", "content": self.vg.VERIFY_MSG}]
+        res = self.vg.llm_request_middleware(request=nudge, session_id="vg-sr1", api_call_count=2)
+        self.assertIsNotNone(res)
+        self.assertEqual(res["request"]["reasoning_effort"], "max", "self-review inside easy job must run at max")
+        self.assertEqual(res["request"]["extra_body"]["thinking"], {"type": "enabled"})
+        # the nudge as a fresh pre_llm_call turn keeps the job context and forces max
+        self.vg.pre_llm_call(session_id="vg-sr1", turn_id="t2", user_message=self.vg.VERIFY_MSG)
+        st = self.vg._STATE["vg-sr1"]
+        self.assertTrue(st.get("self_review"))
+        self.assertTrue(st.get("job"))
+        self.assertEqual(st.get("job_effort"), "max")
+        res = self.vg.llm_request_middleware(request=nudge, session_id="vg-sr1", api_call_count=1)
+        self.assertEqual(res["request"]["reasoning_effort"], "max")
+        # a plain chat session is not treated as a job self-review
+        self.vg.pre_llm_call(session_id="vg-chat1", turn_id="t1", user_message="hello there")
+        self.assertFalse(self.vg._STATE["vg-chat1"].get("job"))
 
     def test_middleware_job_brief_effort(self):
         self.vg._STATE.clear()
@@ -454,7 +499,7 @@ class TestWorkerHook(unittest.TestCase):
                     os.environ.pop("HERMES_JOB_TYPES", None)
                 else:
                     os.environ["HERMES_JOB_TYPES"] = old
-            self.assertEqual(args, [], "broken job-types.json must give [] so the worker keeps the old cmd")
+            self.assertEqual(args, [], "tool trim still falls back to [] on broken job-types.json")
         self.assertIn("fallback to old cmd", self.worker.LOG.read_text(encoding="utf-8"))
 
     def test_b4b_budget_line_easy_writing(self):
@@ -502,7 +547,8 @@ class TestWorkerHook(unittest.TestCase):
         self.assertNotIn("--max-turns", cmd)
         self.assertNotIn("--run-budget", cmd)
 
-    def test_build_hermes_cmd_fallback_on_broken_json(self):
+    def test_build_hermes_cmd_broken_json_holds_job(self):
+        # [R1-B B4] classification error must NOT produce the old no-reasoning command: build fails closed.
         cfg = {"hermes_cmd": ["hermes"], "job_profile": "hermes-tune"}
         text = brief("writing", "Blog post", "write an article")
         d = Path("jobs") / "jobkey"
@@ -512,19 +558,13 @@ class TestWorkerHook(unittest.TestCase):
             old = os.environ.get("HERMES_JOB_TYPES")
             os.environ["HERMES_JOB_TYPES"] = str(bad)
             try:
-                cmd = self.worker.build_hermes_cmd(cfg, text, d)
+                with self.assertRaises(self.worker.HoldJob):
+                    self.worker.build_hermes_cmd(cfg, text, d)
             finally:
                 if old is None:
                     os.environ.pop("HERMES_JOB_TYPES", None)
                 else:
                     os.environ["HERMES_JOB_TYPES"] = old
-        self.assertEqual(cmd[:4], ["hermes", "-p", "hermes-tune", "-z"])
-        self.assertEqual(cmd[-2:], ["--usage-file", str(d / "usage.json")])
-        self.assertNotIn("-t", cmd)
-        self.assertNotIn("-s", cmd)
-        prompt = cmd[4]
-        self.assertNotIn("[Call budget:", prompt)
-        self.assertTrue(prompt.endswith("===== END JOB BRIEF ====="))
 
     def test_hook_survives_missing_config(self):
         old = os.environ.get("HERMES_JOB_TYPES")
@@ -540,50 +580,147 @@ class TestWorkerHook(unittest.TestCase):
         self.assertIsInstance(args, list)
 
     def test_b5_hook_reasoning_hard_and_easy(self):
-        hard = brief("coding", "BATCH X - coding", "edit repo, commit, unit tests pass")
+        hard = brief("coding", "BATCH X - coding", "edit repo, commit, unit tests pass", difficulty="hard")
         self.assertEqual(self.worker._b5_reasoning_args(hard, "jobkey"), ["--reasoning", "max"])
         easy = brief("writing", "Blog post", "write an article")
         self.assertEqual(self.worker._b5_reasoning_args(easy, "jobkey2"), [])
+        easy_code = brief("coding", "Rename a variable", "Rename the local variable and update its docstring.", difficulty="easy")
+        self.assertEqual(self.worker._b5_reasoning_args(easy_code, "jobkey3"), [])
         logtxt = self.worker.LOG.read_text(encoding="utf-8")
         self.assertIn("REASONING jobkey type=coding effort=max", logtxt)
-        self.assertIn("REASONING jobkey2 type=writing effort=default", logtxt)
+        self.assertIn("REASONING jobkey2 type=writing effort=normal", logtxt)
+        self.assertIn("REASONING jobkey3 type=coding effort=normal", logtxt)
 
     def test_b5_build_hermes_cmd_reasoning(self):
         cfg = {"hermes_cmd": ["hermes"], "job_profile": "hermes-tune"}
-        hard = self.worker.build_hermes_cmd(cfg, brief("coding", "BATCH X", "edit repo, commit"), Path("jobs") / "jobkey")
+        hard = self.worker.build_hermes_cmd(cfg, brief("coding", "BATCH X", "edit repo, commit", difficulty="hard"), Path("jobs") / "jobkey")
         self.assertEqual(hard[-2:], ["--reasoning", "max"])
         self.assertEqual(len([a for a in hard if a == "--reasoning"]), 1)
         easy = self.worker.build_hermes_cmd(cfg, brief("writing", "Blog", "write an article"), Path("jobs") / "jobkey")
         self.assertNotIn("--reasoning", easy)
+        easy_code = self.worker.build_hermes_cmd(cfg, brief("coding", "Rename", "Rename the variable and docstring.", difficulty="easy"), Path("jobs") / "jobkey")
+        self.assertNotIn("--reasoning", easy_code, "explicitly easy coding keeps normal effort")
 
-    def test_b5_hook_fallback_broken_json(self):
+    def test_b5_hook_broken_json_holds_never_falls_back(self):
+        # [R1-B B4] classification error -> HoldJob (job stays queued), never the old no-reasoning command
         with tempfile.TemporaryDirectory() as td:
             bad = Path(td) / "broken-job-types.json"
             bad.write_text("{ not json", encoding="utf-8")
             old = os.environ.get("HERMES_JOB_TYPES")
             os.environ["HERMES_JOB_TYPES"] = str(bad)
             try:
-                self.assertEqual(self.worker._b5_reasoning_args(brief("coding", "x", "commit"), "jobkey"), [])
-                cmd = self.worker.build_hermes_cmd({"hermes_cmd": ["hermes"], "job_profile": "hermes-tune"},
-                                                   brief("coding", "x", "commit"), Path("jobs") / "jobkey")
+                with self.assertRaises(self.worker.HoldJob):
+                    self.worker._b5_reasoning_args(brief("coding", "x", "commit", difficulty="hard"), "jobkey")
+                with self.assertRaises(self.worker.HoldJob):
+                    self.worker.build_hermes_cmd({"hermes_cmd": ["hermes"], "job_profile": "hermes-tune"},
+                                                 brief("coding", "x", "commit", difficulty="hard"), Path("jobs") / "jobkey")
             finally:
                 if old is None:
                     os.environ.pop("HERMES_JOB_TYPES", None)
                 else:
                     os.environ["HERMES_JOB_TYPES"] = old
-        self.assertNotIn("--reasoning", cmd)
-        self.assertNotIn("-t", cmd)
-        self.assertNotIn("-s", cmd)
-        self.assertEqual(cmd[:4], ["hermes", "-p", "hermes-tune", "-z"])
-        self.assertIn("REASONING jobkey fallback to old cmd", self.worker.LOG.read_text(encoding="utf-8"))
+        self.assertIn("REASONING-HOLD jobkey", self.worker.LOG.read_text(encoding="utf-8"))
+
+    def test_b5_assert_hard_max_refuses_command_without_max(self):
+        hard = brief("coding", "BATCH X", "edit repo, commit", difficulty="hard")
+        with self.assertRaises(self.worker.HoldJob):
+            self.worker._b5_assert_hard_max("jobkey", hard, ["hermes", "-p", "hermes-tune", "-z", "PROMPT"])
+        with self.assertRaises(self.worker.HoldJob):
+            self.worker._b5_assert_hard_max("jobkey", hard, ["hermes", "--reasoning", "high"])
+        self.worker._b5_assert_hard_max("jobkey", hard, ["hermes", "--reasoning", "max"])  # ok
 
     def test_b5_retry_helpers(self):
         cmd = ["hermes", "-p", "hermes-tune", "-z", "PROMPT", "-t", "file", "--reasoning", "max"]
-        self.assertEqual(self.worker._b5_strip_reasoning(cmd), cmd[:-2])
-        self.assertEqual(self.worker._b5_strip_reasoning(cmd[:-2]), cmd[:-2])
+        self.assertTrue(self.worker._b5_cmd_is_max(cmd))
+        self.assertFalse(self.worker._b5_cmd_is_max(cmd[:-2]))
+        self.assertFalse(self.worker._b5_cmd_is_max(["hermes", "--reasoning", "high"]))
         self.assertTrue(self.worker._b5_reasoning_rejected(cmd, "HTTP 400: invalid reasoning_effort value"))
         self.assertFalse(self.worker._b5_reasoning_rejected(cmd, "HTTP 500: upstream timeout"))
         self.assertFalse(self.worker._b5_reasoning_rejected(cmd[:-2], "HTTP 400 reasoning_effort"))
+        self.assertFalse(hasattr(self.worker, "_b5_strip_reasoning"), "the strip-max fallback helper must be gone")
+
+    def test_start_job_hold_leaves_brief_queued(self):
+        w = self.worker
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = Path(td.name)
+        old = (w.INBOX, w.STATE, w.JOBS, w.LOG)
+        w.INBOX, w.STATE, w.JOBS = root / "inbox", root / "state", root / "jobs"
+        for x in (w.INBOX, w.STATE, w.JOBS):
+            x.mkdir()
+        w.LOG = root / "worker.log"
+        brief_path = w.INBOX / "jobkey.md"
+        brief_path.write_text(brief("coding", "Hard", "commit the repo", difficulty="hard"), encoding="utf-8")
+        bad = root / "broken-job-types.json"; bad.write_text("{ not json", encoding="utf-8")
+        env_old = os.environ.get("HERMES_JOB_TYPES")
+        os.environ["HERMES_JOB_TYPES"] = str(bad)
+        try:
+            with self.assertRaises(w.HoldJob):
+                w.start_job("jobkey", brief_path, {"hermes_cmd": ["hermes"], "job_profile": "hermes-tune"})
+        finally:
+            if env_old is None:
+                os.environ.pop("HERMES_JOB_TYPES", None)
+            else:
+                os.environ["HERMES_JOB_TYPES"] = env_old
+        try:
+            self.assertTrue(brief_path.is_file(), "brief must stay queued in the inbox after a HoldJob")
+            self.assertFalse((w.JOBS / "jobkey").exists(), "no job dir/process for a held job")
+            self.assertFalse((w.STATE / "jobkey.json").exists(), "held job is not marked failed")
+        finally:
+            w.INBOX, w.STATE, w.JOBS, w.LOG = old
+
+    def test_hold_after_reject_keeps_max_then_holds(self):
+        w = self.worker
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = Path(td.name)
+        d = root / "jobkey"; d.mkdir()
+        (d / "brief.md").write_text(brief("coding", "Hard", "commit the repo", difficulty="hard"), encoding="utf-8")
+        script = root / "fake_hermes.py"
+        script.write_text("import os, sys\nopen(os.environ['ARGV_LOG'], 'a').write(' '.join(sys.argv[1:]) + '\\n')\n", encoding="utf-8")
+        argvlog = root / "argv.log"
+        cmd = [sys.executable, str(script), "-p", "hermes-tune", "--reasoning", "max"]
+        old = (w.INBOX, w.STATE, w.JOBS, w.LOG, dict(os.environ))
+        w.INBOX, w.STATE, w.JOBS = root / "inbox", root / "state", root / "jobs"
+        for x in (w.INBOX, w.STATE, w.JOBS):
+            x.mkdir()
+        w.LOG = root / "worker.log"
+        os.environ["ARGV_LOG"] = str(argvlog)
+        os.environ["HERMES_B5_HOLD_BACKOFF_S"] = "120"
+        meta = {"cmd": cmd, "cwd": str(root), "env": dict(os.environ), "d": d}
+        try:
+            for attempt in (1, 2):
+                (d / "err.log").write_text("HTTP 400: invalid reasoning_effort value\n", encoding="utf-8")
+                w.RUNNING_META["jobkey"] = meta
+                s = {"state": "running", "reasoning_retry": attempt - 1}
+                self.assertTrue(w._b5_hold_after_reject("jobkey", s), f"retry {attempt} must relaunch WITH --reasoning max")
+                p = w.RUNNING.pop("jobkey")
+                self.assertEqual(p.wait(timeout=30), 0)
+                self.assertEqual(s.get("reasoning_retry"), attempt)
+                self.assertEqual(argvlog.read_text(encoding="utf-8").splitlines()[-1], "-p hermes-tune --reasoning max")
+            # retries exhausted -> HOLD, brief requeued, state held with backoff; no non-max launch happened
+            w.RUNNING_META["jobkey"] = meta
+            s = {"state": "running", "reasoning_retry": w.B5_MAX_REASONING_RETRIES}
+            self.assertFalse(w._b5_hold_after_reject("jobkey", s))
+            self.assertEqual(s.get("state"), "held")
+            self.assertGreater(s.get("retry_after", 0), time.time() + 60)
+            saved = json.loads((w.STATE / "jobkey.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["state"], "held")
+            self.assertIn("reasoning_effort", saved["hold_reason"])
+            self.assertTrue((w.INBOX / "jobkey.md").is_file(), "held brief is requeued for a later max retry")
+            self.assertEqual(argvlog.read_text(encoding="utf-8").splitlines(), ["-p hermes-tune --reasoning max"] * 2)
+            self.assertIn("REASONING jobkey provider rejected reasoning_effort -> retry 1/2 WITH --reasoning max", w.LOG.read_text(encoding="utf-8"))
+            self.assertIn("REASONING-HOLD jobkey", w.LOG.read_text(encoding="utf-8"))
+            # a normal-effort job (no --reasoning in argv) is never held by this path
+            w.RUNNING_META["jobkey"] = dict(meta, cmd=[sys.executable, str(script), "-p", "hermes-tune"])
+            s2 = {"state": "running"}
+            self.assertFalse(w._b5_hold_after_reject("jobkey", s2))
+            self.assertNotEqual(s2.get("state"), "held")
+        finally:
+            w.RUNNING_META.pop("jobkey", None)
+            w.RUNNING.pop("jobkey", None)
+            w.INBOX, w.STATE, w.JOBS, w.LOG = old[:4]
+            os.environ.clear(); os.environ.update(old[4])
 
 
 if __name__ == "__main__":

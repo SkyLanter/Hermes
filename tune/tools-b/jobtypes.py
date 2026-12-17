@@ -311,10 +311,32 @@ def reasoning_for(job_type) -> str:
     return str(get_type(job_type).get("reasoning") or "normal")
 
 
-def reasoning_args(brief_text: str) -> list:
-    """["--reasoning", "max"] when the brief classifies as a max type, else [] (normal, no flag)."""
+def _explicit_difficulty(text: str) -> str:
+    """`difficulty: hard|easy` from the brief header (first 12 lines, as the dispatcher parses it)."""
+    for line in (text or "").splitlines()[:HEADER_LINES]:
+        m = re.match(r"^\s*difficulty\s*:\s*(\S+)", line, re.I)
+        if m:
+            v = m.group(1).strip().strip('"').strip("'").lower()
+            return v if v in ("hard", "easy") else ""
+    return ""
+
+
+def reasoning_for_brief(brief_text: str) -> str:
+    """Reasoning effort for a BRIEF (not just the type): per-type effort, with one exception -
+    an explicitly easy coding brief (`kind: coding` + `difficulty: easy`) keeps normal effort
+    unless hard-job criteria apply (Unreal/UE, C++/Blender, debug/bug/crash/fix per _hard_dev_hit).
+    Every other max type (game-build, game-polish, coding not marked easy) is always max."""
     jt = classify(brief_text)
-    return ["--reasoning", "max"] if reasoning_for(jt) == "max" else []
+    effort = reasoning_for(jt)
+    if effort == "max" and jt == "coding" and _explicit_difficulty(brief_text) == "easy" \
+            and not _hard_dev_hit(brief_text or ""):
+        return "normal"
+    return effort
+
+
+def reasoning_args(brief_text: str) -> list:
+    """["--reasoning", "max"] when the brief requires max effort, else [] (normal, no flag)."""
+    return ["--reasoning", "max"] if reasoning_for_brief(brief_text) == "max" else []
 
 
 if __name__ == "__main__":

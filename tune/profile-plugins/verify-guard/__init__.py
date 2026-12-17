@@ -89,6 +89,11 @@ def _is_job() -> bool:
     return bool(os.environ.get("HERMES_DEVICE_ROUTER_JOB"))
 
 
+# [R1-B B4] verify-guard's own pre-verify / tripwire nudges. A self-review pass inside ANY job
+# (including otherwise easy jobs) must run with maximum reasoning effort.
+_SELF_REVIEW_RE = re.compile(r"^\s*\[verify-guard\]\s+(?:Before you tell Boss|Your draft reply)", re.I)
+
+
 def _text(v) -> str:
     if v is None:
         return ""
@@ -500,13 +505,24 @@ def pre_llm_call(session_id="", task_id="", turn_id="", user_message=None, conve
         if not cfg.get("enabled"):
             return None
         sid = str(session_id or task_id or "_")
+        prev = _STATE.get(sid) or {}
         st = _st(sid, str(turn_id or ""), reset=True)
         utext = _text(user_message)
+        # [R1-B B4] self-review nudge inside a job: keep the job context, force max effort
+        self_review = bool(_SELF_REVIEW_RE.match(utext.lstrip()))
         hard, why = _classify(utext)
+        if self_review and (prev.get("job") or prev.get("job_effort") in ("normal", "max") or _is_job()):
+            st["self_review"] = True
+            st["job"] = True
+            hard, why = True, "self-review"
         st["hard"], st["hard_why"] = hard, why
-        st["job_effort"] = _job_prompt_effort(utext)
+        je = _job_prompt_effort(utext)
+        if self_review and st.get("job"):
+            je = "max"
+        st["job_effort"] = je
         st["user"] = _short(utext, 400)
-        job = _is_job()
+        job = bool(_is_job() or je in ("normal", "max") or st.get("job"))
+        st["job"] = job
         ctx = []
         if cfg.get("lessons") and not job:
             prev = ""
@@ -619,7 +635,8 @@ def _job_prompt_effort(text):
         if tb not in _sys.path:
             _sys.path.insert(0, tb)
         import jobtypes as _jt
-        return _jt.reasoning_for(_jt.classify(brief))
+        fn = getattr(_jt, "reasoning_for_brief", None)
+        return fn(brief) if fn else _jt.reasoning_for(_jt.classify(brief))
     except Exception:
         return "max" if kind in ("game-build", "game-polish", "coding", "review") else "normal"
 
@@ -636,12 +653,18 @@ def llm_request_middleware(request=None, session_id="", turn_id="", model="", ap
         st = _STATE.get(str(session_id or "_"))
         hard = st.get("hard") if st else None
         why = st.get("hard_why", "") if st else ""
-        if hard is None:
-            last = ""
-            for m in reversed(request.get("messages") or []):
-                if isinstance(m, dict) and m.get("role") == "user":
-                    last = _text(m.get("content"))
-                    break
+        jee = st.get("job_effort") if st else None
+        last = ""
+        for m in reversed(request.get("messages") or []):
+            if isinstance(m, dict) and m.get("role") == "user":
+                last = _text(m.get("content"))
+                break
+        # [R1-B B4] verify-guard self-review pass inside a job -> max effort even for easy job types
+        self_review = bool((st or {}).get("self_review")) or bool(_SELF_REVIEW_RE.match(last.lstrip()))
+        job_ctx = bool(_is_job() or jee in ("normal", "max") or (st or {}).get("job"))
+        if self_review and job_ctx:
+            hard, why, jee = True, "self-review (max effort)", "max"
+        elif hard is None:
             hard, why = _classify(last)
         eb = request.get("extra_body") if isinstance(request.get("extra_body"), dict) else {}
         sent = {"thinking": eb.get("thinking"), "reasoning_effort": request.get("reasoning_effort"),
@@ -655,11 +678,11 @@ def llm_request_middleware(request=None, session_id="", turn_id="", model="", ap
         eb2["thinking"] = {"type": "enabled"}
         new["extra_body"] = eb2
         # [B5] never lower an effort Hermes already set higher; job briefs obey their job type.
-        jee = st.get("job_effort") if st else None
         new["reasoning_effort"] = _pick_effort(request.get("reasoning_effort"), cfg.get("thinking_effort"),
-                                               job=_is_job(), job_effort=jee)
+                                               job=bool(_is_job() or job_ctx), job_effort=jee)
         extra = (f" kept={int(str(new['reasoning_effort']).lower() == str(request.get('reasoning_effort') or '').lower())}"
-                 f" configured={cfg.get('thinking_effort')} job={int(_is_job())} job_effort={jee}")
+                 f" configured={cfg.get('thinking_effort')} job={int(bool(_is_job() or job_ctx))} job_effort={jee}"
+                 f" self_review={int(self_review)}")
         if api_call_count <= 1 or (st and not st.get("think_logged")):
             _log(f"THINK HARD s={str(session_id)[:16]} call={api_call_count} model={mdl} why={why} "
                  f"hermes_sent={sent} -> thinking=enabled reasoning_effort={new['reasoning_effort']}{extra}")
