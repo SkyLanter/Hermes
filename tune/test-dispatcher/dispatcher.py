@@ -1411,7 +1411,10 @@ class D:
 
     def review(self, c):
         """Self-review gate: contract section 'Gate'. Pass (-> ready-for-qa) only when gate_check finds no missing item.
-        Fail -> missing list appended to brief.md (fix loop, up to review.max_loops), then parked."""
+        Legacy jobs (no contract marker at intake / queued before gate_since): gate.json + status.json only, state
+        needs-retard, never append to brief.md and never requeue. New jobs: Fail -> missing list appended to brief.md
+        (fix loop, up to review.max_loops), then parked. If only done.json is missing and result.md already passes,
+        the fix loop asks only for the missing proof (no rebuild)."""
         rc_cfg = c.get("review") or {}
         if not rc_cfg.get("enabled"):
             return
