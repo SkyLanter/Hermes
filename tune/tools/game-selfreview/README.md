@@ -32,10 +32,10 @@ What it does:
   - Working ads: triggers a natural pause (config `adPause` hook, else `window.__game.die()` /
     `pauseToggle()` / Escape), then the resume action (config `adResume` hook, else
     `window.__game.oneMore()` / visible "one more / retry" button / Enter). Requires: an ad break
-    was requested at the pause, `gameplayStop` came before the request, the ad finished,
-    `gameplayStart` came after it, audio was muted at request time (AudioContext state,
-    destination-connected master gain, Howler mute/volume, media elements), and the game keeps
-    animating afterwards.
+    was requested at the pause,    `gameplayStop` came before the request, the ad finished,
+    `gameplayStart` came after it, audio was muted both when the ad was requested and while
+    the ad ran (AudioContext state, destination-connected master gain, Howler mute/volume,
+    media elements), and the game keeps animating afterwards.
   - Failing ads: every ad call throws (CrazyGames) or rejects (Poki). Requires: the call was
     attempted, frames keep changing, no uncaught page error, and no ad-active flag left stuck.
 - Writes `<out>/selfreview.json` with `viewports[]`, `viewports_passed`, `console_errors`
