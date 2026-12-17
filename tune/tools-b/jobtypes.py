@@ -14,6 +14,13 @@ Public API (stdlib only, no third-party packages):
     call_budget(job_type) -> int
     run_budget_s(job_type) -> int
     build_chat_args(job_type) -> list[str]   --max-turns / --run-budget flags (only valid on `hermes chat -q`)
+    reasoning_for(job_type) -> str           "max" | "normal" (per-type reasoning effort, B5)
+    reasoning_args(brief_text) -> list[str]  ["--reasoning", "max"] for max types, [] for normal
+
+Reasoning effort (B5, Boss approved 2026-12-17): MAX for hard jobs (game-build, game-polish,
+coding, review - includes Unreal C++ / Blender / debug-fix briefs via keyword rules) and NORMAL
+(no --reasoning flag; hermes default) for easy jobs (game-design, game-packaging, writing,
+research, default). Model and provider order are unchanged.
 
 Why build_args has no --max-turns (measured 2026-12-16, hermes 1.0.4):
   `hermes -p hermes-tune -z PROMPT --max-turns 3` exits 2 ("'3' is not a `hermes` command").
@@ -94,6 +101,8 @@ def _validate(data: dict, p) -> None:
                 raise JobTypesError(f"{p}: type '{name}' field '{k}' must be a positive number")
         if t.get("difficulty") not in ("easy", "hard"):
             raise JobTypesError(f"{p}: type '{name}' difficulty must be easy|hard")
+        if t.get("reasoning") not in ("max", "normal"):
+            raise JobTypesError(f"{p}: type '{name}' field 'reasoning' must be max|normal")
 
 
 def _types() -> dict:
@@ -108,7 +117,8 @@ def get_type(job_type) -> dict:
         return types[job_type]
     return types.get("default") or {
         "toolsets": ["file", "terminal", "skills", "todo"], "skills": ["job-runbook"], "mcp": [],
-        "max_turns": 150, "call_budget": 150, "run_budget_s": 3600, "difficulty": "easy"}
+        "max_turns": 150, "call_budget": 150, "run_budget_s": 3600, "difficulty": "easy",
+        "reasoning": "normal"}
 
 
 # ---- classification -------------------------------------------------------------------------------
@@ -188,7 +198,10 @@ def classify(brief_text: str) -> str:
             return _GAME_STAGE[g]
 
     title = (_header_value(text, "title") or "").lower()
-    low = " " + re.sub(r"\s+", " ", text.lower()) + " "
+    # Keyword scoring ignores the header block: `review: no` / `kind:` lines must not count as keywords.
+    body_text = "\n".join(l for l in text.splitlines()
+                          if not re.match(r"^\s*(difficulty|review|notify|title|stage|kind|game|type|priority|urgent)\s*:", l, re.I))
+    low = " " + re.sub(r"\s+", " ", body_text.lower()) + " " + title + " "
     # Game types only compete when the brief really is about a game: a game: header, "game" in the
     # title, or a strong game term. Otherwise "game.zip" in a template list would make a docs job
     # look like game-packaging.
@@ -206,7 +219,27 @@ def classify(brief_text: str) -> str:
                 score += w + (w if kw in title else 0)  # a keyword in the title counts double
         if score > best_score:
             best, best_score = jt, score
+    if best in (None, "default", "coding") and _hard_dev_hit(text):
+        return "coding"
     return best or "default"
+
+
+# B5 hard-dev keyword rules: Unreal/UE, C++ and Blender jobs, and debug/bug/fix jobs, with no type
+# header, classify as coding (hard -> --reasoning max). A plain writing/marketing brief (article,
+# blog, newsletter, campaign, seo, ...) never gets promoted by a stray "fix".
+_HARD_DEV_STRONG = re.compile(r"\b(unreal(?:\s+engine)?|ue5|ue4|c\+\+|cpp|blender|bpy)\b", re.I)
+_HARD_DEV_DEBUG = re.compile(r"\b(debug(?:ging)?|traceback|stack\s+trace|crash(?:es)?|bug(?:s|fix)?|broken|fix(?:es|ing|ed)?)\b", re.I)
+_EASY_WRITING = re.compile(r"\b(article|blog|newsletter|marketing|campaign|social\s+media|seo|press\s+release|"
+                           r"copywriting|ad\s+copy|brochure|flyer|tagline|slogan|landing\s+page|funnel|draft|essay|outline)\b", re.I)
+
+
+def _hard_dev_hit(text: str) -> bool:
+    text = text or ""
+    if _HARD_DEV_STRONG.search(text):
+        return True
+    if _HARD_DEV_DEBUG.search(text):
+        return not _EASY_WRITING.search(text)
+    return False
 
 
 # ---- args / env -----------------------------------------------------------------------------------
@@ -264,10 +297,21 @@ def build_chat_args(job_type) -> list:
     return ["--max-turns", str(max_turns(job_type)), "--run-budget", str(run_budget_s(job_type))]
 
 
+def reasoning_for(job_type) -> str:
+    """Per-type reasoning effort: "max" for hard types, "normal" for easy ones. Raises on bad config."""
+    return str(get_type(job_type).get("reasoning") or "normal")
+
+
+def reasoning_args(brief_text: str) -> list:
+    """["--reasoning", "max"] when the brief classifies as a max type, else [] (normal, no flag)."""
+    jt = classify(brief_text)
+    return ["--reasoning", "max"] if reasoning_for(jt) == "max" else []
+
+
 if __name__ == "__main__":
     import sys
     if len(sys.argv) > 1:  # classify a brief file
         print(classify(Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")))
     else:
         for name in load_types()["types"]:
-            print(f"{name}: {build_args(name)} | chat: {build_chat_args(name)}")
+            print(f"{name}: {build_args(name)} | chat: {build_chat_args(name)} | reasoning: {reasoning_for(name)}")

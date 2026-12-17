@@ -1,0 +1,17 @@
+# verify-guard settings (hot-reloaded on save; no restart needed)
+enabled: true            # master switch; false = the plugin does nothing
+verify_gate: true        # one extra verify step before a "done" reply in a turn that changed something
+error_tripwire: true     # block success wording while a failed tool call in the turn is unresolved
+max_nudges_per_turn: 2   # hard cap of extra steps the guard can add to one turn
+apply_to_jobs: true      # also guard device-router headless jobs (HERMES_DEVICE_ROUTER_JOB)
+thinking: true           # thinking/reasoning on for hard asks
+thinking_effort: max     # reasoning_effort sent on hard asks (B5: max; never lowers a higher effort Hermes sent)
+thinking_model_regex: 'deepseek[-/]?v4\.1[-]flash(-1214)?$'   # 1214 only; -fast/-ultrafast/-uncensored never match
+lessons: true            # capture Boss corrections + load lessons at chat start
+lessons_file: ''         # empty = <HERMES root home>\LESSONS.md (C:\hermes\home\LESSONS.md)
+lessons_max_entries: 150 # older entries move to LESSONS.archive.md
+lessons_inject_recent: 8
+lessons_inject_relevant: 4
+lessons_inject_max_chars: 1400
+skills_autosave: true    # verified multi-step success -> built-in background skill review
+skills_min_tool_calls: 2

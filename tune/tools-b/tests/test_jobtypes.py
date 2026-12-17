@@ -98,6 +98,12 @@ S = {
     "kind_alias_docs": (brief("docs", "Release notes", "write it"), "writing"),
     "kind_explicit_default": (brief("default", "Misc", "commit the fix"), "default"),
     "kind_quoted": (brief('"review"', "Read-only review", "audit"), "review"),
+    "kw_unreal_cpp": (brief("", "Unreal C++ enemy AI fix", "fix the enemy AI in unreal engine 5 with c++ code"), "coding"),
+    "kw_ue5_cpp": (brief("", "UE5 boss fight", "add an unreal engine 5 ue5 c++ boss fight component"), "coding"),
+    "kw_blender": (brief("", "Blender dragon model", "model a dragon in blender with a bpy script"), "coding"),
+    "kw_debug": (brief("", "Debug the crash", "debug the traceback and fix the crash in the repository script"), "coding"),
+    "kw_fix_no_header": (brief("", "Fix the parser", "fix the broken parser"), "coding"),
+    "kw_marketing_brief": (brief("", "Spring marketing brief", "write a blog article and newsletter campaign copy for the launch; fix the funnel messaging and update the draft"), "writing"),
 }
 
 
@@ -229,6 +235,174 @@ class TestBuildArgs(unittest.TestCase):
                 jobtypes.load_types(str(bad))  # missing skills/mcp/budgets
 
 
+class TestReasoning(unittest.TestCase):
+    MAX = {"game-build", "game-polish", "coding", "review"}
+    NORMAL = {"game-design", "game-packaging", "writing", "research", "default"}
+
+    def test_reasoning_per_type(self):
+        self.assertEqual(set(jobtypes.load_types()["types"]), self.MAX | self.NORMAL)
+        for t in self.MAX:
+            with self.subTest(type=t):
+                self.assertEqual(jobtypes.reasoning_for(t), "max")
+                self.assertEqual(jobtypes.load_types()["types"][t]["reasoning"], "max")
+        for t in self.NORMAL:
+            with self.subTest(type=t):
+                self.assertEqual(jobtypes.reasoning_for(t), "normal")
+                self.assertEqual(jobtypes.load_types()["types"][t]["reasoning"], "normal")
+
+    def test_reasoning_args_per_type(self):
+        samples = {
+            "game-build": brief("game-build", "Build", "phaser game"),
+            "game-polish": brief("game-polish", "Polish", "polish pass"),
+            "coding": brief("coding", "Code", "commit"),
+            "review": brief("review", "Review", "audit"),
+            "game-design": brief("game-design", "Design", "design doc"),
+            "game-packaging": brief("game-packaging", "Pack", "upload kit"),
+            "writing": brief("writing", "Blog", "write an article"),
+            "research": brief("research", "Research", "cite your sources"),
+            "default": "zzzz qqqq 12345",
+        }
+        for t, text in samples.items():
+            with self.subTest(type=t):
+                self.assertEqual(jobtypes.classify(text), t)
+                self.assertEqual(jobtypes.reasoning_args(text), ["--reasoning", "max"] if t in self.MAX else [])
+
+    def test_hard_dev_keywords_max(self):
+        cases = {
+            "unreal": "title: Unreal C++ enemy AI\n\nfix enemy AI in unreal engine 5 with c++ code",
+            "ue5": "title: UE5 level script\n\nadd an unreal engine 5 ue5 c++ component and a script",
+            "blender": "title: Blender dragon model\n\nmodel a dragon in blender with a bpy script",
+            "debug": "title: Debug the crash\n\ndebug the traceback and fix the crash in the repo",
+            "bug": "title: Bug report triage\n\nreproduce the bug in the python script and fix it",
+            "fix": "title: Fix the parser\n\nfix the broken parser",
+        }
+        for name, text in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(jobtypes.classify(text), "coding")
+                self.assertEqual(jobtypes.reasoning_args(text), ["--reasoning", "max"])
+
+    def test_writing_marketing_stays_normal(self):
+        cases = [
+            brief("writing", "Blog post", "write an article"),
+            "title: Spring marketing brief\n\nwrite a blog article and newsletter campaign copy for the launch; fix the funnel messaging and update the draft",
+            "title: Ad copy refresh\n\nrewrite the landing page copy, fix the funnel and update the brochure draft",
+        ]
+        for text in cases:
+            with self.subTest(text=text[:40]):
+                self.assertEqual(jobtypes.classify(text), "writing")
+                self.assertEqual(jobtypes.reasoning_args(text), [])
+                self.assertEqual(jobtypes.reasoning_for("writing"), "normal")
+
+    def test_bad_reasoning_value_raises(self):
+        data = json.loads(Path(jobtypes._candidate_paths()[-1]).read_text(encoding="utf-8"))
+        data["types"]["coding"]["reasoning"] = "turbo"
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "job-types.json"
+            p.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaises(jobtypes.JobTypesError):
+                jobtypes.load_types(str(p))
+
+
+class TestVerifyGuardEffort(unittest.TestCase):
+    VG_PY = REPO_TUNE / "profile-plugins" / "verify-guard" / "__init__.py"
+
+    @classmethod
+    def setUpClass(cls):
+        if not cls.VG_PY.is_file():
+            raise unittest.SkipTest(f"{cls.VG_PY} missing")
+        spec = importlib.util.spec_from_file_location("verify_guard_b5_copy", str(cls.VG_PY))
+        cls.vg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.vg)
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.orig_home = os.environ.get("HERMES_HOME")
+        cls.orig_job = os.environ.get("HERMES_DEVICE_ROUTER_JOB")
+        cls.orig_dir = cls.vg.PLUGIN_DIR
+        os.environ["HERMES_HOME"] = cls.tmp.name
+        os.environ.pop("HERMES_DEVICE_ROUTER_JOB", None)
+        cls.vg.PLUGIN_DIR = Path(cls.tmp.name)
+        cls.vg._STATE.clear()
+        cls.write_settings("max")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.vg.PLUGIN_DIR = cls.orig_dir
+        for k, v in (("HERMES_HOME", cls.orig_home), ("HERMES_DEVICE_ROUTER_JOB", cls.orig_job)):
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        cls.tmp.cleanup()
+
+    @classmethod
+    def write_settings(cls, effort):
+        (Path(cls.tmp.name) / "settings.yaml").write_text(
+            f"enabled: true\nthinking: true\nthinking_effort: {effort}\nlessons: false\n", encoding="utf-8")
+        cls.vg._CFG["mtime"] = None  # hot-reload cache
+
+    def _req(self, effort):
+        return {"model": "deepseek-v4.1-flash-1214", "reasoning_effort": effort,
+                "messages": [{"role": "user", "content": "x" * 500}]}
+
+    def test_pick_effort_keeps_higher(self):
+        pe = self.vg._pick_effort
+        self.assertEqual(pe("max", "high"), "max")
+        self.assertEqual(pe("xhigh", "high"), "xhigh")
+        self.assertEqual(pe("ultra", "max"), "ultra")
+        self.assertEqual(pe("medium", "max"), "max")
+        self.assertEqual(pe("max", "max"), "max")
+        self.assertEqual(pe("medium", "max", job=True), "medium")
+        self.assertEqual(pe("max", "high", job=True), "max")
+        self.assertEqual(pe(None, "max", job=True), "max")
+        self.assertEqual(pe("medium", "max", job_effort="normal"), "medium")
+        self.assertEqual(pe(None, "max", job_effort="normal"), "medium")
+        self.assertEqual(pe("medium", "max", job_effort="max"), "max")
+        self.assertEqual(pe("ultra", "max", job_effort="max"), "ultra")
+        self.assertEqual(pe("max", "high", job_effort="max"), "max")
+
+    def test_job_prompt_effort(self):
+        head = "You are running a headless job dispatched by the NUC device-router.\n===== JOB BRIEF =====\n"
+        tail = "\n===== END JOB BRIEF =====\n"
+        hard = head + "title: X\nkind: coding\n\ncommit the repo\n" + tail
+        easy = head + "title: Y\nkind: writing\n\nwrite a blog article draft\n" + tail
+        self.assertEqual(self.vg._job_prompt_effort(hard), "max")
+        self.assertEqual(self.vg._job_prompt_effort(easy), "normal")
+        self.assertIsNone(self.vg._job_prompt_effort("normal chat with Boss"))
+
+    def test_middleware_job_brief_effort(self):
+        self.vg._STATE.clear()
+        self.write_settings("max")
+        st = self.vg._st("vg-t5")
+        st.update({"hard": True, "job_effort": "normal"})
+        res = self.vg.llm_request_middleware(request=self._req("medium"), session_id="vg-t5", api_call_count=1)
+        self.assertEqual(res["request"]["reasoning_effort"], "medium", "easy job brief stays normal (medium)")
+        st = self.vg._st("vg-t6")
+        st.update({"hard": True, "job_effort": "max"})
+        res = self.vg.llm_request_middleware(request=self._req("medium"), session_id="vg-t6", api_call_count=1)
+        self.assertEqual(res["request"]["reasoning_effort"], "max", "hard job brief gets max")
+
+    def test_middleware_keeps_hermes_max(self):
+        self.vg._STATE.clear()
+        self.write_settings("high")
+        res = self.vg.llm_request_middleware(request=self._req("max"), session_id="vg-t1", api_call_count=1)
+        self.assertIsNotNone(res)
+        self.assertEqual(res["request"]["reasoning_effort"], "max", "override must never lower max to high")
+        self.write_settings("max")
+        res = self.vg.llm_request_middleware(request=self._req("medium"), session_id="vg-t2", api_call_count=1)
+        self.assertEqual(res["request"]["reasoning_effort"], "max", "hard chat turn gets thinking_effort max")
+
+    def test_middleware_job_keeps_worker_effort(self):
+        self.vg._STATE.clear()
+        self.write_settings("max")
+        os.environ["HERMES_DEVICE_ROUTER_JOB"] = "b5-unit"
+        try:
+            res = self.vg.llm_request_middleware(request=self._req("medium"), session_id="vg-t3", api_call_count=1)
+            self.assertEqual(res["request"]["reasoning_effort"], "medium", "easy job must stay normal")
+            res = self.vg.llm_request_middleware(request=self._req("max"), session_id="vg-t4", api_call_count=1)
+            self.assertEqual(res["request"]["reasoning_effort"], "max", "hard job keeps max")
+        finally:
+            os.environ.pop("HERMES_DEVICE_ROUTER_JOB", None)
+
+
 class TestWorkerHook(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -348,6 +522,52 @@ class TestWorkerHook(unittest.TestCase):
                 os.environ["HERMES_JOB_TYPES"] = old
         # env path missing -> load_types falls through to the deployed/repo copy; must not crash
         self.assertIsInstance(args, list)
+
+    def test_b5_hook_reasoning_hard_and_easy(self):
+        hard = brief("coding", "BATCH X - coding", "edit repo, commit, unit tests pass")
+        self.assertEqual(self.worker._b5_reasoning_args(hard, "jobkey"), ["--reasoning", "max"])
+        easy = brief("writing", "Blog post", "write an article")
+        self.assertEqual(self.worker._b5_reasoning_args(easy, "jobkey2"), [])
+        logtxt = self.worker.LOG.read_text(encoding="utf-8")
+        self.assertIn("REASONING jobkey type=coding effort=max", logtxt)
+        self.assertIn("REASONING jobkey2 type=writing effort=default", logtxt)
+
+    def test_b5_build_hermes_cmd_reasoning(self):
+        cfg = {"hermes_cmd": ["hermes"], "job_profile": "hermes-tune"}
+        hard = self.worker.build_hermes_cmd(cfg, brief("coding", "BATCH X", "edit repo, commit"), Path("jobs") / "jobkey")
+        self.assertEqual(hard[-2:], ["--reasoning", "max"])
+        self.assertEqual(len([a for a in hard if a == "--reasoning"]), 1)
+        easy = self.worker.build_hermes_cmd(cfg, brief("writing", "Blog", "write an article"), Path("jobs") / "jobkey")
+        self.assertNotIn("--reasoning", easy)
+
+    def test_b5_hook_fallback_broken_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "broken-job-types.json"
+            bad.write_text("{ not json", encoding="utf-8")
+            old = os.environ.get("HERMES_JOB_TYPES")
+            os.environ["HERMES_JOB_TYPES"] = str(bad)
+            try:
+                self.assertEqual(self.worker._b5_reasoning_args(brief("coding", "x", "commit"), "jobkey"), [])
+                cmd = self.worker.build_hermes_cmd({"hermes_cmd": ["hermes"], "job_profile": "hermes-tune"},
+                                                   brief("coding", "x", "commit"), Path("jobs") / "jobkey")
+            finally:
+                if old is None:
+                    os.environ.pop("HERMES_JOB_TYPES", None)
+                else:
+                    os.environ["HERMES_JOB_TYPES"] = old
+        self.assertNotIn("--reasoning", cmd)
+        self.assertNotIn("-t", cmd)
+        self.assertNotIn("-s", cmd)
+        self.assertEqual(cmd[:4], ["hermes", "-p", "hermes-tune", "-z"])
+        self.assertIn("REASONING jobkey fallback to old cmd", self.worker.LOG.read_text(encoding="utf-8"))
+
+    def test_b5_retry_helpers(self):
+        cmd = ["hermes", "-p", "hermes-tune", "-z", "PROMPT", "-t", "file", "--reasoning", "max"]
+        self.assertEqual(self.worker._b5_strip_reasoning(cmd), cmd[:-2])
+        self.assertEqual(self.worker._b5_strip_reasoning(cmd[:-2]), cmd[:-2])
+        self.assertTrue(self.worker._b5_reasoning_rejected(cmd, "HTTP 400: invalid reasoning_effort value"))
+        self.assertFalse(self.worker._b5_reasoning_rejected(cmd, "HTTP 500: upstream timeout"))
+        self.assertFalse(self.worker._b5_reasoning_rejected(cmd[:-2], "HTTP 400 reasoning_effort"))
 
 
 if __name__ == "__main__":

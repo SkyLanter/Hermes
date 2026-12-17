@@ -607,6 +607,7 @@ def build_job_prompt(d, brief_text: str) -> str:
 # ---- end session titles 
 RUNNING: dict = {}
 ADOPTED: dict = {}  # jobs started by an earlier worker process that are still alive: key -> pid
+RUNNING_META: dict = {}  # [B5] key -> argv/cwd/env for the one reasoning fallback retry
 
 
 def _b4_jobtypes():
@@ -644,6 +645,75 @@ def _b4b_budget_line(brief_text: str, key: str = "") -> str:
         return ""
 
 
+# ---- [B5] per-job-type reasoning effort -----------------------------------------------------------------
+_B5_REASONING_REJECT = re.compile(r"reasoning_effort", re.I)
+
+
+def _b5_reasoning_args(brief_text: str, key: str = "") -> list:
+    """[B5] per-type reasoning args: ["--reasoning", "max"] for hard types, [] for normal (no flag).
+    Any error (broken/missing job-types.json etc.) -> [] so the worker keeps the old cmd (no reasoning)."""
+    try:
+        jobtypes = _b4_jobtypes()
+        jt = jobtypes.classify(brief_text)
+        args = list(jobtypes.reasoning_args(brief_text) or [])
+        effort = args[1] if len(args) >= 2 else "default"
+        log(f"REASONING {key} type={jt} effort={effort}")
+        return args
+    except Exception as e:
+        log(f"REASONING {key} fallback to old cmd: {type(e).__name__}: {e}")
+        return []
+
+
+def _b5_reasoning_rejected(cmd: list, err_text: str) -> bool:
+    """[B5] fallback: True only when the failing argv carried --reasoning and the error text names
+    reasoning_effort (e.g. an HTTP 400 from a provider that rejects the parameter)."""
+    try:
+        return "--reasoning" in list(cmd or []) and bool(_B5_REASONING_REJECT.search(err_text or ""))
+    except Exception:
+        return False
+
+
+def _b5_strip_reasoning(cmd: list) -> list:
+    """[B5] copy of argv with the --reasoning pair removed (the one safe retry)."""
+    out, i, cmd = [], 0, list(cmd or [])
+    while i < len(cmd):
+        if str(cmd[i]) == "--reasoning":
+            i += 2 if i + 1 < len(cmd) and not str(cmd[i + 1]).startswith("--") else 1
+            continue
+        out.append(cmd[i]); i += 1
+    return out
+
+
+def _b5_reasoning_fallback(key: str, s: dict) -> bool:
+    """[B5] retry the job once without --reasoning when the failed run's text names reasoning_effort."""
+    try:
+        meta = RUNNING_META.get(key)
+        if not meta:
+            return False
+        d = meta["d"]
+        text = ""
+        for name in ("err.log", "output.txt"):
+            try:
+                text += (d / name).read_text(encoding="utf-8", errors="replace")[-8000:]
+            except Exception:
+                pass
+        if not _b5_reasoning_rejected(meta.get("cmd") or [], text):
+            return False
+        cmd2 = _b5_strip_reasoning(meta["cmd"])
+        out = open(d / "output.txt", "ab"); err = open(d / "err.log", "ab")
+        p2 = subprocess.Popen(cmd2, cwd=meta["cwd"], env=meta["env"], stdout=out, stderr=err, stdin=subprocess.DEVNULL,
+                              creationflags=0x08000000 | 0x00000200)
+        out.close(); err.close()
+        RUNNING[key] = p2
+        RUNNING_META[key]["cmd"] = cmd2
+        s.update({"state": "running", "pid": p2.pid, "reasoning_retry": True})
+        save_json(STATE / f"{key}.json", s)
+        log(f"REASONING {key} provider rejected reasoning_effort -> retry once without --reasoning")
+        return True
+    except Exception:
+        return False
+
+
 def resolve_job_profile(cfg: dict) -> str:
     """F3-3: the Hermes profile every job runs in is chosen by config (worker.json "job_profile").
     Refuses a missing/empty profile and the default profile, so a job can never fall back to Retarded Hermes."""
@@ -663,6 +733,7 @@ def build_hermes_cmd(cfg: dict, brief_text: str, d) -> list:
     prof = resolve_job_profile(cfg)
     cmd = list(cfg["hermes_cmd"]) + ["-p", prof, "-z", build_job_prompt(d, brief_text), "--usage-file", str(Path(d) / "usage.json")]
     cmd += _b4_tooltrim_args(brief_text, getattr(d, "name", ""))  # [B4] per-job-type -t/-s trim; [] on any error
+    cmd += _b5_reasoning_args(brief_text, getattr(d, "name", ""))  # [B5] --reasoning max for hard types; [] on any error
     return cmd
 
 
@@ -691,6 +762,7 @@ def start_job(key: str, brief: Path, cfg: dict) -> None:
                                       "worker_pid": os.getpid(), "profile": profile})
     init_heartbeat(key)
     RUNNING[key] = p
+    RUNNING_META[key] = {"cmd": cmd, "cwd": str(d / "work"), "env": env, "d": d, "profile": profile}  # [B5] fallback retry
     schedule_job_title(key, env["HERMES_HOME"], time.time())
     log(f"START {key} pid={p.pid} ram={ram_pct()}% difficulty={'hard' if hard else 'easy'} profile={profile}")
 
@@ -772,9 +844,13 @@ def loop() -> None:
             rc = p.poll()
             if rc is not None:
                 s = load_json(STATE / f"{key}.json", {})
+                # [B5] safe fallback: provider rejected reasoning_effort -> retry ONCE without --reasoning
+                if rc != 0 and not s.get("reasoning_retry") and _b5_reasoning_fallback(key, s):
+                    continue
                 s.update({"state": "done" if rc == 0 else "failed", "exit": rc, "ended": time.time()})
                 save_json(STATE / f"{key}.json", s)
                 RUNNING.pop(key, None)
+                RUNNING_META.pop(key, None)
                 forget_heartbeat(key)
                 log(f"END {key} exit={rc}")
                 try:
