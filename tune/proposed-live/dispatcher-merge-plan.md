@@ -72,6 +72,13 @@ Files copied/kept:
 | `tune/test-dispatcher/config.json` | **do not copy** (test nuc-only config) | not copied |
 | tools/templates/skills | deployed separately to test locations only by deploy-test.ps1; not part of this live dispatcher merge | n/a |
 
+Source hashes of this R1-A package (SHA-256, verify with `Get-FileHash <path> -Algorithm SHA256` before the
+merge; the merge is only this exact dispatcher):
+- `C:\AI\shared\hermes-tuning\repo\tune\test-dispatcher\dispatcher.py` = `02cddca4ef10b44d5d61ded352c8f4f6799df65de30649be70c6b01fdb082ea9`
+- `tune\test-dispatcher\config.json` = `1accb375c19313836911e879606f1ffd52d2f6dde7dac416d9456a582ac63b42` (test config, NOT copied live)
+- `tune\proposed-live\build-live-dispatcher.ps1` = `ea068e693bb17a7e66eaa8e5d1e7a1f54d5d192067f99feb2630c4db4ef9d90c`
+- `tune\templates\examples\game-build-example.md` = `7483a5f862f4a0c0e7c61a3717f94cc929b103a8a74b6ba05782901c001bd73d`
+
 Templates warning: including a `kind: game-build`/`writing` example that says `review: no` is harmless after A2
 (every deliverable job runs the gate), but the live merge must also carry the A3 example fix
 (`tune/templates/examples/game-build-example.md` -> `difficulty: hard`, `review: yes`) through the templates deploy.
