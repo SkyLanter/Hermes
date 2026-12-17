@@ -203,11 +203,12 @@ def test_gate_blocked_paths():
 
 # ---------------------------------------------------------------- review flow / status.json ----------------------------------------------
 def test_review_gate_fix_loop_and_park():
-    saved = (D.SHARED, D.DROPPED, D.slack, D.notify_thread)
+    saved = (D.SHARED, D.DROPPED, D.slack, D.notify_thread, D.STATEF)
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
         D.SHARED = base
         D.DROPPED = base / "dropped"
+        D.STATEF = base / "dispatcher-state.json"  # never write the live-path state file from a test
         D.slack = lambda *a, **k: None
         try:
             # --- failing job: score 8.5 -> one fix loop append, queued
@@ -257,7 +258,7 @@ def test_review_gate_fix_loop_and_park():
             assert (jd2 / "gate.json").exists() and (jd2 / "review.md").exists()
             assert json.loads((jd2 / "gate.json").read_text(encoding="utf-8"))["pass"] is True
         finally:
-            D.SHARED, D.DROPPED, D.slack, D.notify_thread = saved
+            D.SHARED, D.DROPPED, D.slack, D.notify_thread, D.STATEF = saved
 
 
 def test_legacy_needs_review_not_relaunched():

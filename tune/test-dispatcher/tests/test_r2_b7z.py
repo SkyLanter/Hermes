@@ -24,6 +24,7 @@ sys.path.insert(0, str(DISP_DIR))
 import dispatcher as D  # noqa: E402
 import provider_spread as PS  # noqa: E402
 PS.VERIFICATION_FILE = Path(__file__).parent / "fixtures" / "offline-providers.json"
+PS.EVIDENCE_MAX_AGE_S = None  # offline fixtures carry epoch-1 stamps; age is tested in test_b7g_fixes
 import worker as W  # noqa: E402
 
 LOGS = []

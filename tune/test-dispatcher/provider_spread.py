@@ -74,6 +74,7 @@ B7z failover (mid-run limit/error on a pinned GOAT or OpenCode Go child):
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import logging
 import re
@@ -423,9 +424,26 @@ ENDPOINTS = {
     GOAT: "https://api.commandcode.ai/provider/v1",
 }
 VERIFICATION_FILE = Path(__file__).with_name("provider-verification.json")
+# Evidence older than this (seconds) no longer verifies a provider; re-verify the endpoint to re-admit it.
+# None disables the age check (offline fixtures only). Override: HERMES_PROVIDER_EVIDENCE_MAX_AGE_S or the
+# max_age_s argument (dispatcher config "provider_evidence_max_age_s").
+EVIDENCE_MAX_AGE_S = 24 * 3600
 
 
-def verified_providers(at):
+def evidence_max_age(override=None):
+    """Effective max age in seconds (None = unlimited). A malformed override fails closed to the 24h default."""
+    raw = override if override is not None else os.environ.get("HERMES_PROVIDER_EVIDENCE_MAX_AGE_S")
+    if raw is None:
+        return EVIDENCE_MAX_AGE_S
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return 24 * 3600
+    return v if v > 0 else 24 * 3600
+
+
+def verified_providers(at, max_age_s=None):
+    limit = evidence_max_age(max_age_s)
     try:
         data = json.loads(VERIFICATION_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -437,6 +455,7 @@ def verified_providers(at):
             continue
         stamp = row.get("verified_at")
         if (type(stamp) in (float, int) and 0 < stamp <= at
+                and (limit is None or at - stamp <= limit)
                 and row.get("endpoint") == ENDPOINTS[provider]
                 and row.get("method") in ("models-list", "pinned-call")
                 and row.get("cli_provider") == pin["cli_provider"]
@@ -446,7 +465,7 @@ def verified_providers(at):
     return verified
 
 
-def choose(subjobs, health=None, now=None, *, openkodo_capacity=None, avoid=None):
+def choose(subjobs, health=None, now=None, *, openkodo_capacity=None, avoid=None, evidence_max_age_s=None):
     """Assign each concurrently-running sub-job a provider. Deterministic, logged, pure.
 
     avoid: optional provider ids treated as unavailable for this call only (B7z failover uses
@@ -491,7 +510,7 @@ def choose(subjobs, health=None, now=None, *, openkodo_capacity=None, avoid=None
         logger.info(result["line"])
         return result
 
-    verified = verified_providers(at)
+    verified = verified_providers(at, evidence_max_age_s)
     result["unverified"] = [p for p in PROVIDERS if p not in verified]
     for provider in result["unverified"]:
         logger.warning("OWNER QUESTION: verify %s endpoint resolves to %s before assignment", provider, MODEL)

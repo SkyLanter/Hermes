@@ -44,6 +44,7 @@ if os.name != "nt":
     W.ram_pct = lambda: 40.0  # worker.report() reads RAM through a Windows API
 import provider_spread as PS
 PS.VERIFICATION_FILE = Path(__file__).parent / "fixtures" / "offline-providers.json"
+PS.EVIDENCE_MAX_AGE_S = None  # offline fixtures carry epoch-1 stamps; age is tested in test_b7g_fixes
 TMPROOT = Path(tempfile.mkdtemp(prefix="b7ytest-"))
 GLOBALS = ("SHARED", "QUEUE", "DROPPED", "PAUSED", "JOBS_LOCAL", "BASE", "CFGF", "STATEF", "LOG")
 WGLOBALS = ("SHARED", "JOBS", "BASE", "INBOX", "STATE", "CFG", "LOG")
@@ -870,8 +871,22 @@ def test_launch_adds_shared_paths_to_briefs_and_child_sidecar():
         assert (D.SHARED / ka / "brief.md").read_text(encoding="utf-8").count(SIO.MARK_OUT) == 1
         # child b depends on a: its brief carries BOTH the shared output dir and the absolute input path of a
         env.d.jobs[kb]["state"] = "queued"
+        # B7g: a dependency that was never accepted (no receipt) holds the dependent
+        assert not D.D.launch(env.d, env.c, env.d.jobs[kb], "nuc")
+        assert "no accepted output receipt" in env.d.jobs[kb]["hold_reason"], env.d.jobs[kb].get("hold_reason")
+
+        def accept(k, rel):
+            out = D.SHARED / pid / "children" / k / "out"
+            (out / "src").mkdir(parents=True, exist_ok=True)
+            (out / rel).write_text("x\n", encoding="utf-8")
+            oi = {"receipt": dict(SIO.receipt_of(out), key=env.d.jobs[k]["key"] or k + "__k")}
+            SIO.preserve_accepted(D.SHARED, env.d.jobs[k], oi, D.accepted_vault())
+            env.d.jobs[k]["swarm_outputs"] = oi
+        accept(ka, "src/a.py")
         assert D.D.launch(env.d, env.c, env.d.jobs[kb], "nuc")
         keyb = env.d.jobs[kb]["key"]
+        sb = json.loads((D.BASE / "inbox" / (keyb + ".swarm.json")).read_text(encoding="utf-8"))
+        assert [x["child_id"] for x in sb["inputs"]] == [ka] and sb["inputs"][0]["dir"] == str(out_a), sb
         tb = (D.BASE / "inbox" / (keyb + ".md")).read_text(encoding="utf-8")
         assert SIO.MARK_OUT in tb and SIO.MARK_IN in tb, tb[-800:]
         assert str(out_a / "src" / "a.py") in tb and ka in tb and "(a)" in tb, tb[-800:]
@@ -880,10 +895,7 @@ def test_launch_adds_shared_paths_to_briefs_and_child_sidecar():
         env.d.jobs[ka].update({"state": "running", "device": "nuc"})
         env.d.jobs[kb].update({"state": "running", "device": "nuc"})
         for k in (ka, kb):
-            out = D.SHARED / pid / "children" / k / "out"
-            rel = "src/a.py" if k == ka else "src/b.py"
-            (out / "src").mkdir(parents=True, exist_ok=True)
-            (out / rel).write_text("x\n", encoding="utf-8")
+            accept(k, "src/a.py" if k == ka else "src/b.py")
             env.d.jobs[k].update({"state": "needs-review"})
             pass_gate(env.d, env.c, k)
         S.tick(env.d, env.c, D)
@@ -894,7 +906,9 @@ def test_launch_adds_shared_paths_to_briefs_and_child_sidecar():
         tr = (D.BASE / "inbox" / (keyr + ".md")).read_text(encoding="utf-8")
         assert SIO.MARK_RE_IN in tr, tr[-900:]
         assert str(out_a / "src" / "a.py") in tr and str(D.SHARED / pid / "children" / kb / "out" / "src" / "b.py") in tr
-        assert not (D.BASE / "inbox" / (keyr + ".swarm.json")).exists(), "reassemble is not a subjob: no sidecar"
+        sr = json.loads((D.BASE / "inbox" / (keyr + ".swarm.json")).read_text(encoding="utf-8"))
+        assert "out_dir" not in sr and "outputs" not in sr, "reassemble sidecar carries inputs only"
+        assert sorted(x["child_id"] for x in sr["inputs"]) == sorted([ka, kb]), sr
     finally:
         env.close()
 

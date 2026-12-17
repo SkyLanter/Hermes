@@ -217,6 +217,27 @@ def _inventory(root):
             for f in root.rglob("*") if f.is_file()}
 
 
+def verify_swarm_inputs(meta):
+    """[B7g] Child ids whose input folder does not hash to the accepted receipt in the sidecar ([] = all good)."""
+    bad = []
+    for item in (meta.get("inputs") or []) if isinstance(meta, dict) else []:
+        rec = item.get("receipt") if isinstance(item, dict) else None
+        name = str((item or {}).get("child_id") or (item or {}).get("dir")) if isinstance(item, dict) else "?"
+        try:
+            root = Path(str(item["dir"]))
+            files = _inventory(root) if root.is_dir() else None
+        except Exception:
+            files = None
+        if files is None or not isinstance(rec, dict):
+            bad.append(name)
+            continue
+        encoded = json.dumps(files, sort_keys=True, separators=(",", ":")).encode("ascii")
+        if (len(files), sum(v[0] for v in files.values()), hashlib.sha256(encoded).hexdigest()) != (
+                rec.get("count"), rec.get("bytes"), rec.get("sha256")):
+            bad.append(name)
+    return bad
+
+
 def collect_swarm_outputs(d: Path, meta=None):
     """[B7y] Collect a finished swarm child's declared outputs from its job folder (work/ or root) into the absolute
     output folder from swarm_child.json (<SHARED>/<parent>/children/<child job id>/out/). On a laptop that folder is on
@@ -1172,8 +1193,9 @@ def start_job(key: str, brief: Path, cfg: dict) -> bool:
     if src_sc.is_file():
         try:
             _meta = json.loads(src_sc.read_text(encoding="utf-8-sig"))
-            if not isinstance(_meta, dict) or not str(_meta.get("out_dir") or "").strip():
-                raise ValueError("swarm_child sidecar needs an out_dir")
+            if not isinstance(_meta, dict) or not (str(_meta.get("out_dir") or "").strip()
+                                                   or isinstance(_meta.get("inputs"), list)):
+                raise ValueError("swarm_child sidecar needs an out_dir or inputs")
         except ValueError:
             raise
         except Exception as e:
@@ -1183,6 +1205,11 @@ def start_job(key: str, brief: Path, cfg: dict) -> bool:
         if dst_sc.exists():
             dst_sc.unlink()
         shutil.move(str(src_sc), str(dst_sc))
+    # [B7g] accepted swarm inputs are re-verified on THIS disk right before the job may read them: a delayed sync
+    # that restored an older attempt's file (or added an obsolete one) fails the attempt instead of feeding it.
+    _inputs_bad = verify_swarm_inputs(load_json(d / SWARM_CHILD_META, None))
+    if _inputs_bad:
+        raise IOError("swarm inputs do not match their accepted outputs: " + ", ".join(_inputs_bad))
     try:
         brief_text = brief.read_text(encoding="utf-8", errors="replace")
     except Exception:

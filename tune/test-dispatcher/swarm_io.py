@@ -101,21 +101,30 @@ def out_exists(p):
     return False
 
 
+SKIP_DIRS = (".git", "node_modules")
+
+
 def _copy_out(src, dst):
     src, dst = Path(src), Path(dst)
     if src.is_dir():
-        shutil.copytree(src, dst, dirs_exist_ok=True)
+        shutil.copytree(src, dst, dirs_exist_ok=True, ignore=shutil.ignore_patterns(*SKIP_DIRS))
     else:
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
 
 
-def child_meta(j, shared):
-    """Sidecar pushed next to a child's brief (worker moves it to <job>/swarm_child.json)."""
-    outs = list(j.get("outputs") or [])
-    return {"schema": META_SCHEMA, "parent_id": str(j.get("swarm_parent") or ""), "child_id": str(j.get("id") or ""),
-            "subjob": str(j.get("swarm_sub") or ""), "outputs": outs,
-            "out_dir": str(child_out_dir(shared, j.get("swarm_parent"), j.get("id")))}
+def child_meta(j, shared, inputs=None):
+    """Sidecar pushed next to a swarm job's brief (worker moves it to <job>/swarm_child.json).
+
+    Sub-jobs carry their out_dir + declared outputs; every swarm job carries "inputs": the accepted receipt of each
+    input folder, which the worker re-verifies on its own disk immediately before starting the job. A reassemble
+    job has inputs only (no out_dir)."""
+    meta = {"schema": META_SCHEMA, "parent_id": str(j.get("swarm_parent") or ""), "child_id": str(j.get("id") or ""),
+            "subjob": str(j.get("swarm_sub") or ""), "inputs": list(inputs or [])}
+    if j.get("swarm_role") != "reassemble":
+        meta["outputs"] = list(j.get("outputs") or [])
+        meta["out_dir"] = str(child_out_dir(shared, j.get("swarm_parent"), j.get("id")))
+    return meta
 
 
 def _abs_lines(out_dir, outputs):
@@ -247,14 +256,29 @@ def pull_plan(dst, dev, tr, expected, timeout):
 
 def inventory(root):
     return {f.relative_to(root).as_posix(): fingerprint(f)
-            for f in root.rglob("*") if f.is_file()}
+            for f in Path(root).rglob("*") if f.is_file()}
+
+
+def receipt_of(root):
+    """{count, bytes, sha256} of a tree: the same summary the worker reports as output_receipt. Raises OSError when
+    a member cannot be read (callers fail closed)."""
+    files = inventory(root)
+    encoded = json.dumps(files, sort_keys=True, separators=(",", ":")).encode("ascii")
+    return {"count": len(files), "bytes": sum(v[0] for v in files.values()),
+            "sha256": hashlib.sha256(encoded).hexdigest()}
+
+
+def same_tree(a, b):
+    return (isinstance(a, dict) and isinstance(b, dict)
+            and all(a.get(k) == b.get(k) for k in ("count", "bytes", "sha256")))
 
 
 def verified(root, receipt):
-    files = inventory(root)
-    encoded = json.dumps(files, sort_keys=True, separators=(",", ":")).encode("ascii")
-    return (len(files) == receipt.get("count") and sum(v[0] for v in files.values()) == receipt.get("bytes")
-            and hashlib.sha256(encoded).hexdigest() == receipt.get("sha256"))
+    """True when root holds exactly the attested tree. A member that disappears or cannot be opened while it is being
+    hashed raises OSError (callers handle it at the collection / launch boundary)."""
+    if not Path(root).is_dir():
+        return False
+    return same_tree(receipt_of(root), receipt)
 
 
 def pull_child_outputs(shared, j, dev, tr, manifest, timeout, retries=1, log=lambda m: None, receipt=None):
@@ -307,9 +331,10 @@ def collect_child_outputs(shared, jobs_local, j, receipt=None):
     """Accept a verified worker delivery or stage from the keyed local attempt."""
     od = child_out_dir(shared, j.get("swarm_parent"), j["id"])
     outs = j.get("outputs") or []
-    found, copied = [], []
+    found, copied, accepted = [], [], None
     if receipt and j.get("key") and receipt.get("key") == j["key"] and verified(od, receipt):
         found = [o for o in outs if out_rel(o) and out_exists(od / out_rel(o))]
+        accepted = {k: receipt[k] for k in ("count", "bytes", "sha256")}
     elif jobs_local and j.get("key") and receipt is None:
         base = Path(jobs_local) / j["key"]
         od.parent.mkdir(parents=True, exist_ok=True)
@@ -327,16 +352,90 @@ def collect_child_outputs(shared, jobs_local, j, receipt=None):
                         if src.is_file():
                             ok = fingerprint(src) == fingerprint(dst)
                         else:
-                            ok = inventory(dst) == inventory(src)
+                            ok = inventory(dst) == {k: v for k, v in inventory(src).items()
+                                                    if not set(SKIP_DIRS).intersection(k.split("/"))}
                         if not ok:
                             raise IOError("attempt output copy mismatch")
                         found.append(o)
                         copied.append(o)
                         break
+            accepted = receipt_of(stage)
             _rm(od)
             os.replace(stage, od)
-    return {"out_dir": str(od), "outputs": outs, "found": found,
-            "missing": [o for o in outs if o not in found], "copied": copied}
+    res = {"out_dir": str(od), "outputs": outs, "found": found,
+           "missing": [o for o in outs if o not in found], "copied": copied}
+    if accepted is not None:
+        res["receipt"] = dict(accepted, key=j.get("key"))
+    return res
+
+
+# ---- accepted-output integrity (B7g) -------------------------------------------------------------------------------
+# The shared out folder is mutable and Syncthing-mirrored: a delayed sync can restore an earlier attempt's file or add
+# an obsolete member AFTER the dispatcher accepted the child. So on acceptance the dispatcher (1) persists the accepted
+# receipt in j["swarm_outputs"]["receipt"] and (2) keeps a private snapshot keyed by the accepted attempt
+# (<vault>/<child id>/<attempt key>/out, a path no earlier attempt ever wrote). Before any dependent / reassemble job
+# is launched, verify_inputs() re-hashes each input folder against its accepted receipt and restores it from the
+# snapshot when it drifted; the receipts also travel in the job's sidecar so the worker re-verifies them on its own
+# disk (after the push to a laptop) immediately before the job starts.
+def _vault_path(vault, cid, key):
+    def clean(x):
+        return re.sub(r"[^A-Za-z0-9._-]", "_", str(x))
+    return Path(vault) / clean(cid) / clean(key) / OUT
+
+
+def _install(src, dst, receipt):
+    """Copy src to dst through a sibling staging folder; dst is replaced only by a verified copy."""
+    dst = Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
+        stage = Path(tmp) / dst.name
+        shutil.copytree(src, stage)
+        if not verified(stage, receipt):
+            raise IOError(f"copy of {src} does not match the accepted receipt")
+        _rm(dst)
+        os.replace(stage, dst)
+
+
+def preserve_accepted(shared, j, oinfo, vault):
+    """Snapshot an accepted child's out folder into the vault (verified against the accepted receipt). Raises OSError
+    on any failure; the caller must not accept the child without its snapshot."""
+    rec = oinfo.get("receipt")
+    if not rec:
+        raise IOError("accepted outputs have no receipt")
+    od = child_out_dir(shared, j.get("swarm_parent"), j["id"])
+    snap = _vault_path(vault, j["id"], rec.get("key") or j.get("key"))
+    _install(od, snap, rec)
+    oinfo["snapshot"] = str(snap)
+    return str(snap)
+
+
+def verify_inputs(shared, jobs, j, vault=None, log=lambda m: None):
+    """Re-verify every input folder of a swarm job against its accepted receipt right before launch.
+
+    Returns (ok, why, inputs) where inputs = [{"child_id", "dir", "receipt"}] for the worker sidecar. A folder that
+    drifted is restored from its accepted snapshot when a vault is given; otherwise (or when the snapshot is also
+    bad) the launch fails closed. Never raises: OSError while hashing/restoring -> (False, why, [])."""
+    out = []
+    try:
+        for cid in input_ids(jobs, j):
+            cj = jobs.get(cid) or {}
+            rec = (cj.get("swarm_outputs") or {}).get("receipt")
+            if cid == j.get("id") and not rec:
+                continue  # a sub-job's own folder before any accepted attempt: nothing to protect yet
+            if not rec:
+                return False, f"input {cid} has no accepted output receipt", []
+            od = child_out_dir(shared, j.get("swarm_parent"), cid)
+            if not verified(od, rec):
+                snap = (cj.get("swarm_outputs") or {}).get("snapshot")
+                if not vault or not snap or not verified(Path(snap), rec):
+                    return False, f"input {cid} at {od} no longer matches its accepted outputs", []
+                _install(snap, od, rec)
+                log(f"SWARM-INPUT-RESTORED {j.get('id')}: {cid} drifted after acceptance; restored from {snap}")
+            out.append({"child_id": cid, "dir": str(od),
+                        "receipt": {k: rec[k] for k in ("count", "bytes", "sha256")}})
+    except OSError as exc:
+        return False, f"input verification failed: {exc}", []
+    return True, "", out
 
 
 def has_shared_plan(shared, job_id):

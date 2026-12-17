@@ -99,6 +99,13 @@ QUEUE = SHARED / "queue"
 DROPPED = SHARED / "dropped"
 PAUSED = SHARED / "PAUSED"
 JOBS_LOCAL = Path(r"C:\AI\shared\jobs-tune\jobs-local")
+
+
+def accepted_vault():
+    """B7g: snapshots of accepted swarm child outputs, one folder per accepted attempt key (never rewritten)."""
+    return SHARED / "_swarm-accepted"
+
+
 HERMES_HOME = Path(r"C:\hermes\home")
 CFGF = BASE / "config.json"
 STATEF = BASE / "dispatcher-state.json"
@@ -180,6 +187,8 @@ DEFAULT_CFG = {
     # B7d provider pinning: each swarm sub-job is pinned to a provider via provider_spread.choose()
     # (--provider/-m flags in its worker argv). False = no pin files, children fall back to the router.
     "provider_pin_enabled": True,
+    # Optional "provider_evidence_max_age_s": provider revision evidence older than this is ignored (default 24h,
+    # see provider_spread.EVIDENCE_MAX_AGE_S / HERMES_PROVIDER_EVIDENCE_MAX_AGE_S).
 }
 
 # ---- Batch C1 routing vocabulary ---------------------------------------------------------------------------
@@ -927,10 +936,19 @@ def kill_pid(dev, pid):
         rc, _, err = run(["taskkill", "/T", "/F", "/PID", str(pid)], 30)
     else:
         rc, _, err = run(SSH + [dev.get("ssh", ""), f"taskkill /T /F /PID {pid}"], 30)
-    if rc != 0 and "not found" not in (err or "").lower():
-        log(f"KILL-FAIL pid={pid} dev={dev.get('ssh', 'nuc')} rc={rc} {err.strip()[:120]}")
+    if rc != 0 and not pid_absent(pid, err):
+        log(f"KILL-FAIL pid={pid} dev={dev.get('ssh', 'nuc')} rc={rc} {(err or '').strip()[:120]}")
         return False
     return True
+
+
+def pid_absent(pid, err):
+    """True only for taskkill's definitive answer that THIS pid does not exist ('ERROR: The process "<pid>" not
+    found.'). Any other failure - a missing taskkill/ssh/powershell ('command not found', 'is not recognized'), a
+    host lookup error, access denied, a timeout - is ambiguous: the process may still be alive, so callers keep the
+    cancellation intent and the job's reservations and retry later."""
+    text = " ".join(str(err or "").split())
+    return bool(re.search(r'(?i)\berror: the process "?%d"? not found\.?' % int(pid), text))
 
 
 def slug_tokens(s):
@@ -2613,7 +2631,8 @@ class D:
         try:
             av = j.get("provider_avoid") or {}  # B7z: provider that just failed this sub-job, until a time
             res = ps.choose(entries, health=h, now=now,
-                            avoid=[av["provider"]] if float(av.get("until") or 0) > now else None)
+                            avoid=[av["provider"]] if float(av.get("until") or 0) > now else None,
+                            evidence_max_age_s=(c or {}).get("provider_evidence_max_age_s"))
         except Exception as e:
             log(f"PROVIDER-SPREAD-ERR {j.get('id')}: {e!r}")
             return None, {"hold": True, "reason": f"provider spread error: {e}",
@@ -2748,6 +2767,12 @@ class D:
             # B7y: explicit absolute shared output/input paths in the brief + the child's output sidecar for the worker.
             try:
                 si = swarm_io_mod()
+                # B7g: accepted inputs are re-verified (and restored from the accepted snapshot when a delayed sync
+                # changed them) before anything is consumed; the receipts also go to the worker in the sidecar.
+                ok_in, why_in, inputs = si.verify_inputs(SHARED, self.jobs, j, vault=accepted_vault(), log=log)
+                if not ok_in:
+                    self.hold_inputs(j, why_in)
+                    return False
                 si.ensure_brief_paths(SHARED, self.jobs, j)
                 if not dev.get("local"):
                     # Every device has its own disk: copy the inputs to the device the router chose.
@@ -2762,10 +2787,15 @@ class D:
                         log(f"SWARM-INPUT-PUSH-FAIL {j['id']} -> {name}: {why_in} - not started")
                         self.reports.pop(name, None)
                         return False
+                    # The pushed copy must be the accepted tree: no drift (and no restore) while it was uploaded.
+                    ok_in, why_in, inputs = si.verify_inputs(SHARED, self.jobs, j, vault=None, log=log)
+                    if not ok_in:
+                        self.hold_inputs(j, why_in)
+                        return False
                 # Input transfer can take minutes. Recheck before staging sidecars or the brief.
                 if scar_guard(c, name) and scar_busy(c, dev, self.reports.get(name)) is not False:
                     return False
-                if j.get("swarm_role") == "subjob" and not push_swarm_child(name, dev, new_key, si.child_meta(j, SHARED)):
+                if not push_swarm_child(name, dev, new_key, si.child_meta(j, SHARED, inputs)):
                     self.reports.pop(name, None)
                     return False
             except Exception as e:
@@ -2790,6 +2820,15 @@ class D:
             self.reports.pop(name, None)
             return False
         return self.commit_launch(c, j, name, new_key, route_res, pin)
+
+    def hold_inputs(self, j, why):
+        """B7g: a swarm job whose accepted inputs cannot be verified stays queued (fail closed, retried next tick)."""
+        why = "swarm input hold: " + str(why)
+        if j.get("hold_reason") != why:
+            j["hold_reason"] = why
+            j["hold_class"] = "inputs"
+            log(f"SWARM-INPUT-HOLD {j['id']}: {why} - not started")
+            self.jstatus(j)
 
     def cancel_publication(self, j, reason):
         j.pop("publication", None)
@@ -3083,10 +3122,13 @@ class D:
                 if not dev.get("local"):
                     if scar_guard(c, name) and scar_busy(c, dev, rep) is not False:
                         continue
-                    pr = si.pull_child_outputs(SHARED, j, dev, RealTransport(), _local_manifest,
-                                               lambda n: transfer_timeout(n, c),
-                                               retries=int(c.get("transfer_retries", TRANSFER_RETRIES)), log=log,
-                                               receipt=js.get("output_receipt"))
+                    try:
+                        pr = si.pull_child_outputs(SHARED, j, dev, RealTransport(), _local_manifest,
+                                                   lambda n: transfer_timeout(n, c),
+                                                   retries=int(c.get("transfer_retries", TRANSFER_RETRIES)), log=log,
+                                                   receipt=js.get("output_receipt"))
+                    except Exception as exc:
+                        pr = {"ok": False, "why": f"transfer error {exc!r}"}
                     if not pr["ok"]:
                         why = f"result delivery incomplete: swarm outputs from {name}: {pr['why']}"
                         log(f"DELIVERY-INCOMPLETE {j['id']} on {name} key={j['key']} ({why}) - requeue class=infra")
@@ -3094,10 +3136,35 @@ class D:
                                              "key": j["key"], "incomplete": ["swarm outputs"]})
                         self.requeue(c, j, why, cls="infra")
                         continue
-                oinfo = si.collect_child_outputs(SHARED, JOBS_LOCAL if dev.get("local") else None, j,
-                                                 js.get("output_receipt"))
-                # An output the worker could not deliver from this attempt never passes on an older attempt's copy.
-                oinfo["missing"] += [o for o in (js.get("swarm_outputs_missing") or []) if o not in oinfo["missing"]]
+                # B7g: hashing / copying / promotion / snapshotting can hit a vanished or locked file (Syncthing,
+                # antivirus, a Windows sharing violation). That fails closed for THIS child only: it is not accepted,
+                # the loop keeps going for every other job, and the collection is retried on the next tick; after
+                # transfer_retries+1 failed ticks the child is requeued as an infrastructure retry.
+                try:
+                    oinfo = si.collect_child_outputs(SHARED, JOBS_LOCAL if dev.get("local") else None, j,
+                                                     js.get("output_receipt"))
+                    # An output the worker could not deliver from this attempt never passes on an older attempt's copy.
+                    oinfo["missing"] += [o for o in (js.get("swarm_outputs_missing") or [])
+                                         if o not in oinfo["missing"]]
+                    if oinfo.get("missing"):
+                        oinfo.pop("receipt", None)  # only an accepted attempt's tree is ever protected / consumed
+                    else:
+                        si.preserve_accepted(SHARED, j, oinfo, accepted_vault())
+                except Exception as exc:
+                    n = int(j.get("collect_errors") or 0) + 1
+                    limit = int(c.get("transfer_retries", TRANSFER_RETRIES)) + 1
+                    why = f"swarm output verification failed on {name}: {exc!r}"
+                    if n <= limit:
+                        j["collect_errors"] = n
+                        log(f"SWARM-COLLECT-HOLD {j['id']} key={j['key']} ({why}) - retry {n}/{limit} next tick")
+                        continue
+                    j.pop("collect_errors", None)
+                    log(f"SWARM-COLLECT-FAIL {j['id']} key={j['key']} ({why}) - requeue class=infra")
+                    j["history"].append({"t": time.time(), "event": "delivery-incomplete", "device": name,
+                                         "key": j["key"], "incomplete": ["swarm outputs"], "why": why})
+                    self.requeue(c, j, "result delivery incomplete: " + why, cls="infra")
+                    continue
+                j.pop("collect_errors", None)
                 j["swarm_outputs"] = oinfo
                 if oinfo.get("missing"):
                     why = ("declared outputs missing in shared folder " + oinfo["out_dir"] + ": "
