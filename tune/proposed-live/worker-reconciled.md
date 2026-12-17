@@ -5,7 +5,7 @@ Status: PROPOSED (test copy only). Nothing merged or deployed to the live router
 ## Single source
 
 - Source of truth (since REWORK1 B7 merge + B7d pin block): `C:\AI\shared\hermes-tuning\repo-B7\tune\test-dispatcher\worker.py`
-  (branch `tune-B7`, commit `d7ecf40`), sha256 `d08d483ffe99adbcd3f74b5b0389580a3b2130d57f801827085afc6b4cd8cbbe`.
+  (branch `tune-B7`, commit `ae99cf5`), sha256 `7e812ad22e9a196a6077ed0822fa871801b182d121ee725e88e0f5c0a18d4456`.
   It carries the B4/B4b/B5 hooks, C3 `resolve_job_profile`, C5 allowlist, B2 tools path and the [B7d]
   `PROVIDER_PINS` / `validate_provider_pin` / `read_provider_pin` block.
 - In `repo` (branch `tune`) it exists ONLY as `tune\proposed-live\worker-reconciled.py`. Since [B7d2]
@@ -68,6 +68,6 @@ at 08:14:24 and executed by the real `hermes` CLI in profile `hermes-tune`:
   gone with tasklist; the running TEST worker pid 18592 and dispatcher pid 9948 were never touched).
 
 [B7d2] sync: `git -C C:/AI/shared/hermes-tuning/repo show c929ceb:tune/proposed-live/worker-reconciled.py`
-holds a 5-line [B7d2] header (source repo-B7 tune-B7 `d7ecf40`, body sha256
-`d08d483ffe99adbcd3f74b5b0389580a3b2130d57f801827085afc6b4cd8cbbe`) + the exact repo-B7
+holds a 5-line [B7d2] header (source repo-B7 tune-B7 `ae99cf5`, body sha256
+`7e812ad22e9a196a6077ed0822fa871801b182d121ee725e88e0f5c0a18d4456`) + the exact repo-B7
 `tune\test-dispatcher\worker.py` body; `tail -n +6` of that file has that same sha256.
