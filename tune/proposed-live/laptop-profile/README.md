@@ -172,8 +172,9 @@ read-only.
 `manifest.json` (`schema: hermes-laptop-slave/1`, paths, `worker_json_sha256_before`, `created_profile`,
 `worker_json_changed`, `env_link_mode`, `env_link_target`, `env_copied: false`). No `.env`/credential file is
 copied into a backup, the clone links `HARD\.env` from the same machine instead of copying it, and the script
-never prints file contents. The manifest is updated to `created_profile: true` and the link mode right after the
-link is made (before the other copies) so `-Rollback` can clean up even a partially copied profile.
+never prints file contents. The manifest is set to `created_profile: true` before the profile dir exists, a
+marker is written as soon as the dir exists (link mode `pending`), and both are updated with the real link mode
+right after the link is made (before the other copies) so `-Rollback` can clean up even a crash/partial state.
 
 ## Rollback
 

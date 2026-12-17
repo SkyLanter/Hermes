@@ -387,8 +387,28 @@ if ($srcEnvExists -and -not $srcEnvStable) {
 }
 
 $bk = New-Backup $stamp
+$bk.manifest.created_profile = $true
+Write-JsonNoBom (Join-Path $bk.dir 'manifest.json') $bk.manifest
 $dstExistedBefore = $exists
 New-Item -ItemType Directory -Path $dst -Force | Out-Null
+# Write a marker as soon as the profile dir exists so even a crash before/at link creation is rollback-able.
+$marker = [ordered]@{
+    schema = 'hermes-laptop-slave-profile/2'
+    created_by = 'tune/proposed-live/laptop-profile/setup-laptop-slave-profile.ps1'
+    source_profile = $SourceProfile
+    target_profile = $TargetProfile
+    backup = $bk.dir
+    stamp = $stamp
+    env_link = [ordered]@{
+        name = $envName
+        mode = 'pending'
+        target = ''
+        copied = $false
+    }
+}
+if (-not (Test-Path -LiteralPath (Join-Path $dst $markerName))) {
+    Write-JsonNoBom (Join-Path $dst $markerName) $marker
+}
 if ($preLinkState.ok -and $preLinkState.dst_exists) {
     $envKind = $preLinkState.kind
 } else {
@@ -409,21 +429,8 @@ $bk.manifest.env_link_mode = $envState.kind
 $bk.manifest.env_link_target = $(if ($envState.src_exists) { $srcEnvPath } else { '' })
 $bk.manifest.env_copied = $false
 Write-JsonNoBom (Join-Path $bk.dir 'manifest.json') $bk.manifest
-# Marker goes down BEFORE the remaining copies so a failed/partial copy can always be rolled back.
-$marker = [ordered]@{
-    schema = 'hermes-laptop-slave-profile/2'
-    created_by = 'tune/proposed-live/laptop-profile/setup-laptop-slave-profile.ps1'
-    source_profile = $SourceProfile
-    target_profile = $TargetProfile
-    backup = $bk.dir
-    stamp = $stamp
-    env_link = [ordered]@{
-        name = $envName
-        mode = $envState.kind
-        target = $(if ($envState.src_exists) { $srcEnvPath } else { '' })
-        copied = $false
-    }
-}
+$marker.env_link.mode = $envState.kind
+$marker.env_link.target = $(if ($envState.src_exists) { $srcEnvPath } else { '' })
 Write-JsonNoBom (Join-Path $dst $markerName) $marker
 
 $copiedFiles = 0
