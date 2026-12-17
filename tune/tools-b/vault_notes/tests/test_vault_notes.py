@@ -609,6 +609,146 @@ class VaultNoteTests(unittest.TestCase):
         self.assertEqual(r3.returncode, 0, r3.stderr)
         self.assertIn("nothing to round up", r3.stdout)
 
+    # 14 --------------------------------------------------------------
+    def test_b6b_short_assigned_secrets_quoted_and_bearer(self):
+        defect_body = ("token sk-FAKEFAKEFAKEFAKEFAKE1234 and password=hunter2fake "
+                       "and Bearer abcdef123456xyz plus api_key: ZZZZ9999fake")
+        body = (defect_body +
+                " with pwd: ab12 and password=\"my secret pass\" and pass: 9876. "
+                "Normal prose: password rules and token count stay readable.")
+        res = vault_note.write_note(
+            source="hermes", type="lesson", title="secret test", body=body,
+            keywords="alpha, bravo, charlie, delta, echo, foxtrot",
+            date="2026-12-17T10:00-08:00", vault_root=self.vault)
+        self.assertEqual(res["action"], "written")
+        self.assertGreaterEqual(res["redacted"], 6)
+        note_text = Path(res["path"]).read_text(encoding="utf-8")
+        index_text = (self.vault / "Hermes" / "00-INDEX.md").read_text(encoding="utf-8")
+        log_text = (self.vault / "Hermes" / "notes" / ".vault-notes.log").read_text(
+            encoding="utf-8")
+        for secret in ("hunter2fake", "abcdef123456xyz", "ZZZZ9999fake",
+                       "ab12", "my secret pass", "9876", "FAKE"):
+            self.assertNotIn(secret, note_text, f"secret leaked into note: {secret}")
+            self.assertNotIn(secret, index_text, f"secret leaked into index: {secret}")
+            self.assertNotIn(secret, log_text, f"secret leaked into log: {secret}")
+        self.assertIn("[REDACTED]", note_text)
+        self.assertIn("password rules", note_text)
+        self.assertIn("token count", note_text)
+
+    # 15 --------------------------------------------------------------
+    def test_b6b_secret_in_title_keywords_tags_and_job_id(self):
+        res = vault_note.write_note(
+            source="hermes", type="lesson",
+            title="Leak password=hunter2fake and Bearer abcdef123456xyz",
+            body="Body without secrets.",
+            keywords="api_key=ZZZZ9999fake, pwd: ab12, alpha, beta, charlie, delta",
+            tags="secret=topsecret99, lesson",
+            job_id="job-password=hunter2fake",
+            date="2026-12-17T10:05-08:00", vault_root=self.vault)
+        self.assertEqual(res["action"], "written")
+        meta = vault_note.parse_note_file(Path(res["path"]))
+        self.assertTrue(5 <= len(meta["keywords"]) <= 10)
+        note_text = Path(res["path"]).read_text(encoding="utf-8")
+        index_text = (self.vault / "Hermes" / "00-INDEX.md").read_text(encoding="utf-8")
+        log_text = (self.vault / "Hermes" / "notes" / ".vault-notes.log").read_text(
+            encoding="utf-8")
+        name = Path(res["path"]).name
+        for secret in ("hunter2fake", "abcdef123456xyz", "ZZZZ9999fake",
+                       "ab12", "topsecret99"):
+            self.assertNotIn(secret, note_text, f"secret leaked into note: {secret}")
+            self.assertNotIn(secret, index_text, f"secret leaked into index: {secret}")
+            self.assertNotIn(secret, log_text, f"secret leaked into log: {secret}")
+            self.assertNotIn(secret, name, f"secret leaked into filename: {secret}")
+            for kw in meta["keywords"]:
+                self.assertNotIn(secret, kw)
+            for tag in meta["tags"]:
+                self.assertNotIn(secret, tag)
+
+    # 16 --------------------------------------------------------------
+    def test_b6b_roundup_redacts_secret_in_old_note_and_index(self):
+        today = vault_note.dt.date.today().isoformat()
+        hermes = self.vault / "Hermes"
+        notes = hermes / "notes"
+        notes.mkdir(parents=True, exist_ok=True)
+        old = notes / f"{today.replace('-', '')}-0100-hermes-lesson-legacy.md"
+        old.write_text(
+            "---\n"
+            f"date: {today}T01:00:00\n"
+            "source: hermes\n"
+            "type: lesson\n"
+            "tags: [\"lesson\"]\n"
+            "keywords: [\"legacy\", \"alpha\", \"bravo\", \"charlie\", \"password=hunter2fake\"]\n"
+            "job_id: \n"
+            "---\n\n"
+            "# Legacy password=hunter2fake\n\n"
+            "Old note copied password=hunter2fake and Bearer abcdef123456xyz and pwd: ab12.\n",
+            encoding="utf-8")
+        (hermes / "00-INDEX.md").write_text(
+            "# Hermes vault notes index\n\n"
+            "| date | source | type | keywords | link |\n"
+            "|---|---|---|---|---|\n"
+            f"| {today}T01:00:00 | hermes | lesson | legacy, password=hunter2fake | "
+            f"[{old.name}](notes/{old.name}) |\n",
+            encoding="utf-8")
+
+        res = vault_note.roundup(source="hermes", date=today, vault_root=self.vault)
+        self.assertEqual(res["action"], "written")
+        roundup_path = Path(res["path"])
+        roundup_text = roundup_path.read_text(encoding="utf-8")
+        index_text = (hermes / "00-INDEX.md").read_text(encoding="utf-8")
+        log_text = (notes / ".vault-notes.log").read_text(encoding="utf-8")
+        for secret in ("hunter2fake", "abcdef123456xyz", "ab12"):
+            self.assertNotIn(secret, roundup_text, f"secret leaked into roundup: {secret}")
+            self.assertNotIn(secret, index_text, f"secret leaked into index: {secret}")
+            self.assertNotIn(secret, log_text, f"secret leaked into log: {secret}")
+            self.assertNotIn(secret, roundup_path.name)
+        meta = vault_note.parse_note_file(roundup_path)
+        self.assertIn("roundup", meta["keywords"])
+        self.assertGreaterEqual(res["redacted"], 3)
+
+    # 17 --------------------------------------------------------------
+    def test_b6b_job_note_redacts_secrets_in_result_and_done(self):
+        job = self.tmp / "20261217-030000-secret-job__a1"
+        job.mkdir()
+        (job / "brief.md").write_text(
+            "title: Secret job password=hunter2fake\nkind: coding\n", encoding="utf-8")
+        (job / "result.md").write_text(
+            "# Secret job result\n\n"
+            "Did work with token sk-FAKEFAKEFAKEFAKEFAKE1234 and password=hunter2fake "
+            "and Bearer abcdef123456xyz and api_key: ZZZZ9999fake.\n\n"
+            "## Lessons\n"
+            "- Never log password=hunter2fake or Bearer abcdef123456xyz.\n",
+            encoding="utf-8")
+        (job / "done.json").write_text(json.dumps({
+            "schema": "hermes-done/1", "job_id": job.name, "kind": "coding",
+            "status": "complete", "self_score": 9.0, "loops": 5,
+            "commits": ["abc1234 [B6] fix password=hunter2fake"],
+            "open_items": ["rotate Bearer abcdef123456xyz"],
+        }), encoding="utf-8")
+        before = snapshot_tree(job)
+        res = vault_note_from_job.write_from_job(job, vault_root=self.vault)
+        self.assertEqual(snapshot_tree(job), before)
+        self.assertEqual(res["job_result"]["action"], "written")
+        self.assertIsNotNone(res["lesson"])
+        self.assertEqual(res["lesson"]["action"], "written")
+        paths = [
+            Path(res["job_result"]["path"]), Path(res["lesson"]["path"]),
+            self.vault / "Hermes" / "00-INDEX.md",
+            self.vault / "Hermes" / "notes" / ".vault-notes.log",
+        ]
+        for p in paths:
+            text = p.read_text(encoding="utf-8")
+            for secret in ("hunter2fake", "abcdef123456xyz", "ZZZZ9999fake", "FAKE"):
+                self.assertNotIn(secret, text, f"secret leaked into {p.name}: {secret}")
+                self.assertNotIn(secret, p.name)
+        for key in ("job_result", "lesson"):
+            for kw in res[key]["keywords"]:
+                for secret in ("hunter2fake", "abcdef123456xyz", "ZZZZ9999fake", "FAKE"):
+                    self.assertNotIn(secret, kw)
+        for lesson in res["lessons_found"]:
+            for secret in ("hunter2fake", "abcdef123456xyz", "ZZZZ9999fake", "FAKE"):
+                self.assertNotIn(secret, lesson)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

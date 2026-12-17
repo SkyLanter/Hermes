@@ -10,7 +10,7 @@ Files:
 - `vault_note.py` - CLI/library: `write`, `search`, `recent`, `roundup`.
 - `vault_note_from_job.py` - read a finished job folder (result.md / done.json / status.json
   read-only) and write a `job-result` note, plus a `lesson` note when result.md has lessons.
-- `tests/test_vault_notes.py` - 16 plain-python tests (temp vaults + one real B1 job read-only).
+- `tests/test_vault_notes.py` - 20 plain-python tests (temp vaults + one real B1 job read-only).
 
 Quick use (from this folder):
 
@@ -30,6 +30,9 @@ Layout under the vault root:
 - read-only search index: `Retard-Notes\00-INDEX.md` (Retard writes it live)
 
 Rules enforced by the writer: body <= 2,500 chars; 5-10 keywords; secret patterns stripped to
-`[REDACTED]` before anything is written (including filenames and log lines); duplicate
+`[REDACTED]` before anything is written (including filenames, log lines, index rows, roundup
+copies and job-note summaries): assigned secrets such as password/pwd/pass/secret/token/api key
+with values of 4+ chars (quoted values may contain spaces), `Bearer` tokens of 8+ chars, and
+key formats; duplicate
 (source+type and >= 80% keyword/body similarity inside 7 days) skipped by default, or updated
 in place with `--update`; both cases logged. `--vault-root` overrides the vault root.
