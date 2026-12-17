@@ -401,6 +401,33 @@ def test_new_job_missing_done_json_proof_only_fix_loop():
             D.SHARED, D.DROPPED, D.slack, D.notify_thread = saved
 
 
+def test_gate_since_persisted_in_state():
+    """D.__init__ stores gate_since in dispatcher-state.json on first gate start; legacy jobs stay legacy across restarts."""
+    saved = (D.STATEF, D.BASE, D.SHARED)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        try:
+            D.STATEF = tmp / "dispatcher-state.json"
+            D.BASE = tmp
+            D.SHARED = tmp / "shared"
+            legacy = {"id": "old-job", "title": "old", "state": "needs-review", "review": True, "notify": False,
+                      "difficulty": "hard", "review_loops": 0, "history": [], "attempts": [], "queued_at": 100.0}
+            D.STATEF.write_text(json.dumps({"jobs": {"old-job": legacy}, "last_launch": {}}), encoding="utf-8")
+            d1 = D.D()
+            assert isinstance(d1.gate_since, float) and d1.gate_since > 100.0, d1.gate_since
+            assert D.is_legacy_job(d1.jobs["old-job"], d1.gate_since) is True
+            d1.save()
+            st = json.loads(D.STATEF.read_text(encoding="utf-8"))
+            assert st["gate_since"] == d1.gate_since and "old-job" in st["jobs"], st
+            d2 = D.D()
+            assert d2.gate_since == d1.gate_since, "gate_since changed across restart"
+            newj = D.make_job("new-job", "brief", "# t\n", HQ)
+            assert newj["contract"] == "hermes-done/1" and newj["queued_at"] > d2.gate_since
+            assert D.is_legacy_job(newj, d2.gate_since) is False, "new job after gate_since wrongly flagged legacy"
+        finally:
+            D.STATEF, D.BASE, D.SHARED = saved
+
+
 # ---------------------------------------------------------------- build counter -----------------------------------------------------------
 def test_build_rule_kinds():
     c = HQ
@@ -627,6 +654,7 @@ TESTS = [
     test_review_gate_fix_loop_and_park,
     test_legacy_needs_review_not_relaunched,
     test_new_job_missing_done_json_proof_only_fix_loop,
+    test_gate_since_persisted_in_state,
     test_build_rule_kinds,
     test_build_counter_third_build_waits,
     test_build_counter_same_game_second_waits,
