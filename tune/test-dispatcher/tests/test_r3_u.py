@@ -181,8 +181,47 @@ def test_r3_u1_astra_child_embedded_kind_header_detects_and_routes():
         D.push_brief, D.slack, D.SHARED, D.PAUSED = orig
 
 
+# ---- R3-U 2 (Opus): extra spellings ----------------------------------------------------------------------------
+def test_r3_u2_extra_unreal_spellings():
+    positives = [
+        "work in the unreal-engine repo",
+        "bump unreal_engine to the new version",
+        "open UnrealEngine and rebuild the project",
+        "UE4Editor crashed on launch",
+        "UE5Editor is slow to open",
+        "fix the unreal project settings",
+        "polish the unreal game hud",
+        "open the unreal level map",
+        "the unreal editor hangs on startup",
+        "import Hero.uasset into the project",
+        "edit MainMenu.umap in the editor",
+        "open the .uasset file",
+        "check the .umap file",
+    ]
+    for txt in positives:
+        on, why = D.detect_unreal(f"title: x\ndifficulty: easy\n\n# Body\n{txt}\n", "coding")
+        assert on is True, (txt, why)
+        assert D.is_unreal_job({"id": "s", "title": "x", "brief": txt}) is True, txt
+    negatives = [
+        "unreal results this week",
+        "unreal results this week are great",
+        "that feels unreal, great work",
+        "an unreal deal for the app",
+        "repackage the unreal-engine-sounding docs? no tool chain named here.",
+        "UnrealBlueprint is one joined word",
+        "myUnrealEngineWidget variable name",
+        "MyGame.umapx",
+        "Hero.uassetx",
+    ]
+    for txt in negatives:
+        on, why = D.detect_unreal(f"title: x\ndifficulty: easy\n\n# Body\n{txt}\n", "coding")
+        assert on is False, (txt, why)
+        assert D.is_unreal_job({"id": "n", "title": txt}) is False, txt
+
+
 TESTS = [
     test_r3_u1_astra_child_embedded_kind_header_detects_and_routes,
+    test_r3_u2_extra_unreal_spellings,
 ]
 
 
