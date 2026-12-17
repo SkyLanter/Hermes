@@ -164,6 +164,7 @@ def test_one_unpause_point_and_controlled_smoke_queue():
     assert "### 8.1 Pre-unpause checklist" in s8
     for token in ("setup-laptop-slave-profile.ps1 -Apply", "section 12 worker", "E-9", "check-laptop-runners.ps1", "heartbeat <= 90 s"):
         assert token in s8, token
+    assert r"C:\AI\device-router\tools" in s8 and "jobtypes.py" in s8
     # mandatory laptop delivery smoke (real scp path) with both laptops and overlay restore
     assert "### 8.4 Mandatory laptop delivery smoke" in s8
     assert "ROUTE" in s8 and "START" in s8 and "GATE PASS" in s8 and "DELIVERY" in s8 and "VERIFIED" in s8
@@ -238,10 +239,30 @@ def test_worker_deploy_c3_is_the_one_authoritative_step():
     assert "c['job_profile']='hermes-slave'" in s12
     assert "--print-cmd" in s12 and " -p hermes-slave" in s12
     assert "NUC WORKER INSTALLED" in s12
+    # live tools dir (12.1b): fail-closed worker needs jobtypes.py + job-types.json on NUC and laptops
+    assert "### 12.1b Live tools dir" in s12
+    assert "$wantT = '1b08d251fd7cd27089ea44c9d819fa93a7cecdd950c8db2cd88dcbf8df64fe85'" in s12
+    assert "$wantJ = '6c8623395461f922d0fb3ecfe14e90babf2693c1fd524e6fb799b2c3c6e5c2d9'" in s12
+    assert r"repo-B\tune\tools-b\jobtypes.py" in s12 and r"repo-B\tune\config-b\job-types.json" in s12
+    assert "HoldJob" in s12 and "JOBTYPES OK" in s12 and "TOOLS INSTALLED" in s12
+    assert "tools-src-merge" in s12 and "LAPTOP TOOLS INSTALLED" in s12
+    assert "tools-before" in s12 and "EXISTED" in s12
+    assert "jobtypes self-test failed" in s12
+    assert "tools_dir -ne 'C:\\AI\\device-router\\tools'" in s12
+    assert s12.count("tools_dir -ne 'C:\\AI\\device-router\\tools'") == 2
+    assert "worker argv missing the jobtypes tool trim" in s12
+    # tools rollback in section 9.5
+    rb = _sec9(mp)
+    assert r'Remove-Item -Recurse -Force C:\AI\device-router\tools' in rb
+    assert r'$bk\tools-before\EXISTED' in rb
+    assert r"Remove-Item -Recurse -Force C:\AI\device-router\tools-src-merge" in rb
     # laptops: per-machine backup, stop, profile, install, hash verify, rollback
     assert r"backups\worker-merge-" in s12
-    assert "setup-laptop-slave-profile.ps1 -Apply" in s12
-    assert "setup-laptop-slave-profile.ps1 -Rollback -RollbackStamp" in s12
+    assert "setup-laptop-slave-profile.ps1" in s12
+    assert "-File $pscript -Apply" in s12
+    assert "$pscript -Rollback -RollbackStamp" in s12
+    assert "SLAVE-EXISTS" in s12
+    assert "scp C:/AI/device-router/worker.py.new" in s12
     assert "LAPTOP WORKER INSTALLED" in s12
     assert "LAPTOP PROFILE OK" in s12
     assert "scar" in s12 and "acer" in s12
@@ -341,6 +362,8 @@ def test_source_hash_lines_match_all_files():
         ("build-live-dispatcher.ps1", REPO_TUNE / "proposed-live" / "build-live-dispatcher.ps1"),
         ("game-build-example.md", REPO_TUNE / "templates" / "examples" / "game-build-example.md"),
         ("worker-reconciled.py", REPO_TUNE / "proposed-live" / "worker-reconciled.py"),
+        ("jobtypes.py", REPO_TUNE.parents[1] / "repo-B" / "tune" / "tools-b" / "jobtypes.py"),
+        ("job-types.json", REPO_TUNE.parents[1] / "repo-B" / "tune" / "config-b" / "job-types.json"),
     ]
     for name, path in files:
         m = re.search(r"`[^`\n]*" + re.escape(name) + r"` = `([0-9a-f]{64})`", s16)
