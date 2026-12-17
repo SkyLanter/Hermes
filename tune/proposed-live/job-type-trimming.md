@@ -12,7 +12,7 @@ the usage file (first call; full raw numbers in the job's `evidence\*`).
 | a default (no -t) | (none) | 21,862 | - |
 | b writing | -t file,terminal,skills,todo,no_mcp -s job-runbook | 14,963 | -6,899 (-31.6%) |
 | c game-build | -t file,terminal,code_execution,skills,todo,mcp-playwright -s job-runbook,phaser-arcade-build,playwright-game-qa,game-self-review | 20,972 | -890 (-4.1%) |
-| d coding | -t file,terminal,code_execution,skills,todo,no_mcp -s job-runbook,self-check-before-submit | 16,670 | -5,192 (-23.8%) |
+| d coding | -t file,terminal,code_execution,skills,todo,no_mcp -s job-runbook,self-check-before-submit | 16,670 | -5,192 (-23.7%) |
 
 Supporting probes (same prompt):
 
@@ -47,7 +47,7 @@ self-check-before-submit +1,054. Sum 7,265 = i - f, so the skill cost is linear.
    can `skill_view` the rest on demand.
 5. Game-build is the one type that is nearly flat vs default (20,972): the trim removes
    8.1k but 4 preloaded skills add 6.2k and playwright 0.4k. Dropping playwright-game-qa
-   from the preload would give 19,288 (-11.8%) if a lower token budget matters more than
+   from the preload would give 19,678 (-10.0%) if a lower token budget matters more than
    having the QA harness text in every call.
 
 ## Known limits

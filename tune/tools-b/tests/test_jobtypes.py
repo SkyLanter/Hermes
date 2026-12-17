@@ -21,7 +21,15 @@ TOOLS_DIR = HERE.parent
 REPO_TUNE = TOOLS_DIR.parent
 CONFIG_YAML = Path(r"C:\hermes\home\profiles\hermes-tune\config.yaml")
 REAL_BRIEFS = Path(r"C:\AI\shared\jobs-tune")
-WORKER_PY = REPO_TUNE / "test-dispatcher" / "worker.py"
+# Repo layout: tune/tools-b/tests -> tune/test-dispatcher/worker.py.
+# Deployed layout: hermes-tuning/tools-B/tests -> hermes-tuning/repo-B/tune/test-dispatcher/worker.py.
+# The live test-dispatcher copy has no hook, so it is never used here.
+_CANDIDATES = [
+    REPO_TUNE / "test-dispatcher" / "worker.py",
+    TOOLS_DIR.parent.parent / "repo-B" / "tune" / "test-dispatcher" / "worker.py",
+    TOOLS_DIR.parent / "repo-B" / "tune" / "test-dispatcher" / "worker.py",
+]
+WORKER_PY = next((c for c in _CANDIDATES if c.is_file() and "_b4_tooltrim_args" in c.read_text(encoding="utf-8", errors="replace")), _CANDIDATES[0])
 
 sys.path.insert(0, str(TOOLS_DIR))
 import jobtypes  # noqa: E402
