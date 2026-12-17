@@ -164,9 +164,26 @@ cmd = list(cfg["hermes_cmd"]) + ["-p", prof] + pin_args + ["-z", prompt, "--usag
 
 ## 6. How to verify (B7b now, B7d after merge)
 
+Acceptance map (all in `tests/test_provider_spread.py`, 18 tests / 188 checks):
+
+- 1/2/3/6/10 concurrent sub-jobs -> expected mix, all 3 used at >=3: `test_1_concurrent`,
+  `test_2_concurrent`, `test_3_concurrent_all_three_used`, `test_6_concurrent`,
+  `test_10_concurrent`, `test_three_to_twenty_all_three_used`.
+- 30/70 and 50/50 date switch (Sun Dec 20 16:00 PT = epoch 1797811200): `test_ratio_date_switch`.
+- Limited / unhealthy provider skipped, unknown never blocks, dispatcher health shape:
+  `test_limited_provider_skipped`, `test_health_unknown_never_blocks`, `test_dispatcher_health_shape`.
+- All limited -> hold: `test_all_limited_hold`.
+- Nebius refused: `test_nebius_refused`.
+- Model always deepseek-v4.1-flash-1214: `test_model_always_1214`, `test_pin_args`.
+- Deterministic + logged: `test_deterministic_and_logged`.
+- OpenKodo capacity clamp at 3+ and running pins kept: `test_openkodo_capacity_clamped`,
+  `test_fixed_running_pins`.
+
 ```bash
 python C:\AI\shared\hermes-tuning\repo-B7\tune\test-dispatcher\tests\test_provider_spread.py
-# -> checks: N passed, 0 failed ... PROVIDER-SPREAD TESTS PASS
+# -> checks: 188 passed, 0 failed, 18 tests ... PROVIDER-SPREAD TESTS PASS
+python C:\AI\shared\hermes-tuning\repo-B7\tune\test-dispatcher\provider_spread.py
+# -> demo table: n=1..10 mixes before/after the switch + limited + hold PROVIDER-SPREAD lines
 ```
 
 At merge, also:

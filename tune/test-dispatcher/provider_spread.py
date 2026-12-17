@@ -416,3 +416,35 @@ def choose(subjobs, health=None, now=None, *, openkodo_capacity=None):
                          " ".join("%s=%s" % (a["subjob"], a["provider"]) for a in assignments)))
     logger.info(result["line"])
     return result
+
+
+def _demo():
+    """`python provider_spread.py`: print the expected mixes for Retard's manual check."""
+    import json
+    healthy = {"providers": {"openkodo": {"state": "ok"}, "opencode": {"state": "ok"},
+                             "goat": {"state": "ok"}}, "all_limited": False}
+    limited_kodo = {"providers": {"openkodo": {"state": "limited"}, "opencode": {"state": "ok"},
+                                  "goat": {"state": "ok"}}, "all_limited": False}
+    all_limited = {"providers": {"openkodo": {"state": "limited"},
+                                 "opencode": {"state": "limited"},
+                                 "goat": {"state": "limited"}}, "all_limited": True}
+    before = switch_epoch() - 60
+    after = switch_epoch()
+    print(json.dumps({"model": MODEL, "switch_at": switch_epoch(),
+                      "switch_pt": SWITCH_AT_PT_LOCAL, "providers": list(PROVIDERS)}, indent=1))
+    for label, n, h, now in (
+        ("healthy n=1 before", 1, healthy, before),
+        ("healthy n=2 before", 2, healthy, before),
+        ("healthy n=3 before", 3, healthy, before),
+        ("healthy n=6 before", 6, healthy, before),
+        ("healthy n=10 before", 10, healthy, before),
+        ("healthy n=10 after", 10, healthy, after),
+        ("openkodo limited n=3", 3, limited_kodo, before),
+        ("all limited n=3", 3, all_limited, before),
+    ):
+        r = choose(["s%d" % i for i in range(1, n + 1)], h, now)
+        print("%-24s %s" % (label, r["line"]))
+
+
+if __name__ == "__main__":
+    _demo()
