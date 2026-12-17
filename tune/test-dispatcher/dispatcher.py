@@ -835,6 +835,7 @@ def parse_headers(text):
 UNREAL_HEADER_YES = ("yes", "true", "1", "y")
 UNREAL_HEADER_NO = ("no", "false", "0", "n")
 UNREAL_MARKER_RES = (
+    ("unreal-kind", re.compile(r"\bunreal[-_](?:cpp|c\+\+|blueprints?|engine|editor|project|games?|levels?|cook|packaging?|build)(?![-\w])", re.I)),
     ("uproject", re.compile(r"(?<![\w.-])[\w.-]*\.uproject\b", re.I)),
     ("uplugin", re.compile(r"(?<![\w.-])[\w.-]*\.uplugin\b", re.I)),
     ("ue4-ue5", re.compile(r"(?<![A-Za-z0-9])UE[ -]?[45](?:\.[0-9]+)?(?![A-Za-z0-9])", re.I)),
@@ -919,21 +920,26 @@ def is_unreal_job(j, parent=None):
             neg = not pos
     if pos:
         return True
-    # a planner child dict carrying its brief text: an `unreal:` header line inside brief/text still counts
+    # a planner child dict carrying its brief text: `unreal:` and `kind:` header lines inside brief/text count
+    # (R3-U Astra blocking: kind: unreal-cpp inside an embedded brief is definitive evidence, not only top-level kind)
     hdr = ""
+    kind_hdrs = []
     for key in ("brief", "text"):
         t = j.get(key)
         if isinstance(t, str) and t.strip():
-            hv = parse_headers(t).get("unreal", "")
-            if hv:
+            meta = parse_headers(t)
+            hv = meta.get("unreal", "")
+            if hv and not hdr:
                 hdr = str(hv).strip().lower()
-                break
+            kh = meta.get("kind", "")
+            if kh:
+                kind_hdrs.append(str(kh).strip())
     if hdr in UNREAL_HEADER_YES:
         return True
     if hdr in UNREAL_HEADER_NO:
         neg = True
     # U-2: definitive evidence on the job itself (never hidden by an explicit negative flag)
-    kind = str(j.get("kind") or "")
+    kind = " ".join(k for k in ([str(j.get("kind") or "").strip()] + kind_hdrs) if k)
     ev = False
     why = ""
     texts = []
@@ -941,10 +947,7 @@ def is_unreal_job(j, parent=None):
         t = j.get(key)
         if isinstance(t, str) and t.strip():
             texts.append(t)
-    if texts:
-        ev, why = _unreal_evidence("\n".join(texts), kind)
-    elif "unreal" in kind.lower():
-        ev, why = True, f"kind {kind.lower()} contains unreal"
+    ev, why = _unreal_evidence("\n".join(texts), kind)
     if ev:
         if neg:
             log(f"WARNING is_unreal_job {jid}: explicit unreal: {u} ignored - definitive Unreal evidence ({why}); "

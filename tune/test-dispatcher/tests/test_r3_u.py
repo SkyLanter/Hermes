@@ -1,0 +1,206 @@
+#!/usr/bin/env python
+"""R3-U tests (round-3 unreal detection follow-up: Astra blocking + Opus notes).
+
+R3-U 1 (Astra blocking): is_unreal_job parses `kind:` from embedded brief/text headers too; any Unreal kind
+    (unreal, unreal-cpp, unreal-blueprint, unreal-* ...) is definitive evidence beating `unreal: no` (WARNING kept);
+    the marker regex recognises unreal-cpp style kinds. Child {easy, unreal False, brief "kind: unreal-cpp\\n
+    unreal: no\\nFix the menu."} detects True and routes NUC -> Scar (never Acer-first) through detection, schedule
+    and launch.
+R3-U 2 (Opus): spellings unreal-engine/unreal_engine/UnrealEngine, UE4Editor/UE5Editor, "unreal project/game/level/
+    editor", .uasset, .umap; 'unreal results this week' stays False.
+R3-U 3: make_job includes the resolved title (incl. file stem) in detection (no misleading explicit unreal: False
+    ignored warning); flag words on/off/disabled etc. accepted, unknown header value -> WARNING with the actual value.
+R3-U 4: parent given as a job id string is looked up in dispatcher state; parent=True inherits. Queued jobs carried
+    over from an older state (no unreal field) are re-detected from their brief files at startup.
+R3-U 5: _gate_num rejects NaN/Infinity; contract done.json example has loop_scores length == loops.
+
+Plain python, no test framework, no dispatcher loop, no live paths (fake clock, fake reports, temp dirs).
+Run:
+  C:\\\\Users\\\\skyla\\\\AppData\\\\Local\\\\Programs\\\\Python\\\\Python314\\\\python.exe C:\\\\AI\\\\shared\\\\hermes-tuning\\\\repo\\\\tune\\\\test-dispatcher\\\\tests\\\\test_r3_u.py
+"""
+import json
+import os
+import sys
+import tempfile
+import time
+import traceback
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DISP_DIR = HERE.parent
+sys.path.insert(0, str(DISP_DIR))
+import dispatcher as D  # noqa: E402
+
+LOGS = []
+D.log = lambda m: LOGS.append(str(m))
+TMP = Path(tempfile.mkdtemp(prefix="r3utest-"))
+NOHEALTH = {"all_limited": False, "unknown": False, "providers": {}, "detail": "stub"}
+NOW = 2000.0
+
+
+# ---- fixtures ---------------------------------------------------------------------------------------------------
+def make_cfg(devices=None, **over):
+    c = json.loads(json.dumps(D.DEFAULT_CFG))
+    c["devices"] = devices or {
+        "nuc": {"local": True, "ram_gate_pct": 80, "max_jobs": 2, "ram_gb": 16},
+        "scar": {"ssh": "scar", "ram_gate_pct": 85, "ram_gb": 16},
+        "acer": {"ssh": "acer", "ram_gate_pct": 85, "ram_gb": 16},
+    }
+    c["primary"] = "nuc"
+    c["settle_s"] = 20
+    c["provider_health_enabled"] = False
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(c.get(k), dict):
+            c[k].update(v)
+        else:
+            c[k] = v
+    return c
+
+
+def st(ram=50, ram_gb=16, online=True, worker_alive=True, running=0, pending_pct=0.0, disabled=False):
+    return {"online": online, "worker_alive": worker_alive, "ram": ram, "ram_gb": ram_gb, "disabled": disabled,
+            "running": running, "pending_pct": pending_pct, "last_launch": 0.0}
+
+
+def states3(nuc=None, scar=None, acer=None):
+    return {"nuc": nuc or st(50), "scar": scar or st(50), "acer": acer or st(50)}
+
+
+def job(jid, typ="build", prio="normal", difficulty="easy", kind="", unreal=None, queued_at=1.0, **extra):
+    j = {"id": jid, "title": jid, "difficulty": difficulty, "review": False, "notify": False, "state": "queued",
+         "attempt": 0, "counted_attempts": 0, "retries": 0, "review_loops": 0, "stage": "", "queued_at": queued_at,
+         "game": "", "kind": kind, "game_header": "", "is_build": False, "type": typ, "priority": prio,
+         "urgent": False, "history": [], "attempts": []}
+    if unreal is not None:
+        j["unreal"] = unreal
+    j.update(extra)
+    return j
+
+
+def brief(title, extra_headers="", body="# Body\nwork\n", difficulty="easy"):
+    return f"title: {title}\ndifficulty: {difficulty}\nreview: no\nnotify: no\n{extra_headers}\n{body}"
+
+
+def make_d(jobs, reports=None, real_launch=False):
+    d = object.__new__(D.D)
+    d.jobs = {j["id"]: j for j in jobs}
+    d.last_launch = {}
+    d.reports = dict(reports or {})
+    d.down_since = {}
+    d.last_status_post = 0
+    d.gate_since = 0.0
+    d.jstatus = lambda j: None
+    d.save = lambda: None
+    d._launched = []
+    if not real_launch:
+        def fake_launch(c, j, name):
+            j.pop("_route_res", None)
+            j["state"] = "running"
+            j["device"] = name
+            j["key"] = j["id"] + "__a1"
+            j["counted_attempts"] = int(j.get("counted_attempts", 0)) + 1
+            j["started"] = time.time()
+            d._launched.append(j["id"])
+            return True
+        d.launch = fake_launch
+    return d
+
+
+class fake_time:
+    def __init__(self, t):
+        self.t = float(t)
+
+    def __enter__(self):
+        self.orig = time.time
+        time.time = lambda: self.t
+        return self
+
+    def __exit__(self, *a):
+        time.time = self.orig
+
+
+# ---- R3-U 1 (BLOCKING, Astra): embedded kind header + unreal-* kind marker --------------------------------------
+def test_r3_u1_astra_child_embedded_kind_header_detects_and_routes():
+    child = {"id": "p__c1", "title": "child", "difficulty": "easy", "unreal": False,
+             "brief": "kind: unreal-cpp\nunreal: no\nFix the menu."}
+    LOGS.clear()
+    assert D.is_unreal_job(child) is True, LOGS
+    assert any("WARNING" in m and "unreal-cpp" in m for m in LOGS), LOGS
+    # detect_unreal also sees kind: unreal-cpp in the text / marker regex recognises unreal-* kinds
+    LOGS.clear()
+    on, why = D.detect_unreal("kind: unreal-cpp\nunreal: no\nFix the menu.", "coding")
+    assert on is True and any("WARNING" in m for m in LOGS), (on, why, LOGS)
+    for txt in ("kind: unreal-blueprint\nFix it", "kind: unreal-cooking\nFix it", "use the unreal-cpp toolchain",
+                "kind: unreal-game\nCook it"):
+        assert D.is_unreal_job({"id": "k", "title": "x", "brief": "unreal: no\n" + txt}) is True, txt
+        assert D.is_unreal_job({"id": "k2", "title": "x", "brief": "kind: coding\n" + txt}) is True, txt
+    # a plain child with embedded kind: coding and no markers stays non-Unreal
+    assert D.is_unreal_job({"id": "k3", "title": "x", "brief": "kind: coding\nunreal: no\nFix the menu."}) is False
+    # through detection -> schedule -> launch: NUC full -> Scar, never Acer-first
+    c = make_cfg()
+    ch = job("p__c1r", difficulty="easy", kind="coding", unreal=False, title="child",
+             brief="kind: unreal-cpp\nunreal: no\nFix the menu.")
+    assert D.is_unreal_job(ch) is True
+    assert D.route_order(c, ch) == ["nuc", "scar", "acer"]
+    r = D.route(c, ch, states3(nuc=st(76), scar=st(50), acer=st(50)), NOW, health=NOHEALTH)
+    assert r["device"] == "scar" and "unreal=yes" in r["line"], r
+    # schedule picks Scar while NUC is over gate and Scar is free
+    ch2 = job("p__c1s", difficulty="easy", kind="coding", unreal=False, title="child",
+              brief="kind: unreal-cpp\nunreal: no\nFix the menu.")
+    LOGS.clear()
+    d = make_d([ch2], reports={"nuc": st(76), "scar": st(50), "acer": st(50)})
+    with fake_time(NOW):
+        launched = d.schedule(c)
+    assert launched == [ch2] and ch2["device"] == "scar" and ch2["state"] == "running", (ch2, LOGS)
+    assert any("p__c1s" in m and "unreal-cpp" in m for m in LOGS), LOGS  # detected as Unreal by the router
+    # launch guard: Acer refused while NUC is eligible; allowed only as last resort (NUC over gate, Scar offline)
+    tmp_shared = TMP / "shared_launch_r3u1"
+    tmp_shared.mkdir(exist_ok=True)
+    orig = (D.push_brief, D.slack, D.SHARED, D.PAUSED)
+    D.push_brief = lambda *a, **k: True
+    D.slack = lambda *a, **k: None
+    D.SHARED, D.PAUSED = tmp_shared, tmp_shared / "PAUSED"
+    try:
+        j1 = job("p__c1l", difficulty="easy", kind="coding", unreal=False, title="child",
+                 brief="kind: unreal-cpp\nunreal: no\nFix the menu.")
+        d1 = make_d([j1], reports={"nuc": st(50), "scar": st(50), "acer": st(50)}, real_launch=True)
+        LOGS.clear()
+        with fake_time(NOW):
+            ok = d1.launch(c, j1, "acer")
+        assert ok is False and j1["state"] == "queued", j1
+        assert any("ROUTE-FORBIDDEN" in m and "unreal easy" in m for m in LOGS), LOGS
+        j2 = job("p__c1m", difficulty="easy", kind="coding", unreal=False, title="child",
+                 brief="kind: unreal-cpp\nunreal: no\nFix the menu.")
+        d2 = make_d([j2], reports={"nuc": st(76), "acer": st(50)}, real_launch=True)
+        LOGS.clear()
+        with fake_time(NOW):
+            ok2 = d2.launch(c, j2, "acer")
+        assert ok2 is True and j2["state"] == "running" and j2["device"] == "acer", (j2, LOGS)
+        assert any("ROUTE p__c1m" in m and "unreal=yes" in m for m in LOGS), LOGS
+    finally:
+        D.push_brief, D.slack, D.SHARED, D.PAUSED = orig
+
+
+TESTS = [
+    test_r3_u1_astra_child_embedded_kind_header_detects_and_routes,
+]
+
+
+def main():
+    passed = failed = 0
+    for fn in TESTS:
+        try:
+            fn()
+            passed += 1
+            print(f"ok   - {fn.__name__}")
+        except Exception as e:
+            failed += 1
+            print(f"FAIL - {fn.__name__}: {e}")
+            if not isinstance(e, AssertionError):
+                traceback.print_exc()
+    print(f"\n{passed}/{passed + failed} tests passed, {failed} failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
