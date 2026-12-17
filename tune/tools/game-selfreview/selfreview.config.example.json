@@ -1,0 +1,5 @@
+{
+  "_comment": "Example config for a game that rate-limits midgame ads on a 60 s session timer (Lantern Drift / PortalAds.canMidgame). Copy next to the game or pass with --config.",
+  "seconds": 20,
+  "clockAdvanceMs": 70000
+}
