@@ -575,6 +575,15 @@ def test_lint_and_dispatcher_schema_alignment():
     ok, errs, _ = S.validate_plan(nine, pid, c, dm=D)
     assert not ok and any("too many subjobs" in e for e in errs), errs
 
+    # id/depends_on whitespace is trimmed identically on both sides
+    ws = json.loads(json.dumps(opt))
+    ws["subjobs"][0]["id"] = " a "
+    ws["subjobs"][1]["depends_on"] = [" a "]
+    rc, out = run_lint(ws)
+    assert rc == 0 and "SWARM-PLAN-LINT PASS" in out, out
+    ok, errs, norm_ws = S.validate_plan(ws, pid, c, dm=D)
+    assert ok and norm_ws["subjobs"][1]["depends_raw"] == ["a"], (errs, norm_ws)
+
     # required-field types / duplicate output / device-hint types align on both sides
     for mutate, needle in (
         (lambda d: d["subjobs"][0].__setitem__("id", 5), "id"),

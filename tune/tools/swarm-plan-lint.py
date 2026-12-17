@@ -177,12 +177,13 @@ def lint_plan(data):
             errs.append(f"{where}: must be an object")
             continue
         errs.extend(unknown_keys(sj, SUBJOB_KEYS, where))
-        sid = sj.get("id")
+        sid_raw = sj.get("id")
         label = where
-        if not is_text(sid):
+        if not is_text(sid_raw):
             errs.append(f"{where}: id must be a non-empty string")
             sid = None
         else:
+            sid = sid_raw.strip()
             label = f"subjob {sid!r}"
             if not ID_RE.match(sid):
                 errs.append(f"{label}: id must be 1-41 chars of letters, digits, . _ -")
@@ -242,6 +243,7 @@ def lint_plan(data):
             if not is_text(dep):
                 errs.append(f"{label}: depends_on entries must be non-empty strings, got {dep!r}")
                 continue
+            dep = dep.strip()
             if sid is not None and dep == sid:
                 errs.append(f"{label}: depends_on cannot reference itself")
             if dep in clean_d:
