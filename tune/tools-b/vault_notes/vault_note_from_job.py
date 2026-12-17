@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""vault_note_from_job.py - write a vault job-result note (and lesson note) from a finished job folder.
+
+Usage:
+    python vault_note_from_job.py <shared job folder> [--vault-root <dir>] [--source hermes]
+
+Reads result.md / done.json / status.json (and brief.md if present) READ-ONLY and writes:
+  * one type=job-result note with job id, status, self-score, commits, summary, open items
+  * one type=lesson note when result.md has a "Lessons" section or "Lesson:" bullets
+Notes go through vault_note.py (keywords, secret stripping, size cap, dedupe, index).
+Never writes inside the job folder.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import vault_note  # noqa: E402
+
+STOPWORDS = {
+    "the", "and", "for", "with", "that", "this", "from", "into", "are", "was", "were",
+    "has", "have", "had", "not", "but", "all", "any", "can", "will", "only", "then",
+    "than", "when", "what", "who", "how", "why", "its", "it's", "our", "your", "their",
+    "they", "them", "there", "here", "also", "more", "most", "some", "such", "each",
+    "per", "via", "use", "used", "using", "one", "two", "three", "new", "now", "job",
+    "jobs", "test", "copy", "true", "false", "null", "none", "result", "result.md",
+    "done", "json", "brief", "progress", "work", "folder", "file", "files", "path",
+}
+
+
+def read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def load_job(job_dir: Path) -> dict:
+    result = read_text(job_dir / "result.md")
+    done_raw = read_text(job_dir / "done.json")
+    status_raw = read_text(job_dir / "status.json")
+    brief = read_text(job_dir / "brief.md")
+    if not (result or done_raw or status_raw):
+        raise ValueError(
+            f"no result.md / done.json / status.json in {job_dir} - not a finished job folder")
+    try:
+        done = json.loads(done_raw) if done_raw else {}
+    except Exception:
+        done = {}
+    try:
+        status = json.loads(status_raw) if status_raw else {}
+    except Exception:
+        status = {}
+    if not isinstance(done, dict):
+        done = {}
+    if not isinstance(status, dict):
+        status = {}
+
+    title = ""
+    m = re.search(r"^title:\s*(.+)$", brief, re.M)
+    if m:
+        title = m.group(1).strip()
+    if not title:
+        m = re.search(r"^#\s+(.+)$", result, re.M)
+        if m:
+            title = re.sub(r"\s+", " ", m.group(1)).strip()
+    if not title:
+        title = job_dir.name
+
+    state = (done.get("status") or status.get("state") or status.get("status")
+             or "finished")
+    return {
+        "job_id": job_dir.name,
+        "job_dir": job_dir,
+        "title": title,
+        "result": result,
+        "done": done,
+        "status": status,
+        "state": str(state),
+    }
+
+
+def summarize_result(result: str, limit: int = 320) -> str:
+    para = []
+    for line in (result or "").splitlines():
+        s = line.strip()
+        if not s:
+            if para:
+                break
+            continue
+        if s.startswith("#") or s.startswith("|") or s.startswith("```"):
+            if para:
+                break
+            continue
+        if s.startswith("- ") or s.startswith("* ") or re.match(r"^\d+[.)]\s", s):
+            if para:
+                break
+            continue
+        para.append(s)
+    text = re.sub(r"\s+", " ", " ".join(para)).strip()
+    if not text:
+        for line in (result or "").splitlines():
+            s = line.strip().strip("#").strip()
+            if s:
+                text = s
+                break
+    if len(text) > limit:
+        text = text[:limit - 3].rstrip() + "..."
+    return text
+
+
+def derive_keywords(weighted_texts, extra, minimum=5, maximum=10):
+    counts = {}
+    for weight, text in weighted_texts:
+        for tok in re.findall(r"[a-z0-9][a-z0-9._-]{2,}", (text or "").lower()):
+            tok = tok.strip("._-")
+            if len(tok) < 3 or tok in STOPWORDS:
+                continue
+            counts[tok] = counts.get(tok, 0) + weight
+    out = []
+    for item in extra:
+        ck = vault_note.clean_keyword(item)
+        if ck and ck not in out:
+            out.append(ck)
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    for tok, _score in ranked:
+        if len(out) >= maximum:
+            break
+        if tok not in out:
+            out.append(tok)
+    for filler in ("hermes", "vault", "note", "event"):
+        if len(out) >= minimum:
+            break
+        if filler not in out:
+            out.append(filler)
+    return out[:maximum]
+
+
+def extract_lessons(result_text: str):
+    lessons = []
+    lines = (result_text or "").splitlines()
+    heading_re = re.compile(r"^(#{1,6})\s+(.*\blessons?\b.*)$", re.I)
+    bullet_re = re.compile(r"^\s*[-*]\s*(?:lesson|lessons|pitfall|rule)\s*[:=-]\s*(.+)$", re.I)
+    i = 0
+    while i < len(lines):
+        raw = lines[i].strip()
+        hm = heading_re.match(raw)
+        if hm:
+            level = len(hm.group(1))
+            i += 1
+            while i < len(lines):
+                s = lines[i].strip()
+                nh = re.match(r"^(#{1,6})\s+", s)
+                if nh and len(nh.group(1)) <= level:
+                    break
+                if s and not s.startswith("|"):
+                    cleaned = re.sub(r"^(?:[-*]|\d+[.)])\s+", "", s).strip()
+                    if cleaned:
+                        lessons.append(cleaned)
+                i += 1
+            continue
+        bm = bullet_re.match(lines[i])
+        if bm:
+            lessons.append(bm.group(1).strip())
+        i += 1
+    out = []
+    for item in lessons:
+        item = re.sub(r"\s+", " ", item).strip()
+        if len(item) > 3 and item not in out:
+            out.append(item)
+    return out[:8]
+
+
+def build_job_note(info: dict):
+    done = info["done"]
+    status = info["status"]
+    job_id = info["job_id"]
+    title = info["title"]
+    state = info["state"]
+    score = done.get("self_score", status.get("self_score"))
+    loops = done.get("loops", status.get("loops"))
+    commits = done.get("commits") or status.get("commits") or []
+    if not isinstance(commits, list):
+        commits = [str(commits)]
+    open_items = done.get("open_items") or status.get("open_items") or []
+    if not isinstance(open_items, list):
+        open_items = [str(open_items)]
+    summary = summarize_result(info["result"])
+
+    lines = [f"# {title}", "", f"- Job: {job_id}", f"- Status: {state}"]
+    if score is not None:
+        lines.append(f"- Self-score: {score}/10")
+    if loops is not None:
+        lines.append(f"- Completed loops: {loops}")
+    if commits:
+        lines.append(f"- Commits: {len(commits)}")
+        for c in commits[:2]:
+            lines.append(f"  - {str(c)[:160]}")
+    if summary:
+        lines.append(f"- Summary: {summary}")
+    if open_items:
+        shown = "; ".join(str(x)[:140] for x in open_items[:3])
+        lines.append(f"- Open items: {shown}")
+    lines.append(f"- Result file: {info['job_dir'] / 'result.md'}")
+    body = "\n".join(lines)
+
+    keywords = derive_keywords(
+        [(3, title), (2, job_id), (1, summary),
+         (1, " ".join(str(c) for c in commits[:5]))],
+        ["job-result", "hermes"],
+    )
+    return {
+        "type": "job-result", "title": title, "body": body,
+        "keywords": keywords, "tags": ["job-result", state],
+        "job_id": job_id,
+    }
+
+
+def build_lesson_note(info: dict, lessons):
+    title = info["title"]
+    short = title[:80]
+    lines = [f"# Lessons from {short}", ""]
+    for item in lessons:
+        lines.append(f"- {item}")
+    lines.extend(["", f"- Job: {info['job_id']}", f"- Result file: {info['job_dir'] / 'result.md'}"])
+    body = "\n".join(lines)
+    keywords = derive_keywords(
+        [(3, short), (2, " ".join(lessons)), (1, info["job_id"])],
+        ["lesson", "hermes"],
+    )
+    return {
+        "type": "lesson", "title": f"Lessons from {short}", "body": body,
+        "keywords": keywords, "tags": ["lesson", "job-result"], "job_id": info["job_id"],
+    }
+
+
+def write_from_job(job_dir, vault_root=None, source="hermes",
+                   index_cap=vault_note.DEFAULT_INDEX_CAP, update=False):
+    job_dir = Path(job_dir)
+    if not job_dir.is_dir():
+        raise ValueError(f"job folder not found: {job_dir}")
+    info = load_job(job_dir)
+    results = {"job_id": info["job_id"], "job_result": None, "lesson": None,
+               "lessons_found": []}
+    jn = build_job_note(info)
+    res = vault_note.write_note(
+        source=source, type=jn["type"], title=jn["title"], body=jn["body"],
+        keywords=jn["keywords"], tags=jn["tags"], job_id=jn["job_id"],
+        vault_root=vault_root, index_cap=index_cap, update=update,
+    )
+    results["job_result"] = res
+    lessons = extract_lessons(info["result"])
+    results["lessons_found"] = lessons
+    if lessons:
+        ln = build_lesson_note(info, lessons)
+        results["lesson"] = vault_note.write_note(
+            source=source, type=ln["type"], title=ln["title"], body=ln["body"],
+            keywords=ln["keywords"], tags=ln["tags"], job_id=ln["job_id"],
+            vault_root=vault_root, index_cap=index_cap, update=update,
+        )
+    return results
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Write a vault job-result note (and lesson note) from a finished job folder")
+    ap.add_argument("job_folder")
+    ap.add_argument("--vault-root", default=None)
+    ap.add_argument("--source", default="hermes", choices=vault_note.SOURCES)
+    ap.add_argument("--index-cap", type=int, default=vault_note.DEFAULT_INDEX_CAP)
+    ap.add_argument("--update", action="store_true")
+    args = ap.parse_args(argv)
+    try:
+        res = write_from_job(
+            args.job_folder, vault_root=args.vault_root, source=args.source,
+            index_cap=args.index_cap, update=args.update,
+        )
+    except (ValueError, TimeoutError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    vault_note._report_result("vault_note_from_job job-result", res["job_result"])
+    if res["lesson"] is not None:
+        vault_note._report_result("vault_note_from_job lesson", res["lesson"])
+    else:
+        print("vault_note_from_job lesson: none found in result.md")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
