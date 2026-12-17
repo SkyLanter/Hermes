@@ -312,6 +312,29 @@ class TestWorkerHook(unittest.TestCase):
         self.assertNotIn("--max-turns", cmd)
         self.assertNotIn("--run-budget", cmd)
 
+    def test_build_hermes_cmd_fallback_on_broken_json(self):
+        cfg = {"hermes_cmd": ["hermes"], "job_profile": "hermes-tune"}
+        text = brief("writing", "Blog post", "write an article")
+        d = Path("jobs") / "jobkey"
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "broken-job-types.json"
+            bad.write_text("{ not json", encoding="utf-8")
+            old = os.environ.get("HERMES_JOB_TYPES")
+            os.environ["HERMES_JOB_TYPES"] = str(bad)
+            try:
+                cmd = self.worker.build_hermes_cmd(cfg, text, d)
+            finally:
+                if old is None:
+                    os.environ.pop("HERMES_JOB_TYPES", None)
+                else:
+                    os.environ["HERMES_JOB_TYPES"] = old
+        self.assertEqual(cmd[:4], ["hermes", "-p", "hermes-tune", "-z"])
+        self.assertEqual(cmd[-2:], ["--usage-file", str(d / "usage.json")])
+        self.assertNotIn("-t", cmd)
+        self.assertNotIn("-s", cmd)
+        self.assertNotIn("[Call budget:", cmd[3])
+        self.assertTrue(cmd[3].endswith("===== END JOB BRIEF ====="))
+
     def test_hook_survives_missing_config(self):
         old = os.environ.get("HERMES_JOB_TYPES")
         os.environ["HERMES_JOB_TYPES"] = r"C:\AI\shared\hermes-tuning\b\config\no-such-file.json"
