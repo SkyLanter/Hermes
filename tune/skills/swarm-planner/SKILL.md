@@ -36,8 +36,9 @@ depends_on only for a real handoff); vague work with no clear output owner. If u
 
 - One sub-job per file, area or defect. Parallel by default: as many sub-jobs as is safe
   (2..max_subjobs, 8 in the test dispatcher), never more than there are independent output owners.
-- outputs: relative paths or branch names. No two sub-jobs may own overlapping paths (the same
-  path, or one folder containing the other). A sub-job edits only its own outputs/branch.
+- Output ownership: outputs are relative paths or branch names. No two sub-jobs may own
+  overlapping paths (the same path, or one folder containing the other). A sub-job edits only its
+  own outputs/branch.
 - depends_on: list of sub-job ids that must finish first; only for a real handoff (e.g. QA after
   art/audio/UI). Independent sub-jobs use [] so they run in parallel. No cycles, no unknown ids.
 - difficulty: "easy" = isolated docs/copy/template/text or small single-file fix; "hard" =

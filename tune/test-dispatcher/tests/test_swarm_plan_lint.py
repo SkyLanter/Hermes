@@ -7,6 +7,7 @@ Plain python, no test framework, no live paths:
 """
 import copy
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -245,6 +246,24 @@ def test_skill_has_three_worked_examples_and_unreal_rule():
                    "otherwise work as one job"):
         assert needed.lower() in flat, f"skill missing: {needed}"
     assert text.count("## Worked example") == 3, text.count("## Worked example")
+
+
+def test_skill_worked_examples_are_valid_plans():
+    skill = TUNE / "skills" / "swarm-planner" / "SKILL.md"
+    text = skill.read_text(encoding="utf-8")
+    blocks = re.findall(r"```json\s*\n(.*?)\n```", text, re.S)
+    assert len(blocks) == 4, f"expected 1 schema block + 3 worked example blocks, got {len(blocks)}"
+    for i, block in enumerate(blocks[1:], 1):
+        try:
+            data = json.loads(block)
+        except ValueError as e:
+            raise AssertionError(f"worked example {i} is not valid JSON: {e}")
+        rc, out = lint_plan_file(data)
+        assert rc == 0 and "SWARM-PLAN-LINT PASS" in out, f"worked example {i} fails lint:\n{out}"
+    # example 2 must show the QA-after-others dependency
+    ex2 = json.loads(blocks[2])
+    qa = [s for s in ex2["subjobs"] if s["id"] == "qa"][0]
+    assert qa["depends_on"] == ["art", "audio", "ui"], qa
 
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
