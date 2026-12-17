@@ -14,10 +14,15 @@ Rules (Boss, 07:27-07:30 PT Dec 17 2026):
     argument decides the 30/70 vs 50/50 split), and every choose() logs one PROVIDER-SPREAD line.
 
 Public API:
-  choose(subjobs, health=None, now=None, *, openkodo_capacity=None) -> dict
+  choose(subjobs, health=None, now=None, *, openkodo_capacity=None, avoid=None) -> dict
   pin_for(provider) -> dict            launch flags + model slugs for one provider
   launch_args(assignment_or_provider) -> list[str]   ["--provider", P, "-m", M] for hermes CLI
   switch_epoch() -> float              epoch of Sun 2026-12-20 16:00 PT (2026-12-21 00:00 UTC)
+  classify_provider_error(text) -> "limit" | "error" | None   (B7z mid-run pin failover)
+  failover(failed_provider, error="", *, subjob=None, running=None, health=None, now=None,
+           openkodo_capacity=None) -> dict   B7z: move a failed pin to another allowed provider
+           or HOLD (queue); result["requeue"]["cls"] == "limit" (never counts a retry, never
+           fails the parent) - see the B7z block at the end of this docstring
   NebiusRefused(ValueError)
 
 subjobs: ordered list of sub-job ids (str/int) or dicts.
@@ -48,14 +53,36 @@ Return dict:
   schema "provider-spread/1", at, mode ("assign"|"hold"|"empty"), hold, held, reason,
   model, ratio_opencode_go, ratio_goat, switch_at, counts, providers_used,
   assignments: [{index, subjob, provider, provider_label, model, pin, fixed}], health, line.
+
+B7z failover (mid-run limit/error on a pinned GOAT or OpenCode Go child):
+  classify_provider_error(text) -> "limit" (429/rate limit/quota/credits/allowance) or "error"
+  (5xx, timeout, connection reset, upstream/provider unavailable, auth/payment) or None (normal
+  job-quality failure - do NOT failover).
+  failover(failed_provider, error, subjob=..., running=[other running {"id","provider"}...],
+           health=...) runs choose() with the failed provider in avoid=[failed_provider] and the
+           failed child as the only unassigned slot; the other running children keep their pins.
+  * action "switch": provider/pin/launch_args for the replacement provider, always != failed.
+  * action "hold": no allowed provider left -> queue (hold=True, queue=True, held=[subjob]).
+  * action "none": the error text is a normal job-quality failure (classify_provider_error None)
+    -> no provider failover; keep the existing quality/review path.
+  * "switch"/"hold" always set: counted_attempt=False, retries_used=0, parent_failed=False and
+    requeue={"cls": "limit", "counts_attempt": False} - the dispatcher must requeue with
+    cls="limit" (refunds the attempt, never reaches max_attempts, parent stays swarming); the
+    merge hook is written in tune/proposed-live/provider-spread.md section 4.
+  * Never Nebius: failed_provider "nebius" raises NebiusRefused; no assignment ever returns it.
 """
 from __future__ import annotations
 
 import logging
+import re
 import time
 from datetime import datetime, timezone
 
 SCHEMA = "provider-spread/1"
+FAILOVER_SCHEMA = "provider-spread/failover/1"
+PIN_SCHEMA = "provider-spread/pin/1"
+FAILOVER_RETRY_CLASS = "limit"
+FAILOVER_HTTP = (500, 501, 502, 503, 504, 520, 521, 522, 523, 524, 529)
 MODEL = "deepseek-v4.1-flash-1214"
 
 OPENKODO = "openkodo"
@@ -139,6 +166,62 @@ def normalize_provider(provider):
     if s in ("goat", "commandcode", "command_code"):
         return GOAT
     return None
+
+
+_LIMIT_ERROR_RE = re.compile(
+    r"\b429\b|provider limited|all providers limited|rate[ _-]?limit|usage limit|quota|"
+    r"credit limit|out of credits|insufficient (?:credits|quota|balance)|allowance|"
+    r"too many requests|limit exceeded|limit reached", re.I)
+_PROVIDER_ERROR_RE = re.compile(
+    r"\b(?:500|501|502|503|504|520|521|522|523|524|529)\b|internal server error|bad gateway|"
+    r"service unavailable|gateway time-?out|overloaded|timed? ?out|timeout|"
+    r"connection (?:reset|refused|aborted|closed|error)|remotely closed|"
+    r"name or service not known|temporary failure in name resolution|"
+    r"upstream (?:error|unavailable|failed)|provider (?:error|unavailable|failed|down)|"
+    r"model (?:not available|unavailable)|invalid api key|unauthori[sz]ed|forbidden|"
+    r"payment required|api error", re.I)
+
+
+def classify_provider_error(text):
+    """B7z: 'limit' | 'error' | None for a pinned child's failure text.
+
+    'limit' covers 429 / rate limit / usage limit / quota / credits / allowance; 'error' covers
+    HTTP 5xx, timeout, connection reset, upstream / provider unavailable, auth and payment.
+    None means it does not look like a provider failure (normal job-quality failure -> no failover).
+    """
+    t = str(text or "")
+    if not t.strip():
+        return None
+    if _LIMIT_ERROR_RE.search(t):
+        return "limit"
+    if _PROVIDER_ERROR_RE.search(t):
+        return "error"
+    return None
+
+
+def is_provider_error(text):
+    """True when classify_provider_error(text) says limit or error."""
+    return classify_provider_error(text) is not None
+
+
+def _avoid_set(avoid):
+    if avoid is None:
+        return set()
+    if isinstance(avoid, (str, bytes)):
+        avoid = [avoid]
+    if not hasattr(avoid, "__iter__"):
+        raise TypeError("avoid must be a list of provider ids")
+    out = set()
+    for a in avoid:
+        _check_nebius(a, "avoid")
+        k = normalize_provider(a)
+        if k is None:
+            if str(a or "").strip():
+                raise ValueError("avoid: unknown provider %r; allowed: %s"
+                                 % (a, ", ".join(PROVIDERS)))
+            continue
+        out.add(k)
+    return out
 
 
 def pin_for(provider):
@@ -332,8 +415,12 @@ def _fill_slots(norm, avail, counts, ratio_opencode, ratio_goat):
     return assigned
 
 
-def choose(subjobs, health=None, now=None, *, openkodo_capacity=None):
-    """Assign each concurrently-running sub-job a provider. Deterministic, logged, pure."""
+def choose(subjobs, health=None, now=None, *, openkodo_capacity=None, avoid=None):
+    """Assign each concurrently-running sub-job a provider. Deterministic, logged, pure.
+
+    avoid: optional provider ids treated as unavailable for this call only (B7z failover uses
+    avoid=[failed_provider]); it never mutates the health input and never allows Nebius.
+    """
     at = time.time() if now is None else float(now)
     sw = switch_epoch()
     ratio_goat = 0.7 if at < sw else 0.5
@@ -345,6 +432,7 @@ def choose(subjobs, health=None, now=None, *, openkodo_capacity=None):
     ids = [s["id"] for s in norm]
     cap = _openkodo_capacity(health, openkodo_capacity)
     states = {p: provider_state(health, p) for p in PROVIDERS}
+    avoided = _avoid_set(avoid)
 
     result = {
         "schema": SCHEMA,
@@ -362,6 +450,7 @@ def choose(subjobs, health=None, now=None, *, openkodo_capacity=None):
         "providers_used": [],
         "assignments": [],
         "health": states,
+        "avoid": [p for p in PROVIDERS if p in avoided],
         "line": "",
     }
 
@@ -371,7 +460,7 @@ def choose(subjobs, health=None, now=None, *, openkodo_capacity=None):
         logger.info(result["line"])
         return result
 
-    avail = [p for p in PROVIDERS if _available(health, p)]
+    avail = [p for p in PROVIDERS if _available(health, p) and p not in avoided]
     if isinstance(health, dict) and health.get("all_limited") is True:
         avail = []
     if not avail:
@@ -416,6 +505,107 @@ def choose(subjobs, health=None, now=None, *, openkodo_capacity=None):
                          " ".join("%s=%s" % (a["subjob"], a["provider"]) for a in assignments)))
     logger.info(result["line"])
     return result
+
+
+def failover(failed_provider, error="", *, subjob=None, running=None, health=None, now=None,
+             openkodo_capacity=None):
+    """B7z: move one pinned child off a provider that hit a mid-run limit/error.
+
+    The failed provider is put in choose(avoid=[...]); other running pinned children keep their
+    pins. Never counts a retry and never fails the parent: result["requeue"] is always
+    {"cls": "limit", "counts_attempt": False, "retries_used": 0, "parent_failed": False}.
+    Returns action "switch" (provider/pin/launch_args for another allowed provider) or "hold"
+    (queue: hold=True, queue=True, held=[subjob]).
+    """
+    at = time.time() if now is None else float(now)
+    fp = normalize_provider(failed_provider)
+    if fp is None:
+        raise ValueError("unknown failed provider %r; allowed: %s"
+                         % (failed_provider, ", ".join(PROVIDERS)))
+    raw_cls = classify_provider_error(error)
+    if str(error or "").strip() and raw_cls is None:
+        # Normal job-quality failure (e.g. gate self-score too low): never a provider failover.
+        out = {
+            "schema": FAILOVER_SCHEMA, "at": at, "action": "none", "hold": False, "queue": False,
+            "held": [], "reason": "not a provider failure", "from_provider": fp, "error_class": None,
+            "provider": None, "provider_label": None, "model": MODEL, "pin": None, "launch_args": [],
+            "requeue": {"cls": None, "counts_attempt": None, "retries_used": 0, "parent_failed": False},
+            "counted_attempt": None, "retries_used": 0, "parent_failed": False,
+            "counts": {p: 0 for p in PROVIDERS}, "providers_used": [], "assignments": [],
+            "health": {p: provider_state(health, p) for p in PROVIDERS}, "avoid": [],
+            "line": "PROVIDER-FAILOVER %s from=%s -> NONE (not a provider failure)" % (subjob, fp),
+        }
+        logger.info(out["line"])
+        return out
+    cls = raw_cls or "error"
+    sid = str(subjob) if subjob not in (None, "") else "failed-subjob"
+    others = []
+    if running is not None:
+        if isinstance(running, (str, bytes)) or not hasattr(running, "__iter__"):
+            raise TypeError("running must be an ordered list of running sub-jobs (ids or dicts)")
+        for r in running:
+            if isinstance(r, dict):
+                rid = None
+                for k in ("id", "subjob", "key", "name"):
+                    if r.get(k) not in (None, ""):
+                        rid = r.get(k)
+                        break
+                if rid is not None and str(rid) == sid:
+                    continue
+                others.append(r)
+            elif str(r) != sid:
+                others.append(r)
+    entries = list(others) + [{"id": sid}]
+    res = choose(entries, health, at, openkodo_capacity=openkodo_capacity, avoid=[fp])
+
+    requeue = {"cls": FAILOVER_RETRY_CLASS, "counts_attempt": False,
+               "retries_used": 0, "parent_failed": False}
+    out = {
+        "schema": FAILOVER_SCHEMA,
+        "at": at,
+        "action": "hold",
+        "hold": True,
+        "queue": True,
+        "held": [sid],
+        "reason": res["reason"],
+        "from_provider": fp,
+        "error_class": cls,
+        "provider": None,
+        "provider_label": None,
+        "model": MODEL,
+        "pin": None,
+        "launch_args": [],
+        "requeue": requeue,
+        "counted_attempt": False,
+        "retries_used": 0,
+        "parent_failed": False,
+        "counts": res["counts"],
+        "providers_used": res["providers_used"],
+        "assignments": res["assignments"],
+        "health": res["health"],
+        "avoid": res["avoid"],
+        "line": "",
+    }
+    chosen = None
+    for a in res["assignments"]:
+        if str(a["subjob"]) == sid and not a["fixed"]:
+            chosen = a
+            break
+    if chosen is not None and chosen["provider"] != fp:
+        pin = dict(chosen["pin"])
+        pin.update({"schema": PIN_SCHEMA, "provider": chosen["provider"], "model": MODEL,
+                    "job_id": sid, "assigned_at": at, "failover_from": fp})
+        out.update(action="switch", hold=False, queue=False, held=[], reason="",
+                   provider=chosen["provider"], provider_label=chosen["provider_label"],
+                   pin=pin, launch_args=launch_args(pin))
+        out["line"] = ("PROVIDER-FAILOVER %s from=%s class=%s -> switch %s (%s) requeue=limit "
+                       "counts_attempt=False"
+                       % (sid, fp, cls, chosen["provider"], " ".join(out["launch_args"])))
+    else:
+        out["line"] = ("PROVIDER-FAILOVER %s from=%s class=%s -> HOLD queue reason=%s requeue=limit "
+                       "counts_attempt=False" % (sid, fp, cls, out["reason"]))
+    logger.info(out["line"])
+    return out
 
 
 def _demo():
