@@ -1,9 +1,16 @@
-# setup-laptop-slave-profile.ps1 - R1-C C2: create the 'hermes-slave' profile on a laptop (clone of HARD) and
-# point the laptop worker at it (worker.json "job_profile": "hermes-slave").
+# setup-laptop-slave-profile.ps1 - R1-C C2 (R2-CRED rework): create the 'hermes-slave' profile on a laptop
+# (clone of HARD, except credentials) and point the laptop worker at it (worker.json "job_profile": "hermes-slave").
 #
 # Runs ON the laptop (Scar / Acer) at merge time by Retard. NOT run by the tuning job (laptops are read-only here).
 # Default is a DRY RUN: prints WHATIF lines and changes nothing. Add -Apply to write. -Rollback undoes one apply
 # (it executes the rollback; add -DryRun to only print what a rollback would do).
+#
+# Credential rule (R2-CRED): the new profile gets NO copy of HARD\.env and NO auth.json. HARD\.env is shared by an
+# NTFS link (symbolic link first; hardlink fallback when symlink privilege is missing) so only one copy of the
+# secret file exists on disk. Hermes profiles do not inherit the root home .env: `hermes -p <profile>` sets
+# HERMES_HOME to profiles\<profile> and the env loader reads only <HERMES_HOME>/.env (verified in the laptops'
+# Hermes source; see README.md). The link is created BEFORE any clone copy; if it cannot be created the script
+# refuses and leaves no profile and no worker.json change - it never falls back to copying .env.
 #
 # What -Apply does (in this order):
 #   1. refuses when a device-router worker.py process is running (unless -AllowRunning): the running worker keeps
@@ -11,17 +18,22 @@
 #   2. refuses when profiles\hermes-slave already exists and was NOT created by this script (marker file
 #      .tune-r1c-profile.json) - an existing profile is never overwritten or deleted;
 #   3. writes a backup folder <HermesHome>\backups\laptop-slave-<stamp>\ with worker.json (if present) and
-#      manifest.json (schema, paths, sha256 before, created flags) BEFORE changing anything;
-#   4. copies the clone set from profiles\HARD to profiles\hermes-slave: config.yaml, .env, SOUL.md, hwiki.json,
-#      log_hash_salt and the dirs plugins, skills, memories, hooks, platforms, skins. It does NOT copy state.db*,
-#      locks, logs, sessions, cron, caches, backups, telemetry, pairing, plans, projects.db, plugin-data, runtime;
-#   5. writes profiles\hermes-slave\profile.yaml (display name/description) and the marker file;
-#   6. sets "job_profile": "hermes-slave" in worker.json, keeping every other key (hermes_cmd, hermes_home, env)
+#      manifest.json (schema, paths, sha256 before, created flags, env link mode) BEFORE changing anything;
+#   4. creates profiles\hermes-slave and links .env -> profiles\HARD\.env (symbolic link or hardlink, no copy;
+#      env link mode Auto/Symlink/Hardlink); refuses and cleans up if the link cannot be made;
+#   5. copies the non-secret clone set from profiles\HARD to profiles\hermes-slave: config.yaml, SOUL.md,
+#      hwiki.json, log_hash_salt and the dirs plugins, skills, memories, hooks, platforms, skins. It does NOT copy
+#      .env, auth.json, state.db*, locks, logs, sessions, cron, caches, backups, telemetry, pairing, plans,
+#      projects.db, plugin-data, runtime;
+#   6. writes profiles\hermes-slave\profile.yaml (display name/description) and the marker file;
+#   7. sets "job_profile": "hermes-slave" in worker.json, keeping every other key (hermes_cmd, hermes_home, env)
 #      untouched; writes UTF-8 without BOM so json.load() in worker.py can read it.
-# Idempotent: a second -Apply after a successful apply prints SLAVE-EXISTS / VERIFY lines and exits 0.
+# Idempotent: a second -Apply after a successful apply prints SLAVE-EXISTS / VERIFY lines and exits 0 (it also
+# verifies .env is still a link to HARD\.env and refuses if someone turned it into a copy).
 #
 # Rollback: -Rollback [-RollbackStamp <stamp>] (default: newest laptop-slave-* manifest): restores worker.json
 # byte-for-byte from the backup and removes the profile dir only when the manifest says this script created it.
+# Removing the profile dir removes the .env link only; HARD\.env is never touched.
 #
 # Exit codes: 0 ok / nothing to do; 2 refused or failed.
 [CmdletBinding()]
@@ -31,6 +43,8 @@ param(
     [string]$TargetProfile = 'hermes-slave',
     [string]$WorkerJson = 'C:\AI\device-router\worker.json',
     [string]$BackupRoot = '',
+    [ValidateSet('Auto', 'Symlink', 'Hardlink')]
+    [string]$EnvLinkMode = 'Auto',
     [switch]$Apply,
     [switch]$DryRun,
     [switch]$Rollback,
@@ -43,10 +57,13 @@ $profilesDir = Join-Path $HermesHome 'profiles'
 $src = Join-Path $profilesDir $SourceProfile
 $dst = Join-Path $profilesDir $TargetProfile
 $markerName = '.tune-r1c-profile.json'
+$envName = '.env'
 $cloneDirs = @('plugins', 'skills', 'memories', 'hooks', 'platforms', 'skins')
-$cloneFiles = @('config.yaml', '.env', 'SOUL.md', 'hwiki.json', 'log_hash_salt')
+$cloneFiles = @('config.yaml', 'SOUL.md', 'hwiki.json', 'log_hash_salt')
 $excluded = @('state.db', 'sessions', 'cron', 'logs', 'backups', 'cache', 'audio_cache', 'image_cache', 'telemetry',
               'pairing', 'plans', 'projects.db', 'plugin-data', 'runtime', 'plugin-update-checks', 'workspace')
+$srcEnvPath = Join-Path $src $envName
+$dstEnvPath = Join-Path $dst $envName
 
 function Say([string]$m) { Write-Output $m }
 function Fail([string]$m) { Write-Output ("SLAVE-REFUSED " + $m); exit 2 }
@@ -70,6 +87,104 @@ function Write-JsonNoBom([string]$p, $obj) {
     $enc = New-Object System.Text.UTF8Encoding($false)
     [IO.File]::WriteAllText($p, $json + "`r`n", $enc)
 }
+function Test-ReparsePoint([string]$p) {
+    $it = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+    if (-not $it) { return $false }
+    return [bool]($it.Attributes -band [IO.FileAttributes]::ReparsePoint)
+}
+function Get-LinkTargetPath([string]$p) {
+    $it = Get-Item -LiteralPath $p -Force
+    $t = $null
+    try { $t = $it.Target } catch { $t = $null }
+    if ($t -is [array]) { $t = $t[0] }
+    if (-not $t) { return '' }
+    $t = [string]$t
+    if (-not [IO.Path]::IsPathRooted($t)) { $t = Join-Path (Split-Path -Parent $p) $t }
+    try { return [IO.Path]::GetFullPath($t) } catch { return $t }
+}
+function Get-HardlinkList([string]$p) {
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return @() }
+    $exe = Join-Path $env:SystemRoot 'System32\fsutil.exe'
+    if (-not (Test-Path -LiteralPath $exe)) { return @() }
+    $out = & $exe hardlink list $p 2>$null
+    if (-not $out) { return @() }
+    return @($out | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
+}
+function Test-SameFileHardlink([string]$a, [string]$b) {
+    try {
+        $fa = [IO.Path]::GetFullPath($a).ToLowerInvariant()
+        $fb = [IO.Path]::GetFullPath($b).ToLowerInvariant()
+    } catch { return $false }
+    if ($fa -eq $fb) { return $true }
+    $wantB = ($fb -replace '^[a-z]:', '')
+    foreach ($l in (Get-HardlinkList $a)) {
+        if ($l.ToLowerInvariant().EndsWith($wantB)) { return $true }
+    }
+    $wantA = ($fa -replace '^[a-z]:', '')
+    foreach ($l in (Get-HardlinkList $b)) {
+        if ($l.ToLowerInvariant().EndsWith($wantA)) { return $true }
+    }
+    return $false
+}
+function Get-EnvLinkState([string]$srcEnv, [string]$dstEnv) {
+    $srcExists = Test-Path -LiteralPath $srcEnv -PathType Leaf
+    $dstExists = Test-Path -LiteralPath $dstEnv -PathType Leaf
+    $kind = 'absent'
+    $target = ''
+    $ok = $false
+    if ($dstExists) {
+        if (Test-ReparsePoint $dstEnv) {
+            $kind = 'symlink'
+            $target = Get-LinkTargetPath $dstEnv
+            try { $want = [IO.Path]::GetFullPath($srcEnv) } catch { $want = $srcEnv }
+            $ok = $srcExists -and ($target.ToLowerInvariant() -eq $want.ToLowerInvariant())
+        } elseif ($srcExists -and (Test-SameFileHardlink $dstEnv $srcEnv)) {
+            $kind = 'hardlink'
+            $target = [IO.Path]::GetFullPath($srcEnv)
+            $ok = $true
+        } else {
+            $kind = 'copy'
+            $ok = $false
+        }
+    } elseif (-not $srcExists) {
+        $kind = 'absent'
+        $ok = $true
+    } else {
+        $kind = 'missing'
+        $ok = $false
+    }
+    return [pscustomobject]@{
+        src_exists = $srcExists; dst_exists = $dstExists; kind = $kind; target = $target;
+        ok = $ok; copied = ($kind -eq 'copy')
+    }
+}
+function New-EnvLink([string]$srcEnv, [string]$dstEnv, [string]$mode) {
+    if (-not (Test-Path -LiteralPath $srcEnv -PathType Leaf)) { return 'absent' }
+    $tries = @()
+    if ($mode -eq 'Auto') { $tries = @('symlink', 'hardlink') } else { $tries = @($mode.ToLowerInvariant()) }
+    $errs = @()
+    foreach ($t in $tries) {
+        try {
+            if ($t -eq 'symlink') {
+                New-Item -ItemType SymbolicLink -Path $dstEnv -Target $srcEnv -ErrorAction Stop | Out-Null
+            } else {
+                New-Item -ItemType HardLink -Path $dstEnv -Target $srcEnv -ErrorAction Stop | Out-Null
+            }
+        } catch {
+            $errs += ($t + ': ' + $_.Exception.Message)
+            continue
+        }
+        $st = Get-EnvLinkState $srcEnv $dstEnv
+        if ($st.ok -and $st.kind -eq $t) { return $st.kind }
+        $errs += ($t + ': verification failed (kind=' + $st.kind + ')')
+        if (Test-Path -LiteralPath $dstEnv) {
+            try {
+                if (Test-ReparsePoint $dstEnv) { [IO.File]::Delete($dstEnv) } else { Remove-Item -LiteralPath $dstEnv -Force }
+            } catch { }
+        }
+    }
+    throw ("cannot link " + $envName + " to " + $srcEnv + " without copying (" + ($errs -join ' | ') + ")")
+}
 function New-Backup([string]$stamp) {
     $dir = Join-Path $BackupRoot ("laptop-slave-" + $stamp)
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -90,6 +205,9 @@ function New-Backup([string]$stamp) {
         worker_json_sha256_before = $wsha
         created_profile = $false
         worker_json_changed = $false
+        env_link_mode = 'none'
+        env_link_target = ''
+        env_copied = $false
     }
     Write-JsonNoBom (Join-Path $dir 'manifest.json') $man
     return @{ dir = $dir; manifest = $man }
@@ -113,7 +231,7 @@ if ($Rollback) {
     $man = Read-JsonFile $mp
     if ($DryRun) {
         Say ("WHATIF rollback: would restore " + $man.worker_json + " from " + (Join-Path $pick.FullName 'worker.json'))
-        Say ("WHATIF rollback: would remove profile dir " + $dst + " (created_profile=" + $man.created_profile + ")")
+        Say ("WHATIF rollback: would remove profile dir " + $dst + " (created_profile=" + $man.created_profile + ", env_link_mode=" + $man.env_link_mode + ")")
         Say ("ROLLBACK-DRYRUN backup=" + $pick.Name)
         exit 0
     }
@@ -125,11 +243,27 @@ if ($Rollback) {
         if ($after -ne $man.worker_json_sha256_before) { Fail "worker.json restore hash mismatch ($after)" }
         Say ("ROLLBACK worker.json restored sha256=" + $after.Substring(0, 12) + " from=" + $pick.Name)
     }
+    $srcEnvForRollback = Join-Path (Join-Path $profilesDir ([string]$man.source_profile)) $envName
+    $srcEnvHashBefore = Get-Sha256 $srcEnvForRollback
     if ($man.created_profile -and (Test-Path -LiteralPath $dst)) {
         $mk = Join-Path $dst $markerName
         if (-not (Test-Path -LiteralPath $mk)) { Fail "refusing to delete $dst - no $markerName marker (not created by this script)" }
+        # Remove a linked .env FIRST as a link only (never follow it to HARD\.env); hardlinks just lose one name.
+        $rollEnv = Join-Path $dst $envName
+        if (Test-Path -LiteralPath $rollEnv) {
+            if (Test-ReparsePoint $rollEnv) {
+                [IO.File]::Delete($rollEnv)
+                Say ("ROLLBACK removed .env symlink only (target untouched): " + $srcEnvForRollback)
+            } else {
+                Remove-Item -LiteralPath $rollEnv -Force
+            }
+        }
         Remove-Item -LiteralPath $dst -Recurse -Force
         Say ("ROLLBACK profile removed " + $dst)
+        $srcEnvHashAfter = Get-Sha256 $srcEnvForRollback
+        if ($srcEnvHashBefore -and ($srcEnvHashAfter -ne $srcEnvHashBefore)) {
+            Fail "rollback changed or removed source .env ($srcEnvForRollback) - inspect immediately"
+        }
     }
     Say ("ROLLBACK-OK backup=" + $pick.Name)
     exit 0
@@ -148,7 +282,7 @@ if ($workerObj -ne $null -and ($workerObj.PSObject.Properties.Name -contains 'jo
     $hasKey = $true; $curVal = [string]$workerObj.job_profile
 }
 
-Say ("STATUS host=" + $env:COMPUTERNAME + " hermes_home=" + $HermesHome + " source=" + $SourceProfile + " target=" + $TargetProfile)
+Say ("STATUS host=" + $env:COMPUTERNAME + " hermes_home=" + $HermesHome + " source=" + $SourceProfile + " target=" + $TargetProfile + " env_link_mode=" + $EnvLinkMode)
 Say ("STATUS target_exists=" + $exists + " created_by_this_script=" + $createdByUs + " worker_json_exists=" + $workerExists + " job_profile=" + $(if ($hasKey) { $curVal } else { '<missing>' }))
 
 if ($exists -and -not $createdByUs) { Fail "profile dir $dst already exists and was not created by this script; left untouched" }
@@ -157,9 +291,13 @@ if ($workerObj.PSObject.Properties.Name -contains 'job_profile' -and $curVal -ne
     Fail "worker.json already has job_profile='$curVal' (expected '$TargetProfile' or missing); left untouched"
 }
 if ($exists -and $createdByUs -and $hasKey -and $curVal -eq $TargetProfile) {
-    $nSrc = @(Get-ChildItem -LiteralPath $src -Force | Where-Object { $cloneFiles -contains $_.Name -or $cloneDirs -contains $_.Name }).Count
-    Say ("SLAVE-EXISTS created_by_this_script=True worker_job_profile=" + $curVal + " - nothing to do (idempotent)")
-    Say ("VERIFY profile_dir=True profile_yaml=" + (Test-Path -LiteralPath (Join-Path $dst 'profile.yaml')) + " config_yaml=" + (Test-Path -LiteralPath (Join-Path $dst 'config.yaml')) + " env_file=" + (Test-Path -LiteralPath (Join-Path $dst '.env')))
+    $envState = Get-EnvLinkState $srcEnvPath $dstEnvPath
+    $noAuth = -not (Test-Path -LiteralPath (Join-Path $dst 'auth.json'))
+    if (-not $envState.ok) {
+        Fail ("existing profile $dst has $envName kind=" + $envState.kind + " (not a link to $srcEnvPath); refusing to keep a copied credential file - run -Rollback then -Apply")
+    }
+    Say ("SLAVE-EXISTS created_by_this_script=True worker_job_profile=" + $curVal + " env_link=" + $envState.kind + " env_link_ok=True - nothing to do (idempotent)")
+    Say ("VERIFY profile_dir=True profile_yaml=" + (Test-Path -LiteralPath (Join-Path $dst 'profile.yaml')) + " config_yaml=" + (Test-Path -LiteralPath (Join-Path $dst 'config.yaml')) + " env_link=" + $envState.kind + " env_link_ok=True env_copy_absent=True auth_json_absent=" + $noAuth)
     exit 0
 }
 
@@ -176,6 +314,11 @@ foreach ($f in $cloneFiles) {
         $plan += ("file " + $f + " (" + (Get-Item -LiteralPath (Join-Path $src $f)).Length + " B)")
     }
 }
+if (Test-Path -LiteralPath $srcEnvPath -PathType Leaf) {
+    $plan += ("link " + $envName + " -> " + $srcEnvPath + " (no copy; mode=" + $EnvLinkMode + ")")
+} else {
+    $plan += ("no " + $envName + " in " + $SourceProfile + " (no env link)")
+}
 foreach ($d in $cloneDirs) {
     if (Test-Path -LiteralPath (Join-Path $src $d) -PathType Container) {
         $n = @(Get-ChildItem -LiteralPath (Join-Path $src $d) -Recurse -Force -ErrorAction SilentlyContinue |
@@ -186,53 +329,82 @@ foreach ($d in $cloneDirs) {
 foreach ($x in $excluded) {
     if (Test-Path -LiteralPath (Join-Path $src $x)) { $plan += ("skip " + $x) }
 }
+if ($src -and (Test-Path -LiteralPath (Join-Path $src 'auth.json'))) { $plan += 'skip auth.json (never copied)' }
 if (-not $Apply -or $DryRun) {
     Say ("WHATIF clone " + $src + " -> " + $dst + " : " + ($plan -join '; '))
     Say ("WHATIF write " + (Join-Path $dst 'profile.yaml') + " (display_name Hermes's slave / laptop job profile)")
     Say ("WHATIF set worker.json job_profile=" + $TargetProfile + " in " + $WorkerJson + " (keep hermes_cmd, hermes_home, env)")
     Say ("WHATIF backup " + (Join-Path $BackupRoot ("laptop-slave-" + $stamp)) + " (worker.json + manifest.json)")
-    Say ("SLAVE-DRYRUN target=" + $TargetProfile + " - nothing changed (add -Apply)")
+    Say ("SLAVE-DRYRUN target=" + $TargetProfile + " env_link_mode=" + $EnvLinkMode + " - nothing changed (add -Apply)")
     exit 0
 }
 
 $bk = New-Backup $stamp
 New-Item -ItemType Directory -Path $dst -Force | Out-Null
-$copiedFiles = 0
-foreach ($f in $cloneFiles) {
-    $sp = Join-Path $src $f
-    if (Test-Path -LiteralPath $sp -PathType Leaf) {
-        Copy-Item -LiteralPath $sp -Destination (Join-Path $dst $f) -Force
-        $copiedFiles++
-    }
+try {
+    $envKind = New-EnvLink $srcEnvPath $dstEnvPath $EnvLinkMode
+} catch {
+    try { Remove-Item -LiteralPath $dst -Recurse -Force } catch { }
+    Fail ("env link failed: " + $_.Exception.Message + " - refusing to copy " + $envName + " (no secret copies); profile not created")
 }
-$copiedDirs = 0
-foreach ($d in $cloneDirs) {
-    $sp = Join-Path $src $d
-    if (Test-Path -LiteralPath $sp -PathType Container) {
-        Copy-Item -LiteralPath $sp -Destination (Join-Path $dst $d) -Recurse -Force
-        $copiedDirs++
-    }
+$envState = Get-EnvLinkState $srcEnvPath $dstEnvPath
+if (-not $envState.ok) {
+    try { Remove-Item -LiteralPath $dst -Recurse -Force } catch { }
+    Fail ("env link verification failed (kind=" + $envState.kind + "); profile not created")
 }
-foreach ($d in @('memories', 'workspace')) {
-    $dp = Join-Path $dst $d
-    if (-not (Test-Path -LiteralPath $dp)) { New-Item -ItemType Directory -Path $dp -Force | Out-Null }
-}
-$enc = New-Object System.Text.UTF8Encoding($false)
-$profileYaml = @"
-display_name: "Hermes's slave"
-description: "Laptop job profile (cloned from $SourceProfile for device-router jobs, R1-C C2)."
-description_auto: false
-"@
-[IO.File]::WriteAllText((Join-Path $dst 'profile.yaml'), $profileYaml + "`n", $enc)
+$bk.manifest.created_profile = $true
+$bk.manifest.env_link_mode = $envState.kind
+$bk.manifest.env_link_target = $(if ($envState.src_exists) { $srcEnvPath } else { '' })
+$bk.manifest.env_copied = $false
+Write-JsonNoBom (Join-Path $bk.dir 'manifest.json') $bk.manifest
+# Marker goes down BEFORE the remaining copies so a failed/partial copy can always be rolled back.
 $marker = [ordered]@{
-    schema = 'hermes-laptop-slave-profile/1'
+    schema = 'hermes-laptop-slave-profile/2'
     created_by = 'tune/proposed-live/laptop-profile/setup-laptop-slave-profile.ps1'
     source_profile = $SourceProfile
     target_profile = $TargetProfile
     backup = $bk.dir
     stamp = $stamp
+    env_link = [ordered]@{
+        name = $envName
+        mode = $envState.kind
+        target = $(if ($envState.src_exists) { $srcEnvPath } else { '' })
+        copied = $false
+    }
 }
 Write-JsonNoBom (Join-Path $dst $markerName) $marker
+
+$copiedFiles = 0
+$copiedDirs = 0
+try {
+    foreach ($f in $cloneFiles) {
+        $sp = Join-Path $src $f
+        if (Test-Path -LiteralPath $sp -PathType Leaf) {
+            Copy-Item -LiteralPath $sp -Destination (Join-Path $dst $f) -Force
+            $copiedFiles++
+        }
+    }
+    foreach ($d in $cloneDirs) {
+        $sp = Join-Path $src $d
+        if (Test-Path -LiteralPath $sp -PathType Container) {
+            Copy-Item -LiteralPath $sp -Destination (Join-Path $dst $d) -Recurse -Force
+            $copiedDirs++
+        }
+    }
+    foreach ($d in @('memories', 'workspace')) {
+        $dp = Join-Path $dst $d
+        if (-not (Test-Path -LiteralPath $dp)) { New-Item -ItemType Directory -Path $dp -Force | Out-Null }
+    }
+    $enc = New-Object System.Text.UTF8Encoding($false)
+    $profileYaml = @"
+display_name: "Hermes's slave"
+description: "Laptop job profile (cloned from $SourceProfile for device-router jobs, R1-C C2)."
+description_auto: false
+"@
+    [IO.File]::WriteAllText((Join-Path $dst 'profile.yaml'), $profileYaml + "`n", $enc)
+} catch {
+    Fail ("copy failed: " + $_.Exception.Message + " - partial profile left at " + $dst + "; run -Rollback -RollbackStamp " + $stamp)
+}
 
 $changed = $false
 if (-not ($hasKey -and $curVal -eq $TargetProfile)) {
@@ -242,12 +414,18 @@ if (-not ($hasKey -and $curVal -eq $TargetProfile)) {
 }
 $bk.manifest.created_profile = $true
 $bk.manifest.worker_json_changed = $changed
+$bk.manifest.env_link_mode = $envState.kind
+$bk.manifest.env_link_target = $(if ($envState.src_exists) { $srcEnvPath } else { '' })
+$bk.manifest.env_copied = $false
 Write-JsonNoBom (Join-Path $bk.dir 'manifest.json') $bk.manifest
 # re-read the written worker.json (verify as the worker would see it)
 $check = Read-JsonFile $WorkerJson
 $ok = ($check.PSObject.Properties.Name -contains 'job_profile') -and ([string]$check.job_profile -eq $TargetProfile)
-Say ("APPLIED profile=" + $dst + " files=" + $copiedFiles + " dirs=" + $copiedDirs + " worker_json_changed=" + $changed + " backup=" + $bk.dir)
-Say ("VERIFY job_profile=" + $(if ($ok) { [string]$check.job_profile } else { 'MISSING' }) + " hermes_cmd_kept=" + ($null -ne $check.hermes_cmd) + " hermes_home_kept=" + ($null -ne $check.hermes_home) + " config_yaml=" + (Test-Path -LiteralPath (Join-Path $dst 'config.yaml')) + " env_file=" + (Test-Path -LiteralPath (Join-Path $dst '.env')))
+$stFinal = Get-EnvLinkState $srcEnvPath $dstEnvPath
+$noAuth = -not (Test-Path -LiteralPath (Join-Path $dst 'auth.json'))
+Say ("APPLIED profile=" + $dst + " files=" + $copiedFiles + " dirs=" + $copiedDirs + " env_link=" + $stFinal.kind + " env_link_ok=" + $stFinal.ok + " env_copied=False worker_json_changed=" + $changed + " backup=" + $bk.dir)
+Say ("VERIFY job_profile=" + $(if ($ok) { [string]$check.job_profile } else { 'MISSING' }) + " hermes_cmd_kept=" + ($null -ne $check.hermes_cmd) + " hermes_home_kept=" + ($null -ne $check.hermes_home) + " config_yaml=" + (Test-Path -LiteralPath (Join-Path $dst 'config.yaml')) + " env_link=" + $stFinal.kind + " env_link_ok=" + $stFinal.ok + " env_copy_absent=" + (-not $stFinal.copied) + " auth_json_absent=" + $noAuth)
 if (-not $ok) { Fail "verification failed: worker.json job_profile not $TargetProfile after write" }
+if (-not $stFinal.ok) { Fail "verification failed: .env is not a link to HARD\.env (kind=$($stFinal.kind))" }
 if ($env:HERMES_SLAVE_SETUP_TEST -eq '1') { Say ("STAMP=" + $stamp) }
 exit 0

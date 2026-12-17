@@ -1,4 +1,4 @@
-# Proposed live (merge-time, NOT run): laptop `hermes-slave` profile (R1-C C2)
+# Proposed live (merge-time, NOT run): laptop `hermes-slave` profile (R1-C C2, R2-CRED rework)
 
 Status: PROPOSED. This job only READ the laptops over SSH; nothing here was applied to Scar or Acer, and nothing in
 this folder touches live `C:\AI\device-router` or `C:\hermes\home`.
@@ -36,32 +36,83 @@ REWORK1 B owns the reconciled `worker.py` and C5).
 
 ## Decision
 
-Create `hermes-slave` on each laptop by cloning the working job profile `HARD` (same machine, known-good
-`config.yaml` with the refusal-router plugin and model DeepSeek V4.1 Flash 1214, `.env`, `SOUL.md`, `skills`,
-`plugins`, `memories`, `hooks`, `platforms`, `skins`), and point the laptop `worker.json` at it
+Create `hermes-slave` on each laptop by cloning the non-secret parts of the working job profile `HARD` (same
+machine, known-good `config.yaml` with the refusal-router plugin and model DeepSeek V4.1 Flash 1214, `SOUL.md`,
+`skills`, `plugins`, `memories`, `hooks`, `platforms`, `skins`), and point the laptop `worker.json` at it
 (`"job_profile": "hermes-slave"`). `HARD` is left untouched and keeps serving as the hard-profile reference; the
 default profile is never used for jobs. This matches NUC, where `hermes-slave` is the job profile and `hermes-tune`
 is the test-only exception.
 
-Not copied into the clone: `state.db*` (sessions/memory DB), locks, `logs`, `sessions`, `cron` (jobs must not run
-scheduled tasks under the laptop job profile), caches, `backups`, `telemetry`, `pairing`, `plans`, `projects.db`,
-`plugin-data`, `runtime`, `workspace`, and old `*.bak-*` files.
+**R2-CRED fix (Batch C blocking, Astra 1):** the old script copied `HARD\.env` into `profiles\hermes-slave\.env`,
+which created a second stored copy of every credential on the same machine. The script now **never copies `.env`
+or `auth.json`**. It links `profiles\hermes-slave\.env` to `profiles\HARD\.env` with an NTFS link (symbolic link
+first, hardlink fallback when the session lacks symlink privilege) BEFORE copying anything else; the profile
+therefore has one shared file identity for `.env` and **zero stored credential bytes of its own**. If the link
+cannot be created the script removes the empty profile dir and exits 2 without touching `worker.json` - it never
+falls back to a copy. `HARD\.env` is never modified by apply or rollback. See "Credential resolution (R2-CRED)".
+
+Not copied into the clone: `.env` (linked, not copied), `auth.json` (never copied; triggers the `auth.json_absent`
+check), `state.db*` (sessions/memory DB), locks, `logs`, `sessions`, `cron` (jobs must not run scheduled tasks
+under the laptop job profile), caches, `backups`, `telemetry`, `pairing`, `plans`, `projects.db`, `plugin-data`,
+`runtime`, `workspace`, and old `*.bak-*` files.
 
 Why not route laptop jobs to `HARD` instead: production queue workers must require `hermes-slave` (Astra review);
 reusing `HARD` would make laptop jobs indistinguishable from the hard-profile reference and would leave the queue
 worker on a non-production profile. Why not clone the default profile: it is Retarded Hermes's large personal
 profile (1.5 GB state.db on the NUC; the laptop default has its own history) and must not become the job identity.
 
+## Credential resolution (R2-CRED; read-only on laptops, never printed values)
+
+Evidence gathered 2026-12-17 from the laptops' own Hermes source over SSH (names/paths/hashes only; no secret
+value read or printed) and cross-checked against the NUC Hermes v1.0.6 source (NUC is not elevated; no laptop
+code was executed):
+
+- Laptop Hermes code (same hashes on Scar and Acer): `hermes_cli/env_loader.py` sha256 prefix `DBCA9B2C5003928F`,
+  `hermes_cli/auth.py` `F7E0EEC8ED54162D`, `hermes_cli/profiles.py` `5FCC87837B3F385D`. Scar source:
+  `C:\Program Files\WindowsApps\NousResearchInc.HermesAgent_2026.8340.2061.0...\app\resources\agent-payload\hermes-agent`;
+  Acer source: `C:\hermes\payload\hermes-agent`.
+- `main.py` `_apply_profile_override()` (Acer line 498) sets `os.environ["HERMES_HOME"]` to
+  `resolve_profile_env(profile_name)` = `<root>\profiles\<name>` when `hermes -p <name>` runs, before imports.
+- `env_loader.py` sets `home_path = get_process_hermes_home()` and `user_env = home_path / ".env"`; a probe on
+  both laptops reported `loader_loads_profile_only=True`, `loader_mentions_root_env=False`. A named profile does
+  **not** read the root `C:\hermes\home\.env` or another profile's `.env`.
+- `auth.py` resolves an API-key provider in this order: provider-owned secret resolution, then `model.key_env` /
+  `api_key_env` looked up in the current profile's `.env` via `get_env_value_prefer_dotenv` (dotenv deliberately
+  preferred over process env), then `provider.api_key_env_vars` in the profile `.env`, then the `auth.json`
+  credential pool. Both laptops: `HARD\config.yaml` has `key_env: OPENKODO_API_KEY` and `HARD\.env` has 20 key
+  names incl. `OPENKODO_API_KEY`, `OPENCODE_GO_API_KEY`; root `.env` has 29 key names (root superset incl.
+  `SLACK_*`); root `auth.json` has providers `nous` plus the credential pool
+  (`nous, anthropic, xai, gemini, openai-api, lmstudio, custom:strata, opencode-go, commandcode`); `HARD` has no
+  `auth.json`. So the profile needs an `.env` **path** at `profiles\hermes-slave\.env` to resolve
+  `OPENKODO_API_KEY`; Hermes has no env-file-path override or profile-to-profile `.env` inheritance.
+- Therefore the closest safe option is the NTFS link: one stored secret file (`HARD\.env`), a second *name* in
+  `hermes-slave` pointing at the same file. Symlink needs SeCreateSymbolicLinkPrivilege (unavailable on the NUC
+  session: "Administrator privilege required"); hardlink works without it. `-EnvLinkMode Auto` (default) tries
+  symlink then hardlink; `Symlink`/`Hardlink` force one mode; if the chosen mode fails the script refuses (exit 2)
+  and cleans up. No new stored secret copy; no `auth.json` copied; the backup never contains `.env` or
+  `auth.json`.
+- Dry provider check (no network call): Hermes `resolve_profile_env` on the sandbox root returns
+  `...\profiles\hermes-slave`, `load_hermes_dotenv()` loads the linked `.env`, `load_config()` shows
+  `model.provider=custom:openkodo`, and `resolve_declared_api_key_provider("openkodo")` returns the test
+  sentinel key with `source=OPENKODO_API_KEY` and base URL `https://api.openkodo.ai/v1`. This runs on the NUC
+  Hermes v1.0.6 runtime because laptop code is read-only here; the laptop files are the same logic by source
+  inspection/hash, and the real `-Apply` + worker smoke test is a merge-time step for Retard.
+
 ## Files in this folder
 
 - `setup-laptop-slave-profile.ps1` - runs ON the laptop. Default = dry run (`WHATIF` lines, changes nothing).
-  `-Apply` = backup + clone + `worker.json` update; `-Rollback [-RollbackStamp <stamp>]` = restore.
-  Refuses when a `device-router\worker.py` process is running (unless `-AllowRunning`: merge window must stop the
-  laptop worker first), refuses to overwrite a `hermes-slave` dir it did not create (marker `.tune-r1c-profile.json`),
-  and is idempotent (second `-Apply` prints `SLAVE-EXISTS`).
+  `-Apply` = backup + clone (linked `.env`, no secret copy) + `worker.json` update; `-Rollback [-RollbackStamp
+  <stamp>]` = restore. Refuses when a `device-router\worker.py` process is running (unless `-AllowRunning`: merge
+  window must stop the laptop worker first), refuses to overwrite a `hermes-slave` dir it did not create (marker
+  `.tune-r1c-profile.json`), refuses an existing created profile whose `.env` is a regular copy (run `-Rollback`
+  then `-Apply`), and is idempotent (second `-Apply` prints `SLAVE-EXISTS` and verifies the link).
 - `test-laptop-profile.ps1` - NUC-only self-test in a throw-away `%TEMP%` sandbox (fake HermesHome + HARD +
-  worker.json). Proves dry run, clone set, skipped files, `job_profile`, preserved keys, no BOM, idempotency,
-  foreign-dir refusal, byte-exact rollback. Never touches `C:\hermes\home`, `C:\AI\device-router` or a laptop.
+  worker.json + synthetic placeholder keys, never real secrets). Proves dry run, clone set, skipped files,
+  `.env` is a link to `HARD\.env` (not a copy), no `auth.json`/credential values in the profile, backup has no
+  secret bytes, real Hermes loader resolves the openkodo provider key through the link (dry, no network call),
+  `job_profile`, preserved keys, no BOM, idempotency, foreign-dir refusal, old copied-`.env` refusal, forced
+  Hardlink/Symlink modes, byte-exact rollback, and `HARD\.env`/`auth.json` unchanged after rollback. Never touches
+  `C:\hermes\home`, `C:\AI\device-router` or a laptop.
 - `README.md` - this file.
 
 ## Exact steps at merge time (Retard, per laptop: Scar, then Acer)
@@ -74,18 +125,23 @@ copying the two scripts to a temp folder; no password is typed or stored):
 #    pythonw worker must be ended in the same window). Do not run -Apply while a job is in flight.
 $p = 'C:\AI\shared\hermes-tuning\repo\tune\proposed-live\laptop-profile\setup-laptop-slave-profile.ps1'
 powershell -NoProfile -ExecutionPolicy Bypass -File $p                          # dry run: WHATIF only
-powershell -NoProfile -ExecutionPolicy Bypass -File $p -Apply                   # backup + clone + worker.json
+powershell -NoProfile -ExecutionPolicy Bypass -File $p -Apply                   # backup + clone + link .env + worker.json
 powershell -NoProfile -ExecutionPolicy Bypass -File $p -Apply                   # second run: SLAVE-EXISTS (idempotent)
 ```
 
-Expected `-Apply` output (exact lines):
+Expected `-Apply` output (shape; stamp/dirs counts depend on the laptop):
 
 ```
-STATUS host=SCAR hermes_home=C:\hermes\home source=HARD target=hermes-slave
+STATUS host=SCAR hermes_home=C:\hermes\home source=HARD target=hermes-slave env_link_mode=Auto
 STATUS target_exists=False created_by_this_script=False worker_json_exists=True job_profile=<missing>
-APPLIED profile=C:\hermes\home\profiles\hermes-slave files=4 dirs=N worker_json_changed=True backup=C:\hermes\home\backups\laptop-slave-<stamp>
-VERIFY job_profile=hermes-slave hermes_cmd_kept=True hermes_home_kept=True config_yaml=True env_file=True
+APPLIED profile=C:\hermes\home\profiles\hermes-slave files=4 dirs=N env_link=hardlink env_link_ok=True env_copied=False worker_json_changed=True backup=C:\hermes\home\backups\laptop-slave-<stamp>
+VERIFY job_profile=hermes-slave hermes_cmd_kept=True hermes_home_kept=True config_yaml=True env_link=hardlink env_link_ok=True env_copy_absent=True auth_json_absent=True
 ```
+
+`env_link=symlink` or `hardlink` depending on privilege; both are links to `HARD\.env`. `env_copied=False` and
+`env_copy_absent=True` prove no secret copy. If an existing `hermes-slave` from the old R1-C script has a copied
+`.env`, `-Apply` refuses (exit 2, "not a link ... run -Rollback then -Apply"); `-Rollback` restores `worker.json`
+and removes that created profile (including its copied `.env`), then `-Apply` relinks.
 
 Local-free proof (run on the NUC, no laptop access):
 
@@ -102,8 +158,10 @@ read-only.
 
 `-Apply` first writes `C:\hermes\home\backups\laptop-slave-<stamp>\` containing `worker.json` (pre-change copy) and
 `manifest.json` (`schema: hermes-laptop-slave/1`, paths, `worker_json_sha256_before`, `created_profile`,
-`worker_json_changed`). No `.env`/credential file is copied into a backup; the clone copies `HARD`'s `.env` from the
-same machine and the script never prints its contents.
+`worker_json_changed`, `env_link_mode`, `env_link_target`, `env_copied: false`). No `.env`/credential file is
+copied into a backup, the clone links `HARD\.env` from the same machine instead of copying it, and the script
+never prints file contents. The manifest is updated to `created_profile: true` and the link mode right after the
+link is made (before the other copies) so `-Rollback` can clean up even a partially copied profile.
 
 ## Rollback
 
@@ -114,27 +172,36 @@ powershell -NoProfile -ExecutionPolicy Bypass -File $p -Rollback -RollbackStamp 
 
 `-Rollback` restores `worker.json` byte-for-byte from the backup (hash checked) and removes
 `profiles\hermes-slave` only when the manifest says this script created it and the marker file is present (a foreign
-`hermes-slave` dir makes the rollback refuse with exit 2 and is never deleted). Then restart the old worker as
-before (or leave the queue paused until the merge is accepted).
+`hermes-slave` dir makes the rollback refuse with exit 2 and is never deleted). A symlinked `.env` is deleted as a
+link only (`[IO.File]::Delete`, target untouched); a hardlinked `.env` just loses the `hermes-slave` name. The
+script checks `HARD\.env`'s hash before/after removal and fails loudly if it changed or disappeared. Then restart
+the old worker as before (or leave the queue paused until the merge is accepted).
 
 ## Open item (documented, not changed here)
 
 `worker.json` on the two laptops differs (`hermes_cmd`/`env`): the script preserves every existing key, so each
 laptop keeps its own launcher. The script does not install `hermes-slave` on the NUC (it already exists there).
+Laptops are READ-ONLY in this job: the real `-Apply` and a real job smoke test remain Retard's merge-time steps.
+Whether the laptops' merge session has symlink privilege is unknown, so `Auto` uses hardlink on them if symlink is
+refused; both are single-file links with no secret copy.
 
-## NUC verification (R1-C, 2026-12-17; laptops untouched - read-only only)
+## NUC verification (R2-CRED rework, 2026-12-17; laptops untouched - read-only only)
 
-- `test-laptop-profile.ps1` (sandbox in `%TEMP%`, synthetic `HARD` profile): `SELFTEST_ALL_PASS` - dry run no-op,
-  clone set + skipped files, `job_profile` set with keys kept and no BOM, second `-Apply` idempotent, foreign dir
-  refused, rollback restores `worker.json` byte-for-byte (`rollback_worker_json_exact`) and removes the created
-  profile, rollback refuses to delete a foreign dir.
-- Dispatcher suites on the NUC: c1 36/36, c2 5/5, c3 20/20, r1 9/9, a 26/26, r1c 13/13.
-- E-9 selftest (repo-D): `SELFTEST_ALL_PASS` including the legacy-name fixture (backup/replace/no-duplicate/rollback).
-- Real read-only transport probe from the NUC using `dispatcher._remote_manifest` / `_remote_file_size`
-  (evidence: job `work\transport-live-readonly.txt`): Scar missing dir `{}` in 1.2 s, `C:\AI\device-router`
-  22 files in 1.0 s, heartbeat.json 77 B; Acer missing dir `{}` in 3.4 s, 28 files in 3.6 s, heartbeat.json 78 B.
-  The probe ran with PATH trimmed to `C:\Windows\System32\OpenSSH` because the Hermes-bundled git `ssh.exe`
-  under WindowsApps is Access-denied for a native python subprocess in this session; a production pythonw
-  dispatcher uses the system OpenSSH `ssh.exe` (same one live `report()` uses).
-- Not run here (prohibited by the job rules): `setup-laptop-slave-profile.ps1 -Apply` on a real laptop, and any
-  change to the laptops' tasks/services. Those are merge-time steps owned by Retard.
+- `test-laptop-profile.ps1` (sandbox in `%TEMP%`, synthetic `HARD` profile with placeholder keys): `SELFTEST_ALL_PASS`
+  (43 `SELFTEST_OK` checks, exit 0), including:
+  `apply_env_is_link_to_HARD_not_a_copy`, `apply_env_copy_absent_verify`, `apply_auth_json_not_copied`,
+  `apply_no_credential_values_copied`, `apply_no_auth_secret_files_in_profile`, `apply_source_env_unchanged`,
+  `apply_backup_contains_no_secret_values`, `apply_manifest_env_link_only`, `drycheck_payload_found`,
+  `drycheck_loads_profile_env_through_link`, `drycheck_provider_resolves_key`, `drycheck_no_real_call`,
+  `drycheck_source_env_unchanged`, `second_apply_rc0`, `second_apply_env_link_ok`, `second_apply_no_change`,
+  `rollback_worker_json_exact`, `rollback_profile_removed`, `rollback_keeps_source_env`, `rollback_keeps_foreign_dir`,
+  `hardlink_mode_apply`, `hardlink_rollback_keeps_source_env`, `symlink_mode_link_or_clean_refusal`,
+  `old_copied_env_profile_refused`, `sandbox_cleaned`.
+  In the NUC session (not elevated) `Auto` chose `hardlink`; the forced-`Symlink` case is accepted either as a
+  real symlink on a privileged run or a clean refusal with unchanged `worker.json` and no profile dir.
+- Earlier R1-C NUC suite results (unchanged by this rework, re-run after the fix): dispatcher suites c1 36/36,
+  c2 5/5, c3 20/20, r1 9/9, a 26/26, r1c 13/13; `test_batch_r1c.py` package assertions still pass.
+- Real read-only laptop probes (see evidence table) were run from the NUC over SSH on 2026-12-17; no secret value
+  was read, printed or stored.
+- Not run here (prohibited by the job rules): `setup-laptop-slave-profile.ps1 -Apply` on a real laptop, any
+  change to the laptops' tasks/services, and any real provider API call. Those are merge-time steps owned by Retard.

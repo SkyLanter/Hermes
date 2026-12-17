@@ -1,9 +1,11 @@
-# test-laptop-profile.ps1 - R1-C C2 self-test for setup-laptop-slave-profile.ps1.
+# test-laptop-profile.ps1 - R1-C C2 self-test for setup-laptop-slave-profile.ps1 (R2-CRED rework).
 # Runs entirely on the NUC in a throw-away %TEMP% sandbox (fake HermesHome + fake HARD profile + fake worker.json).
 # Never touches C:\hermes\home, C:\AI\device-router, the laptops or the live/test queues.
-# Proves: dry run changes nothing; -Apply clones the right files/omits state.db+locks+cron, sets job_profile and
-# keeps the other worker.json keys (no BOM); a second -Apply is idempotent; a foreign target dir is refused;
-# -Rollback restores worker.json byte-for-byte and removes the created profile; it refuses to delete a foreign dir.
+# Proves: dry run changes nothing; -Apply clones the right non-secret files/omits state.db+locks+cron+auth.json,
+# links .env to HARD\.env without copying it (no credential values stored in the profile), sets job_profile and
+# keeps the other worker.json keys (no BOM); a provider credential still resolves through the profile in a dry
+# Hermes check (no network call); a second -Apply is idempotent; a foreign target dir or an old copied .env is
+# refused; -Rollback restores worker.json byte-for-byte, removes the created profile, and leaves HARD\.env intact.
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File test-laptop-profile.ps1
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -14,6 +16,9 @@ $hard = Join-Path $hh 'profiles\HARD'
 $slave = Join-Path $hh 'profiles\hermes-slave'
 $wj = Join-Path $root 'worker.json'
 $fails = 0
+$sentKey = 'SENTINEL-DRYCHECK-KEY-123'
+$sentKey2 = 'SENTINEL-DRYCHECK-GO-456'
+$sentAuth = 'SENTINEL-DRYCHECK-AUTH-789'
 function Check([string]$name, [bool]$cond, [string]$detail = '') {
     if ($cond) { Write-Output ("SELFTEST_OK " + $name) }
     else { $script:fails++; Write-Output ("SELFTEST_FAIL " + $name + " " + $detail) }
@@ -24,12 +29,85 @@ function RunSetup([string[]]$extra) {
     return @{ code = $LASTEXITCODE; out = $out }
 }
 function FileBytes([string]$p) { return [IO.File]::ReadAllBytes($p) }
+function WriteText([string]$p, [string]$t) {
+    [IO.File]::WriteAllText($p, $t, (New-Object System.Text.UTF8Encoding($false)))
+}
+function Test-Reparse([string]$p) {
+    $it = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+    if (-not $it) { return $false }
+    return [bool]($it.Attributes -band [IO.FileAttributes]::ReparsePoint)
+}
+function Test-LinkToSource([string]$dstPath, [string]$srcPath) {
+    if (-not (Test-Path -LiteralPath $dstPath -PathType Leaf)) { return $false }
+    if (Test-Reparse $dstPath) {
+        $it = Get-Item -LiteralPath $dstPath -Force
+        $t = $null
+        try { $t = $it.Target } catch { $t = $null }
+        if ($t -is [array]) { $t = $t[0] }
+        if (-not $t) { return $false }
+        try {
+            return ([IO.Path]::GetFullPath([string]$t).ToLowerInvariant() -eq [IO.Path]::GetFullPath($srcPath).ToLowerInvariant())
+        } catch { return $false }
+    }
+    $exe = Join-Path $env:SystemRoot 'System32\fsutil.exe'
+    if (-not (Test-Path -LiteralPath $exe)) { return $false }
+    $want = ([IO.Path]::GetFullPath($srcPath).ToLowerInvariant() -replace '^[a-z]:', '')
+    $lines = & $exe hardlink list $dstPath 2>$null
+    if (-not $lines) { return $false }
+    foreach ($l in @($lines)) {
+        if (([string]$l).Trim().ToLowerInvariant().EndsWith($want)) { return $true }
+    }
+    return $false
+}
+function Find-HermesPayload {
+    $cands = @()
+    if ($env:HERMES_TEST_PAYLOAD_DIR) { $cands += $env:HERMES_TEST_PAYLOAD_DIR }
+    foreach ($cmd in @(Get-Command hermes -All -ErrorAction SilentlyContinue)) {
+        $s = [string]$cmd.Source
+        if ($s -match '\\agent-payload\\bin\\hermes\.exe$') { $cands += ($s -replace '\\bin\\hermes\.exe$', '') }
+    }
+    $cands += 'C:\hermes\payload'
+    # Direct path probe (listing C:\Program Files\WindowsApps is denied to non-admin PowerShell, direct subpaths work)
+    if (-not ($cands | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'hermes-agent\hermes_cli\env_loader.py') })) {
+        $wa = 'C:\Program Files\WindowsApps'
+        try {
+            $dirs = @(Get-ChildItem -LiteralPath $wa -Directory -Filter 'NousResearchInc.HermesAgent*' -ErrorAction Stop | Sort-Object Name -Descending)
+            foreach ($d in $dirs) { $cands += (Join-Path $d.FullName 'app\resources\agent-payload') }
+        } catch { }
+    }
+    foreach ($c in $cands) {
+        if ((Test-Path -LiteralPath (Join-Path $c 'hermes-agent\hermes_cli\env_loader.py')) -and
+            (Test-Path -LiteralPath (Join-Path $c 'venv\Lib\site-packages'))) {
+            # Prefer a launchable interpreter on PATH (system Python runs the payload modules + its site-packages;
+            # the payload's bundled python.exe under WindowsApps is refused by PowerShell with Access denied).
+            $sysPy = @(Get-Command python -ErrorAction SilentlyContinue | Where-Object { $_.Source -and $_.Source -notmatch 'WindowsApps' })
+            if ($sysPy.Count -gt 0 -and (Test-Path -LiteralPath $sysPy[0].Source -PathType Leaf)) {
+                return @{ payload = $c; python = [string]$sysPy[0].Source }
+            }
+            $pys = @()
+            $tools = Join-Path $c 'tools'
+            if (Test-Path -LiteralPath $tools) {
+                $tdirs = @(Get-ChildItem -LiteralPath $tools -Directory -Filter 'python-*' -ErrorAction SilentlyContinue | Sort-Object Name -Descending)
+                foreach ($td in $tdirs) { $pys += (Join-Path $td.FullName 'python.exe') }
+            }
+            $pys += (Join-Path $c 'venv\Scripts\python.exe')
+            foreach ($p in $pys) {
+                if (Test-Path -LiteralPath $p -PathType Leaf) { return @{ payload = $c; python = $p } }
+            }
+        }
+    }
+    return $null
+}
 
 try {
     New-Item -ItemType Directory -Path (Join-Path $hard 'plugins\refusal-router'), (Join-Path $hard 'skills\s1'),
         (Join-Path $hard 'memories'), (Join-Path $hard 'cron'), (Join-Path $hard 'logs') -Force | Out-Null
-    Set-Content -LiteralPath (Join-Path $hard 'config.yaml') -Value 'model: fake-placeholder' -Encoding ascii
-    Set-Content -LiteralPath (Join-Path $hard '.env') -Value 'KEY=placeholder-not-a-secret' -Encoding ascii
+    $cfgYaml = "model:`n  provider: custom:openkodo`n  default: deepseek-v4.1-flash-1214`n  api_mode: chat_completions`nproviders:`n  openkodo:`n    base_url: https://api.openkodo.ai/v1`n    api_mode: chat_completions`n    key_env: OPENKODO_API_KEY`n"
+    WriteText (Join-Path $hard 'config.yaml') $cfgYaml
+    $hardEnvText = "OPENKODO_API_KEY=$sentKey`nOPENCODE_GO_API_KEY=$sentKey2`n"
+    WriteText (Join-Path $hard '.env') $hardEnvText
+    $hardAuthText = '{"version":1,"providers":{"nous":{"token":"' + $sentAuth + '"}}}'
+    WriteText (Join-Path $hard 'auth.json') $hardAuthText
     Set-Content -LiteralPath (Join-Path $hard 'SOUL.md') -Value '# soul' -Encoding ascii
     Set-Content -LiteralPath (Join-Path $hard 'plugins\refusal-router\plugin.yaml') -Value 'name: refusal-router' -Encoding ascii
     Set-Content -LiteralPath (Join-Path $hard 'skills\s1\SKILL.md') -Value '# skill' -Encoding ascii
@@ -39,14 +117,18 @@ try {
     Set-Content -LiteralPath (Join-Path $hard 'state.db') -Value 'fake-db' -Encoding ascii
     Set-Content -LiteralPath (Join-Path $hard 'gateway.lock') -Value 'lock' -Encoding ascii
     Set-Content -LiteralPath (Join-Path $hard 'config.yaml.bak-20261216-guards') -Value 'old' -Encoding ascii
+    $hardEnvBytes0 = FileBytes (Join-Path $hard '.env')
+    $hardEnvSha0 = (Get-FileHash -LiteralPath (Join-Path $hard '.env') -Algorithm SHA256).Hash
+    $hardAuthSha0 = (Get-FileHash -LiteralPath (Join-Path $hard 'auth.json') -Algorithm SHA256).Hash
     $wjJson = '{"env":{"PYTHONPATH":"C:\\hermes\\payload\\hermes-agent"},"hermes_home":"C:\\hermes\\home","hermes_cmd":["C:\\x\\python.exe","-m","hermes_cli.main"]}'
-    [IO.File]::WriteAllText($wj, $wjJson, (New-Object System.Text.UTF8Encoding($false)))
+    WriteText $wj $wjJson
     $sha0 = (Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash
 
     # 0. fresh dry run
     $r = RunSetup @()
     Check 'dryrun_rc0' ($r.code -eq 0) ("rc=" + $r.code + " " + $r.out)
     Check 'dryrun_says_whatif' ($r.out -match 'WHATIF clone' -and $r.out -match 'SLAVE-DRYRUN') $r.out
+    Check 'dryrun_plans_env_link_no_copy' ($r.out -match 'link \.env ->' -and $r.out -match 'no copy' -and $r.out -notmatch 'file \.env') $r.out
     Check 'dryrun_no_profile' (-not (Test-Path -LiteralPath $slave)) ''
     Check 'dryrun_worker_json_untouched' ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $sha0) ''
     Check 'dryrun_no_backup' (-not (Test-Path -LiteralPath (Join-Path $hh 'backups'))) ''
@@ -56,13 +138,32 @@ try {
     $r = RunSetup @('-Apply', '-AllowRunning')
     Check 'apply_rc0' ($r.code -eq 0) ("rc=" + $r.code + " " + $r.out)
     Check 'apply_says_applied' ($r.out -match 'APPLIED profile=' -and $r.out -match 'VERIFY job_profile=hermes-slave') $r.out
-    Check 'apply_cloned_files' ((Test-Path (Join-Path $slave 'config.yaml')) -and (Test-Path (Join-Path $slave '.env')) -and
+    Check 'apply_cloned_files' ((Test-Path (Join-Path $slave 'config.yaml')) -and
         (Test-Path (Join-Path $slave 'SOUL.md')) -and (Test-Path (Join-Path $slave 'profile.yaml')) -and
         (Test-Path (Join-Path $slave 'plugins\refusal-router\plugin.yaml')) -and (Test-Path (Join-Path $slave 'skills\s1\SKILL.md')) -and
         (Test-Path (Join-Path $slave 'memories\MEMORY.md'))) ''
     Check 'apply_skips_state_locks_cron_logs' (-not (Test-Path (Join-Path $slave 'state.db')) -and
         -not (Test-Path (Join-Path $slave 'gateway.lock')) -and -not (Test-Path (Join-Path $slave 'cron')) -and
         -not (Test-Path (Join-Path $slave 'logs')) -and -not (Test-Path (Join-Path $slave 'config.yaml.bak-20261216-guards'))) ''
+    # R2-CRED: .env is a link to HARD\.env (no copy), no auth.json, no credential values stored in the profile
+    $dstEnv = Join-Path $slave '.env'
+    $envLinked = Test-LinkToSource $dstEnv (Join-Path $hard '.env')
+    $envReparse = Test-Reparse $dstEnv
+    Check 'apply_env_is_link_to_HARD_not_a_copy' $envLinked ("linked=" + $envLinked + " reparse=" + $envReparse + " " + $r.out)
+    Check 'apply_env_copy_absent_verify' ($r.out -match 'env_link=(symlink|hardlink)' -and $r.out -match 'env_link_ok=True' -and $r.out -match 'env_copy_absent=True') $r.out
+    Check 'apply_auth_json_not_copied' ((-not (Test-Path -LiteralPath (Join-Path $slave 'auth.json'))) -and ($r.out -match 'auth_json_absent=True')) $r.out
+    $leaks = @()
+    $secretNames = @()
+    foreach ($f in @(Get-ChildItem -LiteralPath $slave -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer })) {
+        if ($f.FullName -eq $dstEnv) { continue }
+        if ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        if ($f.Name -match '^(auth\.json|\.op\.env|credentials(\..*)?)$') { $secretNames += $f.FullName }
+        $t = [IO.File]::ReadAllText($f.FullName)
+        if ($t.Contains($sentKey) -or $t.Contains($sentKey2) -or $t.Contains($sentAuth)) { $leaks += $f.FullName }
+    }
+    Check 'apply_no_credential_values_copied' ($leaks.Count -eq 0) ($leaks -join ',')
+    Check 'apply_no_auth_secret_files_in_profile' ($secretNames.Count -eq 0) ($secretNames -join ',')
+    Check 'apply_source_env_unchanged' ((Get-FileHash -LiteralPath (Join-Path $hard '.env') -Algorithm SHA256).Hash -eq $hardEnvSha0) ''
     $b1 = FileBytes $wj
     $txt = [Text.Encoding]::UTF8.GetString($b1)
     $obj = $txt | ConvertFrom-Json
@@ -71,15 +172,66 @@ try {
     Check 'apply_worker_json_keeps_keys' ($obj.hermes_home -eq 'C:\hermes\home' -and $obj.hermes_cmd[0] -eq 'C:\x\python.exe' -and
         $obj.env.PYTHONPATH -eq 'C:\hermes\payload\hermes-agent') $txt
     $bkDirs1 = @(Get-ChildItem -LiteralPath (Join-Path $hh 'backups') -Directory | Sort-Object Name)
+    $man1 = ([IO.File]::ReadAllText((Join-Path $bkDirs1[0].FullName 'manifest.json')) | ConvertFrom-Json)
     Check 'apply_backup_written' ($bkDirs1.Count -eq 1 -and (Test-Path (Join-Path $bkDirs1[0].FullName 'manifest.json')) -and
         (Test-Path (Join-Path $bkDirs1[0].FullName 'worker.json'))) ''
+    $bkLeak = $false
+    foreach ($f in @(Get-ChildItem -LiteralPath $bkDirs1[0].FullName -Recurse -Force | Where-Object { -not $_.PSIsContainer })) {
+        $t = [IO.File]::ReadAllText($f.FullName)
+        if ($t.Contains($sentKey) -or $t.Contains($sentKey2) -or $t.Contains($sentAuth)) { $bkLeak = $true }
+    }
+    Check 'apply_backup_contains_no_secret_values' (-not $bkLeak) ''
+    Check 'apply_manifest_env_link_only' ($man1.env_copied -eq $false -and (@('symlink', 'hardlink') -contains [string]$man1.env_link_mode)) ("mode=" + $man1.env_link_mode + " copied=" + $man1.env_copied)
     $sha1 = (Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash
+
+    # 1b. dry provider resolution through the profile (real Hermes loader + auth code, NO network call)
+    $found = Find-HermesPayload
+    Check 'drycheck_payload_found' ($null -ne $found) 'Hermes payload/python not found (set HERMES_TEST_PAYLOAD_DIR)'
+    if ($null -ne $found) {
+        $dryScript = Join-Path $root 'drycheck.py'
+        $dryCode = @"
+import sys, os
+base = r"$($found.payload)"
+sys.path.insert(0, os.path.join(base, "hermes-agent"))
+sys.path.insert(0, os.path.join(base, "venv", "Lib", "site-packages"))
+os.environ["HERMES_HOME"] = os.environ["SANDBOX_ROOT"]
+from hermes_cli.profiles import resolve_profile_env
+prof = resolve_profile_env("hermes-slave")
+os.environ["HERMES_HOME"] = prof
+from hermes_cli.env_loader import load_hermes_dotenv
+loaded = load_hermes_dotenv()
+print("DRYCHECK loaded_in_profile=" + str(any(str(p).replace("\\", "/").endswith("profiles/hermes-slave/.env") for p in loaded)))
+from hermes_cli.config import get_env_value_prefer_dotenv, load_config
+val = get_env_value_prefer_dotenv("OPENKODO_API_KEY")
+print("DRYCHECK key_matches_sentinel=" + str(val == "$sentKey"))
+cfg = load_config() or {}
+m = cfg.get("model") or {}
+print("DRYCHECK model_provider=" + str(m.get("provider")))
+print("DRYCHECK model_default=" + str(m.get("default")))
+from hermes_cli.auth_declared_providers import resolve_declared_api_key_provider
+r = resolve_declared_api_key_provider("openkodo")
+print("DRYCHECK provider_key_matches=" + str(r.get("api_key") == "$sentKey"))
+print("DRYCHECK provider_source=" + str(r.get("source")))
+print("DRYCHECK base_url=" + str(r.get("base_url")))
+"@
+        WriteText $dryScript $dryCode
+        $env:SANDBOX_ROOT = $hh
+        $dryOut = ''
+        try { $dryOut = (& $found.python $dryScript 2>&1 | Out-String) }
+        finally { Remove-Item Env:\SANDBOX_ROOT -ErrorAction SilentlyContinue }
+        Check 'drycheck_loads_profile_env_through_link' ($dryOut -match 'DRYCHECK loaded_in_profile=True' -and $dryOut -match 'DRYCHECK key_matches_sentinel=True') $dryOut
+        Check 'drycheck_provider_resolves_key' ($dryOut -match 'DRYCHECK model_provider=custom:openkodo' -and $dryOut -match 'DRYCHECK model_default=deepseek-v4.1-flash-1214' -and $dryOut -match 'DRYCHECK provider_key_matches=True' -and $dryOut -match 'DRYCHECK provider_source=OPENKODO_API_KEY' -and $dryOut -match 'DRYCHECK base_url=https://api.openkodo.ai/v1') $dryOut
+        Check 'drycheck_no_real_call' ($dryOut -notmatch 'api_calls|401|403|429|timeout') $dryOut
+        Check 'drycheck_source_env_unchanged' ((Get-FileHash -LiteralPath (Join-Path $hard '.env') -Algorithm SHA256).Hash -eq $hardEnvSha0) ''
+    }
 
     # 2. idempotent second apply
     $r = RunSetup @('-Apply', '-AllowRunning')
     Check 'second_apply_rc0' ($r.code -eq 0 -and $r.out -match 'SLAVE-EXISTS') ("rc=" + $r.code + " " + $r.out)
+    Check 'second_apply_env_link_ok' ($r.out -match 'env_link_ok=True' -and $r.out -match 'env_copy_absent=True' -and $r.out -match 'auth_json_absent=True') $r.out
     Check 'second_apply_no_change' ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $sha1 -and
-        @(Get-ChildItem -LiteralPath (Join-Path $hh 'backups') -Directory).Count -eq 1) ''
+        @(Get-ChildItem -LiteralPath (Join-Path $hh 'backups') -Directory).Count -eq 1 -and
+        (Test-LinkToSource $dstEnv (Join-Path $hard '.env'))) ''
 
     # 3. rollback dry run then real rollback
     $r = RunSetup @('-Rollback', '-DryRun')
@@ -88,6 +240,9 @@ try {
     Check 'rollback_rc0' ($r.code -eq 0 -and $r.out -match 'ROLLBACK-OK') ("rc=" + $r.code + " " + $r.out)
     Check 'rollback_worker_json_exact' ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $sha0) ''
     Check 'rollback_profile_removed' (-not (Test-Path -LiteralPath $slave)) ''
+    Check 'rollback_keeps_source_env' ((Test-Path -LiteralPath (Join-Path $hard '.env')) -and
+        ((Get-FileHash -LiteralPath (Join-Path $hard '.env') -Algorithm SHA256).Hash -eq $hardEnvSha0) -and
+        ((Get-FileHash -LiteralPath (Join-Path $hard 'auth.json') -Algorithm SHA256).Hash -eq $hardAuthSha0)) ''
     Check 'rollback_backup_kept' (Test-Path (Join-Path $bkDirs1[0].FullName 'manifest.json')) ''
 
     # 4. a foreign profile dir is refused and left untouched; rollback never deletes it
@@ -97,6 +252,46 @@ try {
     Check 'foreign_dir_refused' ($r.code -eq 2 -and $r.out -match 'SLAVE-REFUSED' -and (Test-Path (Join-Path $slave 'keep.txt'))) ("rc=" + $r.code + " " + $r.out)
     $r = RunSetup @('-Rollback', '-AllowRunning')
     Check 'rollback_keeps_foreign_dir' ($r.code -eq 2 -and (Test-Path (Join-Path $slave 'keep.txt')) -and $r.out -match 'refusing to delete' -and $r.out -notmatch 'ROLLBACK profile removed') ("rc=" + $r.code + " " + $r.out)
+    Remove-Item -LiteralPath $slave -Recurse -Force
+
+    # 5. forced Hardlink mode works and rollback still leaves HARD\.env intact
+    Start-Sleep -Milliseconds 1100
+    $r = RunSetup @('-Apply', '-AllowRunning', '-EnvLinkMode', 'Hardlink')
+    Check 'hardlink_mode_apply' ($r.code -eq 0 -and $r.out -match 'env_link=hardlink' -and $r.out -match 'env_link_ok=True' -and
+        (Test-LinkToSource $dstEnv (Join-Path $hard '.env'))) ("rc=" + $r.code + " " + $r.out)
+    $stampH = ''
+    if ($r.out -match 'STAMP=([0-9-]+)') { $stampH = $Matches[1] }
+    $r = RunSetup @('-Rollback', '-RollbackStamp', $stampH)
+    Check 'hardlink_rollback_keeps_source_env' ($r.code -eq 0 -and $r.out -match 'ROLLBACK-OK' -and
+        ((Get-FileHash -LiteralPath (Join-Path $hard '.env') -Algorithm SHA256).Hash -eq $hardEnvSha0) -and
+        ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $sha0) -and -not (Test-Path -LiteralPath $slave)) ("rc=" + $r.code + " " + $r.out)
+
+    # 6. forced Symlink mode: succeeds if the session has the privilege, otherwise refuses cleanly with no profile/worker change
+    Start-Sleep -Milliseconds 1100
+    $r = RunSetup @('-Apply', '-AllowRunning', '-EnvLinkMode', 'Symlink')
+    $symOk = ($r.code -eq 0 -and $r.out -match 'env_link=symlink' -and $r.out -match 'env_link_ok=True' -and (Test-LinkToSource $dstEnv (Join-Path $hard '.env')))
+    $symRefused = ($r.code -eq 2 -and $r.out -match 'SLAVE-REFUSED' -and $r.out -match 'env link failed' -and -not (Test-Path -LiteralPath $slave) -and
+        ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $sha0))
+    Check 'symlink_mode_link_or_clean_refusal' ($symOk -or $symRefused) ("rc=" + $r.code + " " + $r.out)
+    if ($symOk) {
+        $stampS = ''
+        if ($r.out -match 'STAMP=([0-9-]+)') { $stampS = $Matches[1] }
+        $r = RunSetup @('-Rollback', '-RollbackStamp', $stampS)
+        Check 'symlink_rollback_keeps_source_env' ($r.code -eq 0 -and $r.out -match 'ROLLBACK-OK' -and
+            ((Get-FileHash -LiteralPath (Join-Path $hard '.env') -Algorithm SHA256).Hash -eq $hardEnvSha0) -and -not (Test-Path -LiteralPath $slave)) ("rc=" + $r.code + " " + $r.out)
+    }
+
+    # 7. an old-style profile with a copied .env is refused (never treated as idempotent-ok)
+    New-Item -ItemType Directory -Path $slave -Force | Out-Null
+    WriteText (Join-Path $slave 'config.yaml') $cfgYaml
+    Copy-Item -LiteralPath (Join-Path $hard '.env') -Destination (Join-Path $slave '.env') -Force
+    WriteText (Join-Path $slave '.tune-r1c-profile.json') '{"schema":"hermes-laptop-slave-profile/1"}'
+    $wjCopied = '{"job_profile":"hermes-slave","hermes_home":"C:\\hermes\\home","hermes_cmd":["C:\\x\\python.exe"]}'
+    WriteText $wj $wjCopied
+    $shaCopied = (Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash
+    $r = RunSetup @('-Apply', '-AllowRunning')
+    Check 'old_copied_env_profile_refused' ($r.code -eq 2 -and $r.out -match 'SLAVE-REFUSED' -and $r.out -match 'not a link' -and
+        (Test-Path (Join-Path $slave '.env')) -and ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $shaCopied)) ("rc=" + $r.code + " " + $r.out)
 }
 finally {
     Remove-Item Env:\HERMES_SLAVE_SETUP_TEST -ErrorAction SilentlyContinue
