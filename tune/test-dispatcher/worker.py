@@ -810,10 +810,59 @@ def resolve_job_profile(cfg: dict) -> str:
     return prof
 
 
+# ---- [B7d] provider pins: B7b provider_spread.choose() -> one provider per swarm sub-job ---------------------
+# The dispatcher writes inbox/<key>.pin.json next to the brief; start_job moves it into the job folder as
+# provider_pin.json and build_hermes_cmd adds `--provider <cli> -m <model>` (never --api-key: keys stay in the
+# profile key_env). Kept in sync with provider_spread._PINS by tests/test_b7d_provider_pin.py.
+PROVIDER_PINS = {
+    "openkodo": {"cli_provider": "openkodo", "cli_model": "deepseek-v4.1-flash-1214"},
+    "opencode_go": {"cli_provider": "opencode-go", "cli_model": "deepseek-v4.1-flash"},
+    "goat": {"cli_provider": "commandcode", "cli_model": "deepseek/deepseek-v4.1-flash"},
+}
+REFUSED_PROVIDERS = ("nebius",)  # Boss rule: never Nebius
+
+
+def validate_provider_pin(pin) -> dict:
+    """[B7d] Normalize + validate a pin dict; ValueError on Nebius, unknown provider, or CLI flags that do not
+    match the provider's table entry (so a job can never launch on a provider nobody chose)."""
+    if not isinstance(pin, dict):
+        raise ValueError("provider_pin.json must be a JSON object")
+    prov = str(pin.get("provider") or "").strip().lower()
+    cp0 = str(pin.get("cli_provider") or "").lower(); cm0 = str(pin.get("cli_model") or "").lower()
+    if prov in REFUSED_PROVIDERS or "nebius" in prov or "nebius" in cp0 or "nebius" in cm0:
+        raise ValueError(f"provider pin {prov or pin!r} is refused: provider nebius is never allowed")
+    if prov not in PROVIDER_PINS:
+        raise ValueError(f"provider_pin.json: unknown provider {prov!r} (allowed: {', '.join(PROVIDER_PINS)})")
+    want = PROVIDER_PINS[prov]
+    out = dict(pin); out["provider"] = prov
+    cp = str(out.get("cli_provider") or want["cli_provider"]).strip()
+    cm = str(out.get("cli_model") or want["cli_model"]).strip()
+    if (cp, cm) != (want["cli_provider"], want["cli_model"]):
+        raise ValueError(f"provider_pin.json: {prov} pin must be --provider {want['cli_provider']} -m "
+                         f"{want['cli_model']} (got --provider {cp} -m {cm})")
+    out["cli_provider"], out["cli_model"] = cp, cm
+    return out
+
+
+def read_provider_pin(d):
+    """[B7d] Provider pin for job folder d (d/provider_pin.json) or None; ValueError on an invalid pin."""
+    p = Path(d) / "provider_pin.json"
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
+    except Exception as e:
+        raise ValueError(f"provider_pin.json is not valid JSON: {e}")
+    return validate_provider_pin(data)
+
+
 def build_hermes_cmd(cfg: dict, brief_text: str, d) -> list:
     """Exact hermes argv for one job: always -p <job_profile> (never the default profile)."""
     prof = resolve_job_profile(cfg)
     cmd = list(cfg["hermes_cmd"]) + ["-p", prof, "-z", build_job_prompt(d, brief_text, cfg), "--usage-file", str(Path(d) / "usage.json")]
+    pin = read_provider_pin(d)  # [B7d] dispatcher-chosen provider pin (swarm sub-jobs); None = router decides
+    if pin:
+        cmd += ["--provider", pin["cli_provider"], "-m", pin["cli_model"]]  # never --api-key: keys stay in the profile
     cmd += _b4_tooltrim_args(brief_text, getattr(d, "name", ""), cfg)  # [B4] per-job-type -t/-s trim; [] on any error
     cmd += _b5_reasoning_args(brief_text, getattr(d, "name", ""), cfg)  # [R1-B B4] --reasoning max for hard types; HoldJob on classification error
     _b5_assert_hard_max(getattr(d, "name", ""), brief_text, cmd, cfg)  # [R1-B B4] hard job can never go out without max
@@ -823,6 +872,21 @@ def build_hermes_cmd(cfg: dict, brief_text: str, d) -> list:
 def start_job(key: str, brief: Path, cfg: dict) -> None:
     profile = resolve_job_profile(cfg)  # refuse empty/default BEFORE touching the brief or launching anything
     d = JOBS / key
+    # [B7d] provider pin dropped by the dispatcher next to the brief: validate it BEFORE anything moves
+    # (a bad pin raises ValueError -> brief stays queued in the inbox, nothing launches) then move it in.
+    src_pin = brief.with_name(brief.stem + ".pin.json")
+    if src_pin.is_file():
+        try:
+            validate_provider_pin(json.loads(src_pin.read_text(encoding="utf-8-sig")))
+        except ValueError:
+            raise
+        except Exception as e:
+            raise ValueError(f"provider_pin.json is not valid JSON: {e}")
+        d.mkdir(parents=True, exist_ok=True)
+        dst_pin = d / "provider_pin.json"
+        if dst_pin.exists():
+            dst_pin.unlink()
+        shutil.move(str(src_pin), str(dst_pin))
     try:
         brief_text = brief.read_text(encoding="utf-8", errors="replace")
     except Exception:

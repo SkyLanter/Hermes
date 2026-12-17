@@ -1,1 +1,1 @@
-{ "hermes_cmd": ["C:\\Users\\skyla\\AppData\\Local\\Microsoft\\WindowsApps\\hermes.exe"], "hermes_home": "C:\\hermes\\home", "job_profile": "hermes-tune" }
+{ "hermes_cmd": ["C:\\Users\\skyla\\AppData\\Local\\Microsoft\\WindowsApps\\hermes.exe"], "hermes_home": "C:\\hermes\\home", "job_profile": "hermes-tune", "tools_dir": "C:\\AI\\shared\\hermes-tuning\\tools-B" }

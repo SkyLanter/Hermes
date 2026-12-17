@@ -104,35 +104,41 @@ def test_pin_table_matches_provider_spread():
     assert set(W.PROVIDER_PINS) == {"openkodo", "opencode_go", "goat"}
 
 
+def wcfg(tmp=None):
+    return {"hermes_cmd": ["hermes.exe"], "job_profile": "hermes-tune",
+            "tools_dir": str(DISP_DIR.parent / "tools-b"), "hermes_home": str(tmp or TMPROOT)}
+
+
 def test_worker_cmd_without_pin_unchanged():
     d = TMPROOT / "w0" / "jobkey"
     d.mkdir(parents=True, exist_ok=True)
-    cfg = {"hermes_cmd": ["hermes.exe"], "job_profile": "hermes-tune"}
-    cmd = W.build_hermes_cmd(cfg, "hello", d)
-    assert cmd[:3] == ["hermes.exe", "-p", "hermes-tune"], cmd
+    cfg = wcfg()
+    cmd = W.build_hermes_cmd(cfg, "title: tiny\nkind: coding\ndifficulty: easy\n\nReply OK\n", d)
+    assert cmd[:4] == ["hermes.exe", "-p", "hermes-tune", "-z"], cmd
     assert "--provider" not in cmd and "-m" not in cmd, cmd
-    assert cmd[3] == "-z" and cmd[-2:] == ["--usage-file", str(d / "usage.json")], cmd
+    assert cmd[cmd.index("--usage-file") + 1] == str(d / "usage.json"), cmd
 
 
 def test_worker_cmd_with_pin_each_provider():
-    cfg = {"hermes_cmd": ["hermes.exe"], "job_profile": "hermes-tune"}
+    cfg = wcfg()
     for prov, want in W.PROVIDER_PINS.items():
         d = TMPROOT / ("w1-" + prov)
         d.mkdir(parents=True, exist_ok=True)
         pin = {"schema": "provider-spread/pin/1", "provider": prov, "model": "deepseek-v4.1-flash-1214",
                "cli_provider": want["cli_provider"], "cli_model": want["cli_model"]}
         (d / "provider_pin.json").write_text(json.dumps(pin), encoding="utf-8")
-        cmd = W.build_hermes_cmd(cfg, "hello", d)
+        cmd = W.build_hermes_cmd(cfg, "title: tiny\nkind: coding\ndifficulty: easy\n\nReply OK\n", d)
         i = cmd.index("--provider")
         assert cmd[i:i + 4] == ["--provider", want["cli_provider"], "-m", want["cli_model"]], (prov, cmd)
-        assert cmd.index("-p") < i < cmd.index("-z"), cmd
+        assert cmd.index("-p") < cmd.index("-z") < i, cmd
         assert "--api-key" not in " ".join(cmd), cmd
-        assert cmd[-2:] == ["--usage-file", str(d / "usage.json")], cmd
+        assert cmd[cmd.index("--usage-file") + 1] == str(d / "usage.json"), cmd
+        assert "-t" in cmd, "B4 tooltrim args must survive the pin block"
         # explicit defaults are accepted too (cli fields omitted)
         (d / "provider_pin.json").write_text(json.dumps({"provider": prov}), encoding="utf-8")
         assert W.read_provider_pin(d)["cli_provider"] == want["cli_provider"]
         # Nebius / unknown / mismatched pins are refused
-        for bad in ({"provider": "nebius"}, {"provider": "nope"},
+        for bad in ({"provider": "nebius"}, {"provider": "nebius-test"}, {"provider": "nope"},
                     {"provider": prov, "cli_provider": "wrong", "cli_model": "x"},
                     {"provider": prov, "cli_provider": want["cli_provider"], "cli_model": "wrong"}):
             (d / "provider_pin.json").write_text(json.dumps(bad), encoding="utf-8")
@@ -146,6 +152,17 @@ def test_worker_cmd_with_pin_each_provider():
             W.read_provider_pin(d); raise AssertionError("bad json should raise")
         except ValueError:
             pass
+
+
+def test_worker_hard_job_keeps_reasoning_max_with_pin():
+    """B7d pin block must not break R1-B B4: a hard brief still gets --reasoning max next to the pin flags."""
+    d = TMPROOT / "w1b"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "provider_pin.json").write_text(json.dumps({"provider": "goat"}), encoding="utf-8")
+    cmd = W.build_hermes_cmd(wcfg(), "title: hard coding\ndifficulty: hard\nkind: coding\n\nDo the work.\n", d)
+    assert "--reasoning" in cmd and cmd[cmd.index("--reasoning") + 1] == "max", cmd
+    i = cmd.index("--provider")
+    assert cmd[i:i + 4] == ["--provider", "commandcode", "-m", "deepseek/deepseek-v4.1-flash"], cmd
 
 
 def test_worker_start_job_moves_pin_and_bad_pin_keeps_brief_queued():
@@ -173,11 +190,11 @@ def test_worker_start_job_moves_pin_and_bad_pin_keeps_brief_queued():
         W.schedule_job_title = lambda *a, **k: None
         W.init_heartbeat = lambda *a, **k: None
         W.subprocess.Popen = FakeP
-        cfg = {"hermes_cmd": ["hermes.exe"], "job_profile": "hermes-tune", "hermes_home": str(tmp)}
+        cfg = wcfg(tmp)
 
         # bad pin (Nebius): brief must stay queued in the inbox, nothing launched
         key = "job__s1__a1"
-        (W.INBOX / (key + ".md")).write_text("title: tiny\ndifficulty: easy\nreview: no\n\nReply OK\n", encoding="utf-8")
+        (W.INBOX / (key + ".md")).write_text("title: tiny\nkind: coding\ndifficulty: easy\n\nReply OK\n", encoding="utf-8")
         (W.INBOX / (key + ".pin.json")).write_text(json.dumps({"provider": "nebius"}), encoding="utf-8")
         try:
             W.start_job(key, W.INBOX / (key + ".md"), cfg)
@@ -185,11 +202,12 @@ def test_worker_start_job_moves_pin_and_bad_pin_keeps_brief_queued():
         except ValueError:
             pass
         assert (W.INBOX / (key + ".md")).is_file(), "brief must stay queued on a bad pin"
+        assert (W.INBOX / (key + ".pin.json")).is_file(), "bad pin must stay put, nothing moved"
         assert not calls, "no process may start on a bad pin"
 
         # valid pin (opencode_go): pin moves into the job folder and the argv carries the flags
         key2 = "job__s2__a1"
-        (W.INBOX / (key2 + ".md")).write_text("title: tiny\ndifficulty: easy\nreview: no\n\nReply OK\n", encoding="utf-8")
+        (W.INBOX / (key2 + ".md")).write_text("title: tiny\nkind: coding\ndifficulty: easy\n\nReply OK\n", encoding="utf-8")
         pin = {"schema": "provider-spread/pin/1", "provider": "opencode_go", "cli_provider": "opencode-go",
                "cli_model": "deepseek-v4.1-flash"}
         (W.INBOX / (key2 + ".pin.json")).write_text(json.dumps(pin), encoding="utf-8")
@@ -201,7 +219,7 @@ def test_worker_start_job_moves_pin_and_bad_pin_keeps_brief_queued():
         cmd = calls[0]["cmd"]
         i = cmd.index("--provider")
         assert cmd[i:i + 4] == ["--provider", "opencode-go", "-m", "deepseek-v4.1-flash"], cmd
-        assert cmd[:3] == ["hermes.exe", "-p", "hermes-tune"], cmd
+        assert cmd[:4] == ["hermes.exe", "-p", "hermes-tune", "-z"], cmd
         assert calls[0]["kw"]["cwd"] == str(d2 / "work")
     finally:
         for k, v in orig.items():
@@ -334,6 +352,7 @@ TESTS = [
     test_pin_table_matches_provider_spread,
     test_worker_cmd_without_pin_unchanged,
     test_worker_cmd_with_pin_each_provider,
+    test_worker_hard_job_keeps_reasoning_max_with_pin,
     test_worker_start_job_moves_pin_and_bad_pin_keeps_brief_queued,
     test_three_children_get_three_providers_and_pin_files,
     test_pin_pushed_before_brief,

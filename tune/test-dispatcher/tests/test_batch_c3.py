@@ -56,10 +56,13 @@ def test_resolve_job_profile_refuses_empty_or_default():
 
 
 def test_build_hermes_cmd_always_passes_profile():
-    cfg = {"hermes_cmd": ["hermes.exe"], "hermes_home": r"C:\hermes\home", "job_profile": "hermes-tune"}
+    cfg = {"hermes_cmd": ["hermes.exe"], "hermes_home": r"C:\hermes\home", "job_profile": "hermes-tune",
+           # [B7d] reconciled worker (R1-B B4/B4b) classifies the brief via jobtypes.py from tools_dir
+           "tools_dir": str(TUNE_DIR / "tools-b")}
     cmd = W.build_hermes_cmd(cfg, "difficulty: hard\nsome brief", TMP / "job1")
     assert cmd[:4] == ["hermes.exe", "-p", "hermes-tune", "-z"], cmd[:4]
-    assert "--usage-file" in cmd and cmd[-1].endswith("usage.json")
+    # [B7d] reconciled worker (R1-B B4) appends -t/-s trim args AFTER --usage-file, so check by value
+    assert "--usage-file" in cmd and cmd[cmd.index("--usage-file") + 1].endswith("usage.json"), cmd
     cfg2 = dict(cfg, job_profile="hermes-slave")
     cmd2 = W.build_hermes_cmd(cfg2, "difficulty: easy\nbrief", TMP / "job2")
     assert cmd2[:4] == ["hermes.exe", "-p", "hermes-slave", "-z"], cmd2[:4]
@@ -87,8 +90,10 @@ def test_print_cmd_dry_run_test_and_live_configs():
     brief.write_text("title: c3 dry run\ndifficulty: hard\n# nothing\n", encoding="utf-8")
     key = brief.stem
     before = (W.JOBS / key).exists()
+    # [B7d] reconciled worker needs jobtypes.py: point the documented test override at the repo copy
+    cenv = dict(os.environ, HERMES_JOBTYPES_DIR=str(TUNE_DIR / "tools-b"))
     p = subprocess.run([PY, str(DISP_DIR / "worker.py"), "--print-cmd", str(brief),
-                        "--config", str(DISP_DIR / "worker.json")], capture_output=True, text=True, timeout=30)
+                        "--config", str(DISP_DIR / "worker.json")], capture_output=True, text=True, timeout=30, env=cenv)
     assert p.returncode == 0, p.stderr
     d = json.loads(p.stdout)
     assert d["dry_run"] is True and d["job_profile"] == "hermes-tune"
@@ -99,7 +104,7 @@ def test_print_cmd_dry_run_test_and_live_configs():
     live_cfg = TUNE_DIR / "proposed-live" / "slave-jobs" / "worker.json"
     if live_cfg.exists():
         p2 = subprocess.run([PY, str(DISP_DIR / "worker.py"), "--print-cmd", str(brief),
-                             "--config", str(live_cfg)], capture_output=True, text=True, timeout=30)
+                             "--config", str(live_cfg)], capture_output=True, text=True, timeout=30, env=cenv)
         assert p2.returncode == 0, p2.stderr
         d2 = json.loads(p2.stdout)
         assert d2["job_profile"] == "hermes-slave"
@@ -116,7 +121,7 @@ def test_print_cmd_dry_run_test_and_live_configs():
     easy = TMP / "20261216-999996-c3-dryrun-easy.md"
     easy.write_text("title: easy c3 dry run\ndifficulty: easy\n# just text\n", encoding="utf-8")
     p4 = subprocess.run([PY, str(DISP_DIR / "worker.py"), "--print-cmd", str(easy),
-                         "--config", str(DISP_DIR / "worker.json")], capture_output=True, text=True, timeout=30)
+                         "--config", str(DISP_DIR / "worker.json")], capture_output=True, text=True, timeout=30, env=cenv)
     assert p4.returncode == 0, p4.stderr
     d4 = json.loads(p4.stdout)
     assert d4["difficulty"] == "easy" and d4["job_profile"] == "hermes-tune"
