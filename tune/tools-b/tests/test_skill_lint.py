@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Tests for tools-b/skill_lint.py.
 
-Run either way:
-    python -m pytest tune/tools-b/tests/test_skill_lint.py
+Run either way (plain python needs no third-party packages; pytest is optional):
+    python -m pytest tune/tools-b/tests/test_skill_lint.py   # only when pytest is installed
     python tune/tools-b/tests/test_skill_lint.py
 Uses only stdlib (unittest + subprocess on the CLI), fixtures are temp folders.
 """
