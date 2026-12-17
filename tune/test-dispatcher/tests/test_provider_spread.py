@@ -380,6 +380,27 @@ def test_dispatcher_health_shape():
           counts_of(res2) == {"openkodo": 0, "opencode_go": 1, "goat": 3}, str(res2["counts"]))
 
 
+def test_b7z_failover_api():
+    """B7z: avoid + classify_provider_error + failover (switch/hold/none), no retry use, no Nebius."""
+    h = {"providers": {"openkodo": {"state": "ok"}, "opencode": {"state": "ok"}, "goat": {"state": "ok"}}}
+    check("b7z avoid excludes provider", PS.choose(["a"], h, NOW_BEFORE, avoid=["openkodo"])["assignments"][0]["provider"] != "openkodo")
+    res = PS.failover("goat", "HTTP 429 rate limit exceeded", subjob="s2", health=h, now=NOW_BEFORE)
+    check("b7z failover goat->other on limit", res["action"] == "switch" and res["provider"] in ("openkodo", "opencode_go"), str(res["provider"]))
+    check("b7z failover requeue not counted", res["requeue"] == {"cls": "limit", "counts_attempt": False, "retries_used": 0, "parent_failed": False}, str(res["requeue"]))
+    check("b7z failover pin has failover_from", res["pin"].get("failover_from") == "goat" and res["pin"].get("provider") == res["provider"], str(res["pin"]))
+    hl = {"providers": {"openkodo": {"state": "limited"}, "opencode": {"state": "limited"}, "goat": {"state": "ok"}}}
+    hold = PS.failover("goat", "quota exceeded", subjob="s2", health=hl, now=NOW_BEFORE)
+    check("b7z failover hold when no other provider", hold["action"] == "hold" and hold["hold"] is True and hold["held"] == ["s2"], str(hold["action"]))
+    none = PS.failover("goat", "GATE FAIL: self_score 3 < 9; loops 1 < 5", subjob="s2", health=h, now=NOW_BEFORE)
+    check("b7z failover ignores quality failure", none["action"] == "none" and none["requeue"]["cls"] is None, str(none["action"]))
+    refused = False
+    try:
+        PS.failover("nebius", "429", subjob="s2", health=h, now=NOW_BEFORE)
+    except PS.NebiusRefused:
+        refused = True
+    check("b7z failover refuses nebius", refused)
+
+
 TESTS = [
     test_1_concurrent,
     test_2_concurrent,
@@ -399,6 +420,7 @@ TESTS = [
     test_three_to_twenty_all_three_used,
     test_custom_prefix_and_unknown_provider,
     test_dispatcher_health_shape,
+    test_b7z_failover_api,
 ]
 
 

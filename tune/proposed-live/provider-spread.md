@@ -406,7 +406,8 @@ interleaved, and reverting a merge needs `-m`); restore the backed-up files and 
 
 ## 6. How to verify (B7b now, B7d/B7z after merge)
 
-Acceptance map (all in `tests/test_provider_spread.py`, 18 tests / 188 checks):
+Acceptance map (all in `tests/test_provider_spread.py`, 19 tests / 195 checks; the 19th,
+`test_b7z_failover_api`, covers B7z avoid/classify/failover):
 
 - 1/2/3/6/10 concurrent sub-jobs -> expected mix, all 3 used at >=3: `test_1_concurrent`,
   `test_2_concurrent`, `test_3_concurrent_all_three_used`, `test_6_concurrent`,
@@ -423,7 +424,7 @@ Acceptance map (all in `tests/test_provider_spread.py`, 18 tests / 188 checks):
 
 ```bash
 python C:\AI\shared\hermes-tuning\repo-B7\tune\test-dispatcher\tests\test_provider_spread.py
-# -> checks: 188 passed, 0 failed, 18 tests ... PROVIDER-SPREAD TESTS PASS
+# -> checks: 195 passed, 0 failed, 19 tests ... PROVIDER-SPREAD TESTS PASS
 python C:\AI\shared\hermes-tuning\repo-B7\tune\test-dispatcher\provider_spread.py
 # -> demo table: n=1..10 mixes before/after the switch + limited + hold PROVIDER-SPREAD lines
 ```
