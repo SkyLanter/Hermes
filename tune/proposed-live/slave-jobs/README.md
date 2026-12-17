@@ -62,36 +62,30 @@ the laptop files because they are byte-identical to the NUC live file. Laptop `w
 `hermes_cmd`/`env` keys (Acer uses `C:\hermes\payload\venv\Scripts\python.exe -m hermes_cli.main` with
 `PYTHONPATH`); the setup script preserves them.
 
-## Apply (Retard, merge time)
+## Apply (Retard, merge time) - DO NOT patch live worker.py here
 
-```powershell
-$d = 'C:\AI\device-router'
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-Copy-Item "$d\worker.py" "$d\worker.py.bak-$stamp"
-Copy-Item "$d\worker.json" "$d\worker.json.bak-$stamp"
-$patch = 'C:\AI\shared\hermes-tuning\repo\tune\proposed-live\slave-jobs\worker.py.patch'
-& 'C:\hermes\home\tools\git-2.56.1+1-win32-x64\cmd\git.exe' -C $d apply --unsafe-paths $patch
-Copy-Item 'C:\AI\shared\hermes-tuning\repo\tune\proposed-live\slave-jobs\worker.json' "$d\worker.json"
-# dry-run check (prints the command only, launches nothing)
-& 'C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe' "$d\worker.py" --print-cmd 'C:\AI\device-router\inbox\some-brief.md'
-# then restart the live worker the usual way so it loads the new code/config
-```
+Batch C-3 moved the worker delivery into ONE authoritative step: `..\dispatcher-merge-plan.md` section 12 (build
+the LIVE worker from `tune\proposed-live\worker-reconciled.py`, install the live tools dir
+`C:\AI\device-router\tools` in 12.1b, NUC install + `worker.json` `job_profile` in 12.2, and the laptop profile,
+tools, worker install, per-machine backup, hash verify, restart and rollback in 12.3-12.4).
+
+The files in this folder are the REWORK1 B reference only: `worker.py.patch` must NOT be git-applied to the live
+`C:\AI\device-router\worker.py` at merge, and this folder's `worker.json` must NOT be copied over a live one
+(it would drop each machine's own `hermes_cmd`/`env` and bypass the section 12 backup/hash/rollback). The NUC
+`worker.json` is updated by section 12.2; each laptop's `worker.json` is updated by
+`setup-laptop-slave-profile.ps1 -Apply` in section 12.3.
 
 ## Verify after apply
 
-- `--print-cmd` output contains `-p hermes-slave` for hard and easy briefs.
+- `--print-cmd` output contains `-p hermes-slave` and `tools_dir` equals `C:\AI\device-router\tools` (section 12.2
+  probes this before installing; on a laptop section 12.3.3 probes the same).
 - a temporary config without `job_profile` prints `job_profile is required ...` and exits 1.
 - `worker.log` START lines show `profile=hermes-slave`; no new sessions in `C:\hermes\home\state.db`
   for new jobs; Hermes's slave sessions land in `profiles\hermes-slave\state.db`.
 
 ## Rollback
 
-```powershell
-$d = 'C:\AI\device-router'
-Copy-Item "$d\worker.py.bak-<stamp>" "$d\worker.py" -Force
-Copy-Item "$d\worker.json.bak-<stamp>" "$d\worker.json" -Force
-# restart the live worker
-```
-
-Or reverse the patch: `git -C C:\AI\device-router apply -R --unsafe-paths <patch>` after restoring the
-backups if needed.
+Use `..\dispatcher-merge-plan.md` section 9.5 (NUC `worker.py`, `worker.json` and the tools dir) and section 9.6
+(laptops: stop the new worker, `setup-laptop-slave-profile.ps1 -Rollback -RollbackStamp <stamp>`, restore the
+per-machine `<lbk>\worker.py` + `<lbk>\worker.json`, then E-9 rollback). Those steps restore the section 4 final
+backup byte-for-byte and verify every hash. Do not hand-reverse `worker.py.patch` on live.

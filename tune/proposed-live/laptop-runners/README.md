@@ -34,13 +34,17 @@ The dispatcher side is unchanged by this: the worker (REWORK1 B reconciled `work
 
 ## Merge order (Retard)
 
-1. Pause the queue; stop the laptop workers (merge window).
-2. E-9-laptop-autostart on Scar and on Acer (registers `HermesMerge-HermesGateway` and
-   `HermesMerge-DeviceRouterWorker`; backs up/replaces a legacy-name task).
-3. `laptop-profile\setup-laptop-slave-profile.ps1 -Apply` on Scar and on Acer (creates `hermes-slave` from
-   `HARD`, backs up `worker.json`, adds `"job_profile": "hermes-slave"`).
-4. Deploy the reconciled worker + the dispatcher build (Batch A + this batch), then unpause and run the
-   smoke jobs listed in the main merge plan.
+The authoritative single sequence is `..\dispatcher-merge-plan.md` section 13 (job R2-PLAN): laptop-side work is
+section 12.3 (profile, tools and worker install per laptop) and 12.4 (E-9 tasks + worker start); the ONE unpause
+point is section 8.2. Do not unpause after step 1-4 below in isolation. In short:
+
+1. Pause the queue and stop the live router first (plan sections 3-4, final backup).
+2. Section 12.1b stages and installs the live tools dir; section 12.2 installs the NUC worker; on each laptop
+   section 12.3 stops the old worker, runs `setup-laptop-slave-profile.ps1 -Apply`, installs the same tools dir
+   and worker build with per-machine backups and hash checks, then section 12.4 registers the E-9 tasks
+   (`HermesMerge-HermesGateway`, `HermesMerge-DeviceRouterWorker`) and starts the worker.
+3. Dispatcher build + config reconcile + start (plan sections 5-7), then the controlled tiny-stub smoke and the
+   single unpause in plan sections 8.1-8.2 and the laptop smoke in 8.4.
 
 ## Post-reboot check steps
 

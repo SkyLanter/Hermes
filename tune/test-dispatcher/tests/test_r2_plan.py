@@ -380,6 +380,19 @@ def test_source_hash_lines_match_all_files():
         assert m.group(1) == hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def test_docs_point_at_authoritative_worker_step():
+    PLIVE = REPO_TUNE / "proposed-live"
+    sl = (PLIVE / "slave-jobs" / "README.md").read_text(encoding="utf-8")
+    lr = (PLIVE / "laptop-runners" / "README.md").read_text(encoding="utf-8")
+    assert "DO NOT patch live worker.py here" in sl
+    assert "dispatcher-merge-plan.md` section 12" in sl
+    assert "must NOT be git-applied" in sl
+    assert "Do not hand-reverse `worker.py.patch` on live" in sl
+    assert "dispatcher-merge-plan.md` section 13" in lr
+    assert "section 12.3" in lr and "section 8.2" in lr and "12.1b" in lr
+    assert "tools dir" in lr
+
+
 TESTS = [
     test_plan_has_the_expected_sections_in_order,
     test_final_backup_is_taken_after_stop_hashed_and_verified,
@@ -391,6 +404,7 @@ TESTS = [
     test_integrated_abcd_b7_run_order_references_repo_d,
     test_no_hardcoded_job_count_in_expected_checks,
     test_routing_config_doc_c2_and_r2u_rule,
+    test_docs_point_at_authoritative_worker_step,
     test_source_hash_lines_match_all_files,
 ]
 
