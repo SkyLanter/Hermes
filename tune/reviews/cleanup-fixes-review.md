@@ -148,7 +148,7 @@ NUC/Scar/Acer default:  paused=false  last_run_at=2026-12-17T01:08:59.054707+00:
 NUC/Scar/Acer HARD:     paused=false  last_run_at=2026-12-14T17:01:09.718150+00:00 (= 09:01 PT Dec 14)  run_count=1
 hermes-tune:            paused=false  last_run_at=2026-12-17T01:08:59  run_count=2   (curator disabled in config)
 ```
-The state files are byte-identical to the backups (only mtime 18:52-18:53) and identical across machines (Syncthing), so "not paused" was already true; the fix was the 24 h interval.
+The state files are unchanged by the fix on NUC (diff vs backup = 0 bytes; only mtime 18:52-18:53) and the `last_run_at` / `run_count` values are identical on Scar and Acer too (C:\hermes\home is Syncthing-synced, so the state cannot be attributed per machine). "Not paused" was already true; the fix was the 24 h interval.
 
 Risks / open item: the HARD profiles have not actually run the curator since Dec 14 09:01 PT: `profiles\HARD\gateway.parked` exists (since 15:25) so the HARD gateway never starts the hook, and NUC `logs\curator\` holds only the `20261214-170109` report (the `20261217-010859` report path in state is not on disk). Expect HARD curation to fire at the next HARD session/gateway start; re-check `last_run_at` then.
 
@@ -214,7 +214,7 @@ None of the 20 missing names occurs in the slave `config.yaml` (count 0 each): t
 ## Test profile hermes-tune
 
 - `memory.provider: hwiki`, `hwiki.json` → `C:\Users\skyla\Documents\HermesVault\99-TUNE-TEST\wiki` (set 19:18), curator `{interval_hours: 24, enabled: false}` (never enable curator/cron/Slack on the test profile), `router.yaml` byte-identical to the fixed NUC default, `.env` has the 3 provider key names.
-- A semantic diff of `hermes-tune\config.yaml` vs live NUC default shows only the intended profile differences (curator disabled, own webapp port, slack disabled, playwright profile path). No hermes-tune file change was needed, so none was applied.
+- A semantic diff of `hermes-tune\config.yaml` vs live NUC default shows only the intended profile differences: `curator.enabled` false, `gateway.standalone` true, `platforms.slack.enabled` false with its home_channel removed, `webapp.port` 9122 / `public_url` `http://100.87.220.115:9122`. No hermes-tune file change was needed, so none was applied.
 
 ## Cross-cutting observations (not part of the 8 fixes)
 
