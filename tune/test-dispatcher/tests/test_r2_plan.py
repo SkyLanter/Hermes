@@ -95,7 +95,7 @@ def test_plan_has_the_expected_sections_in_order():
     pos = [mp.index(m) for m in markers]
     assert pos == sorted(pos), list(zip(markers, pos))
     assert "PROPOSAL ONLY" in mp
-    assert "REWORK2 R2-PLAN" in mp
+    assert "REWORK2 R2-PLAN" in mp and "R3-PLAN" in mp
 
 
 def test_final_backup_is_taken_after_stop_hashed_and_verified():
@@ -337,7 +337,9 @@ def test_no_hardcoded_job_count_in_expected_checks():
     assert "PAUSED disappeared before the smoke" in s7
     assert "dispatcher started pid=$dp dispatcher_sha=$dh config_sha=$ch" in s7
     assert "heartbeat hashes mismatch" in s7
-    assert "Select-String -Path C:\\AI\\device-router\\dispatcher.log -Pattern 'Traceback'" in s7
+    # R3-PLAN non-blocking fix: tracebacks are counted ONLY after the new dispatcher startup line
+    assert "TRACEBACKS-AFTER-START" in s7
+    assert "idx[-1]" in s7
 
 
 def test_routing_config_doc_c2_and_r2u_rule():

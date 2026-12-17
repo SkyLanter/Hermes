@@ -1,6 +1,6 @@
-# Batch A dispatcher live merge plan (REWORK2 R2-PLAN, tag [R2-PLAN])
+# Batch A dispatcher live merge plan (REWORK2 R2-PLAN, R3-PLAN, tags [R2-PLAN] [R3-PLAN])
 
-Status: PROPOSAL ONLY - nothing in this plan was executed against live by R2-PLAN. Live paths below were verified
+Status: PROPOSAL ONLY - nothing in this plan was executed against live by R2-PLAN or R3-PLAN. Live paths below were verified
 READ-ONLY on 2026-12-17 from the process command lines, `C:\AI\device-router\dispatcher.py` (old copy, no
 `hermes-done` code), `config.json` (keys/values inspected, no secrets copied), `dispatcher-state.json` (35 jobs at
 that read-only snapshot, no `gate_since`; the merge-time count is always read from the final backup in section 4,
@@ -78,28 +78,38 @@ Templates warning: including a `kind: game-build`/`writing` example that says `r
 
 ## 2. Merge sequence at a glance (ONE sequence, ONE unpause point)
 
-Run the rows in this order. Row 10 contains the ONLY removal of `PAUSED` in the whole plan; every earlier row runs
+Run the rows in this order. Row 11 contains the ONLY removal of `PAUSED` in the whole plan; every earlier row runs
 with `PAUSED` in place (row 3 creates it, before any process is stopped). Same `<ts>` for all repo-D items.
+ONE ORDER EVERYWHERE (A2): the unpause at section 8.2 is for the isolated smoke ONLY; ordinary intake stays blocked
+through rows 11-13 (launchable/reviewable jobs sit in the `held-smoke` state and a smoke-only allowlist guard
+quarantines any ordinary brief into `queue-hold-<ts>`); all acceptance checks including D step 9 finish first; ordinary
+intake opens only at row 13 (section 8.5c).
 
 | # | Action | Section |
 |---|---|---|
 | 1 | Preconditions: R2 review accepted; all tests in `tune\test-dispatcher\tests` green; source hashes section 16 match; pick one `<ts>` | section 16 |
 | 2 | Batch D Step 0: E-0 premerge backup `-Apply -Timestamp <ts>` then `-Verify`; copy `merge-scripts` to the permanent folder; deploy E-11-network to the laptops; D steps 1-4 (E-12, E-7, E-10, E-8 + task) | section 13 |
 | 3 | Quiesce and stop: create `PAUSED`, drain running jobs, verify pid command lines with `Get-CimInstance`, stop dispatcher first then worker | section 3 |
-| 4 | Authoritative final backup AFTER the stop: copy the five router files + status, hash them, write `backup-manifest.json`; record `$bk`, `$finalCount`, `$finalStateHash` | section 4 |
+| 4 | Authoritative final backup AFTER the stop: copy the five router files + status, hash them, write `backup-manifest.json`; record `$bk`, `$finalCount`, `$finalStateHash`; list every job in `dispatcher-state.json` by state (4.3) | section 4 |
 | 5 | Dispatcher install: verify every live file still matches the section 4 hash, build/swap `dispatcher.py.new`, verify the installed hash (`$newDispHash`) | section 5 |
-| 6 | Live config reconciliation (C-2): backed-up, verified write of `overflow_order`, 80/85 gates, review 9/5; save `config.reconciled.json` + `$reconciledCfgHash` | section 6 |
-| 7 | Authoritative worker deployment (C-3): build the LIVE worker from `worker-reconciled.py`; install the live tools dir (`jobtypes.py` + `job-types.json`); NUC install; Scar + Acer stop old worker, `setup-laptop-slave-profile.ps1 -Apply`, per-machine backup, tools + worker install, hash verify, E-9 task registration + worker start | section 12 |
+| 6 | Live config reconciliation (C-2): backed-up, verified write of `overflow_order`, 80/85 gates, review 9/5; save `config.reconciled.json` + `$reconciledCfgHash`; X1 compression reconcile for the NUC profiles (6.2); X2 `hermes pm repair` + NUC gateway restart + warning check (6.3), after the section 4 backup | section 6 |
+| 7 | Authoritative worker deployment (C-3): build the LIVE worker from `worker-reconciled.py` and write `worker-live-hash.txt`; install the live tools dir (`jobtypes.py` + `job-types.json`); NUC install; Scar + Acer stop old worker, back up and hash `worker.json` + `worker.py` to `$lbk` BEFORE the profile script, `setup-laptop-slave-profile.ps1 -Apply -EnvLinkMode Symlink` (elevated, stop on any failure), X1 laptop compression (12.3.2c), tools + worker install, hash verify, record `$lbk`/`$tlbk`/stamp, E-9 task registration + worker start | section 12 |
 | 8 | Batch D step 5 E-11 laptops + `E-11-verify.ps1 -NoRollback` (must PASS; NUC E-11 deferred); D step 7 E-13 bootlog reporter | section 13 |
-| 9 | Start NUC worker then dispatcher with `PAUSED` still in place; verify `gate_since`, job count == `$finalCount`, legacy == `$finalCount` | section 7 |
-| 10 | Controlled smoke with THE ONE UNPAUSE POINT: stage only the tiny smoke stub brief in the queue, remove `PAUSED` once, normal intake stays blocked (queue holds only the current tiny stub); NUC tiny stub, mandatory laptop delivery tiny stubs (Acer then Scar), `overflow-sim` | section 8 |
-| 11 | Smoke pass: normal intake opens (release held briefs), D step 9 verify manifests. Any failure at any point: section 9 rollback (recreates `PAUSED` first) | sections 8, 9, 13 |
+| 9 | Start NUC worker then dispatcher with `PAUSED` still in place: apply the smoke state hold first (7.0), verify `gate_since`, job count == `$finalCount`, legacy == `$finalCount` | section 7 |
+| 10 | Stage the smoke queue: `queue-hold-<ts>` holds every ordinary brief, the queue holds only the three tiny smoke stubs, the smoke-only allowlist guard starts | section 8.1 |
+| 11 | Controlled smoke with THE ONE UNPAUSE POINT: list every job by state and refuse unless nothing is launchable/reviewable/running, remove `PAUSED` once for the isolated smoke only; normal intake stays blocked (held-smoke state + smoke-only allowlist); NUC tiny stub, mandatory laptop delivery tiny stubs (Acer then Scar), `overflow-sim` | section 8.2-8.5a |
+| 12 | D step 9 verify manifests (ordinary intake still closed; nothing held is released yet) | section 13 |
+| 13 | Open ordinary intake (8.5c, ONLY after rows 11-12 pass): stop dispatcher, release `held-smoke` states, restart dispatcher, stop the guard, return `queue-hold-<ts>` briefs, print `NORMAL INTAKE OPEN`. Any failure at any point: section 9 rollback (recreates `PAUSED` first, returns held briefs, removes leftover smoke stubs) | sections 8.5c, 9, 13 |
 
 ## 3. Quiesce and stop the live router FIRST (A-1 + A-2)
 
 Order: pause intake, drain, stop the dispatcher FIRST, then the worker (while the worker is down the old dispatcher
 could see a running job as offline and requeue it after `offline_requeue_s`). Never stop the Hermes gateway/slave or
 the TEST processes; never reboot; no Windows Update.
+Jobs that are queued (new, infra requeue, pending fix/retry loop) or `needs-review` when `PAUSED` arrives stay exactly
+as they are while `PAUSED` exists: `intake`, `schedule` and `review` do not run in a paused tick. They are kept out
+of the smoke window by the state hold in section 7.0 (applied before the dispatcher starts, after the section 4
+backup; released in 8.5c); optionally the operator can let them finish before creating `PAUSED`.
 
 ```powershell
 # 3.1 pause intake (intake/schedule/review stop; collect still runs)
@@ -164,11 +174,154 @@ $man = Get-Content "$bk\backup-manifest.json" -Raw | ConvertFrom-Json
 $finalCount = [int]$man.jobs_count
 $finalStateHash = $man.state_sha256
 if ((Get-FileHash "$bk\dispatcher-state.json" -Algorithm SHA256).Hash.ToLower() -ne $finalStateHash) { throw "final state backup hash mismatch" }
+$bkPtrFile = 'C:\AI\device-router\backups\LAST-BK.txt'
+New-Item -ItemType Directory -Force -Path (Split-Path $bkPtrFile) | Out-Null
+Set-Content -Path $bkPtrFile -Value $bk -Encoding ascii
 Write-Output "FINAL-BACKUP OK $bk jobs=$finalCount state_sha256=$finalStateHash"
 ```
 
 Stop if the backup folder is missing any of the five files, `json.load` fails, or `gate_since` is already present.
 Keep `$bk` (under `C:\AI\device-router\backups\`) until the merge is accepted.
+
+### 4.3 State listing after the stop (A1) - read-only report, plus the state-hold script
+
+After the section 4 backup (nothing is changed here), list EVERY job in `dispatcher-state.json` by state and mark
+each job the dispatcher could still launch or review (`queued` new, `queued` infra requeue, `queued` pending
+fix/retry, `needs-review`) or that is still `running`. Save the report in `$bk\smoke\state-after-stop.txt`; the same
+script is used for the hold (7.0), the pre-unpause refusal (8.2) and the release (8.5c). Shared variables are
+reloaded from files in every block (`C:\AI\device-router\backups\LAST-BK.txt` holds `$bk`).
+
+```powershell
+$bk = (Get-Content C:\AI\device-router\backups\LAST-BK.txt -Raw).Trim()
+New-Item -ItemType Directory -Force -Path "$bk\smoke", "$bk\scripts" | Out-Null
+$stateHoldPy = @'
+# hermes merge smoke state hold (R3-PLAN A1).
+# usage: state-hold.py <state.json> <bkdir> --report | --hold | --check | --release
+import json, os, pathlib, sys
+
+state_path = pathlib.Path(sys.argv[1])
+bk = pathlib.Path(sys.argv[2])
+mode = sys.argv[3] if len(sys.argv) > 3 else "--report"
+hold_path = bk / "smoke" / "hold.json"
+
+
+def kinds(j):
+    st = j.get("state")
+    if st == "queued":
+        if j.get("retry_not_before") or j.get("retries"):
+            return "launchable:infra-requeue"
+        if j.get("review_loop_pending") or int(j.get("review_loops") or 0) > 0:
+            return "launchable:pending-fix-retry"
+        return "launchable:new"
+    if st == "needs-review":
+        return "reviewable:pending-review"
+    if st == "running":
+        return "active:running"
+    return ""
+
+
+def load():
+    return json.loads(state_path.read_text(encoding="utf-8"))
+
+
+def save(s):
+    tmp = state_path.with_name(state_path.name + ".holdnew")
+    tmp.write_text(json.dumps(s, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, state_path)
+
+
+def report(s):
+    jobs = s.get("jobs", {})
+    counts = {}
+    for j in jobs.values():
+        st = j.get("state") or "?"
+        counts[st] = counts.get(st, 0) + 1
+    print("STATE-LIST " + " ".join("%s=%d" % (k, counts[k]) for k in sorted(counts)))
+    for st in sorted(counts):
+        ids = sorted(k for k, j in jobs.items() if (j.get("state") or "?") == st)
+        print("  %s %d %s" % (st, len(ids), " ".join(ids)))
+    blocking, active = [], []
+    for k in sorted(jobs):
+        kd = kinds(jobs[k])
+        if kd.startswith("active:"):
+            active.append(k)
+            print("ACTIVE", k, jobs[k].get("state"), kd)
+        elif kd:
+            blocking.append(k)
+            print("BLOCKING", k, jobs[k].get("state"), kd)
+    return blocking, active
+
+
+s = load()
+blocking, active = report(s)
+
+if mode == "--report":
+    sys.exit(0)
+
+if mode == "--check":
+    if blocking or active:
+        print("REFUSE-UNPAUSE launchable=%d active=%d" % (len(blocking), len(active)))
+        sys.exit(1)
+    print("STATE CHECK OK: no ordinary job is launchable, reviewable or running")
+    sys.exit(0)
+
+if mode == "--hold":
+    if hold_path.exists():
+        print("HOLD-EXISTS", hold_path, "- use --release or inspect; refusing to overwrite")
+        sys.exit(3)
+    jobs = s.get("jobs", {})
+    n_before = len(jobs)
+    hold = {k: jobs[k]["state"] for k in blocking}
+    hold_path.parent.mkdir(parents=True, exist_ok=True)
+    hold_path.write_text(json.dumps({"schema": "hermes-smoke-hold/1", "jobs": hold}, indent=1), encoding="utf-8")
+    for k in blocking:
+        jobs[k]["state"] = "held-smoke"
+    save(s)
+    v = load()
+    still = sorted(k for k, j in v.get("jobs", {}).items() if kinds(j))
+    assert not still, still
+    assert len(v.get("jobs", {})) == n_before, (len(v.get("jobs", {})), n_before)
+    assert json.loads(hold_path.read_text(encoding="utf-8"))["jobs"] == hold
+    print("HELD %d ordinary job(s) as held-smoke for the smoke window: %s" % (len(hold), " ".join(sorted(hold)) or "(none)"))
+    sys.exit(0)
+
+if mode == "--release":
+    if not hold_path.exists():
+        print("RELEASE-NOTHING no hold.json in", hold_path.parent)
+        sys.exit(0)
+    hold = json.loads(hold_path.read_text(encoding="utf-8"))["jobs"]
+    s2 = load()
+    jobs2 = s2.get("jobs", {})
+    for k, st in sorted(hold.items()):
+        if k not in jobs2:
+            print("RELEASE-WARN missing job", k)
+            continue
+        if jobs2[k].get("state") != "held-smoke":
+            print("RELEASE-WARN not held-smoke", k, jobs2[k].get("state"))
+            continue
+        jobs2[k]["state"] = st
+    save(s2)
+    v = load()
+    bad = [k for k, st in hold.items() if v.get("jobs", {}).get(k, {}).get("state") != st]
+    assert not bad, bad
+    hold_path.rename(hold_path.with_name("hold.released.json"))
+    print("RELEASED %d job(s) to their original states: %s" % (len(hold), " ".join(sorted(hold)) or "(none)"))
+    sys.exit(0)
+
+print("unknown mode", mode)
+sys.exit(2)
+'@
+Set-Content -Path "$bk\scripts\state-hold.py" -Value $stateHoldPy -Encoding ascii
+python "$bk\scripts\state-hold.py" C:\AI\device-router\dispatcher-state.json $bk --report > "$bk\smoke\state-after-stop.txt"
+if ($LASTEXITCODE -ne 0) { throw "state listing after the stop failed" }
+Get-Content "$bk\smoke\state-after-stop.txt"
+```
+
+Expected: `STATE-LIST <state>=<n> ...` with a line per state (`queued`, `running`, `needs-review`, `needs-retard`,
+`ready-for-qa`, `paused`, `failed`, `dropped`, ...) listing the job ids; every launchable/reviewable job also prints a
+`BLOCKING <id> <state> launchable:...|reviewable:...` line and any running job prints `ACTIVE <id> running ...`.
+With `PAUSED` in place nothing changes in the state file; the live count shown must equal `$finalCount` from the
+section 4 manifest (never a fixed number). If any job is still `running`, wait for it before going on.
 
 ## 5. Dispatcher install step (verifies the section 4 hash)
 
@@ -258,7 +411,30 @@ do not start: restore `$bk\config.json` and verify its hash equals `$man.files.'
 ## 7. Start order and gate_since cutover (with PAUSED still in place)
 
 Prerequisites: section 5 installed (`$newDispHash`), section 6 reconciled (`$reconciledCfgHash`), section 12 worker
-deployed on the NUC and both laptops, section 13 D steps 0-5 and 7 done. Start the NUC worker first, then the
+deployed on the NUC and both laptops, section 13 D steps 0-5 and 7 done.
+
+### 7.0 Smoke state hold BEFORE the dispatcher starts (A1)
+
+The dispatcher loads `dispatcher-state.json` once at start (`self.jobs` in `load()`), so the hold is written here,
+before the start below and after the section 4 backup. It changes nothing else: the same job count, the same
+`queued_at`, `gate_since` still absent. Every job the dispatcher could launch or review is set to `held-smoke`
+(only `state == "queued"` can be scheduled and only `state == "needs-review"` is reviewed, so held jobs can neither
+launch nor be reviewed); the original states are stored in `$bk\smoke\hold.json` and restored in 8.5c, and section 9
+restores the whole pre-hold state file from `$bk` byte-for-byte, so the edit is accounted for.
+
+```powershell
+$bk = (Get-Content C:\AI\device-router\backups\LAST-BK.txt -Raw).Trim()
+python "$bk\scripts\state-hold.py" C:\AI\device-router\dispatcher-state.json $bk --hold
+if ($LASTEXITCODE -ne 0) { throw "smoke state hold failed - do NOT start the dispatcher; fix or see section 9" }
+Get-Content "$bk\smoke\hold.json"
+(Get-FileHash C:\AI\device-router\dispatcher-state.json -Algorithm SHA256).Hash.ToLower() | Out-File "$bk\smoke\state-held.sha256" -Encoding ascii
+```
+
+Expected: `HELD <n> ordinary job(s) as held-smoke for the smoke window: ...` (`HELD 0 ... (none)` when nothing is
+launchable). `--hold` refuses (exit 3) if `hold.json` already exists; `--check` (8.2) refuses (exit 1) while any
+launchable, reviewable or running job is present.
+
+Start the NUC worker first, then the
 dispatcher (worker ready before the dispatcher's first tick routes jobs):
 
 ```powershell
@@ -287,6 +463,10 @@ the persisted value. Keep `C:\AI\shared\jobs\PAUSED` in place (do NOT unpause he
 Paused-state checks (all with `PAUSED` present, before section 8):
 
 ```powershell
+# standalone block: reload shared variables from files (no reliance on variables from earlier blocks)
+$bk = (Get-Content C:\AI\device-router\backups\LAST-BK.txt -Raw).Trim()
+$finalCount = [int]((Get-Content "$bk\backup-manifest.json" -Raw | ConvertFrom-Json).jobs_count)
+$dp = [int]((Get-Content C:\AI\device-router\dispatcher.pid -Raw | ConvertFrom-Json).pid)
 # 1) processes alive, heartbeat fresh, hashes match the installed build and the reconciled config
 $h = Get-Content C:\AI\device-router\dispatcher-heartbeat.json -Raw | ConvertFrom-Json
 $h | Format-List
@@ -296,12 +476,24 @@ if ($h.dispatcher_sha -ne $dh -or $h.config_sha -ne $ch) { throw "heartbeat hash
 if (((Get-Date) - [datetimeoffset]::FromUnixTimeSeconds([long]($h.at)).LocalDateTime).TotalSeconds -gt 60) { throw "dispatcher heartbeat stale" }
 # expect: $h.pid = dispatcher.pid, dispatcher_sha = $dh = $newDispHash prefix, config_sha = $ch = $reconciledCfgHash prefix
 
-# 2) dispatcher log: startup line with pid + hashes, ticks, no traceback
+# 2) dispatcher log: startup line with pid + hashes, ticks, and tracebacks counted ONLY after the new startup line
 Select-String -Path C:\AI\device-router\dispatcher.log -Pattern "dispatcher started pid=$dp dispatcher_sha=$dh config_sha=$ch" -SimpleMatch | Select-Object -Last 1
-(Select-String -Path C:\AI\device-router\dispatcher.log -Pattern 'Traceback' -SimpleMatch | Measure-Object).Count   # expect 0
+$tbpy = @'
+import pathlib, sys
+lines = pathlib.Path(r"C:\AI\device-router\dispatcher.log").read_text(encoding="utf-8", errors="replace").splitlines()
+idx = [i for i, l in enumerate(lines) if ("dispatcher started pid=%s " % sys.argv[1]) in l and ("dispatcher_sha=%s" % sys.argv[2]) in l and ("config_sha=%s" % sys.argv[3]) in l]
+assert idx, "new startup line not found in dispatcher.log"
+n = sum(1 for l in lines[idx[-1]:] if "Traceback" in l)
+print("TRACEBACKS-AFTER-START", n)
+assert n == 0, n
+'@
+Set-Content -Path "$bk\smoke\traceback-after-start.py" -Value $tbpy -Encoding ascii
+python "$bk\smoke\traceback-after-start.py" $dp $dh $ch
+if ($LASTEXITCODE -ne 0) { throw "Traceback found after the new dispatcher startup line" }
 
 # 3) gate_since written at first start, persisted in state; count must equal the FINAL-BACKUP count (never a fixed number)
 python -c "import json,sys; s=json.load(open(r'C:\AI\device-router\dispatcher-state.json',encoding='utf-8')); gs=s.get('gate_since'); assert isinstance(gs,(int,float)), gs; n=len(s['jobs']); assert n==int(sys.argv[1]), (n, sys.argv[1]); legacy=sum(1 for j in s['jobs'].values() if float(j.get('queued_at') or 0)<gs); assert legacy==int(sys.argv[1]), (legacy, sys.argv[1]); print('STATE OK jobs', n, 'legacy', legacy, 'gate_since', gs)" $finalCount
+if ($LASTEXITCODE -ne 0) { throw "paused state check failed" }
 
 # 4) old briefs untouched: sample legacy job dirs must be older than this backup folder
 $manifest = Get-Content "$bk\backup-manifest.json" -Raw | ConvertFrom-Json
@@ -319,12 +511,21 @@ Do not restart live just to test second-start persistence: covered by
 
 ## 8. Controlled smoke procedure with THE ONE UNPAUSE POINT (A-2)
 
-Rule for the whole smoke window: normal intake stays blocked. `PAUSED` exists until step 8.2 and is removed ONCE
-there; after that, the queue holds only ONE operator-placed tiny smoke stub brief at a time. Every ordinary brief
-brief stays outside the queue in `C:\AI\shared\jobs\queue-hold-<ts>\` (a subfolder / sibling the dispatcher's
-`queue\*.md` glob never reads) until the smoke passes. If any non-smoke brief appears in the queue or is intaken,
-the smoke FAILED -> section 9 rollback (which recreates `PAUSED` first). All smoke jobs are TINY STUBS, never a full
-game build.
+Rule for the whole smoke window: normal intake stays blocked. `PAUSED` exists until 8.2 and is removed ONCE there,
+for the isolated smoke only. Ordinary intake stays closed from 8.2 until 8.5c through two independent layers:
+- state hold (A1): section 7.0 set every launchable/reviewable ordinary job to `held-smoke` before the dispatcher
+  started; originals are in `$bk\smoke\hold.json` and are restored in 8.5c (never before D step 9 passes).
+- smoke-only allowlist (A1): the queue holds only the operator-placed tiny smoke stubs (`smoke-merge-stub.md`,
+  `smoke-laptop-acer.md`, `smoke-laptop-scar.md`, one file name per line in `$bk\smoke\allowlist.txt`). Every
+  ordinary brief stays outside the queue in `C:\AI\shared\jobs\queue-hold-<ts>\` (a sibling the dispatcher's
+  `queue\*.md` glob never reads), and while the window is open a watcher (`$bk\scripts\queue-guard.py`) sweeps the
+  queue every 0.5 s and moves any non-allowlisted `*.md` into `queue-hold-<ts>` (logged `QUARANTINED`). Ordinary
+  producers are told to hold briefs for the window (Retard/Boss notice: "merge smoke window open: hold ordinary
+  briefs until NORMAL INTAKE OPEN"); anything dropped anyway is quarantined and returned in 8.5c.
+If any non-allowlisted brief is intaken anyway (a job count other than `$finalCount` + smoke jobs), or the guard
+stopped, the smoke FAILED -> section 9 rollback (which recreates `PAUSED` first, stops the guard, removes leftover
+smoke stubs and returns the held briefs). All smoke jobs are TINY STUBS, never a full game build. The queue holds
+only the tiny stub at any time (the laptop stubs are placed one at a time in 8.4).
 
 The three tiny smoke stub briefs (write them under `$bk\smoke\` now, outside the queue; keep them tiny). The
 `smoke-merge-stub.md` content is (the two laptop copies keep the same body and only change the title line to
@@ -367,26 +568,96 @@ Get-Content "$bk\smoke\smoke-laptop-acer.md" -TotalCount 1   # expect: title: sm
   smoke stub brief in the queue:
 
 ```powershell
+$bk = (Get-Content C:\AI\device-router\backups\LAST-BK.txt -Raw).Trim()
+$py = 'C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe'
 $q = 'C:\AI\shared\jobs\queue'
 $hold = "C:\AI\shared\jobs\queue-hold-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
-$others = @(Get-ChildItem $q -Filter *.md | Where-Object { $_.Name -ne 'smoke-merge-stub.md' })
-if ($others.Count -gt 0) { New-Item -ItemType Directory -Force -Path $hold | Out-Null; $others | Move-Item -Destination $hold; $others.Name | Out-File "$hold\MOVED.txt" }
+New-Item -ItemType Directory -Force -Path $hold, "$bk\smoke", "$bk\scripts" | Out-Null
+Set-Content -Path "$bk\smoke\queue-hold-dir.txt" -Value $hold -Encoding ascii
+$smokeNames = @('smoke-merge-stub.md', 'smoke-laptop-acer.md', 'smoke-laptop-scar.md')
+$others = @(Get-ChildItem $q -Filter *.md | Where-Object { $smokeNames -notcontains $_.Name })
+if ($others.Count -gt 0) { $others | Move-Item -Destination $hold; $others.Name | Out-File "$hold\MOVED.txt" -Encoding ascii }
+# smoke-only allowlist + the queue-guard script (watcher + one-shot --sweep)
+Set-Content -Path "$bk\smoke\allowlist.txt" -Value $smokeNames -Encoding ascii
+$guardPy = @'
+# hermes merge smoke queue guard (R3-PLAN A1): smoke-only allowlist.
+# usage: queue-guard.py <queue_dir> <hold_dir> <log_file> <allowlist_file> [--sweep]
+import pathlib, shutil, sys, time
+
+q = pathlib.Path(sys.argv[1])
+hold = pathlib.Path(sys.argv[2])
+log = pathlib.Path(sys.argv[3])
+allow = set(x.strip() for x in pathlib.Path(sys.argv[4]).read_text(encoding="utf-8").splitlines() if x.strip())
+if not allow:
+    print("ALLOWLIST-EMPTY refusing")
+    sys.exit(2)
+
+
+def sweep():
+    moved = 0
+    for f in sorted(q.glob("*.md")):
+        if f.name in allow:
+            continue
+        try:
+            shutil.move(str(f), str(hold / f.name))
+            moved += 1
+            with log.open("a", encoding="utf-8") as fh:
+                fh.write("QUARANTINED %s %s\n" % (f.name, time.strftime("%Y-%m-%dT%H:%M:%S")))
+        except OSError as e:
+            print("QUARANTINE-ERR", f.name, e)
+    return moved
+
+
+if "--sweep" in sys.argv:
+    n = sweep()
+    left = [f.name for f in sorted(q.glob("*.md")) if f.name not in allow]
+    if left:
+        print("ALLOWLIST-FAIL " + " ".join(left))
+        sys.exit(1)
+    print("ALLOWLIST OK moved=%d" % n)
+    sys.exit(0)
+
+hold.mkdir(parents=True, exist_ok=True)
+while True:
+    sweep()
+    time.sleep(0.5)
+'@
+Set-Content -Path "$bk\scripts\queue-guard.py" -Value $guardPy -Encoding ascii
+# one-shot sweep BEFORE the watcher starts: quarantine anything non-allowlisted, fail if any remains
+& $py "$bk\scripts\queue-guard.py" "$q" "$hold" "$bk\smoke\queue-guard.log" "$bk\smoke\allowlist.txt" --sweep
+if ($LASTEXITCODE -ne 0) { throw "queue allowlist sweep failed - keep PAUSED" }
 Copy-Item "$bk\smoke\smoke-merge-stub.md" "$q\smoke-merge-stub.md" -Force
 if (@(Get-ChildItem $q -Filter *.md).Count -ne 1) { throw "queue must hold only the tiny smoke stub" }
 Get-ChildItem $q -Filter *.md | Select-Object Name,Length,LastWriteTime   # exactly smoke-merge-stub.md
+# start the smoke-only allowlist watcher: alive for the whole window (8.2-8.5c), sees ordinary stimuli and quarantines them
+$g = Start-Process -FilePath $py -ArgumentList @("$bk\scripts\queue-guard.py", $q, $hold, "$bk\smoke\queue-guard.log", "$bk\smoke\allowlist.txt") -WindowStyle Hidden -PassThru
+Set-Content -Path "$bk\smoke\guard.pid" -Value $g.Id -Encoding ascii
+Start-Sleep -Seconds 1
+if (-not (Get-Process -Id $g.Id -ErrorAction SilentlyContinue)) { throw "queue guard did not stay running - keep PAUSED" }
+Write-Output "QUEUE GUARD running pid=$($g.Id) allowlist=$($smokeNames -join ',') hold=$hold"
 ```
 
 ### 8.2 THE single unpause point
 
 ```powershell
+$bk = (Get-Content C:\AI\device-router\backups\LAST-BK.txt -Raw).Trim()
+# list every job by state again and REFUSE to unpause if any ordinary job is launchable, reviewable or running
+python "$bk\scripts\state-hold.py" C:\AI\device-router\dispatcher-state.json $bk --check > "$bk\smoke\state-pre-unpause.txt"
+if ($LASTEXITCODE -ne 0) { Get-Content "$bk\smoke\state-pre-unpause.txt"; throw "REFUSE UNPAUSE: an ordinary job is launchable/reviewable/running - keep PAUSED (clear it with section 7.0 --hold or by waiting, then rerun 8.2)" }
+Get-Content "$bk\smoke\state-pre-unpause.txt"
+# the smoke-only allowlist guard is alive and the queue holds only the one tiny smoke stub
+$gpid = [int](Get-Content "$bk\smoke\guard.pid" -Raw)
+if (-not (Get-Process -Id $gpid -ErrorAction SilentlyContinue)) { throw "queue guard not running - keep PAUSED" }
 if (@(Get-ChildItem C:\AI\shared\jobs\queue -Filter *.md | Where-Object { $_.Name -eq 'smoke-merge-stub.md' }).Count -ne 1 -or @(Get-ChildItem C:\AI\shared\jobs\queue -Filter *.md).Count -ne 1) { throw "queue is not the single tiny smoke stub - keep PAUSED" }
 Remove-Item C:\AI\shared\jobs\PAUSED
 if (Test-Path C:\AI\shared\jobs\PAUSED) { throw "PAUSED still present" }
-Write-Output "UNPAUSED (the single unpause point) - queue holds only the current tiny smoke stub; normal briefs stay held"
+Write-Output "UNPAUSED (the single unpause point) - isolated smoke only; queue holds only the current tiny smoke stub; ordinary intake stays blocked by the held-smoke state and the smoke-only allowlist until 8.5c"
 ```
 
-This `Remove-Item` is the ONLY unpause in the plan. Normal intake stays blocked during the smoke window by the
-controlled queue policy above (one operator-placed tiny smoke stub at a time; all other briefs in `queue-hold-<ts>`).
+This `Remove-Item` is the ONLY unpause in the plan, and it is for the isolated smoke only. Ordinary intake stays
+blocked through the whole smoke window by the held-smoke state (restored only in 8.5c) plus the smoke-only allowlist
+guard; ordinary briefs sit in `queue-hold-<ts>`. Ordinary intake opens only at 8.5c, after every acceptance check
+including D step 9.
 
 ### 8.3 NUC tiny stub: contract injection + gate on the final merge hash
 
@@ -394,11 +665,14 @@ Already staged in 8.1 (`smoke-merge-stub.md` is the only queue file). Wait for i
 `job_timeout_min`; use the new job id from the log):
 
 ```powershell
+$bk = (Get-Content C:\AI\device-router\backups\LAST-BK.txt -Raw).Trim()
+$finalCount = [int]((Get-Content "$bk\backup-manifest.json" -Raw | ConvertFrom-Json).jobs_count)
 Select-String -Path C:\AI\device-router\dispatcher.log -Pattern 'QUEUED .*contract=hermes-done/1' | Select-Object -Last 3
 # expect: QUEUED <id> difficulty=easy review=False game=False contract=hermes-done/1
 Select-String -Path C:\AI\shared\jobs\<id>\brief.md -SimpleMatch 'Completion contract - done.json (hermes-done/1) is REQUIRED for every job'
 # expect one match: the contract was injected by intake, the source stub had none
 python -c "import json,sys; s=json.load(open(r'C:\AI\device-router\dispatcher-state.json',encoding='utf-8')); gs=s['gate_since']; n=len(s['jobs']); legacy=sum(1 for j in s['jobs'].values() if float(j.get('queued_at') or 0)<gs); assert n==int(sys.argv[1])+1, (n, sys.argv[1]); assert legacy==int(sys.argv[1]), (legacy, sys.argv[1]); j=[v for v in s['jobs'].values() if v.get('id')=='<id>'][0]; print('SMOKE JOB', j.get('state'), j.get('device'), j.get('queued_at'))" $finalCount
+if ($LASTEXITCODE -ne 0) { throw "smoke job state check failed" }
 Select-String -Path C:\AI\device-router\dispatcher.log -Pattern 'GATE PASS <id>: .* loops=5 \(done\.json\) -> ready-for-qa' | Select-Object -Last 1
 Test-Path C:\AI\shared\jobs\<id>\done.json   # expect True: gate ran and passed even though the stub says review: no
 ```
@@ -414,6 +688,8 @@ mandatory before normal intake opens. Each run uses the reconciled config snapsh
 a temporary device-disable overlay, restored byte-for-byte after the run. Create the overlay helper once:
 
 ```powershell
+$bk = (Get-Content C:\AI\device-router\backups\LAST-BK.txt -Raw).Trim()
+New-Item -ItemType Directory -Force -Path "$bk\smoke" | Out-Null
 $helper = @'
 import json, os, pathlib, sys
 p = pathlib.Path(r"C:\AI\device-router\config.json")
@@ -437,8 +713,12 @@ Set-Content -Path "$bk\smoke\set-devices.py" -Value $helper -Encoding ascii
 Acer run (NUC and Scar disabled temporarily so the easy tiny stub goes Acer):
 
 ```powershell
+$bk = (Get-Content C:\AI\device-router\backups\LAST-BK.txt -Raw).Trim()
+$reconciledCfgHash = (Get-FileHash "$bk\config.reconciled.json" -Algorithm SHA256).Hash.ToLower()
+if (-not (Test-Path "$bk\smoke\set-devices.py")) { throw "run the 8.4 helper block first" }
 if ((Get-FileHash "$bk\config.reconciled.json" -Algorithm SHA256).Hash.ToLower() -ne $reconciledCfgHash) { throw "reconciled snapshot changed" }
 python "$bk\smoke\set-devices.py" nuc=1 scar=1 acer=0
+if ($LASTEXITCODE -ne 0) { throw "set-devices failed (acer run)" }
 Start-Sleep -Seconds 20            # > poll_s so the dispatcher tick reloads config
 Copy-Item "$bk\smoke\smoke-laptop-acer.md" C:\AI\shared\jobs\queue\smoke-laptop-acer.md
 # wait for the job to finish, then expect in dispatcher.log:
@@ -449,7 +729,7 @@ Copy-Item "$bk\smoke\smoke-laptop-acer.md" C:\AI\shared\jobs\queue\smoke-laptop-
 # (replace <id> with the new job id printed by the ROUTE line)
 Select-String -Path C:\AI\device-router\dispatcher.log -Pattern 'smoke-laptop-acer|DELIVERY <id>__a1|DELIVERY-INCOMPLETE <id>__a1' | Select-Object -Last 20
 # laptop side (read-only ssh): worker.log START line shows profile=hermes-slave and the job ran on Acer
-ssh acer "powershell -NoProfile -Command \"Select-String -Path C:\AI\device-router\worker.log -Pattern 'START <id>__a1' | Select-Object -Last 1\""
+ssh acer powershell -NoProfile -Command Get-Content C:\AI\device-router\worker.log -Tail 30   # expect the START line for <id>__a1 with profile=hermes-slave
 # restore the reconciled config byte-for-byte and verify
 Copy-Item "$bk\config.reconciled.json" C:\AI\device-router\config.json -Force
 if ((Get-FileHash C:\AI\device-router\config.json -Algorithm SHA256).Hash.ToLower() -ne $reconciledCfgHash) { throw "config restore after acer smoke mismatch" }
@@ -459,11 +739,14 @@ Start-Sleep -Seconds 20
 Scar run (NUC and Acer disabled temporarily; easy tiny stub goes Scar):
 
 ```powershell
+$bk = (Get-Content C:\AI\device-router\backups\LAST-BK.txt -Raw).Trim()
+$reconciledCfgHash = (Get-FileHash "$bk\config.reconciled.json" -Algorithm SHA256).Hash.ToLower()
 python "$bk\smoke\set-devices.py" nuc=1 acer=1 scar=0
+if ($LASTEXITCODE -ne 0) { throw "set-devices failed (scar run)" }
 Start-Sleep -Seconds 20
 Copy-Item "$bk\smoke\smoke-laptop-scar.md" C:\AI\shared\jobs\queue\smoke-laptop-scar.md
 # wait; expect ROUTE <id> -> scar ..., START <id> on scar (key <id>__a1, ...), GATE PASS ..., DELIVERY <id>__a1: ... VERIFIED
-ssh scar "powershell -NoProfile -Command \"Select-String -Path C:\AI\device-router\worker.log -Pattern 'START <id>__a1' | Select-Object -Last 1\""
+ssh scar powershell -NoProfile -Command Get-Content C:\AI\device-router\worker.log -Tail 30   # expect the START line for <id>__a1 with profile=hermes-slave
 Copy-Item "$bk\config.reconciled.json" C:\AI\device-router\config.json -Force
 if ((Get-FileHash C:\AI\device-router\config.json -Algorithm SHA256).Hash.ToLower() -ne $reconciledCfgHash) { throw "config restore after scar smoke mismatch" }
 Start-Sleep -Seconds 20
@@ -474,19 +757,89 @@ Both laptop stubs must show `ROUTE ... -> acer|scar`, `START ... on acer|scar`, 
 show `profile=hermes-slave`; the shared job folder must hold the delivered `done.json`/`result.md`. A failed copy
 requeues as infra and retries the copy only (already-finished work is not re-run). Any failure -> section 9 rollback.
 
-### 8.5 Post-smoke verification and opening normal intake
+### 8.5 Post-smoke verification, D step 9, then open ordinary intake (A2: one order)
+
+#### 8.5a Post-smoke verification (any failure -> section 9 rollback; nothing is released here)
 
 ```powershell
+$bk = (Get-Content C:\AI\device-router\backups\LAST-BK.txt -Raw).Trim()
+$py = 'C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe'
+$finalCount = [int]((Get-Content "$bk\backup-manifest.json" -Raw | ConvertFrom-Json).jobs_count)
+$reconciledCfgHash = (Get-FileHash "$bk\config.reconciled.json" -Algorithm SHA256).Hash.ToLower()
 python -c "import json,sys; s=json.load(open(r'C:\AI\device-router\dispatcher-state.json',encoding='utf-8')); n=len(s['jobs']); running=sum(1 for j in s['jobs'].values() if j.get('state')=='running'); assert n==int(sys.argv[1])+3, (n, sys.argv[1]); assert running==0, running; print('SMOKE COMPLETE jobs', n, 'running', 0)" $finalCount
+if ($LASTEXITCODE -ne 0) { throw "smoke job count check failed - section 9" }
 if (@(Get-ChildItem C:\AI\shared\jobs\queue -Filter *.md).Count -ne 0) { throw "queue not empty after the three smoke stubs" }
 if ((Get-FileHash C:\AI\device-router\config.json -Algorithm SHA256).Hash.ToLower() -ne $reconciledCfgHash) { throw "final config is not the reconciled snapshot" }
+# the smoke-only allowlist guard is still alive and the queue is clean against the allowlist
+$gpid = [int](Get-Content "$bk\smoke\guard.pid" -Raw)
+if (-not (Get-Process -Id $gpid -ErrorAction SilentlyContinue)) { throw "queue guard died during the smoke window - isolation unproven; section 9" }
+New-Item -ItemType Directory -Force -Path "$bk\smoke\sweep-check" | Out-Null
+& $py "$bk\scripts\queue-guard.py" C:\AI\shared\jobs\queue "$bk\smoke\sweep-check" "$bk\smoke\queue-guard.log" "$bk\smoke\allowlist.txt" --sweep
+if ($LASTEXITCODE -ne 0) { throw "queue allowlist sweep not clean - section 9" }
+if ((Test-Path "$bk\smoke\queue-guard.log") -and ((Get-Item "$bk\smoke\queue-guard.log").Length -gt 0)) { Get-Content "$bk\smoke\queue-guard.log"; Write-Output "NOTE: ordinary briefs were quarantined during the smoke window; they are returned in 8.5c" }
+# every job by state: while held, no ordinary job is launchable/reviewable/running
+python "$bk\scripts\state-hold.py" C:\AI\device-router\dispatcher-state.json $bk --report
+if ($LASTEXITCODE -ne 0) { throw "state report failed" }
 # read-only overflow simulation against the live dispatcher (hard never on the Acer; exit 0 expected)
 python C:\AI\shared\hermes-tuning\repo\tune\tools\overflow-sim.py --dispatcher C:\AI\device-router\dispatcher.py
+if ($LASTEXITCODE -ne 0) { throw "overflow-sim failed - section 9" }
 ```
 
-Only after all checks pass: restore any held briefs from `queue-hold-<ts>` into `C:\AI\shared\jobs\queue\` (if the
-folder exists) and record the names. Normal intake is open (the single unpause was 8.2; this only releases the
-operator-held briefs). If any smoke step failed: do NOT release held briefs; run section 9 rollback at once.
+Expected: `SMOKE COMPLETE jobs <finalCount+3> running 0`, `ALLOWLIST OK moved=0`, `STATE-LIST ...` (the three smoke
+jobs in their end states, the held jobs as `held-smoke`), `overflow-sim` exit 0. If any smoke step failed:
+do NOT release held briefs; run section 9 rollback at once.
+
+#### 8.5b D step 9 verify manifests (ordinary intake STILL closed)
+
+Read every `C:\AI\backups\merge-<ts>\<item>\manifest.json` (E-12, E-7, E-10, E-8, E-11, E-9, E-13) and run the
+README "how to verify" steps for each; record the results. Nothing held is released yet: `held-smoke` stays in the
+state, the guard stays running, the briefs stay in `queue-hold-<ts>`. If a check fails: do NOT release held briefs;
+run section 9 rollback.
+
+#### 8.5c Open ordinary intake (ONLY after 8.5a and D step 9 in 8.5b passed)
+
+The running dispatcher loaded the held state at start, so the release stops it, restores the held states from
+`$bk\smoke\hold.json`, and starts it again. This is not a second unpause: `PAUSED` was removed once at 8.2 and stays
+absent. Shared variables are reloaded from files.
+
+```powershell
+$bk = (Get-Content C:\AI\device-router\backups\LAST-BK.txt -Raw).Trim()
+$dp = [int]((Get-Content C:\AI\device-router\dispatcher.pid -Raw | ConvertFrom-Json).pid)
+$pd = Get-CimInstance Win32_Process -Filter "ProcessId=$dp"
+if (-not $pd) { throw "dispatcher pid $dp not running at release" }
+if ($pd.CommandLine -notmatch 'device-router\\dispatcher\.py') { throw "pid $dp is not the device-router dispatcher - refusing to stop" }
+Stop-Process -Id $dp -Force
+Start-Sleep -Seconds 2
+if (Get-Process -Id $dp -ErrorAction SilentlyContinue) { throw "dispatcher pid $dp still alive" }
+# 1) stop the smoke-only allowlist guard (the window is over); 2) release the held states; 3) start the dispatcher on the released state
+$gpid = [int](Get-Content "$bk\smoke\guard.pid" -Raw)
+Stop-Process -Id $gpid -Force -ErrorAction SilentlyContinue
+python "$bk\scripts\state-hold.py" C:\AI\device-router\dispatcher-state.json $bk --release
+if ($LASTEXITCODE -ne 0) { throw "state release failed - dispatcher stays stopped; run section 9" }
+$pyw = 'C:\Users\skyla\AppData\Local\Programs\Python\Python314\pythonw.exe'
+Start-Process -FilePath $pyw -ArgumentList '"C:\AI\device-router\dispatcher.py"' -WorkingDirectory C:\AI\device-router
+$dl = Get-Date
+while (-not (Test-Path C:\AI\device-router\dispatcher.pid)) { if (((Get-Date) - $dl).TotalSeconds -gt 30) { throw "dispatcher pid file missing after release start" }; Start-Sleep -Seconds 1 }
+Start-Sleep -Seconds 6
+$h = Get-Content C:\AI\device-router\dispatcher-heartbeat.json -Raw | ConvertFrom-Json
+if (((Get-Date) - [datetimeoffset]::FromUnixTimeSeconds([long]($h.at)).LocalDateTime).TotalSeconds -gt 60) { throw "dispatcher heartbeat stale after release start" }
+# 4) return every brief held or quarantined in queue-hold-<ts> to the queue
+if (Test-Path "$bk\smoke\queue-hold-dir.txt") {
+  $hold = (Get-Content "$bk\smoke\queue-hold-dir.txt" -Raw).Trim()
+  if ($hold -and (Test-Path $hold)) {
+    Get-ChildItem $hold -Filter *.md | ForEach-Object { Move-Item $_.FullName (Join-Path 'C:\AI\shared\jobs\queue' $_.Name) -Force }
+    Write-Output "QUEUE RETURNED $(@(Get-ChildItem C:\AI\shared\jobs\queue -Filter *.md).Count) brief(s) from $hold"
+  }
+}
+python "$bk\scripts\state-hold.py" C:\AI\device-router\dispatcher-state.json $bk --report
+if ($LASTEXITCODE -ne 0) { throw "state report after release failed" }
+Write-Output "NORMAL INTAKE OPEN held-smoke states released and queue-hold-<ts> briefs returned"
+```
+
+Expected: `RELEASED <n> job(s) to their original states: ...`, `QUEUE RETURNED <n> brief(s) from ...`, a fresh
+dispatcher heartbeat, `STATE-LIST ...` with no `held-smoke` left, and `NORMAL INTAKE OPEN ...`. If the release
+fails, the dispatcher stays stopped and PAUSED is absent: run section 9 rollback (it restores the pre-hold state
+file from `$bk` byte-for-byte).
 
 ## 9. Exact rollback (A-2: starts with PAUSED, drains, verifies pid command lines, restores the section 4 copy)
 
@@ -499,15 +852,31 @@ if (-not (Test-Path C:\AI\shared\jobs\PAUSED)) { throw "PAUSED not recreated - s
 
 # 9.2 drain/handle running jobs (never kill a running Hermes job or the worker mid-job)
 $deadline = (Get-Date).AddHours(3)
-while ($true) {
-  $s = Get-Content C:\AI\device-router\dispatcher-state.json -Raw | ConvertFrom-Json
-  $running = @($s.jobs.PSObject.Properties.Value | Where-Object { $_.state -eq 'running' })
-  $inbox = @(Get-ChildItem C:\AI\device-router\inbox -Filter *.md -ErrorAction SilentlyContinue)
-  if ($running.Count -eq 0 -and $inbox.Count -eq 0) { break }
-  if ((Get-Date) -gt $deadline) { throw "rollback drain timeout - wait for running jobs; do not kill: $($running.id -join ',')" }
-  Start-Sleep -Seconds 30
+$dpf = 'C:\AI\device-router\dispatcher.pid'
+$dproc = $null
+if (Test-Path $dpf) { $dproc = Get-CimInstance Win32_Process -Filter "ProcessId=$([int]((Get-Content $dpf -Raw | ConvertFrom-Json).pid))" }
+if ($dproc -and $dproc.CommandLine -match 'device-router\\dispatcher\.py') {
+  while ($true) {
+    $s = Get-Content C:\AI\device-router\dispatcher-state.json -Raw | ConvertFrom-Json
+    $running = @($s.jobs.PSObject.Properties.Value | Where-Object { $_.state -eq 'running' })
+    $inbox = @(Get-ChildItem C:\AI\device-router\inbox -Filter *.md -ErrorAction SilentlyContinue)
+    if ($running.Count -eq 0 -and $inbox.Count -eq 0) { break }
+    if ((Get-Date) -gt $deadline) { throw "rollback drain timeout - wait for running jobs; do not kill: $($running.id -join ',')" }
+    Start-Sleep -Seconds 30
+  }
+  Write-Output "ROLLBACK-DRAINED running=0 inbox=0"
+} else {
+  # rollback branch for a dead dispatcher: its state file is frozen, so check worker/job processes directly (no 3 h wait on the state file)
+  Write-Output "ROLLBACK-NOTE dispatcher is dead - checking worker/job processes directly"
+  while ($true) {
+    $jp = @(Get-CimInstance Win32_Process -Filter "Name='python.exe' or Name='pythonw.exe'" | Where-Object { $_.CommandLine -and ($_.CommandLine -match 'device-router\\worker\.py' -or $_.CommandLine -match '\\AI\\jobs-local\\') })
+    $inbox = @(Get-ChildItem C:\AI\device-router\inbox -Filter *.md -ErrorAction SilentlyContinue)
+    if ($jp.Count -eq 0 -and $inbox.Count -eq 0) { break }
+    if ((Get-Date) -gt $deadline) { throw "rollback drain timeout (dispatcher dead) - wait for running jobs; do not kill: $($jp.ProcessId -join ',')" }
+    Start-Sleep -Seconds 30
+  }
+  Write-Output "ROLLBACK-DRAINED (dispatcher dead, processes checked directly) running=0 inbox=0"
 }
-Write-Output "ROLLBACK-DRAINED running=0 inbox=0"
 
 # 9.3 verify pid command lines with Get-CimInstance BEFORE stopping (dispatcher first, then worker)
 foreach ($pair in @(@('dispatcher.pid','device-router\\dispatcher\.py'), @('worker.pid','device-router\\worker\.py'))) {
@@ -551,16 +920,53 @@ Remove-Item C:\AI\device-router\__pycache__\dispatcher.*.pyc, C:\AI\device-route
 foreach ($n in 'dispatcher.py','config.json','dispatcher-state.json','worker.py','worker.json') {
   if ((Get-FileHash "C:\AI\device-router\$n" -Algorithm SHA256).Hash.ToLower() -ne $man.files.$n.sha256) { throw "restore mismatch: $n" }
 }
+# 9.5b unstage the smoke queue (A1) BEFORE PAUSED is lifted: stop the guard, remove leftover smoke stubs, return queue-hold-<ts> briefs
+Get-CimInstance Win32_Process -Filter "Name='python.exe' or Name='pythonw.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine -match 'queue-guard\.py' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+foreach ($sn in 'smoke-merge-stub.md','smoke-laptop-acer.md','smoke-laptop-scar.md') { Remove-Item "C:\AI\shared\jobs\queue\$sn" -Force -ErrorAction SilentlyContinue }
+if (Test-Path "$bk\smoke\queue-hold-dir.txt") {
+  $hold = (Get-Content "$bk\smoke\queue-hold-dir.txt" -Raw).Trim()
+  if ($hold -and (Test-Path $hold)) {
+    Get-ChildItem $hold -Filter *.md | ForEach-Object { Move-Item $_.FullName (Join-Path 'C:\AI\shared\jobs\queue' $_.Name) -Force }
+    Write-Output "QUEUE RETURNED $hold -> C:\AI\shared\jobs\queue"
+  }
+}
+# 9.5c restore the Hermes compression configs (X1) byte-for-byte and verify their before hashes
+if (Test-Path "$bk\scripts\reconcile-compression.py") {
+  $py = 'C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe'
+  & $py "$bk\scripts\reconcile-compression.py" --restore "$bk" "nuc-default=C:\hermes\home\config.yaml" "nuc-slave=C:\hermes\home\profiles\hermes-slave\config.yaml"
+  if ($LASTEXITCODE -ne 0) { throw "compression config restore failed (X1)" }
+} else { Write-Output "COMPRESSION: section 6.2 did not run - nothing to restore" }
 Write-Output "RESTORED-FINAL-BACKUP $bk state_sha256=$($man.state_sha256) jobs=$finalCount"
 ```
 
-9.6 Laptop rollback (only if section 12 ran), per laptop Scar then Acer: stop the new worker (same
-`Get-CimInstance` command-line check as 9.3 on the laptop), run
-`setup-laptop-slave-profile.ps1 -Rollback -RollbackStamp <stamp>`, restore `<lbk>\worker.py` and `<lbk>\worker.json`
-byte-for-byte, verify hashes against `<lbk>\hashes.txt`, stop the E-9 task
-(`Stop-ScheduledTask -TaskName HermesMerge-DeviceRouterWorker`), then run repo-D's
-`E-9-laptop-autostart\E-9-rollback.ps1 -Remote scar,acer -Timestamp <ts>` (see repo-D rollback order). Start the old
-laptop worker only when the pre-merge state is restored.
+9.6 Laptop rollback (only if section 12 ran), per laptop Scar then Acer, on the laptop in an elevated session, in
+exactly this order (do not kill the worker before the E-9 task is stopped):
+
+1. Stop the E-9 task FIRST (it would otherwise restart the new worker):
+   `Stop-ScheduledTask -TaskName HermesMerge-DeviceRouterWorker`
+   (verify `Get-ScheduledTask -TaskName HermesMerge-DeviceRouterWorker | Select-Object State` is not Running).
+2. Stop the new worker with the same `Get-CimInstance` command-line check as 9.3 (pid from `worker.pid`,
+   `CommandLine -match 'device-router\\worker\.py'`), then run
+   `setup-laptop-slave-profile.ps1 -Rollback -RollbackStamp <stamp>` (`<stamp>` = the profile stamp recorded in
+   `C:\AI\device-router\backups\laptop-merge-record.json`, printed as `stamp=...` in 12.3.4).
+3. Restore ONLY the pre-merge laptop worker files from `$lbk` (the 12.3.1b backup taken BEFORE the profile script):
+   copy `"$lbk\worker.py"` and `"$lbk\worker.json"` byte-for-byte over `C:\AI\device-router\`, then verify each
+   sha256 equals `$lbk\hashes.json` (`worker_py`, `worker_json`) AND that `worker.json` equals the script manifest's
+   `worker_json_sha256_before` (`C:\hermes\home\backups\laptop-slave-<stamp>\manifest.json`). Nothing newer than
+   `$lbk` is restored.
+4. Restore the laptop compression configs (X1) if 12.3.2c ran:
+   `& 'C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe' C:\AI\device-router\reconcile-compression.py --restore C:\AI\device-router\backups\compression-merge "hard=C:\hermes\home\profiles\HARD\config.yaml" "slave=C:\hermes\home\profiles\hermes-slave\config.yaml"`
+   (if the script file is absent, 12.3.2c did not run - skip).
+5. Restore the pre-merge tools dir from `$tlbk` if it holds files (otherwise remove the merge-created
+   `C:\AI\device-router\tools`) and remove `C:\AI\device-router\tools-src-merge`.
+6. Run repo-D's `E-9-laptop-autostart\E-9-rollback.ps1 -Remote scar,acer -Timestamp <ts>` (see repo-D rollback
+   order).
+7. Start the old laptop worker only after the pre-merge state is restored, with the exact pre-merge command (or its
+   restored logon startup script):
+   `Start-Process -FilePath 'C:\Users\skyla\AppData\Local\Programs\Python\Python314\pythonw.exe' -ArgumentList '"C:\AI\device-router\worker.py"' -WorkingDirectory 'C:\AI\device-router'`
+   (the restored startup script `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\AI-device-router-worker.vbs`
+   starts the same `pythonw.exe C:\AI\device-router\worker.py` at logon). Verify one `pythonw.exe` with
+   `CommandLine -match 'device-router\\worker\.py'`, a fresh `worker.pid` and a fresh heartbeat.
 
 9.7 Start the old NUC pair in the same order (worker, then dispatcher) with PAUSED still in place:
 
@@ -840,21 +1246,28 @@ Reference: `C:\AI\shared\hermes-tuning\repo-D\merge-scripts\README.md` ("Batch D
    laptops), E-10 archive sessions, E-8 backup dry + apply + install task (README steps 1-4, exact commands there;
    E-8 dry run must complete before the task is installed).
 4. **A/B/C sequence (sections 3-6)**: PAUSED + drain + stop router (section 3) -> final backup (section 4) ->
-   dispatcher install (section 5) -> live config reconciliation C-2 (section 6).
+   dispatcher install (section 5) -> live config reconciliation C-2 (section 6) -> X1 compression reconcile
+   (6.2) -> X2 `hermes pm repair` + NUC gateway restart + warning check (6.3; after the section 4 backup).
 5. **C-3 worker deployment (section 12.1-12.4)**: build LIVE worker; NUC install 12.2 (keep worker stopped until
-   section 7); laptops 12.3 (stop old worker, `setup-laptop-slave-profile.ps1 -Apply`, per-machine backup, install,
-   hash verify); E-9 apply + start laptop workers via `HermesMerge-DeviceRouterWorker` (12.4; E-9 was held until C2
+   section 7); laptops 12.3 (stop old worker, back up and hash `worker.json` + `worker.py` to `$lbk`, then
+   `setup-laptop-slave-profile.ps1 -Apply -EnvLinkMode Symlink` elevated, stop on any failure, X1 compression,
+   tools, install, hash verify, record `$lbk`/`$tlbk`/stamp); E-9 apply + start laptop workers via
+   `HermesMerge-DeviceRouterWorker` (12.4; E-9 was held until C2
    settled - it is settled here: one worker deploy, one profile owner).
 6. **D step 5 E-11 laptops**: dry, apply per laptop, then `E-11-verify.ps1 -Timestamp <ts> -NoRollback` must PASS
    (README step 5). NUC E-11 (2 Python firewall rules) stays DEFERRED until Boss provides an admin shell (apply
    exits 3 `ADMIN NEEDED`; skyla is not admin on the NUC); nothing later depends on it.
 7. **D step 7 E-13**: bootlog dry, then install `-Mode Logon -Apply -Timestamp <ts>` (README step 7; does not
    restart services; prevention script needs admin/Boss approval and is not applied here).
-8. **A start + smoke (sections 7-8)**: start NUC worker then dispatcher with PAUSED; paused checks; THE single
-   unpause point 8.2; tiny stub 8.3; mandatory laptop tiny stubs 8.4; post-smoke checks + overflow-sim 8.5.
+8. **A start + smoke (sections 7-8)**: state hold 7.0 then start NUC worker then dispatcher with PAUSED; paused
+   checks; queue staged with only the tiny smoke stubs and the smoke-only allowlist guard running (8.1); THE single
+   unpause point 8.2 (isolated smoke only); tiny stub 8.3; mandatory laptop tiny stubs 8.4; post-smoke checks +
+   overflow-sim 8.5a. Ordinary intake stays closed throughout (held-smoke state + allowlist guard).
 9. **D step 9 verify**: read every `backups\merge-<ts>\<item>\manifest.json` and the README "how to verify" steps;
-   D step 8 E-14 is skipped (not part of Batch D). Then normal intake opens (section 8.5), with the B7 provider pins
-   live in the reconciled worker and the Unreal rule in the installed dispatcher (section 14).
+   D step 8 E-14 is skipped (not part of Batch D). Ordinary intake is STILL closed here. Only after D step 9 passes:
+   section 8.5c opens ordinary intake (release `held-smoke` states, stop the guard, return `queue-hold-<ts>` briefs,
+   print `NORMAL INTAKE OPEN`), with the B7 provider pins live in the reconciled worker and the Unreal rule in the
+   installed dispatcher (section 14).
 
 Combined rollback order on failure: (a) section 9 router rollback first (recreates PAUSED, drains, verifies pid
 command lines, restores the section 4 final backup); (b) section 9.6 laptop worker/profile rollback and repo-D
@@ -887,8 +1300,13 @@ Step 0 file over the live path). Never merge forward after a failed step without
 - No full game build is run at merge (owner ban). The only smoke jobs are the tiny stub briefs in section 8 (NUC +
   one per laptop), run through the controlled single-unpause sequence.
 - Never touch LIVE from this job; never restart or reboot any machine; never touch Windows Update on the Acer; live
-  queue stays PAUSED until section 8.5 passes; keep the TEST dispatcher (pid 9948) and TEST worker (pid 18592) and
-  the Lantern Drift test job untouched.
+  queue: PAUSED is removed ONCE at section 8.2 for the isolated smoke only; ordinary intake stays held (held-smoke
+  state + smoke-only allowlist, briefs in `queue-hold-<ts>`) through every acceptance check including D step 9 and
+  opens only at section 8.5c (`NORMAL INTAKE OPEN`); any failure: section 9 rollback re-creates PAUSED first, stops
+  the guard, removes leftover smoke stubs and returns the held briefs; keep the TEST dispatcher (pid 9948) and TEST
+  worker (pid 18592) and the Lantern Drift test job untouched.
+- One order everywhere (A2): 8.2 removes PAUSED once for the isolated smoke -> 8.5a post-smoke checks -> 8.5b D
+  step 9 verify -> 8.5c open ordinary intake. Sections 2, 8.2, 8.5, 13 and this list say the same thing.
 - Merge-time acceptance checks still to be proven by Retard: one full E-8 dry run; E-11 laptops verify PASS; real
   SCP delivery via the two mandatory laptop tiny stubs (8.4); E-9 tasks Ready on both laptops; overflow-sim exit 0;
   the NUC E-11 admin apply remains deferred (Boss admin shell, apply exits 3 `ADMIN NEEDED`).
@@ -896,6 +1314,10 @@ Step 0 file over the live path). Never merge forward after a failed step without
   profile owner); E-14 skipped; NUC E-11 deferred.
 
 ## 16. Source hashes (refreshed by R2-PLAN after R2-U; SHA-256)
+
+Note (R3-PLAN): the `dispatcher.py` hash below is the R2-PLAN value; r3-U changed dispatcher.py after it, so
+`test_source_hash_lines_match_all_files` and `test_merge_plan_source_hashes_match_files` report a dispatcher.py
+mismatch until final integration refreshes section 16. config.json and the other hashes still match.
 
 - `C:\AI\shared\hermes-tuning\repo\tune\test-dispatcher\dispatcher.py` = `89f484b8b47fe04279147a26e27cb92d6df60bafff68a794590d3f7bb94eabf8`
 - `tune\test-dispatcher\config.json` = `534cfce211ae6c5f77cd26c320be7df574fe65761edbe7524129d087a3d40b31` (test config, NOT copied live)
