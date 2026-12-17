@@ -307,6 +307,64 @@ def test_c1_transfer_timeout_math():
     assert rc == 0 and "hi" in out, (rc, out, err)
 
 
+def test_c1_transport_parsing_unit():
+    """Offline unit tests for the real SSH transport helpers (no laptop touched): command encoding + listing parsing."""
+    import base64 as _b64
+    cmdline = D._ps_command("Write-Output 'hi'")
+    assert cmdline.startswith("powershell -NoProfile -NonInteractive -EncodedCommand ")
+    blob = cmdline.rsplit(" ", 1)[1]
+    assert _b64.b64decode(blob).decode("utf-16-le") == "Write-Output 'hi'"
+    old_rt, old_ssh = D.run_transfer, D.SSH
+    seen = []
+
+    def fake(rc, out, err=""):
+        def run_transfer(cmd, timeout):
+            seen.append((cmd, timeout))
+            return rc, out, err
+        return run_transfer
+
+    try:
+        # manifest: CRLF output, banner line before the JSON, mixed separators, one-item array and bare object
+        D.run_transfer = fake(0, 'some banner\r\n[{"p":"frames/f1.bin","s":4194304},{"p":"sub\\\\x y.txt","s":12}]\r\n')
+        m = D._remote_manifest({"ssh": "scar"}, "C:/AI/shared/jobs-tune/jobs-local/k__a1/build", 120.0)
+        assert m == {"frames/f1.bin": 4194304, "sub/x y.txt": 12}, m
+        cmd, tmo = seen[-1]
+        assert tmo == 120.0 and cmd[:len(D.SSH)] == D.SSH and cmd[len(D.SSH)] == "scar", cmd[:6]
+        assert cmd[-1].startswith("powershell -NoProfile -NonInteractive -EncodedCommand ")
+        ps = _b64.b64decode(cmd[-1].rsplit(" ", 1)[1]).decode("utf-16-le")
+        assert "Get-ChildItem -LiteralPath $root -Recurse -File" in ps
+        assert "C:\\AI\\shared\\jobs-tune\\jobs-local\\k__a1\\build" in ps
+        assert "node_modules" in ps and ".git" in ps
+        D.run_transfer = fake(0, '{"p":"only.bin","s":7}\r\n')
+        assert D._remote_manifest({"ssh": "acer"}, "C:/x/build", 120.0) == {"only.bin": 7}
+        D.run_transfer = fake(0, "[]\r\n")
+        assert D._remote_manifest({"ssh": "acer"}, "C:/x/build", 120.0) == {}
+        LOGS.clear()
+        D.run_transfer = fake(255, "", "ssh: connect to host scar port 22: timed out")
+        assert D._remote_manifest({"ssh": "scar"}, "C:/x/build", 120.0) is None
+        assert any("DELIVERY-MANIFEST-ERR scar" in x for x in LOGS), LOGS
+        D.run_transfer = fake(0, "garbage without json\r\n")
+        assert D._remote_manifest({"ssh": "scar"}, "C:/x/build", 120.0) is None
+        # apostrophe in the remote path is PS-escaped ('' inside single quotes)
+        seen.clear()
+        D.run_transfer = fake(0, "[]\r\n")
+        D._remote_manifest({"ssh": "scar"}, "C:/x/it's/build", 120.0)
+        ps2 = _b64.b64decode(seen[-1][0][-1].rsplit(" ", 1)[1]).decode("utf-16-le")
+        assert "$root='C:\\x\\it''s\\build'" in ps2, ps2[:160]
+        # file size: number / MISSING / banner+number / ssh failure
+        D.run_transfer = fake(0, "12345\r\n")
+        assert D._remote_file_size({"ssh": "scar"}, "C:/x/result.md", 120.0) == 12345
+        D.run_transfer = fake(0, "MISSING\r\n")
+        assert D._remote_file_size({"ssh": "scar"}, "C:/x/result.md", 120.0) is None
+        D.run_transfer = fake(0, "banner\r\n789\r\n")
+        assert D._remote_file_size({"ssh": "scar"}, "C:/x/result.md", 120.0) == 789
+        D.run_transfer = fake(255, "", "timeout")
+        assert D._remote_file_size({"ssh": "scar"}, "C:/x/result.md", 120.0) is None
+        assert seen[-1][1] == 120.0
+    finally:
+        D.run_transfer, D.SSH = old_rt, old_ssh
+
+
 def test_c1_large_400mb_copy_verified():
     root = TMP / "big"
     key = "sim-big__a1"
@@ -575,6 +633,7 @@ TESTS = [
     ("c4_hard_never_acer_routing", test_c4_hard_never_acer_routing),
     ("c4_requeue_retry_and_launch_never_acer", test_c4_requeue_retry_and_launch_never_acer),
     ("c1_transfer_timeout_math", test_c1_transfer_timeout_math),
+    ("c1_transport_parsing_unit", test_c1_transport_parsing_unit),
     ("c1_large_400mb_copy_verified", test_c1_large_400mb_copy_verified),
     ("c1_interrupted_tree_detected_retried_and_delivered", test_c1_interrupted_tree_detected_retried_and_delivered),
     ("c1_interrupted_tree_flagged_after_retries_never_delivered", test_c1_interrupted_tree_flagged_after_retries_never_delivered),

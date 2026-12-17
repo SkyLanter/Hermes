@@ -394,8 +394,9 @@ def _remote_manifest(dev, rdir, timeout):
         return None
     line = ""
     for ln in reversed(out.strip().splitlines()):
-        if ln.strip().startswith("["):
-            line = ln.strip()
+        st = ln.strip()
+        if st.startswith("[") or st.startswith("{"):   # array (normal) or a single serialized object
+            line = st
             break
     if not line:
         if out.count("[]"):
