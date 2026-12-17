@@ -5,7 +5,6 @@
 Plain python, no test framework, no live paths:
   python tune\\test-dispatcher\\tests\\test_swarm_plan_lint.py
 """
-import copy
 import json
 import re
 import shutil
@@ -210,6 +209,10 @@ def test_all_templates_have_swarm_rule_at_end():
         lines = text.splitlines()
         assert lines[-5].strip() == "## Swarm by default", f"{p.name}: last section is not '## Swarm by default': {lines[-5]!r}"
         assert len(lines) <= 78, f"{p.name}: {len(lines)} lines > 78"
+        data = p.read_bytes()
+        assert data.count(b"\n") == data.count(b"\r\n"), f"{p.name}: mixed line endings (lone LF found)"
+    blocks = [p.read_bytes().split(b"\r\n## Swarm by default", 1)[1] for p in targets]
+    assert all(b == blocks[0] for b in blocks), "templates have different appended Swarm by default text"
 
 
 def test_template_lint_passes_on_all_templates():
@@ -231,6 +234,11 @@ def test_template_lint_catches_missing_swarm_heading():
         rc, out = run([sys.executable, str(TEMPLATE_LINT), "--dir", str(tmp)])
         assert rc == 1, f"expected template-lint to fail without swarm section: {out}"
         assert "Swarm by default" in out and "coding.md" in out, out
+        # heading kept, rule sentence removed -> still fails
+        shutil.copy2(TEMPLATES / "coding.md", p)
+        p.write_bytes(p.read_bytes().replace(SWARM_RULE.encode(), b"Generic sentence."))
+        rc, out = run([sys.executable, str(TEMPLATE_LINT), "--dir", str(tmp)])
+        assert rc == 1 and "rule sentence" in out.lower(), out
 
 
 def test_skill_has_three_worked_examples_and_unreal_rule():
