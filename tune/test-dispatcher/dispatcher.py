@@ -372,7 +372,7 @@ def make_job(jid, stem, text, c):
     return {"id": jid, "title": title or stem, "difficulty": diff, "review": review, "notify": notify,
             "state": "queued", "attempt": 0, "counted_attempts": 0, "retries": 0, "review_loops": 0, "stage": _stage_of(text),
             "queued_at": time.time(), "game": game_slug, "kind": kind, "game_header": game_hdr, "is_build": is_build,
-            "history": [], "attempts": []}
+            "contract": CONTRACT_MARK, "history": [], "attempts": []}
 
 
 def parse_brief(text, c):
@@ -387,6 +387,7 @@ def parse_brief(text, c):
 
 
 # ---- score / loop parser (result.md + done.json) ----------------------------------------------------------
+CONTRACT_MARK = "hermes-done/1"  # gate/contract marker set on every job at intake; jobs without it are legacy (pre-gate)
 GAME_KINDS = ("game-build", "game-polish", "game-packaging")
 DONE_KINDS = ("game-design", "game-build", "game-polish", "game-packaging", "writing", "research", "coding", "review")
 
@@ -572,10 +573,11 @@ def gate_check(d, review_cfg=None):
     min_loops = int(rc.get("min_loops", 5))
     missing = []
     info = {"pass": False, "missing": missing, "self_score": None, "self_loops": None, "score_source": None,
-            "kind": None, "done_json": False, "result_md_score": None}
+            "kind": None, "done_json": False, "has_result_md": False, "result_md_score": None}
     rp = d / "result.md"
     res_txt = ""
     if rp.is_file():
+        info["has_result_md"] = True
         try:
             res_txt = rp.read_text(encoding="utf-8", errors="replace")
         except Exception:
@@ -692,6 +694,36 @@ def gate_check(d, review_cfg=None):
             missing.append("game-design design doc missing (none of the files listed in done.json exists)")
     info["pass"] = not missing
     return info
+
+
+def is_legacy_job(j, gate_since=None):
+    """True for a job queued before the done.json gate existed. Legacy = no contract marker set at intake
+    (new jobs get contract hermes-done/1), or queued_at earlier than the gate's first start (gate_since)."""
+    if j.get("contract") != CONTRACT_MARK:
+        return True
+    try:
+        if gate_since is not None and float(j.get("queued_at") or 0) < float(gate_since):
+            return True
+    except Exception:
+        return True
+    return False
+
+
+def proof_only_fix(res, pass_score, min_loops):
+    """True when done.json is missing entirely AND result.md alone parses to a passing self-score line with
+    enough loops: the fix loop then asks only for the missing proof files, not a rebuild."""
+    if res.get("done_json") or not res.get("has_result_md"):
+        return False
+    src = str(res.get("score_source") or "")
+    if not src.startswith("result.md:") or "loop_table" in src:
+        return False
+    sc, lp = res.get("self_score"), res.get("self_loops")
+    if sc is None or lp is None:
+        return False
+    try:
+        return float(sc) >= float(pass_score) and int(lp) >= int(min_loops)
+    except Exception:
+        return False
 
 
 def gate_job(d, review_cfg=None, job_id=None):
@@ -834,6 +866,8 @@ class D:
         st = lj(STATEF, {})
         self.jobs = st.get("jobs", {})          # id -> job dict
         self.last_launch = st.get("last_launch", {})
+        # First start of the done.json gate: jobs queued before this (or without the intake contract marker) are legacy.
+        self.gate_since = st.get("gate_since") or time.time()
         self.reports = {}
         self.down_since = {}
         self.last_status_post = 0
@@ -874,7 +908,11 @@ class D:
                 pass
 
     def save(self):
-        sj(STATEF, {"jobs": self.jobs, "last_launch": self.last_launch})
+        st = {"jobs": self.jobs, "last_launch": self.last_launch}
+        gs = getattr(self, "gate_since", None)
+        if gs is not None:
+            st["gate_since"] = gs
+        sj(STATEF, st)
 
     def jstatus(self, j):
         sj(SHARED / j["id"] / "status.json", {k: v for k, v in j.items() if k != "brief_path"})
@@ -1389,6 +1427,18 @@ class D:
                 continue
             self.record_gate(j, res)
             missing = list(res.get("missing") or [])
+            if is_legacy_job(j, getattr(self, "gate_since", None)):
+                # Queued before the gate existed: informational only. No brief append, no fix loop, never relaunch.
+                j["state"] = "needs-retard"
+                j["reason"] = "legacy job (queued before the done.json gate): gate run for information only, not relaunched"
+                j["gate_mode"] = "legacy-informational"
+                j["history"].append({"t": time.time(), "event": "gate-legacy", "gate_pass": bool(res.get("pass")),
+                                     "missing": missing})
+                log(f"GATE LEGACY {j['id']}: informational only -> needs-retard (pass={bool(res.get('pass'))}, "
+                    f"self_score={res.get('self_score')}, loops={res.get('self_loops')}, "
+                    f"missing={'; '.join(missing) or 'none'})")
+                self.jstatus(j)
+                continue
             if res.get("pass"):
                 score = res.get("self_score"); loops = res.get("self_loops")
                 try:
@@ -1414,18 +1464,30 @@ class D:
             if int(j.get("review_loops", 0)) < max_loops:
                 j["review_loops"] = int(j.get("review_loops", 0)) + 1
                 j["review_loop_pending"] = True
+                proof_only = proof_only_fix(res, pass_score, min_loops)
+                j["gate_fix_mode"] = "proof-only" if proof_only else "full"
                 b = d / "brief.md"
+                stamp = time.strftime("%Y-%m-%d %H:%M")
+                if proof_only:
+                    head = (f"\n\n## Gate fix loop {j['review_loops']} ({stamp}): done.json gate FAILED "
+                            f"({len(missing)} missing). result.md already scores {float(res['self_score']):g}/10 "
+                            f"with {int(res['self_loops'])} loops: do not rebuild; only produce the missing proof. "
+                            f"Do not rerun the build or redo the work. Only create/fix the missing proof files "
+                            f"(plus result.md/done.json agreement), then stop:\n\n")
+                else:
+                    head = (f"\n\n## Gate fix loop {j['review_loops']} ({stamp}): done.json gate FAILED "
+                            f"({len(missing)} missing). Fix every item, then rewrite result.md and done.json:\n\n")
                 try:
                     with open(b, "a", encoding="utf-8") as f:
-                        f.write(f"\n\n## Gate fix loop {j['review_loops']} ({time.strftime('%Y-%m-%d %H:%M')}): done.json gate FAILED "
-                                f"({len(missing)} missing). Fix every item, then rewrite result.md and done.json:\n\n"
-                                + "".join(f"- [ ] {m}\n" for m in missing))
+                        f.write(head + "".join(f"- [ ] {m}\n" for m in missing))
                 except Exception as e:
                     log(f"GATE-BRIEF-ERR {j['id']}: {e!r}")
                 j["state"] = "queued"
-                slack(c, f"[device-router] GATE FAIL {j['title']}: {len(missing)} missing item(s) - sent back to Hermes (loop {j['review_loops']}): "
+                slack(c, f"[device-router] GATE FAIL {j['title']}: {len(missing)} missing item(s) - sent back to Hermes "
+                         f"(loop {j['review_loops']}, " + ("proof-only" if proof_only else "full fix") + "): "
                          + "; ".join(missing)[:300], j)
-                log(f"GATE {j['id']}: sent back to Hermes with missing list (fix loop {j['review_loops']})")
+                log(f"GATE {j['id']}: sent back to Hermes with missing list (fix loop {j['review_loops']}, "
+                    + ("proof-only - do not rebuild, only produce the missing proof" if proof_only else "full") + ")")
                 self.jstatus(j)
                 continue
             reason = f"{why} after {j['review_loops']} fix loops"[:400]
