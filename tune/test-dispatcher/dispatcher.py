@@ -120,6 +120,9 @@ WORKER = r"C:\AI\shared\hermes-tuning\test-dispatcher\worker.py"
 for _d in (QUEUE, BASE / "inbox", DROPPED):
     _d.mkdir(parents=True, exist_ok=True)
 
+SCAR_MINIMUM = ("UnrealEditor", "UnrealEditor-Cmd", "UE4Editor", "UE5Editor",
+                             "UnrealBuildTool", "ShaderCompileWorker", "CrashReportClientEditor", "blender")
+
 DEFAULT_CFG = {
     "enabled": True, "poll_s": 15, "poll_busy_s": 5, "settle_s": 20,
     "devices": {
@@ -156,8 +159,8 @@ DEFAULT_CFG = {
     # R1-C C4: hard overflow is Scar ONLY - the Acer is never a hard-job device (also enforced in code by
     # HARD_NEVER_DEVICES, so a config that still lists acer for hard cannot send a hard job there).
     "scar_guard_enabled": True,
-    "scar_guard_processes": ["UnrealEditor", "UnrealEditor-Cmd", "UE4Editor", "UE5Editor",
-                             "UnrealBuildTool", "ShaderCompileWorker", "CrashReportClientEditor", "blender"],
+    "scar_guard_processes": list(SCAR_MINIMUM),
+    "smoke_only_allowlist": [],
     "overflow_order": {"hard": ["scar"], "easy": ["acer", "scar"]},
     # R1-C C1: result-copy timeout = clamp(base + bytes/transfer_min_bps, base, max); retries = extra attempts.
     "transfer_base_s": 120, "transfer_min_bps": 1048576, "transfer_max_s": 7200, "transfer_retries": 2,
@@ -314,8 +317,39 @@ def tick_p95(values):
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
 
 
+def validate_scar_guard(c):
+    """Return effective targets for merge checks and runtime. Reject unsafe settings."""
+    names = c.get("scar_guard_processes", [])
+    if c.get("scar_guard_enabled", True) is not True or not isinstance(names, list):
+        raise ValueError("invalid Scar guard configuration")
+    targets = {n.casefold(): n for n in SCAR_MINIMUM}
+    for name in names:
+        if not isinstance(name, str) or not re.fullmatch(r"[\w.-]+", name):
+            raise ValueError("invalid scar_guard_processes")
+        stem = re.sub(r"(?i)\.exe$", "", name)
+        if not stem:
+            raise ValueError("empty process name")
+        targets.setdefault(stem.casefold(), stem)
+    return tuple(targets.values())
+
+
 def scar_guard(c, name):
-    return name == "scar" and (c or {}).get("scar_guard_enabled", True) is not False
+    return name == "scar"
+
+
+def smoke_allowed(c, stem):
+    allowed = (c or {}).get("smoke_only_allowlist")
+    # Bare job IDs match exactly. Name prefixes end in a separator or explicit *.
+    if not allowed:
+        return True
+    if not isinstance(allowed, list):
+        return False
+    for entry in allowed:
+        if not isinstance(entry, str) or not entry.strip("* "):
+            continue
+        if stem == entry or (entry.endswith(("-", "_", "*")) and stem.startswith(entry.removesuffix("*"))):
+            return True
+    return False
 
 
 def busy_reason(st):
@@ -326,23 +360,23 @@ def busy_reason(st):
 
 
 def scar_busy(c, dev, rep, publish_key=None):
-    """Fail closed on missing reports, SSH errors and incomplete process listings."""
+    """False means clear (or published), True means busy, None means unknown."""
     reason = busy_reason(rep or {})
     if rep is not None and not reason:
         try:
-            names = c.get("scar_guard_processes", DEFAULT_CFG["scar_guard_processes"])
-            if not isinstance(names, list) or not names or not all(
-                    isinstance(n, str) and re.fullmatch(r"[\w.-]+", n) for n in names):
-                raise ValueError("invalid scar_guard_processes")
-            targets = ",".join("'" + n.removesuffix(".exe") + "'" for n in names)
+            targets = ",".join("'" + n + "'" for n in validate_scar_guard(c))
             # Recheck on the remote host immediately before making a staged brief visible.
             publish = ""
             if publish_key is not None:
-                path = "C:/AI/device-router/inbox/" + publish_key.replace("'", "''")
-                publish = f"Move-Item -LiteralPath '{path}.tmp' -Destination '{path}.md' -Force; "
+                path = REMOTE_INBOX + "/" + publish_key.replace("'", "''")
+                # Persist device identity and configured additions before exposing the brief.
+                publish = (f"Set-Content -LiteralPath '{REMOTE_INBOX}/scar-processes.txt' -Value $names -Encoding UTF8; "
+                           f"Move-Item -LiteralPath '{path}.tmp' -Destination '{path}.md'; ")
+            cleanup = f"Remove-Item -LiteralPath '{path}.tmp' -ErrorAction SilentlyContinue; " if publish else ""
             ps = ("$ErrorActionPreference='Stop'; $names=@(" + targets + "); "
                   "$p=@(Get-Process -ErrorAction Stop); if (!$p.Count) {exit 1}; "
-                  "if ($p | Where-Object {$names -contains $_.ProcessName}) {'busy'} else {" + publish + "'clear'}")
+                  "if ($p | Where-Object {$names -icontains ($_.ProcessName -replace '\\.exe$','')}) {"
+                  + cleanup + "'busy'} else {" + publish + "'clear'}")
             rc, out, _ = run(SSH + [dev["ssh"], _ps_command(ps)], 10)
             if rc == 0 and out.strip() == "clear":
                 return False
@@ -350,7 +384,7 @@ def scar_busy(c, dev, rep, publish_key=None):
         except Exception:
             reason = ""
     log("SKIP scar: " + (reason or "application probe failed or timed out") + " (treated as busy)")
-    return True
+    return True if reason == "Unreal or Blender running" else None
 
 
 def guarded_report(c, name, dev):
@@ -375,18 +409,23 @@ def report(name, dev):
         return None
 
 
+REMOTE_INBOX = str(BASE).replace("\\", "/") + "/inbox"
+
+
 def push_brief(name, dev, key, src, c=None):
-    if dev.get("local"):
+    if dev.get("local") and name != "scar":
         shutil.copyfile(src, BASE / "inbox" / (key + ".tmp"))
         os.replace(BASE / "inbox" / (key + ".tmp"), BASE / "inbox" / (key + ".md"))
         return True
-    tgt = f"{dev['ssh']}:C:/AI/device-router/inbox/{key}.tmp"
+    inbox = REMOTE_INBOX if name == "scar" else "C:/AI/device-router/inbox"
+    tgt = f"{dev['ssh']}:{inbox}/{key}.tmp"
     rc, _, err = run(["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", str(src), tgt], 60)
     if rc != 0:
         log(f"PUSH-FAIL {key} -> {name}: {err.strip()[:200]}")
         return False
     if scar_guard(c, name):
-        return not scar_busy(c or DEFAULT_CFG, dev, {}, publish_key=key)
+        busy = scar_busy(c or DEFAULT_CFG, dev, {}, publish_key=key)
+        return None if busy is None else not busy
     rc, _, err = run(SSH + [dev["ssh"], f"Move-Item -Force C:\\AI\\device-router\\inbox\\{key}.tmp C:\\AI\\device-router\\inbox\\{key}.md"], 30)
     return rc == 0
 
@@ -590,6 +629,7 @@ def _remote_file_size(dev, rpath, timeout):
 class RealTransport:
     """R1-C C1: SSH/scp transport for pull_results. Tests pass a local fake with the same 4 methods."""
 
+    allow_push = None
     def __init__(self, ssh_cmd=None):
         self.ssh_cmd = list(ssh_cmd or [])
 
@@ -632,13 +672,19 @@ class RealTransport:
                 f"Move-Item -LiteralPath (Join-Path $p {q(name)}) -Destination $o; "
                 f"Remove-Item -LiteralPath $p -Recurse -Force")
         base = transfer_timeout(0)
+        if self.allow_push and not self.allow_push():
+            return False
         rc, _, err = run_transfer(self._cmd(SSH + [host, _ps_command(prep)]), base)
         if rc == 0:
+            if self.allow_push and not self.allow_push():
+                return False
             rc, _, err = run_transfer(self._cmd(["scp", "-q", "-r", "-o", "BatchMode=yes", str(local),
                                                  f"{host}:{part}/"]), timeout)
         if rc == 0 and self.manifest(dev, f"{part}/{name}", base) != man:
             rc, err = -1, "uploaded folder does not match the local files"
         if rc == 0:
+            if self.allow_push and not self.allow_push():
+                return False
             rc, _, err = run_transfer(self._cmd(SSH + [host, _ps_command(swap)]), base)
         if rc != 0:
             log(f"SWARM-PUSH-ERR {host}:{rdir} rc={rc}: {(err or '').strip()[:200]}")
@@ -2254,10 +2300,10 @@ class D:
             log(f"UNREAL-BACKFILL {jid}: unreal={bool(on)} ({j['unreal_marker']})")
         return changed
 
-    def normalize_proto_briefs(self):
+    def normalize_proto_briefs(self, c=None):
         """Add stage: prototype to queued prototype briefs (name contains proto/prototype) that lack it."""
         for f in list(QUEUE.glob("*.md")):
-            if "proto" not in f.stem.lower():
+            if not smoke_allowed(c, f.stem) or "proto" not in f.stem.lower():
                 continue
             try:
                 txt = f.read_text(encoding="utf-8", errors="replace")
@@ -2424,6 +2470,8 @@ class D:
         if PAUSED.exists():
             return  # Boss pause: leave queue files untouched, start nothing
         for f in sorted(QUEUE.glob("*.md"), key=lambda x: x.stat().st_mtime):
+            if not smoke_allowed(c, f.stem):
+                continue
             if time.time() - f.stat().st_mtime < 3:
                 continue  # still being written / synced
             jid = time.strftime("%Y%m%d-%H%M%S-") + re.sub(r"[^A-Za-z0-9_-]", "-", f.stem)[:40]
@@ -2500,7 +2548,7 @@ class D:
                   "running": sum(1 for x in self.jobs.values() if x.get("state") == "running" and x.get("device") == name),
                   "pending_pct": 0.0, "last_launch": last}
             if scar_guard(c, name):
-                st["busy_app"] = bool(busy_reason(rep or {}))
+                st.update({k: rep[k] for k in ("busy_app", "unreal_or_blender_running") if rep and k in rep})
             pend = 0.0
             for x in self.jobs.values():
                 if x.get("state") == "running" and x.get("device") == name:
@@ -2593,6 +2641,8 @@ class D:
 
     # ---- launch / collect ---------------------------------------------------------------------------------
     def launch(self, c, j, name, route_res=None):
+        if j.get("state") == "publish-unknown":
+            return False
         if route_res is None:
             route_res = j.pop("_route_res", None)
         if j.get("difficulty") == "hard" and name in HARD_NEVER_DEVICES:
@@ -2623,14 +2673,15 @@ class D:
         cap = int(c.get("max_attempts", 2))
         old_attempt = int(j.get("attempt", 0))
         old_counted = int(j.get("counted_attempts", 0))
-        old_review_flag = bool(j.get("review_loop_pending"))
         if not review_launch and old_counted >= cap:
             self.fail_job(c, j, f"max attempts ({cap}) reached")
             return False
-        if scar_guard(c, name) and scar_busy(c, dev, self.reports.get(name)):
-            if name in self.reports:
-                self.reports[name]["busy_app"] = True
-            return False
+        if scar_guard(c, name):
+            busy = scar_busy(c, dev, self.reports.get(name))
+            if busy is not False:
+                if self.reports.get(name) is not None:
+                    self.reports[name]["busy_app"] = busy
+                return False
         old_key = j.get("key")
         attempt_total = old_attempt + 1
         new_key = f"{j['id']}__a{attempt_total}"
@@ -2669,21 +2720,43 @@ class D:
                 si.ensure_brief_paths(SHARED, self.jobs, j)
                 if not dev.get("local"):
                     # Every device has its own disk: copy the inputs to the device the router chose.
-                    ok_in, why_in = si.push_inputs(SHARED, self.jobs, j, dev, RealTransport(), _local_manifest,
+                    if scar_guard(c, name) and scar_busy(c, dev, self.reports.get(name)) is not False:
+                        return False
+                    transport = RealTransport()
+                    if scar_guard(c, name):
+                        transport.allow_push = lambda: scar_busy(c, dev, self.reports.get(name)) is False
+                    ok_in, why_in = si.push_inputs(SHARED, self.jobs, j, dev, transport, _local_manifest,
                                                    lambda n: transfer_timeout(n, c))
                     if not ok_in:
                         log(f"SWARM-INPUT-PUSH-FAIL {j['id']} -> {name}: {why_in} - not started")
                         self.reports.pop(name, None)
                         return False
+                # Input transfer can take minutes. Recheck before staging sidecars or the brief.
+                if scar_guard(c, name) and scar_busy(c, dev, self.reports.get(name)) is not False:
+                    return False
                 if j.get("swarm_role") == "subjob" and not push_swarm_child(name, dev, new_key, si.child_meta(j, SHARED)):
                     self.reports.pop(name, None)
                     return False
             except Exception as e:
                 log(f"SWARM-IO-ERR {j['id']}: {e!r} - not started")
                 return False  # never start a swarm job without its shared paths / output sidecar
-        if not push_brief(name, dev, new_key, SHARED / j["id"] / "brief.md", c):
+        published = push_brief(name, dev, new_key, SHARED / j["id"] / "brief.md", c)
+        if published is None:
+            j.update(state="publish-unknown", device=name, key=new_key)
+            j["pending_provider_pin"] = pin
+            self.jstatus(j)
+            self.save()
+            log(f"HOLD {new_key} on {name}: publication unknown")
+            return False
+        if not published:
             self.reports.pop(name, None)
             return False
+        return self.commit_launch(c, j, name, new_key, route_res, pin)
+
+    def commit_launch(self, c, j, name, new_key, route_res=None, pin=None):
+        attempt_total = int(j.get("attempt", 0)) + 1
+        old_counted = int(j.get("counted_attempts", 0))
+        review_launch = bool(j.get("review_loop_pending"))
         j["attempt"] = attempt_total
         if review_launch:
             j["review_loop_pending"] = False
@@ -2782,6 +2855,13 @@ class D:
 
     def collect(self, c):
         for j in list(self.jobs.values()):
+            if j["state"] == "publish-unknown":
+                rep = self.reports.get(j["device"]) or {}
+                key = j["key"]
+                # Absence can mean pickup between the inbox and state snapshots.
+                if key in rep.get("pending", []) or key in rep.get("jobs", {}):
+                    self.commit_launch(c, j, j["device"], key, pin=j.pop("pending_provider_pin", None))
+                continue
             if j["state"] != "running":
                 continue
             name = j["device"]; dev = c["devices"].get(name, {})
@@ -2802,6 +2882,9 @@ class D:
                 if time.time() - j["started"] > 120:
                     self.requeue(c, j, "job vanished on worker")
                 continue
+            if name == "scar" and js.get("started"):
+                # Waiting in the inbox for a protected app to exit consumes no runtime.
+                j["started"] = float(js["started"])
             st = js.get("state")
             if st == "running":
                 if PAUSED.exists():
@@ -2872,6 +2955,10 @@ class D:
                     slack(c, f"[device-router] still running {j['title']} on {name.upper()} ({mins} min)", j)
                 continue
             dest = SHARED / j["id"]
+            # Legacy workers can still serve read-only results. Probe swarm transfers directly.
+            if scar_guard(c, name) and (busy_reason(rep) or (j.get("swarm_role") and
+                    scar_busy(c, dev, rep) is not False)):
+                continue
             deliv = pull_results(name, dev, j["key"], dest, c=c)
             out = (dest / "output.txt").read_text(encoding="utf-8", errors="replace").strip() if (dest / "output.txt").exists() else ""
             if PAUSED.exists():
@@ -2899,6 +2986,8 @@ class D:
                 # B7y item 2: one absolute shared output folder per child; a child passes only when EVERY declared
                 # output exists there (collected from its device's work dir / delivered job folder).
                 if not dev.get("local"):
+                    if scar_guard(c, name) and scar_busy(c, dev, rep) is not False:
+                        continue
                     pr = si.pull_child_outputs(SHARED, j, dev, RealTransport(), _local_manifest,
                                                lambda n: transfer_timeout(n, c),
                                                retries=int(c.get("transfer_retries", TRANSFER_RETRIES)), log=log)
@@ -3257,7 +3346,7 @@ class D:
         paused = PAUSED.exists()
         if not paused:
             self.reconcile_retries(c)
-            self.normalize_proto_briefs()
+            self.normalize_proto_briefs(c)
             self.intake(c)
             self.check_drops(c)
             # B7 swarm hook: fan out swarm.json plans / unblock dependencies / fan in reassemble (no-op without plan)
@@ -3283,6 +3372,9 @@ class D:
         # dashboard
         lines = {n: (f"{r['ram']}% RAM, {sum(1 for j in self.jobs.values() if j['state']=='running' and j.get('device')==n)} jobs"
                      if (r := self.reports.get(n)) else "offline") for n in c["devices"]}
+        reason = busy_reason(self.reports.get("scar") or {})
+        if reason and "scar" in lines:
+            lines["scar"] += ", " + reason
         q = sum(1 for j in self.jobs.values() if j["state"] == "queued")
         sj(SHARED / "device-router-status.json", {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "enabled": active,
                                                   "devices": lines, "queued": q})

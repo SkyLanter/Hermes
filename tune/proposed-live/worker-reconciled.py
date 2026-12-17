@@ -1,8 +1,8 @@
-# [B7d2] Synced from repo-B7 tune/test-dispatcher/worker.py on branch tune-B7 after commit 2eed1af, final B7y fixes (2026-12-17).
-# This copy replaces the stale R1-B worker-reconciled.py in repo tune/proposed-live.
+# [B7d2] Synced from repo-B7 tune/test-dispatcher/worker.py on tune-B7 integrating tune d16a236 (2026-12-17).
+# This proposed-live copy includes Scar admission, heartbeat fields, provider pins and swarm I/O.
 # Body (all lines after this 5-line header) is byte-identical to that repo-B7 file, sha256:
-# 7fbe811fc913f4c53e03d83366a56244d072243a37d0dc5bb686479959ca0603
-# (including the [B7d] PROVIDER_PINS block and the [B7y] swarm planner handoff / shared child output collection). Source of truth is repo-B7 tune-B7.
+# e9980567cba32b043b25b36bf8262a5faa83dc126c8c1079acead8d8fe0ef219
+# Source of truth is repo-B7 tune-B7. Edit the source and regenerate this copy.
 # [R1-B] RECONCILED worker: ONE worker.py with B4/B4b/B5 hooks + C3 resolve_job_profile + C5 profile allowlist + B2 configurable tool paths.
 # Single source: repo-B tune/test-dispatcher/worker.py; copied to repo tune/proposed-live/worker-reconciled.py only (never a second edit).
 # TEST COPY defaults below; at merge worker.json sets hermes_home/profile (hermes-slave) and tools_dir (live default C:\AI\device-router\tools).
@@ -482,6 +482,42 @@ def forget_heartbeat(key: str) -> None:
     HEARTBEAT_SCAN_AT.pop(key, None)
 
 
+SCAR_MINIMUM = ("UnrealEditor", "UnrealEditor-Cmd", "UE4Editor", "UE5Editor",
+                "UnrealBuildTool", "ShaderCompileWorker", "CrashReportClientEditor", "blender")
+
+
+def scar_busy(cfg):
+    """True for activity, None for an unavailable Scar probe, False for clear."""
+    try:
+        marker = INBOX / "scar-processes.txt"
+        try:
+            additions = marker.read_text(encoding="utf-8-sig").splitlines()
+            if not additions:
+                return None
+        except FileNotFoundError:
+            if not any(str(n).casefold() == "scar" for n in
+                       (cfg.get("device"), cfg.get("name"), cfg.get("device_name"), os.getenv("COMPUTERNAME"))):
+                return False
+            additions = []
+        names = cfg.get("scar_guard_processes", [])
+        if not isinstance(names, list):
+            return None
+        targets = {n.casefold().removesuffix(".exe") for n in [*SCAR_MINIMUM, *names, *additions]}
+        result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                                 "$ErrorActionPreference='Stop'; (Get-Process -ErrorAction Stop).ProcessName"],
+                                capture_output=True, text=True, timeout=5, check=True)
+        if result.stdout.strip():
+            return any(n.casefold().removesuffix(".exe") in targets for n in result.stdout.splitlines())
+    except Exception:
+        return None
+    return None
+
+
+def busy_fields(cfg):
+    busy = scar_busy(cfg)
+    return {"busy_app": busy, "unreal_or_blender_running": busy}
+
+
 def report() -> dict:
     jobs = {}
     hb = load_json(BASE / "heartbeat.json", {})
@@ -529,7 +565,7 @@ def report() -> dict:
         jobs[f.stem]["child_writing"] = cw
         jobs[f.stem]["last_child_write"] = lcw
     pending = [f.stem for f in INBOX.glob("*.md")]
-    return {"host": os.environ.get("COMPUTERNAME", "?"), "ram": ram_pct(), "at": time.time(), "jobs": jobs,
+    return {**busy_fields(load_json(CFG, {})), "host": os.environ.get("COMPUTERNAME", "?"), "ram": ram_pct(), "at": time.time(), "jobs": jobs,
             "pending": pending, "worker_alive": time.time() - float(hb.get("at", 0)) < 30,
             "running": sum(1 for j in jobs.values() if j["state"] == "running")}
 
@@ -1004,7 +1040,7 @@ def _b5_hold_after_reject(key: str, s: dict) -> bool:
         if not _b5_reasoning_rejected(cmd, text):
             return False
         tries = int(s.get("reasoning_retry") or 0)
-        if tries < B5_MAX_REASONING_RETRIES:
+        if tries < B5_MAX_REASONING_RETRIES and scar_busy(meta.get("cfg") or {}) is False:
             out = open(d / "output.txt", "ab"); err = open(d / "err.log", "ab")
             p2 = subprocess.Popen(cmd, cwd=meta["cwd"], env=meta["env"], stdout=out, stderr=err,
                                   stdin=subprocess.DEVNULL, creationflags=0x08000000 | 0x00000200)
@@ -1115,7 +1151,9 @@ def build_hermes_cmd(cfg: dict, brief_text: str, d) -> list:
     return cmd
 
 
-def start_job(key: str, brief: Path, cfg: dict) -> None:
+def start_job(key: str, brief: Path, cfg: dict) -> bool:
+    if scar_busy(cfg) is not False:
+        return False  # leave brief and sidecars together until admission is safe
     profile = resolve_job_profile(cfg)  # refuse empty/default BEFORE touching the brief or launching anything
     d = JOBS / key
     # [B7d] provider pin dropped by the dispatcher next to the brief: validate it BEFORE anything moves
@@ -1157,10 +1195,6 @@ def start_job(key: str, brief: Path, cfg: dict) -> None:
     # [R1-B B4] build + validate the command BEFORE moving the brief: a HoldJob leaves it queued in the inbox.
     cmd = build_hermes_cmd(cfg, brief_text, d)
     (d / "work").mkdir(parents=True, exist_ok=True)
-    dst_brief = d / "brief.md"
-    if dst_brief.exists():
-        dst_brief.unlink()  # retry after a hold: replace the previous copy
-    shutil.move(str(brief), str(dst_brief))
     env = dict(os.environ)
     env["HERMES_HOME"] = cfg.get("hermes_home", r"C:\hermes\home")
     env["PYTHONIOENCODING"] = "utf-8"
@@ -1168,6 +1202,15 @@ def start_job(key: str, brief: Path, cfg: dict) -> None:
     hard = brief_is_hard(brief_text)
     env.pop("HERMES_MANAGED_DIR", None)
     env.update({str(k): str(v) for k, v in (cfg.get("env") or {}).items()})
+    busy = scar_busy(cfg)
+    if busy is not False:
+        reason = "Unreal or Blender running" if busy else "application probe failed"
+        log(f"DEFER {key}: {reason}")
+        return False
+    dst_brief = d / "brief.md"
+    if dst_brief.exists():
+        dst_brief.unlink()  # retry after a hold: replace the previous copy
+    shutil.move(str(brief), str(dst_brief))
     out = open(d / "output.txt", "wb"); err = open(d / "err.log", "wb")
     p = subprocess.Popen(cmd, cwd=str(d / "work"), env=env, stdout=out, stderr=err, stdin=subprocess.DEVNULL,
                          creationflags=0x08000000 | 0x00000200)  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
@@ -1176,9 +1219,10 @@ def start_job(key: str, brief: Path, cfg: dict) -> None:
                                       "worker_pid": os.getpid(), "profile": profile})
     init_heartbeat(key)
     RUNNING[key] = p
-    RUNNING_META[key] = {"cmd": cmd, "cwd": str(d / "work"), "env": env, "d": d, "profile": profile}  # [B5] fallback retry
+    RUNNING_META[key] = {"cfg": cfg, "cmd": cmd, "cwd": str(d / "work"), "env": env, "d": d, "profile": profile}  # [B5] fallback retry
     schedule_job_title(key, env["HERMES_HOME"], time.time())
     log(f"START {key} pid={p.pid} ram={ram_pct()}% difficulty={'hard' if hard else 'easy'} profile={profile}")
+    return True
 
 
 def print_cmd(argv: list) -> int:
@@ -1248,7 +1292,7 @@ def loop() -> None:
                 log(f"CONFIG-FAIL {e}; no new jobs will start until job_profile is set")
             cfg_ok = False
         try:
-            save_json(BASE / "heartbeat.json", {"at": time.time(), "pid": os.getpid(), "ram": ram_pct(), "running": len(RUNNING) + len(ADOPTED)})
+            save_json(BASE / "heartbeat.json", {**busy_fields(cfg), "at": time.time(), "pid": os.getpid(), "ram": ram_pct(), "running": len(RUNNING) + len(ADOPTED)})
         except Exception:
             pass
         try:
@@ -1297,7 +1341,8 @@ def loop() -> None:
                 if isinstance(_hs, dict) and _hs.get("state") == "held" and float(_hs.get("retry_after") or 0) > time.time():
                     continue  # [R1-B B4] held (max reasoning unavailable): retry only after the backoff
                 try:
-                    start_job(b.stem, b, cfg)
+                    if start_job(b.stem, b, cfg) is False:
+                        break
                 except HoldJob as e:
                     # [R1-B B4] classification/reasoning requirement cannot be met: brief stays queued, nothing marked failed
                     if time.time() - _B5_HOLD_LOGGED.get(b.stem, 0) > 60:
