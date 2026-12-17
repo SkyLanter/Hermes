@@ -672,6 +672,24 @@ def test_hold_reason_written_to_status_and_no_internal_keys():
     assert "_route_res" not in j and "hold_reason" not in j and "hold_class" not in j, j.keys()
 
 
+def test_laptop_cross_overflow_and_running_job_during_peak():
+    c = make_cfg(TMP / "p_x", peak_hold_enabled=True)
+    s = states3(nuc=st(79), scar=st(80), acer=st(50))          # nuc 79+15=94 >= 80; scar 80+15=95 >= 85; acer ok
+    assert D.route(c, job("h", typ="build", difficulty="hard"), s, SAT_0200, health=NOHEALTH)["device"] == "acer"
+    s = states3(nuc=st(79), scar=st(50), acer=st(84))          # nuc 79+2=81 >= 80; acer 84+2=86 >= 85 -> easy goes to scar
+    assert D.route(c, job("e", typ="writing", difficulty="easy"), s, SAT_0200, health=NOHEALTH)["device"] == "scar"
+    # a heavy job already running during peak is never requeued/held by schedule()
+    run = job("rb", typ="build", state="running", device="nuc", key="rb__a1", started=MON_0200 - 300)
+    q = job("qb", typ="build")
+    p = write_providers(TMP / "p_x", MON_0200)
+    c = make_cfg(p, peak_hold_enabled=True)
+    d = make_d([run, q], reports={"nuc": st(50), "scar": st(50), "acer": st(50)})
+    with fake_time(MON_0200):
+        assert d.schedule(c) == []
+    assert run["state"] == "running" and run["device"] == "nuc" and "hold_reason" not in run, run
+    assert q["state"] == "queued" and q["hold_class"] == "peak", q
+
+
 def test_route_replay_tool_matches_fixture():
     tool = REPO_TUNE / "tools" / "route-replay.py"
     fixture = REPO_TUNE / "tools" / "fixtures" / "route-fixture-20261216.json"
@@ -732,6 +750,7 @@ TESTS = [
     test_schedule_tuning_jobs_unaffected_by_peak_and_routing,
     test_every_start_has_route_line_just_before_it,
     test_hold_reason_written_to_status_and_no_internal_keys,
+    test_laptop_cross_overflow_and_running_job_during_peak,
     test_route_replay_tool_matches_fixture,
     test_legacy_single_device_config_behaves_as_before,
 ]
