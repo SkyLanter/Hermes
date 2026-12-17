@@ -413,6 +413,22 @@ stub swarm in a throwaway dispatcher+worker copy (evidence in the B7d job folder
     "job folder" - the reassemble step still found them, but planner briefs should say
     "write outputs into the job root (next to result.md)" or the reassemble brief should list the
     working dir; open item, not a blocker.
+  - B7d2 real-gate stub proof (same 3-child stub with the shipped review gate, 2026-12-17
+    09:43:23-09:51:42 PT, evidence `work\evidence\swarm_stub_real\` in job
+    `20261217-093512-rework1-B7d2-real-gate-swarm__a1`): temp `review` asserted equal to
+    `DEFAULT_CFG["review"]` (`pass_score` 9, `min_loops` 5, `max_loops` 2; `config_check.json`); parent
+    planner gate failed `self_score 3 < 9; loops 1 < 5` -> `SWARM FANOUT` 3 children in the same tick
+    (09:44:50) -> pins `s1=openkodo`, `s2=goat`, `s3=opencode_go` (reassemble `openkodo`), `ROUTE
+    ...__s3 ... unreal=yes -> nuc`, `nebius` count 0 -> each child really did 5 self-review loops and
+    `GATE PASS ...: 9/10 loops=5 (done.json)` (09:45:50 / 09:46:37 / 09:50:39) -> `SWARM REASSEMBLE`
+    only after all 3 passes (09:50:41) -> reassemble `GATE PASS ... 9/10 loops=5` (09:51:32) ->
+    `SWARM COMPLETE ... (self-score 9.0/10, 5 loops) -> ready-for-qa` (09:51:34) -> `SWARM PROOF`;
+    parent `ready-for-qa` (8.4 min). Harness verification 64/64 checks PASS; details in
+    `provider-spread.md` section 9.
+  - B7d2 repo cleanup: `repo\tune\proposed-live\worker-reconciled.py` resynced from repo-B7
+    `tune\test-dispatcher\worker.py` (`d7ecf40`; 5-line [B7d2] header + byte-identical body, sha256
+    `d08d483f...`) on branch `tune` commits `bfdf3e2`, `c929ceb`; repo-B7 docs updated in `2631069`,
+    `5dfbe20`.
   - unit-only checks for pinning: `python -m unittest discover -s tune\test-dispatcher\tests -p "test_b7d_provider_pin.py"`
     and `python tune\test-dispatcher\worker.py --print-cmd <brief with a provider_pin.json next to it> --config worker.json`.
 - B7d proof artifacts committed on `tune-B7`: `tune/test-dispatcher/tests/test_b7d_provider_pin.py`,
