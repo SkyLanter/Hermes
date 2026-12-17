@@ -888,7 +888,7 @@ Step 0 file over the live path). Never merge forward after a failed step without
 
 ## 16. Source hashes (refreshed by R2-PLAN after R2-U; SHA-256)
 
-- `C:\AI\shared\hermes-tuning\repo\tune\test-dispatcher\dispatcher.py` = `6c020be8b34a56dae56032c6826ba246f3bd16bb16973f24092cd25d60d50fc6`
+- `C:\AI\shared\hermes-tuning\repo\tune\test-dispatcher\dispatcher.py` = `89f484b8b47fe04279147a26e27cb92d6df60bafff68a794590d3f7bb94eabf8`
 - `tune\test-dispatcher\config.json` = `534cfce211ae6c5f77cd26c320be7df574fe65761edbe7524129d087a3d40b31` (test config, NOT copied live)
 - `tune\proposed-live\build-live-dispatcher.ps1` = `ea068e693bb17a7e66eaa8e5d1e7a1f54d5d192067f99feb2630c4db4ef9d90c`
 - `tune\templates\examples\game-build-example.md` = `7483a5f862f4a0c0e7c61a3717f94cc929b103a8a74b6ba05782901c001bd73d`
