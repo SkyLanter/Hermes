@@ -537,12 +537,19 @@ def pull_results(name, dev, key, dest, cap_mb=None, c=None, transport=None):
     budget = cap
     mto = transfer_timeout(0, c)          # listing timeout: base (120 s) is plenty for a 400 MB tree
     for dname in DELIVER_DIRS:
-        rdir = ""; fb = False; man = None
+        rdir = ""; fb = False; man = None; merr = False
         for cand, cand_fb in ((f"{rbase}/{dname}", False), (f"{rbase}/work/{dname}", True)):
             m = tr.manifest(dev, cand, mto)
+            if m is None:                  # R1-C C1: transport/listing failure is NOT "folder missing"
+                merr = True
+                break
             if m:                          # non-empty listing wins (same as before: empty/missing -> work fallback)
                 rdir, fb, man = cand, cand_fb, m
                 break
+        if merr:
+            log(f"DELIVERY-INCOMPLETE {key} {dname}/: remote listing failed after {mto:.0f}s - NOT delivered (not treated as missing)")
+            summary["ok"] = False; summary["incomplete"].append(dname)
+            continue
         if not man:
             continue
         total = sum(man.values()); nfiles = len(man)

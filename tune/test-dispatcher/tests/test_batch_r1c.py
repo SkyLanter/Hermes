@@ -193,9 +193,11 @@ def test_c4_requeue_retry_and_launch_never_acer():
 class FakeTransport:
     """Local stand-in for RealTransport: 'remote' is <root>/jobs-local/<key>/...; copies are real file copies."""
 
-    def __init__(self, root, partial_tree_times=0, error_tree_times=0, cut_file=None, cut_file_times=0, cut_bytes=10):
+    def __init__(self, root, partial_tree_times=0, error_tree_times=0, cut_file=None, cut_file_times=0, cut_bytes=10,
+                 manifest_fail_times=0):
         self.root = Path(root)
         self.calls = []
+        self.manifest_fail_times = manifest_fail_times
         self.partial_tree_times = partial_tree_times
         self.error_tree_times = error_tree_times
         self.cut_file = cut_file
@@ -210,6 +212,9 @@ class FakeTransport:
 
     def manifest(self, dev, rdir, timeout):
         self.calls.append(("manifest", rdir, timeout))
+        if self.manifest_fail_times > 0:          # ssh / listing failure -> None (not "missing")
+            self.manifest_fail_times -= 1
+            return None
         p = self._p(rdir)
         return D._local_manifest(p) if p.is_dir() else {}
 
@@ -422,6 +427,26 @@ def test_c1_interrupted_single_file_retried_and_flagged():
     assert not (dest2 / "result.md").exists() and not (dest2 / "result.md.part").exists()
 
 
+def test_c1_remote_listing_failure_is_not_treated_as_missing():
+    root = TMP / "mfail"
+    key = "sim-mfail__a1"
+    _mkjob(root, key, tree={"build/a.bin": b"A" * 500, "build/b.bin": b"B" * 600}, files={"result.md": b"r" * 10})
+    dest = TMP / "mfaildest"
+    dest.mkdir(parents=True, exist_ok=True)
+    tr = FakeTransport(root, manifest_fail_times=1)
+    LOGS.clear()
+    res = D.pull_results("sim-mfail", {"ssh": "scar"}, key, dest, c={}, transport=tr)
+    assert res["ok"] is False and res["incomplete"] == ["build"], res
+    assert not (dest / "build").exists(), "nothing may be delivered after a failed listing"
+    assert any("DELIVERY-INCOMPLETE sim-mfail__a1 build/: remote listing failed" in m and "not treated as missing" in m for m in LOGS), LOGS
+    # a missing folder ({} listing) is still just skipped, and a clean second pull delivers
+    LOGS.clear()
+    res2 = D.pull_results("sim-mfail", {"ssh": "scar"}, key, dest, c={}, transport=FakeTransport(root))
+    assert res2["ok"] is True and "build" in res2["dirs"], res2
+    res3 = D.pull_results("sim-mfail", {"ssh": "scar"}, "no-such-key", dest, c={}, transport=FakeTransport(root))
+    assert res3["ok"] is True and res3["files"] == 0 and res3["incomplete"] == [], res3
+
+
 def test_c1_cap_skip_is_reported():
     root = TMP / "cap"
     key = "sim-cap__a1"
@@ -555,6 +580,7 @@ TESTS = [
     ("c1_interrupted_tree_flagged_after_retries_never_delivered", test_c1_interrupted_tree_flagged_after_retries_never_delivered),
     ("c1_interrupted_single_file_retried_and_flagged", test_c1_interrupted_single_file_retried_and_flagged),
     ("c1_cap_skip_is_reported", test_c1_cap_skip_is_reported),
+    ("c1_remote_listing_failure_is_not_treated_as_missing", test_c1_remote_listing_failure_is_not_treated_as_missing),
     ("c2_laptop_profile_package_and_docs", test_c2_laptop_profile_package_and_docs),
     ("c3_single_task_name_everywhere", test_c3_single_task_name_everywhere),
 ]
