@@ -124,11 +124,11 @@ NUC  \HermesOpenKodoUsageRefresh  Ready  rep=PT5M + AtLogon  StartWhenAvailable=
      last=12/16/2026 21:46:41  next=21:51:40  result=0
      action=wscript.exe //B //Nologo "C:\hermes\home\plugins\cost-footer\refresh-openkodo-usage.vbs"  (-> python.exe refresh-openkodo-usage.py)
      usage-openkodo.json mtime 21:46:41 at check, 201 B (202 B after the 21:56 run): {"h5":1.57,"d7":8.66,"plan":8.44,"plan_name":"Pro", ...}
-Scar \HermesOpenKodoUsageRefresh  Ready  rep=PT5M  last=21:44:18  result=0 ; usage-openkodo.json mtime 21:44:19 (HARD copy same)
-Acer \HermesOpenKodoUsageRefresh  Ready  rep=PT5M  last=21:43:58  result=0 ; usage-openkodo.json mtime 21:43:59 (HARD copy same)
+Scar \HermesOpenKodoUsageRefresh  Ready  rep=PT5M  last=21:44:18  result=0 ; usage-openkodo.json mtime 21:44:19 (HARD copy same) h5=1.62 d7=8.69 plan=8.45
+Acer \HermesOpenKodoUsageRefresh  Ready  rep=PT5M  last=21:43:58  result=0 ; usage-openkodo.json mtime 21:43:59 (HARD copy same) h5=1.61 d7=8.68 plan=8.44
 Backups had usage-openkodo.json on nuc/scar/acer (199/201/202 B at 17:47/17:55/15:33)
 ```
-All three tasks are Ready, run every 5 minutes, last result 0, and each output file was < 5 minutes old at check time. NUC caches on all 3 machines also carry the 5-hour reset (`2026-12-17T09:17:39Z`) and weekly reset (`2026-12-23T18:17:39Z`).
+All three tasks are Ready, run every 5 minutes, last result 0, and each output file was < 5 minutes old at check time. The usage files on all 3 machines carry the same resets (`resets_5h_at 2026-12-17T09:17:39Z`, `resets_7d_at 2026-12-23T18:17:39Z`, `period_end 2027-01-16T18:17:39Z`).
 
 Observation (outside fix 4, not a failure): the OpenCode-Go usage task differs per machine — NUC `HermesOpenCodeUsageRefresh` Ready (PT15M, fresh 21:47), Scar's is Disabled (last run 12/15 21:29), Acer has none. The cost-footer also polls OpenCode Go live itself (`OPENCODE_POLL_S=120`, `OPENCODE_LIVE_MAX_AGE_S=1800`), so the stale `usage-opencode.json` on the laptops is low impact.
 
@@ -212,6 +212,17 @@ Missing names vs the default .env (27 names): OPENAI_API_KEY, GMAIL_CLIENT_ID, G
 None of the 20 missing names occurs in the slave `config.yaml` (count 0 each): the slave has `platforms.slack.enabled: false`, no xai/openai/anthropic/google/lm/ou provider, and no retard webhook. `extra in slave`: none. So the provider keys for OpenKodo, OpenCode Go and GOAT/CommandCode are all present and no referenced name is missing.
 
 ---
+
+## Reproduce (read-only one-liners; the exact scripts used are in the job `work\` folder)
+
+1. Acer: `ssh -o BatchMode=yes acer "powershell -NoProfile -Command Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate','HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU','HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings','HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy\Settings' | fl; Get-Service wuauserv | fl Status,StartType; Get-ScheduledTask -TaskName 'Acer*' | ft TaskName,State; Get-ScheduledTask -TaskName 'AcerCMUpdateTask2.1.20072' | Get-ScheduledTaskInfo"`
+2. NUC: `powershell -NoProfile -Command "Get-Content C:\hermes\home\hwiki.json; Select-String -Path C:\hermes\home\config.yaml,C:\hermes\home\profiles\HARD\config.yaml,C:\hermes\home\profiles\hermes-slave\config.yaml -Pattern 'provider:'; Select-String -Path C:\hermes\home\logs\*.log,C:\hermes\home\profiles\HARD\logs\*.log,C:\hermes\home\profiles\hermes-slave\logs\*.log -Pattern 'hwiki.*unavailable'"` (same on Scar/Acer with `ssh`)
+3. NUC: `powershell -NoProfile -Command "Get-Content C:\hermes\home\gateway-service\hermes-slave-autostart.ps1; Get-NetTCPConnection -State Listen -LocalPort 9121 | ft LocalAddress,LocalPort,OwningProcess; Get-CimInstance Win32_Process -Filter 'ProcessId=16552' | fl CommandLine,CreationDate; Get-ChildItem 'C:\Users\skyla\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\Hermes*' | ft Name,Length"`
+4. NUC: `powershell -NoProfile -Command "Get-ScheduledTask -TaskName HermesOpenKodoUsageRefresh | Get-ScheduledTaskInfo | fl LastRunTime,LastTaskResult,NextRunTime; (Get-Item C:\hermes\home\plugins\cost-footer\usage-openkodo.json).LastWriteTime; Get-Content C:\hermes\home\plugins\cost-footer\usage-openkodo.json -Raw"`; laptops: `ssh scar 'schtasks /query /tn HermesOpenKodoUsageRefresh /fo list'` (or `Get-ScheduledTaskInfo`)
+5. NUC: `powershell -NoProfile -Command "Select-String -Path C:\hermes\home\config.yaml,C:\hermes\home\profiles\HARD\config.yaml,C:\hermes\home\profiles\hermes-slave\config.yaml -Pattern 'curator:' -Context 0,3; Get-Content C:\hermes\home\skills\.curator_state -Raw; Get-Content C:\hermes\home\profiles\HARD\skills\.curator_state -Raw"`
+6. each machine: `powershell -NoProfile -Command "Select-String -Path C:\hermes\home\plugins\refusal-router\router.yaml -Pattern 'chain|fallback|rotation_mode|nebius|uncensored|split_ratio_goat'; Get-Content C:\hermes\home\plugins\refusal-router\refusal-router.log -Tail 12"`
+7. NUC: `powershell -NoProfile -Command "Get-Content C:\AI\device-router\config.json | Select-String '\"review\"' -Context 0,7; Select-String -Path C:\AI\device-router\dispatcher.py -Pattern 'def review|def self_review|def external_review|def apply_review'; Get-Content C:\AI\device-router\dispatcher.log -Tail 5; Get-CimInstance Win32_Process -Filter 'Name=\"pythonw.exe\"' | fl ProcessId,CreationDate,CommandLine"`
+8. NUC: `powershell -NoProfile -Command "(Get-Content C:\hermes\home\.env,C:\hermes\home\profiles\hermes-slave\.env | ForEach-Object { ($_ -split '=',2)[0] })"` then compare the two name lists (never print values).
 
 ## Test profile hermes-tune
 
