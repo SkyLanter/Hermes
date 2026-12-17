@@ -129,6 +129,8 @@ DEFAULT_CFG = {
     "heavy_types": ["design", "prototype", "build", "polish"],
     "expected_minutes": {"design": 25, "prototype": 45, "build": 120, "polish": 60, "packaging": 20,
                          "writing": 15, "research": 20, "coding": 30, "review": 10, "ops": 5, "default": 30},
+    # B7 swarm hook: a parent job may carry swarm.json (schema hermes-swarm/1, see swarm.py). No plan -> unchanged.
+    "swarm_enabled": True, "max_subjobs": 8, "swarm_min_split": 2,
 }
 
 # ---- Batch C1 routing vocabulary ---------------------------------------------------------------------------
@@ -2211,6 +2213,16 @@ class D:
                 j.pop("_route_res", None)
         return launched
 
+    # B7 swarm hook -----------------------------------------------------------------------------------------
+    def swarm_tick(self, c):
+        """B7 swarm hook: validates swarm.json plans, fans out/fans in sub-jobs via swarm.py next to this file.
+        No swarm.json on a queued job -> no-op, single-job behaviour is unchanged."""
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import swarm
+        swarm.tick(self, c, sys.modules.get(__name__))
+
     # ---- main loop ----------------------------------------------------------------------------------------
     def tick(self):
         c = cfg()
@@ -2230,6 +2242,11 @@ class D:
             self.normalize_proto_briefs()
             self.intake(c)
             self.check_drops(c)
+            # B7 swarm hook: fan out swarm.json plans / unblock dependencies / fan in reassemble (no-op without plan)
+            try:
+                self.swarm_tick(c)
+            except Exception as e:
+                log(f"SWARM-ERR {e!r}")
         self.collect(c)
         active = c.get("enabled", True) and not (BASE / "STOP").exists() and not paused
         if active:
