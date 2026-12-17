@@ -302,7 +302,7 @@ def test_legacy_needs_review_not_relaunched():
             d.review({"review": REVIEW_CFG})
             assert len(LOGS) == n_logs, "legacy job re-processed on the next review pass"
 
-            # (b) legacy job with a fully passing done.json: informational only, still needs-retard (Retard decides)
+            # (b) legacy job whose gate PASSES: a passing gate is proof -> ready-for-qa like any other job (brief unchanged)
             jid2 = "20261216-193028-baseline-legacy-passing"
             jd2 = base / jid2
             shutil.copytree(FIX / "gate_pass", jd2)
@@ -312,12 +312,14 @@ def test_legacy_needs_review_not_relaunched():
                   "difficulty": "hard", "game": "lantern-drift", "review_loops": 0, "history": [], "attempts": [],
                   "queued_at": 2, "device": "nuc", "key": jid2 + "__a1"}
             d2, launched2 = make_test_d([j2])
+            d2.gate_since = 1000.0
             d2.review({"review": REVIEW_CFG})
-            assert j2["state"] == "needs-retard" and launched2 == [], j2
+            assert j2["state"] == "ready-for-qa" and launched2 == [], j2
             assert (jd2 / "brief.md").read_text(encoding="utf-8") == brief2, "brief.md modified"
             assert json.loads((jd2 / "gate.json").read_text(encoding="utf-8"))["pass"] is True
+            assert (jd2 / "review.md").exists(), "review.md missing for passing legacy job"
             st2 = json.loads((jd2 / "status.json").read_text(encoding="utf-8"))
-            assert st2["gate_pass"] is True and st2["gate_missing"] == [] and st2["state"] == "needs-retard", st2
+            assert st2["gate_pass"] is True and st2["gate_missing"] == [] and st2["state"] == "ready-for-qa", st2
 
             # (c) contract marker set, but queued before gate_since -> still legacy
             jid3 = "20261216-193029-queued-pre-gate"
@@ -410,7 +412,9 @@ def test_new_job_missing_done_json_proof_only_fix_loop():
             # make_job sets the contract marker at intake; is_legacy_job unit checks
             mj = D.make_job("j9", "b9", brief("j9", "new coding job", "kind: coding\n"), HQ)
             assert mj.get("contract") == "hermes-done/1", mj
-            assert D.is_legacy_job(mj, None) is False and D.is_legacy_job({}, None) is True
+            assert D.is_legacy_job(mj, None) is False and D.is_legacy_job({}, None) is False
+            assert D.is_legacy_job({}, 20.0) is True  # no marker but queued before gate_since -> legacy by time
+            assert D.is_legacy_job({"queued_at": 30}, 20.0) is False  # no marker after gate_since -> NOT legacy
             assert D.is_legacy_job({"contract": "hermes-done/1", "queued_at": 10}, 20.0) is True
             assert D.is_legacy_job({"contract": "hermes-done/1", "queued_at": 30}, 20.0) is False
         finally:
@@ -653,6 +657,120 @@ def test_gate_check_cli():
     assert r5.returncode == 2, (r5.returncode, r5.stdout)
 
 
+def test_round3_post_gate_old_intake_passes_and_fails():
+    """(a) job intaken by old code (no contract marker) queued AFTER gate_since, gate passes -> ready-for-qa.
+    (b) same but gate fails -> normal fix loop (brief appended, requeued)."""
+    saved = (D.SHARED, D.DROPPED, D.slack, D.notify_thread)
+    LOGS.clear()
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        D.SHARED = base
+        D.DROPPED = base / "dropped"
+        D.slack = lambda *a, **k: None
+        try:
+            # (a) passing, no marker, queued after gate_since
+            jid = "20261216-213500-old-intake-passing"
+            jd = base / jid
+            shutil.copytree(FIX / "gate_pass", jd)
+            brief_txt = "# old-intake brief, must stay unchanged\n"
+            (jd / "brief.md").write_text(brief_txt, encoding="utf-8")
+            j = {"id": jid, "title": "old intake passing", "state": "needs-review", "review": True, "notify": False,
+                 "difficulty": "hard", "game": "lantern-drift", "review_loops": 0, "history": [], "attempts": [],
+                 "queued_at": 5000, "device": "nuc", "key": jid + "__a1"}  # no contract marker
+            assert "contract" not in j
+            d, launched = make_test_d([j])
+            d.gate_since = 1000.0
+            assert D.is_legacy_job(j, d.gate_since) is False
+            d.review({"review": REVIEW_CFG})
+            assert j["state"] == "ready-for-qa", j
+            assert launched == [], launched
+            assert (jd / "brief.md").read_text(encoding="utf-8") == brief_txt, "brief.md changed on passing job"
+            assert (jd / "review.md").exists() and (jd / "gate.json").exists()
+            st = json.loads((jd / "status.json").read_text(encoding="utf-8"))
+            assert st["state"] == "ready-for-qa" and st["gate_pass"] is True and st["gate_missing"] == [], st
+            assert any("GATE PASS" in l and jid in l for l in LOGS), LOGS
+
+            # (b) failing, no marker, queued after gate_since -> normal fix loop
+            jid2 = "20261216-213501-old-intake-failing"
+            jd2 = base / jid2
+            shutil.copytree(FIX / "gate_pass", jd2)
+            apply_override(jd2, {"self_score": 8.5})
+            brief2 = "# old-intake brief 2\n"
+            (jd2 / "brief.md").write_text(brief2, encoding="utf-8")
+            j2 = {"id": jid2, "title": "old intake failing", "state": "needs-review", "review": True, "notify": False,
+                  "difficulty": "hard", "game": "lantern-drift", "review_loops": 0, "history": [], "attempts": [],
+                  "queued_at": 5001, "device": "nuc", "key": jid2 + "__a1"}  # no contract marker
+            d2, launched2 = make_test_d([j2])
+            d2.gate_since = 1000.0
+            d2.review({"review": REVIEW_CFG})
+            assert j2["state"] == "queued", j2
+            assert j2["review_loops"] == 1 and j2.get("review_loop_pending") is True, j2
+            assert j2.get("gate_fix_mode") == "full", j2
+            assert launched2 == [], launched2
+            bt = (jd2 / "brief.md").read_text(encoding="utf-8")
+            assert bt.startswith(brief2) and "Gate fix loop 1" in bt and "- [ ] self_score 8.5 < 9" in bt, bt
+            st2 = json.loads((jd2 / "status.json").read_text(encoding="utf-8"))
+            assert st2["state"] == "queued" and st2["gate_pass"] is False, st2
+            assert st2["gate_missing"] == ["self_score 8.5 < 9"], st2
+        finally:
+            D.SHARED, D.DROPPED, D.slack, D.notify_thread = saved
+
+
+def test_round3_pre_gate_fail_needs_retard_and_config_persisted():
+    """(c) job queued BEFORE gate_since, gate fails -> needs-retard, no relaunch, brief unchanged.
+    (d) config gate_since is persisted by the first Dispatcher start and reused by the next start."""
+    saved = (D.SHARED, D.DROPPED, D.slack, D.notify_thread, D.STATEF, D.BASE, D.CFGF)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        D.SHARED = tmp / "shared"
+        D.SHARED.mkdir()
+        D.DROPPED = tmp / "dropped"
+        D.slack = lambda *a, **k: None
+        try:
+            # (c) pre-gate failing job with marker set
+            jid = "20261216-210000-pre-gate-failing"
+            jd = D.SHARED / jid
+            shutil.copytree(FIX / "gate_pass", jd)
+            apply_override(jd, {"self_score": 8.5})
+            brief_txt = "# pre-gate brief must stay byte-identical\n"
+            (jd / "brief.md").write_text(brief_txt, encoding="utf-8")
+            j = {"id": jid, "title": "pre gate failing", "state": "needs-review", "review": True, "notify": False,
+                 "difficulty": "hard", "game": "lantern-drift", "review_loops": 0, "history": [], "attempts": [],
+                 "queued_at": 500, "device": "nuc", "key": jid + "__a1", "contract": "hermes-done/1"}
+            d, launched = make_test_d([j])
+            d.gate_since = 1000.0
+            d.review({"review": REVIEW_CFG})
+            assert j["state"] == "needs-retard", j
+            assert launched == [], launched
+            assert j["review_loops"] == 0 and not j.get("review_loop_pending"), j
+            assert (jd / "brief.md").read_text(encoding="utf-8") == brief_txt, "brief.md modified for legacy job"
+            st = json.loads((jd / "status.json").read_text(encoding="utf-8"))
+            assert st["state"] == "needs-retard" and st["gate_pass"] is False, st
+            assert st["gate_mode"] == "legacy-informational", st
+
+            # (d) gate_since from config.json persisted on first start and reused (even if config changes)
+            D.STATEF = tmp / "dispatcher-state.json"
+            D.BASE = tmp
+            D.CFGF = tmp / "config.json"
+            D.CFGF.write_text(json.dumps({"gate_since": 1234.5}), encoding="utf-8")
+            D.STATEF.write_text(json.dumps({"jobs": {}, "last_launch": {}}), encoding="utf-8")
+            d1 = D.D()
+            assert d1.gate_since == 1234.5, d1.gate_since
+            st1 = json.loads(D.STATEF.read_text(encoding="utf-8"))
+            assert st1.get("gate_since") == 1234.5, st1  # persisted immediately on first start
+            # second start: persisted value wins over a changed config
+            D.CFGF.write_text(json.dumps({"gate_since": 9999.0}), encoding="utf-8")
+            d2 = D.D()
+            assert d2.gate_since == 1234.5, f"gate_since not reused across starts: {d2.gate_since}"
+            st2 = json.loads(D.STATEF.read_text(encoding="utf-8"))
+            assert st2.get("gate_since") == 1234.5, st2
+            # jobs around the persisted boundary
+            assert D.is_legacy_job({"queued_at": 1200}, d2.gate_since) is True
+            assert D.is_legacy_job({"queued_at": 1300}, d2.gate_since) is False
+        finally:
+            D.SHARED, D.DROPPED, D.slack, D.notify_thread, D.STATEF, D.BASE, D.CFGF = saved
+
+
 TESTS = [
     test_cfg_loads_config_json_with_bom,
     test_gate_check_cli,
@@ -671,6 +789,8 @@ TESTS = [
     test_legacy_needs_review_not_relaunched,
     test_new_job_missing_done_json_proof_only_fix_loop,
     test_gate_since_persisted_in_state,
+    test_round3_post_gate_old_intake_passes_and_fails,
+    test_round3_pre_gate_fail_needs_retard_and_config_persisted,
     test_build_rule_kinds,
     test_build_counter_third_build_waits,
     test_build_counter_same_game_second_waits,
