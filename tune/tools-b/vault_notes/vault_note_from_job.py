@@ -39,6 +39,20 @@ def read_text(path: Path) -> str:
         return ""
 
 
+def _redact_text(text: str) -> str:
+    return vault_note.redact_secrets(text or "")[0]
+
+
+def _redact_value(value):
+    if isinstance(value, str):
+        return _redact_text(value)
+    if isinstance(value, list):
+        return [_redact_value(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _redact_value(v) for k, v in value.items()}
+    return value
+
+
 def load_job(job_dir: Path) -> dict:
     result = read_text(job_dir / "result.md")
     done_raw = read_text(job_dir / "done.json")
@@ -59,6 +73,11 @@ def load_job(job_dir: Path) -> dict:
         done = {}
     if not isinstance(status, dict):
         status = {}
+    # Redact at the source so summaries, lessons and derived keywords never see a raw secret.
+    result = _redact_text(result)
+    brief = _redact_text(brief)
+    done = _redact_value(done)
+    status = _redact_value(status)
 
     title = ""
     m = re.search(r"^title:\s*(.+)$", brief, re.M)
@@ -85,6 +104,7 @@ def load_job(job_dir: Path) -> dict:
 
 
 def summarize_result(result: str, limit: int = 320) -> str:
+    result = _redact_text(result)
     para = []
     for line in (result or "").splitlines():
         s = line.strip()
@@ -116,6 +136,7 @@ def summarize_result(result: str, limit: int = 320) -> str:
 def derive_keywords(weighted_texts, extra, minimum=5, maximum=10):
     counts = {}
     for weight, text in weighted_texts:
+        text = _redact_text(text)
         for tok in re.findall(r"[a-z0-9][a-z0-9._-]{2,}", (text or "").lower()):
             tok = tok.strip("._-")
             if len(tok) < 3 or tok in STOPWORDS:
@@ -141,6 +162,7 @@ def derive_keywords(weighted_texts, extra, minimum=5, maximum=10):
 
 
 def extract_lessons(result_text: str):
+    result_text = _redact_text(result_text)
     lessons = []
     lines = (result_text or "").splitlines()
     heading_re = re.compile(r"^(#{1,6})\s+(.*\blessons?\b.*)$", re.I)
