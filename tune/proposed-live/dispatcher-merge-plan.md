@@ -212,7 +212,7 @@ matching the dispatcher `DEFAULT_CFG` when omitted; they are not required for C-
 ```powershell
 $py = @'
 import json, hashlib, pathlib, os, sys
-p = pathlib.Path(r"C:\AI\device-router\config.json")
+p = pathlib.Path(sys.argv[2] if len(sys.argv) > 2 else r"C:\AI\device-router\config.json")
 bk = pathlib.Path(sys.argv[1])
 c = json.loads(p.read_text(encoding="utf-8-sig"))
 before = hashlib.sha256(p.read_bytes()).hexdigest()
@@ -242,7 +242,8 @@ man = {"sha256_before": before, "sha256_after": after,
 (bk / "config-reconcile.json").write_text(json.dumps(man, indent=1), encoding="utf-8")
 print("CONFIG-RECONCILED sha256_before=" + before + " sha256_after=" + after)
 '@
-python -c $py $bk
+Set-Content -Path "$bk\reconcile-config.py" -Value $py -Encoding ascii
+python "$bk\reconcile-config.py" $bk
 Copy-Item C:\AI\device-router\config.json "$bk\config.reconciled.json" -Force
 $reconciledCfgHash = (Get-FileHash C:\AI\device-router\config.json -Algorithm SHA256).Hash.ToLower()
 if ((Get-FileHash "$bk\config.reconciled.json" -Algorithm SHA256).Hash.ToLower() -ne $reconciledCfgHash) { throw "reconciled config snapshot mismatch" }
@@ -263,9 +264,15 @@ dispatcher (worker ready before the dispatcher's first tick routes jobs):
 ```powershell
 $pyw = "C:\Users\skyla\AppData\Local\Programs\Python\Python314\pythonw.exe"
 if (-not (Test-Path $pyw)) { throw "pythonw not found: $pyw" }
+Remove-Item C:\AI\device-router\dispatcher.pid, C:\AI\device-router\worker.pid -ErrorAction SilentlyContinue   # stale pid files from the stopped pair
 Start-Process -FilePath $pyw -ArgumentList '"C:\AI\device-router\worker.py"' -WorkingDirectory C:\AI\device-router
-Start-Sleep -Seconds 5
+Start-Sleep -Seconds 3
 Start-Process -FilePath $pyw -ArgumentList '"C:\AI\device-router\dispatcher.py"' -WorkingDirectory C:\AI\device-router
+$dl = Get-Date
+while (-not (Test-Path C:\AI\device-router\dispatcher.pid) -or -not (Test-Path C:\AI\device-router\worker.pid)) {
+  if (((Get-Date) - $dl).TotalSeconds -gt 30) { throw "pid files missing after start" }
+  Start-Sleep -Seconds 1
+}
 Start-Sleep -Seconds 5
 $dp = [int]((Get-Content C:\AI\device-router\dispatcher.pid -Raw | ConvertFrom-Json).pid)
 $wp = [int]((Get-Content C:\AI\device-router\worker.pid -Raw | ConvertFrom-Json).pid)
@@ -286,7 +293,7 @@ $h | Format-List
 $dh = (Get-FileHash C:\AI\device-router\dispatcher.py -Algorithm SHA256).Hash.Substring(0,12).ToLower()
 $ch = (Get-FileHash C:\AI\device-router\config.json -Algorithm SHA256).Hash.Substring(0,12).ToLower()
 if ($h.dispatcher_sha -ne $dh -or $h.config_sha -ne $ch) { throw "heartbeat hashes mismatch" }
-if (((Get-Date) - [datetimeoffset]::FromUnixTimeSeconds([long]$h.at).LocalDateTime).TotalSeconds -gt 60) { throw "dispatcher heartbeat stale" }
+if (((Get-Date) - [datetimeoffset]::FromUnixTimeSeconds([long]($h.at)).LocalDateTime).TotalSeconds -gt 60) { throw "dispatcher heartbeat stale" }
 # expect: $h.pid = dispatcher.pid, dispatcher_sha = $dh = $newDispHash prefix, config_sha = $ch = $reconciledCfgHash prefix
 
 # 2) dispatcher log: startup line with pid + hashes, ticks, no traceback
@@ -439,6 +446,7 @@ Copy-Item "$bk\smoke\smoke-laptop-acer.md" C:\AI\shared\jobs\queue\smoke-laptop-
 #   START <id> on acer (key <id>__a1, ...)
 #   GATE PASS <id>: ... loops=5 (done.json) -> ready-for-qa
 #   DELIVERY <id>__a1: done.json <- remote <n> B VERIFIED timeout=... attempt=1   (no DELIVERY-INCOMPLETE / SCP-ERR for it)
+# (replace <id> with the new job id printed by the ROUTE line)
 Select-String -Path C:\AI\device-router\dispatcher.log -Pattern 'smoke-laptop-acer|DELIVERY <id>__a1|DELIVERY-INCOMPLETE <id>__a1' | Select-Object -Last 20
 # laptop side (read-only ssh): worker.log START line shows profile=hermes-slave and the job ran on Acer
 ssh acer "powershell -NoProfile -Command \"Select-String -Path C:\AI\device-router\worker.log -Pattern 'START <id>__a1' | Select-Object -Last 1\""
@@ -532,7 +540,7 @@ Copy-Item "$bk\worker.json"           C:\AI\device-router\worker.json -Force
 # tools dir (section 12.1b): restore if it existed before the merge, otherwise remove what the merge created
 if (Test-Path "$bk\tools-before\EXISTED") {
   New-Item -ItemType Directory -Force -Path C:\AI\device-router\tools | Out-Null
-  Copy-Item "$bk\tools-before\jobtypes.py", "$bk\tools-before\job-types.json" C:\AI\device-router\tools -Force -ErrorAction SilentlyContinue
+  Copy-Item "$bk\tools-before\*" C:\AI\device-router\tools -Exclude EXISTED -Force -ErrorAction SilentlyContinue
 } else {
   Remove-Item -Recurse -Force C:\AI\device-router\tools -ErrorAction SilentlyContinue
 }
@@ -558,6 +566,7 @@ laptop worker only when the pre-merge state is restored.
 
 ```powershell
 $pyw = "C:\Users\skyla\AppData\Local\Programs\Python\Python314\pythonw.exe"
+Remove-Item C:\AI\device-router\dispatcher.pid, C:\AI\device-router\worker.pid -ErrorAction SilentlyContinue
 Start-Process -FilePath $pyw -ArgumentList '"C:\AI\device-router\worker.py"' -WorkingDirectory C:\AI\device-router
 Start-Sleep -Seconds 5
 Start-Process -FilePath $pyw -ArgumentList '"C:\AI\device-router\dispatcher.py"' -WorkingDirectory C:\AI\device-router
@@ -686,7 +695,7 @@ if ($LASTEXITCODE -ne 0) { throw 'live jobtypes self-test failed' }
 Write-Output "TOOLS INSTALLED $toolsDir jobtypes=$wantT job-types=$wantJ"
 # stage the same two files on the laptops for 12.3.2b
 foreach ($m in 'scar','acer') {
-  ssh $m "powershell -NoProfile -Command New-Item -ItemType Directory -Force -Path C:\AI\device-router\tools-src-merge | Out-Null"
+  ssh $m "powershell -NoProfile -Command New-Item -ItemType Directory -Force -Path C:\AI\device-router\tools-src-merge"
   scp C:/AI/device-router/tools-src-merge/jobtypes.py "${m}:C:/AI/device-router/tools-src-merge/jobtypes.py"
   scp C:/AI/device-router/tools-src-merge/job-types.json "${m}:C:/AI/device-router/tools-src-merge/job-types.json"
 }

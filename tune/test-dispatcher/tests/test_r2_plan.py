@@ -215,6 +215,8 @@ def test_config_reconciliation_c2_is_backed_up_verified_and_reversible():
     assert '$reconciledCfgHash = (Get-FileHash C:\\AI\\device-router\\config.json -Algorithm SHA256).Hash.ToLower()' in s6
     assert "CONFIG-RECONCILED sha256_before=" in s6 and "CONFIG SNAPSHOT" in s6
     assert "overflow_order {'hard': ['scar'], 'easy': ['acer', 'scar']}" in s6
+    assert 'Set-Content -Path "$bk\\reconcile-config.py"' in s6
+    assert 'python "$bk\\reconcile-config.py" $bk' in s6
     # rollback restores the backed-up config
     rb = _sec9(mp)
     assert 'Copy-Item "$bk\\config.json"' in rb and "restore mismatch: $n" in rb
@@ -330,6 +332,7 @@ def test_no_hardcoded_job_count_in_expected_checks():
     s7 = _sec7(mp)
     assert "assert n==int(sys.argv[1]), (n, sys.argv[1])" in s7
     assert "legacy==int(sys.argv[1])" in s7
+    assert "pid files missing after start" in s7
     assert "STATE OK jobs" in s7
     assert "PAUSED disappeared before the smoke" in s7
     assert "dispatcher started pid=$dp dispatcher_sha=$dh config_sha=$ch" in s7
