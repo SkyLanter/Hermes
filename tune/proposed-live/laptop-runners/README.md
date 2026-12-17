@@ -44,8 +44,13 @@ On Scar and Acer (via SSH, read-only copy):
 ssh scar "Copy-Item C:/AI/device-router/worker.py C:/AI/device-router/worker.py.bak"
 ssh acer "Copy-Item C:/AI/device-router/worker.py C:/AI/device-router/worker.py.bak"
 ```
-`install-laptop-runner-task.ps1` backs up any existing `DeviceRouterWorker` task XML to
+- `install-laptop-runner-task.ps1` backs up any existing `DeviceRouterWorker` task XML to
 `C:\AI\device-router\task-backup\DeviceRouterWorker.<stamp>.xml` before changing anything.
+  The three .ps1 files were syntax-checked on the NUC with `[scriptblock]::Create` (all `SYNTAX_OK`), and the
+  task object built with the same New-ScheduledTask* calls without registering it showed: 2 triggers
+  (at-logon + once) both repeating `PT5M` indefinitely (`Duration=''`), `MultipleInstances=IgnoreNew`,
+  `RestartCount=3` / `RestartInterval=PT1M`, execution limit `PT0S` (unlimited), `Hidden=True`,
+  `LogonType=Interactive`, `RunLevel=Limited`. The install itself was not run (merge-time only).
 
 ### 1. Install the runner task on both laptops (one at a time)
 

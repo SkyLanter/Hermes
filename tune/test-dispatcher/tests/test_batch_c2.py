@@ -51,6 +51,8 @@ def test_legacy_pick_fallback_shape():
     fake = types.SimpleNamespace()
 
     class FakeD:
+        reports: dict
+
         def pick(self, c, j):
             for name, rep in self.reports.items():
                 if rep.get("worker_alive") and rep.get("ram", 100) < 80:
