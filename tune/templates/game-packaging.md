@@ -1,0 +1,66 @@
+## 1. Header
+title: <game name - portal packaging>
+difficulty: hard
+review: yes
+notify: no
+kind: game-packaging
+game: <game-slug>
+
+## 2. Goal
+Package finished <game-name> from build/<slug>/ into a portal-ready upload kit in upload/.
+<1-2 lines: target portals and their requirements, no gameplay changes unless listed>.
+
+## 3. Inputs
+- Brief: <job-root>/brief.md
+- Finished build: <path to build dir with index.html>
+- Store copy: <path to store.md or descriptions>
+- Rules: C:\hermes\home\jobs\games\GAME-QUALITY-LESSONS.md (read first, obey R1-R9)
+
+## 4. Required skills
+- `job-runbook` - start and end every dispatched job
+- `portal-ads-and-upload-kit` - portal ads adapter and upload kit
+- `game-self-review` - headless harness and vision QA
+- `self-check-before-submit` - prove it before submitting
+
+## 5. Acceptance tests
+- Upload kit complete: upload/game.zip (index.html at zip root), upload/covers/ (icon 512x512, cover 1280x720, 1:1 and 16:9), upload/gameplay.mp4 (gameplay video), upload/descriptions.md (short + long, 13+ tone, no banned claims), upload/checklist.md (submission checklist, one line per portal requirement).
+- Zip check: unpack upload/game.zip into a clean temp folder and run the harness on the unpacked copy.
+- Run the harness from the job root:
+  NODE=/c/hermes/home/tools/node-26.12.1-win32-x64/node.exe
+  "$NODE" C:/AI/shared/hermes-tuning/tools/game-selfreview/selfreview.js --build <build-dir> --out qa --config selfreview.config.json --seconds 20
+  Must print SELFREVIEW PASS: 5 viewports passed, 0 console errors, ad break ok, failed ad ok.
+- Vision: judge 5+ screenshots (one per viewport) with vision_analyze (DeepSeek V4.1 Flash 1214 only); record each with `node vision-merge.js --qa qa --add <png> --verdict pass|fail --issues "..."`; then `node done-qa.js --qa qa` exits 0.
+
+### Portal ads (Boss's rule)
+- One ads.js adapter owns every CrazyGames SDK v3 and Poki SDK call.
+- Ad breaks only at natural pauses (run end, level end), never mid-action.
+- Rewarded ads optional; the normal continue button always works without them.
+- Audio muted when the ad starts and during the ad; game pauses and resumes after.
+- If ads fail or the SDK is missing, the game keeps running with no stuck flag and no error.
+
+## 6. Self-check
+- Numbers ledger in progress.md: every count, size, score and time in result.md comes from a command or file; re-add all totals.
+- One fresh full re-read of result.md and done.json after the last change: no contradictions, math checks out.
+- Real playtest: run the harness on the unpacked zip and open the screenshots; check every upload file exists and opens.
+- At least 5 loops: test, honest score /10, fix the weakest point, commit; self-score >= 9 only when proven.
+
+## 7. done.json (job root)
+{
+  "schema": "hermes-done/1", "job_id": "<job-id>", "kind": "game-packaging", "status": "complete", "result_md": "result.md",
+  "self_score": 9.0, "loops": 5, "loop_scores": [6, 7, 8, 9, 9.0], "ledger_ok": true, "processes_stopped": true,
+  "build_dir": "build/<slug>", "upload_zip": "upload/game.zip",
+  "qa": {"selfreview_json": "qa/selfreview.json", "viewports_passed": 5, "console_errors": 0,
+         "ad_break_ok": true, "ad_fail_ok": true, "vision_checked": 5, "vision_fail": 0},
+  "files": ["upload/game.zip", "upload/descriptions.md", "upload/checklist.md", "qa/selfreview.json"],
+  "commits": ["<hash> <message>"], "open_items": []
+}
+
+## 8. Output locations
+- Job root: result.md, done.json, progress.md, build/<slug>/, upload/, qa/ (deliver in the job root, not only work/).
+- result.md ends with the loop table, then exactly:
+  Self-score: X/10
+  Completed N loops
+
+## 9. Stop conditions
+- Stop and report status "blocked" instead of guessing: missing input, Boss login/payment/portal upload needed, provider limits or tool outage.
+- Never Nebius or uncensored models; no portal uploads, no Slack posts, no secrets; stop your own servers/browsers/node (processes_stopped: true).

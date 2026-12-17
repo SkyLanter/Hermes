@@ -1,0 +1,38 @@
+# Job brief templates (Batch A3)
+
+Short brief templates for the dispatcher. Copy the template for the job kind to `brief.md`,
+replace every `<placeholder>`, keep the 9 sections in order. Headers must stay in the first
+12 lines because the dispatcher's `parse_headers()` reads only the first 12 lines.
+
+| template | kind | use for | one line |
+|---|---|---|---|
+| game-design.md | game-design | design doc only, no build | writes `build/<slug>/design.md` with numbers, R1-R9 answers and the portal-ads spec |
+| game-build.md | game-build | new HTML5 game from scratch | build, harness QA, upload kit, done.json with build_dir and upload_zip |
+| game-polish.md | game-polish | fix or polish an existing game | defect list fixed, R1-R9 + harness + vision, build_dir and qa only |
+| game-packaging.md | game-packaging | package a finished game for portals | game.zip, covers, gameplay video, descriptions, checklist, harness on the unpacked zip |
+| writing.md | writing | docs, copy, marketing text | deliverable file with scripted checks and sourced facts |
+| research.md | research | web/API research with citations | report where every claim has a live-checked source and date |
+| coding.md | coding | scoped code change in a repo | TDD, scoped diff, tests re-run after the last edit |
+| review.md | review | audit an artifact or diff | findings with file:line + evidence, PASS/FAIL verdict per criterion |
+
+Example: `examples/game-build-example.md` is a filled `game-build` brief for the dummy game
+`test-dummy`.
+
+## How to fill a template
+
+1. Copy the template to `<job-root>/brief.md`; keep the `## 1. Header` block first.
+2. Set the header values: `title`, `difficulty` (hard|easy), `review` (yes|no), `notify` (yes|no),
+   `kind` (one of the 8 contract kinds), `game` (game kinds only, lowercase slug).
+3. Replace every `<...>` placeholder in sections 2-9. Do not add or reorder the 9 sections;
+   game templates keep the `### Portal ads` block and (build/packaging) the `### Upload kit` block.
+4. Section 4 lists real Hermes skill names (backticked, exact `name:` from the skill's SKILL.md).
+5. Absolute paths in a brief must exist on this host; job-root outputs stay relative (`build/<slug>/`).
+6. Run the linter before sending:
+
+    python C:/AI/shared/hermes-tuning/repo/tune/tools/template-lint.py
+    # deployed copy: python C:/AI/shared/hermes-tuning/tools/template-lint.py
+
+It checks header lines (first 12 lines), the 9 sections in order, a valid kind, the done.json block,
+that every referenced path and skill name exists, required keywords per kind, and the 70-line limit.
+Exit 0 = all templates OK, exit 1 = list of problems. `--dir <folder>` lints another folder
+(for example a broken copy in `%TEMP%`).
