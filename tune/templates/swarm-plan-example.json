@@ -1,0 +1,50 @@
+{
+  "schema": "hermes-swarm/1",
+  "parent_id": "20261217-090000-fix-4-defects",
+  "subjobs": [
+    {
+      "id": "fix-scroll",
+      "title": "Fix D1 demo scroll jitter",
+      "difficulty": "hard",
+      "kind": "coding",
+      "brief": "Fix defect D1 (demo scroll jitter) in src/game.js only. Read brief.md first. Acceptance: the loop plays start -> run -> game over with no jitter; write result.md and done.json in the child job root.",
+      "outputs": ["src/game.js"],
+      "depends_on": []
+    },
+    {
+      "id": "fix-pause",
+      "title": "Add D2 pause icon",
+      "difficulty": "easy",
+      "kind": "coding",
+      "brief": "Fix defect D2 (missing pause icon) in src/ui.js only. Acceptance: the icon toggles pause and resumes; 13+ tone; write result.md and done.json in the child job root.",
+      "outputs": ["src/ui.js"],
+      "depends_on": []
+    },
+    {
+      "id": "fix-best",
+      "title": "Fix D3 best-score key",
+      "difficulty": "easy",
+      "kind": "coding",
+      "brief": "Fix defect D3 (wrong best-score key) in src/storage.js only. Acceptance: the best score survives a reload; write result.md and done.json in the child job root.",
+      "outputs": ["src/storage.js"],
+      "depends_on": []
+    },
+    {
+      "id": "fix-docs",
+      "title": "Fix D4 controls text",
+      "difficulty": "easy",
+      "kind": "writing",
+      "brief": "Fix defect D4 (controls text) in README.md only. Acceptance: the README controls match the real keys; write result.md and done.json in the child job root.",
+      "outputs": ["README.md"],
+      "depends_on": []
+    }
+  ],
+  "reassemble": {
+    "brief": "Merge the 4 sub-job diffs as-is (no shared files), run every check, then run the parent 5-loop self-check and write result.md + done.json.",
+    "checks": [
+      "run the test suite listed in the parent brief and require exit 0",
+      "all 4 defects D1-D4 show a diff in their own file only",
+      "one fresh full re-read of result.md: numbers ledger and totals match"
+    ]
+  }
+}

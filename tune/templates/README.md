@@ -33,6 +33,7 @@ Example: `examples/game-build-example.md` is a filled `game-build` brief for the
     # deployed copy: python C:/AI/shared/hermes-tuning/tools/template-lint.py
 
 It checks header lines (first 12 lines), the 9 sections in order, a valid kind, the done.json block,
-that every referenced path and skill name exists, required keywords per kind, and the 70-line limit.
+that every referenced path and skill name exists, required keywords per kind, the 78-line limit (70 contract lines + 6-line Swarm by default
+section), and the trailing `## Swarm by default` heading with its rule sentence.
 Exit 0 = all templates OK, exit 1 = list of problems. `--dir <folder>` lints another folder
 (for example a broken copy in `%TEMP%`).

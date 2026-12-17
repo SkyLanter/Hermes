@@ -2,9 +2,9 @@
 """Lint job brief templates against BATCH-A-CONTRACT.md rules.
 
 Checks every template in tune/templates (README.md excluded, examples/*.md included):
-- 8 expected templates exist, 70-line limit
+- 8 expected templates exist, 78-line limit (70 contract lines + up to 8-line Swarm by default section)
 - header lines (title, difficulty, review, notify, kind, game) inside the first 12 lines
-- the 9 sections in order, exactly 9 level-2 headings
+- the 9 numbered sections in order, plus the trailing '## Swarm by default' heading with the swarm rule
 - valid kind for the file name, game header only on game kinds
 - every skill bullet in section 4 names a real skill in the profile skills dir
 - every absolute path referenced exists on disk (placeholders <...> are skipped)
@@ -45,7 +45,10 @@ SECTIONS = [
     (8, "Output locations"),
     (9, "Stop conditions"),
 ]
-MAX_LINES = 70
+MAX_LINES = 78  # 70 contract lines + appended "## Swarm by default" section (B7c)
+SWARM_HEADING = "## Swarm by default"
+SWARM_RULE = ("If this job has 2+ independent parts, write swarm.json per the swarm-planner skill "
+              "before working; otherwise work as one job.")
 HEADER_RE = re.compile(r"^\s*(difficulty|review|notify|title|stage|kind|game)\s*:\s*(.+?)\s*$", re.I)
 H2_RE = re.compile(r"^##\s+(\d+)\.\s+(.+?)\s*$")
 WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s`\"'|<>*?]*")
@@ -217,6 +220,13 @@ def lint_file(path: Path, expected_kind_for_file, skill_names):
         fn, ft = found[i]
         if fn != num or not ft.lower().startswith(title.lower()):
             problems.append(f"section {i + 1} must be '## {num}. {title}', found '## {fn}. {ft}'")
+
+    # appended Swarm by default section: last level-2 heading, exact rule sentence
+    raw_h2 = [ln.strip() for ln in lines if ln.startswith("## ")]
+    if len(raw_h2) != len(SECTIONS) + 1 or raw_h2[-1] != SWARM_HEADING:
+        problems.append(f"last level-2 heading must be '{SWARM_HEADING}' after the {len(SECTIONS)} numbered sections, found {raw_h2[-1:] if raw_h2 else []}")
+    if SWARM_RULE not in text:
+        problems.append(f"Swarm by default section missing rule sentence: {SWARM_RULE}")
 
     # header lines, same regex and 12-line window as dispatcher.parse_headers
     header = {}

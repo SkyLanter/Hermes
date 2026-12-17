@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Lint a Hermes swarm plan (swarm.json, schema hermes-swarm/1) written by the swarm-planner skill.
+
+Validates:
+- valid JSON object, schema == "hermes-swarm/1", parent_id present
+- subjobs is a list with at least 2 entries (otherwise run as one job)
+- every subjob has id (unique), title, difficulty easy|hard, kind, brief (text or file), outputs
+  (non-empty list of relative paths or branch names), depends_on (optional, known ids, no self)
+- optional "unreal" is a boolean when present (Unreal routing rule label)
+- outputs do not overlap: no two sub-jobs own the same path or a folder that contains another's path
+- depends_on has no cycles
+- reassemble is present with a brief and a non-empty checks list
+
+Usage: python swarm-plan-lint.py [path\\to\\swarm.json]   (default: swarm.json)
+Exit 0 when clean (prints SWARM-PLAN-LINT PASS), 1 with FAIL lines otherwise.
+"""
+import argparse
+import json
+import posixpath
+import sys
+from pathlib import Path
+
+SCHEMA = "hermes-swarm/1"
+DIFFICULTIES = ("easy", "hard")
+ID_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+
+
+def is_text(v) -> bool:
+    return isinstance(v, str) and bool(v.strip())
+
+
+def brief_ok(v) -> bool:
+    """brief may be plain text, or {"file": "..."} / {"text": "..."}."""
+    if is_text(v):
+        return True
+    if isinstance(v, dict):
+        return any(is_text(v.get(k)) for k in ("text", "file"))
+    return False
+
+
+def norm_output(raw: str):
+    """Normalize an output path for overlap comparison (Windows-safe, case-insensitive)."""
+    s = raw.strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    if not s:
+        return ""
+    s = posixpath.normpath(s)
+    if s in (".", ""):
+        return ""
+    return s.rstrip("/").lower()
+
+
+def outputs_overlap(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    return a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def lint_plan(data):
+    """Return (errors, stats). errors is a list of human-readable strings."""
+    errs = []
+    stats = {"subjobs": 0, "outputs": 0, "checks": 0}
+    if not isinstance(data, dict):
+        return ["plan root must be a JSON object"], stats
+
+    if data.get("schema") != SCHEMA:
+        errs.append(f"schema must be {SCHEMA!r}, got {data.get('schema')!r}")
+    if not is_text(data.get("parent_id")):
+        errs.append("parent_id must be a non-empty string")
+
+    subjobs = data.get("subjobs")
+    if not isinstance(subjobs, list):
+        errs.append("subjobs must be a list")
+        subjobs = []
+    elif len(subjobs) < 2:
+        errs.append(f"subjobs must have at least 2 entries (found {len(subjobs)}); a job that cannot be split runs as one job")
+    stats["subjobs"] = len(subjobs)
+
+    ids = []          # ordered unique ids
+    ids_lower = set()
+    owners = []       # (subjob_label, raw_output, norm_output)
+    deps = {}         # id -> list of dependency ids
+
+    for i, sj in enumerate(subjobs):
+        where = f"subjobs[{i}]"
+        if not isinstance(sj, dict):
+            errs.append(f"{where}: must be an object")
+            continue
+        sid = sj.get("id")
+        label = where
+        if not is_text(sid):
+            errs.append(f"{where}: id must be a non-empty string")
+            sid = None
+        else:
+            label = f"subjob {sid!r}"
+            if any(c not in ID_CHARS for c in sid):
+                errs.append(f"{label}: id may only use letters, digits, '.', '_' and '-'")
+            if sid.lower() in ids_lower:
+                errs.append(f"{label}: duplicate id (ids must be unique, case-insensitive)")
+            else:
+                ids.append(sid)
+                ids_lower.add(sid.lower())
+
+        if not is_text(sj.get("title")):
+            errs.append(f"{label}: title must be a non-empty string")
+
+        diff = sj.get("difficulty")
+        if diff not in DIFFICULTIES:
+            errs.append(f"{label}: difficulty must be one of {list(DIFFICULTIES)}, got {diff!r}")
+
+        if not is_text(sj.get("kind")):
+            errs.append(f"{label}: kind must be a non-empty string")
+
+        if not brief_ok(sj.get("brief")):
+            errs.append(f"{label}: brief must be non-empty text or {{\"file\": ...}} / {{\"text\": ...}}")
+
+        if "unreal" in sj and not isinstance(sj["unreal"], bool):
+            errs.append(f"{label}: unreal must be true or false when present, got {sj['unreal']!r}")
+
+        outs = sj.get("outputs")
+        if not isinstance(outs, list) or not outs:
+            errs.append(f"{label}: outputs must be a non-empty list (relative paths or a branch name)")
+        else:
+            seen_here = set()
+            for raw in outs:
+                if not is_text(raw):
+                    errs.append(f"{label}: outputs entries must be non-empty strings, got {raw!r}")
+                    continue
+                s_raw = raw.strip().replace("\\", "/")
+                if s_raw.startswith("/") or (len(s_raw) >= 2 and s_raw[1] == ":" and s_raw[0].isalpha()):
+                    errs.append(f"{label}: output {raw!r} must be a relative path or branch name, not an absolute path")
+                    continue
+                n = norm_output(raw)
+                if not n:
+                    errs.append(f"{label}: output {raw!r} is not a usable path")
+                    continue
+                if ".." in n.split("/"):
+                    errs.append(f"{label}: output {raw!r} must stay inside the job folder (no '..')")
+                    continue
+                if n in seen_here:
+                    errs.append(f"{label}: duplicate output {raw!r}")
+                    continue
+                seen_here.add(n)
+                owners.append((label, raw, n))
+                stats["outputs"] += 1
+
+        d = sj.get("depends_on", [])
+        if d is None:
+            d = []
+        if not isinstance(d, list):
+            errs.append(f"{label}: depends_on must be a list of sub-job ids")
+            d = []
+        clean_d = []
+        for dep in d:
+            if not is_text(dep):
+                errs.append(f"{label}: depends_on entries must be non-empty strings, got {dep!r}")
+                continue
+            if sid is not None and dep == sid:
+                errs.append(f"{label}: depends_on cannot reference itself")
+            if dep in clean_d:
+                errs.append(f"{label}: depends_on lists {dep!r} twice")
+                continue
+            clean_d.append(dep)
+        if sid is not None:
+            deps[sid] = clean_d
+
+    # unknown dependency ids
+    known = set(ids)
+    for sid, dl in deps.items():
+        for dep in dl:
+            if dep not in known:
+                errs.append(f"subjob {sid!r}: depends_on references unknown id {dep!r}")
+
+    # overlapping outputs (same path, or folder/file nesting across different sub-jobs)
+    for i in range(len(owners)):
+        la, ra, na = owners[i]
+        for j in range(i + 1, len(owners)):
+            lb, rb, nb = owners[j]
+            if la == lb:
+                continue
+            if outputs_overlap(na, nb):
+                errs.append(f"outputs overlap: {ra!r} ({la}) overlaps {rb!r} ({lb}); every output needs one owner")
+
+    # dependency cycles (DFS on known ids)
+    color = {}
+    cycle_reported = set()
+
+    def dfs(node, stack):
+        color[node] = 1
+        stack.append(node)
+        for nxt in deps.get(node, []):
+            if nxt not in known:
+                continue
+            if color.get(nxt, 0) == 1:
+                cyc = stack[stack.index(nxt):] + [nxt]
+                key = tuple(sorted(cyc))
+                if key not in cycle_reported:
+                    cycle_reported.add(key)
+                    errs.append("dependency cycle: " + " -> ".join(cyc))
+            elif color.get(nxt, 0) == 0:
+                dfs(nxt, stack)
+        stack.pop()
+        color[node] = 2
+
+    for sid in ids:
+        if color.get(sid, 0) == 0:
+            dfs(sid, [])
+
+    # reassemble
+    ra = data.get("reassemble")
+    if not isinstance(ra, dict):
+        errs.append("reassemble is required: object with brief and checks")
+    else:
+        if not brief_ok(ra.get("brief")):
+            errs.append("reassemble.brief must be non-empty text or {\"file\": ...} / {\"text\": ...}")
+        checks = ra.get("checks")
+        if not isinstance(checks, list) or not checks:
+            errs.append("reassemble.checks must be a non-empty list of check commands")
+        else:
+            for c in checks:
+                if not is_text(c):
+                    errs.append(f"reassemble.checks entries must be non-empty strings, got {c!r}")
+            stats["checks"] = len(checks)
+
+    return errs, stats
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Lint a Hermes swarm.json plan (schema hermes-swarm/1)")
+    ap.add_argument("path", nargs="?", default="swarm.json", help="swarm.json to lint (default: swarm.json)")
+    args = ap.parse_args(argv)
+    p = Path(args.path)
+    if not p.is_file():
+        print(f"FAIL file not found: {p}")
+        print(f"SWARM-PLAN-LINT FAILED: {p} (1 problem)")
+        return 1
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except ValueError as e:
+        print(f"FAIL not valid JSON: {e}")
+        print(f"SWARM-PLAN-LINT FAILED: {p} (1 problem)")
+        return 1
+    errs, stats = lint_plan(data)
+    if errs:
+        for e in errs:
+            print(f"FAIL {e}")
+        print(f"SWARM-PLAN-LINT FAILED: {p} ({len(errs)} problem{'s' if len(errs) != 1 else ''})")
+        return 1
+    print(f"OK {p}: schema {SCHEMA}, subjobs={stats['subjobs']}, outputs={stats['outputs']}, checks={stats['checks']}")
+    print(f"SWARM-PLAN-LINT PASS: {p}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
