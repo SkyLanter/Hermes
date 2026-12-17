@@ -59,3 +59,33 @@ self-check-before-submit +1,054. Sum 7,265 = i - f, so the skill cost is linear.
   batchA-4 -> review, everything else coding).
 - Nothing here changes the live worker; the hook is in `tune\test-dispatcher\worker.py`
   only ([B4] `_b4_tooltrim_args`).
+
+## R1-B B1 fix (rework round 1, after Opus review)
+
+The E-4 trim above dropped the `vision` toolset from every type and `browser` from the game
+kinds, so game jobs lost `vision_analyze` (the A2 game-self-review gate needs
+`vision_checked >= 5`) and the built-in browser tools. Fix in `tune\config-b\job-types.json`
+(deployed to `b\config\job-types.json` by `tools\deploy-test-B.ps1 -Part config`):
+
+| type | effective `-t` list after R1-B B1 |
+|---|---|
+| game-build | file,terminal,code_execution,skills,todo,vision,browser,mcp-playwright |
+| game-polish | file,terminal,code_execution,skills,todo,vision,browser,mcp-playwright |
+| game-packaging | file,terminal,code_execution,skills,todo,vision,browser,mcp-playwright |
+| review | file,terminal,skills,todo,vision,no_mcp |
+| research | file,web,skills,todo,terminal,no_mcp |
+| game-design / coding / writing / default | unchanged |
+
+- `vision` (vision_analyze with DeepSeek V4.1 Flash 1214) and `browser` are restored on all
+  three game kinds; game kinds also keep `mcp-playwright` and `code_execution`; `review` gets
+  `vision` to judge screenshots.
+- `tools-b\jobtypes.py` now exposes `GATE_TOOLSETS = ("file", "terminal")`,
+  `gate_toolsets()` and `missing_gate_toolsets(job_type)`: every job kind must keep the tools
+  the done.json gate depends on (write result.md/done.json/qa files; run the verify commands).
+  `research` gains `terminal` for that reason.
+- `python tune\tools-b\jobtypes.py --toolsets` prints the effective list per kind plus
+  `gate_gaps=[]`.
+- Test: `python tune\tools-b\tests\test_jobtypes.py` -> 40 tests OK, `TestB1ToolCoverage`
+  prints the effective toolsets for game-build, game-polish, writing and coding and asserts
+  vision + browser + file/terminal (+ code_execution, mcp-playwright) on game kinds and
+  file + terminal on every kind.

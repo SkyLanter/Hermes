@@ -143,6 +143,44 @@ class TestClassify(unittest.TestCase):
                 self.assertEqual(seen[key], "coding", key)
 
 
+class TestB1ToolCoverage(unittest.TestCase):
+    """[R1-B B1] effective toolset per job kind: game kinds keep vision + browser + file/terminal,
+    and every kind keeps the toolsets the done.json gate depends on (file + terminal)."""
+
+    def test_gate_toolsets_every_kind(self):
+        for t in jobtypes.load_types()["types"]:
+            with self.subTest(type=t):
+                self.assertEqual(jobtypes.gate_toolsets(), ("file", "terminal"))
+                self.assertEqual(jobtypes.missing_gate_toolsets(t), [], f"{t} lacks gate toolsets")
+                for need in ("file", "terminal"):
+                    self.assertIn(need, jobtypes.toolsets_for(t), f"{t} lacks {need}")
+
+    def test_game_kinds_keep_vision_browser_playwright(self):
+        for t in jobtypes.GAME_KINDS:
+            with self.subTest(type=t):
+                ts = jobtypes.toolsets_for(t)
+                for need in ("vision", "browser", "mcp-playwright", "file", "terminal",
+                             "code_execution"):
+                    self.assertIn(need, ts, f"{t} missing {need}")
+        self.assertIn("vision", jobtypes.toolsets_for("review"))
+
+    def test_effective_toolset_listing(self):
+        lines = []
+        for t in ("game-build", "game-polish", "writing", "coding"):
+            args = jobtypes.build_args(t)
+            self.assertEqual(args[0], "-t")
+            effective = args[1].split(",")
+            lines.append(f"{t}: {args[1]}")
+            self.assertIn("file", effective, t)
+            self.assertIn("terminal", effective, t)
+            if t in jobtypes.GAME_KINDS:
+                for need in ("vision", "browser", "mcp-playwright", "file", "terminal"):
+                    self.assertIn(need, effective, f"{t} effective list missing {need}")
+            else:
+                self.assertNotIn("browser", effective, t)
+        print("  B1 effective toolsets:\n    " + "\n    ".join(lines))
+
+
 class TestBuildArgs(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

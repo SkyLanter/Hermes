@@ -1,7 +1,7 @@
 {
   "schema": "hermes-job-types/1",
-  "updated": "2026-12-16",
-  "notes": "E-4 trimmed tools + E-5 call budgets per job type. toolsets = Hermes toolset names; mcp = MCP server names (build_args turns them into mcp-<name>; empty mcp -> no_mcp sentinel so no MCP server schema loads). max_turns == call_budget (hard 400, easy 150). run_budget_s is the wall-clock budget for --run-budget (hermes chat -q form) and the proposed agent.run_budget_seconds. Preloaded skills cost ~1.0-2.0k input tokens each on every call (measured), so each type preloads only the skills it must have; the rest stay installed for skill_view.",
+  "updated": "2026-12-17",
+  "notes": "E-4 trimmed tools + E-5 call budgets per job type. toolsets = Hermes toolset names; mcp = MCP server names (build_args turns them into mcp-<name>; empty mcp -> no_mcp sentinel so no MCP server schema loads). max_turns == call_budget (hard 400, easy 150). run_budget_s is the wall-clock budget for --run-budget (hermes chat -q form) and the proposed agent.run_budget_seconds. Preloaded skills cost ~1.0-2.0k input tokens each on every call (measured), so each type preloads only the skills it must have; the rest stay installed for skill_view. R1-B B1: every type keeps file + terminal (the done.json gate deps) and the three game kinds + review carry vision (vision_analyze) and browser; game kinds also keep mcp-playwright and code_execution.",
   "types": {
     "game-design": {
       "toolsets": [
@@ -28,7 +28,9 @@
         "terminal",
         "code_execution",
         "skills",
-        "todo"
+        "todo",
+        "vision",
+        "browser"
       ],
       "skills": [
         "job-runbook",
@@ -44,7 +46,7 @@
       "run_budget_s": 14400,
       "difficulty": "hard",
       "reasoning": "max",
-      "why": "build + harness QA needs playwright MCP; no computer_use/cronjob/delegation/github; self-check-before-submit not preloaded (job-runbook + game-self-review cover it; -s costs ~1k tokens per skill per call)"
+      "why": "build + harness QA needs playwright MCP + browser + vision (screenshot checks with DeepSeek V4.1 Flash 1214) + file/terminal for done.json, qa files and upload kit; no computer_use/cronjob/delegation/github; self-check-before-submit not preloaded (job-runbook + game-self-review cover it; -s costs ~1k tokens per skill per call)"
     },
     "game-polish": {
       "toolsets": [
@@ -52,7 +54,9 @@
         "terminal",
         "code_execution",
         "skills",
-        "todo"
+        "todo",
+        "vision",
+        "browser"
       ],
       "skills": [
         "job-runbook",
@@ -68,7 +72,7 @@
       "run_budget_s": 14400,
       "difficulty": "hard",
       "reasoning": "max",
-      "why": "same surface as game-build: edit game, re-verify with playwright"
+      "why": "same surface as game-build: edit game, re-verify with playwright + browser + vision (screenshots), file/terminal for done.json and qa files"
     },
     "game-packaging": {
       "toolsets": [
@@ -76,7 +80,9 @@
         "terminal",
         "code_execution",
         "skills",
-        "todo"
+        "todo",
+        "vision",
+        "browser"
       ],
       "skills": [
         "job-runbook",
@@ -90,7 +96,7 @@
       "run_budget_s": 3600,
       "difficulty": "easy",
       "reasoning": "normal",
-      "why": "copy/zip/covers/upload kit + one short playwright smoke check; job-runbook + upload-kit skill; easy budget"
+      "why": "copy/zip/covers/upload kit + one short playwright smoke check; browser + vision kept for cover/screenshot checks; file/terminal for done.json and upload kit; easy budget"
     },
     "coding": {
       "toolsets": [
@@ -135,7 +141,8 @@
         "file",
         "web",
         "skills",
-        "todo"
+        "todo",
+        "terminal"
       ],
       "skills": [
         "job-runbook"
@@ -146,14 +153,15 @@
       "run_budget_s": 3600,
       "difficulty": "easy",
       "reasoning": "normal",
-      "why": "web search + extract + write cited notes; no browser automation, no terminal needed beyond file writes"
+      "why": "web search + extract + write cited notes; terminal kept because the done.json gate needs file + terminal tools in every kind (R1-B B1); no browser automation"
     },
     "review": {
       "toolsets": [
         "file",
         "terminal",
         "skills",
-        "todo"
+        "todo",
+        "vision"
       ],
       "skills": [
         "job-runbook",
@@ -165,7 +173,7 @@
       "run_budget_s": 3600,
       "difficulty": "easy",
       "reasoning": "max",
-      "why": "read-only inspection: file + terminal reads, findings report; no browser/computer_use/delegation"
+      "why": "read-only inspection: file + terminal reads, vision to judge screenshots, findings report; no browser/computer_use/delegation"
     },
     "default": {
       "toolsets": [

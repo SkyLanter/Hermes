@@ -16,6 +16,13 @@ Public API (stdlib only, no third-party packages):
     build_chat_args(job_type) -> list[str]   --max-turns / --run-budget flags (only valid on `hermes chat -q`)
     reasoning_for(job_type) -> str           "max" | "normal" (per-type reasoning effort, B5)
     reasoning_args(brief_text) -> list[str]  ["--reasoning", "max"] for max types, [] for normal
+    gate_toolsets() -> tuple[str, ...]       toolsets the done.json gate depends on (every type keeps them)
+    missing_gate_toolsets(job_type) -> list[str]  gate toolsets absent from this type's effective list
+
+[R1-B B1] GATE_TOOLSETS = ("file", "terminal") are present in EVERY job type, and the game kinds
+(game-build, game-polish, game-packaging) keep the vision toolset (vision_analyze) + browser +
+mcp-playwright + code_execution so screenshot checks, the harness QA gate (vision_checked >= 5),
+qa files, done.json and the upload kit all work. Review also carries vision to judge screenshots.
 
 Reasoning effort (B5, Boss approved 2026-12-17): MAX for hard jobs (game-build, game-polish,
 coding, review - includes Unreal C++ / Blender / debug-fix briefs via keyword rules) and NORMAL
@@ -275,6 +282,21 @@ def toolsets_for(job_type) -> list:
     return out
 
 
+# [R1-B B1] Done.json gate dependencies: the agent writes result.md/done.json/qa files with the
+# file toolset and runs its verification commands with terminal. Kept in every job kind.
+GATE_TOOLSETS = ("file", "terminal")
+GAME_KINDS = ("game-build", "game-polish", "game-packaging")
+
+
+def gate_toolsets() -> tuple:
+    return GATE_TOOLSETS
+
+
+def missing_gate_toolsets(job_type) -> list:
+    ts = toolsets_for(job_type)
+    return [g for g in GATE_TOOLSETS if g not in ts]
+
+
 def skills_for(job_type) -> list:
     return [str(s).strip() for s in (get_type(job_type).get("skills") or []) if str(s).strip()]
 
@@ -341,7 +363,12 @@ def reasoning_args(brief_text: str) -> list:
 
 if __name__ == "__main__":
     import sys
-    if len(sys.argv) > 1:  # classify a brief file
+    if len(sys.argv) > 1 and sys.argv[1] == "--toolsets":  # effective toolset per job kind (B1)
+        for name in load_types()["types"]:
+            args = build_args(name)
+            print(f"{name}: {args[1]} | {args[2] + ' ' + args[3] if len(args) > 3 else '-s -'}"
+                  f" | gate_gaps={missing_gate_toolsets(name)}")
+    elif len(sys.argv) > 1:  # classify a brief file
         print(classify(Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")))
     else:
         for name in load_types()["types"]:
