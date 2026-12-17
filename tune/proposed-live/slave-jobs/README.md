@@ -40,7 +40,8 @@ same tested change as the test worker (`tune\test-dispatcher\worker.py`):
 
 1. `job_profile` is read from `worker.json` and every job runs with `-p <job_profile>`.
 2. A missing, empty or `"default"` `job_profile` is refused before the brief is moved or anything is
-   launched (worker logs `START-FAIL`, state failed) - never a silent fallback to the default profile.
+   launched: the worker logs `CONFIG-FAIL`, refuses all new starts (briefs stay queued in the inbox)
+   and keeps reaping already running jobs - never a silent fallback to the default profile.
 3. `worker.py --print-cmd <brief.md> [--config worker.json]` dry-run prints the exact hermes argv
    (no folders created, no brief moved, nothing launched).
 4. Cheap report: `session_activity` reads only `sessions.last_activity_at` (one aggregate query per

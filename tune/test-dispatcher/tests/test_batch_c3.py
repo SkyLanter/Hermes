@@ -114,6 +114,42 @@ def test_print_cmd_dry_run_test_and_live_configs():
     assert "job_profile is required" in d3.get("error", "")
 
 
+def test_worker_loop_refuses_new_starts_without_profile_and_keeps_brief():
+    tmp = TMP / "looprefuse"
+    for d in ("inbox", "state", "writer"):
+        (tmp / d).mkdir(parents=True, exist_ok=True)
+    brief = tmp / "inbox" / "20261216-999997-c3-loop-refuse.md"
+    brief.write_text("difficulty: easy\nbrief\n", encoding="utf-8")
+    (tmp / "worker.json").write_text(json.dumps({"hermes_cmd": ["hermes.exe"], "hermes_home": str(tmp)}), encoding="utf-8")
+    old = (W.BASE, W.INBOX, W.STATE, W.WRITER, W.JOBS, W.SHARED, W.LOG, W.CFG, W.log, W.time.sleep)
+    logs = []
+
+    def fake_sleep(_s):
+        raise SystemExit(0)
+
+    try:
+        W.BASE, W.INBOX, W.STATE, W.WRITER = tmp, tmp / "inbox", tmp / "state", tmp / "writer"
+        W.JOBS, W.SHARED, W.LOG, W.CFG = tmp / "jobs", tmp / "shared", tmp / "worker.log", tmp / "worker.json"
+        W.log = lambda m: logs.append(str(m))
+        W.time.sleep = fake_sleep
+        try:
+            W.loop()
+        except SystemExit:
+            pass
+    finally:
+        (W.BASE, W.INBOX, W.STATE, W.WRITER, W.JOBS, W.SHARED, W.LOG, W.CFG, W.log, W.time.sleep) = old
+    assert any("CONFIG-FAIL" in m and "job_profile is required" in m for m in logs), logs[:5]
+    assert brief.exists(), "brief must stay queued when job_profile is missing"
+    assert not list((tmp / "state").glob("*.json")), "no job state may be created"
+
+
+def test_worker_config_docstring_and_loop_guard():
+    src = (DISP_DIR / "worker.py").read_text(encoding="utf-8")
+    assert 'cfg_ok and not (BASE / "WORKER-STOP")' in src
+    assert "CONFIG-FAIL" in src and "CONFIG-OK job_profile restored" in src
+    assert '"job_profile"' in src.split("PS:")[0] or "job_profile" in src[:1200]
+
+
 def test_start_job_refuses_empty_profile_before_moving_brief():
     tmp = TMP / "startjob"
     (tmp / "inbox").mkdir(parents=True, exist_ok=True)

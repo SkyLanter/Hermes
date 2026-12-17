@@ -3,7 +3,10 @@ r"""device-router worker (runs on NUC, Acer and Scar in the user's session).
 Picks briefs dropped into C:\AI\device-router\inbox\<jobkey>.md, runs each as a one-shot headless Hermes job
 (hermes -z) in C:\AI\shared\jobs-tune\jobs-local\<jobkey>\ and records state in C:\AI\device-router\state\<jobkey>.json.
 The NUC dispatcher reads "python worker.py --report" over SSH (or locally) and collects results.
-Config: C:\AI\device-router\worker.json  {"hermes_cmd": ["...hermes.exe"], "hermes_home": "C:\\hermes\\home"}
+Config: C:\AI\device-router\worker.json  {"hermes_cmd": ["...hermes.exe"], "hermes_home": "C:\\hermes\\home", "job_profile": "hermes-slave"}
+F3-3: every job runs in the profile named by "job_profile" (-p <profile>); a missing/empty/"default"
+job_profile is refused (CONFIG-FAIL log, no new starts, inbox briefs stay queued - never a fallback to the
+default profile = Retarded Hermes). Dry run: worker.py --print-cmd <brief.md> [--config worker.json].
 Stop: create C:\AI\device-router\WORKER-STOP (no new jobs start; running ones finish).
 
 Heartbeat / stall guard: a running job gets a heartbeat file (C:\AI\shared\jobs-tune\jobs-local\<key>\heartbeat)
@@ -707,8 +710,19 @@ def loop() -> None:
             init_heartbeat(f.stem, age_from_activity=True)
             log(f"ADOPT {f.stem} pid={s.get('pid')}")
     last_clean = 0.0
+    cfg_ok = None
     while True:
         cfg = load_json(CFG, {})
+        try:
+            resolve_job_profile(cfg)
+            if cfg_ok is False:
+                log("CONFIG-OK job_profile restored")
+            cfg_ok = True
+        except Exception as e:
+            # F3-3: refuse to run new jobs without a named profile; keep reaping running jobs, leave inbox queued
+            if cfg_ok is not False:
+                log(f"CONFIG-FAIL {e}; no new jobs will start until job_profile is set")
+            cfg_ok = False
         try:
             save_json(BASE / "heartbeat.json", {"at": time.time(), "pid": os.getpid(), "ram": ram_pct(), "running": len(RUNNING) + len(ADOPTED)})
         except Exception:
@@ -742,7 +756,7 @@ def loop() -> None:
                     title_job_sessions(key, load_json(CFG, {}).get("hermes_home", r"C:\hermes\home"), float(s.get("started") or time.time()))
                 except Exception:
                     pass
-        if not (BASE / "WORKER-STOP").exists() and cfg.get("hermes_cmd"):
+        if cfg_ok and not (BASE / "WORKER-STOP").exists() and cfg.get("hermes_cmd"):
             for b in sorted(INBOX.glob("*.md"), key=lambda f: f.stat().st_mtime):
                 try:
                     start_job(b.stem, b, cfg)

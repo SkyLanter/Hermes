@@ -1,6 +1,18 @@
 --- a/worker.py
 +++ b/worker.py
-@@ -110,7 +110,10 @@
+@@ -2,7 +2,10 @@
+ Picks briefs dropped into C:\AI\device-router\inbox\<jobkey>.md, runs each as a one-shot headless Hermes job
+ (hermes -z) in C:\AI\jobs-local\<jobkey>\ and records state in C:\AI\device-router\state\<jobkey>.json.
+ The NUC dispatcher reads "python worker.py --report" over SSH (or locally) and collects results.
+-Config: C:\AI\device-router\worker.json  {"hermes_cmd": ["...hermes.exe"], "hermes_home": "C:\\hermes\\home"}
++Config: C:\AI\device-router\worker.json  {"hermes_cmd": ["...hermes.exe"], "hermes_home": "C:\\hermes\\home", "job_profile": "hermes-slave"}
++F3-3: every job runs in the profile named by "job_profile" (-p <profile>); a missing/empty/"default"
++job_profile is refused (CONFIG-FAIL log, no new starts, inbox briefs stay queued - never a fallback to the
++default profile = Retarded Hermes). Dry run: worker.py --print-cmd <brief.md> [--config worker.json].
+ Stop: create C:\AI\device-router\WORKER-STOP (no new jobs start; running ones finish).
+ 
+ Heartbeat / stall guard: a running job gets a heartbeat file (C:\AI\jobs-local\<key>\heartbeat)
+@@ -110,7 +113,10 @@
  
  
  def session_activity(key: str, hermes_home: str) -> float:
@@ -12,7 +24,7 @@
      newest = 0.0
      hh = Path(hermes_home)
      dbs = [hh / "state.db"]
-@@ -119,24 +122,31 @@
+@@ -119,24 +125,31 @@
              dbs += sorted((hh / "profiles").glob("*/state.db"))
      except OSError:
          pass
@@ -56,7 +68,7 @@
              finally:
                  con.close()
          except Exception:
-@@ -245,27 +255,34 @@
+@@ -245,27 +258,34 @@
  def report() -> dict:
      jobs = {}
      hb = load_json(BASE / "heartbeat.json", {})
@@ -105,7 +117,7 @@
              try:
                  cw, lcw = child_write_state(f.stem, s.get("pid"))
              except Exception:
-@@ -588,7 +605,28 @@
+@@ -588,7 +608,28 @@
  ADOPTED: dict = {}  # jobs started by an earlier worker process that are still alive: key -> pid
  
  
@@ -134,7 +146,7 @@
      d = JOBS / key
      (d / "work").mkdir(parents=True, exist_ok=True)
      shutil.move(str(brief), str(d / "brief.md"))
-@@ -596,28 +634,67 @@
+@@ -596,28 +637,67 @@
      env["HERMES_HOME"] = cfg.get("hermes_home", r"C:\hermes\home")
      env["PYTHONIOENCODING"] = "utf-8"
      env["HERMES_DEVICE_ROUTER_JOB"] = key
@@ -209,7 +221,37 @@
  
  
  def loop() -> None:
-@@ -689,6 +766,8 @@
+@@ -629,9 +709,20 @@
+             init_heartbeat(f.stem, age_from_activity=True)
+             log(f"ADOPT {f.stem} pid={s.get('pid')}")
+     last_clean = 0.0
++    cfg_ok = None
+     while True:
+         cfg = load_json(CFG, {})
+         try:
++            resolve_job_profile(cfg)
++            if cfg_ok is False:
++                log("CONFIG-OK job_profile restored")
++            cfg_ok = True
++        except Exception as e:
++            # F3-3: refuse to run new jobs without a named profile; keep reaping running jobs, leave inbox queued
++            if cfg_ok is not False:
++                log(f"CONFIG-FAIL {e}; no new jobs will start until job_profile is set")
++            cfg_ok = False
++        try:
+             save_json(BASE / "heartbeat.json", {"at": time.time(), "pid": os.getpid(), "ram": ram_pct(), "running": len(RUNNING) + len(ADOPTED)})
+         except Exception:
+             pass
+@@ -664,7 +755,7 @@
+                     title_job_sessions(key, load_json(CFG, {}).get("hermes_home", r"C:\hermes\home"), float(s.get("started") or time.time()))
+                 except Exception:
+                     pass
+-        if not (BASE / "WORKER-STOP").exists() and cfg.get("hermes_cmd"):
++        if cfg_ok and not (BASE / "WORKER-STOP").exists() and cfg.get("hermes_cmd"):
+             for b in sorted(INBOX.glob("*.md"), key=lambda f: f.stat().st_mtime):
+                 try:
+                     start_job(b.stem, b, cfg)
+@@ -689,6 +780,8 @@
  if __name__ == "__main__":
      if "--report" in sys.argv:
          print(json.dumps(report()))
