@@ -1,0 +1,38 @@
+{
+ "score85.json": [
+  "self_score 8.5 < 9"
+ ],
+ "loops4.json": [
+  "loops 4 < 5"
+ ],
+ "console2.json": [
+  "qa console_errors 2 != 0"
+ ],
+ "missing_upload.json": [
+  "upload_zip 'upload/missing.zip' missing"
+ ],
+ "result_mismatch.json": [
+  "result.md self-score 9 != done.json self_score 9.5"
+ ],
+ "status_incomplete.json": [
+  "done.json status 'incomplete' != 'complete'"
+ ],
+ "ledger_false.json": [
+  "ledger_ok is not true"
+ ],
+ "schema_bad.json": [
+  "done.json schema 'hermes-done/2' != 'hermes-done/1'"
+ ],
+ "build_no_index.json": [
+  "build_dir 'qa' has no index.html"
+ ],
+ "vision_fail1.json": [
+  "qa vision_fail 1 != 0"
+ ],
+ "ad_break_false.json": [
+  "qa.ad_break_ok is not true"
+ ],
+ "game_design_missing.json": [
+  "game-design design doc missing (none of the files listed in done.json exists)"
+ ]
+}

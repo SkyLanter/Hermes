@@ -1,0 +1,38 @@
+{
+ "parse/v01_self_score.md": {
+  "score": 9.5,
+  "loops": 6
+ },
+ "parse/v02_final_bold.md": {
+  "score": 8.5,
+  "loops": 5
+ },
+ "parse/v03_honest_status_headings.md": {
+  "score": 9.0,
+  "loops": 5
+ },
+ "parse/v04_x_of_10_self_score.md": {
+  "score": 9.0,
+  "loops": 5
+ },
+ "parse/v05_score_tail.md": {
+  "score": 8.0,
+  "loops": 5
+ },
+ "parse/v06_loop_table_only.md": {
+  "score": 8.5,
+  "loops": 4
+ },
+ "parse/v07_bold_self_score.md": {
+  "score": 9.0,
+  "loops": 5
+ },
+ "parse/v08_n_loops_wording.md": {
+  "score": 9.5,
+  "loops": 5
+ },
+ "parse/v09_completed_loops_and_table.md": {
+  "score": 9.0,
+  "loops": 6
+ }
+}

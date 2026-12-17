@@ -1,0 +1,9 @@
+{
+ "kind": "game-design",
+ "files": [
+  "docs/design.md"
+ ],
+ "build_dir": null,
+ "upload_zip": null,
+ "qa": null
+}

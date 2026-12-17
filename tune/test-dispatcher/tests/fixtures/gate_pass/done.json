@@ -1,0 +1,33 @@
+{
+ "schema": "hermes-done/1",
+ "job_id": "20261216-120000-fixture-game-demo",
+ "kind": "game-build",
+ "status": "complete",
+ "result_md": "result.md",
+ "self_score": 9.5,
+ "loops": 5,
+ "loop_scores": [
+  6,
+  7,
+  8,
+  9,
+  9.5
+ ],
+ "ledger_ok": true,
+ "processes_stopped": true,
+ "build_dir": "build/demo-game",
+ "upload_zip": "upload/game.zip",
+ "qa": {
+  "selfreview_json": "qa/selfreview.json",
+  "viewports_passed": 5,
+  "console_errors": 0,
+  "ad_break_ok": true,
+  "ad_fail_ok": true,
+  "vision_checked": 5,
+  "vision_fail": 0
+ },
+ "commits": [
+  "abc1234 [FIXTURE] demo game build"
+ ],
+ "open_items": []
+}
