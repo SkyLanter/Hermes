@@ -68,6 +68,12 @@ at 08:14:24 and executed by the real `hermes` CLI in profile `hermes-tune`:
   gone with tasklist; the running TEST worker pid 18592 and dispatcher pid 9948 were never touched).
 
 [B7d2] sync: `git -C C:/AI/shared/hermes-tuning/repo show c929ceb:tune/proposed-live/worker-reconciled.py`
-holds a 5-line [B7d2] header (source repo-B7 tune-B7 `ae99cf5`, body sha256
-`7e812ad22e9a196a6077ed0822fa871801b182d121ee725e88e0f5c0a18d4456`) + the exact repo-B7
+holds a 5-line [B7d2] header (source repo-B7 tune-B7 `d7ecf40`, body sha256
+`d08d483ffe99adbcd3f74b5b0389580a3b2130d57f801827085afc6b4cd8cbbe`) + the exact repo-B7
 `tune\test-dispatcher\worker.py` body; `tail -n +6` of that file has that same sha256.
+
+[R2-B7y] sync: repo-B7 tune-B7 `ae99cf5` adds the [B7y] swarm planner handoff + shared child output
+collection to `worker.py`; `worker-reconciled.py` was rebuilt as the 5-line [B7d2] header (source
+repo-B7 tune-B7 `ae99cf5`, body sha256
+`7e812ad22e9a196a6077ed0822fa871801b182d121ee725e88e0f5c0a18d4456`) + that exact `worker.py` body
+(`tail -n +6` sha256 equals it); commit `da6d88b`.
