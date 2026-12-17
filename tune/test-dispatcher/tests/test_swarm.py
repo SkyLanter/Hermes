@@ -275,6 +275,50 @@ def test_swarm_survives_dispatcher_restart():
         env.close()
 
 
+def test_dispatcher_hook_swarm_tick_wiring():
+    """The dispatcher hook (D.swarm_tick, called from D.tick before collect) does the fan-out; calling it twice
+    does not duplicate children, and a queued job without a plan is untouched."""
+    env = Env("t_hook", devices=DEV1, difficulty_map={"hard": ["nuc"], "easy": ["nuc"]},
+              overflow_order={"hard": ["nuc"], "easy": ["nuc"]})
+    try:
+        pid = "20261217-091000-hook"
+        p = add_parent(env, pid, plan(pid, [sub("a", ["a.py"]), sub("b", ["b.py"])]))
+        single = add_parent(env, "20261217-091001-single", plan_obj=None)
+        env.d.swarm_tick(env.c)          # exactly what D.tick calls inside the try/except SWARM-ERR guard
+        assert p["state"] == "swarming" and single["state"] == "queued", (p["state"], single["state"])
+        kids = sorted(k for k in env.d.jobs if k.startswith(pid + "__s"))
+        assert kids == [pid + "__s1", pid + "__s2"], kids
+        env.d.swarm_tick(env.c)
+        assert sorted(k for k in env.d.jobs if k.startswith(pid + "__s")) == kids, "hook must be idempotent"
+        assert single["state"] == "queued" and not any(k.startswith(single["id"] + "__") for k in env.d.jobs)
+    finally:
+        env.close()
+
+
+def test_config_max_subjobs_and_min_split_overrides():
+    env = Env("t_cfg_max", devices=DEV1, difficulty_map={"hard": ["nuc"], "easy": ["nuc"]},
+              overflow_order={"hard": ["nuc"], "easy": ["nuc"]}, max_subjobs=2)
+    try:
+        pid = "20261217-091010-cfg-max"
+        p = add_parent(env, pid, plan(pid, [sub("a", ["a.py"]), sub("b", ["b.py"]), sub("c", ["c.py"])]))
+        S.tick(env.d, env.c, D)
+        assert p["state"] == "needs-retard" and "too many subjobs: 3 > max_subjobs 2" in p["reason"], p["reason"]
+    finally:
+        env.close()
+    env = Env("t_cfg_min", devices=DEV1, difficulty_map={"hard": ["nuc"], "easy": ["nuc"]},
+              overflow_order={"hard": ["nuc"], "easy": ["nuc"]}, swarm_min_split=3)
+    try:
+        pid = "20261217-091011-cfg-min"
+        p = add_parent(env, pid, plan(pid, [sub("a", ["a.py"]), sub("b", ["b.py"])]))
+        S.tick(env.d, env.c, D)
+        assert p["state"] == "queued" and "swarm_min_split 3" in (p.get("swarm_skipped") or ""), p.get("swarm_skipped")
+        assert not any(k.startswith(pid + "__") for k in env.d.jobs)
+        env.d.schedule(env.c)
+        assert env.launched == [(pid, "nuc")], env.launched
+    finally:
+        env.close()
+
+
 def test_config_defaults_present():
     c = json.loads(json.dumps(D.DEFAULT_CFG))
     assert c.get("swarm_enabled") is True, c.get("swarm_enabled")
