@@ -426,6 +426,12 @@ def test_reject_hard_or_unreal_on_acer_and_bad_fields():
         ("empty_checks", lambda pl: pl["reassemble"].__setitem__("checks", []), "reassemble.checks"),
         ("blank_check", lambda pl: pl["reassemble"].__setitem__("checks", ["  "]), "reassemble.checks"),
         ("case_dup", lambda pl: pl["subjobs"][1].__setitem__("id", "A"), "duplicate subjob id"),
+        ("typo_depend_on", lambda pl: (pl["subjobs"][1].pop("depends_on"),
+                                       pl["subjobs"][1].__setitem__("depend_on", ["a"])), "unknown key 'depend_on'"),
+        ("unknown_root_key", lambda pl: pl.__setitem__("notes", "x"), "unknown key 'notes'"),
+        ("unknown_re_key", lambda pl: pl["reassemble"].__setitem__("check", ["x"]), "unknown key 'check'"),
+        ("dup_dep", lambda pl: pl["subjobs"][1].__setitem__("depends_on", ["a", "a"]),
+         "depends_on lists 'a' twice"),
     ):
         env = Env("t_rej_re_" + name, devices=DEV3)
         try:

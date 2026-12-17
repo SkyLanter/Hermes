@@ -61,6 +61,14 @@ SCHEMA = "hermes-swarm/1"
 DONE_STATE = "ready-for-qa"
 FAIL_STATES = ("failed", "dropped", "needs-retard", "cancelled", "superseded")
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,40}$")
+# Strict key sets (same idea as B7c's swarm-plan-lint: catch typos like "depend_on" that would otherwise be
+# silently ignored and run a dependent sub-job too early). The B7a extras are optional and documented:
+#   root: "unreal" (whole plan is Unreal); subjob: device hints + unreal; reassemble: kind/difficulty/unreal/device hints.
+ROOT_KEYS = ("schema", "parent_id", "subjobs", "reassemble", "unreal")
+SUBJOB_KEYS = ("id", "title", "difficulty", "kind", "brief", "outputs", "depends_on", "unreal",
+               "device", "target", "machine", "target_device", "host")
+REASSEMBLE_KEYS = ("brief", "checks", "kind", "difficulty", "unreal",
+                   "device", "target", "machine", "target_device", "host")
 
 
 def _now():
@@ -168,6 +176,9 @@ def validate_plan(plan, parent_id, c, job_dir=None):
         errors.append(f'parent_id {plan.get("parent_id")!r} does not match parent job {parent_id!r}')
     cfg = c or {}
     max_sub = int(cfg.get("max_subjobs", 8))
+    for k in plan:
+        if k not in ROOT_KEYS:
+            errors.append(f"plan root: unknown key {k!r} (allowed: {', '.join(ROOT_KEYS)})")
     subs = plan.get("subjobs")
     if not isinstance(subs, list) or not subs:
         errors.append("subjobs must be a non-empty list")
@@ -184,6 +195,9 @@ def validate_plan(plan, parent_id, c, job_dir=None):
             continue
         sid = str(s.get("id") or "").strip()
         tag = sid or f"#{i}"
+        for k in s:
+            if k not in SUBJOB_KEYS:
+                errors.append(f"subjob {tag}: unknown key {k!r} (allowed: {', '.join(SUBJOB_KEYS)})")
         if not sid:
             errors.append(f"subjob #{i}: missing id")
         elif not ID_RE.match(sid):
@@ -236,7 +250,12 @@ def validate_plan(plan, parent_id, c, job_dir=None):
         elif any(not isinstance(x, str) or not x.strip() for x in deps_in):
             errors.append(f"subjob {tag}: depends_on must be a list of sub-job ids")
         else:
-            dep_list = [str(x).strip() for x in deps_in]
+            for x in deps_in:
+                x = str(x).strip()
+                if x in dep_list:
+                    errors.append(f"subjob {tag}: depends_on lists {x!r} twice")
+                else:
+                    dep_list.append(x)
         raw.append({"index": i, "id": sid, "title": title, "difficulty": diff, "kind": kind,
                     "brief_text": btext or "", "brief_ref": bref if isinstance(bref, str) else "",
                     "outputs": norm_outs,
@@ -286,6 +305,9 @@ def validate_plan(plan, parent_id, c, job_dir=None):
     if not isinstance(re_, dict):
         errors.append("reassemble must be an object with brief and checks")
     else:
+        for k in re_:
+            if k not in REASSEMBLE_KEYS:
+                errors.append(f"reassemble: unknown key {k!r} (allowed: {', '.join(REASSEMBLE_KEYS)})")
         rb, rref = _brief_text(re_.get("brief"), job_dir, "reassemble brief")
         if rb is None:
             errors.append(str(rref))
