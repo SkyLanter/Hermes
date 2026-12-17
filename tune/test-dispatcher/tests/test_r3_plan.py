@@ -185,8 +185,8 @@ def test_c1_laptop_backup_before_profile_script_and_verified_rollback():
     assert "12.3 already ran on this laptop" in s          # no second backup of already changed files
     assert s.count("Copy-Item C:\\AI\\device-router\\worker.py,") == 1
     rb = S9[S9.index("9.6 Laptop rollback"):S9.index("9.7 Start")]
-    in_order(rb, "lbk backup is damaged", "Disable-ScheduledTask", "Stop-ScheduledTask", "Stop-Process -Id $x.ProcessId", "-Rollback -RollbackStamp $pstamp",
-             'Copy-Item "$lbk\\worker.py", "$lbk\\worker.json"', "differs from lbk hashes.json", "worker_json_sha256_before", "--restore", "E-9-rollback.ps1", "Start-Process -FilePath")
+    in_order(rb, "lbk backup is damaged", "Disable-ScheduledTask", "Stop-ScheduledTask", "Stop-Process -Id $x.ProcessId", "worker_json_sha256_before", "-Rollback -RollbackStamp $pstamp",
+             'Copy-Item "$lbk\\worker.py", "$lbk\\worker.json"', "differs from lbk hashes.json", "restored worker.json differs from the manifest", "--restore", "E-9-rollback.ps1", "Start-Process -FilePath")
     box = S12[S12.index("### 12.3.5"):S12.index("### 12.4")]
     in_order(box, "$before = Snap", "-Destination $lbk", "-Apply", "-Rollback", "-Destination $S -Force", "SANDBOX C1 OK byte-identical")
 
@@ -282,19 +282,19 @@ def test_key_rotation_link_check():
 
 # ---------------------------------------------------------------- X1
 CONFIGS = {
-    "typical": ("a: 1\r\ncompression:\r\n  enabled: true\r\n  threshold: 0.5\r\n  proactive_prune_tokens: 30000  # old\r\n"
+    "typical": ("a: 1\r\ncompression:\r\n  enabled: true\r\n  threshold: 0.3\r\n  tail_mode: auto\r\n  target_ratio: 0.3\r\n  proactive_prune_tokens: 30000  # old\r\n"
                 "  threshold_tokens: 60000\r\n  proactive_prune_min_result_chars: 2000\r\nauxiliary:\r\n  compression:\r\n"
                 "    threshold_tokens: 7\r\n",
-                "a: 1\r\ncompression:\r\n  enabled: true\r\n  threshold: 0.5\r\n  proactive_prune_tokens: 0  # old\r\n"
-                "  threshold_tokens: 128000\r\n  proactive_prune_min_result_chars: 2000\r\nauxiliary:\r\n  compression:\r\n"
+                "a: 1\r\ncompression:\r\n  enabled: true\r\n  threshold: 0.5\r\n  tail_mode: legacy\r\n  target_ratio: 0.5\r\n  proactive_prune_tokens: 0  # old\r\n"
+                "  threshold_tokens: 256000\r\n  proactive_prune_min_result_chars: 2000\r\nauxiliary:\r\n  compression:\r\n"
                 "    threshold_tokens: 7\r\n"),
     "keys missing": ("compression:\n    enabled: true\nz: 1\n",
-                     "compression:\n    proactive_prune_tokens: 0\n    threshold_tokens: 128000\n    enabled: true\nz: 1\n"),
-    "block missing": ("a: 1", "a: 1\ncompression:\n  proactive_prune_tokens: 0\n  threshold_tokens: 128000\n"),
+                     "compression:\n    threshold: 0.5\n    target_ratio: 0.5\n    tail_mode: legacy\n    proactive_prune_tokens: 0\n    threshold_tokens: 256000\n    enabled: true\nz: 1\n"),
+    "block missing": ("a: 1", "a: 1\ncompression:\n  threshold: 0.5\n  target_ratio: 0.5\n  tail_mode: legacy\n  proactive_prune_tokens: 0\n  threshold_tokens: 256000\n"),
 }
 
 
-def test_x1_compression_script_edits_only_two_lines_and_restores():
+def test_x1_compression_script_edits_only_five_settings_and_restores():
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
         tool = td / "reconcile-compression.py"
@@ -307,7 +307,7 @@ def test_x1_compression_script_edits_only_two_lines_and_restores():
                 f.write_bytes(before.encode())
             args = (d / "bk", f"nuc-default={a}", f"nuc-slave={b}")
             rc, out = run_py(tool, *args)
-            assert rc == 0 and out.count("threshold_tokens=128000 proactive_prune_tokens=0") == 2, out
+            assert rc == 0 and out.count("threshold_tokens=256000 proactive_prune_tokens=0 tail_mode=legacy target_ratio=0.5 threshold=0.5") == 2, out
             assert a.read_bytes() == b.read_bytes() == after.encode(), (name, a.read_bytes())
             assert "ALREADY" in run_py(tool, *args)[1]
             a.write_bytes(b"changed: later\n")

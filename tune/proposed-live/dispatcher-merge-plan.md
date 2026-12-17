@@ -111,7 +111,7 @@ intake opens only at row 13 (section 8.5c).
 | 4 | Authoritative final backup AFTER the stop: copy the five router files + status, hash them, write `backup-manifest.json`; record `$bk`, `$finalCount`, `$finalStateHash`; list every job in `dispatcher-state.json` by state (4.3) | section 4 |
 | 5 | Dispatcher install: verify every live file still matches the section 4 hash, build/swap `dispatcher.py.new`, verify the installed hash (`$newDispHash`); this also deploys the Scar busy-app guard (X3, section 5.1) | section 5 |
 | 6 | Live config reconciliation (C-2): backed-up, verified write of `overflow_order`, 80/85 gates, review 9/5; save `config.reconciled.json` + `$reconciledCfgHash`; X1 compression reconcile for the NUC profiles (6.2); X2 `hermes pm repair` + NUC gateway restart + warning check (6.3), after the section 4 backup | section 6 |
-| 7 | Authoritative worker deployment (C-3): build the LIVE worker from `worker-reconciled.py` and write `worker-live-hash.txt`; install the live tools dir (`jobtypes.py` + `job-types.json`); NUC install; Scar + Acer stop old worker, back up and hash `worker.json` + `worker.py` to `$lbk` BEFORE the profile script, `setup-laptop-slave-profile.ps1 -Apply -EnvLinkMode Symlink` (elevated, stop on any failure), X1 laptop compression (12.3.2c), tools + worker install, hash verify, record `$lbk`/`$tlbk`/stamp, E-9 task registration + worker start | section 12 |
+| 7 | Authoritative worker deployment (C-3): build the LIVE worker from `worker-reconciled.py` and write `worker-live-hash.txt`; install the live tools dir (`jobtypes.py` + `job-types.json`); SCP staging 12.1c to both laptops; NUC install 12.2; Scar + Acer stop old worker, back up and hash `worker.json` + `worker.py` to `$lbk` BEFORE the profile script, `setup-laptop-slave-profile.ps1 -Apply -EnvLinkMode Symlink` (elevated, stop on any failure), X1 laptop compression (12.3.2c), tools + worker install, hash verify, record `$lbk`/`$tlbk`/stamp, E-9 task registration + worker start | section 12 |
 | 8 | Batch D step 5 E-11 laptops + `E-11-verify.ps1 -NoRollback` (must PASS; NUC E-11 deferred); D step 7 E-13 bootlog reporter | section 13 |
 | 9 | Start NUC worker then dispatcher with `PAUSED` still in place: apply the smoke state hold first (7.0), verify `gate_since`, job count == `$finalCount`, legacy == `$finalCount` | section 7 |
 | 10 | Stage the smoke queue: `queue-hold-<ts>` holds every ordinary brief, the queue holds only the three tiny smoke stubs, the smoke-only allowlist guard starts | section 8.1 |
@@ -405,10 +405,11 @@ any kind (easy, hard, Unreal, retries, swarm children). Hard jobs then wait for 
   timed out (treated as busy)`). A job already running on the Scar is not killed when one of these apps starts.
 - Verify: marker check in section 1, config check in 6.1, live check in 8.4 (a harmless dummy process named `blender`
   holds a tiny stub back, then the stub runs). No real Unreal or Blender job is started.
-- Rollback: section 9.5 restores the old `dispatcher.py`, which has NO guard. Keep the owner rule by hand until a
-  fixed build is in: before `PAUSED` is lifted after a rollback, ask the owner whether Unreal or Blender will be used
-  on the Scar; if so, set `devices.scar.disabled: true` in the restored live `config.json` (copy the file first). Do
-  not use `scar_guard_enabled: false` as a rollback without the owner's OK.
+- Configured process names extend the mandatory list by union. No override can remove an owner process.
+  An unknown publication outcome holds the attempt until remote reconciliation. Never retry or reroute while unresolved.
+  The Scar worker must also check local processes at admission before spawning Hermes and block on busy or probe failure.
+  Require these checks in the deployed builds and their sandbox tests before smoke.
+- Rollback: section 9.5 restores the unguarded dispatcher with Scar disabled until a working guard is deployed and verified.
 
 ## 6. Live config reconciliation (C-2) - backed up, verified, reversible
 
@@ -419,7 +420,12 @@ gateway restart (X2).
 
 The section 4 final backup holds the original `config.json`; section 5 already proved the live config still matches
 that backup hash. This step records the exact before/after hashes in `$bk\config-reconcile.json`, writes the C-2 keys
-explicitly and verifies them before unpausing. Rollback is section 9.5 (restores `$bk\config.json` byte-for-byte).
+explicitly and verifies them before unpausing. Rollback is section 9.5. Keep the original `$bk\config.json` separate.
+Require the X3 mandatory process union, unknown publication outcome hold and Scar worker admission check from 5.1.
+The code agent adds `smoke_only_allowlist` to dispatcher intake. Block deployment until tested. With the nonempty list below,
+only exact listed filename stems may pass before any read, move or job creation. Reject prefix matches
+such as smoke-laptop-acer-extra.md in the sandbox before deployment. An absent key restores ordinary intake.
+Reserve these three names for the operator. Both device overlays preserve the key through D step 9.
 Only these keys are set; every other key (`slack`, `difficulty_map`, `devices.*.max_jobs`, `review.max_loops`,
 `review.mode`, ...) is preserved. The optional routing keys listed in `03-c1-routing-config.md` (nuc_first,
 transfer_*, ram_cost_pct, reserve_gb, provider_health*, limit_*, infra_avoid_s, expected_minutes, ram_gb) keep
@@ -435,7 +441,9 @@ c = json.loads(p.read_text(encoding="utf-8-sig"))
 before = hashlib.sha256(p.read_bytes()).hexdigest()
 assert before == hashlib.sha256((bk / "config.json").read_bytes()).hexdigest(), "config.json drifted from the final backup"
 assert c.get("gate_since") is None, "gate_since must be absent/null before first start"
-assert c.get("scar_guard_enabled", True) is not False, "X3: the live config must not switch the Scar busy-app guard off"
+assert c.get("scar_guard_enabled", True) is True, "X3: the live config must not switch the Scar busy-app guard off"
+assert "smoke_only_allowlist" not in c
+c["smoke_only_allowlist"] = ["smoke-merge-stub", "smoke-laptop-acer", "smoke-laptop-scar"]
 c["overflow_order"] = {"hard": ["scar"], "easy": ["acer", "scar"]}
 c.setdefault("review", {})
 c["review"]["enabled"] = True
@@ -475,11 +483,29 @@ Expected printed values: `overflow_order {'hard': ['scar'], 'easy': ['acer', 'sc
 'acer': 85}`, `review {'enabled': True, 'pass_score': 9, 'min_loops': 5}`, `gate_since None`. If anything differs,
 do not start: restore `$bk\config.json` and verify its hash equals `$man.files.'config.json'.sha256`.
 
-### 6.2 Compression limits (X1): up to 128K tokens before any compression or pruning
+### 6.2 Compression limits (X1) at 256K tokens
 
-Owner rule: no compression and no pruning before 128K tokens. In every live profile set
-`compression.threshold_tokens: 128000` and `compression.proactive_prune_tokens: 0` (0 = off per the Hermes
-`config_defaults`):
+At 256K tokens, keep the most recent 128K untouched and compress the older ~128K. Disable early pruning.
+Apply these settings to all six live profiles below. At 12h35 the operator confirmed hermes-tune already matches.
+
+```yaml
+compression:
+  threshold_tokens: 256000
+  proactive_prune_tokens: 0
+  tail_mode: legacy
+  target_ratio: 0.5
+  threshold: 0.5
+```
+
+In Hermes 2026.8397, `agent_init._parse_compression_config` reads `compression.target_ratio`.
+`summary_target_ratio` is the internal compressor argument only, clamped to 0.10–0.80.
+The trigger is `min(threshold * context_length, threshold_tokens)`. The legacy tail budget is
+`min(int(threshold_tokens * target_ratio), int(context_length * 0.20))`, so even the maximum ratio
+allows only `min(0.80 * threshold_tokens, 0.20 * context_length)`.
+
+The longest matching metadata key `deepseek-v4.1-flash` covers `deepseek-v4.1-flash-1214` and gives
+1,000,000 tokens unless the endpoint reports another length. At 1M the trigger is min(500K, 256K) = 256K
+and the tail is min(128K, 200K) = 128K. Below 640K the tail shrinks to 20% of the resolved context.
 
 | Machine | Profile | File | Step |
 |---|---|---|---|
@@ -488,7 +514,7 @@ Owner rule: no compression and no pruning before 128K tokens. In every live prof
 | Scar, Acer | `HARD` | `C:\hermes\home\profiles\HARD\config.yaml` | 12.3.2c |
 | Scar, Acer | `hermes-slave` | `C:\hermes\home\profiles\hermes-slave\config.yaml` | 12.3.2c |
 
-One script does all of them. It changes only these two lines (every other byte stays), backs every file up with
+One script does all of them. It changes only these five settings, backs every file up with
 before/after SHA-256 in `<bkdir>\compression\manifest.json` before the first write, reads the values back, refuses
 layouts it does not understand (inline `compression: {...}`, duplicate keys, tabs), and has a `--restore` mode.
 
@@ -500,7 +526,8 @@ $compPy = @'
 # usage: reconcile-compression.py [--restore] <bkdir> <label>=<config.yaml> ...
 import hashlib, json, os, pathlib, re, sys
 
-WANT = (("threshold_tokens", 128000), ("proactive_prune_tokens", 0))
+WANT = (("threshold_tokens", 256000), ("proactive_prune_tokens", 0),
+        ("tail_mode", "legacy"), ("target_ratio", 0.5), ("threshold", 0.5))
 
 
 def sha(b):
@@ -554,12 +581,12 @@ def edit(raw):
     for key, val in WANT:
         top, hit, indent = find(lines, key)
         if hit is None:
-            lines.insert(top + 1, "%s%s: %d%s" % (indent, key, val, nl))
+            lines.insert(top + 1, "%s%s: %s%s" % (indent, key, val, nl))
         else:
             m = re.match("([^:]*:)[^#\r\n]*?([ \t]+#[^\r\n]*)?(\r?\n)$", lines[hit])
             if not m:
                 raise ValueError("cannot parse line for " + key)
-            lines[hit] = "%s %d%s%s" % (m.group(1), val, m.group(2) or "", m.group(3))
+            lines[hit] = "%s %s%s%s" % (m.group(1), val, m.group(2) or "", m.group(3))
     return "".join(lines).encode("utf-8")
 
 
@@ -649,10 +676,15 @@ python "$bk\scripts\reconcile-compression.py" "$bk" "nuc-default=C:\hermes\home\
 if ($LASTEXITCODE -ne 0) { throw "NUC compression reconcile (X1) failed - run the --restore command in 9.5c" }
 ```
 
-Expected: two lines `COMPRESSION-RECONCILED <label> threshold_tokens=128000 proactive_prune_tokens=0 ...`.
+Expected: two lines `COMPRESSION-RECONCILED <label> threshold_tokens=256000 proactive_prune_tokens=0 tail_mode=legacy target_ratio=0.5 threshold=0.5 ...`.
 The default gateway loads the values at the 6.3 restart; router jobs are new processes and read them at their next
 start; a running laptop `HARD` gateway or the `hermes-slave` web server uses them after its next normal restart (do
 not restart those for this). Rollback: section 9.5c (NUC) and 9.6 step 4 (laptops), both through `--restore`.
+
+**Verify after the 6.3 gateway restart.** Check the compressor startup log or a tiny session status for
+`ctx >= 640000`, `threshold=256000` and `tail_budget=128000`. If the endpoint reports less or either
+budget differs, record the resolved values and tell the owner. Do not change models.
+
 
 ### 6.3 Plugin repair (X2) right before the one live NUC gateway restart
 
@@ -744,7 +776,9 @@ plugin, so the merge may continue only if the owner agrees; record X2 as open.
 
 Rollback note (X2): the repair is meant to add missing packages only, so a router rollback (section 9) leaves them in
 place. Undo it only if the gateway breaks because of it: compare `deps-*-before.txt` with `deps-*-after.txt` in
-`$bk\x2-repair`, run `<that venv python> -m pip uninstall -y <only the added packages>`, move folders that are new in
+`$bk\x2-repair`, run `<that venv python> -m pip uninstall -y <only the added packages>`,
+restore changed or removed packages with `<that venv python> -m pip install --no-deps name==before_version`,
+verify each package inventory matches its before snapshot, move folders that are new in
 `installs-after.csv` out of `C:\hermes\home\installs`, then run `hermes --profile default gateway restart` once. If the
 gateway does not come back, use `hermes --profile default gateway start`, then the launcher
 `C:\hermes\gateway-service\Hermes_Gateway.cmd`.
@@ -865,9 +899,9 @@ for the isolated smoke only. Ordinary intake stays closed from 8.2 until 8.5c th
   `queue\*.md` glob never reads), and while the window is open a watcher (`$bk\scripts\queue-guard.py`) sweeps the
   queue every 0.5 s and moves any non-allowlisted `*.md` into `queue-hold-<ts>` (logged `QUARANTINED`). Ordinary
   producers are told to hold briefs for the window (Retard/Boss notice: "merge smoke window open: hold ordinary
-  briefs until NORMAL INTAKE OPEN"); anything dropped anyway is quarantined and returned in 8.5c. The dispatcher does
-  not read a queue file younger than 3 s, so the 0.5 s sweep wins for written or copied briefs; only a file MOVED in
-  with an old timestamp could slip through, and the job-count checks in 8.3 and 8.5a then fail the smoke.
+  briefs until NORMAL INTAKE OPEN"). The watcher only handles quarantine. Dispatcher intake enforces
+  `smoke_only_allowlist` through D step 9. In a sandbox with the watcher stopped, move an old-timestamp
+  ordinary brief into the queue during the Acer overlay. Run intake and verify it remains untouched with no job created.
 If any non-allowlisted brief is intaken anyway (a job count other than `$finalCount` + smoke jobs), or the guard
 stopped, the smoke FAILED -> section 9 rollback (which recreates `PAUSED` first, stops the guard, removes leftover
 smoke stubs and returns the held briefs). All smoke jobs are TINY STUBS, never a full game build. The queue holds
@@ -1134,7 +1168,7 @@ Acer run (NUC and Scar disabled temporarily so the easy tiny stub goes Acer):
 
 ```powershell
 $bk = (Get-Content C:\AI\device-router\backups\LAST-BK.txt -Raw).Trim()
-$reconciledCfgHash = (Get-FileHash "$bk\config.reconciled.json" -Algorithm SHA256).Hash.ToLower()
+$reconciledCfgHash = (Get-Content "$bk\config-reconcile.json" -Raw | ConvertFrom-Json).sha256_after
 if (-not (Test-Path "$bk\smoke\set-devices.py")) { throw "run the 8.4 helper block first" }
 if ((Get-FileHash "$bk\config.reconciled.json" -Algorithm SHA256).Hash.ToLower() -ne $reconciledCfgHash) { throw "reconciled snapshot changed" }
 python "$bk\smoke\set-devices.py" nuc=1 scar=1 acer=0
@@ -1166,7 +1200,8 @@ the owner is done and run it again. Never close the owner's app and never switch
 
 ```powershell
 $bk = (Get-Content C:\AI\device-router\backups\LAST-BK.txt -Raw).Trim()
-$reconciledCfgHash = (Get-FileHash "$bk\config.reconciled.json" -Algorithm SHA256).Hash.ToLower()
+$reconciledCfgHash = (Get-Content "$bk\config-reconcile.json" -Raw | ConvertFrom-Json).sha256_after
+if ((Get-FileHash "$bk\config.reconciled.json" -Algorithm SHA256).Hash.ToLower() -ne $reconciledCfgHash) { throw "reconciled snapshot changed" }
 $dummy = @'
 param([switch]$Probe, [switch]$Run, [switch]$Stop)
 $dir = Join-Path $env:TEMP 'scar-guard-dummy'; $exe = Join-Path $dir 'blender.exe'
@@ -1237,7 +1272,7 @@ requeues as infra and retries the copy only (already-finished work is not re-run
 $bk = (Get-Content C:\AI\device-router\backups\LAST-BK.txt -Raw).Trim()
 $py = 'C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe'
 $finalCount = [int]((Get-Content "$bk\backup-manifest.json" -Raw | ConvertFrom-Json).jobs_count)
-$reconciledCfgHash = (Get-FileHash "$bk\config.reconciled.json" -Algorithm SHA256).Hash.ToLower()
+$reconciledCfgHash = (Get-Content "$bk\config-reconcile.json" -Raw | ConvertFrom-Json).sha256_after
 python -c "import json,sys; s=json.load(open(r'C:\AI\device-router\dispatcher-state.json',encoding='utf-8')); n=len(s['jobs']); running=sum(1 for j in s['jobs'].values() if j.get('state')=='running'); assert n==int(sys.argv[1])+3, (n, sys.argv[1]); assert running==0, running; print('SMOKE COMPLETE jobs', n, 'running', 0)" $finalCount
 if ($LASTEXITCODE -ne 0) { throw "smoke job count check failed - section 9" }
 if (@(Get-ChildItem C:\AI\shared\jobs\queue -Filter *.md).Count -ne 0) { throw "queue not empty after the three smoke stubs" }
@@ -1288,6 +1323,8 @@ $gpid = [int](Get-Content "$bk\smoke\guard.pid" -Raw)
 Stop-Process -Id $gpid -Force -ErrorAction SilentlyContinue
 python "$bk\scripts\state-hold.py" C:\AI\device-router\dispatcher-state.json $bk --release
 if ($LASTEXITCODE -ne 0) { throw "state release failed - dispatcher stays stopped; run section 9" }
+python -c "import json,pathlib,os; p=pathlib.Path(r'C:\AI\device-router\config.json'); c=json.loads(p.read_bytes()); del c['smoke_only_allowlist']; t=p.with_suffix('.json.new'); t.write_text(json.dumps(c,indent=1),encoding='utf-8'); os.replace(t,p)"
+if ($LASTEXITCODE -ne 0) { throw "allowlist release failed - section 9" }
 $pyw = 'C:\Users\skyla\AppData\Local\Programs\Python\Python314\pythonw.exe'
 # remove the old pid/heartbeat files so the checks below can only pass on the NEW process
 Remove-Item C:\AI\device-router\dispatcher.pid, C:\AI\device-router\dispatcher-heartbeat.json -ErrorAction SilentlyContinue
@@ -1318,9 +1355,8 @@ Write-Output "NORMAL INTAKE OPEN held-smoke states released and queue-hold-<ts> 
 
 Expected: `RELEASED <n> job(s) to their original states: ...`, `QUEUE RETURNED <n> brief(s) from ...`, a fresh
 dispatcher heartbeat, `STATE-LIST ...` with no `held-smoke` left, and `NORMAL INTAKE OPEN ...`. If the release
-fails, the dispatcher stays stopped and PAUSED is absent: run section 9 rollback (it restores the pre-hold state
-file from `$bk` byte-for-byte). After this point ordinary jobs run again; a later rollback keeps their progress
-through step 9.5d.
+fails, immediately recreate PAUSED and run section 9. After restart ordinary jobs may already be running
+even if heartbeat or queue return checks fail. Drain them and preserve progress through 9.5d.
 
 ## 9. Exact rollback (A-2: starts with PAUSED, drains, verifies pid command lines, restores the section 4 copy)
 
@@ -1333,8 +1369,8 @@ New-Item -ItemType File -Force -Path C:\AI\shared\jobs\PAUSED | Out-Null
 if (-not (Test-Path C:\AI\shared\jobs\PAUSED)) { throw "PAUSED not recreated - stop here" }
 
 # 9.2 drain/handle running jobs (never kill a running Hermes job). Two clean readings in a row, 30 s apart (> poll_s).
-# Live dispatcher: trust its state file. Dead or hung dispatcher (heartbeat older than 10 min): its state file is
-# frozen, so ask the machines directly. The worker process itself always runs and does not count as a job.
+# Check both laptops independently on every pass, including with a live dispatcher.
+# The worker process itself always runs and does not count as a job.
 $deadline = (Get-Date).AddHours(3)
 $dpf = 'C:\AI\device-router\dispatcher.pid'; $hbf = 'C:\AI\device-router\dispatcher-heartbeat.json'
 $clean = 0
@@ -1354,13 +1390,12 @@ while ($true) {
       $js = Get-Content $f.FullName -Raw | ConvertFrom-Json
       if ($js.state -eq 'running' -and $js.pid -and (Get-Process -Id ([int]$js.pid) -ErrorAction SilentlyContinue)) { $busy += "nuc:$($f.BaseName) pid=$($js.pid)" }
     }
-    foreach ($m in 'scar','acer') {
-      $o = ssh -o BatchMode=yes -o ConnectTimeout=8 $m "& 'C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe' C:\AI\device-router\worker.py --report"
-      if ($LASTEXITCODE -ne 0 -or -not $o) { Write-Output "ROLLBACK-WARN $m gives no job report - check that laptop by hand before 9.6"; continue }
-      $rep = @($o)[-1] | ConvertFrom-Json
-      $busy += @($rep.jobs.PSObject.Properties | Where-Object { $_.Value.state -eq 'running' } | ForEach-Object { "${m}:$($_.Name)" })
-      if ($rep.worker_alive) { $busy += @($rep.pending | Where-Object { $_ } | ForEach-Object { "${m}-inbox:$_" }) }
-    }
+  }
+  foreach ($m in 'scar','acer') {
+    $o = ssh -o BatchMode=yes -o ConnectTimeout=8 $m "& 'C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe' C:\AI\device-router\worker.py --report"
+    if ($LASTEXITCODE -ne 0 -or -not $o) { $busy += "$m unresolved"; continue }
+    $o | python -c "import json,sys; r=json.load(sys.stdin); ok=type(r['running']) is int and r['running']==0 and r['pending']==[] and all(j['state'] in ('done','failed','lost') for j in r['jobs'].values()); sys.exit(0 if ok else 1)"
+    if ($LASTEXITCODE -ne 0) { $busy += "$m busy or unresolved" }
   }
   if ($busy.Count -eq 0) { $clean++ } else { $clean = 0 }
   if ($clean -ge 2) { break }
@@ -1397,18 +1432,24 @@ foreach ($n in 'dispatcher.py','config.json','dispatcher-state.json','worker.py'
   if ($h -ne $man.files.$n.sha256) { throw "final backup corrupted: $n $h != $($man.files.$n.sha256)" }
 }
 
-# 9.5 restore EXACTLY the section 4 copy byte-for-byte (state + config + dispatcher + worker + worker.json)
+# 9.5 restore section 4 files, then disable Scar before any restart
 Copy-Item "$bk\dispatcher.py"         C:\AI\device-router\dispatcher.py -Force
 Copy-Item "$bk\config.json"           C:\AI\device-router\config.json -Force
 Copy-Item "$bk\dispatcher-state.json" C:\AI\device-router\dispatcher-state.json -Force
 Copy-Item "$bk\worker.py"             C:\AI\device-router\worker.py -Force
 Copy-Item "$bk\worker.json"           C:\AI\device-router\worker.json -Force
 # tools dir (section 12.1b): restore if it existed before the merge, otherwise remove what the merge created
-if (Test-Path "$bk\tools-before\EXISTED") {
-  New-Item -ItemType Directory -Force -Path C:\AI\device-router\tools | Out-Null
-  Copy-Item "$bk\tools-before\*" C:\AI\device-router\tools -Exclude EXISTED -Force -ErrorAction SilentlyContinue
-} elseif (Test-Path "$bk\tools-before") {   # 12.1b ran and created the folder
-  Remove-Item -Recurse -Force C:\AI\device-router\tools -ErrorAction SilentlyContinue
+$backupTools = "$bk\tools-before"
+$toolsDir = 'C:\AI\device-router\tools'
+if ($backupTools -and (Test-Path "$backupTools\READY")) {
+  New-Item -ItemType Directory -Force -Path $toolsDir -ErrorAction Stop | Out-Null
+  foreach ($file in 'jobtypes.py','job-types.json') {
+    if (Test-Path "$backupTools\$file") { Copy-Item "$backupTools\$file" $toolsDir -Force -ErrorAction Stop }
+    elseif (Test-Path "$toolsDir\$file") { Remove-Item "$toolsDir\$file" -Force -ErrorAction Stop }
+  }
+  if (-not (Test-Path "$bk\tools-before\EXISTED") -and -not (Get-ChildItem $toolsDir -Force -ErrorAction Stop)) {
+    [IO.Directory]::Delete($toolsDir)
+  }
 }
 Remove-Item -Recurse -Force C:\AI\device-router\tools-src-merge -ErrorAction SilentlyContinue
 if (Test-Path "$bk\device-router-status.json") { Copy-Item "$bk\device-router-status.json" C:\AI\shared\jobs\device-router-status.json -Force }
@@ -1417,6 +1458,9 @@ Remove-Item C:\AI\device-router\__pycache__\dispatcher.*.pyc, C:\AI\device-route
 foreach ($n in 'dispatcher.py','config.json','dispatcher-state.json','worker.py','worker.json') {
   if ((Get-FileHash "C:\AI\device-router\$n" -Algorithm SHA256).Hash.ToLower() -ne $man.files.$n.sha256) { throw "restore mismatch: $n" }
 }
+# Preserve the separate original backup. Only modify the verified live copy.
+python -c "import json,pathlib; p=pathlib.Path(r'C:\AI\device-router\config.json'); c=json.loads(p.read_bytes()); c.setdefault('devices',{}).setdefault('scar',{})['disabled']=True; p.write_text(json.dumps(c,indent=1),encoding='utf-8')"
+if ($LASTEXITCODE -ne 0) { throw "cannot disable Scar - keep PAUSED" }
 # 9.5b unstage the smoke queue (A1) BEFORE PAUSED is lifted: stop the guard, remove leftover smoke stubs, return queue-hold-<ts> briefs
 Get-CimInstance Win32_Process -Filter "Name='python.exe' or Name='pythonw.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine -match 'queue-guard\.py' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Start-Sleep -Seconds 2
@@ -1486,6 +1530,11 @@ $lbkH = Get-Content "$lbk\hashes.json" -Raw | ConvertFrom-Json
 # verify the backup before anything is changed
 if ((Get-FileHash "$lbk\worker.py" -Algorithm SHA256).Hash.ToLower() -ne $lbkH.worker_py -or (Get-FileHash "$lbk\worker.json" -Algorithm SHA256).Hash.ToLower() -ne $lbkH.worker_json) { throw "lbk backup is damaged - stop" }
 
+# Require fresh confirmation of zero running jobs and zero pending briefs.
+$o = & $lpy "$R\worker.py" --report
+if ($LASTEXITCODE -ne 0 -or -not $o) { throw "unresolved laptop drain" }
+$o | & $lpy -c "import json,sys; r=json.load(sys.stdin); ok=type(r['running']) is int and r['running']==0 and r['pending']==[] and all(j['state'] in ('done','failed','lost') for j in r['jobs'].values()); sys.exit(0 if ok else 1)"
+if ($LASTEXITCODE -ne 0) { throw "busy or unresolved laptop drain" }
 # step 1: stop and disable the E-9 task FIRST
 if (Get-ScheduledTask -TaskName HermesMerge-DeviceRouterWorker -ErrorAction SilentlyContinue) {
   Disable-ScheduledTask -TaskName HermesMerge-DeviceRouterWorker -ErrorAction Stop | Out-Null
@@ -1499,15 +1548,18 @@ foreach ($x in $w) { Stop-Process -Id $x.ProcessId -Force }
 Start-Sleep -Seconds 2
 foreach ($x in $w) { if (Get-Process -Id $x.ProcessId -ErrorAction SilentlyContinue) { throw "laptop worker pid $($x.ProcessId) still alive" } }
 $pstamp = $rec.profile_stamp
-if (-not $pstamp) {   # the profile script failed half-way: take the backup it made after $lbk, if any
-  $from = 'laptop-slave-' + ((Split-Path $lbk -Leaf) -replace '^worker-merge-', '')
-  $cand = Get-ChildItem C:\hermes\home\backups -Directory -Filter 'laptop-slave-*' -ErrorAction SilentlyContinue | Where-Object { [string]::CompareOrdinal($_.Name, $from) -ge 0 } | Sort-Object Name | Select-Object -First 1
-  if ($cand) { $pstamp = $cand.Name -replace '^laptop-slave-', '' }
+if (-not $pstamp -and (Test-Path "$lbk\profile-apply-1.log")) {
+  throw "Verify exact backup identity from this apply log and manifest, record profile_stamp in laptop-merge-record.json and rerun. Never guess by time."
+}
+if ($pstamp) {
+  if ($pstamp -notmatch '^\d{8}-\d{6}$') { throw "invalid profile stamp" }
+  $pm = Get-Content "C:\hermes\home\backups\laptop-slave-$pstamp\manifest.json" -Raw -ErrorAction Stop | ConvertFrom-Json
+  if ($pm.worker_json_sha256_before -ne $lbkH.worker_json) { throw "wrong profile manifest" }
 }
 if ($pstamp) {
   powershell -NoProfile -ExecutionPolicy Bypass -File "$R\setup-laptop-slave-profile.ps1" -Rollback -RollbackStamp $pstamp
   if ($LASTEXITCODE -ne 0) { throw "profile rollback failed - stop, keep the laptop worker down" }
-} else { Write-Output "no profile backup newer than lbk - the profile script changed nothing" }
+} else { Write-Output "profile apply never started" }
 
 # step 3: restore ONLY the pre-merge worker files from $lbk; verify against $lbk hashes AND the profile manifest
 Copy-Item "$lbk\worker.py", "$lbk\worker.json" -Destination $R -Force
@@ -1527,9 +1579,17 @@ if (Test-Path "$R\reconcile-compression.py") {
 }
 
 # step 5: tools dir (only if 12.3.2b ran), staged files, record
-if ($tlbk) {
-  Remove-Item "$R\tools" -Recurse -Force -ErrorAction SilentlyContinue
-  if (Test-Path "$tlbk\jobtypes.py") { New-Item -ItemType Directory -Force -Path "$R\tools" | Out-Null; Copy-Item "$tlbk\*" "$R\tools" -Recurse -Force }
+$backupTools = $tlbk
+$toolsDir = "$R\tools"
+if ($backupTools -and (Test-Path "$backupTools\READY")) {
+  New-Item -ItemType Directory -Force -Path $toolsDir -ErrorAction Stop | Out-Null
+  foreach ($file in 'jobtypes.py','job-types.json') {
+    if (Test-Path "$backupTools\$file") { Copy-Item "$backupTools\$file" $toolsDir -Force -ErrorAction Stop }
+    elseif (Test-Path "$toolsDir\$file") { Remove-Item "$toolsDir\$file" -Force -ErrorAction Stop }
+  }
+  if (-not (Test-Path "$backupTools\EXISTED") -and -not (Get-ChildItem $toolsDir -Force -ErrorAction Stop)) {
+    [IO.Directory]::Delete($toolsDir)
+  }
 }
 Remove-Item "$R\tools-src-merge", "$R\worker.py.new", "$R\worker-live-hash.txt", "$R\reconcile-compression.py" -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item "$R\__pycache__\worker.*.pyc" -ErrorAction SilentlyContinue
@@ -1560,6 +1620,8 @@ starts the same `pythonw.exe C:\AI\device-router\worker.py` at logon.
 $bk = (Get-Content C:\AI\device-router\backups\LAST-BK.txt -Raw).Trim()
 $expected = [int](Get-Content "$bk\rollback\expected-count.txt" -Raw)   # $finalCount plus jobs carried over in 9.5d
 if (-not (Test-Path C:\AI\shared\jobs\PAUSED)) { throw "PAUSED missing - recreate it before starting the old pair" }
+python -c "import json,sys; sys.exit(0 if json.load(open(r'C:\AI\device-router\config.json',encoding='utf-8'))['devices']['scar']['disabled'] is True else 1)"
+if ($LASTEXITCODE -ne 0) { throw "Scar must remain disabled - keep PAUSED" }
 $pyw = "C:\Users\skyla\AppData\Local\Programs\Python\Python314\pythonw.exe"
 Remove-Item C:\AI\device-router\dispatcher.pid, C:\AI\device-router\worker.pid -ErrorAction SilentlyContinue
 Start-Process -FilePath $pyw -ArgumentList '"C:\AI\device-router\worker.py"' -WorkingDirectory C:\AI\device-router
@@ -1572,7 +1634,7 @@ if ($LASTEXITCODE -ne 0) { throw "rollback state check failed - keep PAUSED" }
 ```
 
 Expect jobs == `$finalCount` (plus the jobs listed by `CARRIED`, if any) and `gate_since None`; keep `PAUSED` until the
-queue owner resumes it. The old dispatcher has no Scar busy-app guard: read the X3 rollback note in 5.1 first. Any job folders
+queue owner resumes it. The old dispatcher has no Scar busy-app guard: per 5.1 verify Scar remains disabled before resume and until a working guard is deployed. Any job folders
 created after `$bk` but absent from the restored state are orphans: list them and re-drop their briefs if wanted.
 The restored `$bk\dispatcher-state.json` is the pre-merge snapshot (rolling back to anything earlier is forbidden).
 
@@ -1627,7 +1689,7 @@ constants, so a small path rewrite (same pairs as the dispatcher) builds the LIV
 identical on all three machines (same sha256 `$workerLiveHash`, printed in 12.1). NUC and laptops replace
 `C:\AI\device-router\worker.py`; `worker.json` gains `job_profile=hermes-slave` (NUC: 12.2, laptops: the setup
 script in 12.3). Per-machine backup, install, hash verify, worker restart and rollback are given below. Run 12.1
-before the NUC start in section 7; run 12.2 on the NUC; run 12.3 on Scar and then Acer; E-9 + worker start in 12.4.
+before the NUC start in section 7; stage both laptops in 12.1c then run 12.2 on the NUC; run 12.3 on Scar and then Acer; E-9 + worker start in 12.4.
 
 ### 12.1 Build the LIVE worker (NUC, read-only source)
 
@@ -1663,7 +1725,7 @@ Write-Output "WORKER-BUILD OK $outW sha256=$workerLiveHash"
 
 Expected: `SYNTAX OK` then `WORKER-BUILD OK C:\AI\device-router\worker.py.new sha256=<64 hex>`. The same value is
 written to `C:\AI\device-router\worker-live-hash.txt` and copied to each laptop together with `worker.py.new` (scp
-block before 12.3). C2: each laptop session reads that literal file from disk and validates it BEFORE installing
+block in 12.1c). C2: each laptop session reads that literal file from disk and validates it BEFORE installing
 (64 lowercase hex, equal to the sha256 of its `worker.py.new`); no hash is typed or copy-pasted between sessions.
 
 ### 12.1b Live tools dir (required by the reconciled worker; fail-closed without it)
@@ -1687,8 +1749,16 @@ New-Item -ItemType Directory -Force -Path $tstage | Out-Null
 Copy-Item $srcT "$tstage\jobtypes.py" -Force
 Copy-Item $srcJ "$tstage\job-types.json" -Force
 $toolsDir = 'C:\AI\device-router\tools'
-New-Item -ItemType Directory -Force -Path $toolsDir, "$bk\tools-before" | Out-Null
-if (Test-Path "$toolsDir\jobtypes.py") { Copy-Item "$toolsDir\*" "$bk\tools-before" -Recurse -Force; New-Item -ItemType File -Path "$bk\tools-before\EXISTED" | Out-Null }
+$backupTools = "$bk\tools-before"
+New-Item -ItemType Directory -Path $backupTools -ErrorAction Stop | Out-Null
+if (Test-Path $toolsDir -PathType Container) {
+  New-Item -ItemType File -Path "$backupTools\EXISTED" -ErrorAction Stop | Out-Null
+  foreach ($file in 'jobtypes.py','job-types.json') {
+    if (Test-Path "$toolsDir\$file") { Copy-Item "$toolsDir\$file" $backupTools -Force -ErrorAction Stop }
+  }
+}
+New-Item -ItemType File -Path "$backupTools\READY" -ErrorAction Stop | Out-Null
+New-Item -ItemType Directory -Force -Path $toolsDir -ErrorAction Stop | Out-Null
 Copy-Item "$tstage\jobtypes.py", "$tstage\job-types.json" -Destination $toolsDir -Force
 if ((Get-FileHash "$toolsDir\jobtypes.py" -Algorithm SHA256).Hash.ToLower() -ne $wantT) { throw "live jobtypes.py hash mismatch" }
 if ((Get-FileHash "$toolsDir\job-types.json" -Algorithm SHA256).Hash.ToLower() -ne $wantJ) { throw "live job-types.json hash mismatch" }
@@ -1706,10 +1776,27 @@ foreach ($m in 'scar','acer') {
 ```
 
 Expected: `JOBTYPES OK writing normal | coding max` then `TOOLS INSTALLED ...`. Rollback: section 9.5 restores
-`$bk\tools-before` if `EXISTED` is present, otherwise removes the merge-created tools dir, and removes
+only the two managed files from the backup, preserves unrelated files such as local.py, removes a newly created directory only if empty, and removes
 `tools-src-merge`.
 
-### 12.2 NUC worker install (after sections 5 and 6 and 12.1b, before section 7 start)
+### 12.1c SCP staging on the NUC for both laptops before 12.2
+
+```powershell
+# on the NUC, after 12.1 (worker.py.new + worker-live-hash.txt exist) and 6.2 (reconcile-compression.py exists), before 12.2
+$bk = (Get-Content C:\AI\device-router\backups\LAST-BK.txt -Raw).Trim()
+foreach ($m in 'scar','acer') {
+  scp C:/AI/device-router/worker.py.new "${m}:C:/AI/device-router/worker.py.new"
+  if ($LASTEXITCODE -ne 0) { throw "scp worker.py.new to $m failed" }
+  scp C:/AI/device-router/worker-live-hash.txt "${m}:C:/AI/device-router/worker-live-hash.txt"
+  if ($LASTEXITCODE -ne 0) { throw "scp worker-live-hash.txt to $m failed" }
+  scp "$bk\scripts\reconcile-compression.py" "${m}:C:/AI/device-router/reconcile-compression.py"
+  if ($LASTEXITCODE -ne 0) { throw "scp reconcile-compression.py to $m failed" }
+  scp C:/AI/shared/hermes-tuning/repo/tune/proposed-live/laptop-profile/setup-laptop-slave-profile.ps1 "${m}:C:/AI/device-router/setup-laptop-slave-profile.ps1"
+  if ($LASTEXITCODE -ne 0) { throw "scp setup-laptop-slave-profile.ps1 to $m failed" }
+}
+```
+
+### 12.2 NUC worker install (after sections 5 and 6 and 12.1c, before section 7 start)
 
 ```powershell
 # standalone block: reload shared variables from files
@@ -1748,24 +1835,7 @@ or RDP; `-EnvLinkMode Symlink` needs it) or through `ssh scar` / `ssh acer` if t
 and hash BOTH `worker.json` and `worker.py` to `$lbk` BEFORE the profile script (12.3.1b), run the profile script
 with `-EnvLinkMode Symlink` and stop immediately on any failure (12.3.2), set the X1 compression limits (12.3.2c),
 install the tools dir (12.3.2b), install the SAME NUC-built `worker.py.new` and verify the hash and the dry-run argv
-(12.3.3), record `$lbk`/`$tlbk`/stamp (12.3.4), then start the worker via its E-9 task in 12.4. Put `worker.py.new`,
-`worker-live-hash.txt`, `reconcile-compression.py` and the profile script on each laptop first, from the NUC right
-after 12.1 and BEFORE the NUC 12.2 Move-Item consumes `worker.py.new`:
-
-```powershell
-# on the NUC, after 12.1 (worker.py.new + worker-live-hash.txt exist) and 6.2 (reconcile-compression.py exists), before 12.2
-$bk = (Get-Content C:\AI\device-router\backups\LAST-BK.txt -Raw).Trim()
-foreach ($m in 'scar','acer') {
-  scp C:/AI/device-router/worker.py.new "${m}:C:/AI/device-router/worker.py.new"
-  if ($LASTEXITCODE -ne 0) { throw "scp worker.py.new to $m failed" }
-  scp C:/AI/device-router/worker-live-hash.txt "${m}:C:/AI/device-router/worker-live-hash.txt"
-  if ($LASTEXITCODE -ne 0) { throw "scp worker-live-hash.txt to $m failed" }
-  scp "$bk\scripts\reconcile-compression.py" "${m}:C:/AI/device-router/reconcile-compression.py"
-  if ($LASTEXITCODE -ne 0) { throw "scp reconcile-compression.py to $m failed" }
-  scp C:/AI/shared/hermes-tuning/repo/tune/proposed-live/laptop-profile/setup-laptop-slave-profile.ps1 "${m}:C:/AI/device-router/setup-laptop-slave-profile.ps1"
-  if ($LASTEXITCODE -ne 0) { throw "scp setup-laptop-slave-profile.ps1 to $m failed" }
-}
-```
+(12.3.3), record `$lbk`/`$tlbk`/stamp (12.3.4), then start the worker via its E-9 task in 12.4. Use the files staged in 12.1c.
 
 ```powershell
 # (laptop, Scar then Acer; elevated session needed for -EnvLinkMode Symlink)
@@ -1814,13 +1884,13 @@ if ($rc -ne 0) { throw "setup-laptop-slave-profile.ps1 -DryRun failed exit=$rc -
 powershell -NoProfile -ExecutionPolicy Bypass -File $pscript -Apply -EnvLinkMode Symlink *> "$lbk\profile-apply-1.log"
 $rc = $LASTEXITCODE; Get-Content "$lbk\profile-apply-1.log"
 if ($rc -ne 0) { throw "setup-laptop-slave-profile.ps1 -Apply -EnvLinkMode Symlink failed exit=$rc (Symlink needs an elevated session) - STOP here, do not install (rollback: section 9.6)" }
-powershell -NoProfile -ExecutionPolicy Bypass -File $pscript -Apply -EnvLinkMode Symlink *> "$lbk\profile-apply-2.log"   # second run: SLAVE-EXISTS (idempotent)
-$rc = $LASTEXITCODE; Get-Content "$lbk\profile-apply-2.log"
-if ($rc -ne 0) { throw "setup-laptop-slave-profile.ps1 idempotent re-apply failed exit=$rc - STOP here (rollback: section 9.6)" }
 $applied = [string](Select-String -Path "$lbk\profile-apply-1.log" -Pattern '^APPLIED ' | Select-Object -Last 1)
 $pstamp = ([regex]::Match($applied, 'laptop-slave-(\d{8}-\d{6})')).Groups[1].Value
 if ($pstamp -notmatch '^\d{8}-\d{6}$') { throw "profile backup stamp not found in the APPLIED line of profile-apply-1.log - STOP" }
 $rec.profile_stamp = $pstamp; Save-Rec
+powershell -NoProfile -ExecutionPolicy Bypass -File $pscript -Apply -EnvLinkMode Symlink *> "$lbk\profile-apply-2.log"   # second run: SLAVE-EXISTS (idempotent)
+$rc = $LASTEXITCODE; Get-Content "$lbk\profile-apply-2.log"
+if ($rc -ne 0) { throw "setup-laptop-slave-profile.ps1 idempotent re-apply failed exit=$rc - STOP here (rollback: section 9.6)" }
 $pm = Get-Content "C:\hermes\home\backups\laptop-slave-$pstamp\manifest.json" -Raw | ConvertFrom-Json
 if ($pm.worker_json_sha256_before -ne $lbkH.worker_json) { throw "manifest worker_json_sha256_before differs from the pre-merge worker.json backup hash - STOP" }
 $wj = Get-Content C:\AI\device-router\worker.json -Raw | ConvertFrom-Json
@@ -1829,7 +1899,7 @@ $l = Get-Item C:\hermes\home\profiles\hermes-slave\.env -Force
 if ($l.LinkType -ne 'SymbolicLink' -or @($l.Target) -notcontains 'C:\hermes\home\profiles\HARD\.env') { throw "hermes-slave .env is not a symlink to HARD\.env (link check)" }
 Write-Output "LAPTOP PROFILE OK job_profile=hermes-slave stamp=$pstamp keys=$((($wj.PSObject.Properties.Name) -join ','))"
 
-# 12.3.2c (X1) laptop compression limits: HARD + hermes-slave threshold_tokens 128000, proactive_prune_tokens 0 (backed up, read back)
+# 12.3.2c (X1) laptop compression limits: HARD + hermes-slave threshold_tokens 256000, proactive_prune_tokens 0, tail_mode legacy, target_ratio 0.5, threshold 0.5 (backed up, read back)
 & $lpy C:\AI\device-router\reconcile-compression.py C:\AI\device-router\backups\compression-merge "hard=C:\hermes\home\profiles\HARD\config.yaml" "slave=C:\hermes\home\profiles\hermes-slave\config.yaml"
 if ($LASTEXITCODE -ne 0) { throw "laptop compression reconcile (X1) failed - STOP (rollback: 9.6 step 4)" }
 
@@ -1838,10 +1908,17 @@ $wantT = '1b08d251fd7cd27089ea44c9d819fa93a7cecdd950c8db2cd88dcbf8df64fe85'
 $wantJ = '6c8623395461f922d0fb3ecfe14e90babf2693c1fd524e6fb799b2c3c6e5c2d9'
 $toolsDir = 'C:\AI\device-router\tools'
 $tlbk = "C:\AI\device-router\backups\tools-merge-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
-New-Item -ItemType Directory -Force -Path $tlbk | Out-Null
-if (Test-Path "$toolsDir\jobtypes.py") { Copy-Item "$toolsDir\*" $tlbk -Recurse -Force }
+$backupTools = $tlbk
+New-Item -ItemType Directory -Path $backupTools -ErrorAction Stop | Out-Null
+if (Test-Path $toolsDir -PathType Container) {
+  New-Item -ItemType File -Path "$backupTools\EXISTED" -ErrorAction Stop | Out-Null
+  foreach ($file in 'jobtypes.py','job-types.json') {
+    if (Test-Path "$toolsDir\$file") { Copy-Item "$toolsDir\$file" $backupTools -Force -ErrorAction Stop }
+  }
+}
+New-Item -ItemType File -Path "$backupTools\READY" -ErrorAction Stop | Out-Null
 $rec.tlbk = $tlbk; Save-Rec
-New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
+New-Item -ItemType Directory -Force -Path $toolsDir -ErrorAction Stop | Out-Null
 Copy-Item C:\AI\device-router\tools-src-merge\jobtypes.py, C:\AI\device-router\tools-src-merge\job-types.json -Destination $toolsDir -Force
 if ((Get-FileHash "$toolsDir\jobtypes.py" -Algorithm SHA256).Hash.ToLower() -ne $wantT) { throw "laptop jobtypes.py hash mismatch" }
 if ((Get-FileHash "$toolsDir\job-types.json" -Algorithm SHA256).Hash.ToLower() -ne $wantJ) { throw "laptop job-types.json hash mismatch" }
@@ -1969,7 +2046,7 @@ Reference: `C:\AI\shared\hermes-tuning\repo-D\merge-scripts\README.md` ("Batch D
 4. **A/B/C sequence (sections 3-6)**: PAUSED + drain + stop router (section 3) -> final backup (section 4) ->
    dispatcher install (section 5) -> live config reconciliation C-2 (section 6) -> X1 compression reconcile
    (6.2) -> X2 `hermes pm repair` + NUC gateway restart + warning check (6.3; after the section 4 backup).
-5. **C-3 worker deployment (section 12.1-12.4)**: build LIVE worker; NUC install 12.2 (keep worker stopped until
+5. **C-3 worker deployment (section 12.1-12.4)**: build LIVE worker; tools 12.1b; SCP staging 12.1c to both laptops; NUC install 12.2 (keep worker stopped until
    section 7); laptops 12.3 (stop old worker, back up and hash `worker.json` + `worker.py` to `$lbk`, then
    `setup-laptop-slave-profile.ps1 -Apply -EnvLinkMode Symlink` elevated, stop on any failure, X1 compression,
    tools, install, hash verify, record `$lbk`/`$tlbk`/stamp); E-9 apply + start laptop workers via
@@ -2042,7 +2119,8 @@ Step 0 file over the live path). Never merge forward after a failed step without
 
 **Refreshed by the operator on Dec 17 (branch tune, after r3-U, R4-U and the X3 Scar guard).** Refresh again at final integration if any listed file changes (B7 integration changes `dispatcher.py` and `worker-reconciled.py`); until the lines match, `test_source_hash_lines_match_all_files` and `test_merge_plan_source_hashes_match_files` fail and the merge must not start (section 2 row 1).
 
-- `C:\AI\shared\hermes-tuning\repo\tune\test-dispatcher\dispatcher.py` = `e0baf159313084b3bec8cb34e9909a3adc4e156e4ff5adbe437d02b7530bd33f`
+- `tune\proposed-live\laptop-profile\setup-laptop-slave-profile.ps1` = `<operator: insert SHA-256 before merge>`
+- `C:\AI\shared\hermes-tuning\repo\tune\test-dispatcher\dispatcher.py` = `5f0744752ab9490d1a4b0dc34d51d87a49d95a1ed2db03c6836b62ad0b5f9521`
 - `tune\test-dispatcher\config.json` = `534cfce211ae6c5f77cd26c320be7df574fe65761edbe7524129d087a3d40b31` (test config, NOT copied live)
 - `tune\proposed-live\build-live-dispatcher.ps1` = `ea068e693bb17a7e66eaa8e5d1e7a1f54d5d192067f99feb2630c4db4ef9d90c`
 - `tune\templates\examples\game-build-example.md` = `7483a5f862f4a0c0e7c61a3717f94cc929b103a8a74b6ba05782901c001bd73d`

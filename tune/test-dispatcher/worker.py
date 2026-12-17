@@ -256,6 +256,42 @@ def forget_heartbeat(key: str) -> None:
     HEARTBEAT_SCAN_AT.pop(key, None)
 
 
+SCAR_MINIMUM = ("UnrealEditor", "UnrealEditor-Cmd", "UE4Editor", "UE5Editor",
+                "UnrealBuildTool", "ShaderCompileWorker", "CrashReportClientEditor", "blender")
+
+
+def scar_busy(cfg):
+    """True for activity, None for an unavailable Scar probe, False for clear."""
+    try:
+        marker = INBOX / "scar-processes.txt"
+        try:
+            additions = marker.read_text(encoding="utf-8-sig").splitlines()
+            if not additions:
+                return None
+        except FileNotFoundError:
+            if not any(str(n).casefold() == "scar" for n in
+                       (cfg.get("device"), cfg.get("name"), cfg.get("device_name"), os.getenv("COMPUTERNAME"))):
+                return False
+            additions = []
+        names = cfg.get("scar_guard_processes", [])
+        if not isinstance(names, list):
+            return None
+        targets = {n.casefold().removesuffix(".exe") for n in [*SCAR_MINIMUM, *names, *additions]}
+        result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                                 "$ErrorActionPreference='Stop'; (Get-Process -ErrorAction Stop).ProcessName"],
+                                capture_output=True, text=True, timeout=5, check=True)
+        if result.stdout.strip():
+            return any(n.casefold().removesuffix(".exe") in targets for n in result.stdout.splitlines())
+    except Exception:
+        return None
+    return None
+
+
+def busy_fields(cfg):
+    busy = scar_busy(cfg)
+    return {"busy_app": busy, "unreal_or_blender_running": busy}
+
+
 def report() -> dict:
     jobs = {}
     hb = load_json(BASE / "heartbeat.json", {})
@@ -296,7 +332,7 @@ def report() -> dict:
         jobs[f.stem]["child_writing"] = cw
         jobs[f.stem]["last_child_write"] = lcw
     pending = [f.stem for f in INBOX.glob("*.md")]
-    return {"host": os.environ.get("COMPUTERNAME", "?"), "ram": ram_pct(), "at": time.time(), "jobs": jobs,
+    return {**busy_fields(load_json(CFG, {})), "host": os.environ.get("COMPUTERNAME", "?"), "ram": ram_pct(), "at": time.time(), "jobs": jobs,
             "pending": pending, "worker_alive": time.time() - float(hb.get("at", 0)) < 30,
             "running": sum(1 for j in jobs.values() if j["state"] == "running")}
 
@@ -628,23 +664,28 @@ def build_hermes_cmd(cfg: dict, brief_text: str, d) -> list:
     return list(cfg["hermes_cmd"]) + ["-p", prof, "-z", build_job_prompt(d, brief_text), "--usage-file", str(Path(d) / "usage.json")]
 
 
-def start_job(key: str, brief: Path, cfg: dict) -> None:
+def start_job(key: str, brief: Path, cfg: dict) -> bool:
     profile = resolve_job_profile(cfg)  # refuse empty/default BEFORE touching the brief or launching anything
     d = JOBS / key
     (d / "work").mkdir(parents=True, exist_ok=True)
-    shutil.move(str(brief), str(d / "brief.md"))
     env = dict(os.environ)
     env["HERMES_HOME"] = cfg.get("hermes_home", r"C:\hermes\home")
     env["PYTHONIOENCODING"] = "utf-8"
     env["HERMES_DEVICE_ROUTER_JOB"] = key
     try:
-        brief_text = (d / "brief.md").read_text(encoding="utf-8", errors="replace")
+        brief_text = brief.read_text(encoding="utf-8", errors="replace")
     except Exception:
         brief_text = ""
     hard = brief_is_hard(brief_text)
     env.pop("HERMES_MANAGED_DIR", None)
     env.update({str(k): str(v) for k, v in (cfg.get("env") or {}).items()})
     cmd = build_hermes_cmd(cfg, brief_text, d)
+    busy = scar_busy(cfg)
+    if busy is not False:
+        reason = "Unreal or Blender running" if busy else "application probe failed"
+        log(f"DEFER {key}: {reason}")
+        return False
+    shutil.move(str(brief), str(d / "brief.md"))
     out = open(d / "output.txt", "wb"); err = open(d / "err.log", "wb")
     p = subprocess.Popen(cmd, cwd=str(d / "work"), env=env, stdout=out, stderr=err, stdin=subprocess.DEVNULL,
                          creationflags=0x08000000 | 0x00000200)  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
@@ -655,6 +696,7 @@ def start_job(key: str, brief: Path, cfg: dict) -> None:
     RUNNING[key] = p
     schedule_job_title(key, env["HERMES_HOME"], time.time())
     log(f"START {key} pid={p.pid} ram={ram_pct()}% difficulty={'hard' if hard else 'easy'} profile={profile}")
+    return True
 
 
 def print_cmd(argv: list) -> int:
@@ -723,7 +765,7 @@ def loop() -> None:
                 log(f"CONFIG-FAIL {e}; no new jobs will start until job_profile is set")
             cfg_ok = False
         try:
-            save_json(BASE / "heartbeat.json", {"at": time.time(), "pid": os.getpid(), "ram": ram_pct(), "running": len(RUNNING) + len(ADOPTED)})
+            save_json(BASE / "heartbeat.json", {**busy_fields(cfg), "at": time.time(), "pid": os.getpid(), "ram": ram_pct(), "running": len(RUNNING) + len(ADOPTED)})
         except Exception:
             pass
         try:
@@ -758,7 +800,8 @@ def loop() -> None:
         if cfg_ok and not (BASE / "WORKER-STOP").exists() and cfg.get("hermes_cmd"):
             for b in sorted(INBOX.glob("*.md"), key=lambda f: f.stat().st_mtime):
                 try:
-                    start_job(b.stem, b, cfg)
+                    if start_job(b.stem, b, cfg) is False:
+                        break
                 except ValueError as e:
                     # F3-3 profile refusal: never mark the job failed or delete its brief; leave it queued
                     log(f"CONFIG-FAIL {b.stem}: {e}; brief stays queued")
