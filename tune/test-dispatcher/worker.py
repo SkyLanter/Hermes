@@ -3,7 +3,10 @@ r"""device-router worker (runs on NUC, Acer and Scar in the user's session).
 Picks briefs dropped into C:\AI\device-router\inbox\<jobkey>.md, runs each as a one-shot headless Hermes job
 (hermes -z) in C:\AI\shared\jobs-tune\jobs-local\<jobkey>\ and records state in C:\AI\device-router\state\<jobkey>.json.
 The NUC dispatcher reads "python worker.py --report" over SSH (or locally) and collects results.
-Config: C:\AI\device-router\worker.json  {"hermes_cmd": ["...hermes.exe"], "hermes_home": "C:\\hermes\\home"}
+Config: C:\AI\device-router\worker.json  {"hermes_cmd": ["...hermes.exe"], "hermes_home": "C:\\hermes\\home", "job_profile": "hermes-slave"}
+F3-3: every job runs in the profile named by "job_profile" (-p <profile>); a missing/empty/"default"
+job_profile is refused (CONFIG-FAIL log, no new starts, inbox briefs stay queued - never a fallback to the
+default profile = Retarded Hermes). Dry run: worker.py --print-cmd <brief.md> [--config worker.json].
 Stop: create C:\AI\device-router\WORKER-STOP (no new jobs start; running ones finish).
 
 Heartbeat / stall guard: a running job gets a heartbeat file (C:\AI\shared\jobs-tune\jobs-local\<key>\heartbeat)
@@ -111,7 +114,10 @@ _ACT_CACHE = {}
 
 
 def session_activity(key: str, hermes_home: str) -> float:
-    """Latest session/message activity for sessions whose cwd contains this job key."""
+    """Latest session activity for sessions whose cwd contains this job key.
+    Batch C3 (F3-5): only read the sessions table (one aggregate query per DB, no messages scan of the
+    1.5 GB state.db). sessions.last_activity_at is Hermes's own activity timestamp (seconds, may lag
+    the newest message by ~30 s which is far inside the 45/90 min stall thresholds)."""
     newest = 0.0
     hh = Path(hermes_home)
     dbs = [hh / "state.db"]
@@ -120,24 +126,31 @@ def session_activity(key: str, hermes_home: str) -> float:
             dbs += sorted((hh / "profiles").glob("*/state.db"))
     except OSError:
         pass
+    like = "%" + key + "%"
     for db in dbs:
         if not db.exists():
             continue
         try:
             con = sqlite3.connect("file:" + str(db) + "?mode=ro", uri=True, timeout=1)
             try:
-                for sid, la in con.execute("SELECT id, last_activity_at FROM sessions WHERE cwd LIKE ?", ("%" + key + "%",)):
-                    try:
-                        if la and float(la) > newest:
-                            newest = float(la)
-                    except Exception:
-                        pass
-                    try:
-                        r = con.execute("SELECT MAX(timestamp) FROM messages WHERE session_id=?", (sid,)).fetchone()
-                        if r and r[0] and float(r[0]) > newest:
-                            newest = float(r[0])
-                    except Exception:
-                        pass
+                try:
+                    r = con.execute("SELECT MAX(last_activity_at) FROM sessions WHERE cwd LIKE ?", (like,)).fetchone()
+                    if r and r[0]:
+                        newest = max(newest, float(r[0]))
+                except sqlite3.OperationalError:
+                    # very old schema without last_activity_at: fall back to per-session message max
+                    for sid, la in con.execute("SELECT id, started_at FROM sessions WHERE cwd LIKE ?", (like,)):
+                        try:
+                            if la and float(la) > newest:
+                                newest = float(la)
+                        except Exception:
+                            pass
+                        try:
+                            r = con.execute("SELECT MAX(timestamp) FROM messages WHERE session_id=?", (sid,)).fetchone()
+                            if r and r[0] and float(r[0]) > newest:
+                                newest = float(r[0])
+                        except Exception:
+                            pass
             finally:
                 con.close()
         except Exception:
@@ -246,27 +259,34 @@ def forget_heartbeat(key: str) -> None:
 def report() -> dict:
     jobs = {}
     hb = load_json(BASE / "heartbeat.json", {})
+    hh = load_json(CFG, {}).get("hermes_home", r"C:\hermes\home")
     for f in STATE.glob("*.json"):
         s = load_json(f, {})
-        if s.get("state") == "running" and not pid_alive(s.get("pid", 0)):
+        running = s.get("state") == "running"
+        if running and not pid_alive(s.get("pid", 0)):
             # finished a moment ago and the live worker will record it within ~3 s; otherwise the worker that owned it is gone
             same_worker = hb.get("pid") == s.get("worker_pid") and time.time() - float(hb.get("at", 0)) < 15
             s["state"] = "running" if same_worker else "lost"
+            running = s.get("state") == "running"
+        # F3-5 cheap report: db/disk activity scans are only needed for running jobs (stall detection).
+        # Finished jobs just report their recorded timestamps and never touch state.db.
         hbm = 0.0
-        try:
-            p = JOBS / f.stem / HB_NAME
-            if p.exists():
-                hbm = p.stat().st_mtime
-        except OSError:
-            pass
-        last_activity = max(float(s.get("started") or 0), hbm)
-        try:
-            hh = load_json(CFG, {}).get("hermes_home", r"C:\hermes\home")
-            last_activity = max(last_activity, activity_all(f.stem, JOBS / f.stem, hh))
-        except Exception:
-            pass
+        if running:
+            try:
+                p = JOBS / f.stem / HB_NAME
+                if p.exists():
+                    hbm = p.stat().st_mtime
+            except OSError:
+                pass
+            last_activity = max(float(s.get("started") or 0), hbm)
+            try:
+                last_activity = max(last_activity, activity_all(f.stem, JOBS / f.stem, hh))
+            except Exception:
+                pass
+        else:
+            last_activity = max(float(s.get("started") or 0), float(s.get("ended") or 0))
         cw, lcw = False, 0.0
-        if s.get("state") == "running" and s.get("pid"):
+        if running and s.get("pid"):
             try:
                 cw, lcw = child_write_state(f.stem, s.get("pid"))
             except Exception:
@@ -276,7 +296,6 @@ def report() -> dict:
         jobs[f.stem]["child_writing"] = cw
         jobs[f.stem]["last_child_write"] = lcw
     pending = [f.stem for f in INBOX.glob("*.md")]
-    hb = load_json(BASE / "heartbeat.json", {})
     return {"host": os.environ.get("COMPUTERNAME", "?"), "ram": ram_pct(), "at": time.time(), "jobs": jobs,
             "pending": pending, "worker_alive": time.time() - float(hb.get("at", 0)) < 30,
             "running": sum(1 for j in jobs.values() if j["state"] == "running")}
@@ -581,7 +600,8 @@ def build_job_prompt(d, brief_text: str) -> str:
     body = (brief_text or "").strip()
     if len(body) > MAX_INLINE_BRIEF:
         body = body[:MAX_INLINE_BRIEF] + "\n\n[brief truncated here; full brief: " + str(d) + "\\brief.md]"
-    return head + "\n\n===== JOB BRIEF =====\n" + body + "\n===== END JOB BRIEF ====="
+    prompt = head + "\n\n===== JOB BRIEF =====\n" + body + "\n===== END JOB BRIEF ====="
+    return prompt + _b4b_budget_line(brief_text, getattr(d, "name", ""))  # [B4b] per-type call budget line; "" on error
 # ---- end project folders
 
 # ---- end session titles 
@@ -589,12 +609,19 @@ RUNNING: dict = {}
 ADOPTED: dict = {}  # jobs started by an earlier worker process that are still alive: key -> pid
 
 
+def _b4_jobtypes():
+    """[B4/B4b] import tools-B\\jobtypes.py (deployed test copy)."""
+    tb = r"C:\AI\shared\hermes-tuning\tools-B"
+    if tb not in sys.path:
+        sys.path.insert(0, tb)
+    import jobtypes
+    return jobtypes
+
+
 def _b4_tooltrim_args(brief_text: str, key: str = "") -> list:
     """[B4] E-4: per-job-type -t/-s args from tools-B\\jobtypes.py; any error -> [] (old cmd)."""
     try:
-        tb = r"C:\AI\shared\hermes-tuning\tools-B"
-        if tb not in sys.path: sys.path.insert(0, tb)
-        import jobtypes
+        jobtypes = _b4_jobtypes()
         jt = jobtypes.classify(brief_text); args = jobtypes.build_args(jt)
         log(f"TOOLTRIM {key} type={jt} args={' '.join(args)[:200]}")
         return args
@@ -603,7 +630,44 @@ def _b4_tooltrim_args(brief_text: str, key: str = "") -> list:
         return []
 
 
+def _b4b_budget_line(brief_text: str, key: str = "") -> str:
+    """[B4b] E-5: one-line per-type call budget after the brief (the profile ceiling is one value for all types); any error -> "" (prompt unchanged)."""
+    try:
+        jobtypes = _b4_jobtypes()
+        jt = jobtypes.classify(brief_text)
+        budget = int(jobtypes.call_budget(jt)); wrap = int(budget * 0.8)
+        log(f"BUDGET {key} type={jt} calls={budget} wrap={wrap}")
+        return (f"\n[Call budget: {budget} calls for this {jt} job. At {wrap} calls, "
+                f"checkpoint and wrap up: progress.md, result.md, done.json.]")
+    except Exception as e:
+        log(f"BUDGET {key} fallback to prompt without budget line: {type(e).__name__}: {e}")
+        return ""
+
+
+def resolve_job_profile(cfg: dict) -> str:
+    """F3-3: the Hermes profile every job runs in is chosen by config (worker.json "job_profile").
+    Refuses a missing/empty profile and the default profile, so a job can never fall back to Retarded Hermes."""
+    raw = cfg.get("job_profile") if isinstance(cfg, dict) else None
+    prof = raw.strip() if isinstance(raw, str) else ""
+    if not prof:
+        raise ValueError("job_profile is required in worker config; refusing to fall back to the default profile")
+    if prof.lower() == "default":
+        raise ValueError("job_profile 'default' is refused (would run jobs in Retarded Hermes); set a named profile")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", prof):
+        raise ValueError(f"job_profile {prof!r} is not a valid profile name")
+    return prof
+
+
+def build_hermes_cmd(cfg: dict, brief_text: str, d) -> list:
+    """Exact hermes argv for one job: always -p <job_profile> (never the default profile)."""
+    prof = resolve_job_profile(cfg)
+    cmd = list(cfg["hermes_cmd"]) + ["-p", prof, "-z", build_job_prompt(d, brief_text), "--usage-file", str(Path(d) / "usage.json")]
+    cmd += _b4_tooltrim_args(brief_text, getattr(d, "name", ""))  # [B4] per-job-type -t/-s trim; [] on any error
+    return cmd
+
+
 def start_job(key: str, brief: Path, cfg: dict) -> None:
+    profile = resolve_job_profile(cfg)  # refuse empty/default BEFORE touching the brief or launching anything
     d = JOBS / key
     (d / "work").mkdir(parents=True, exist_ok=True)
     shutil.move(str(brief), str(d / "brief.md"))
@@ -611,29 +675,67 @@ def start_job(key: str, brief: Path, cfg: dict) -> None:
     env["HERMES_HOME"] = cfg.get("hermes_home", r"C:\hermes\home")
     env["PYTHONIOENCODING"] = "utf-8"
     env["HERMES_DEVICE_ROUTER_JOB"] = key
-    # Hard jobs (game builds, coding, Playwright) run under the cloned `hard` Hermes profile
-    # (C:\hermes\home\profiles\hard\config.yaml, compression.threshold_tokens: 256000) via `-p hard`;
-    # easy jobs and normal chat keep the default profile's 128000.
     try:
         brief_text = (d / "brief.md").read_text(encoding="utf-8", errors="replace")
     except Exception:
         brief_text = ""
     hard = brief_is_hard(brief_text)
     env.pop("HERMES_MANAGED_DIR", None)
-    thr = "256000" if hard else "128000"
     env.update({str(k): str(v) for k, v in (cfg.get("env") or {}).items()})
-    cmd = list(cfg["hermes_cmd"]) + ["-p", "hermes-tune"] + ["-z", build_job_prompt(d, brief_text), "--usage-file", str(d / "usage.json")]
-    cmd += _b4_tooltrim_args(brief_text, key)  # [B4] per-job-type -t/-s trim; [] on any error
+    cmd = build_hermes_cmd(cfg, brief_text, d)
     out = open(d / "output.txt", "wb"); err = open(d / "err.log", "wb")
     p = subprocess.Popen(cmd, cwd=str(d / "work"), env=env, stdout=out, stderr=err, stdin=subprocess.DEVNULL,
                          creationflags=0x08000000 | 0x00000200)  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
     out.close(); err.close()
     save_json(STATE / f"{key}.json", {"state": "running", "pid": p.pid, "started": time.time(), "ram_at_start": ram_pct(),
-                                      "worker_pid": os.getpid()})
+                                      "worker_pid": os.getpid(), "profile": profile})
     init_heartbeat(key)
     RUNNING[key] = p
     schedule_job_title(key, env["HERMES_HOME"], time.time())
-    log(f"START {key} pid={p.pid} ram={ram_pct()}% difficulty={'hard' if hard else 'easy'} profile={'hard' if hard else 'default'} compression_threshold_tokens={thr}")
+    log(f"START {key} pid={p.pid} ram={ram_pct()}% difficulty={'hard' if hard else 'easy'} profile={profile}")
+
+
+def print_cmd(argv: list) -> int:
+    """Dry-run: print the exact hermes argv for a brief without creating folders, moving files or launching."""
+    if "--print-cmd" not in argv:
+        return 2
+    i = argv.index("--print-cmd")
+    if i + 1 >= len(argv):
+        print("usage: worker.py --print-cmd <brief.md|brief text> [--config worker.json]")
+        return 2
+    arg = argv[i + 1]
+    cfg_path = CFG
+    if "--config" in argv:
+        try:
+            cfg_path = Path(argv[argv.index("--config") + 1])
+        except Exception:
+            print("usage: worker.py --print-cmd <brief.md|brief text> [--config worker.json]")
+            return 2
+    cfg_data = load_json(cfg_path, None)
+    if not isinstance(cfg_data, dict):
+        print(json.dumps({"error": f"cannot read worker config {cfg_path}"}))
+        return 1
+    p = Path(arg)
+    try:
+        if p.is_file():
+            brief_text = p.read_text(encoding="utf-8", errors="replace")
+            key = p.stem
+        else:
+            brief_text = arg
+            key = "print-cmd"
+    except OSError:
+        brief_text = arg
+        key = "print-cmd"
+    try:
+        cmd = build_hermes_cmd(cfg_data, brief_text, JOBS / key)
+        prof = resolve_job_profile(cfg_data)
+    except Exception as e:
+        print(json.dumps({"error": str(e), "config": str(cfg_path), "dry_run": True}, indent=1))
+        return 1
+    print(json.dumps({"dry_run": True, "config": str(cfg_path), "job_profile": prof,
+                      "difficulty": "hard" if brief_is_hard(brief_text) else "easy",
+                      "argv": cmd, "command": subprocess.list2cmdline(cmd)}, indent=1))
+    return 0
 
 
 def loop() -> None:
@@ -645,8 +747,19 @@ def loop() -> None:
             init_heartbeat(f.stem, age_from_activity=True)
             log(f"ADOPT {f.stem} pid={s.get('pid')}")
     last_clean = 0.0
+    cfg_ok = None
     while True:
         cfg = load_json(CFG, {})
+        try:
+            resolve_job_profile(cfg)
+            if cfg_ok is False:
+                log("CONFIG-OK job_profile restored")
+            cfg_ok = True
+        except Exception as e:
+            # F3-3: refuse to run new jobs without a named profile; keep reaping running jobs, leave inbox queued
+            if cfg_ok is not False:
+                log(f"CONFIG-FAIL {e}; no new jobs will start until job_profile is set")
+            cfg_ok = False
         try:
             save_json(BASE / "heartbeat.json", {"at": time.time(), "pid": os.getpid(), "ram": ram_pct(), "running": len(RUNNING) + len(ADOPTED)})
         except Exception:
@@ -680,10 +793,14 @@ def loop() -> None:
                     title_job_sessions(key, load_json(CFG, {}).get("hermes_home", r"C:\hermes\home"), float(s.get("started") or time.time()))
                 except Exception:
                     pass
-        if not (BASE / "WORKER-STOP").exists() and cfg.get("hermes_cmd"):
+        if cfg_ok and not (BASE / "WORKER-STOP").exists() and cfg.get("hermes_cmd"):
             for b in sorted(INBOX.glob("*.md"), key=lambda f: f.stat().st_mtime):
                 try:
                     start_job(b.stem, b, cfg)
+                except ValueError as e:
+                    # F3-3 profile refusal: never mark the job failed or delete its brief; leave it queued
+                    log(f"CONFIG-FAIL {b.stem}: {e}; brief stays queued")
+                    break
                 except Exception as e:
                     log(f"START-FAIL {b.stem}: {e!r}")
                     save_json(STATE / f"{b.stem}.json", {"state": "failed", "exit": -1, "error": repr(e)[:300], "ended": time.time()})
@@ -705,6 +822,8 @@ def loop() -> None:
 if __name__ == "__main__":
     if "--report" in sys.argv:
         print(json.dumps(report()))
+    elif "--print-cmd" in sys.argv:
+        sys.exit(print_cmd(sys.argv[1:]))
     else:
         lock = BASE / "worker.pid"
         old = load_json(lock, {})

@@ -267,6 +267,51 @@ class TestWorkerHook(unittest.TestCase):
             self.assertEqual(args, [], "broken job-types.json must give [] so the worker keeps the old cmd")
         self.assertIn("fallback to old cmd", self.worker.LOG.read_text(encoding="utf-8"))
 
+    def test_b4b_budget_line_easy_writing(self):
+        d = Path("jobs") / "jobkey"
+        text = brief("writing", "Blog post", "write an article")
+        prompt = self.worker.build_job_prompt(d, text)
+        want = "[Call budget: 150 calls for this writing job. At 120 calls, checkpoint and wrap up: progress.md, result.md, done.json.]"
+        self.assertTrue(prompt.endswith("\n" + want), prompt[-300:])
+        self.assertEqual(prompt.splitlines()[-1], want)
+        self.assertEqual(prompt.count("[Call budget:"), 1)
+        self.assertIn("===== END JOB BRIEF =====", prompt)
+
+    def test_b4b_budget_line_hard_coding(self):
+        prompt = self.worker.build_job_prompt(Path("jobs") / "jobkey", brief("coding", "BATCH X", "edit repo, commit"))
+        self.assertTrue(prompt.splitlines()[-1] ==
+                        "[Call budget: 400 calls for this coding job. At 320 calls, checkpoint and wrap up: progress.md, result.md, done.json.]")
+
+    def test_b4b_budget_line_fallback_on_broken_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "broken-job-types.json"
+            bad.write_text("{ this is not json", encoding="utf-8")
+            old = os.environ.get("HERMES_JOB_TYPES")
+            os.environ["HERMES_JOB_TYPES"] = str(bad)
+            try:
+                self.assertEqual(self.worker._b4b_budget_line(brief("writing", "x", "article"), "jobkey"), "")
+                prompt = self.worker.build_job_prompt(Path("jobs") / "jobkey", brief("writing", "x", "article"))
+            finally:
+                if old is None:
+                    os.environ.pop("HERMES_JOB_TYPES", None)
+                else:
+                    os.environ["HERMES_JOB_TYPES"] = old
+            self.assertTrue(prompt.endswith("===== END JOB BRIEF ====="), "prompt must be unchanged when jobtypes fails")
+        self.assertIn("BUDGET jobkey fallback to prompt without budget line", self.worker.LOG.read_text(encoding="utf-8"))
+
+    def test_build_hermes_cmd_has_trim_and_budget_line(self):
+        cfg = {"hermes_cmd": ["hermes"], "job_profile": "hermes-tune"}
+        text = brief("writing", "Blog post", "write an article")
+        cmd = self.worker.build_hermes_cmd(cfg, text, Path("jobs") / "jobkey")
+        self.assertEqual(cmd[0], "hermes")
+        self.assertEqual(cmd[1:3], ["-p", "hermes-tune"])
+        i = cmd.index("-z")
+        self.assertIn("[Call budget: 150 calls for this writing job.", cmd[i + 1])
+        self.assertIn("-t", cmd)
+        self.assertIn("no_mcp", cmd[cmd.index("-t") + 1])
+        self.assertNotIn("--max-turns", cmd)
+        self.assertNotIn("--run-budget", cmd)
+
     def test_hook_survives_missing_config(self):
         old = os.environ.get("HERMES_JOB_TYPES")
         os.environ["HERMES_JOB_TYPES"] = r"C:\AI\shared\hermes-tuning\b\config\no-such-file.json"
