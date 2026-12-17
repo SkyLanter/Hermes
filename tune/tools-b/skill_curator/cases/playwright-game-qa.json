@@ -1,0 +1,27 @@
+{
+  "skill": "playwright-game-qa",
+  "required": [
+    "5 viewports",
+    "Playwright",
+    "result.md",
+    "harness"
+  ],
+  "forbidden": [
+    "FIXME",
+    "TBD",
+    "lorem ipsum"
+  ],
+  "lessons": [
+    {
+      "id": "harness-not-handrolled",
+      "groups": [
+        [
+          "harness"
+        ],
+        [
+          "viewports"
+        ]
+      ]
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "skill": "system-map",
+  "required": [
+    "refusal-router",
+    "NUC",
+    "Acer",
+    "Scar",
+    "OpenKodo",
+    "GOAT"
+  ],
+  "forbidden": [
+    "FIXME",
+    "TBD",
+    "lorem ipsum"
+  ],
+  "lessons": [
+    {
+      "id": "router-chain",
+      "groups": [
+        [
+          "OpenKodo"
+        ],
+        [
+          "GOAT"
+        ]
+      ]
+    }
+  ]
+}

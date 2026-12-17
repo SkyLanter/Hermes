@@ -1,0 +1,27 @@
+{
+  "skill": "phaser-arcade-build",
+  "required": [
+    "12 px",
+    "Serve statically",
+    "Before you submit"
+  ],
+  "forbidden": [
+    "FIXME",
+    "TBD",
+    "lorem ipsum"
+  ],
+  "lessons": [
+    {
+      "id": "text-floor",
+      "groups": [
+        [
+          "12 px"
+        ],
+        [
+          "clamp",
+          "13 px"
+        ]
+      ]
+    }
+  ]
+}

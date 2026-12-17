@@ -1,0 +1,27 @@
+{
+  "skill": "self-check-before-submit",
+  "required": [
+    "Numbers ledger",
+    "Fresh full re-read",
+    "Self-score",
+    "result.md"
+  ],
+  "forbidden": [
+    "FIXME",
+    "TBD",
+    "lorem ipsum"
+  ],
+  "lessons": [
+    {
+      "id": "fresh-reread",
+      "groups": [
+        [
+          "fresh full re-read"
+        ],
+        [
+          "result.md"
+        ]
+      ]
+    }
+  ]
+}

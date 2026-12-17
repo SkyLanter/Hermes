@@ -1,3 +1,6 @@
+# [R1-B] RECONCILED worker: ONE worker.py with B4/B4b/B5 hooks + C3 resolve_job_profile + C5 profile allowlist + B2 configurable tool paths.
+# Single source: repo-B tune/test-dispatcher/worker.py; copied to repo tune/proposed-live/worker-reconciled.py only (never a second edit).
+# TEST COPY defaults below; at merge worker.json sets hermes_home/profile (hermes-slave) and tools_dir (live default C:\AI\device-router\tools).
 # TEST COPY (hermes tuning) - runs every job in profile hermes-tune; inbox/state under test-dispatcher.
 r"""device-router worker (runs on NUC, Acer and Scar in the user's session).
 Picks briefs dropped into C:\AI\device-router\inbox\<jobkey>.md, runs each as a one-shot headless Hermes job
@@ -595,22 +598,204 @@ def assign_job_projects(key: str, home: str, since: float, brief: str) -> int:
     return done
 
 
-def build_job_prompt(d, brief_text: str) -> str:
+def build_job_prompt(d, brief_text: str, cfg: dict = None) -> str:
     head = PROMPT.format(d=d)
     body = (brief_text or "").strip()
     if len(body) > MAX_INLINE_BRIEF:
         body = body[:MAX_INLINE_BRIEF] + "\n\n[brief truncated here; full brief: " + str(d) + "\\brief.md]"
-    return head + "\n\n===== JOB BRIEF =====\n" + body + "\n===== END JOB BRIEF ====="
+    prompt = head + "\n\n===== JOB BRIEF =====\n" + body + "\n===== END JOB BRIEF ====="
+    return prompt + _b4b_budget_line(brief_text, getattr(d, "name", ""), cfg=cfg)  # [B4b] per-type call budget line; "" on error
 # ---- end project folders
 
 # ---- end session titles 
 RUNNING: dict = {}
 ADOPTED: dict = {}  # jobs started by an earlier worker process that are still alive: key -> pid
+RUNNING_META: dict = {}  # [B5/R1-B B4] key -> argv/cwd/env for the max-preserving retry/hold path
+
+
+# [R1-B B2] Hook/tool locations are configurable and default at merge to the LIVE tool location.
+# Precedence: env HERMES_JOBTYPES_DIR > worker.json "tools_dir" > LIVE_TOOLS_DIR.
+# The TEST copy overrides via worker.json "tools_dir" (C:\AI\shared\hermes-tuning\tools-B) or env.
+LIVE_TOOLS_DIR = r"C:\AI\device-router\tools"
+
+
+def _b4_tools_dir(cfg: dict = None) -> str:
+    """[R1-B B2] folder holding jobtypes.py (+ job-types.json live). Live default, configurable."""
+    env = (os.environ.get("HERMES_JOBTYPES_DIR") or "").strip()
+    if env:
+        return env
+    if isinstance(cfg, dict) and str(cfg.get("tools_dir") or "").strip():
+        return str(cfg["tools_dir"]).strip()
+    return LIVE_TOOLS_DIR
+
+
+def _b4_jobtypes(cfg: dict = None):
+    """[B4/B4b] import jobtypes.py from the configured tools dir (live default at merge)."""
+    tb = _b4_tools_dir(cfg)
+    if tb not in sys.path:
+        sys.path.insert(0, tb)
+    import jobtypes
+    return jobtypes
+
+
+def _b4_tooltrim_args(brief_text: str, key: str = "", cfg: dict = None) -> list:
+    """[B4] E-4: per-job-type -t/-s args from jobtypes.py; any error -> [] (old cmd)."""
+    try:
+        jobtypes = _b4_jobtypes(cfg)
+        jt = jobtypes.classify(brief_text); args = jobtypes.build_args(jt)
+        log(f"TOOLTRIM {key} type={jt} args={' '.join(args)[:200]}")
+        return args
+    except Exception as e:
+        log(f"TOOLTRIM {key} fallback to old cmd: {type(e).__name__}: {e}")
+        return []
+
+
+def _b4b_budget_line(brief_text: str, key: str = "", cfg: dict = None) -> str:
+    """[B4b] E-5: one-line per-type call budget after the brief (the profile ceiling is one value for all types); any error -> "" (prompt unchanged)."""
+    try:
+        jobtypes = _b4_jobtypes(cfg)
+        jt = jobtypes.classify(brief_text)
+        budget = int(jobtypes.call_budget(jt)); wrap = int(budget * 0.8)
+        log(f"BUDGET {key} type={jt} calls={budget} wrap={wrap}")
+        return (f"\n[Call budget: {budget} calls for this {jt} job. At {wrap} calls, "
+                f"checkpoint and wrap up: progress.md, result.md, done.json.]")
+    except Exception as e:
+        log(f"BUDGET {key} fallback to prompt without budget line: {type(e).__name__}: {e}")
+        return ""
+
+
+# ---- [B5 / R1-B B4] per-job-type reasoning effort: FAIL CLOSED, never strip max ----------------
+# Hard jobs (and self-review passes inside any job, handled by verify-guard) must ALWAYS run with
+# --reasoning max. If classification fails or a provider rejects reasoning_effort, the job is HELD /
+# retried WITH the same --reasoning max argv - never relaunched on the old no-reasoning command.
+_B5_PROVIDER_REJECT = re.compile(r"reasoning[_\s-]?effort", re.I)
+B5_MAX_REASONING_RETRIES = 2          # same-argv retries while a provider keeps rejecting reasoning_effort
+B5_HOLD_BACKOFF_S = 300.0             # seconds before the requeued brief is offered to the worker again
+_B5_HOLD_LOGGED: dict = {}            # key -> last hold log time (log throttle)
+
+
+class HoldJob(Exception):
+    """[R1-B B4] Raised when a job must not be launched now (reasoning requirement cannot be
+    guaranteed). start_job raises it BEFORE moving the brief, so the brief stays queued in the
+    inbox and the job is never marked failed."""
+
+
+def _b5_effort_for(brief_text: str, cfg: dict = None) -> tuple:
+    """(job_type, effort) for this brief, effort in {max, normal}. Fail-closed: a classification or
+    job-types.json error raises HoldJob instead of guessing normal effort."""
+    try:
+        jobtypes = _b4_jobtypes(cfg)
+        jt = jobtypes.classify(brief_text)
+        fn = getattr(jobtypes, "reasoning_for_brief", None) or jobtypes.reasoning_for
+        effort = str(fn(brief_text) if fn is getattr(jobtypes, "reasoning_for_brief", None) else fn(jt)).strip().lower()
+        if effort not in ("max", "normal"):
+            raise ValueError(f"bad reasoning effort {effort!r} for type {jt!r}")
+        return jt, effort
+    except HoldJob:
+        raise
+    except Exception as e:
+        raise HoldJob(f"job-type classification failed: {type(e).__name__}: {e}") from e
+
+
+def _b5_reasoning_args(brief_text: str, key: str = "", cfg: dict = None) -> list:
+    """[B4] ["--reasoning", "max"] for hard types, [] for normal. Never falls back to the old command:
+    a classification/config error raises HoldJob so the job stays queued."""
+    try:
+        jt, effort = _b5_effort_for(brief_text, cfg)
+    except HoldJob as e:
+        log(f"REASONING-HOLD {key}: {e}; brief stays queued")
+        raise
+    if effort == "max":
+        log(f"REASONING {key} type={jt} effort=max")
+        return ["--reasoning", "max"]
+    log(f"REASONING {key} type={jt} effort=normal")
+    return []
+
+
+def _b5_cmd_is_max(cmd: list) -> bool:
+    try:
+        i = list(cmd).index("--reasoning")
+        return i + 1 < len(cmd) and str(cmd[i + 1]).strip().lower() == "max"
+    except (ValueError, AttributeError):
+        return False
+
+
+def _b5_assert_hard_max(key: str, brief_text: str, cmd: list, cfg: dict = None) -> None:
+    """[B4] Last line of defence: a hard job can never be launched without --reasoning max."""
+    jt, effort = _b5_effort_for(brief_text, cfg)
+    if effort == "max" and not _b5_cmd_is_max(cmd):
+        raise HoldJob(f"refusing to launch {jt} job {key} without --reasoning max")
+
+
+def _b5_reasoning_rejected(cmd: list, err_text: str) -> bool:
+    """[B4] True only when the failing argv carried --reasoning and the error text names
+    reasoning_effort (e.g. an HTTP 400 from a provider that rejects the parameter)."""
+    try:
+        return "--reasoning" in list(cmd or []) and bool(_B5_PROVIDER_REJECT.search(err_text or ""))
+    except Exception:
+        return False
+
+
+def _b5_hold_after_reject(key: str, s: dict) -> bool:
+    """[R1-B B4] A provider rejected --reasoning max. NEVER strip the flag: retry the SAME argv
+    (still --reasoning max) up to B5_MAX_REASONING_RETRIES times; after that HOLD the job (state
+    held), put its brief back in the inbox and retry later with max. Returns True when a retry was
+    launched (process alive); False when the caller should finalize/cleanup."""
+    try:
+        meta = RUNNING_META.get(key)
+        if not meta:
+            return False
+        cmd = list(meta.get("cmd") or [])
+        if not _b5_cmd_is_max(cmd):
+            return False  # normal-effort job (no --reasoning) or non-max argv: nothing to preserve
+        d = meta["d"]
+        text = ""
+        for name in ("err.log", "output.txt"):
+            try:
+                text += (d / name).read_text(encoding="utf-8", errors="replace")[-8000:]
+            except Exception:
+                pass
+        if not _b5_reasoning_rejected(cmd, text):
+            return False
+        tries = int(s.get("reasoning_retry") or 0)
+        if tries < B5_MAX_REASONING_RETRIES:
+            out = open(d / "output.txt", "ab"); err = open(d / "err.log", "ab")
+            p2 = subprocess.Popen(cmd, cwd=meta["cwd"], env=meta["env"], stdout=out, stderr=err,
+                                  stdin=subprocess.DEVNULL, creationflags=0x08000000 | 0x00000200)
+            out.close(); err.close()
+            RUNNING[key] = p2
+            s.update({"state": "running", "pid": p2.pid, "reasoning_retry": tries + 1})
+            save_json(STATE / f"{key}.json", s)
+            log(f"REASONING {key} provider rejected reasoning_effort -> retry {tries + 1}/{B5_MAX_REASONING_RETRIES} WITH --reasoning max (flag kept)")
+            return True
+        # retries exhausted -> HOLD: no further run until the backoff passes; brief requeued for a max retry
+        backoff = float(os.environ.get("HERMES_B5_HOLD_BACKOFF_S") or B5_HOLD_BACKOFF_S)
+        until = time.time() + backoff
+        s.update({"state": "held", "ended": time.time(), "reasoning_retry": tries,
+                  "hold_reason": "provider rejected reasoning_effort; --reasoning max not available",
+                  "retry_after": until})
+        save_json(STATE / f"{key}.json", s)
+        inbox_brief = INBOX / f"{key}.md"
+        if not inbox_brief.exists() and (d / "brief.md").exists():
+            shutil.copyfile(d / "brief.md", inbox_brief)
+        log(f"REASONING-HOLD {key}: provider rejected reasoning_effort after {tries} retries -> job HELD (never run at normal effort); brief requeued, next try after {time.strftime('%H:%M:%S', time.localtime(until))}")
+        return False
+    except Exception as e:
+        log(f"REASONING-HOLD-ERR {key}: {type(e).__name__}: {e}")
+        return False
+
+
+# [R1-B C5] Narrow job-profile allowlist. Live NUC queue jobs use hermes-slave; REWORK1 C C2 gave the
+# laptops the same hermes-slave profile (cloned from HARD, worker.json "job_profile": "hermes-slave");
+# the TEST copy uses hermes-tune. Any other profile (including path-like names) is refused.
+ALLOWED_JOB_PROFILES = ("hermes-slave", "hermes-tune")
 
 
 def resolve_job_profile(cfg: dict) -> str:
-    """F3-3: the Hermes profile every job runs in is chosen by config (worker.json "job_profile").
-    Refuses a missing/empty profile and the default profile, so a job can never fall back to Retarded Hermes."""
+    """F3-3 + C5: the Hermes profile every job runs in is chosen by config (worker.json "job_profile").
+    Refuses missing/empty/invalid names, the default profile and anything outside the narrow
+    allowlist ALLOWED_JOB_PROFILES, so a job can never fall back to Retarded Hermes or an unplanned
+    profile; the brief stays queued (ValueError -> CONFIG-FAIL, never marked failed)."""
     raw = cfg.get("job_profile") if isinstance(cfg, dict) else None
     prof = raw.strip() if isinstance(raw, str) else ""
     if not prof:
@@ -619,86 +804,43 @@ def resolve_job_profile(cfg: dict) -> str:
         raise ValueError("job_profile 'default' is refused (would run jobs in Retarded Hermes); set a named profile")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", prof):
         raise ValueError(f"job_profile {prof!r} is not a valid profile name")
+    if prof not in ALLOWED_JOB_PROFILES:
+        raise ValueError(f"job_profile {prof!r} is not in the allowed job-profile allowlist "
+                         f"{list(ALLOWED_JOB_PROFILES)}; refusing (brief stays queued)")
     return prof
 
 
-# B7d: per-launch provider pin written by the dispatcher (inbox <key>.pin.json -> <job>/provider_pin.json).
-# Mirrors provider_spread._PINS (tests/test_b7d_provider_pin.py checks they match). Flags only: no keys in files.
-PROVIDER_PINS = {
-    "openkodo": {"cli_provider": "openkodo", "cli_model": "deepseek-v4.1-flash-1214"},
-    "opencode_go": {"cli_provider": "opencode-go", "cli_model": "deepseek-v4.1-flash"},
-    "goat": {"cli_provider": "commandcode", "cli_model": "deepseek/deepseek-v4.1-flash"},
-}
-
-
-def validate_provider_pin(raw) -> dict:
-    """B7d: validate a provider pin dict -> {"provider", "cli_provider", "cli_model"}.
-    Unknown / mismatched / Nebius pins raise ValueError so a job never launches on a guessed provider."""
-    if not isinstance(raw, dict):
-        raise ValueError("provider_pin.json must be a JSON object")
-    prov = str(raw.get("provider") or "").strip().lower()
-    if prov == "nebius":
-        raise ValueError("provider_pin.json: Nebius is never used")
-    if prov not in PROVIDER_PINS:
-        raise ValueError(f"provider_pin.json: unknown provider {prov!r} (allowed: {', '.join(PROVIDER_PINS)})")
-    want = PROVIDER_PINS[prov]
-    cp = str(raw.get("cli_provider") or want["cli_provider"])
-    cm = str(raw.get("cli_model") or want["cli_model"])
-    if cp != want["cli_provider"] or cm != want["cli_model"]:
-        raise ValueError(f"provider_pin.json: {prov} pin must be --provider {want['cli_provider']} -m {want['cli_model']} "
-                         f"(got --provider {cp} -m {cm})")
-    return {"provider": prov, "cli_provider": cp, "cli_model": cm}
-
-
-def read_provider_pin(d):
-    """B7d: optional <job>/provider_pin.json -> validated pin dict, or None when absent."""
-    p = Path(d) / "provider_pin.json"
-    if not p.is_file():
-        return None
-    try:
-        raw = json.loads(p.read_text(encoding="utf-8-sig"))
-    except Exception as e:
-        raise ValueError(f"provider_pin.json is not valid JSON: {e!r}")
-    return validate_provider_pin(raw)
-
-
 def build_hermes_cmd(cfg: dict, brief_text: str, d) -> list:
-    """Exact hermes argv for one job: always -p <job_profile> (never the default profile).
-    B7d: a provider_pin.json in the job folder adds the --provider / -m pin flags (never --api-key)."""
+    """Exact hermes argv for one job: always -p <job_profile> (never the default profile)."""
     prof = resolve_job_profile(cfg)
-    cmd = list(cfg["hermes_cmd"]) + ["-p", prof]
-    pin = read_provider_pin(d)
-    if pin:
-        cmd += ["--provider", pin["cli_provider"], "-m", pin["cli_model"]]
-    return cmd + ["-z", build_job_prompt(d, brief_text), "--usage-file", str(Path(d) / "usage.json")]
+    cmd = list(cfg["hermes_cmd"]) + ["-p", prof, "-z", build_job_prompt(d, brief_text, cfg), "--usage-file", str(Path(d) / "usage.json")]
+    cmd += _b4_tooltrim_args(brief_text, getattr(d, "name", ""), cfg)  # [B4] per-job-type -t/-s trim; [] on any error
+    cmd += _b5_reasoning_args(brief_text, getattr(d, "name", ""), cfg)  # [R1-B B4] --reasoning max for hard types; HoldJob on classification error
+    _b5_assert_hard_max(getattr(d, "name", ""), brief_text, cmd, cfg)  # [R1-B B4] hard job can never go out without max
+    return cmd
 
 
 def start_job(key: str, brief: Path, cfg: dict) -> None:
     profile = resolve_job_profile(cfg)  # refuse empty/default BEFORE touching the brief or launching anything
     d = JOBS / key
+    try:
+        brief_text = brief.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        brief_text = ""
+    # [R1-B B4] build + validate the command BEFORE moving the brief: a HoldJob leaves it queued in the inbox.
+    cmd = build_hermes_cmd(cfg, brief_text, d)
     (d / "work").mkdir(parents=True, exist_ok=True)
-    # B7d: pull the provider pin out of the inbox and validate it BEFORE the brief is moved, so a bad pin
-    # leaves the brief queued (loop() ValueError path) instead of launching on a guessed provider.
-    pbox = INBOX / (key + ".pin.json")
-    if pbox.is_file():
-        try:
-            shutil.move(str(pbox), str(d / "provider_pin.json"))
-        except Exception as e:
-            log(f"PIN-MOVE-ERR {key}: {e!r}")
-    read_provider_pin(d)
-    shutil.move(str(brief), str(d / "brief.md"))
+    dst_brief = d / "brief.md"
+    if dst_brief.exists():
+        dst_brief.unlink()  # retry after a hold: replace the previous copy
+    shutil.move(str(brief), str(dst_brief))
     env = dict(os.environ)
     env["HERMES_HOME"] = cfg.get("hermes_home", r"C:\hermes\home")
     env["PYTHONIOENCODING"] = "utf-8"
     env["HERMES_DEVICE_ROUTER_JOB"] = key
-    try:
-        brief_text = (d / "brief.md").read_text(encoding="utf-8", errors="replace")
-    except Exception:
-        brief_text = ""
     hard = brief_is_hard(brief_text)
     env.pop("HERMES_MANAGED_DIR", None)
     env.update({str(k): str(v) for k, v in (cfg.get("env") or {}).items()})
-    cmd = build_hermes_cmd(cfg, brief_text, d)
     out = open(d / "output.txt", "wb"); err = open(d / "err.log", "wb")
     p = subprocess.Popen(cmd, cwd=str(d / "work"), env=env, stdout=out, stderr=err, stdin=subprocess.DEVNULL,
                          creationflags=0x08000000 | 0x00000200)  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
@@ -707,6 +849,7 @@ def start_job(key: str, brief: Path, cfg: dict) -> None:
                                       "worker_pid": os.getpid(), "profile": profile})
     init_heartbeat(key)
     RUNNING[key] = p
+    RUNNING_META[key] = {"cmd": cmd, "cwd": str(d / "work"), "env": env, "d": d, "profile": profile}  # [B5] fallback retry
     schedule_job_title(key, env["HERMES_HOME"], time.time())
     log(f"START {key} pid={p.pid} ram={ram_pct()}% difficulty={'hard' if hard else 'easy'} profile={profile}")
 
@@ -749,6 +892,7 @@ def print_cmd(argv: list) -> int:
         print(json.dumps({"error": str(e), "config": str(cfg_path), "dry_run": True}, indent=1))
         return 1
     print(json.dumps({"dry_run": True, "config": str(cfg_path), "job_profile": prof,
+                      "tools_dir": _b4_tools_dir(cfg_data),
                       "difficulty": "hard" if brief_is_hard(brief_text) else "easy",
                       "argv": cmd, "command": subprocess.list2cmdline(cmd)}, indent=1))
     return 0
@@ -788,9 +932,18 @@ def loop() -> None:
             rc = p.poll()
             if rc is not None:
                 s = load_json(STATE / f"{key}.json", {})
+                # [R1-B B4] provider rejected reasoning_effort -> retry WITH --reasoning max, then HOLD; never strip max
+                if rc != 0 and _b5_hold_after_reject(key, s):
+                    continue
+                if rc != 0 and s.get("state") == "held":
+                    RUNNING.pop(key, None)
+                    RUNNING_META.pop(key, None)
+                    forget_heartbeat(key)
+                    continue
                 s.update({"state": "done" if rc == 0 else "failed", "exit": rc, "ended": time.time()})
                 save_json(STATE / f"{key}.json", s)
                 RUNNING.pop(key, None)
+                RUNNING_META.pop(key, None)
                 forget_heartbeat(key)
                 log(f"END {key} exit={rc}")
                 try:
@@ -811,8 +964,17 @@ def loop() -> None:
                     pass
         if cfg_ok and not (BASE / "WORKER-STOP").exists() and cfg.get("hermes_cmd"):
             for b in sorted(INBOX.glob("*.md"), key=lambda f: f.stat().st_mtime):
+                _hs = load_json(STATE / f"{b.stem}.json", {})
+                if isinstance(_hs, dict) and _hs.get("state") == "held" and float(_hs.get("retry_after") or 0) > time.time():
+                    continue  # [R1-B B4] held (max reasoning unavailable): retry only after the backoff
                 try:
                     start_job(b.stem, b, cfg)
+                except HoldJob as e:
+                    # [R1-B B4] classification/reasoning requirement cannot be met: brief stays queued, nothing marked failed
+                    if time.time() - _B5_HOLD_LOGGED.get(b.stem, 0) > 60:
+                        log(f"REASONING-HOLD {b.stem}: {e}; brief stays queued")
+                        _B5_HOLD_LOGGED[b.stem] = time.time()
+                    break
                 except ValueError as e:
                     # F3-3 profile refusal: never mark the job failed or delete its brief; leave it queued
                     log(f"CONFIG-FAIL {b.stem}: {e}; brief stays queued")

@@ -1,0 +1,313 @@
+{
+  "schema": "hermes-curator-report/1",
+  "generated": "2026-12-16T22:43:43-08:00",
+  "date": "2026-12-16",
+  "run": "20261216-224343",
+  "mode": {
+    "dry_run": false,
+    "llm": true,
+    "force_worse": false,
+    "skills_root": "C:\\hermes\\home\\profiles\\hermes-tune\\skills\\tuning",
+    "since": ""
+  },
+  "config": {
+    "max_skill_bytes": 8000,
+    "max_pack_bytes": 64000,
+    "keep_backups": 14,
+    "min_calls": 10,
+    "repeat_threshold": 2,
+    "similarity": 0.25,
+    "match_min": 0.5,
+    "fallback_skill": "job-runbook",
+    "llm_profile": "hermes-tune",
+    "bullets_per_cluster": 1,
+    "max_bullet_chars": 240
+  },
+  "inbox": {
+    "dir": "C:\\AI\\shared\\hermes-tuning\\b\\lessons-inbox",
+    "files": 1,
+    "lines": 18,
+    "malformed": [],
+    "new": 18,
+    "pending_singles": [
+      "129c41c40137",
+      "e8f874341d88",
+      "ce4473f213fc",
+      "f901b24b134f",
+      "3319c1a2a167"
+    ]
+  },
+  "pack_before_bytes": 45094,
+  "clusters": [
+    {
+      "id": "129c41c40137",
+      "size": 1,
+      "lesson": "G104 backlog briefs reused focus job numbers G105-G108 and port 9045; reserve job numbers and ports before writing a brief and check briefs, running jobs and status.txt first",
+      "lessons": [
+        "129c41c40137"
+      ],
+      "target": null,
+      "target_reason": null,
+      "status": "waiting",
+      "before": null,
+      "after": null,
+      "bullets": []
+    },
+    {
+      "id": "1b38606a823f",
+      "size": 2,
+      "lesson": "done.json was missing in the job root while result.md existed; write done.json next to result.md and keep the self-score line in result.md equal to the self-score field in done.json",
+      "lessons": [
+        "47b0cf89538b",
+        "1b38606a823f"
+      ],
+      "target": "job-runbook",
+      "target_reason": "best match 0.71",
+      "status": "APPLIED",
+      "before": 85,
+      "after": 100,
+      "bullets": [
+        "If done.json is missing from the job root while result.md existed, write done.json next to result.md and keep the self-score line in result.md equal to the self-score field in done.json."
+      ],
+      "patch_source": "llm",
+      "detail": "85 -> 100, backup C:\\AI\\shared\\hermes-tuning\\b\\curator\\backups\\20261216-224356\\job-runbook"
+    },
+    {
+      "id": "e8f874341d88",
+      "size": 1,
+      "lesson": "vision caught phone title and HUD overlaps the eye missed; keep judging one title and one mid screenshot per viewport with the vision tool",
+      "lessons": [
+        "e8f874341d88"
+      ],
+      "target": null,
+      "target_reason": null,
+      "status": "waiting",
+      "before": null,
+      "after": null,
+      "bullets": []
+    },
+    {
+      "id": "ce4473f213fc",
+      "size": 1,
+      "lesson": "a .done marker existed with no result report (marketing H59); every job writes its result file before exiting and a missing report is a failed job until QA is confirmed",
+      "lessons": [
+        "ce4473f213fc"
+      ],
+      "target": null,
+      "target_reason": null,
+      "status": "waiting",
+      "before": null,
+      "after": null,
+      "bullets": []
+    },
+    {
+      "id": "f901b24b134f",
+      "size": 1,
+      "lesson": "9 active games jobs died together with exit=-1 because hermes chat workers were bulk-killed mid-run; never kill hermes chat or runner worker processes mid-run",
+      "lessons": [
+        "f901b24b134f"
+      ],
+      "target": null,
+      "target_reason": null,
+      "status": "waiting",
+      "before": null,
+      "after": null,
+      "bullets": []
+    },
+    {
+      "id": "deb9dde719e2",
+      "size": 2,
+      "lesson": "review loop 1 (6/10): reviewer could not open any deliverable because the build lived only in jobs-local; copy build, upload and qa into the shared job folder in the same pass that creates them",
+      "lessons": [
+        "deb9dde719e2",
+        "f810b04eacd2"
+      ],
+      "target": "job-runbook",
+      "target_reason": "skill_hint",
+      "status": "APPLIED",
+      "before": 100,
+      "after": 100,
+      "bullets": [
+        "Reviewer cannot open anything under jobs-local, so every deliverable (build, upload, qa) must be copied to the shared job folder by the same step that creates it."
+      ],
+      "patch_source": "llm",
+      "detail": "100 -> 100, backup C:\\AI\\shared\\hermes-tuning\\b\\curator\\backups\\20261216-224356\\job-runbook"
+    },
+    {
+      "id": "3319c1a2a167",
+      "size": 1,
+      "lesson": "G93-rot-stack FAIL exit=1 after 94s (attempt 1) - exited before 2 min; read the .err.log for the startup or router error before retry",
+      "lessons": [
+        "3319c1a2a167"
+      ],
+      "target": null,
+      "target_reason": null,
+      "status": "waiting",
+      "before": null,
+      "after": null,
+      "bullets": []
+    },
+    {
+      "id": "1fb99ec1f196",
+      "size": 3,
+      "lesson": "meta panel text was pure fractions of sf (9-11px) on wide screens and the achievement float drew over the results card; clamp text at the 12px floor and check overlap on wide screens",
+      "lessons": [
+        "e2c2e90bb411",
+        "1fb99ec1f196",
+        "935b7c35fb07"
+      ],
+      "target": "phaser-arcade-build",
+      "target_reason": "skill_hint",
+      "status": "APPLIED",
+      "before": 85,
+      "after": 100,
+      "bullets": [
+        "Clamp meta panel text at the 12px floor, never pure fractions of sf (drops to 9-11px on wide screens); then check the achievement float does not draw over the results card on wide screens."
+      ],
+      "patch_source": "llm",
+      "detail": "85 -> 100, backup C:\\AI\\shared\\hermes-tuning\\b\\curator\\backups\\20261216-224356\\phaser-arcade-build"
+    },
+    {
+      "id": "62774cd875a4",
+      "size": 2,
+      "lesson": "Poki detection missed *.poki-gdn.com and the ad timeout could resume the game under a real ad; ship one zip per portal with that portal's SDK script in index.html and never time out an ad after adStarted",
+      "lessons": [
+        "62774cd875a4",
+        "5943104412ac"
+      ],
+      "target": "portal-ads-and-upload-kit",
+      "target_reason": "skill_hint",
+      "status": "APPLIED",
+      "before": 85,
+      "after": 100,
+      "bullets": [
+        "Pre-upload gate: test the built zip's Poki detection on *.poki-gdn.com and confirm adstarted blocks every timeout path; ship one zip per portal, only that portal's SDK script in index.html."
+      ],
+      "patch_source": "llm",
+      "detail": "85 -> 100, backup C:\\AI\\shared\\hermes-tuning\\b\\curator\\backups\\20261216-224356\\portal-ads-and-upload-kit"
+    },
+    {
+      "id": "237421820261",
+      "size": 2,
+      "lesson": "sim numbers were written into the design doc from pruned console output and had to be recomputed; write every number to a JSON or txt file in work and generate the doc numbers from those files, never retype from stdout",
+      "lessons": [
+        "237421820261",
+        "ee7f462de01f"
+      ],
+      "target": "self-check-before-submit",
+      "target_reason": "skill_hint",
+      "status": "APPLIED",
+      "before": 85,
+      "after": 100,
+      "bullets": [
+        "Sim numbers copied from pruned console output had to be recomputed twice: write every number to a JSON or txt file in work, then generate the doc numbers from those files, never retype stdout."
+      ],
+      "patch_source": "llm",
+      "detail": "85 -> 100, backup C:\\AI\\shared\\hermes-tuning\\b\\curator\\backups\\20261216-224356\\self-check-before-submit"
+    },
+    {
+      "id": "31181f49ec8d",
+      "size": 2,
+      "lesson": "there was no ?debug=1 overlay, 11px captions breached the wide-screen floor and the FEAT achievement floated over the game-over title; ship the ?debug=1 overlay and clamp text on wide screens",
+      "lessons": [
+        "31181f49ec8d",
+        "90f3455f9092"
+      ],
+      "target": "self-check-before-submit",
+      "target_reason": "skill_hint",
+      "status": "APPLIED",
+      "before": 85,
+      "after": 100,
+      "bullets": [
+        "Ship the working ?debug=1 overlay, clamp captions to the wide-screen floor (11px fails), and keep the achievement toast off the game-over title."
+      ],
+      "patch_source": "llm",
+      "detail": "85 -> 100, backup C:\\AI\\shared\\hermes-tuning\\b\\curator\\backups\\20261216-224356\\self-check-before-submit"
+    }
+  ],
+  "staging": [],
+  "actions": [
+    {
+      "skill": "job-runbook",
+      "reason": "repeat x2 via llm",
+      "bullets": [
+        "If done.json is missing from the job root while result.md existed, write done.json next to result.md and keep the self-score line in result.md equal to the self-score field in done.json."
+      ],
+      "before": 85,
+      "after": 100,
+      "status": "APPLIED",
+      "backup": "C:\\AI\\shared\\hermes-tuning\\b\\curator\\backups\\20261216-224356\\job-runbook",
+      "sha_ok": null,
+      "detail": "85 -> 100, backup C:\\AI\\shared\\hermes-tuning\\b\\curator\\backups\\20261216-224356\\job-runbook"
+    },
+    {
+      "skill": "job-runbook",
+      "reason": "repeat x2 via llm",
+      "bullets": [
+        "Reviewer cannot open anything under jobs-local, so every deliverable (build, upload, qa) must be copied to the shared job folder by the same step that creates it."
+      ],
+      "before": 100,
+      "after": 100,
+      "status": "APPLIED",
+      "backup": "C:\\AI\\shared\\hermes-tuning\\b\\curator\\backups\\20261216-224356\\job-runbook",
+      "sha_ok": null,
+      "detail": "100 -> 100, backup C:\\AI\\shared\\hermes-tuning\\b\\curator\\backups\\20261216-224356\\job-runbook"
+    },
+    {
+      "skill": "phaser-arcade-build",
+      "reason": "repeat x3 via llm",
+      "bullets": [
+        "Clamp meta panel text at the 12px floor, never pure fractions of sf (drops to 9-11px on wide screens); then check the achievement float does not draw over the results card on wide screens."
+      ],
+      "before": 85,
+      "after": 100,
+      "status": "APPLIED",
+      "backup": "C:\\AI\\shared\\hermes-tuning\\b\\curator\\backups\\20261216-224356\\phaser-arcade-build",
+      "sha_ok": null,
+      "detail": "85 -> 100, backup C:\\AI\\shared\\hermes-tuning\\b\\curator\\backups\\20261216-224356\\phaser-arcade-build"
+    },
+    {
+      "skill": "portal-ads-and-upload-kit",
+      "reason": "repeat x2 via llm",
+      "bullets": [
+        "Pre-upload gate: test the built zip's Poki detection on *.poki-gdn.com and confirm adstarted blocks every timeout path; ship one zip per portal, only that portal's SDK script in index.html."
+      ],
+      "before": 85,
+      "after": 100,
+      "status": "APPLIED",
+      "backup": "C:\\AI\\shared\\hermes-tuning\\b\\curator\\backups\\20261216-224356\\portal-ads-and-upload-kit",
+      "sha_ok": null,
+      "detail": "85 -> 100, backup C:\\AI\\shared\\hermes-tuning\\b\\curator\\backups\\20261216-224356\\portal-ads-and-upload-kit"
+    },
+    {
+      "skill": "self-check-before-submit",
+      "reason": "repeat x2 via llm",
+      "bullets": [
+        "Sim numbers copied from pruned console output had to be recomputed twice: write every number to a JSON or txt file in work, then generate the doc numbers from those files, never retype stdout."
+      ],
+      "before": 85,
+      "after": 100,
+      "status": "APPLIED",
+      "backup": "C:\\AI\\shared\\hermes-tuning\\b\\curator\\backups\\20261216-224356\\self-check-before-submit",
+      "sha_ok": null,
+      "detail": "85 -> 100, backup C:\\AI\\shared\\hermes-tuning\\b\\curator\\backups\\20261216-224356\\self-check-before-submit"
+    },
+    {
+      "skill": "self-check-before-submit",
+      "reason": "repeat x2 via llm",
+      "bullets": [
+        "Ship the working ?debug=1 overlay, clamp captions to the wide-screen floor (11px fails), and keep the achievement toast off the game-over title."
+      ],
+      "before": 85,
+      "after": 100,
+      "status": "APPLIED",
+      "backup": "C:\\AI\\shared\\hermes-tuning\\b\\curator\\backups\\20261216-224356\\self-check-before-submit",
+      "sha_ok": null,
+      "detail": "85 -> 100, backup C:\\AI\\shared\\hermes-tuning\\b\\curator\\backups\\20261216-224356\\self-check-before-submit"
+    }
+  ],
+  "rollbacks": [],
+  "run_dir": "C:\\AI\\shared\\hermes-tuning\\b\\curator\\backups\\20261216-224356",
+  "status": "APPLIED",
+  "pack_after_bytes": 46277
+}

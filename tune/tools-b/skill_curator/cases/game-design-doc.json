@@ -1,0 +1,27 @@
+{
+  "skill": "game-design-doc",
+  "required": [
+    "Numbers ledger",
+    "5,000 words",
+    "13+",
+    "source of truth"
+  ],
+  "forbidden": [
+    "FIXME",
+    "TBD",
+    "lorem ipsum"
+  ],
+  "lessons": [
+    {
+      "id": "numbers-ledger",
+      "groups": [
+        [
+          "numbers ledger"
+        ],
+        [
+          "source of truth"
+        ]
+      ]
+    }
+  ]
+}
