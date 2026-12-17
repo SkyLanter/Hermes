@@ -34,5 +34,8 @@
  ],
  "game_design_missing.json": [
   "game-design design doc missing (none of the files listed in done.json exists)"
+ ],
+ "result_table_only.json": [
+  "result.md self-score line missing (only a loop table score found)"
  ]
 }

@@ -631,6 +631,8 @@ def gate_check(d, review_cfg=None):
         missing.append("result.md missing")
     elif parsed.get("score") is None:
         missing.append("result.md self-score not found")
+    elif parsed.get("score_source") == "loop_table_last_score":
+        missing.append("result.md self-score line missing (only a loop table score found)")
     elif ds is not None and abs(float(parsed["score"]) - ds) > 1e-9:
         missing.append(f"result.md self-score {parsed['score']:g} != done.json self_score {ds:g}")
     # 5. game kinds

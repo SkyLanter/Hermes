@@ -43,6 +43,7 @@ def apply_override(job_dir, over):
     """Apply a done.json override (and keep result.md in sync unless _result_md_score is given)."""
     over = dict(over)
     rms = over.pop("_result_md_score", None)
+    rmd = over.pop("_result_md", None)
     dj = job_dir / "done.json"
     done = json.loads(dj.read_text(encoding="utf-8"))
     merge_dict(done, over)
@@ -54,6 +55,8 @@ def apply_override(job_dir, over):
         t = rp.read_text(encoding="utf-8")
         t = re.sub(r"(?m)^Self-score:.*$", f"Self-score: {float(rms):g}/10", t)
         rp.write_text(t, encoding="utf-8")
+    if rmd is not None:
+        (job_dir / "result.md").write_text(rmd, encoding="utf-8")
 
 
 def make_test_d(jobs):
