@@ -275,3 +275,27 @@ state-preserving restore instead of restoring the backup state.
 - Keep the NUC administrator deferral, no Acer reboots, no Windows Update, live queue paused until accepted.
 - This plan does not touch the running test dispatcher (pid 9948) or test worker (pid 18592); the A1 end-to-end
   proof uses the test queue/temp instance, not live.
+
+## 10. R1-C rework additions (Batch C defects C1-C4; merge-time actions)
+
+- C1 result copies: the dispatcher's result pull is exempt from the 15 s call cap (`transfer_timeout`: base 120 s +
+  bytes / 1 MiB/s, max 7200 s), copies to `<name>.part` staging and verifies file count + exact per-file sizes before
+  replacing the delivered folder; an interrupted copy is retried (`transfer_retries`, default 2 extra attempts) and
+  then flagged (collect requeues as infra, job is NOT marked done). Merge smoke: run one real laptop job with
+  results, check the dispatcher log for `DELIVERY <key>: build\ <- remote ... VERIFIED (count+bytes)`.
+  No config change needed (`transfer_*` keys optional; defaults match).
+- C2 laptop profile: before unpausing, run `tune\proposed-live\laptop-profile\setup-laptop-slave-profile.ps1
+  -Apply` on Scar and on Acer (creates `hermes-slave` cloned from `HARD`, backs up and updates `worker.json` with
+  `"job_profile": "hermes-slave"`); evidence and rollback in that folder's README. Needs the REWORK1 B reconciled
+  `worker.py` (same file as `slave-jobs/worker.py.patch`); the laptops' `worker.py` is byte-identical to the NUC
+  live file (sha256 021c3a474675) and has no `job_profile` support yet.
+- C3 single task name: `HermesMerge-DeviceRouterWorker` (registered by repo-D E-9-laptop-autostart together with
+  `HermesMerge-HermesGateway`). The tune package `proposed-live/laptop-runners` no longer ships an installer; its
+  restart patch defaults to that task name. E-9 backs up and replaces a legacy-name task (`DeviceRouterWorker`) if
+  one exists, no duplicates.
+- C4 hard never on the Acer: config `overflow_order` hard is `["scar"]` (see `03-c1-routing-config.md`), and the
+  code enforces `HARD_NEVER_DEVICES = ("acer",)` in `route_order`, `device_check` and `launch`. Hard jobs stay
+  queued when NUC and Scar are unavailable, including retries, infra re-queues and laptop-to-laptop overflow.
+  Merge smoke: `overflow-sim.py --dispatcher <live dispatcher.py>` shows hard scenarios never mentioning acer.
+- Laptop `worker.json`: keep each laptop's existing `hermes_cmd`/`env` keys (Acer uses the payload venv
+  `python.exe -m hermes_cli.main`); only `job_profile` is added by the setup script.

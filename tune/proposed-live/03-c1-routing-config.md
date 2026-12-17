@@ -2,13 +2,15 @@
 
 Not applied by the C1 job. The live config lives on the NUC at `C:\AI\device-router\config.json` and is maintained by
 Retard at merge time. This note lists the keys to add/change there so the live dispatcher implements Boss's machine
-roles (NUC first while under 80% RAM, overflow hard -> Scar, easy -> Acer while under 85%, both gates leave >= 2 GB
-reserved).
+roles (NUC first while under 80% RAM, overflow hard -> Scar ONLY, easy -> Acer then Scar while under 85%, both gates
+leave >= 2 GB reserved). R1-C C4: a hard job must NEVER go to the Acer; the code enforces this
+(`HARD_NEVER_DEVICES = ("acer",)` in `route_order`/`device_check`/`launch`) even if a config still lists acer for hard.
 
 ## What the live config has today (read-only check 2026-12-16)
 
 - `difficulty_map`: `hard -> [scar, acer]`, `easy -> [acer, scar]` (no NUC in the overflow lists; the live dispatcher
-  puts `primary` first itself, so the effective order is already NUC -> overflow lists).
+  puts `primary` first itself). `difficulty_map` is legacy: `overflow_order` replaces it, and for hard jobs the Acer
+  is dropped by `HARD_NEVER_DEVICES` whatever either list says.
 - `devices.nuc`: `ram_gate_pct 80`, `max_jobs null`; `devices.scar` / `devices.acer`: `ram_gate_pct 85`.
 - No `ram_cost_pct`, `reserve_gb`, `overflow_order`, `nuc_first`, `peak_hold_enabled`, `expected_minutes`,
   `provider_health_enabled`, `provider_stale_s`, `limit_retry_s`, `infra_avoid_s` keys yet (defaults in
@@ -19,7 +21,8 @@ reserved).
 ```json
 {
     "nuc_first": true,
-    "overflow_order": {"hard": ["scar", "acer"], "easy": ["acer", "scar"]},
+    "overflow_order": {"hard": ["scar"], "easy": ["acer", "scar"]},
+    "transfer_base_s": 120, "transfer_min_bps": 1048576, "transfer_max_s": 7200, "transfer_retries": 2,
     "ram_cost_pct": {"design": 4, "prototype": 8, "build": 15, "polish": 10, "packaging": 4,
                      "writing": 2, "research": 3, "coding": 6, "review": 2, "ops": 2, "default": 5},
     "reserve_gb": 2.0,
@@ -50,6 +53,10 @@ Notes for the merge:
 - `ram_gb` per device is optional (report `ram_gb` wins; fallback 16). NUC measured 15.5 GB total on 2026-12-16;
   set the laptops' real values if known, otherwise the default 16 is used for the 2 GB reserve check.
 - `peak_hold_enabled` stays **false** until Boss turns E-6 on (tuning jobs run during peak).
-- Keep `difficulty_map` as is: it is the legacy fallback when `overflow_order` is absent.
+- Keep `difficulty_map` as is: it is the legacy fallback when `overflow_order` is absent (hard still never gets the
+  Acer because `route_order` filters `HARD_NEVER_DEVICES` after reading either list).
+- R1-C C1: `transfer_base_s` / `transfer_min_bps` / `transfer_max_s` / `transfer_retries` size the result-copy
+  timeout (`clamp(base + bytes/min_bps, base, max)`; defaults above give a 400 MB result 520 s instead of the 15 s
+  call cap). They are optional - the dispatcher defaults match.
 - Deploy of the live dispatcher itself is Retard's call; this job only deployed the TEST copy
   (`deploy-test.ps1 -Part dispatcher`).

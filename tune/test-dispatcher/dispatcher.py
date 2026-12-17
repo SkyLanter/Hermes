@@ -58,6 +58,13 @@ Routing core (Batch C1, audit F3-4 / F3-6 / F3-7 / E-6). Every feature has a con
   * ROUTE log: one line per routing decision in dispatcher.log, e.g.
     "ROUTE <id> type=build prio=normal -> nuc | nuc ram 72% projected 77% < 80 | scar offline | reason=ok"
     logged when the decision or reason changes, and always immediately before every START line.
+  * R1-C C1 result copies: pull_results() is the only call path exempt from the 15 s cap; it uses a size-aware
+    timeout (transfer_timeout: base 120 s + bytes/1 MiB/s, max 7200 s), copies to <name>.part staging, verifies
+    file count + exact per-file sizes, retries (transfer_retries) and never delivers a partial copy (collect()
+    requeues on an incomplete delivery instead of marking the job done).
+  * R1-C C4 hard never on Acer: HARD_NEVER_DEVICES = ("acer",) is filtered out of route_order() for hard jobs
+    whatever config/overflow_order/difficulty_map says, device_check() refuses it, launch() refuses a direct
+    hard->acer launch, and DEFAULT_CFG overflow_order hard is ["scar"] (easy ["acer","scar"]).
   * E-6 peak-aware scheduling: peak = Mon-Fri 01:00-04:00 and 06:00-10:00 UTC (= 5-8 PM and 10 PM-2 AM Pacific, i.e.
     Sunday 5 PM through Friday 2 AM PT, the UTC day offset handled by evaluating the fixed UTC windows). Weekends are
     off-peak all day. Fixed PST rule documented here instead of zoneinfo: Pacific is UTC-8 in December/January; if the
@@ -65,7 +72,7 @@ Routing core (Batch C1, audit F3-4 / F3-6 / F3-7 / E-6). Every feature has a con
     design, prototype, build, polish) is held during peak unless >= peak_min_offpeak (0.70) of its expected_minutes[type]
     falls in off-peak; brief header urgent: yes bypasses the hold. Running jobs continue; providers never change.
 """
-import ctypes, datetime, hashlib, json, os, queue, re, shutil, sqlite3, subprocess, sys, threading, time
+import base64, ctypes, datetime, hashlib, json, os, queue, re, shutil, sqlite3, subprocess, sys, threading, time
 from pathlib import Path
 
 BASE = Path(r"C:\AI\shared\hermes-tuning\test-dispatcher")
@@ -80,6 +87,13 @@ STATEF = BASE / "dispatcher-state.json"
 LOG = BASE / "dispatcher.log"
 HEARTBEAT = BASE / "dispatcher-heartbeat.json"   # F3-5 dispatcher heartbeat (worker.py owns BASE/heartbeat.json)
 CALL_TIMEOUT_MAX = 15.0                          # F3-5: no synchronous slow call may block the loop longer than this
+# R1-C C1: result transfers (pull_results) are the only calls exempt from the 15 s loop cap. Their timeout is
+# size-aware: transfer_base_s + bytes / transfer_min_bps, clamped to [base, max]. Probes keep the 15 s cap.
+TRANSFER_BASE_S = 120.0
+TRANSFER_MIN_BPS = 1048576.0     # design floor 1 MiB/s: a 400 MB result gets 120 + 400 = 520 s (LAN scp is faster)
+TRANSFER_MAX_S = 7200.0
+TRANSFER_RETRIES = 2             # extra attempts per item (attempts = 1 + retries); each attempt is verified
+HARD_NEVER_DEVICES = ("acer",)   # Boss rule (R1-C C4): a hard job must NEVER run on the Acer, on any path
 PY_REMOTE = r"C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe"
 WORKER = r"C:\AI\shared\hermes-tuning\test-dispatcher\worker.py"
 for _d in (QUEUE, BASE / "inbox", DROPPED):
@@ -118,7 +132,11 @@ DEFAULT_CFG = {
                           "goat": "limit-state-commandcode.json"},
     # F3-7: Boss's machine order (nuc first while under its gate, then overflow by difficulty), configurable.
     "nuc_first": True,
-    "overflow_order": {"hard": ["scar", "acer"], "easy": ["acer", "scar"]},
+    # R1-C C4: hard overflow is Scar ONLY - the Acer is never a hard-job device (also enforced in code by
+    # HARD_NEVER_DEVICES, so a config that still lists acer for hard cannot send a hard job there).
+    "overflow_order": {"hard": ["scar"], "easy": ["acer", "scar"]},
+    # R1-C C1: result-copy timeout = clamp(base + bytes/transfer_min_bps, base, max); retries = extra attempts.
+    "transfer_base_s": 120, "transfer_min_bps": 1048576, "transfer_max_s": 7200, "transfer_retries": 2,
     "limit_retry_s": 600,          # limit class: wait this long before retrying (does not count against attempts)
     "infra_avoid_s": 60,           # infra class: keep the job off the device that just failed it for this long
     # E-6: peak-aware scheduling. peak_hold_enabled is FALSE by default (tuning jobs run during peak).
@@ -192,6 +210,43 @@ def run(cmd, timeout=40, inp=None):
         return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
     except Exception as e:
         return -1, "", repr(e)
+
+
+def run_transfer(cmd, timeout):
+    """R1-C C1: the ONLY long-running call path (result pulls in pull_results). Deliberately NOT clamped to
+    CALL_TIMEOUT_MAX (15 s): copying a big laptop result (game.zip, videos, frames; ~400 MB) over scp takes
+    minutes. The caller passes a size-aware timeout from transfer_timeout()."""
+    try:
+        tout = max(1.0, float(timeout))
+    except Exception:
+        tout = float(TRANSFER_BASE_S)
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=tout, creationflags=NOWIN)
+        return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        return -1, "", f"timeout after {tout:g}s"
+    except Exception as e:
+        return -1, "", repr(e)
+
+
+def transfer_timeout(size_bytes, c=None):
+    """R1-C C1: size-aware timeout for ONE result transfer: clamp(base + bytes / min_bps, base, max).
+    400 MB at the 1 MiB/s design floor -> 520 s; small files -> base (120 s); never below base, never above max."""
+    c = c or {}
+    try:
+        base = float(c.get("transfer_base_s", TRANSFER_BASE_S))
+    except Exception:
+        base = TRANSFER_BASE_S
+    try:
+        bps = float(c.get("transfer_min_bps", TRANSFER_MIN_BPS)) or TRANSFER_MIN_BPS
+    except Exception:
+        bps = TRANSFER_MIN_BPS
+    try:
+        mx = float(c.get("transfer_max_s", TRANSFER_MAX_S))
+    except Exception:
+        mx = TRANSFER_MAX_S
+    need = base + max(0.0, float(size_bytes or 0)) / bps
+    return min(max(base, mx), max(base, need))
 
 
 def sha12(path) -> str:
@@ -287,26 +342,147 @@ def _copy_tree_capped(src, dst, budget):
     return copied, cfiles, skipped, sfiles
 
 
-def _remote_size(dev, rpath):
-    """Bytes under a remote folder (skipping node_modules/.git), or None when unknown."""
-    ps = ("$s=(Get-ChildItem -LiteralPath '" + rpath + "' -Recurse -File -ErrorAction SilentlyContinue | "
+def _ps_command(ps):
+    """Encode a PowerShell script as UTF-16LE base64 for `powershell -NoProfile -NonInteractive -EncodedCommand`
+    (R1-C C1: no quoting/escaping issues over SSH for listing big result trees)."""
+    return "powershell -NoProfile -NonInteractive -EncodedCommand " + base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
+
+
+def _local_manifest(root):
+    """R1-C C1: {relative posix path: size} for every file under root, skipping node_modules/.git (what DELIVERY
+    copies). Used to verify a copy: same keys + same per-file byte sizes as the remote listing (count + bytes)."""
+    root = Path(root)
+    out = {}
+    if not root.is_dir():
+        return out
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in DELIVER_SKIP)
+        for f in sorted(filenames):
+            fp = Path(dirpath) / f
+            try:
+                out[fp.relative_to(root).as_posix()] = int(fp.stat().st_size)
+            except OSError:
+                continue
+    return out
+
+
+def _prune_skipped(root):
+    """R1-C C1: drop node_modules/.git from a staging copy before it is verified/replaced into the delivered folder."""
+    root = Path(root)
+    if not root.is_dir():
+        return
+    for dirpath, dirnames, _files in os.walk(root):
+        for d in list(dirnames):
+            if d in DELIVER_SKIP:
+                shutil.rmtree(Path(dirpath) / d, ignore_errors=True)
+                dirnames.remove(d)
+
+
+def _remote_manifest(dev, rdir, timeout):
+    """R1-C C1: remote folder listing as {relative posix path: size} (read-only, one SSH command).
+    {} when the folder is missing/empty; None when the listing could not be read or parsed."""
+    root = str(rdir).replace("/", "\\").rstrip("\\")
+    ps = ("$ErrorActionPreference='SilentlyContinue';"
+          "$root='" + root.replace("'", "''") + "';"
+          "$r=@(Get-ChildItem -LiteralPath $root -Recurse -File -ErrorAction SilentlyContinue | "
           "Where-Object { $_.FullName -notmatch '\\\\(node_modules|\\.git)\\\\' } | "
-          "Measure-Object -Property Length -Sum).Sum; if ($null -eq $s) { $s = 0 }; [string][int64]$s")
-    rc, out, err = run(SSH + [dev.get("ssh", ""), ps], 90)
+          "ForEach-Object { @{ p=$_.FullName.Substring($root.Length).TrimStart('\\','/').Replace('\\','/'); s=[int64]$_.Length } });"
+          "if ($r.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject $r -Compress -Depth 4 }")
+    rc, out, err = run_transfer(SSH + [dev.get("ssh", ""), _ps_command(ps)], timeout)
+    if rc != 0:
+        log(f"DELIVERY-MANIFEST-ERR {dev.get('ssh')}:{rdir}: rc={rc} {(err or out).strip()[:200]}")
+        return None
+    line = ""
+    for ln in reversed(out.strip().splitlines()):
+        if ln.strip().startswith("["):
+            line = ln.strip()
+            break
+    if not line:
+        if out.count("[]"):
+            return {}
+        log(f"DELIVERY-MANIFEST-ERR {dev.get('ssh')}:{rdir}: unparseable listing ({out.strip()[:160]!r})")
+        return None
+    try:
+        items = json.loads(line)
+    except Exception as e:
+        log(f"DELIVERY-MANIFEST-ERR {dev.get('ssh')}:{rdir}: json {e!r}")
+        return None
+    man = {}
+    for it in items if isinstance(items, list) else [items]:
+        try:
+            rel = str(it["p"]).replace("\\", "/").lstrip("/")
+            if rel:
+                man[rel] = int(it["s"])
+        except Exception:
+            continue
+    return man
+
+
+def _remote_file_size(dev, rpath, timeout):
+    """R1-C C1: size in bytes of one remote file, or None when it does not exist / cannot be read."""
+    rp = str(rpath).replace("/", "\\")
+    ps = ("$ErrorActionPreference='SilentlyContinue';"
+          "$p='" + rp.replace("'", "''") + "';"
+          "if (Test-Path -LiteralPath $p -PathType Leaf) { [string](Get-Item -LiteralPath $p).Length } else { 'MISSING' }")
+    rc, out, err = run_transfer(SSH + [dev.get("ssh", ""), _ps_command(ps)], timeout)
     if rc != 0:
         return None
     for ln in reversed(out.strip().splitlines()):
         ln = ln.strip()
         if ln.isdigit():
             return int(ln)
+        if ln == "MISSING":
+            return None
     return None
 
 
-def pull_results(name, dev, key, dest, cap_mb=None):
+class RealTransport:
+    """R1-C C1: SSH/scp transport for pull_results. Tests pass a local fake with the same 4 methods."""
+
+    def __init__(self, ssh_cmd=None):
+        self.ssh_cmd = list(ssh_cmd or [])
+
+    def _cmd(self, cmd):
+        return self.ssh_cmd + cmd if self.ssh_cmd else cmd
+
+    def manifest(self, dev, rdir, timeout):
+        return _remote_manifest(dev, rdir, timeout)
+
+    def size(self, dev, rpath, timeout):
+        return _remote_file_size(dev, rpath, timeout)
+
+    def copy_tree(self, dev, rdir, staging, timeout):
+        rc, _, err = run_transfer(self._cmd(["scp", "-q", "-r", "-o", "BatchMode=yes",
+                                             f"{dev.get('ssh', '')}:{rdir}", str(staging)]), timeout)
+        if rc != 0:
+            log(f"DELIVERY-SCP-ERR tree {dev.get('ssh')}:{rdir} rc={rc}: {(err or '').strip()[:200]}")
+        return rc == 0
+
+    def copy_file(self, dev, rpath, dst, timeout):
+        rc, _, err = run_transfer(self._cmd(["scp", "-q", "-o", "BatchMode=yes",
+                                             f"{dev.get('ssh', '')}:{rpath}", str(dst)]), timeout)
+        if rc != 0:
+            log(f"DELIVERY-SCP-ERR file {dev.get('ssh')}:{rpath} rc={rc}: {(err or '').strip()[:200]}")
+        return rc == 0
+
+
+def pull_results(name, dev, key, dest, cap_mb=None, c=None, transport=None):
     """Contract 'Delivery': copy build/, upload/, qa/, progress.md, done.json + output.txt, result.md, usage.json,
-    err.log from the jobs-local attempt folder to the shared job folder (work/ fallback for attempted builds)."""
+    err.log from the jobs-local attempt folder to the shared job folder (work/ fallback for attempted builds).
+
+    R1-C C1 (laptop results): remote copies use the size-aware transfer_timeout() (never the 15 s loop cap), go to
+    a '<name>.part' staging dir first and are VERIFIED (file count + exact per-file byte sizes) before they replace
+    the delivered folder. An interrupted/partial copy is detected (staging removed, never delivered), retried up to
+    1 + transfer_retries times, then reported in the returned dict with ok=False so collect() requeues instead of
+    marking the job done. Returns {"ok", "files", "bytes", "retries", "incomplete", "skipped", "dirs"}."""
     dest = Path(dest); dest.mkdir(parents=True, exist_ok=True)
     cap = int((DELIVERY_CAP_MB if cap_mb is None else cap_mb) * 1024 * 1024)
+    c = c or {}
+    try:
+        extra = max(0, int(c.get("transfer_retries", TRANSFER_RETRIES)))
+    except Exception:
+        extra = TRANSFER_RETRIES
+    summary = {"ok": True, "files": 0, "bytes": 0, "retries": 0, "incomplete": [], "skipped": [], "dirs": []}
     base = JOBS_LOCAL / key
     if dev.get("local"):
         budget = cap
@@ -316,10 +492,20 @@ def pull_results(name, dev, key, dest, cap_mb=None):
                 src = base / "work" / dname; fb = True
             if not src.is_dir():
                 continue
-            c, cf, sk, skf = _copy_tree_capped(src, dest / dname, budget)
-            budget = max(0, budget - c)
-            log(f"DELIVERY {key}: {dname}\\ <- {'work\\' if fb else ''}{cf} files {c / 1048576:.2f} MB"
+            before = _local_manifest(src)
+            c_, cf, sk, skf = _copy_tree_capped(src, dest / dname, budget)
+            after = _local_manifest(dest / dname)
+            verified = (sum(after.values()) + sk == sum(before.values()) and len(after) + skf == len(before))
+            budget = max(0, budget - c_)
+            summary["files"] += cf; summary["bytes"] += c_; summary["dirs"].append(dname)
+            if skf:
+                summary["skipped"].append(f"{dname}/ ({skf} files, {sk / 1048576:.2f} MB over cap)")
+            log(f"DELIVERY {key}: {dname}\\ <- {'work\\' if fb else ''}{cf} files {c_ / 1048576:.2f} MB"
                 + (f"; CAP SKIPPED {skf} files {sk / 1048576:.2f} MB" if skf else ""))
+            if not verified:
+                summary["ok"] = False; summary["incomplete"].append(dname)
+                log(f"DELIVERY-INCOMPLETE {key} {dname}/ local copy mismatch: expected {len(before)} files "
+                    f"{sum(before.values())} B, got {len(after)} files {sum(after.values())} B - NOT delivered")
         for f in DELIVER_FILES:
             src = base / f; fb = False
             if not src.exists() and (base / "work" / f).exists():
@@ -332,37 +518,113 @@ def pull_results(name, dev, key, dest, cap_mb=None):
                 continue
             if sz > budget:
                 log(f"DELIVERY CAP {key}: skipped {f} ({sz / 1048576:.2f} MB) - {cap / 1048576:.0f} MB job cap reached")
+                summary["skipped"].append(f)
                 continue
             try:
                 shutil.copyfile(src, dest / f)
+                if (dest / f).stat().st_size != sz:
+                    raise OSError(f"size mismatch after copy ({sz} B expected)")
                 budget = max(0, budget - sz)
+                summary["files"] += 1; summary["bytes"] += sz
             except OSError as e:
                 log(f"DELIVERY-COPY-ERR {key}/{f}: {e!r}")
-        return
+                summary["ok"] = False; summary["incomplete"].append(f)
+        return summary
+
     sshhost = dev.get("ssh", "")
+    tr = transport or RealTransport()
     rbase = f"C:/AI/shared/jobs-tune/jobs-local/{key}"
     budget = cap
+    mto = transfer_timeout(0, c)          # listing timeout: base (120 s) is plenty for a 400 MB tree
     for dname in DELIVER_DIRS:
-        rdir = f"{rbase}/{dname}"; fb = False
-        sz = _remote_size(dev, rdir)
-        if not sz and _remote_size(dev, f"{rbase}/work/{dname}"):
-            rdir = f"{rbase}/work/{dname}"; fb = True; sz = _remote_size(dev, rdir)
-        if not sz:
-            continue
-        if sz > budget:
-            log(f"DELIVERY CAP {key}: skipped {dname}/ ({sz / 1048576:.2f} MB) - {cap / 1048576:.0f} MB job cap reached")
-            continue
-        rc, _, err = run(["scp", "-q", "-r", "-o", "BatchMode=yes", f"{sshhost}:{rdir}", str(dest / dname)], 900)
-        if rc == 0:
-            budget = max(0, budget - sz)
-            log(f"DELIVERY {key}: {dname}\\ <- {'work\\' if fb else ''}remote {sz / 1048576:.2f} MB")
-        else:
-            log(f"DELIVERY-FAIL {key} {dname}/: {err.strip()[:200]}")
-    for f in DELIVER_FILES:
-        for rdir in (rbase, f"{rbase}/work"):
-            rc, _, err = run(["scp", "-q", "-o", "BatchMode=yes", f"{sshhost}:{rdir}/{f}", str(dest / f)], 120)
-            if rc == 0:
+        rdir = ""; fb = False; man = None
+        for cand, cand_fb in ((f"{rbase}/{dname}", False), (f"{rbase}/work/{dname}", True)):
+            m = tr.manifest(dev, cand, mto)
+            if m:                          # non-empty listing wins (same as before: empty/missing -> work fallback)
+                rdir, fb, man = cand, cand_fb, m
                 break
+        if not man:
+            continue
+        total = sum(man.values()); nfiles = len(man)
+        if total > budget:
+            log(f"DELIVERY CAP {key}: skipped {dname}/ ({total / 1048576:.2f} MB) - {cap / 1048576:.0f} MB job cap reached")
+            summary["skipped"].append(dname)
+            continue
+        good = False
+        for attempt in range(1, extra + 2):
+            staging = dest / (dname + ".part")
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
+            tmo = transfer_timeout(total, c)
+            t0 = time.time()
+            cok = tr.copy_tree(dev, rdir, staging, tmo)
+            if cok:
+                _prune_skipped(staging)
+            got = _local_manifest(staging) if staging.is_dir() else {}
+            if cok and got == man:
+                target = dest / dname
+                if target.exists():
+                    shutil.rmtree(target, ignore_errors=True)
+                os.replace(staging, target)
+                budget = max(0, budget - total)
+                summary["files"] += nfiles; summary["bytes"] += total; summary["dirs"].append(dname)
+                log(f"DELIVERY {key}: {dname}\\ <- {'work\\' if fb else ''}remote {nfiles} files {total / 1048576:.2f} MB "
+                    f"VERIFIED (count+bytes) timeout={tmo:.0f}s attempt={attempt}")
+                good = True
+                break
+            missing = sum(1 for r in man if r not in got)
+            mism = sum(1 for r in man if r in got and got[r] != man[r])
+            extra_f = sum(1 for r in got if r not in man)
+            log(f"DELIVERY-INCOMPLETE {key} {dname}/ attempt {attempt}/{extra + 1}: rc_ok={cok} expected {nfiles} files "
+                f"{total / 1048576:.2f} MB, got {len(got)} files {sum(got.values()) / 1048576:.2f} MB "
+                f"(missing={missing} size_mismatch={mism} extra={extra_f}) in {time.time() - t0:.1f}s - NOT delivered")
+            shutil.rmtree(staging, ignore_errors=True)
+            if attempt <= extra:
+                summary["retries"] += 1
+        if not good:
+            summary["ok"] = False; summary["incomplete"].append(dname)
+    for f in DELIVER_FILES:
+        rpath = ""; rsz = None
+        for cand in (f"{rbase}/{f}", f"{rbase}/work/{f}"):
+            szf = tr.size(dev, cand, mto)
+            if szf is not None:
+                rpath, rsz = cand, int(szf)
+                break
+        if rpath == "":
+            continue
+        if rsz > budget:
+            log(f"DELIVERY CAP {key}: skipped {f} ({rsz / 1048576:.2f} MB) - {cap / 1048576:.0f} MB job cap reached")
+            summary["skipped"].append(f)
+            continue
+        good = False
+        for attempt in range(1, extra + 2):
+            tmpf = dest / (f + ".part")
+            try:
+                tmpf.unlink(missing_ok=True)
+            except OSError:
+                pass
+            tmo = transfer_timeout(rsz, c)
+            t0 = time.time()
+            cok = tr.copy_file(dev, rpath, tmpf, tmo)
+            got = tmpf.stat().st_size if tmpf.is_file() else -1
+            if cok and got == rsz:
+                os.replace(tmpf, dest / f)
+                budget = max(0, budget - rsz)
+                summary["files"] += 1; summary["bytes"] += rsz
+                log(f"DELIVERY {key}: {f} <- remote {rsz} B VERIFIED timeout={tmo:.0f}s attempt={attempt}")
+                good = True
+                break
+            log(f"DELIVERY-INCOMPLETE {key} {f} attempt {attempt}/{extra + 1}: rc_ok={cok} expected {rsz} B got {got} B "
+                f"in {time.time() - t0:.1f}s - NOT delivered")
+            try:
+                tmpf.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if attempt <= extra:
+                summary["retries"] += 1
+        if not good:
+            summary["ok"] = False; summary["incomplete"].append(f)
+    return summary
 
 
 _SLACK_Q = queue.Queue()
@@ -1295,21 +1557,33 @@ def classify_failure(why="", out=""):
 # ---- F3-4 / F3-7 routing decision (pure) ---------------------------------------------------------------------
 def route_order(c, j, states=None):
     """Device order for this job: primary (NUC) first while nuc_first is true, then overflow_order[difficulty]
-    (config; legacy difficulty_map is the fallback). Only devices configured in c["devices"] (or present in states)."""
-    prim = (c or {}).get("primary", "nuc")
-    ov = ((c or {}).get("overflow_order") or {}).get(j.get("difficulty"))
+    (config; legacy difficulty_map is the fallback). Only devices configured in c["devices"] (or present in states).
+    R1-C C4: a HARD job never gets a HARD_NEVER_DEVICES device (the Acer): forbidden names are dropped from the
+    order here, whatever the config says (overflow_order, legacy difficulty_map, retries, infra avoidance)."""
+    c = c or {}
+    diff = j.get("difficulty")
+    prim = c.get("primary", "nuc")
+    ov = (c.get("overflow_order") or {}).get(diff)
     if not ov:
-        ov = [d for d in ((c or {}).get("difficulty_map") or {}).get(j.get("difficulty", "hard"), []) if d != prim]
-    known = set(((c or {}).get("devices") or {}).keys()) or set((states or {}).keys())
+        ov = [d for d in (c.get("difficulty_map") or {}).get(diff or "hard", []) if d != prim]
+    known = set((c.get("devices") or {}).keys()) or set((states or {}).keys())
     order = []
-    if (c or {}).get("nuc_first", True) and prim not in ov:
+    if c.get("nuc_first", True) and prim not in ov:
         order.append(prim)
     for d in ov:
         if d not in order:
             order.append(d)
     if not order:
         order = [prim]
-    return [d for d in order if d in known] or list(known)[:1]
+    forbidden = HARD_NEVER_DEVICES if diff == "hard" else ()
+    order = [d for d in order if d not in forbidden and d in known]
+    if not order:
+        # fallback: primary if allowed (and configured when any device is configured), else first known allowed one
+        if prim not in forbidden and (not known or prim in known):
+            order = [prim]
+        else:
+            order = [d for d in sorted(known) if d not in forbidden][:1]
+    return order
 
 
 def _dev_ram_gb(st):
@@ -1325,6 +1599,8 @@ def device_check(c, j, name, st, now, cost=None):
     text is the ROUTE fragment, e.g. 'ram 72% projected 77% < 80' or 'offline'. Jobs launched on this device inside
     the settle window are already inside projected (state pending_pct), so no settle wait is needed."""
     dev = ((c or {}).get("devices") or {}).get(name, {}) or {}
+    if j.get("difficulty") == "hard" and name in HARD_NEVER_DEVICES:
+        return False, "forbidden for hard jobs (hard never runs on the Acer)", {}
     if dev.get("disabled"):
         return False, "disabled", {}
     if not st or not st.get("online"):
@@ -1724,6 +2000,10 @@ class D:
     def launch(self, c, j, name, route_res=None):
         if route_res is None:
             route_res = j.pop("_route_res", None)
+        if j.get("difficulty") == "hard" and name in HARD_NEVER_DEVICES:
+            # R1-C C4: belt and braces - no path (schedule, review relaunch, manual call) may start a hard job there.
+            log(f"ROUTE-FORBIDDEN {j['id']}: hard job refused on {name} (hard jobs never run on the Acer)")
+            return False
         dev = c["devices"][name]
         if j.get("state") == "dropped" or (SHARED / j["id"] / "DROPPED.md").exists():
             j["state"] = "dropped"
@@ -1935,10 +2215,18 @@ class D:
                     slack(c, f"[device-router] still running {j['title']} on {name.upper()} ({mins} min)", j)
                 continue
             dest = SHARED / j["id"]
-            pull_results(name, dev, j["key"], dest)
+            deliv = pull_results(name, dev, j["key"], dest, c=c)
             out = (dest / "output.txt").read_text(encoding="utf-8", errors="replace").strip() if (dest / "output.txt").exists() else ""
             if PAUSED.exists():
                 self.pause_job(c, j, f"hustle paused; worker state={st} exit={js.get('exit')}")
+                continue
+            if isinstance(deliv, dict) and not deliv.get("ok", True):
+                # R1-C C1: a partial/unverified result copy is NEVER delivered: flag, requeue infra, try again later.
+                why = "result delivery incomplete: " + (", ".join(str(x) for x in (deliv.get("incomplete") or [])) or "unknown")
+                log(f"DELIVERY-INCOMPLETE {j['id']} on {name} key={j['key']} ({why}) - job NOT marked done, requeue class=infra")
+                j["history"].append({"t": time.time(), "event": "delivery-incomplete", "device": name, "key": j["key"],
+                                     "incomplete": deliv.get("incomplete"), "retries": deliv.get("retries")})
+                self.requeue(c, j, why, cls="infra")
                 continue
             if st == "done" and out:
                 j.update({"ended": time.time(), "exit": js.get("exit")})

@@ -7,8 +7,10 @@ and runs four scenarios:
 
   1. nuc 83% + hard job        -> scar
   2. nuc 83% + easy job        -> acer
-  3. scar offline + hard job   -> acer
-  4. both laptops offline      -> no device (queued / held)
+  3. scar offline + hard job   -> no device (queued / held; hard NEVER goes to the Acer, R1-C C4)
+  4. scar offline + easy job   -> acer
+  5. scar full (90%) + hard    -> no device (queued / held)
+  6. both laptops offline      -> no device (queued / held)
 
 If the dispatcher has the Batch C1 pure routing core (route()), the script calls route() with fabricated
 device states and a fixed "all providers ok" health dict (no usage files read). If the C1 routing core is
@@ -51,7 +53,9 @@ def job(difficulty, jid=None):
 
 def sim_config(cfg_mod, cfg_path):
     """Simulation config: deployed config.json when present, else the dispatcher DEFAULT_CFG, overlaid with the
-    three-machine layout (NUC gate 80, laptops gate 85, hard -> scar,acer, easy -> acer,scar) and no holds."""
+    three-machine layout (NUC gate 80, laptops gate 85, easy -> acer,scar) and no holds. hard is deliberately given
+    the pre-R1-C list [scar, acer] as a tripwire: the dispatcher's HARD_NEVER_DEVICES guard (C4) must never send a
+    hard job to the Acer even when the config still lists it."""
     c = {}
     default_cfg = getattr(cfg_mod, "DEFAULT_CFG", None)
     if isinstance(default_cfg, dict):
@@ -90,7 +94,11 @@ SCENARIOS = [
     ("nuc83-easy", {"difficulty": "easy"},
      {"nuc": dev_state(True, 83.0), "scar": dev_state(True, 40.0), "acer": dev_state(True, 40.0)}, "acer"),
     ("scar-offline-hard", {"difficulty": "hard"},
+     {"nuc": dev_state(True, 83.0), "scar": dev_state(False), "acer": dev_state(True, 40.0)}, None),
+    ("scar-offline-easy", {"difficulty": "easy"},
      {"nuc": dev_state(True, 83.0), "scar": dev_state(False), "acer": dev_state(True, 40.0)}, "acer"),
+    ("scar-full-hard", {"difficulty": "hard"},
+     {"nuc": dev_state(True, 83.0), "scar": dev_state(True, 90.0), "acer": dev_state(True, 40.0)}, None),
     ("both-offline", {"difficulty": "hard"},
      {"nuc": dev_state(True, 83.0), "scar": dev_state(False), "acer": dev_state(False)}, None),
 ]
