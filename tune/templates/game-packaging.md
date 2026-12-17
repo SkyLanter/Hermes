@@ -56,8 +56,7 @@ Package finished <game-name> from build/<slug>/ into a portal-ready upload kit i
   "build_dir": "build/<slug>", "upload_zip": "upload/game.zip",
   "qa": {"selfreview_json": "qa/selfreview.json", "viewports_passed": 5, "console_errors": 0,
          "ad_break_ok": true, "ad_fail_ok": true, "vision_checked": 5, "vision_fail": 0},
-  "files": ["upload/game.zip", "upload/descriptions.md", "upload/checklist.md", "qa/selfreview.json"],
-  "commits": ["<hash> <message>"], "open_items": []
+  "files": ["upload/game.zip", "upload/descriptions.md", "upload/checklist.md", "qa/selfreview.json"], "commits": ["<hash> <message>"], "open_items": []
 }
 
 ## 8. Output locations
