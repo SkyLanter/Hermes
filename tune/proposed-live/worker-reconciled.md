@@ -4,15 +4,21 @@ Status: PROPOSED (test copy only). Nothing merged or deployed to the live router
 
 ## Single source
 
-- Source of truth: `C:\AI\shared\hermes-tuning\repo-B\tune\test-dispatcher\worker.py` (branch `tune-B`).
-- In `repo` (branch `tune`) it exists ONLY as `tune\proposed-live\worker-reconciled.py`, a byte-identical
-  copy of the source (tag `[R1-B]` in the header; sha256 recorded below). Do not edit the copy.
+- Source of truth (since REWORK1 B7 merge + B7d pin block): `C:\AI\shared\hermes-tuning\repo-B7\tune\test-dispatcher\worker.py`
+  (branch `tune-B7`, commit `d7ecf40`), sha256 `d08d483ffe99adbcd3f74b5b0389580a3b2130d57f801827085afc6b4cd8cbbe`.
+  It carries the B4/B4b/B5 hooks, C3 `resolve_job_profile`, C5 allowlist, B2 tools path and the [B7d]
+  `PROVIDER_PINS` / `validate_provider_pin` / `read_provider_pin` block.
+- In `repo` (branch `tune`) it exists ONLY as `tune\proposed-live\worker-reconciled.py`. Since [B7d2]
+  (commit `bfdf3e2` on branch `tune`) that file is a 4-line [B7d2] provenance header (source repo-B7
+  tune-B7 commit `d7ecf40`) followed by a body byte-identical to the source (`tail -n +5` sha256 equals
+  the sha256 above). Do not edit the copy.
 - REWORK1 C reported that it made **no** `worker.py` change (`tune\proposed-live\worker-patch-from-R1-C.md`:
   C1/C4 are dispatcher + tools, C2 is the laptop profile script). The C3 `resolve_job_profile` already in
   repo tune's worker is carried in this file, together with the B4/B4b/B5 hooks and the C5 allowlist,
   so the 156-line divergence between the two worker copies disappears.
-- At merge the live `C:\AI\device-router\worker.py` is replaced by this file (same content as
-  `worker-reconciled.py`); NUC + laptops use the same worker.
+- At merge the live `C:\AI\device-router\worker.py` is replaced from repo-B7 `tune\test-dispatcher\worker.py`
+  per `tune\proposed-live\dispatcher-merge-plan.md` section 12 (same body as `worker-reconciled.py`);
+  NUC + laptops use the same worker.
 
 ## Contents
 
@@ -60,5 +66,7 @@ at 08:14:24 and executed by the real `hermes` CLI in profile `hermes-tune`:
 - temp processes stopped after the run (`taskkill /PID 16584` worker, `/PID 9868` dispatcher; verified
   gone with tasklist; the running TEST worker pid 18592 and dispatcher pid 9948 were never touched).
 
-The sha256 of the copy in `repo\tune\proposed-live\worker-reconciled.py` equals
-`sha256(repo-B\tune\test-dispatcher\worker.py)` (recorded in this job's result.md).
+[B7d2] sync: `git -C C:/AI/shared/hermes-tuning/repo show bfdf3e2:tune/proposed-live/worker-reconciled.py`
+holds a 4-line [B7d2] header (source repo-B7 tune-B7 `d7ecf40`) + the exact repo-B7
+`tune\test-dispatcher\worker.py` body; `tail -n +5` of that file has sha256
+`d08d483ffe99adbcd3f74b5b0389580a3b2130d57f801827085afc6b4cd8cbbe`, equal to the repo-B7 source.
