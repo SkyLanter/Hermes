@@ -250,7 +250,7 @@
              save_json(BASE / "heartbeat.json", {"at": time.time(), "pid": os.getpid(), "ram": ram_pct(), "running": len(RUNNING) + len(ADOPTED)})
          except Exception:
              pass
-@@ -664,7 +754,7 @@
+@@ -664,10 +754,14 @@
                      title_job_sessions(key, load_json(CFG, {}).get("hermes_home", r"C:\hermes\home"), float(s.get("started") or time.time()))
                  except Exception:
                      pass
@@ -259,7 +259,14 @@
              for b in sorted(INBOX.glob("*.md"), key=lambda f: f.stat().st_mtime):
                  try:
                      start_job(b.stem, b, cfg)
-@@ -689,6 +779,8 @@
++                except ValueError as e:
++                    # F3-3 profile refusal: never mark the job failed or delete its brief; leave it queued
++                    log(f"CONFIG-FAIL {b.stem}: {e}; brief stays queued")
++                    break
+                 except Exception as e:
+                     log(f"START-FAIL {b.stem}: {e!r}")
+                     save_json(STATE / f"{b.stem}.json", {"state": "failed", "exit": -1, "error": repr(e)[:300], "ended": time.time()})
+@@ -689,6 +783,8 @@
  if __name__ == "__main__":
      if "--report" in sys.argv:
          print(json.dumps(report()))

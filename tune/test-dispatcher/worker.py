@@ -759,6 +759,10 @@ def loop() -> None:
             for b in sorted(INBOX.glob("*.md"), key=lambda f: f.stat().st_mtime):
                 try:
                     start_job(b.stem, b, cfg)
+                except ValueError as e:
+                    # F3-3 profile refusal: never mark the job failed or delete its brief; leave it queued
+                    log(f"CONFIG-FAIL {b.stem}: {e}; brief stays queued")
+                    break
                 except Exception as e:
                     log(f"START-FAIL {b.stem}: {e!r}")
                     save_json(STATE / f"{b.stem}.json", {"state": "failed", "exit": -1, "error": repr(e)[:300], "ended": time.time()})

@@ -152,11 +152,44 @@ def test_worker_loop_refuses_new_starts_without_profile_and_keeps_brief():
     assert not list((tmp / "state").glob("*.json")), "no job state may be created"
 
 
+def test_worker_loop_keeps_brief_when_start_job_refuses_profile():
+    tmp = TMP / "looprace"
+    for d in ("inbox", "state", "writer"):
+        (tmp / d).mkdir(parents=True, exist_ok=True)
+    brief = tmp / "inbox" / "20261216-999995-c3-loop-race.md"
+    brief.write_text("difficulty: easy\nbrief\n", encoding="utf-8")
+    (tmp / "worker.json").write_text(json.dumps({"hermes_cmd": ["hermes.exe"], "job_profile": "hermes-tune", "hermes_home": str(tmp)}), encoding="utf-8")
+    old = (W.BASE, W.INBOX, W.STATE, W.WRITER, W.JOBS, W.SHARED, W.LOG, W.CFG, W.log, W.time.sleep, W.start_job)
+    logs = []
+
+    def fake_sleep(_s):
+        raise SystemExit(0)
+
+    def refuse_start(*a, **k):
+        raise ValueError("job_profile is required in worker config; refusing to fall back to the default profile")
+
+    try:
+        W.BASE, W.INBOX, W.STATE, W.WRITER = tmp, tmp / "inbox", tmp / "state", tmp / "writer"
+        W.JOBS, W.SHARED, W.LOG, W.CFG = tmp / "jobs", tmp / "shared", tmp / "worker.log", tmp / "worker.json"
+        W.log = lambda m: logs.append(str(m))
+        W.time.sleep = fake_sleep
+        W.start_job = refuse_start
+        try:
+            W.loop()
+        except SystemExit:
+            pass
+    finally:
+        (W.BASE, W.INBOX, W.STATE, W.WRITER, W.JOBS, W.SHARED, W.LOG, W.CFG, W.log, W.time.sleep, W.start_job) = old
+    assert any("CONFIG-FAIL" in m and "brief stays queued" in m for m in logs), logs[:6]
+    assert brief.exists(), "brief must stay queued after a ValueError profile refusal"
+    assert not list((tmp / "state").glob("*.json")), "no failed state may be written for a profile refusal"
+
+
 def test_worker_config_docstring_and_loop_guard():
     src = (DISP_DIR / "worker.py").read_text(encoding="utf-8")
     assert 'cfg_ok and not (BASE / "WORKER-STOP")' in src
     assert "CONFIG-FAIL" in src and "CONFIG-OK job_profile restored" in src
-    assert '"job_profile"' in src.split("PS:")[0] or "job_profile" in src[:1200]
+    assert "brief stays queued" in src
 
 
 def test_start_job_refuses_empty_profile_before_moving_brief():
