@@ -391,6 +391,22 @@ def test_new_job_missing_done_json_proof_only_fix_loop():
             bt2 = (jd2 / "brief.md").read_text(encoding="utf-8")
             assert "Fix every item" in bt2 and "only produce the missing proof" not in bt2.lower(), bt2
 
+            # missing done.json and result.md with only a loop-table score (no Self-score line) -> full fix, not proof-only
+            jid3 = "20261216-220003-new-table-only"
+            jd3 = base / jid3
+            jd3.mkdir()
+            tbl = json.loads((FIX / "gate_fails" / "result_table_only.json").read_text(encoding="utf-8"))
+            (jd3 / "result.md").write_text(tbl["_result_md"], encoding="utf-8")
+            (jd3 / "brief.md").write_text("# new brief 3\n", encoding="utf-8")
+            j3 = {"id": jid3, "title": "new table only", "state": "needs-review", "review": True, "notify": False,
+                  "difficulty": "hard", "game": "demo-game", "review_loops": 0, "history": [], "attempts": [],
+                  "queued_at": 5002, "device": "nuc", "key": jid3 + "__a1", "contract": "hermes-done/1"}
+            d3, _ = make_test_d([j3])
+            d3.review({"review": REVIEW_CFG})
+            assert j3["state"] == "queued" and j3.get("gate_fix_mode") == "full", j3
+            bt3 = (jd3 / "brief.md").read_text(encoding="utf-8")
+            assert "Fix every item" in bt3 and "only produce the missing proof" not in bt3.lower(), bt3
+
             # make_job sets the contract marker at intake; is_legacy_job unit checks
             mj = D.make_job("j9", "b9", brief("j9", "new coding job", "kind: coding\n"), HQ)
             assert mj.get("contract") == "hermes-done/1", mj
