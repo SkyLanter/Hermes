@@ -24,9 +24,10 @@ Files:
   `DeviceRouterWorker` task exists on either laptop - so a reboot or logoff leaves the runner down.
 - Live `dispatcher.py` `report()` (lines 105-113) runs `worker.py --report` over SSH each tick; it reads the
   laptop's `C:\AI\device-router\heartbeat.json` (`worker_alive` = heartbeat age < 30 s). The live dispatcher
-  has NO code to start/restart a laptop worker (`grep -n "schtasks\|worker.py\|Start-Process\|threading" ` on
-  live dispatcher returns only report/push/pull lines). `device_check` rejects a device whose report has
-  `worker_alive=false`, so a dead laptop simply stays offline until someone starts it manually.
+  has NO code to start/restart a laptop worker (searching live `dispatcher.py` for `schtasks`,
+  `Start-Process`, `subprocess.Popen` or `restart` finds nothing), and `device_check` line 587 rejects a
+  device whose report has `worker_alive=false` (`return False, "worker not running"`), so a dead laptop simply
+  stays offline until someone starts it manually.
 
 ## Merge-time steps (in order)
 
@@ -40,7 +41,7 @@ Copy-Item C:\AI\device-router\config.json   ("C:\AI\device-router\backup\config.
 ```
 On Scar and Acer (via SSH, read-only copy):
 ```powershell
-ssh scar "Copy-Item C:/AI/device-router/worker.py C:/AI/device-router/worker.py.bak; Copy-Item C:/AI/device-router/worker.py C:/AI/device-router/worker.py.<ts>.bak"
+ssh scar "Copy-Item C:/AI/device-router/worker.py C:/AI/device-router/worker.py.bak"
 ssh acer "Copy-Item C:/AI/device-router/worker.py C:/AI/device-router/worker.py.bak"
 ```
 `install-laptop-runner-task.ps1` backs up any existing `DeviceRouterWorker` task XML to
@@ -89,8 +90,26 @@ powershell -NoProfile -ExecutionPolicy Bypass -File <this folder>\check-laptop-r
 ```
 Expect for each laptop: `reachable : YES`, `worker process : pid=...`, `heartbeat : age=<90s`,
 `task : state=Running last_result=0 next_run=...`, `verdict : OK`, final line `ALL LAPTOP RUNNERS OK`.
+The check script uses `C:\Windows\System32\OpenSSH\ssh.exe` explicitly (a PowerShell `ssh` lookup on the NUC
+can hit an app-bundled ssh.exe that fails with Access denied) and sends its remote read-only probe with
+`powershell -EncodedCommand` so quoting and stdin line handling cannot break it.
 Dispatcher log check after a restart attempt (only when a worker was actually dead):
 `Select-String -Path C:\AI\device-router\dispatcher.log -Pattern "WORKER-RESTART"`.
+
+### Test-job verification (already run, no live changes)
+
+From `C:\AI\shared\hermes-tuning\repo` on branch `tune`:
+```powershell
+python tune\test-dispatcher\tests\test_batch_a.py
+python tune\test-dispatcher\tests\test_batch_c1.py
+python tune\test-dispatcher\tests\test_batch_c2.py
+python tune\tools\overflow-sim.py
+powershell -NoProfile -ExecutionPolicy Bypass -File tune\proposed-live\laptop-runners\check-laptop-runners.ps1
+```
+`overflow-sim.py` is deployed to the test tools folder with
+`powershell -NoProfile -ExecutionPolicy Bypass -File tools\deploy-test.ps1 -Part tools`
+(`C:\AI\shared\hermes-tuning\tools\overflow-sim.py`). The patch was checked from a copy in the job folder:
+`git apply --check` and `patch --binary -p1` both apply it cleanly to a copy of live `dispatcher.py`.
 
 ## Rollback
 
