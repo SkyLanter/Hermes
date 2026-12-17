@@ -30,3 +30,5 @@ The Dec 16 fix disabled the five Acer update/scan tasks (AcerUpdIA, AcerUpdSmall
 
 - Needs an elevated session on Acer because the task was created by the OEM installer; the A4 review must not run it (read-only job).
 - Optional, not scripted here: if a hard Windows Update pause is also wanted for the night, use Settings > Windows Update > "Pause updates for 1 week" (sets `UX\Settings\UxOption=1` + `PauseUpdatesExpiryTime`); the current block already keeps WU from installing/restarting tonight, as shown in `tune/reviews/cleanup-fixes-review.md` section 1.
+
+STATUS (Retard, Dec 16 2026 ~10:40 PM PT): ALREADY APPLIED by the parent agent. AcerCMUpdateTask2.1.20072 is Disabled; its XML backup is at C:\Users\Public\task-backup on the Acer. Do not apply again at merge (the script exits early if already Disabled).
