@@ -10,7 +10,8 @@ Routing (config.json, all values editable live):
   * NUC takes the job while its RAM < devices.nuc.ram_gate_pct (80).
   * Otherwise overflow by difficulty: hard -> Scar first, easy -> Acer first (difficulty_map). A laptop takes a job
     while its RAM < its gate (85) and it is online; if the preferred one is over/offline, the other one is used.
-  * After each launch on a device the next launch there waits settle_s (20 s) for a fresh RAM reading.
+  * F3-4 replaced the old settle wait: a launch's expected RAM% is added as pending (up to settle_s, 20 s, while the
+    reading predates it), and the next job is checked against RAM% + its cost + pending.
   * Optional max_jobs per device (null = off). If every device is over its gate, the job waits in the queue.
 Results: C:\AI\shared\jobs-tune\<id>\ (brief.md, status.json, result.md, output.txt, usage.json, review.md).
 Failures / lost / offline devices: re-queued up to max_retries (2). Kill switch: config.json "enabled": false
@@ -47,7 +48,8 @@ Routing core (Batch C1, audit F3-4 / F3-6 / F3-7 / E-6). Every feature has a con
     logged when the decision or reason changes, and always immediately before every START line.
   * E-6 peak-aware scheduling: peak = Mon-Fri 01:00-04:00 and 06:00-10:00 UTC (= 5-8 PM and 10 PM-2 AM Pacific, i.e.
     Sunday 5 PM through Friday 2 AM PT, the UTC day offset handled by evaluating the fixed UTC windows). Weekends are
-    off-peak all day. With peak_hold_enabled true (DEFAULT FALSE in the test config) a NEW heavy job (heavy_types:
+    off-peak all day. Fixed PST rule documented here instead of zoneinfo: Pacific is UTC-8 in December/January; if the
+    windows are ever needed in PDT, shift peak_windows_utc to [[0,3],[5,9]] in config.json (no code change). With peak_hold_enabled true (DEFAULT FALSE in the test config) a NEW heavy job (heavy_types:
     design, prototype, build, polish) is held during peak unless >= peak_min_offpeak (0.70) of its expected_minutes[type]
     falls in off-peak; brief header urgent: yes bypasses the hold. Running jobs continue; providers never change.
 """

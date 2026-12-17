@@ -690,6 +690,22 @@ def test_laptop_cross_overflow_and_running_job_during_peak():
     assert q["state"] == "queued" and q["hold_class"] == "peak", q
 
 
+def test_repo_test_config_keys_are_known_and_safe():
+    """The shipped test config.json may only use keys DEFAULT_CFG knows (a typo would silently do nothing) and must
+    keep the C1 switches safe for the running tuning jobs."""
+    conf = json.loads((DISP_DIR / "config.json").read_text(encoding="utf-8-sig"))
+    unknown = [k for k in conf if k not in D.DEFAULT_CFG]
+    assert not unknown, unknown
+    assert set(conf["devices"]) == {"nuc"}, conf["devices"]      # test copy: nuc only, no laptop ssh from the NUC
+    assert conf["peak_hold_enabled"] is False
+    assert conf["provider_health_enabled"] is True and conf["nuc_first"] is True
+    for k in ("ram_cost_pct", "reserve_gb", "overflow_order", "expected_minutes", "limit_retry_s", "infra_avoid_s",
+              "provider_stale_s", "provider_files", "limit_state_dir"):
+        assert k in conf, k
+    for t in D.JOB_TYPES:
+        assert t in conf["ram_cost_pct"] and t in conf["expected_minutes"], t
+
+
 def test_route_replay_tool_matches_fixture():
     tool = REPO_TUNE / "tools" / "route-replay.py"
     fixture = REPO_TUNE / "tools" / "fixtures" / "route-fixture-20261216.json"
@@ -751,6 +767,7 @@ TESTS = [
     test_every_start_has_route_line_just_before_it,
     test_hold_reason_written_to_status_and_no_internal_keys,
     test_laptop_cross_overflow_and_running_job_during_peak,
+    test_repo_test_config_keys_are_known_and_safe,
     test_route_replay_tool_matches_fixture,
     test_legacy_single_device_config_behaves_as_before,
 ]
