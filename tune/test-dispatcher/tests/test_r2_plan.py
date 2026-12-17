@@ -134,7 +134,9 @@ def test_rollback_starts_with_paused_drains_and_verifies_pid_command_lines():
     assert "STATE" or True
     # exact Get-CimInstance command-line verification before stopping
     assert 'Get-CimInstance Win32_Process -Filter "ProcessId=$procId"' in rb
-    assert "if ($p.CommandLine -notmatch $pair[1]) { throw" in rb
+    # a reused pid is never stopped (R3: it is skipped, then a command-line scan proves no live router is left)
+    assert "if ($p.CommandLine -notmatch $pair[1]) { Write-Output" in rb and "not stopped\"; continue }" in rb
+    assert "live router process without a matching pid file" in rb
     assert "device-router\\\\dispatcher\\.py" in rb and "device-router\\\\worker\\.py" in rb
     assert rb.index("@('dispatcher.pid'") < rb.index("@('worker.pid'")
     # restores EXACTLY the section 4 copy, hash-verified against the manifest
