@@ -499,6 +499,9 @@ c["review"]["min_loops"] = 5
 dev = c.setdefault("devices", {})
 for name, gate in (("nuc", 80), ("scar", 85), ("acer", 85)):
     dev.setdefault(name, {})["ram_gate_pct"] = gate
+sys.path.insert(0, str(p.parent))
+from dispatcher import validate_scar_guard
+print("Scar guard", validate_scar_guard(c))
 tmp = p.with_suffix(".json.new")
 tmp.write_text(json.dumps(c, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
 os.replace(tmp, p)
@@ -728,10 +731,15 @@ The default gateway loads the values at the 6.3 restart; router jobs are new pro
 start; a running laptop `HARD` gateway or the `hermes-slave` web server uses them after its next normal restart (do
 not restart those for this). Rollback: section 9.5c (NUC) and 9.6 step 4 (laptops), both through `--restore`.
 
-**Verify after the 6.3 gateway restart.** Check the compressor startup log or a tiny session status for
-`ctx >= 640000`, `threshold=256000` and `tail_budget=128000`. If the endpoint reports less or either
-budget differs, record the resolved values and tell the owner. Do not change models.
-
+**Verify after the 6.3 gateway restart** for NUC default and hermes-slave, then after
+12.3.2c for HARD and hermes-slave on each of Scar and Acer. Run a fresh tiny session per
+profile with its live environment. From effective runtime diagnostics or compressor startup
+logs record the resolved values and evidence in the merge record for each machine/profile.
+Require DeepSeek V4.1 Flash 1214, approved effective endpoint (OpenKodo first, OpenCode Go
+or GOAT), `ctx >= 640000`, trigger `threshold=256000`, legacy `tail_budget=128000`
+and proactive pruning disabled (0). Redact credentials. Missing or incompatible evidence
+for any row HOLDS acceptance and unpause pending owner resolution. Stop and tell the owner.
+Do not change models automatically.
 
 ### 6.3 Plugin repair (X2) right before the one live NUC gateway restart
 
@@ -1456,6 +1464,20 @@ even if heartbeat or queue return checks fail. Drain them and preserve progress 
   `tune/proposed-live/{dispatcher-merge-plan.md,provider-spread.md}`.
 
 ## 9. Exact rollback (A-2: starts with PAUSED, drains, verifies pid command lines, restores the section 4 copy)
+Keep PAUSED throughout. Every publish-unknown blocks rollback including 9.6 and all
+old worker starts. Two empty reports cannot fence a delayed rename. Allow paused collect
+to reconcile the exact device/key. A successful atomic move of the unique stage to
+.cancelled excludes publication from that stage. If automatic reconciliation stalls,
+stop the dispatcher with 9.3 identity checks, isolate the target from dispatcher SSH,
+terminate and verify completion of all outstanding upload and rename sessions on both
+ends, quarantine any remaining exact stage and inspect the exact inbox key, worker
+state, jobs directory, process and logs. Record device, key, stage, fencing evidence,
+disposition and operator in the backup directory. For proven publication drain and
+preserve the result via paused collection. Only for proven non-publication with no
+possible late writer, back up stopped state and atomically restore the job's
+publication.previous fields (remove device/key if absent and remove publication).
+Reconnect and repeat 9.1–9.3. Missing evidence keeps rollback blocked pending owner review.
+
 
 ```powershell
 $bk = (Get-Content C:\AI\device-router\backups\LAST-BK.txt -Raw).Trim()   # the FINAL-BACKUP OK path from section 4
@@ -1468,10 +1490,15 @@ if (-not (Test-Path C:\AI\shared\jobs\PAUSED)) { throw "PAUSED not recreated - s
 # 9.2 drain/handle running jobs (never kill a running Hermes job). Two clean readings in a row, 30 s apart (> poll_s).
 # Check both laptops independently on every pass, including with a live dispatcher.
 # The worker process itself always runs and does not count as a job.
+function Assert-PublicationDrain {
+  python -c "import json,sys; jobs=json.load(open(sys.argv[1],encoding='utf-8-sig'))['jobs']; holds=[(j['device'],j['key']) for j in jobs.values() if j['state']=='publish-unknown']; print(holds); sys.exit(bool(holds))" C:\AI\device-router\dispatcher-state.json
+  if ($LASTEXITCODE -ne 0) { throw "Unresolved publication or unreadable state. Keep PAUSED and follow section 9 fencing." }
+}
 $deadline = (Get-Date).AddHours(3)
 $dpf = 'C:\AI\device-router\dispatcher.pid'; $hbf = 'C:\AI\device-router\dispatcher-heartbeat.json'
 $clean = 0
 while ($true) {
+  Assert-PublicationDrain
   $busy = @(); $dproc = $null
   if (Test-Path $dpf) { $dproc = Get-CimInstance Win32_Process -Filter "ProcessId=$([int]((Get-Content $dpf -Raw | ConvertFrom-Json).pid))" | Where-Object { $_.CommandLine -match 'device-router\\dispatcher\.py' } }
   $hung = $dproc -and (Test-Path $hbf) -and (((Get-Date) - (Get-Item $hbf).LastWriteTime).TotalMinutes -gt 10)
@@ -1516,6 +1543,7 @@ foreach ($pair in @(@('dispatcher.pid','device-router\\dispatcher\.py'), @('work
 }
 $left = @(Get-CimInstance Win32_Process -Filter "Name='python.exe' or Name='pythonw.exe'" | Where-Object { $_.CommandLine -match 'AI\\device-router\\(dispatcher|worker)\.py' })
 if ($left.Count -ne 0) { throw "live router process without a matching pid file: $($left.ProcessId -join ',') - inspect it, stop it by hand, then rerun section 9" }
+Assert-PublicationDrain
 # both are stopped: keep the state as it is now (used by 9.5d; a rerun of section 9 never overwrites it)
 New-Item -ItemType Directory -Force -Path "$bk\rollback\inbox" | Out-Null
 if (-not (Test-Path "$bk\rollback\state-at-rollback.json")) { Copy-Item C:\AI\device-router\dispatcher-state.json "$bk\rollback\state-at-rollback.json" }
@@ -1795,7 +1823,7 @@ before the NUC start in section 7; stage both laptops in 12.1c then run 12.2 on 
 
 ```powershell
 $srcW = 'C:\AI\shared\hermes-tuning\repo\tune\proposed-live\worker-reconciled.py'
-$wantW = 'OPERATOR_REFRESH_SHA256'   # section 16 source hash
+$wantW = '5d00aec718c154ce994aba3c91aa99efe67eeaaff54c95d9348d3f42ebcb121a'   # section 16 source hash
 $gotW = (Get-FileHash $srcW -Algorithm SHA256).Hash.ToLower()
 if ($gotW -ne $wantW) { throw "worker-reconciled.py source hash mismatch: $gotW" }
 $t = [System.IO.File]::ReadAllText($srcW, [System.Text.Encoding]::UTF8)
@@ -2003,6 +2031,7 @@ Write-Output "LAPTOP PROFILE OK job_profile=hermes-slave stamp=$pstamp keys=$(((
 & $lpy C:\AI\device-router\reconcile-compression.py C:\AI\device-router\backups\compression-merge "hard=C:\hermes\home\profiles\HARD\config.yaml" "slave=C:\hermes\home\profiles\hermes-slave\config.yaml"
 if ($LASTEXITCODE -ne 0) { throw "laptop compression reconcile (X1) failed - STOP (rollback: 9.6 step 4)" }
 
+# STOP until both laptop runtime rows pass the section 6.2 gate on this host.
 # 12.3.2b live tools dir (same two files as 12.1b; default LIVE_TOOLS_DIR is on this laptop too)
 $wantT = '1b08d251fd7cd27089ea44c9d819fa93a7cecdd950c8db2cd88dcbf8df64fe85'
 $wantJ = '6c8623395461f922d0fb3ecfe14e90babf2693c1fd524e6fb799b2c3c6e5c2d9'
@@ -2082,6 +2111,13 @@ Remove-Item $S -Recurse -Force
 ```
 
 ### 12.4 E-9 tasks + laptop worker start (12.3 done on both laptops; C-2 settled by section 6)
+
+Before starting tasks, verify the physical Scar against the inventory and SSH target.
+On Scar verify COMPUTERNAME or worker.json device, name or device_name equals Scar
+(case insensitive, exact), or verify a readable nonempty C:\AI\device-router\inbox\scar-processes.txt
+with the validated process list. Record the matching identity and confirm worker --report
+shows a boolean busy_app matching a local process check. Stop on mismatch or missing identity.
+
 
 From the NUC (elevated on the laptop side is handled by the script; never reboot the Acer):
 
@@ -2217,14 +2253,14 @@ Step 0 file over the live path). Never merge forward after a failed step without
 
 ## 16. Source hashes (SHA-256; refreshed by the operator at final integration)
 
-**Operator must replace both OPERATOR_REFRESH_SHA256 entries and set $wantW in section 12.1 to the full worker file hash.** Until the lines match, `test_source_hash_lines_match_all_files` and `test_merge_plan_source_hashes_match_files` fail and the merge must not start (section 2 row 1).
+**Final-integration hashes populated by the operator (Retard, 2026-12-17) for the integrated tree; the merge source is repo tune fast-forwarded to this integrated commit. Re-verify with `test_source_hash_lines_match_all_files` and `test_merge_plan_source_hashes_match_files` before merging (section 2 row 1); any later code change requires refreshing these lines.**
 
-- `C:\AI\shared\hermes-tuning\repo\tune\test-dispatcher\dispatcher.py` = `OPERATOR_REFRESH_SHA256`
-- `tune\proposed-live\laptop-profile\setup-laptop-slave-profile.ps1` = `<operator: insert SHA-256 before merge>`
+- `C:\AI\shared\hermes-tuning\repo\tune\test-dispatcher\dispatcher.py` = `f36537f42cbe7b0de2a16cf8d49c628c3f98e1ec3d4de9c047aba121c06fca85`
+- `tune\proposed-live\laptop-profile\setup-laptop-slave-profile.ps1` = `6efb7a3c7f36567b69f45dc1d20fbc80089cf7528134f6fc43399186c2729d7e`
 - `tune\test-dispatcher\config.json` = `534cfce211ae6c5f77cd26c320be7df574fe65761edbe7524129d087a3d40b31` (test config, NOT copied live)
 - `tune\proposed-live\build-live-dispatcher.ps1` = `ea068e693bb17a7e66eaa8e5d1e7a1f54d5d192067f99feb2630c4db4ef9d90c`
 - `tune\templates\examples\game-build-example.md` = `7483a5f862f4a0c0e7c61a3717f94cc929b103a8a74b6ba05782901c001bd73d`
-- `tune\proposed-live\worker-reconciled.py` = `OPERATOR_REFRESH_SHA256` (body sha256 `e9980567cba32b043b25b36bf8262a5faa83dc126c8c1079acead8d8fe0ef219`)
+- `tune\proposed-live\worker-reconciled.py` = `5d00aec718c154ce994aba3c91aa99efe67eeaaff54c95d9348d3f42ebcb121a` (body sha256 `e9980567cba32b043b25b36bf8262a5faa83dc126c8c1079acead8d8fe0ef219`)
 - `repo-B\tune\tools-b\jobtypes.py` = `1b08d251fd7cd27089ea44c9d819fa93a7cecdd950c8db2cd88dcbf8df64fe85` (live `C:\AI\device-router\tools\jobtypes.py`, section 12.1b)
 - `repo-B\tune\config-b\job-types.json` = `6c8623395461f922d0fb3ecfe14e90babf2693c1fd524e6fb799b2c3c6e5c2d9` (live `C:\AI\device-router\tools\job-types.json`, section 12.1b)
 - `tune\test-dispatcher\swarm.py` = `4e64b1d3372d4dd560f1a0039ce73eb1abbf143ce3aa2bbce749fec1e4d39c3e`

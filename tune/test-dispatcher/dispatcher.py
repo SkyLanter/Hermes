@@ -89,6 +89,7 @@ Routing core (Batch C1, audit F3-4 / F3-6 / F3-7 / E-6). Every feature has a con
     design, prototype, build, polish) is held during peak unless >= peak_min_offpeak (0.70) of its expected_minutes[type]
     falls in off-peak; brief header urgent: yes bypasses the hold. Running jobs continue; providers never change.
 """
+import uuid
 import base64, ctypes, datetime, hashlib, json, math, os, queue, re, shutil, sqlite3, subprocess, sys, threading, time
 from pathlib import Path
 
@@ -339,17 +340,8 @@ def scar_guard(c, name):
 
 def smoke_allowed(c, stem):
     allowed = (c or {}).get("smoke_only_allowlist")
-    # Bare job IDs match exactly. Name prefixes end in a separator or explicit *.
-    if not allowed:
-        return True
-    if not isinstance(allowed, list):
-        return False
-    for entry in allowed:
-        if not isinstance(entry, str) or not entry.strip("* "):
-            continue
-        if stem == entry or (entry.endswith(("-", "_", "*")) and stem.startswith(entry.removesuffix("*"))):
-            return True
-    return False
+    return not allowed or (isinstance(allowed, list) and stem in allowed)
+
 
 
 def busy_reason(st):
@@ -359,7 +351,7 @@ def busy_reason(st):
     return ""
 
 
-def scar_busy(c, dev, rep, publish_key=None):
+def scar_busy(c, dev, rep, publish_key=None, stage=None):
     """False means clear (or published), True means busy, None means unknown."""
     reason = busy_reason(rep or {})
     if rep is not None and not reason:
@@ -369,10 +361,11 @@ def scar_busy(c, dev, rep, publish_key=None):
             publish = ""
             if publish_key is not None:
                 path = REMOTE_INBOX + "/" + publish_key.replace("'", "''")
+                source = REMOTE_INBOX + "/" + stage
                 # Persist device identity and configured additions before exposing the brief.
                 publish = (f"Set-Content -LiteralPath '{REMOTE_INBOX}/scar-processes.txt' -Value $names -Encoding UTF8; "
-                           f"Move-Item -LiteralPath '{path}.tmp' -Destination '{path}.md'; ")
-            cleanup = f"Remove-Item -LiteralPath '{path}.tmp' -ErrorAction SilentlyContinue; " if publish else ""
+                           f"[IO.File]::Move('{source}', '{path}.md'); ")
+            cleanup = f"Remove-Item -LiteralPath '{source}' -ErrorAction SilentlyContinue; " if publish else ""
             ps = ("$ErrorActionPreference='Stop'; $names=@(" + targets + "); "
                   "$p=@(Get-Process -ErrorAction Stop); if (!$p.Count) {exit 1}; "
                   "if ($p | Where-Object {$names -icontains ($_.ProcessName -replace '\\.exe$','')}) {"
@@ -412,22 +405,41 @@ def report(name, dev):
 REMOTE_INBOX = str(BASE).replace("\\", "/") + "/inbox"
 
 
-def push_brief(name, dev, key, src, c=None):
+def push_brief(name, dev, key, src, c=None, stage=None):
     if dev.get("local") and name != "scar":
         shutil.copyfile(src, BASE / "inbox" / (key + ".tmp"))
         os.replace(BASE / "inbox" / (key + ".tmp"), BASE / "inbox" / (key + ".md"))
         return True
     inbox = REMOTE_INBOX if name == "scar" else "C:/AI/device-router/inbox"
-    tgt = f"{dev['ssh']}:{inbox}/{key}.tmp"
+    stage = stage or dev.get("_brief_stage") or uuid.uuid4().hex + ".tmp"
+    tgt = f"{dev['ssh']}:{inbox}/{stage}"
     rc, _, err = run(["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", str(src), tgt], 60)
     if rc != 0:
         log(f"PUSH-FAIL {key} -> {name}: {err.strip()[:200]}")
         return False
     if scar_guard(c, name):
-        busy = scar_busy(c or DEFAULT_CFG, dev, {}, publish_key=key)
+        busy = scar_busy(c or DEFAULT_CFG, dev, {}, publish_key=key, stage=stage)
         return None if busy is None else not busy
-    rc, _, err = run(SSH + [dev["ssh"], f"Move-Item -Force C:\\AI\\device-router\\inbox\\{key}.tmp C:\\AI\\device-router\\inbox\\{key}.md"], 30)
-    return rc == 0
+    dest = key.replace("'", "''")
+    ps = (f"$ErrorActionPreference='Stop'; [IO.File]::Move('{inbox}/{stage}', "
+          f"'{inbox}/{dest}.md'); 'published'")
+    rc, out, _ = run(SSH + [dev["ssh"], _ps_command(ps)], 30)
+    return True if rc == 0 and out.strip() == "published" else None
+
+
+def fence_stage(name, dev, stage, key):
+    # Only one same-directory rename can win. Keep the cancellation receipt
+    # so losing the fence acknowledgement is itself recoverable.
+    if not re.fullmatch(r"[0-9a-f]{32}\.tmp", stage or ""):
+        return False
+    inbox = REMOTE_INBOX if name == "scar" else "C:/AI/device-router/inbox"
+    src = inbox + "/" + stage
+    dst = inbox + "/" + key.replace("'", "''") + ".md"
+    ps = (f"$ErrorActionPreference='Stop'; "
+          f"if ([IO.File]::Exists('{src}')) {{[IO.File]::Move('{src}', '{src}.cancelled')}}; "
+          f"if ([IO.File]::Exists('{src}.cancelled') -and !(Test-Path -LiteralPath '{dst}')) {{'fenced'}}")
+    rc, out, _ = run(SSH + [dev["ssh"], _ps_command(ps)], 10)
+    return rc == 0 and out.strip() == "fenced"
 
 
 def push_pin(name, dev, key, pin):
@@ -2740,20 +2752,38 @@ class D:
             except Exception as e:
                 log(f"SWARM-IO-ERR {j['id']}: {e!r} - not started")
                 return False  # never start a swarm job without its shared paths / output sidecar
-        published = push_brief(name, dev, new_key, SHARED / j["id"] / "brief.md", c)
-        if published is None:
+        stage = None
+        if not dev.get("local") or name == "scar":
+            stage = uuid.uuid4().hex + ".tmp"
+            j["publication"] = dict(stage=stage, previous={k: j[k] for k in ("state", "device", "key") if k in j})
             j.update(state="publish-unknown", device=name, key=new_key)
             j["pending_provider_pin"] = pin
-            self.jstatus(j)
             self.save()
+            dev = dict(dev, _brief_stage=stage)
+        published = push_brief(name, dev, new_key, SHARED / j["id"] / "brief.md", c)
+        if published is None:
+            self.jstatus(j)
             log(f"HOLD {new_key} on {name}: publication unknown")
             return False
         if not published:
+            if stage:
+                self.release_publication(j)
             self.reports.pop(name, None)
             return False
         return self.commit_launch(c, j, name, new_key, route_res, pin)
 
+    def release_publication(self, j):
+        previous = j.pop("publication")["previous"]
+        j.pop("pending_provider_pin", None)
+        j.pop("key")
+        j.pop("device")
+        j.update(previous)
+        self.save()
+        self.jstatus(j)
+
     def commit_launch(self, c, j, name, new_key, route_res=None, pin=None):
+        j.pop("publication", None)
+        j.pop("pending_provider_pin", None)
         attempt_total = int(j.get("attempt", 0)) + 1
         old_counted = int(j.get("counted_attempts", 0))
         review_launch = bool(j.get("review_loop_pending"))
@@ -2860,7 +2890,16 @@ class D:
                 key = j["key"]
                 # Absence can mean pickup between the inbox and state snapshots.
                 if key in rep.get("pending", []) or key in rep.get("jobs", {}):
-                    self.commit_launch(c, j, j["device"], key, pin=j.pop("pending_provider_pin", None))
+                    self.commit_launch(c, j, j["device"], key, pin=j.get("pending_provider_pin", None))
+                elif rep and j.get("publication"):
+                    name = j["device"]
+                    dev = c["devices"][name]
+                    if fence_stage(name, dev, j["publication"]["stage"], key):
+                        fresh = report(name, dev)
+                        if (fresh and isinstance(fresh.get("jobs"), dict)
+                                and isinstance(fresh.get("pending"), list)
+                                and key not in fresh["jobs"] and key not in fresh["pending"]):
+                            self.release_publication(j)
                 continue
             if j["state"] != "running":
                 continue

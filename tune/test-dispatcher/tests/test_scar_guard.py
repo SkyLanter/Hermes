@@ -63,7 +63,7 @@ class ScarGuard(unittest.TestCase):
         self.assertFalse(d.push_brief("scar", dev, "test", "brief.md", self.cfg))
         script = base64.b64decode(run.call_args.args[0][-1].split()[-1]).decode("utf-16le")
         self.assertIn("Remove-Item -LiteralPath", script)
-        self.assertIn("Move-Item -LiteralPath", script)
+        self.assertIn("[IO.File]::Move", script)
 
 
 if __name__ == "__main__":
