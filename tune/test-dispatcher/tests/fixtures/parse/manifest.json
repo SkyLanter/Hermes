@@ -38,5 +38,9 @@
  "parse/v10_loop_word_cells.md": {
   "score": 8.5,
   "loops": 3
+ },
+ "parse/v11_completed_colon.md": {
+  "score": 8.5,
+  "loops": 5
  }
 }

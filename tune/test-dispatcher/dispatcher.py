@@ -489,7 +489,7 @@ def parse_result_md(text):
         if lt:
             score, score_src = lt[-1]["last_score"], "loop_table_last_score"
     loops, loops_src = None, None
-    ms = re.findall(r"(?i)completed\s+(\d+)\s+loops?\b", flat)
+    ms = re.findall(r"(?i)completed\s*[:\-]?\s*(\d+)\s+loops?\b", flat)
     if ms:
         loops, loops_src = int(ms[-1]), "completed_loops"
     if loops is None and tables:
