@@ -182,6 +182,11 @@ try {
     }
     Check 'apply_backup_contains_no_secret_values' (-not $bkLeak) ''
     Check 'apply_manifest_env_link_only' ($man1.env_copied -eq $false -and (@('symlink', 'hardlink') -contains [string]$man1.env_link_mode)) ("mode=" + $man1.env_link_mode + " copied=" + $man1.env_copied)
+    $marker1 = ([IO.File]::ReadAllText((Join-Path $slave '.tune-r1c-profile.json')) | ConvertFrom-Json)
+    $markerText = [IO.File]::ReadAllText((Join-Path $slave '.tune-r1c-profile.json'))
+    Check 'apply_marker_env_link_no_secret' ($marker1.schema -eq 'hermes-laptop-slave-profile/2' -and $marker1.env_link.copied -eq $false -and
+        (@('symlink', 'hardlink') -contains [string]$marker1.env_link.mode) -and $marker1.env_link.target -match 'profiles\\HARD\\\.env$' -and
+        -not ($markerText.Contains($sentKey) -or $markerText.Contains($sentKey2) -or $markerText.Contains($sentAuth))) $markerText
     $sha1 = (Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash
 
     # 1b. dry provider resolution through the profile (real Hermes loader + auth code, NO network call)

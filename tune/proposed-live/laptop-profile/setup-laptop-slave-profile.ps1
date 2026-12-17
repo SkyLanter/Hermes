@@ -172,6 +172,11 @@ function New-EnvLink([string]$srcEnv, [string]$dstEnv, [string]$mode) {
             }
         } catch {
             $errs += ($t + ': ' + $_.Exception.Message)
+            if (Test-Path -LiteralPath $dstEnv) {
+                try {
+                    if (Test-ReparsePoint $dstEnv) { [IO.File]::Delete($dstEnv) } else { Remove-Item -LiteralPath $dstEnv -Force }
+                } catch { }
+            }
             continue
         }
         $st = Get-EnvLinkState $srcEnv $dstEnv
@@ -294,7 +299,8 @@ if ($exists -and $createdByUs -and $hasKey -and $curVal -eq $TargetProfile) {
     $envState = Get-EnvLinkState $srcEnvPath $dstEnvPath
     $noAuth = -not (Test-Path -LiteralPath (Join-Path $dst 'auth.json'))
     if (-not $envState.ok) {
-        Fail ("existing profile $dst has $envName kind=" + $envState.kind + " (not a link to $srcEnvPath); refusing to keep a copied credential file - run -Rollback then -Apply")
+        $why = if ($envState.kind -eq 'copy') { 'refusing to keep a copied credential file' } else { 'no shared link to the source .env' }
+        Fail ("existing profile $dst has $envName kind=" + $envState.kind + " (not a link to $srcEnvPath; " + $why + ") - run -Rollback then -Apply")
     }
     Say ("SLAVE-EXISTS created_by_this_script=True worker_job_profile=" + $curVal + " env_link=" + $envState.kind + " env_link_ok=True - nothing to do (idempotent)")
     Say ("VERIFY profile_dir=True profile_yaml=" + (Test-Path -LiteralPath (Join-Path $dst 'profile.yaml')) + " config_yaml=" + (Test-Path -LiteralPath (Join-Path $dst 'config.yaml')) + " env_link=" + $envState.kind + " env_link_ok=True env_copy_absent=True auth_json_absent=" + $noAuth)
