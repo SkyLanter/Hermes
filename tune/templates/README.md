@@ -37,3 +37,16 @@ that every referenced path and skill name exists, required keywords per kind, th
 section), and the trailing `## Swarm by default` heading with its rule sentence.
 Exit 0 = all templates OK, exit 1 = list of problems. `--dir <folder>` lints another folder
 (for example a broken copy in `%TEMP%`).
+
+## Swarm by default (B7c)
+
+Every brief template ends with a `## Swarm by default` section:
+
+    If this job has 2+ independent parts, write swarm.json per the swarm-planner skill before working; otherwise work as one job.
+
+- Skill: `tune/skills/swarm-planner/SKILL.md` (deployed as skill `swarm-planner`): when to split, how
+  to split (output ownership, difficulty easy|hard, depends_on, Unreal label), reassemble, 3 worked examples.
+- Plan schema `hermes-swarm/1` (parent_id, subjobs[{id,title,difficulty,kind,brief,outputs,depends_on}],
+  reassemble{brief,checks}); valid example: `tune/templates/swarm-plan-example.json`.
+- Lint a plan with `python tune/tools/swarm-plan-lint.py swarm.json` (exit 0 pass, 1 with FAIL lines).
+- Append the section at the END of each brief template only (after section 9); do not reorder sections.

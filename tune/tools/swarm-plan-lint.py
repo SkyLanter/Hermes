@@ -23,6 +23,13 @@ from pathlib import Path
 SCHEMA = "hermes-swarm/1"
 DIFFICULTIES = ("easy", "hard")
 ID_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+ROOT_KEYS = ("schema", "parent_id", "subjobs", "reassemble")
+SUBJOB_KEYS = ("id", "title", "difficulty", "kind", "brief", "outputs", "depends_on", "unreal")
+REASSEMBLE_KEYS = ("brief", "checks")
+
+
+def unknown_keys(obj, allowed, where):
+    return [f"{where}: unknown key {k!r} (allowed: {', '.join(allowed)})" for k in obj if k not in allowed]
 
 
 def is_text(v) -> bool:
@@ -64,6 +71,7 @@ def lint_plan(data):
     if not isinstance(data, dict):
         return ["plan root must be a JSON object"], stats
 
+    errs.extend(unknown_keys(data, ROOT_KEYS, "plan root"))
     if data.get("schema") != SCHEMA:
         errs.append(f"schema must be {SCHEMA!r}, got {data.get('schema')!r}")
     if not is_text(data.get("parent_id")):
@@ -87,6 +95,7 @@ def lint_plan(data):
         if not isinstance(sj, dict):
             errs.append(f"{where}: must be an object")
             continue
+        errs.extend(unknown_keys(sj, SUBJOB_KEYS, where))
         sid = sj.get("id")
         label = where
         if not is_text(sid):
@@ -212,6 +221,7 @@ def lint_plan(data):
     if not isinstance(ra, dict):
         errs.append("reassemble is required: object with brief and checks")
     else:
+        errs.extend(unknown_keys(ra, REASSEMBLE_KEYS, "reassemble"))
         if not brief_ok(ra.get("brief")):
             errs.append("reassemble.brief must be non-empty text or {\"file\": ...} / {\"text\": ...}")
         checks = ra.get("checks")

@@ -144,6 +144,21 @@ def test_absolute_and_parent_outputs_fail():
         assert "output" in out.lower(), f"output {bad!r}: {out}"
 
 
+def test_unknown_keys_and_typos_fail():
+    dat = base_plan()
+    dat["subjobs"][0]["depend_on"] = ["fix-pause"]
+    rc, out = lint_plan_file(dat)
+    assert rc == 1 and "unknown key" in out.lower() and "depend_on" in out, out
+    dat = base_plan()
+    dat["subjob"] = dat["subjobs"]
+    rc, out = lint_plan_file(dat)
+    assert rc == 1 and "unknown key" in out.lower(), out
+    dat = base_plan()
+    dat["reassemble"]["check"] = ["typo"]
+    rc, out = lint_plan_file(dat)
+    assert rc == 1 and "unknown key" in out.lower(), out
+
+
 def test_unknown_depends_on_fails():
     dat = base_plan()
     dat["subjobs"][0]["depends_on"] = ["nope"]
