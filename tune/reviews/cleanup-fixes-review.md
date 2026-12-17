@@ -53,7 +53,8 @@ Does it block a reboot tonight? WU: yes. No WU restart is pending (`WU RebootReq
 Risks:
 - It is NOT a Windows Update pause: `PausedQualityStatus=0`, `UxOption=0`, no Pause files. The block is policy + active hours rather than a hard pause, so it expires after 11:00 PT tomorrow and depends on the interactive session being logged on for the NoAutoReboot value.
 - `CBS RebootPending=True` — a servicing operation (not WU) is already waiting for a reboot; nothing schedules it, but any reboot would apply it.
-- `AcerCMUpdateTask2.1.20072` (Acer Care Center, `AWC.exe /task`, daily 02:37:54, next run 12/17 02:37:54) is NOT in the disabled list, so it will run tonight. It is an OEM updater, not Windows Update, but its behaviour (silent driver install / reboot prompt) was not verified.
+- `AcerCMUpdateTask2.1.20072` (Acer Care Center, `"C:\Program Files (x86)\Acer\Amundsen\2.1.20072\AWC.exe" /task`, last ran 12/16 17:07:13 result 0, daily 02:37:54, next run 12/17 02:37:54) is NOT in the disabled list, so it will run tonight. It is an OEM updater, not Windows Update, but its behaviour (silent driver install / reboot prompt) was not verified.
+- Other Acer tasks left Ready (none is Windows Update / Acer update): Edge Update (next 22:44 and 23:14), Google Updater (22:12), Office C2R (00:08, 04:15), NVIDIA driver/profile checks (next 12:25), AcerNetworkOptimizerStart (no next run), Software Update Application `ListCheck.exe` (no next run, last 12:36).
 
 Suggested change: `tune/proposed-live/01-acer-disable-cmupdate-task.md` (+ `.ps1`, run on Acer at merge time).
 
@@ -179,9 +180,10 @@ C:\AI\device-router\config.json (mtime 19:03:58), "review" block lines 43-49:
   {"enabled": true, "pass_score": 9, "max_loops": 2, "mode": "hermes-self", "min_loops": 5}
 Backup nuc\dispatcher\config.json: pass_score 8, claude_cmd ...\claude.exe, claude_model "opus", gemini_cmd null, timeout_s 900
 dispatcher.py: 1074 lines, mtime 19:03:58
-  def review() line 934: self-review gate, calls only self.self_review(); no subprocess / claude / box call
-  grep 'external_review|apply_review' -> only def lines 821 and 858 in dispatcher.py (+ test_guards.py:56,62,146)
-  stale leftovers: line 802 comment "# ---- Opus review gate"; docstrings say "(Opus review removed)"
+  def review() lines 934-978: docstring "Self-review gate: no Opus / Claude / box reviewer is called. Pass needs self-score >= pass_score (9).";
+    calls only self.self_review(); no subprocess / claude / box call; logs "waiting for Hermes self-score in result.md (Opus review removed)"
+  AST scan: external_review referenced 0 times, apply_review 0 times (only their def lines 821 and 858; test_guards.py:56,62,146 still calls apply_review as a unit test)
+  stale leftovers: line 802 comment "# ---- Opus review gate"; dead methods at 821-891
 Process: pythonw.exe pid 12616, CreationDate 12/16/2026 19:04:42 (after the 19:03:58 files)
 dispatcher.log: "2026-12-16 19:04:42 dispatcher started pid=12616"; no REVIEW lines after restart
 Old log lines 14:45 "REVIEW ... by opus-box: 6/10" and 14:56 "opus unavailable" are from the pre-restart process
