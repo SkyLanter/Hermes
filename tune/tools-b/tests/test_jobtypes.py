@@ -294,7 +294,12 @@ class TestReasoning(unittest.TestCase):
                 self.assertEqual(jobtypes.reasoning_for("writing"), "normal")
 
     def test_bad_reasoning_value_raises(self):
-        data = json.loads(Path(jobtypes._candidate_paths()[-1]).read_text(encoding="utf-8"))
+        # Same resolution as load_types(): env override, DEPLOY_PATH, then repo config-b copy,
+        # so this works from both tune\tools-b\tests and the deployed hermes-tuning\tools-B\tests.
+        src = jobtypes.config_path()
+        self.assertTrue(src.is_file(), f"job-types.json not found at {src}")
+        data = json.loads(src.read_text(encoding="utf-8"))
+        self.assertIn("coding", data["types"])
         data["types"]["coding"]["reasoning"] = "turbo"
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "job-types.json"
@@ -304,7 +309,18 @@ class TestReasoning(unittest.TestCase):
 
 
 class TestVerifyGuardEffort(unittest.TestCase):
-    VG_PY = REPO_TUNE / "profile-plugins" / "verify-guard" / "__init__.py"
+    # Repo layout: tune/tools-b/tests -> tune/profile-plugins/verify-guard/__init__.py.
+    # Deployed layout: hermes-tuning/tools-B/tests -> hermes-tuning/repo-B/tune/profile-plugins/...
+    # Fallback: the deployed TEST profile plugin C:\hermes\home\profiles\hermes-tune\plugins\verify-guard.
+    _VG_CANDIDATES = [
+        REPO_TUNE / "profile-plugins" / "verify-guard" / "__init__.py",
+        TOOLS_DIR.parent.parent / "repo-B" / "tune" / "profile-plugins" / "verify-guard" / "__init__.py",
+        TOOLS_DIR.parent / "repo-B" / "tune" / "profile-plugins" / "verify-guard" / "__init__.py",
+        Path(r"C:\hermes\home\profiles\hermes-tune\plugins\verify-guard\__init__.py"),
+    ]
+    VG_PY = next((c for c in _VG_CANDIDATES
+                  if c.is_file() and "_job_prompt_effort" in c.read_text(encoding="utf-8", errors="replace")),
+                 next((c for c in _VG_CANDIDATES if c.is_file()), _VG_CANDIDATES[0]))
 
     @classmethod
     def setUpClass(cls):

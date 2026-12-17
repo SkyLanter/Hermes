@@ -64,6 +64,15 @@ def _candidate_paths(path=None):
     return out
 
 
+def config_path() -> Path:
+    """Return the job-types.json path load_types() resolves to (env override, DEPLOY_PATH, repo copy)."""
+    cands = _candidate_paths()
+    for p in cands:
+        if p.is_file():
+            return p
+    raise JobTypesError(f"job-types.json not found ({', '.join(str(p) for p in cands)})")
+
+
 def load_types(path=None) -> dict:
     """Load and validate job-types.json. Raises JobTypesError on a missing/invalid file."""
     last = None
