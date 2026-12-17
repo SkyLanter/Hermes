@@ -117,7 +117,15 @@
              try:
                  cw, lcw = child_write_state(f.stem, s.get("pid"))
              except Exception:
-@@ -588,7 +608,28 @@
+@@ -275,7 +295,6 @@
+         jobs[f.stem]["child_writing"] = cw
+         jobs[f.stem]["last_child_write"] = lcw
+     pending = [f.stem for f in INBOX.glob("*.md")]
+-    hb = load_json(BASE / "heartbeat.json", {})
+     return {"host": os.environ.get("COMPUTERNAME", "?"), "ram": ram_pct(), "at": time.time(), "jobs": jobs,
+             "pending": pending, "worker_alive": time.time() - float(hb.get("at", 0)) < 30,
+             "running": sum(1 for j in jobs.values() if j["state"] == "running")}
+@@ -588,7 +607,28 @@
  ADOPTED: dict = {}  # jobs started by an earlier worker process that are still alive: key -> pid
  
  
@@ -146,7 +154,7 @@
      d = JOBS / key
      (d / "work").mkdir(parents=True, exist_ok=True)
      shutil.move(str(brief), str(d / "brief.md"))
-@@ -596,28 +637,67 @@
+@@ -596,28 +636,67 @@
      env["HERMES_HOME"] = cfg.get("hermes_home", r"C:\hermes\home")
      env["PYTHONIOENCODING"] = "utf-8"
      env["HERMES_DEVICE_ROUTER_JOB"] = key
@@ -221,7 +229,7 @@
  
  
  def loop() -> None:
-@@ -629,9 +709,20 @@
+@@ -629,9 +708,20 @@
              init_heartbeat(f.stem, age_from_activity=True)
              log(f"ADOPT {f.stem} pid={s.get('pid')}")
      last_clean = 0.0
@@ -242,7 +250,7 @@
              save_json(BASE / "heartbeat.json", {"at": time.time(), "pid": os.getpid(), "ram": ram_pct(), "running": len(RUNNING) + len(ADOPTED)})
          except Exception:
              pass
-@@ -664,7 +755,7 @@
+@@ -664,7 +754,7 @@
                      title_job_sessions(key, load_json(CFG, {}).get("hermes_home", r"C:\hermes\home"), float(s.get("started") or time.time()))
                  except Exception:
                      pass
@@ -251,7 +259,7 @@
              for b in sorted(INBOX.glob("*.md"), key=lambda f: f.stat().st_mtime):
                  try:
                      start_job(b.stem, b, cfg)
-@@ -689,6 +780,8 @@
+@@ -689,6 +779,8 @@
  if __name__ == "__main__":
      if "--report" in sys.argv:
          print(json.dumps(report()))

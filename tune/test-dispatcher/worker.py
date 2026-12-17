@@ -296,7 +296,6 @@ def report() -> dict:
         jobs[f.stem]["child_writing"] = cw
         jobs[f.stem]["last_child_write"] = lcw
     pending = [f.stem for f in INBOX.glob("*.md")]
-    hb = load_json(BASE / "heartbeat.json", {})
     return {"host": os.environ.get("COMPUTERNAME", "?"), "ram": ram_pct(), "at": time.time(), "jobs": jobs,
             "pending": pending, "worker_alive": time.time() - float(hb.get("at", 0)) < 30,
             "running": sum(1 for j in jobs.values() if j["state"] == "running")}

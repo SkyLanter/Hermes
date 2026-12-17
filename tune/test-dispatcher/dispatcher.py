@@ -6,6 +6,12 @@ dropped on any machine reaches the NUC). Optional header lines at the very top o
     difficulty: hard | easy      (default: hard if the brief mentions game/code/build/playwright..., else easy)
     review: yes | no             (Hermes self-review gate, pass = self-score >= 9; default yes for hard, no for easy)
     notify: yes | no             (Slack start/result posts in #retard-hermes; default yes)
+F3-5 supervision (Batch C3): startup logs pid + first 12 hex of sha256 for dispatcher.py and config.json; every
+main-loop tick measures its duration, writes C:\AI\shared\hermes-tuning\test-dispatcher\dispatcher-heartbeat.json
+(at, last_tick, tick_s, ticks, pid, shas, recent_tick_s last 200) and logs "TICK <s> ticks=N p95=<s>"; the tool
+tune\tools\dispatcher-health.py exits 1 when the heartbeat is older than 60 s; run() clamps every synchronous
+call (Slack, SSH, scp, worker --report) to 15 s and Slack sends run in a background daemon thread. The worker's
+own heartbeat.json is untouched (worker.py owns it); dispatcher-heartbeat.json is the dispatcher liveness file.
 Routing (config.json, all values editable live):
   * NUC takes the job while its RAM < devices.nuc.ram_gate_pct (80).
   * Otherwise overflow by difficulty: hard -> Scar first, easy -> Acer first (difficulty_map). A laptop takes a job

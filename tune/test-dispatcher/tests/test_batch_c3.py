@@ -112,6 +112,15 @@ def test_print_cmd_dry_run_test_and_live_configs():
     assert p3.returncode == 1, (p3.returncode, p3.stdout, p3.stderr)
     d3 = json.loads(p3.stdout)
     assert "job_profile is required" in d3.get("error", "")
+    # easy briefs also always get -p <profile> (never the default profile)
+    easy = TMP / "20261216-999996-c3-dryrun-easy.md"
+    easy.write_text("title: easy c3 dry run\ndifficulty: easy\n# just text\n", encoding="utf-8")
+    p4 = subprocess.run([PY, str(DISP_DIR / "worker.py"), "--print-cmd", str(easy),
+                         "--config", str(DISP_DIR / "worker.json")], capture_output=True, text=True, timeout=30)
+    assert p4.returncode == 0, p4.stderr
+    d4 = json.loads(p4.stdout)
+    assert d4["difficulty"] == "easy" and d4["job_profile"] == "hermes-tune"
+    assert d4["argv"][1:4] == ["-p", "hermes-tune", "-z"], d4["argv"][:4]
 
 
 def test_worker_loop_refuses_new_starts_without_profile_and_keeps_brief():
