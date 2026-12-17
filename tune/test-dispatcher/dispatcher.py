@@ -816,7 +816,8 @@ def parse_headers(text):
 #   2. brief header "unreal: yes" (true/1/y)            -> Unreal
 #   3. kind header containing "unreal" (unreal, unreal-cpp, unreal-blueprint, ...) -> Unreal
 #   4. a clear marker anywhere in the brief text        -> Unreal:
-#        <name>.uproject (any case), UE5 / UE-5 / UE 5, "Unreal Engine", "Unreal C++", "Unreal Blueprint(s)",
+#        <name>.uproject (any case), UE5 / UE4 / UE-5 / UE 5, "Unreal Engine", "Unreal 5"/"Unreal 4",
+#        "Unreal C++", "Unreal Blueprint(s)",
 #        UnrealEditor / UnrealBuildTool / UnrealPak / RunUAT / BuildCookRun,
 #        cook/cooking/cooked/package/packaging within 40 chars of "Unreal"/"Unreal Engine"/"UE5" on one line.
 #   5. otherwise NOT Unreal: ordinary prose words ("unreal deal", "feels unreal", "a blueprint for the app",
@@ -825,8 +826,9 @@ UNREAL_HEADER_YES = ("yes", "true", "1", "y")
 UNREAL_HEADER_NO = ("no", "false", "0", "n")
 UNREAL_MARKER_RES = (
     ("uproject", re.compile(r"\b[\w.-]+\.uproject\b", re.I)),
-    ("ue5", re.compile(r"(?<![A-Za-z0-9])UE[ -]?5(?:\.[0-9]+)?(?![A-Za-z0-9])")),
+    ("ue5", re.compile(r"(?<![A-Za-z0-9])UE[ -]?[45](?:\.[0-9]+)?(?![A-Za-z0-9])")),
     ("unreal-engine", re.compile(r"\bUnreal\s+Engine\b")),
+    ("unreal-5", re.compile(r"\bUnreal\s+(?:Engine\s+)?[45](?:\.[0-9]+)?\b")),
     ("unreal-cpp", re.compile(r"\bUnreal\s+C\+\+")),
     ("unreal-blueprint", re.compile(r"\bUnreal\s+Blueprints?\b")),
     ("unreal-tools", re.compile(r"\b(?:UnrealEditor|UnrealBuildTool|UnrealPak|RunUAT|BuildCookRun)\b")),
@@ -875,7 +877,15 @@ def is_unreal_job(j):
                 return True
         else:
             return bool(u)
-    return "unreal" in str(j.get("kind") or "").lower()
+    if "unreal" in str(j.get("kind") or "").lower():
+        return True
+    # a hand-built/planner child job with only a title: clear markers in the title still flag it
+    title = str(j.get("title") or "")
+    if title:
+        on, _why = detect_unreal(title, "")
+        if on:
+            return True
+    return False
 
 
 def make_job(jid, stem, text, c):

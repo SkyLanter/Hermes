@@ -73,10 +73,10 @@ Detection (`detect_unreal` / `is_unreal_job`), first match wins:
 1. brief header `unreal: no|false|0` -> not Unreal (explicit override);
 2. brief header `unreal: yes|true|1` -> Unreal;
 3. `kind:` containing `unreal` (`unreal`, `unreal-cpp`, `unreal-blueprint`, ...) -> Unreal;
-4. a clear marker anywhere in the brief text: `<name>.uproject`, `UE5` / `UE-5` / `UE 5`, `Unreal Engine`,
-   `Unreal C++`, `Unreal Blueprint(s)`, `UnrealEditor` / `UnrealBuildTool` / `UnrealPak` / `RunUAT` /
-   `BuildCookRun`, or cook/cooking/cooked/package/packaging within 40 chars of `Unreal`/`Unreal Engine`/`UE5` on
-   one line;
+4. a clear marker anywhere in the brief text: `<name>.uproject`, `UE5` / `UE4` / `UE-5` / `UE 5`, `Unreal Engine`,
+   `Unreal 5` / `Unreal 4`, `Unreal C++`, `Unreal Blueprint(s)`, `UnrealEditor` / `UnrealBuildTool` / `UnrealPak` /
+   `RunUAT` / `BuildCookRun`, or cook/cooking/cooked/package/packaging within 40 chars of
+   `Unreal`/`Unreal Engine`/`UE5` on one line;
 5. otherwise not Unreal: ordinary prose ("unreal deal", "feels unreal", "a blueprint for the app", "package",
    "cook", "UE" alone, lowercase "unreal") never triggers.
 

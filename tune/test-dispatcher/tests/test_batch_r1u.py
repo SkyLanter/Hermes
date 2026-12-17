@@ -136,6 +136,8 @@ def test_unreal_detection_headers_kind_markers():
         "uproject2": "edit C:/work/ProjectX.UPROJECT settings",
         "ue5": "Target UE5 desktop build.",
         "ue5b": "migrate the project to UE 5.4",
+        "ue4": "open the UE4 project",
+        "unreal5": "build it for Unreal 5",
         "unreal-engine": "Build this in Unreal Engine 5 editor.",
         "unreal-cpp": "Fix the Unreal C++ actor class.",
         "unreal-blueprint": "Update the Unreal Blueprint graph for the HUD.",
@@ -198,6 +200,11 @@ def test_is_unreal_job_public_predicate_for_swarm_children():
     assert D.is_unreal_job({}) is False
     # explicit false beats kind
     assert D.is_unreal_job({"unreal": False, "kind": "unreal"}) is False
+    # hand-built child job with only a title: clear markers in the title flag it, ordinary titles do not
+    assert D.is_unreal_job({"title": "Fix the MyGame.uproject compile error"}) is True
+    assert D.is_unreal_job({"title": "Port the level to UE5"}) is True
+    assert D.is_unreal_job({"title": "Polish the Phaser game UI"}) is False
+    assert D.is_unreal_job({"title": "an unreal deal for the app"}) is False
     # rule constants exposed for B7/docs
     assert D.UNREAL_ORDER == {"hard": ["nuc", "scar"], "easy": ["nuc", "scar", "acer"]}
     assert D.UNREAL_LAST_RESORT == ("acer",)

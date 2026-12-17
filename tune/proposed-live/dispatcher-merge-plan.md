@@ -74,7 +74,7 @@ Files copied/kept:
 
 Source hashes of the merged tune package (R1-A + R1-C + R1-U; SHA-256, verify with
 `Get-FileHash <path> -Algorithm SHA256` before the merge; the merge is only this exact dispatcher):
-- `C:\AI\shared\hermes-tuning\repo\tune\test-dispatcher\dispatcher.py` = `42229a025bb75a75bff4c9974ea62079fad544256922571508a39568d3f531b2`
+- `C:\AI\shared\hermes-tuning\repo\tune\test-dispatcher\dispatcher.py` = `ae833bd8731fba84d1611a104b524e5baf963bf1277f067f95b421f4d3f010cf`
 - `tune\test-dispatcher\config.json` = `534cfce211ae6c5f77cd26c320be7df574fe65761edbe7524129d087a3d40b31` (test config, NOT copied live)
 - `tune\proposed-live\build-live-dispatcher.ps1` = `ea068e693bb17a7e66eaa8e5d1e7a1f54d5d192067f99feb2630c4db4ef9d90c`
 - `tune\templates\examples\game-build-example.md` = `7483a5f862f4a0c0e7c61a3717f94cc929b103a8a74b6ba05782901c001bd73d`
