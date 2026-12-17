@@ -442,8 +442,33 @@ def test_cfg_loads_config_json_with_bom():
         D.CFGF = saved
 
 
+def test_gate_check_cli():
+    """tools/gate-check.py: PASS exit 0, FAIL exit 1 + missing list, usage error exit 2 (repo copy, no live paths)."""
+    import subprocess
+    cli = DISP_DIR.parent / "tools" / "gate-check.py"
+    py = sys.executable
+    r = subprocess.run([py, str(cli), str(FIX / "gate_pass")], capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.splitlines()[0].strip() == "PASS", (r.returncode, r.stdout, r.stderr)
+    with tempfile.TemporaryDirectory() as tmp:
+        d = copy_fixture("gate_pass", tmp)
+        apply_override(d, {"self_score": 8.5})
+        r2 = subprocess.run([py, str(cli), str(d)], capture_output=True, text=True)
+        assert r2.returncode == 1 and r2.stdout.splitlines()[0].strip() == "FAIL", (r2.returncode, r2.stdout, r2.stderr)
+        assert "- self_score 8.5 < 9" in r2.stdout, r2.stdout
+        d3 = Path(tmp) / "gate_pass_nodone"
+        shutil.copytree(FIX / "gate_pass", d3)
+        (d3 / "done.json").unlink()
+        r3 = subprocess.run([py, str(cli), str(d3)], capture_output=True, text=True)
+        assert r3.returncode == 1 and "- done.json missing" in r3.stdout, r3.stdout
+    r4 = subprocess.run([py, str(cli)], capture_output=True, text=True)
+    assert r4.returncode == 2 and "usage" in r4.stdout.lower(), (r4.returncode, r4.stdout)
+    r5 = subprocess.run([py, str(cli), str(FIX / "does-not-exist")], capture_output=True, text=True)
+    assert r5.returncode == 2, (r5.returncode, r5.stdout)
+
+
 TESTS = [
     test_cfg_loads_config_json_with_bom,
+    test_gate_check_cli,
     test_parser_baseline,
     test_parser_variants,
     test_parser_no_score,
