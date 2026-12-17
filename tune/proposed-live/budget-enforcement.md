@@ -63,8 +63,9 @@ If Batch A is willing to change the launch line, the exact measured form is:
 hermes -p hermes-tune chat --query-file <job>\work\prompt.txt --max-turns 150 --run-budget 3600 --yolo -Q -t <toolsets> -s <skills>
 ```
 
-(`--query-file` avoids the 32k Windows command-line limit that `build_job_prompt` hits at
-MAX_INLINE_BRIEF 24000.) Per-type flags: `jobtypes.build_chat_args(type)`. Cost: usage.json
+(`hermes chat --help` confirms `-q QUERY | --query-file PATH` plus `--max-turns N` and
+`--run-budget SECONDS`; `--query-file` avoids the Windows command-line length limit, and
+`--oneshot` makes it exit after the answer.) Per-type flags: `jobtypes.build_chat_args(type)`. Cost: usage.json
 must then be derived from state.db (session row has api calls/tokens) or dropped from the
 delivery manifest. Stop proof: exit 1 after exactly 3 reads, clean partial reply.
 
