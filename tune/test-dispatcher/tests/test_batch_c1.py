@@ -134,6 +134,7 @@ def make_d(jobs, reports=None, last_launch=None, real_launch=False):
     d._launched = []
     if not real_launch:
         def fake_launch(c, j, name):
+            j.pop("_route_res", None)   # the real launch() consumes the schedule decision the same way
             j["state"] = "running"
             j["device"] = name
             j["key"] = j["id"] + "__a1"
@@ -652,6 +653,25 @@ def test_every_start_has_route_line_just_before_it():
         D.push_brief, D.slack, D.SHARED, D.PAUSED = orig_push, orig_slack, orig_shared, orig_paused
 
 
+def test_hold_reason_written_to_status_and_no_internal_keys():
+    p = write_providers(TMP / "p_stat", MON_0100, ok=False, openkodo=(100, 0, 0), opencode=(100, 0, 0), goat={"exceeded": True})
+    c = make_cfg(p)
+    j = job("hs", typ="coding")
+    d = make_d([j], reports={"nuc": st(50), "scar": st(50), "acer": st(50)})
+    seen = []
+    d.jstatus = lambda x: seen.append(dict(x))
+    with fake_time(MON_0100):
+        assert d.schedule(c) == []
+    assert seen and seen[-1].get("hold_reason") == "all providers limited" and seen[-1].get("hold_class") == "limit", seen[-1:]
+    assert "_route_res" not in j, j.keys()
+    # after the hold clears the job launches and no internal key leaks into the job dict
+    write_providers(TMP / "p_stat", MON_0100, ok=True)
+    d.reports["nuc"]["ram"] = 50
+    with fake_time(MON_0100):
+        assert [x["id"] for x in d.schedule(c)] == ["hs"]
+    assert "_route_res" not in j and "hold_reason" not in j and "hold_class" not in j, j.keys()
+
+
 def test_route_replay_tool_matches_fixture():
     tool = REPO_TUNE / "tools" / "route-replay.py"
     fixture = REPO_TUNE / "tools" / "fixtures" / "route-fixture-20261216.json"
@@ -711,6 +731,7 @@ TESTS = [
     test_schedule_priority_order_then_fifo,
     test_schedule_tuning_jobs_unaffected_by_peak_and_routing,
     test_every_start_has_route_line_just_before_it,
+    test_hold_reason_written_to_status_and_no_internal_keys,
     test_route_replay_tool_matches_fixture,
     test_legacy_single_device_config_behaves_as_before,
 ]

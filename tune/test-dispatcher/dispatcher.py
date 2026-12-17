@@ -1578,6 +1578,8 @@ class D:
 
     # ---- launch / collect ---------------------------------------------------------------------------------
     def launch(self, c, j, name, route_res=None):
+        if route_res is None:
+            route_res = j.pop("_route_res", None)
         dev = c["devices"][name]
         if j.get("state") == "dropped" or (SHARED / j["id"] / "DROPPED.md").exists():
             j["state"] = "dropped"
@@ -1627,8 +1629,6 @@ class D:
         self.jstatus(j); self.save()
         # ROUTE line immediately before every START (F3-7). schedule() passes the decision it just made (job key
         # _route_res); a direct launch() call (tests, manual) computes it here so the guarantee holds either way.
-        if route_res is None:
-            route_res = j.pop("_route_res", None)
         if route_res is None:
             # forced launch (review relaunch or manual call): log the device status as it is right now
             try:
@@ -2046,11 +2046,12 @@ class D:
                         name = alt
                         res = dict(res, device=alt, held=False, hold_class="", reason="ok")
             if not name:
-                if j.get("hold_reason") != res["reason"] or j.get("hold_class") != res.get("hold_class"):
-                    log(res["line"])
-                    self.jstatus(j)  # expose hold_reason/hold_class in status.json for the dashboard
+                changed = j.get("hold_reason") != res["reason"] or j.get("hold_class") != res.get("hold_class")
                 j["hold_reason"] = res["reason"]
                 j["hold_class"] = res.get("hold_class", "")
+                if changed:
+                    log(res["line"])
+                    self.jstatus(j)  # expose hold_reason/hold_class in status.json for the dashboard
                 if res.get("hold_class") in ("peak", "limit"):
                     continue  # global/per-job hold: let other queued jobs behind it try
                 break  # no device room: stop the pass (FIFO, as before)
@@ -2061,6 +2062,8 @@ class D:
                 j.pop("build_wait_note", None)
                 launched.append(j)
                 running.append(j)
+            else:
+                j.pop("_route_res", None)
         return launched
 
     # ---- main loop ----------------------------------------------------------------------------------------
