@@ -83,8 +83,10 @@ class Env:
         self.d.last_launch = {}
         self.d.reports = fresh_reports()
         self.launched = []
+        self.d.launch = self.make_launch(self.d)
 
-        def fake_launch(c, j, name):
+    def make_launch(self, d):
+        def fake_launch(c, j, name, route_res=None):
             j.pop("_route_res", None)
             j["state"] = "running"
             j["device"] = name
@@ -92,10 +94,17 @@ class Env:
             j["counted_attempts"] = int(j.get("counted_attempts", 0)) + 1
             j["started"] = time.time()
             self.launched.append((j["id"], name))
-            self.d.jstatus(j)
+            d.jstatus(j)
             return True
+        return fake_launch
 
-        self.d.launch = fake_launch
+    def restart(self):
+        """Simulate a dispatcher restart: fresh D() loaded from the saved state file (same temp paths)."""
+        d2 = D.D()
+        d2.last_launch = {}
+        d2.reports = fresh_reports()
+        d2.launch = self.make_launch(d2)
+        return d2
 
     def close(self):
         for k, v in self._orig.items():
@@ -223,6 +232,45 @@ def test_b7c_example_shape_plan_full_lifecycle():
         pass_gate(env.d, env.c, rid, score=9.2, loops=5)
         S.tick(env.d, env.c, D)
         assert p["state"] == "ready-for-qa" and p.get("self_score") == 9.2, p["state"]
+    finally:
+        env.close()
+
+
+def test_swarm_survives_dispatcher_restart():
+    """Parent 'swarming', children and depends_on state persist in the dispatcher state file; a fresh D() loaded
+    from that state continues the fan-in (reassemble + parent completion) without re-fanning out."""
+    env = Env("t_restart", devices=DEV1, difficulty_map={"hard": ["nuc"], "easy": ["nuc"]},
+              overflow_order={"hard": ["nuc"], "easy": ["nuc"]})
+    try:
+        pid = "20261217-090900-restart"
+        p = add_parent(env, pid, plan(pid, [sub("a", ["a.py"]), sub("b", ["b.py"], depends_on=["a"])]))
+        S.tick(env.d, env.c, D)
+        ka, kb, rid = pid + "__s1", pid + "__s2", pid + "__reassemble"
+        env.d.schedule(env.c)
+        assert env.launched == [(ka, "nuc")], env.launched
+        pass_gate(env.d, env.c, ka)
+        S.tick(env.d, env.c, D)
+        assert env.d.jobs[kb]["state"] == "queued"
+        env.d.save()
+        # --- restart ---
+        d2 = env.restart()
+        assert d2.jobs[pid]["state"] == "swarming", d2.jobs[pid]["state"]
+        assert d2.jobs[ka]["state"] == "ready-for-qa"
+        assert d2.jobs[kb]["state"] == "queued" and d2.jobs[kb]["swarm_parent"] == pid
+        S.tick(d2, env.c, D)
+        assert [k for k in d2.jobs].count(ka) == 1 and not any(k.endswith("__s3") for k in d2.jobs), \
+            "restart must not fan out a second set of children"
+        d2.schedule(env.c)
+        assert (kb, "nuc") in env.launched
+        pass_gate(d2, env.c, kb)
+        S.tick(d2, env.c, D)
+        assert rid in d2.jobs and d2.jobs[rid]["state"] == "queued"
+        d2.schedule(env.c)
+        assert (rid, "nuc") in env.launched
+        pass_gate(d2, env.c, rid, score=9.1, loops=5)
+        S.tick(d2, env.c, D)
+        assert d2.jobs[pid]["state"] == "ready-for-qa", d2.jobs[pid]["state"]
+        assert d2.jobs[pid].get("self_score") == 9.1
     finally:
         env.close()
 
