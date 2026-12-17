@@ -834,6 +834,49 @@ def parse_headers(text):
 #   4. otherwise NOT Unreal.
 UNREAL_HEADER_YES = ("yes", "true", "1", "y", "on", "enabled", "enable")
 UNREAL_HEADER_NO = ("no", "false", "0", "n", "off", "disabled", "disable")
+_STATE_JOBS = None   # latest loaded jobs map (D.__init__/save) for parent job-id lookups
+
+
+def _lookup_job_id(pid):
+    """R3-U 4: resolve a parent job id from dispatcher-state.json (fresh) or the live jobs map (if available)."""
+    pid = str(pid or "").strip()
+    if not pid:
+        return None
+    try:
+        st = lj(STATEF, {})
+        if isinstance(st, dict) and isinstance(st.get("jobs"), dict):
+            pj = st["jobs"].get(pid)
+            if isinstance(pj, dict):
+                return pj
+    except Exception:
+        pass
+    if isinstance(_STATE_JOBS, dict):
+        pj = _STATE_JOBS.get(pid)
+        if isinstance(pj, dict):
+            return pj
+    return None
+
+
+def _parent_is_unreal(parent):
+    """True when parent (job dict, bool flag, or job id string looked up in dispatcher state) is Unreal."""
+    if parent is None:
+        return False
+    if isinstance(parent, bool):
+        return parent
+    if isinstance(parent, dict):
+        return is_unreal_job(parent)
+    if isinstance(parent, str):
+        s = parent.strip()
+        if not s:
+            return False
+        low = s.lower()
+        if low in UNREAL_HEADER_YES or low == "unreal":
+            return True
+        if low in UNREAL_HEADER_NO:
+            return False
+        pj = _lookup_job_id(s)
+        return is_unreal_job(pj) if isinstance(pj, dict) else False
+    return False
 
 
 def _unreal_flag(v):
@@ -981,17 +1024,10 @@ def is_unreal_job(j, parent=None):
             log(f"WARNING is_unreal_job {jid}: explicit unreal: {neg_val} ignored - definitive Unreal evidence "
                 f"({why}); job treated as Unreal")
         return True
-    # U-3: child inherits unreal: true from an Unreal parent
-    if parent is None and isinstance(j.get("parent"), dict):
+    # U-3: child inherits unreal: true from an Unreal parent (dict, bool, or job id string in dispatcher state)
+    if parent is None and isinstance(j.get("parent"), (dict, bool, str)):
         parent = j.get("parent")
-    parent_on = False
-    if isinstance(parent, dict):
-        parent_on = is_unreal_job(parent)
-    elif isinstance(parent, bool):
-        parent_on = parent
-    elif isinstance(parent, str):
-        parent_on = parent.strip().lower() in UNREAL_HEADER_YES or parent.strip().lower() == "unreal"
-    if parent_on:
+    if _parent_is_unreal(parent):
         if neg:
             log(f"WARNING is_unreal_job {jid}: explicit unreal: {neg_val} on child ignored - parent job is Unreal; "
                 f"child treated as Unreal")
@@ -1024,7 +1060,7 @@ def make_job(jid, stem, text, c, parent=None):
     if resolved_title and resolved_title not in det_text:
         det_text = det_text + "\n" + resolved_title
     unreal, unreal_why = detect_unreal(det_text, kind, meta.get("unreal"), jid=jid)
-    if not unreal and parent is not None and is_unreal_job(parent):
+    if not unreal and parent is not None and _parent_is_unreal(parent):
         uflag, ushown = _unreal_flag(meta.get("unreal"))
         if uflag is False:
             log(f"WARNING make_job {jid}: explicit unreal: {ushown} ignored - parent job is Unreal; "
@@ -1996,8 +2032,45 @@ class D:
             if "counted_attempts" not in j:
                 # Crash/timeout attempts only; review fix loops do not count toward max_attempts.
                 j["counted_attempts"] = 0 if int(j.get("review_loops", 0) or 0) > 0 else int(j.get("attempt", 0) or 0)
-        if st.get("gate_since") != gs:
-            self.save()  # persist on the first start of the gate code so later starts reuse it
+        global _STATE_JOBS
+        _STATE_JOBS = self.jobs
+        n_backfill = 0
+        try:
+            n_backfill = self.backfill_unreal()
+        except Exception as e:
+            log(f"WARNING backfill_unreal failed: {e}")
+        if st.get("gate_since") != gs or n_backfill:
+            self.save()  # persist gate cutover / backfilled unreal flags
+
+    def backfill_unreal(self):
+        """R3-U 5: queued jobs carried over in state from an older dispatcher (no `unreal` field) get detection
+        re-run from their brief file (SHARED/<id>/brief.md, else JOBS_LOCAL/<id>/brief.md). Returns count."""
+        changed = 0
+        for jid, j in list(self.jobs.items()):
+            if not isinstance(j, dict) or j.get("state") != "queued":
+                continue
+            if "unreal" in j and j.get("unreal") is not None:
+                continue
+            text = ""
+            for b in (SHARED / jid / "brief.md", JOBS_LOCAL / jid / "brief.md"):
+                try:
+                    if b.is_file():
+                        text = b.read_text(encoding="utf-8", errors="replace")
+                        break
+                except Exception:
+                    pass
+            meta = parse_headers(text) if text else {}
+            kind = " ".join(k for k in (str(j.get("kind") or "").strip(), str(meta.get("kind") or "").strip()) if k)
+            title = str(j.get("title") or "")
+            det_text = text
+            if title and title not in det_text:
+                det_text = det_text + "\n" + title
+            on, why = detect_unreal(det_text, kind, meta.get("unreal", ""), jid=jid)
+            j["unreal"] = bool(on)
+            j["unreal_marker"] = why or ("backfill: no brief file" if not text else "backfill from brief file")
+            changed += 1
+            log(f"UNREAL-BACKFILL {jid}: unreal={bool(on)} ({j['unreal_marker']})")
+        return changed
 
     def normalize_proto_briefs(self):
         """Add stage: prototype to queued prototype briefs (name contains proto/prototype) that lack it."""
@@ -2031,6 +2104,8 @@ class D:
                 pass
 
     def save(self):
+        global _STATE_JOBS
+        _STATE_JOBS = self.jobs
         st = {"jobs": self.jobs, "last_launch": self.last_launch}
         gs = getattr(self, "gate_since", None)
         if gs is not None:

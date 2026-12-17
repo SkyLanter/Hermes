@@ -296,11 +296,104 @@ def test_r3_u3_flag_words_and_unknown_header_warning():
     assert msgs and all("None" not in m for m in msgs), msgs
 
 
+# ---- R3-U 4: parent job-id lookup / parent=True inherits + carried-over queue backfill -------------------------
+def test_r3_u4_parent_job_id_lookup_and_true():
+    c = make_cfg()
+    tmp = TMP / "r3u4_parent"
+    tmp.mkdir(exist_ok=True)
+    stf = tmp / "state.json"
+    stf.write_text(json.dumps({"jobs": {
+        "up1": {"id": "up1", "title": "up", "state": "running", "kind": "unreal-cpp", "difficulty": "hard"},
+        "plain1": {"id": "plain1", "title": "plain", "state": "running", "kind": "coding", "difficulty": "easy",
+                   "unreal": False},
+    }, "last_launch": {}}), encoding="utf-8")
+    saved = (D.STATEF, D._STATE_JOBS)
+    try:
+        D.STATEF = stf
+        D._STATE_JOBS = None
+        child = {"id": "c1", "title": "child", "difficulty": "easy", "kind": "coding", "unreal": False}
+        assert D.is_unreal_job(child, parent="up1") is True
+        assert D.is_unreal_job(child, parent="plain1") is False
+        assert D.is_unreal_job(child, parent="missing-id") is False
+        assert D.is_unreal_job(dict(child, parent="up1")) is True
+        assert D.is_unreal_job(child, parent=True) is True
+        assert D.is_unreal_job(child, parent=False) is False
+        b = "difficulty: easy\nreview: no\nnotify: no\nkind: coding\nunreal: no\n\n# Task\nFix the menu.\n"
+        mj = D.make_job("c2", "menu", b, c, parent="up1")
+        assert mj["unreal"] is True and "inherited" in mj["unreal_marker"], mj
+        mj2 = D.make_job("c3", "menu", b, c, parent=True)
+        assert mj2["unreal"] is True, mj2
+        mj3 = D.make_job("c4", "menu", b, c, parent="up1")
+        assert D.route_order(c, mj3) == ["nuc", "scar", "acer"]
+        r = D.route(c, mj3, states3(nuc=st(76), scar=st(50), acer=st(50)), NOW, health=NOHEALTH)
+        assert r["device"] == "scar", r
+        # in-memory live jobs map fallback when the state file lacks the id
+        D.STATEF = tmp / "empty.json"
+        D._STATE_JOBS = {"up1": {"id": "up1", "title": "up", "kind": "unreal-cpp"}}
+        assert D.is_unreal_job(child, parent="up1") is True
+    finally:
+        D.STATEF, D._STATE_JOBS = saved
+
+
+def test_r3_u4_backfill_carried_over_queue_jobs():
+    tmp = TMP / "r3u4_backfill"
+    tmp.mkdir(exist_ok=True)
+    shared = tmp / "shared"
+    local = tmp / "local"
+
+    def mk(root, jid, text):
+        d = root / jid
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "brief.md").write_text(text, encoding="utf-8")
+
+    mk(shared, "old1", "title: Old project\nkind: coding\nunreal: no\n\n# Task\nOpen MyGame.uproject and fix the menu.\n")
+    mk(shared, "old2", "title: Plain docs\nkind: coding\nunreal: no\n\n# Task\nWrite the changelog.\n")
+    mk(local, "old3", "kind: unreal-cpp\nunreal: no\n\n# Task\nFix the menu.\n")
+    stf = tmp / "state.json"
+    state = {"jobs": {
+        "old1": {"id": "old1", "title": "Old project", "state": "queued", "difficulty": "easy", "kind": "coding",
+                 "queued_at": 1.0},
+        "old2": {"id": "old2", "title": "Plain docs", "state": "queued", "difficulty": "easy", "kind": "coding",
+                 "queued_at": 1.0},
+        "old3": {"id": "old3", "title": "old3", "state": "queued", "difficulty": "easy", "kind": "", "queued_at": 1.0},
+        "old4": {"id": "old4", "title": "Unreal level work", "state": "queued", "difficulty": "easy", "kind": "coding",
+                 "queued_at": 1.0},
+        "run1": {"id": "run1", "title": "Open MyGame.uproject", "state": "running", "difficulty": "easy",
+                 "kind": "coding"},
+        "new1": {"id": "new1", "title": "Open MyGame.uproject", "state": "queued", "difficulty": "easy", "kind": "coding",
+                 "unreal": False, "unreal_marker": "x"},
+    }, "last_launch": {}, "gate_since": 1.0}
+    stf.write_text(json.dumps(state), encoding="utf-8")
+    saved = (D.STATEF, D.SHARED, D.JOBS_LOCAL, D._STATE_JOBS)
+    try:
+        D.STATEF, D.SHARED, D.JOBS_LOCAL = stf, shared, local
+        D._STATE_JOBS = None
+        LOGS.clear()
+        d = D.D()
+        assert d.jobs["old1"]["unreal"] is True and "uproject" in d.jobs["old1"]["unreal_marker"], d.jobs["old1"]
+        assert d.jobs["old2"]["unreal"] is False, d.jobs["old2"]
+        assert d.jobs["old3"]["unreal"] is True and "unreal-cpp" in d.jobs["old3"]["unreal_marker"], d.jobs["old3"]
+        assert d.jobs["old4"]["unreal"] is True, d.jobs["old4"]  # no brief file -> title "Unreal level work"
+        assert "unreal" not in d.jobs["run1"], "running job must not be backfilled"
+        assert d.jobs["new1"]["unreal"] is False and d.jobs["new1"]["unreal_marker"] == "x", "existing field kept"
+        assert any("UNREAL-BACKFILL old1" in m for m in LOGS), LOGS
+        st2 = json.loads(stf.read_text(encoding="utf-8"))
+        assert st2["jobs"]["old1"]["unreal"] is True and st2["jobs"]["old3"]["unreal"] is True, st2["jobs"]["old1"]
+        c = make_cfg()
+        assert D.route_order(c, d.jobs["old3"]) == ["nuc", "scar", "acer"]
+        r = D.route(c, d.jobs["old3"], states3(nuc=st(76), scar=st(50), acer=st(50)), NOW, health=NOHEALTH)
+        assert r["device"] == "scar", r
+    finally:
+        D.STATEF, D.SHARED, D.JOBS_LOCAL, D._STATE_JOBS = saved
+
+
 TESTS = [
     test_r3_u1_astra_child_embedded_kind_header_detects_and_routes,
     test_r3_u2_extra_unreal_spellings,
     test_r3_u3_make_job_resolved_title_and_stem_in_detection,
     test_r3_u3_flag_words_and_unknown_header_warning,
+    test_r3_u4_parent_job_id_lookup_and_true,
+    test_r3_u4_backfill_carried_over_queue_jobs,
 ]
 
 
