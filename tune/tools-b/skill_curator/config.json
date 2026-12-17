@@ -9,5 +9,10 @@
   "fallback_skill": "job-runbook",
   "llm_profile": "hermes-tune",
   "bullets_per_cluster": 1,
-  "max_bullet_chars": 240
+  "max_bullet_chars": 240,
+  "live_roots_enabled": false,
+  "live_roots": [
+    "C:\\hermes\\home\\skills",
+    "C:\\hermes\\home\\profiles\\hermes-slave\\skills"
+  ]
 }

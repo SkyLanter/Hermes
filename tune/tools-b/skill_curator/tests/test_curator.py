@@ -390,5 +390,116 @@ class CuratorTests(unittest.TestCase):
         print("  ok skill-save-rules deployed, lint clean, score 100")
 
 
+    # 19 -----------------------------------------------------------------
+    def test_19_live_skills_roots_allowlist_default_off(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("curator_mod", CURATOR)
+        cm = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cm)
+        default_cfg = cm.load_config(CURATOR_DIR / "config.json")
+        self.assertIs(default_cfg["live_roots_enabled"], False)
+        for root in (Path(r"C:\hermes\home\skills"), Path(r"C:\hermes\home\skills\tuning"),
+                     Path(r"C:\hermes\home\profiles\hermes-slave\skills"),
+                     Path(r"C:\hermes\home\profiles\hermes-slave\skills\tuning")):
+            self.assertFalse(cm.root_allowed(root, default_cfg), f"{root} must be refused by default")
+            self.assertFalse(cm.root_allowed(root), f"{root} must be refused with no cfg")
+        self.assertTrue(cm.root_allowed(self.skills, default_cfg))
+        self.assertTrue(cm.root_allowed(cm.PROFILE_ROOT / "skills" / "tuning", default_cfg))
+        on = dict(default_cfg, live_roots_enabled=True)
+        self.assertTrue(cm.root_allowed(Path(r"C:\hermes\home\skills"), on))
+        self.assertTrue(cm.root_allowed(Path(r"C:\hermes\home\skills\tuning"), on))
+        self.assertTrue(cm.root_allowed(Path(r"C:\hermes\home\profiles\hermes-slave\skills"), on))
+        self.assertTrue(cm.root_allowed(Path(r"C:\hermes\home\profiles\hermes-slave\skills\tuning"), on))
+        for bad in (Path(r"C:\hermes\home\profiles\hermes-tune-evil\skills"),
+                    Path(r"C:\hermes\home\skills-evil"),
+                    Path(r"C:\AI\shared\hermes-tuning\repo-B"),
+                    Path(r"C:\Windows\System32")):
+            self.assertFalse(cm.root_allowed(bad, on), f"{bad} must stay refused even when enabled")
+        # the config list can only SELECT among the two exact known roots, never widen
+        evil = dict(on, live_roots=[r"C:\Windows", r"C:\hermes\home\skills\..\..\Windows"])
+        self.assertFalse(cm.root_allowed(Path(r"C:\Windows\System32"), evil))
+        self.assertFalse(cm.root_allowed(Path(r"C:\hermes\home\skills"), evil))
+        pick = dict(on, live_roots=[r"C:\hermes\home\skills"])
+        self.assertTrue(cm.root_allowed(Path(r"C:\hermes\home\skills"), pick))
+        self.assertFalse(cm.root_allowed(Path(r"C:\hermes\home\profiles\hermes-slave\skills"), pick))
+        print("  ok live skills allowlist: default off, exact roots only when flipped")
+
+    # 20 -----------------------------------------------------------------
+    def test_20_cli_refuses_outside_root_even_when_live_roots_enabled(self):
+        outside = Path(r"C:\AI\shared\hermes-tuning\repo-B")
+        r = subprocess.run([PY, str(CURATOR), "--skills-root", str(outside), "--dry-run", "--no-llm"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("REFUSED", r.stdout)
+        cfg = dict(json.loads((CURATOR_DIR / "config.json").read_text(encoding="utf-8")), live_roots_enabled=True)
+        cpath = self.tmp / "cfg-on.json"
+        cpath.write_text(json.dumps(cfg), encoding="utf-8")
+        r = subprocess.run([PY, str(CURATOR), "--skills-root", str(outside), "--dry-run", "--no-llm",
+                            "--config", str(cpath)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("REFUSED", r.stdout)
+        r = run_curator(self.skills, self.tmp, "--dry-run", config=cpath)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        print("  ok CLI refuses arbitrary root even with live_roots_enabled; temp copy still runs")
+
+    # 21 -----------------------------------------------------------------
+    def test_21_production_equivalent_ps1_on_temp_copy_of_live_skills_and_rollback(self):
+        # temp COPY of parts of the REAL live default-profile skills folder (read-only source):
+        # the live `productivity` category + the tuning pack copied where merge will place it
+        live_skills = Path(r"C:\hermes\home\skills")
+        live_src = live_skills / "productivity"
+        if not live_src.is_dir() or not DEPLOYED_SKILLS.is_dir():
+            self.skipTest("live productivity skills or tuning pack not present")
+        copy_root = self.tmp / "live-copy" / "skills"
+        shutil.copytree(live_src, copy_root / "productivity")
+        shutil.copytree(DEPLOYED_SKILLS, copy_root / "tuning")
+        before = tree_hashes(copy_root / "tuning")
+        live_before = tree_hashes(live_src)
+        live_skills_before = sorted(p.name for p in live_skills.iterdir())
+        cfg = dict(json.loads((CURATOR_DIR / "config.json").read_text(encoding="utf-8")), live_roots_enabled=True)
+        cpath = self.tmp / "cfg-on.json"
+        cpath.write_text(json.dumps(cfg), encoding="utf-8")
+        ps1 = CURATOR_DIR.parent.parent / "proposed-live" / "nightly-curator.ps1"
+        if not ps1.is_file():
+            ps1 = Path(r"C:\AI\shared\hermes-tuning\repo-B\tune\proposed-live\nightly-curator.ps1")
+        logdir = self.tmp / "logs"
+
+        def ps_run(tag, *flags):
+            return subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1),
+                 "-SkillsRoot", str(copy_root / "tuning"), "-Curator", str(CURATOR),
+                 "-LogDir", str(logdir), "-Config", str(cpath),
+                 "-Inbox", str(self.inbox), "-State", str(self.tmp / f"ps-state-{tag}.json"),
+                 "-Backups", str(self.tmp / f"ps-backups-{tag}"),
+                 "-Reports", str(self.tmp / f"ps-reports-{tag}"), "-NoMirror", "-NoLlm", *flags],
+                capture_output=True, text=True)
+
+        # scheduled shape + --force-worse: APPLIED then selftest worse -> auto ROLLBACK, hashes restored
+        write_lesson(self.inbox, "rb-a", "widget ledger counts must be copied into the widget manifest before the nightly export runs", "job-runbook")
+        write_lesson(self.inbox, "rb-b", "the widget manifest missed widget ledger counts before the nightly export; copy widget ledger counts into the manifest first", "job-runbook")
+        r = ps_run("rb", "-ForceWorse")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        log = (logdir / ("curator-" + __import__("datetime").date.today().isoformat() + ".log")).read_text(encoding="utf-8")
+        self.assertIn("start curator skills-root=", log)
+        self.assertIn("[ROLLBACK]", log)
+        self.assertIn("match manifest", log)
+        self.assertIn("exit 0", log)
+        self.assertEqual(before, tree_hashes(copy_root / "tuning"), "rollback must restore the temp copy byte-for-byte")
+        self.assertTrue(list((self.tmp / "ps-backups-rb").glob("*/*/manifest.json")),
+                        "rollback run must leave a backup with sha256 manifest")
+
+        # clean run: good patch applied with a backup manifest (schedule shape, live-roots config on)
+        (self.inbox).mkdir(exist_ok=True)
+        r = ps_run("ok")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        log2 = (logdir / ("curator-" + __import__("datetime").date.today().isoformat() + ".log")).read_text(encoding="utf-8")
+        self.assertIn("[APPLIED] job-runbook", log2)
+        self.assertNotEqual(before, tree_hashes(copy_root / "tuning"))
+        self.assertEqual(live_before, tree_hashes(live_src), "the REAL live skills folder must be untouched")
+        self.assertEqual(live_skills_before, sorted(p.name for p in live_skills.iterdir()))
+        self.assertFalse((live_skills / "tuning").exists(), "no tuning pack may be created in the live folder")
+        print("  ok production-equivalent ps1 on temp copy of live skills: rollback + applied; live untouched")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

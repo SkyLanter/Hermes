@@ -8,7 +8,8 @@ test profile; the live profile is untouched.
 
 Every night at 05:30 PT the Acer (easy-job machine) runs one command:
 
-    python C:\AI\shared\hermes-tuning\tools-B\skill_curator\curator.py --skills-root <live skills\tuning>
+    python C:\AI\shared\hermes-tuning\tools-B\skill_curator\curator.py --skills-root C:\hermes\home\skills\tuning
+    (live run requires config.json "live_roots_enabled": true; test copy default = false)
 
 1. Reads new lessons from `C:\AI\shared\hermes-tuning\b\lessons-inbox\*.jsonl` since the
    last run (state: `b\curator\state.json`).
@@ -44,6 +45,15 @@ Tested on Dec 16 2026 against a temp copy: `-SkillsRoot <temp copy>` exited 0 an
 `b\curator\logs\curator-2026-12-16.log` (start line, NO_CHANGES because the state was
 already processed, exit 0).
 
+R1-B B3/B6 rehearsal (Dec 17 2026, test-only): `tests\test_curator.py` test 21 copies parts of the
+real live default skills folder (`C:\hermes\home\skills\productivity`, read-only) plus the
+tuning pack into `%TEMP%`, flips `live_roots_enabled: true` in a temp config, and runs this exact
+ps1 through a PowerShell subprocess with pass-through dirs: first with `-ForceWorse -NoLlm` to
+prove the scheduled shape backs up, fails the self-test and auto-rolls back to identical hashes
+(manifest verified), then a clean run that logs `[APPLIED] job-runbook`. The real live folder is
+hash-checked unchanged and `C:\hermes\home\skills\tuning` must not exist. Extra rehearsal
+params: `-Config -Inbox -State -Backups -Reports -Mirror -NoMirror -DryRun -ForceWorse -NoLlm`.
+
 ## Task Scheduler (only at merge; NOT created now)
 
     schtasks /Create /TN "Hermes nightly skill curator" /SC DAILY /ST 05:30 ^
@@ -56,12 +66,21 @@ already processed, exit 0).
 
 ## Merge-time edits (needed before the live schedule can run)
 
+0. **R1-B B3/B6 allowlist (new)**: `curator.py` has a narrow allowlist `LIVE_SKILL_ROOTS` with the
+   two exact live skills folders `C:\hermes\home\skills` (default profile) and
+   `C:\hermes\home\profiles\hermes-slave\skills`. They are REFUSED by default: `config.json`
+   ships `"live_roots_enabled": false` (test-only: hermes-tune profile + `%TEMP%`). The merge flip
+   is `"live_roots_enabled": true` in the deployed `config.json`; `live_roots` lists the two exact
+   paths and the code only accepts an entry that equals (or is inside) one of the hardcoded
+   `LIVE_SKILL_ROOTS`, so the config can select but never widen the allowlist. Path traversal or
+   any other root (`hermes-tune-evil`, `skills-evil`, `C:\Windows`, repo folders) stays REFUSED
+   with exit code 2. All guards are unchanged (8000 B skill cap, 64000 B pack cap, backup +
+   sha256 manifest keep 14, selftest BEFORE/AFTER, auto-rollback, staging rules).
 1. `DEFAULT_SKILLS_ROOT` in `curator.py` and the `-SkillsRoot` default in `nightly-curator.ps1`
-   currently point at `C:\hermes\home\profiles\hermes-tune\skills\tuning`. Change both to the
-   live profile's `skills\tuning`.
-2. `root_allowed()` only accepts roots under the hermes-tune profile or `%TEMP%` (safety
-   guard from the test copy). Add the live profile root there at the same time.
-3. `config.json` `llm_profile` stays the routing profile of the live agent (same router).
+   currently point at `C:\hermes\home\profiles\hermes-tune\skills\tuning`. At merge set
+   `-SkillsRoot` (and the default if the pack is installed there) to the live pack path under one
+   of the allowlisted roots, e.g. `C:\hermes\home\skills\tuning`.
+2. `config.json` `llm_profile` stays the routing profile of the live agent (same router).
 4. Copy `tune\tools-b\skill_curator\` to the live tools path (the deploy map already lands
    it in `C:\AI\shared\hermes-tuning\tools-B\`), copy `nightly-curator.ps1` next to
    `curator.py`, and copy `tune\skills\skill-save-rules\SKILL.md` into the live skills pack.

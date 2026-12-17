@@ -20,7 +20,7 @@ same guards, new valid skills are promoted.
 Flags:
   --dry-run              plan only, writes nothing anywhere (state, backups, reports, skills)
   --skills-root DIR      default C:\\hermes\\home\\profiles\\hermes-tune\\skills\\tuning
-                         (only inside the hermes-tune profile or %TEMP% is accepted)
+                         (test roots: hermes-tune profile or %TEMP%; LIVE skills roots only when config.json sets live_roots_enabled=true and the root matches the narrow allowlist)
   --force-worse          test hook: apply a deliberately bad patch, prove ROLLBACK
   --no-llm               deterministic template patch text (offline)
   --since ISO            only lessons with ts > ISO (default: state last_run)
@@ -57,6 +57,13 @@ import skill_lint  # noqa: E402
 
 DEFAULT_SKILLS_ROOT = Path(r"C:\hermes\home\profiles\hermes-tune\skills\tuning")
 PROFILE_ROOT = Path(r"C:\hermes\home\profiles\hermes-tune")
+# [R1-B B3/B6] Narrow explicit allowlist for the two LIVE skills roots used at merge. They stay
+# REFUSED by default: config.json must set "live_roots_enabled": true at merge (the config flip).
+# A configured live root is accepted only when it equals (or is inside) one of these exact paths.
+LIVE_SKILL_ROOTS = (
+    Path(r"C:\hermes\home\skills"),                          # default profile
+    Path(r"C:\hermes\home\profiles\hermes-slave\skills"),    # hermes-slave profile
+)
 BASE = Path(r"C:\AI\shared\hermes-tuning\b")
 DEFAULT_INBOX = BASE / "lessons-inbox"
 DEFAULT_STATE = BASE / "curator" / "state.json"
@@ -78,6 +85,9 @@ DEFAULT_CFG = {
     "llm_profile": "hermes-tune",
     "bullets_per_cluster": 1,
     "max_bullet_chars": 240,
+    # [R1-B B3/B6] production flip: default False = test-only (hermes-tune profile + %TEMP%).
+    "live_roots_enabled": False,
+    "live_roots": [str(p) for p in LIVE_SKILL_ROOTS],
 }
 VALID_SOURCES = {"job", "review", "boss", "task"}
 SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,48}$")
@@ -120,7 +130,9 @@ def is_under(path: Path, root: Path) -> bool:
         return False
 
 
-def allowed_roots() -> list[Path]:
+def allowed_roots(cfg: dict | None = None) -> list[Path]:
+    """Test roots (hermes-tune profile + temp) always; the two LIVE skills roots only when the
+    config explicitly enables them AND the configured entry is one of the exact known paths."""
     roots = [PROFILE_ROOT]
     for cand in {tempfile.gettempdir(), os.environ.get("TMPDIR"), os.environ.get("TEMP"), os.environ.get("TMP")}:
         if cand:
@@ -128,11 +140,22 @@ def allowed_roots() -> list[Path]:
                 roots.append(Path(cand))
             except OSError:
                 pass
+    if cfg and cfg.get("live_roots_enabled") is True:
+        for cand in (cfg.get("live_roots") or []):
+            try:
+                rp = Path(str(cand)).resolve()
+            except (OSError, ValueError):
+                continue
+            for known in LIVE_SKILL_ROOTS:
+                kr = known.resolve()
+                if rp == kr or is_under(rp, kr):
+                    roots.append(rp)
+                    break
     return roots
 
 
-def root_allowed(root: Path) -> bool:
-    return any(is_under(root, a) for a in allowed_roots())
+def root_allowed(root: Path, cfg: dict | None = None) -> bool:
+    return any(is_under(root, a) for a in allowed_roots(cfg))
 
 
 def tokens(text: str) -> set[str]:
@@ -598,10 +621,11 @@ def run(args) -> int:
         print(f"curator: skills root not found: {root}")
         return 2
     root = root.resolve()
-    if not root_allowed(root):
-        print(f"curator: REFUSED skills root outside the hermes-tune profile or %TEMP%: {root}")
-        return 2
     cfg = load_config(Path(args.config) if args.config else DEFAULT_CONFIG)
+    if not root_allowed(root, cfg):
+        print("curator: REFUSED skills root (allowed: hermes-tune profile, %TEMP%, or an "
+              "allowlisted live skills root with live_roots_enabled=true): " + str(root))
+        return 2
     inbox_dir = Path(args.inbox or DEFAULT_INBOX)
     state_path = Path(args.state or DEFAULT_STATE)
     backups_dir = Path(args.backups or DEFAULT_BACKUPS)
