@@ -93,6 +93,12 @@ def test_intake_injects_full_contract_for_every_kind():
             low = bt.lower()
             missing = [t for t in CONTRACT_TOKENS if t.lower() not in low]
             assert not missing, f"{kind}: contract missing tokens {missing}"
+            # the sample done.json block must be valid JSON with the concrete kind and a files list
+            block = bt.split("```json", 1)[1].split("```", 1)[0]
+            sample = json.loads(block)
+            assert sample["schema"] == "hermes-done/1" and sample["kind"] == kind and sample["job_id"] == jid, sample
+            assert isinstance(sample["files"], list) and sample["files"], sample
+            assert isinstance(sample["loop_scores"], list) and len(sample["loop_scores"]) == sample["loops"], sample
             for phrase in ("game -design" if False else "Game kinds (game-build, game-polish, game-packaging)",
                            "game-design", "self_score", "loops", "ledger_ok", "processes_stopped"):
                 assert phrase.lower() in low, f"{kind}: missing contract phrase {phrase!r}"

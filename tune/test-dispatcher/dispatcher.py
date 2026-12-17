@@ -553,6 +553,7 @@ def completion_contract(jid, kind_hint=""):
     """The universal done.json completion contract injected into EVERY brief at intake (Batch A rework A1).
     States exactly what gate_check enforces, for every kind, whether or not the original brief mentions done.json."""
     kinds = "|".join(DONE_KINDS)
+    kind_val = kind_hint if kind_hint in DONE_KINDS else "game-build"
     if kind_hint in DONE_KINDS:
         hint = f'For this job use "kind": "{kind_hint}".'
     else:
@@ -570,7 +571,7 @@ Write `done.json` (valid JSON) in the job root next to `result.md`:
 {{
   "schema": "hermes-done/1",
   "job_id": "{jid}",
-  "kind": "{kinds.replace('|', '" | "')}",
+  "kind": "{kind_val}",
   "status": "complete",
   "result_md": "result.md",
   "self_score": 9.0,
@@ -581,14 +582,15 @@ Write `done.json` (valid JSON) in the job root next to `result.md`:
   "build_dir": null,
   "upload_zip": null,
   "qa": null,
+  "files": ["result.md"],
   "commits": ["<hash> <message>"],
   "open_items": []
 }}
 ```
 
-The gate passes only when ALL of these hold:
+The gate checks the following; it passes only when ALL of these hold:
 1. done.json is a JSON object with schema "hermes-done/1", status "complete", and a valid kind ({kinds}).
-2. self_score >= 9 and loops >= 5; loop_scores is a non-empty list of numbers (one score per loop).
+2. self_score >= 9 and loops >= 5; loop_scores is a non-empty list of numbers (record one score per loop).
 3. ledger_ok is true (numbers ledger + one fresh full re-read of result.md done after the last change) and
    processes_stopped is true (a JSON boolean, not a string; stop every server/browser/node process you started).
 4. result.md exists, its self-score line equals done.json self_score, and it ends with exactly these two lines:
@@ -601,9 +603,9 @@ The gate passes only when ALL of these hold:
      console_errors == 0, ad_break_ok true, ad_fail_ok true, vision_checked >= 5, vision_fail == 0.
    - game-build and game-packaging also need upload_zip (relative path to an existing zip, e.g. upload/game.zip);
      game-polish keeps upload_zip null.
-6. game-design: files is a non-empty list and at least one listed file (the design doc) exists; build_dir,
-   upload_zip and qa are null.
-7. writing, research, coding and review: build_dir, upload_zip and qa are null; list your deliverables in files.
+6. game-design: files is a non-empty list and at least one listed file (the design doc) exists; set build_dir,
+   upload_zip and qa to null.
+7. writing, research, coding and review: set build_dir, upload_zip and qa to null; list your deliverables in files.
 Every path in done.json must be relative and stay inside the job folder. "status": "incomplete" or "blocked" is
 honest when you could not finish, but the gate then fails. {hint}"""
 
