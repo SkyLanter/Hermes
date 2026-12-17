@@ -151,12 +151,19 @@ def is_unreal(entry, plan_unreal=False, parent=None, dm=None, brief_text=""):
     fn = getattr(dm, "is_unreal_job", None) if dm is not None else None
     if fn is not None:
         try:
+            if parent is not None:
+                try:
+                    return bool(fn(j, parent))
+                except TypeError:
+                    pass  # lightweight fake detector accepting only the job dict
             return bool(fn(j))
         except Exception:
             pass
     # Defensive fallback only when the dispatcher module is unavailable (swarm.py is never shipped alone in
     # production); mirrors the shared R2-U detector's explicit flag, parent inheritance and text markers.
     if j.get("unreal") is True or str(j.get("unreal", "")).strip().lower() in ("yes", "true"):
+        return True
+    if parent is True or (isinstance(parent, str) and parent.strip().lower() in ("yes", "true", "1", "unreal")):
         return True
     if isinstance(parent, dict) and parent.get("unreal") is True:
         return True
@@ -654,6 +661,9 @@ def _start_swarm(d, p, c, dm, pdir, pfile):
     now = time.time()
     gen = int(norm.get("generation") or generation)
     old_swarm = p.get("swarm") if isinstance(p.get("swarm"), dict) else None
+    saved_fields = {k: p.get(k) for k in ("swarm_fanout_count", "swarm_started", "ended", "reason",
+                                          "gate_pass", "self_score", "self_loops", "reassemble_id",
+                                          "swarm_skipped") if k in p}
 
     # Phase 1: build every child dict and folder first. Nothing is registered in d.jobs yet; any error
     # archives every folder this attempt created and marks the parent needs-retard (no orphan children).
@@ -720,7 +730,12 @@ def _start_swarm(d, p, c, dm, pdir, pfile):
             p["swarm"] = old_swarm
         else:
             p.pop("swarm", None)
-        p.pop("swarm_started", None)
+        for _k in ("swarm_fanout_count", "swarm_started", "ended", "reason", "gate_pass", "self_score",
+                   "self_loops", "reassemble_id", "swarm_skipped"):
+            if _k in saved_fields:
+                p[_k] = saved_fields[_k]
+            else:
+                p.pop(_k, None)
         p["swarm_checked"] = False
         return _reject(d, p, c, dm, f"swarm fan-out register failed, rolled back: {e!r}")
 

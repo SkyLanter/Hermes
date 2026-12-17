@@ -70,7 +70,8 @@ def _load_shared_swarm():
             try:
                 spec.loader.exec_module(mod)
             except Exception:
-                sys.modules.pop("swarm", None) if load_name == "swarm" else None
+                if load_name == "swarm":
+                    sys.modules.pop("swarm", None)
                 continue
             if callable(getattr(mod, "canonical_output_detail", None)) and callable(getattr(mod, "outputs_overlap", None)):
                 return mod

@@ -348,6 +348,9 @@ def test_is_unreal_uses_shared_detector_markers_and_parent():
     assert S.is_unreal({"kind": "coding", "brief": "plain"}, parent={"id": "p", "unreal": True}) is True
     assert S.is_unreal({"kind": "coding", "brief": "plain"}, parent={"id": "p", "unreal": False}) is False
     assert S.is_unreal({"kind": "coding", "brief": "plain"}, plan_unreal=True) is True
+    assert S.is_unreal({"kind": "coding", "brief": "plain"}, parent=True) is True
+    assert S.is_unreal({"kind": "coding", "brief": "plain"}, parent="unreal") is True
+    assert S.is_unreal({"kind": "coding", "brief": "plain"}, parent=False) is False
 
     # plan-level unreal: true labels every sub-job and the reassemble block (non-Unreal parent)
     pid = "20261217-100400-b7x-plan-unreal"
