@@ -622,16 +622,70 @@ def resolve_job_profile(cfg: dict) -> str:
     return prof
 
 
+# B7d: per-launch provider pin written by the dispatcher (inbox <key>.pin.json -> <job>/provider_pin.json).
+# Mirrors provider_spread._PINS (tests/test_b7d_provider_pin.py checks they match). Flags only: no keys in files.
+PROVIDER_PINS = {
+    "openkodo": {"cli_provider": "openkodo", "cli_model": "deepseek-v4.1-flash-1214"},
+    "opencode_go": {"cli_provider": "opencode-go", "cli_model": "deepseek-v4.1-flash"},
+    "goat": {"cli_provider": "commandcode", "cli_model": "deepseek/deepseek-v4.1-flash"},
+}
+
+
+def validate_provider_pin(raw) -> dict:
+    """B7d: validate a provider pin dict -> {"provider", "cli_provider", "cli_model"}.
+    Unknown / mismatched / Nebius pins raise ValueError so a job never launches on a guessed provider."""
+    if not isinstance(raw, dict):
+        raise ValueError("provider_pin.json must be a JSON object")
+    prov = str(raw.get("provider") or "").strip().lower()
+    if prov == "nebius":
+        raise ValueError("provider_pin.json: Nebius is never used")
+    if prov not in PROVIDER_PINS:
+        raise ValueError(f"provider_pin.json: unknown provider {prov!r} (allowed: {', '.join(PROVIDER_PINS)})")
+    want = PROVIDER_PINS[prov]
+    cp = str(raw.get("cli_provider") or want["cli_provider"])
+    cm = str(raw.get("cli_model") or want["cli_model"])
+    if cp != want["cli_provider"] or cm != want["cli_model"]:
+        raise ValueError(f"provider_pin.json: {prov} pin must be --provider {want['cli_provider']} -m {want['cli_model']} "
+                         f"(got --provider {cp} -m {cm})")
+    return {"provider": prov, "cli_provider": cp, "cli_model": cm}
+
+
+def read_provider_pin(d):
+    """B7d: optional <job>/provider_pin.json -> validated pin dict, or None when absent."""
+    p = Path(d) / "provider_pin.json"
+    if not p.is_file():
+        return None
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8-sig"))
+    except Exception as e:
+        raise ValueError(f"provider_pin.json is not valid JSON: {e!r}")
+    return validate_provider_pin(raw)
+
+
 def build_hermes_cmd(cfg: dict, brief_text: str, d) -> list:
-    """Exact hermes argv for one job: always -p <job_profile> (never the default profile)."""
+    """Exact hermes argv for one job: always -p <job_profile> (never the default profile).
+    B7d: a provider_pin.json in the job folder adds the --provider / -m pin flags (never --api-key)."""
     prof = resolve_job_profile(cfg)
-    return list(cfg["hermes_cmd"]) + ["-p", prof, "-z", build_job_prompt(d, brief_text), "--usage-file", str(Path(d) / "usage.json")]
+    cmd = list(cfg["hermes_cmd"]) + ["-p", prof]
+    pin = read_provider_pin(d)
+    if pin:
+        cmd += ["--provider", pin["cli_provider"], "-m", pin["cli_model"]]
+    return cmd + ["-z", build_job_prompt(d, brief_text), "--usage-file", str(Path(d) / "usage.json")]
 
 
 def start_job(key: str, brief: Path, cfg: dict) -> None:
     profile = resolve_job_profile(cfg)  # refuse empty/default BEFORE touching the brief or launching anything
     d = JOBS / key
     (d / "work").mkdir(parents=True, exist_ok=True)
+    # B7d: pull the provider pin out of the inbox and validate it BEFORE the brief is moved, so a bad pin
+    # leaves the brief queued (loop() ValueError path) instead of launching on a guessed provider.
+    pbox = INBOX / (key + ".pin.json")
+    if pbox.is_file():
+        try:
+            shutil.move(str(pbox), str(d / "provider_pin.json"))
+        except Exception as e:
+            log(f"PIN-MOVE-ERR {key}: {e!r}")
+    read_provider_pin(d)
     shutil.move(str(brief), str(d / "brief.md"))
     env = dict(os.environ)
     env["HERMES_HOME"] = cfg.get("hermes_home", r"C:\hermes\home")

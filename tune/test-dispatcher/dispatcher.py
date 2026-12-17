@@ -131,6 +131,9 @@ DEFAULT_CFG = {
                          "writing": 15, "research": 20, "coding": 30, "review": 10, "ops": 5, "default": 30},
     # B7 swarm hook: a parent job may carry swarm.json (schema hermes-swarm/1, see swarm.py). No plan -> unchanged.
     "swarm_enabled": True, "max_subjobs": 8, "swarm_min_split": 2,
+    # B7d provider pinning: each swarm sub-job is pinned to a provider via provider_spread.choose()
+    # (--provider/-m flags in its worker argv). False = no pin files, children fall back to the router.
+    "provider_pin_enabled": True,
 }
 
 # ---- Batch C1 routing vocabulary ---------------------------------------------------------------------------
@@ -253,6 +256,33 @@ def push_brief(name, dev, key, src):
         return False
     rc, _, err = run(SSH + [dev["ssh"], f"Move-Item -Force C:\\AI\\device-router\\inbox\\{key}.tmp C:\\AI\\device-router\\inbox\\{key}.md"], 30)
     return rc == 0
+
+
+def push_pin(name, dev, key, pin):
+    """B7d: drop the provider pin next to the brief as inbox/<key>.pin.json (worker moves it into the job folder
+    before reading the brief). Written BEFORE push_brief so the pin is there when the brief appears."""
+    try:
+        data = json.dumps(pin, indent=1).encode("utf-8")
+        tmp = BASE / "inbox" / (key + ".pin.json.tmp")
+        dst = BASE / "inbox" / (key + ".pin.json")
+        tmp.write_bytes(data)
+        if dev.get("local"):
+            os.replace(tmp, dst)
+            return True
+        tgt = f"{dev['ssh']}:C:/AI/device-router/inbox/{key}.pin.json.tmp"
+        rc, _, err = run(["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", str(tmp), tgt], 60)
+        if rc != 0:
+            log(f"PIN-PUSH-FAIL {key} -> {name}: {err.strip()[:200]}")
+            try: tmp.unlink()
+            except OSError: pass
+            return False
+        rc, _, err = run(SSH + [dev["ssh"], f"Move-Item -Force C:\\AI\\device-router\\inbox\\{key}.pin.json.tmp C:\\AI\\device-router\\inbox\\{key}.pin.json"], 30)
+        try: tmp.unlink()
+        except OSError: pass
+        return rc == 0
+    except Exception as e:
+        log(f"PIN-PUSH-ERR {key} -> {name}: {e!r}")
+        return False
 
 
 DELIVER_DIRS = ["build", "upload", "qa"]
@@ -1722,6 +1752,37 @@ class D:
         res = self.route_job(c, j)
         return res.get("device")
 
+    def spread_pick(self, c, j, now=None):
+        """B7d: pick this swarm sub-job's provider with provider_spread.choose() over the running pinned
+        sub-jobs plus this job last. Running sub-jobs keep their pins (passed as fixed 'provider').
+        Returns (pin, spread_result); pin is None when the spread holds (no provider available)."""
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import provider_spread as ps
+        now = time.time() if now is None else float(now)
+        h = provider_health(c, now) if (c or {}).get("provider_health_enabled", True) else None
+        running = [x for x in self.jobs.values()
+                   if x.get("state") == "running" and x.get("id") != j.get("id") and x.get("provider_pin")]
+        running.sort(key=lambda x: (float(x.get("started") or 0), str(x.get("id"))))
+        entries = [{"id": x["id"], "provider": (x.get("provider_pin") or {}).get("provider")} for x in running]
+        entries.append({"id": j.get("id") or "job"})
+        try:
+            res = ps.choose(entries, health=h, now=now)
+        except Exception as e:
+            log(f"PROVIDER-SPREAD-ERR {j.get('id')}: {e!r}")
+            return None, {"hold": True, "reason": f"provider spread error: {e}",
+                          "line": f"PROVIDER-SPREAD-ERR {j.get('id')}: {e!r}"}
+        if res.get("line"):
+            log(res["line"])
+        if res.get("hold") or not res.get("assignments"):
+            return None, res
+        a = res["assignments"][-1]
+        pin = dict(a.get("pin") or {})
+        pin.update({"schema": "provider-spread/pin/1", "provider": a.get("provider"), "model": a.get("model"),
+                    "job_id": j.get("id"), "assigned_at": now})
+        return pin, res
+
     # ---- launch / collect ---------------------------------------------------------------------------------
     def launch(self, c, j, name, route_res=None):
         if route_res is None:
@@ -1742,6 +1803,19 @@ class D:
         old_key = j.get("key")
         attempt_total = old_attempt + 1
         new_key = f"{j['id']}__a{attempt_total}"
+        # B7d: swarm sub-jobs get a provider pin from provider_spread.choose() before the brief is pushed.
+        pin = None
+        if j.get("swarm_parent") and c.get("provider_pin_enabled", True):
+            pin, sp = self.spread_pick(c, j)
+            if pin is None:
+                why = "provider spread hold: " + str(sp.get("reason") or "no provider available")
+                if j.get("hold_reason") != why:
+                    j["hold_reason"] = why
+                    j["hold_class"] = "limit"
+                    if not sp.get("line"):
+                        log(f"PROVIDER-SPREAD HOLD {j['id']}: {why}")
+                    self.jstatus(j)
+                return False
         if old_key and j.get("state") != "running" and old_key != new_key:
             # Retry replaces: kill any still-live previous attempt and mark it superseded in status.json.
             try:
@@ -1754,6 +1828,9 @@ class D:
             self.mark_attempt(j, old_key, "superseded", {"reason": "replaced by new attempt", "ended": time.time()})
             j["history"].append({"t": time.time(), "event": "superseded", "key": old_key, "why": "replaced by new attempt"})
             self.jstatus(j)
+        if pin is not None and not push_pin(name, dev, new_key, pin):
+            self.reports.pop(name, None)
+            return False
         if not push_brief(name, dev, new_key, SHARED / j["id"] / "brief.md"):
             self.reports.pop(name, None)
             return False
@@ -1765,6 +1842,14 @@ class D:
         j["_counted_this_attempt"] = not review_launch
         key = new_key
         j.update({"state": "running", "device": name, "key": key, "started": time.time(), "last_progress": time.time()})
+        if pin is not None:
+            j["provider_pin"] = pin
+            j["provider"] = pin.get("provider")
+            log(f"PROVIDER-PIN {j['id']} key={key}: {pin.get('provider')} "
+                f"(--provider {pin.get('cli_provider')} -m {pin.get('cli_model')})")
+        else:
+            j.pop("provider_pin", None)
+            j.pop("provider", None)
         for k in ("stalled", "stall_flagged", "stall_flag_act", "hold_reason", "hold_class", "retry_not_before", "avoid"):
             j.pop(k, None)
         self.mark_attempt(j, key, "running", {"attempt": j["attempt"], "device": name, "started": time.time()})
