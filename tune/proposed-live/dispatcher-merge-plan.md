@@ -72,10 +72,10 @@ Files copied/kept:
 | `tune/test-dispatcher/config.json` | **do not copy** (test nuc-only config) | not copied |
 | tools/templates/skills | deployed separately to test locations only by deploy-test.ps1; not part of this live dispatcher merge | n/a |
 
-Source hashes of this R1-A package (SHA-256, verify with `Get-FileHash <path> -Algorithm SHA256` before the
-merge; the merge is only this exact dispatcher):
-- `C:\AI\shared\hermes-tuning\repo\tune\test-dispatcher\dispatcher.py` = `02cddca4ef10b44d5d61ded352c8f4f6799df65de30649be70c6b01fdb082ea9`
-- `tune\test-dispatcher\config.json` = `1accb375c19313836911e879606f1ffd52d2f6dde7dac416d9456a582ac63b42` (test config, NOT copied live)
+Source hashes of the merged tune package (R1-A + R1-C + R1-U; SHA-256, verify with
+`Get-FileHash <path> -Algorithm SHA256` before the merge; the merge is only this exact dispatcher):
+- `C:\AI\shared\hermes-tuning\repo\tune\test-dispatcher\dispatcher.py` = `42229a025bb75a75bff4c9974ea62079fad544256922571508a39568d3f531b2`
+- `tune\test-dispatcher\config.json` = `534cfce211ae6c5f77cd26c320be7df574fe65761edbe7524129d087a3d40b31` (test config, NOT copied live)
 - `tune\proposed-live\build-live-dispatcher.ps1` = `ea068e693bb17a7e66eaa8e5d1e7a1f54d5d192067f99feb2630c4db4ef9d90c`
 - `tune\templates\examples\game-build-example.md` = `7483a5f862f4a0c0e7c61a3717f94cc929b103a8a74b6ba05782901c001bd73d`
 
@@ -299,3 +299,17 @@ state-preserving restore instead of restoring the backup state.
   Merge smoke: `overflow-sim.py --dispatcher <live dispatcher.py>` shows hard scenarios never mentioning acer.
 - Laptop `worker.json`: keep each laptop's existing `hermes_cmd`/`env` keys (Acer uses the payload venv
   `python.exe -m hermes_cli.main`); only `job_profile` is added by the setup script.
+
+## 11. R1-U rework addition (Unreal routing rule; merge-time actions)
+
+- Unreal rule: any Unreal job/sub-job routes NUC -> Scar; Acer only as the last resort for an EASY Unreal job when
+  NUC and Scar are both unavailable (offline/worker down/over RAM gate/max_jobs/avoid); hard Unreal never on the
+  Acer. No config change needed (code constants `UNREAL_ORDER`/`UNREAL_LAST_RESORT`); detection and exact rule are
+  in `03-c1-routing-config.md` (R1-U section) and the `dispatcher.py` docstring. Label Unreal swarm children with
+  `"unreal": true`, `kind: unreal*`, or let `make_job()` detect the brief markers; the existing router applies it.
+- Merge smoke after deploy: log lines for an Unreal brief show `ROUTE <id> type=... prio=... unreal=yes -> nuc|scar`;
+  a hard Unreal job when NUC+Scar are full shows `-> none | ... reason=no device room (unreal hard: ... Acer never
+  for hard)`. `tests/test_batch_r1u.py` covers detection, the routing matrix, retries/infra/offline reroute,
+  launch guards and B7 child jobs.
+- Source hash below is refreshed by R1-U; `tests/test_batch_r1u.py` fails if the dispatcher/config hash in this
+  file drifts from the files (update both together on any later change).

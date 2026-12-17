@@ -17,6 +17,8 @@ Routing (config.json, all values editable live):
   * NUC takes the job while its RAM < devices.nuc.ram_gate_pct (80).
   * Otherwise overflow by difficulty: hard -> Scar first, easy -> Acer first (difficulty_map). A laptop takes a job
     while its RAM < its gate (85) and it is online; if the preferred one is over/offline, the other one is used.
+  * R1-U Unreal exception (Boss 07:33 PT Dec 17): Unreal jobs go NUC -> Scar -> Acer last resort (easy Unreal only;
+    hard never on the Acer). Detection and exact rules are in the R1-U block near the routing core.
   * F3-4 replaced the old settle wait: a launch's expected RAM% is added as pending (up to settle_s, 20 s, while the
     reading predates it), and the next job is checked against RAM% + its cost + pending.
   * Optional max_jobs per device (null = off). If every device is over its gate, the job waits in the queue.
@@ -65,6 +67,15 @@ Routing core (Batch C1, audit F3-4 / F3-6 / F3-7 / E-6). Every feature has a con
   * R1-C C4 hard never on Acer: HARD_NEVER_DEVICES = ("acer",) is filtered out of route_order() for hard jobs
     whatever config/overflow_order/difficulty_map says, device_check() refuses it, launch() refuses a direct
     hard->acer launch, and DEFAULT_CFG overflow_order hard is ["scar"] (easy ["acer","scar"]).
+  * R1-U Unreal rule (Boss 07:33 PT Dec 17): any Unreal job or sub-job (detect_unreal/is_unreal_job: brief header
+    "unreal: yes", kind containing "unreal", or a clear marker - .uproject, UE5, "Unreal Engine", "Unreal C++",
+    "Unreal Blueprint", UnrealEditor/UnrealBuildTool/UnrealPak/RunUAT/BuildCookRun, cook/package near Unreal/UE5;
+    header "unreal: no" overrides) routes NUC first (under gate), then Scar (under gate), and the Acer ONLY as a
+    last resort for an EASY Unreal job when NUC and Scar are both ineligible (offline/worker down/over RAM
+    gate/max_jobs/avoid). Hard Unreal jobs never go to the Acer. The order is UNREAL_ORDER in route_order() and
+    needs no config key; retries, infra requeues, offline rerouting and laptop-to-laptop overflow re-enter the same
+    route(). Swarm children (B7) use the same router: set "unreal": true (or a kind containing unreal) on the child
+    job, or create it with make_job() from its brief text; ROUTE lines for Unreal jobs carry unreal=yes.
   * E-6 peak-aware scheduling: peak = Mon-Fri 01:00-04:00 and 06:00-10:00 UTC (= 5-8 PM and 10 PM-2 AM Pacific, i.e.
     Sunday 5 PM through Friday 2 AM PT, the UTC day offset handled by evaluating the fixed UTC windows). Weekends are
     off-peak all day. Fixed PST rule documented here instead of zoneinfo: Pacific is UTC-8 in December/January; if the
@@ -94,6 +105,10 @@ TRANSFER_MIN_BPS = 1048576.0     # design floor 1 MiB/s: a 400 MB result gets 12
 TRANSFER_MAX_S = 7200.0
 TRANSFER_RETRIES = 2             # extra attempts per item (attempts = 1 + retries); each attempt is verified
 HARD_NEVER_DEVICES = ("acer",)   # Boss rule (R1-C C4): a hard job must NEVER run on the Acer, on any path
+# R1-U Boss rule (07:33 PT Dec 17): Unreal -> NUC, then Scar; Acer ONLY as a last resort for an EASY Unreal job when
+# the NUC and the Scar are both unavailable (offline) or over their RAM gates. Hard Unreal never goes to the Acer.
+UNREAL_ORDER = {"hard": ["nuc", "scar"], "easy": ["nuc", "scar", "acer"]}
+UNREAL_LAST_RESORT = ("acer",)
 PY_REMOTE = r"C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe"
 WORKER = r"C:\AI\shared\hermes-tuning\test-dispatcher\worker.py"
 for _d in (QUEUE, BASE / "inbox", DROPPED):
@@ -783,13 +798,84 @@ def write_drop_marker(slug, state="dropped", reason="", job_id=""):
 
 def parse_headers(text):
     """Header lines at the top of a brief: difficulty, review, notify, title, stage, kind, game,
-    type, priority, urgent (Batch C1 routing headers)."""
+    type, priority, urgent (Batch C1 routing headers), unreal (R1-U: yes/no)."""
     meta = {}
     for line in (text or "").lstrip("\ufeff").splitlines()[:12]:
-        m = re.match(r"^\s*(difficulty|review|notify|title|stage|kind|game|type|priority|urgent)\s*:\s*(.+?)\s*$", line, re.I)
+        m = re.match(r"^\s*(difficulty|review|notify|title|stage|kind|game|type|priority|urgent|unreal)\s*:\s*(.+?)\s*$", line, re.I)
         if m:
             meta[m.group(1).lower()] = m.group(2).strip()
     return meta
+
+
+# ---- R1-U Unreal rule: detection vocabulary ---------------------------------------------------------------------
+# Boss rule 07:33 PT Dec 17: any Unreal job or sub-job goes to the NUC first, then the Scar, and to the Acer ONLY as
+# a last resort when the NUC and the Scar are both unavailable (offline) or over their RAM gates (NUC 80%, Scar 85%).
+# Hard Unreal jobs never go to the Acer (hard never goes to the Acer at all, R1-C C4).
+# Detection rule, in order (tests/test_batch_r1u.py covers every branch and the false positives):
+#   1. brief header "unreal: no" (false/0/n)            -> NOT Unreal (explicit override, beats kind/markers)
+#   2. brief header "unreal: yes" (true/1/y)            -> Unreal
+#   3. kind header containing "unreal" (unreal, unreal-cpp, unreal-blueprint, ...) -> Unreal
+#   4. a clear marker anywhere in the brief text        -> Unreal:
+#        <name>.uproject (any case), UE5 / UE-5 / UE 5, "Unreal Engine", "Unreal C++", "Unreal Blueprint(s)",
+#        UnrealEditor / UnrealBuildTool / UnrealPak / RunUAT / BuildCookRun,
+#        cook/cooking/cooked/package/packaging within 40 chars of "Unreal"/"Unreal Engine"/"UE5" on one line.
+#   5. otherwise NOT Unreal: ordinary prose words ("unreal deal", "feels unreal", "a blueprint for the app",
+#      "package", "cook", "UE" alone, lowercase "unreal") never trigger.
+UNREAL_HEADER_YES = ("yes", "true", "1", "y")
+UNREAL_HEADER_NO = ("no", "false", "0", "n")
+UNREAL_MARKER_RES = (
+    ("uproject", re.compile(r"\b[\w.-]+\.uproject\b", re.I)),
+    ("ue5", re.compile(r"(?<![A-Za-z0-9])UE[ -]?5(?:\.[0-9]+)?(?![A-Za-z0-9])")),
+    ("unreal-engine", re.compile(r"\bUnreal\s+Engine\b")),
+    ("unreal-cpp", re.compile(r"\bUnreal\s+C\+\+")),
+    ("unreal-blueprint", re.compile(r"\bUnreal\s+Blueprints?\b")),
+    ("unreal-tools", re.compile(r"\b(?:UnrealEditor|UnrealBuildTool|UnrealPak|RunUAT|BuildCookRun)\b")),
+    ("unreal-cook-package", re.compile(r"(?i:\b(?:cook|cooking|cooked|package|packaging)\b)[^\n]{0,40}\b(?:Unreal(?:\s+Engine)?|UE5)\b")),
+    ("unreal-cook-package", re.compile(r"\b(?:Unreal(?:\s+Engine)?|UE5)\b[^\n]{0,40}(?i:\b(?:cook|cooking|cooked|package|packaging)\b)")),
+)
+
+
+def detect_unreal(text, kind="", header=None):
+    """R1-U: (is_unreal: bool, why: str). Exact rule in the R1-U comment above. header defaults to the brief's
+    `unreal:` header line. Header "no" wins over everything; then header "yes"; then kind; then clear markers."""
+    text = text or ""
+    if header is None:
+        header = parse_headers(text).get("unreal", "")
+    h = str(header or "").strip().lower()
+    if h in UNREAL_HEADER_NO:
+        return False, f"header unreal: {h}"
+    k = str(kind or "").strip().lower()
+    if h in UNREAL_HEADER_YES:
+        return True, "header unreal: yes"
+    if "unreal" in k:
+        return True, f"kind {k} contains unreal"
+    for name, rx in UNREAL_MARKER_RES:
+        m = rx.search(text)
+        if m:
+            return True, f"marker {name}: {m.group(0).strip()[:60]}"
+    return False, ""
+
+
+def is_unreal_job(j):
+    """R1-U public predicate, shared by the dispatcher router and B7 swarm children (one router, no duplicated
+    routing). True when the job dict has unreal: true/yes/1, or (no explicit unreal flag) a kind containing
+    'unreal'. An explicit unreal: false/no/0 always wins. make_job() sets j["unreal"] via detect_unreal(); a
+    planner-authored swarm child only needs {"unreal": true} or a kind containing unreal."""
+    if not isinstance(j, dict):
+        return False
+    u = j.get("unreal")
+    if isinstance(u, bool):
+        return u
+    if u is not None:
+        if isinstance(u, str):
+            s = u.strip().lower()
+            if s in UNREAL_HEADER_NO:
+                return False
+            if s in UNREAL_HEADER_YES or s == "unreal":
+                return True
+        else:
+            return bool(u)
+    return "unreal" in str(j.get("kind") or "").lower()
 
 
 def make_job(jid, stem, text, c):
@@ -808,10 +894,12 @@ def make_job(jid, stem, text, c):
     if prio not in PRIORITIES:
         prio = "normal"
     urgent = (meta.get("urgent") or "").strip().lower() in ("yes", "true", "1")
+    unreal, unreal_why = detect_unreal(text, kind, meta.get("unreal"))
     return {"id": jid, "title": title or stem, "difficulty": diff, "review": review, "notify": notify,
             "state": "queued", "attempt": 0, "counted_attempts": 0, "retries": 0, "review_loops": 0, "stage": _stage_of(text),
             "queued_at": time.time(), "game": game_slug, "kind": kind, "game_header": game_hdr, "is_build": is_build,
             "type": jtype, "priority": prio, "urgent": urgent,
+            "unreal": unreal, "unreal_marker": unreal_why,
             "contract": CONTRACT_MARK, "history": [], "attempts": []}
 
 
@@ -1581,23 +1669,31 @@ def route_order(c, j, states=None):
     """Device order for this job: primary (NUC) first while nuc_first is true, then overflow_order[difficulty]
     (config; legacy difficulty_map is the fallback). Only devices configured in c["devices"] (or present in states).
     R1-C C4: a HARD job never gets a HARD_NEVER_DEVICES device (the Acer): forbidden names are dropped from the
-    order here, whatever the config says (overflow_order, legacy difficulty_map, retries, infra avoidance)."""
+    order here, whatever the config says (overflow_order, legacy difficulty_map, retries, infra avoidance).
+    R1-U Unreal rule: an UNREAL job ignores overflow_order/difficulty_map and uses UNREAL_ORDER - NUC, then Scar,
+    then (EASY Unreal only) the Acer last. Hard / non-easy Unreal jobs never have the Acer in their order."""
     c = c or {}
     diff = j.get("difficulty")
     prim = c.get("primary", "nuc")
-    ov = (c.get("overflow_order") or {}).get(diff)
-    if not ov:
-        ov = [d for d in (c.get("difficulty_map") or {}).get(diff or "hard", []) if d != prim]
     known = set((c.get("devices") or {}).keys()) or set((states or {}).keys())
-    order = []
-    if c.get("nuc_first", True) and prim not in ov:
-        order.append(prim)
-    for d in ov:
-        if d not in order:
-            order.append(d)
-    if not order:
-        order = [prim]
+    uj = is_unreal_job(j)
+    if uj:
+        order = list(UNREAL_ORDER["easy" if diff == "easy" else "hard"])
+    else:
+        ov = (c.get("overflow_order") or {}).get(diff)
+        if not ov:
+            ov = [d for d in (c.get("difficulty_map") or {}).get(diff or "hard", []) if d != prim]
+        order = []
+        if c.get("nuc_first", True) and prim not in ov:
+            order.append(prim)
+        for d in ov:
+            if d not in order:
+                order.append(d)
+        if not order:
+            order = [prim]
     forbidden = HARD_NEVER_DEVICES if diff == "hard" else ()
+    if uj and diff != "easy":
+        forbidden = tuple(dict.fromkeys(list(forbidden) + list(UNREAL_LAST_RESORT)))
     order = [d for d in order if d not in forbidden and d in known]
     if not order:
         # fallback: primary if allowed (and configured when any device is configured), else first known allowed one
@@ -1623,6 +1719,8 @@ def device_check(c, j, name, st, now, cost=None):
     dev = ((c or {}).get("devices") or {}).get(name, {}) or {}
     if j.get("difficulty") == "hard" and name in HARD_NEVER_DEVICES:
         return False, "forbidden for hard jobs (hard never runs on the Acer)", {}
+    if is_unreal_job(j) and name in UNREAL_LAST_RESORT and j.get("difficulty") != "easy":
+        return False, "last resort for easy Unreal only (hard/unreal non-easy never runs on the Acer)", {}
     if dev.get("disabled"):
         return False, "disabled", {}
     if not st or not st.get("online"):
@@ -1656,10 +1754,12 @@ def device_check(c, j, name, st, now, cost=None):
 
 def route_line(j, res):
     """ROUTE log line for a decision:
-    ROUTE <id> type=<type> prio=<prio> -> <device|none> | <dev status> | ... | reason=<reason>"""
+    ROUTE <id> type=<type> prio=<prio> [unreal=yes] -> <device|none> | <dev status> | ... | reason=<reason>
+    unreal=yes is present only for Unreal jobs (R1-U); non-Unreal lines are byte-identical to before."""
     parts = res.get("parts") or []
     dev = res.get("device") or "none"
-    return (f"ROUTE {j.get('id')} type={res.get('type') or job_type(j)} prio={res.get('prio') or job_priority(j)} "
+    u = " unreal=yes" if is_unreal_job(j) else ""
+    return (f"ROUTE {j.get('id')} type={res.get('type') or job_type(j)} prio={res.get('prio') or job_priority(j)}{u} "
             f"-> {dev} | " + " | ".join(parts) + f" | reason={res.get('reason') or 'ok'}")
 
 
@@ -1675,8 +1775,9 @@ def route(c, j, states, now=None, health=None):
     c = c or DEFAULT_CFG
     typ, prio = job_type(j, c), job_priority(j)
     cost = ram_cost_pct(j, c)
+    uj = is_unreal_job(j)
     res = {"device": None, "type": typ, "prio": prio, "held": False, "hold_class": "",
-           "reason": "", "parts": [], "cost_pct": cost, "now": now}
+           "reason": "", "parts": [], "cost_pct": cost, "now": now, "unreal": uj}
     # 1) per-job / global holds that do not depend on any device
     rnb = float(j.get("retry_not_before") or 0)
     if rnb > now:
@@ -1715,7 +1816,12 @@ def route(c, j, states, now=None, health=None):
     if res["device"] is None:
         res["held"] = True
         res["hold_class"] = "capacity"
-        res["reason"] = "no device room"
+        if uj and j.get("difficulty") == "easy":
+            res["reason"] = "no device room (unreal easy: NUC, Scar and Acer last resort all unavailable or over RAM gate)"
+        elif uj:
+            res["reason"] = "no device room (unreal hard: NUC and Scar unavailable or over RAM gate; Acer never for hard)"
+        else:
+            res["reason"] = "no device room"
     res["line"] = route_line(j, res)
     return res
 
@@ -2026,6 +2132,20 @@ class D:
             # R1-C C4: belt and braces - no path (schedule, review relaunch, manual call) may start a hard job there.
             log(f"ROUTE-FORBIDDEN {j['id']}: hard job refused on {name} (hard jobs never run on the Acer)")
             return False
+        if is_unreal_job(j) and name in UNREAL_LAST_RESORT:
+            # R1-U belt and braces: the Acer is last resort for an EASY Unreal job only, and only while NUC and Scar
+            # are both ineligible (offline / worker down / over RAM gate / max_jobs / avoid).
+            if j.get("difficulty") != "easy":
+                log(f"ROUTE-FORBIDDEN {j['id']}: unreal job refused on {name} (Acer is last resort for easy Unreal only)")
+                return False
+            if route_res is None:
+                tnow = time.time()
+                sts = self.device_states(c, tnow)
+                for other in ("nuc", "scar"):
+                    ok, why, _ = device_check(c, j, other, sts.get(other), tnow)
+                    if ok:
+                        log(f"ROUTE-FORBIDDEN {j['id']}: unreal easy job refused on {name} while {other} is eligible ({why})")
+                        return False
         dev = c["devices"][name]
         if j.get("state") == "dropped" or (SHARED / j["id"] / "DROPPED.md").exists():
             j["state"] = "dropped"

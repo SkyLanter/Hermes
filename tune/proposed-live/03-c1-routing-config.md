@@ -60,3 +60,31 @@ Notes for the merge:
   call cap). They are optional - the dispatcher defaults match.
 - Deploy of the live dispatcher itself is Retard's call; this job only deployed the TEST copy
   (`deploy-test.ps1 -Part dispatcher`).
+
+## R1-U Unreal rule (no config key; code-enforced)
+
+Boss rule 07:33 PT Dec 17: any Unreal job or sub-job goes to the NUC first, then the Scar, and to the Acer ONLY as a
+last resort when the NUC and the Scar are both unavailable (offline) or over their RAM gates (NUC 80%, Scar 85%).
+Hard Unreal jobs never go to the Acer (hard never goes to the Acer at all, R1-C C4). No config key is needed; the
+rule is in `dispatcher.py` (`UNREAL_ORDER`, `UNREAL_LAST_RESORT`) like `HARD_NEVER_DEVICES`, so a live config with
+or without `overflow_order` behaves the same.
+
+Detection (`detect_unreal` / `is_unreal_job`), first match wins:
+1. brief header `unreal: no|false|0` -> not Unreal (explicit override);
+2. brief header `unreal: yes|true|1` -> Unreal;
+3. `kind:` containing `unreal` (`unreal`, `unreal-cpp`, `unreal-blueprint`, ...) -> Unreal;
+4. a clear marker anywhere in the brief text: `<name>.uproject`, `UE5` / `UE-5` / `UE 5`, `Unreal Engine`,
+   `Unreal C++`, `Unreal Blueprint(s)`, `UnrealEditor` / `UnrealBuildTool` / `UnrealPak` / `RunUAT` /
+   `BuildCookRun`, or cook/cooking/cooked/package/packaging within 40 chars of `Unreal`/`Unreal Engine`/`UE5` on
+   one line;
+5. otherwise not Unreal: ordinary prose ("unreal deal", "feels unreal", "a blueprint for the app", "package",
+   "cook", "UE" alone, lowercase "unreal") never triggers.
+
+Routing: `UNREAL_ORDER = {"hard": ["nuc", "scar"], "easy": ["nuc", "scar", "acer"]}` - NUC under 80%, then Scar
+under 85%, then (EASY Unreal only) Acer under 85% when NUC and Scar are both ineligible (offline, worker not
+running, over RAM gate, max_jobs reached, infra-avoided). A held Unreal job stays queued with
+`no device room (unreal hard: NUC and Scar unavailable or over RAM gate; Acer never for hard)` or the matching
+`unreal easy` reason. ROUTE lines for Unreal jobs carry `unreal=yes` after `prio=`; non-Unreal lines are unchanged.
+The same `route()` runs for new jobs, retries, infra requeues, offline rerouting, schedule and the direct-launch
+guard; B7 swarm children use the same router (set `"unreal": true` on the child, give it a kind containing unreal,
+or create it with `make_job()` from its brief). No live config change is required for this rule.
