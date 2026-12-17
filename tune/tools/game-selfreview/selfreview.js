@@ -110,7 +110,10 @@ function startServer(root) {
         let f = file;
         if (!err && st.isDirectory()) f = path.join(file, 'index.html');
         fs.readFile(f, (e, data) => {
-          if (e) { res.statusCode = 404; res.setHeader('Content-Type', 'text/plain'); return res.end('not found'); }
+          if (e) {
+            if (rel === '/favicon.ico') { res.statusCode = 204; return res.end(); }
+            res.statusCode = 404; res.setHeader('Content-Type', 'text/plain'); return res.end('not found');
+          }
           res.setHeader('Content-Type', MIME[path.extname(f).toLowerCase()] || 'application/octet-stream');
           res.setHeader('Cache-Control', 'no-store');
           res.end(data);
@@ -763,9 +766,11 @@ async function runAdsWorking(browser, baseUrl, cfg, outDir) {
 
     const waited = await waitForAdEvent(page, e => AD_REQUEST_TYPES.includes(e.type), cfg.adPauseTimeoutMs);
     detail.steps.ad_request_seen = waited.found;
+    let during = null;
     if (waited.found) {
       await sleep(Math.min(500, Math.max(150, cfg.adStartDelayMs + 150)));
-      detail.steps.audio_during_ad = await page.evaluate(() => window.__srAudioState());
+      during = await page.evaluate(() => window.__srAudioState());
+      detail.steps.audio_during_ad = during;
       try {
         await page.screenshot({ path: path.join(outDir, 'adbreak-during.png') });
         detail.screenshots.push('adbreak-during.png');
@@ -776,24 +781,27 @@ async function runAdsWorking(browser, baseUrl, cfg, outDir) {
     const log = await page.evaluate(() => (window.__srAds && window.__srAds.log) ? window.__srAds.log.slice() : []);
     detail.steps.state_after_ad = await getState(page);
     const analysis = analyzeBreakLog(log);
+    const duringMuted = !during || during.available === false || !!during.muted;
     // frames after the ad should still move (game resumed)
     const after = await sampleFrames(page, false, cfg.frozenDiff);
     detail.steps.game_running_after_ad = after.changed;
     detail.log = analysis.details.event_order || [];
-    detail.analysis = {
+    detail.analysis = Object.assign({
       requested: analysis.requested, stop_before: analysis.stop_before, finished: analysis.finished,
-      start_after: analysis.start_after, audio_muted: analysis.audio_muted, audio_available: analysis.audio_available
-    };
+      start_after: analysis.start_after, audio_muted: analysis.audio_muted, audio_available: analysis.audio_available,
+      during_ad_muted: duringMuted
+    });
     detail.request_detail = analysis.details;
     detail.errors = { console_errors: errs.console_errors, page_errors: errs.page_errors, failed_requests: errs.failed_requests };
-    detail.ok = !!(analysis.requested && analysis.stop_before && analysis.finished && analysis.start_after && analysis.audio_muted && after.changed);
+    detail.ok = !!(analysis.requested && analysis.stop_before && analysis.finished && analysis.start_after && analysis.audio_muted && duringMuted && after.changed);
     if (!detail.ok) {
       const why = [];
       if (!analysis.requested) why.push('no ad break was requested at the pause');
       if (analysis.requested && !analysis.stop_before) why.push('gameplayStop did not come before the ad request');
       if (analysis.requested && !analysis.finished) why.push('ad never finished');
       if (analysis.requested && !analysis.start_after) why.push('gameplayStart did not come after the ad');
-      if (analysis.requested && !analysis.audio_muted) why.push('audio was not muted during the ad');
+      if (analysis.requested && !analysis.audio_muted) why.push('audio was not muted when the ad was requested');
+      if (analysis.requested && !duringMuted) why.push('audio was not muted during the ad');
       if (!after.changed) why.push('game did not resume animating after the ad');
       detail.why = why;
     }
