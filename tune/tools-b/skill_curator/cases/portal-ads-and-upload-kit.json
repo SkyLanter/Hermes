@@ -1,0 +1,27 @@
+{
+  "skill": "portal-ads-and-upload-kit",
+  "required": [
+    "ads.js",
+    "CrazyGames",
+    "Poki",
+    "upload"
+  ],
+  "forbidden": [
+    "FIXME",
+    "TBD",
+    "lorem ipsum"
+  ],
+  "lessons": [
+    {
+      "id": "one-adapter",
+      "groups": [
+        [
+          "ads.js"
+        ],
+        [
+          "SDK"
+        ]
+      ]
+    }
+  ]
+}

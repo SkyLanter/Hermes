@@ -1,0 +1,28 @@
+{
+  "skill": "game-self-review",
+  "required": [
+    "SELFREVIEW PASS",
+    "selfreview.js",
+    "vision",
+    "viewports",
+    "done.json"
+  ],
+  "forbidden": [
+    "FIXME",
+    "TBD",
+    "lorem ipsum"
+  ],
+  "lessons": [
+    {
+      "id": "vision-judge",
+      "groups": [
+        [
+          "vision"
+        ],
+        [
+          "screenshot"
+        ]
+      ]
+    }
+  ]
+}

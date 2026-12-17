@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""test_curator.py - plain-python tests for the nightly skill curator (B3).
+
+Runs everything on a %TEMP% copy of the deployed skills pack. Never touches the
+real skills, state, backups or reports (each test gets its own temp dirs and
+passes --inbox/--state/--backups/--reports/--no-mirror).
+
+Run:  python C:\\AI\\shared\\hermes-tuning\\tools-B\\skill_curator\\tests\\test_curator.py
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+CURATOR_DIR = Path(__file__).resolve().parent.parent
+CURATOR = CURATOR_DIR / "curator.py"
+ADD_LESSON = CURATOR_DIR.parent / "add_lesson.py"
+SELFTEST = CURATOR_DIR / "selftest.py"
+DEPLOYED_SKILLS = Path(r"C:\hermes\home\profiles\hermes-tune\skills\tuning")
+PY = sys.executable
+
+
+def tree_hashes(root: Path) -> dict[str, str]:
+    out = {}
+    for p in sorted(Path(root).rglob("*")):
+        if p.is_file():
+            out[p.relative_to(root).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+    return out
+
+
+def run_curator(skills_root: Path, tmp: Path, *extra: str, inbox: Path | None = None):
+    args = [PY, str(CURATOR), "--skills-root", str(skills_root), "--no-llm", "--no-mirror",
+            "--inbox", str(inbox or tmp / "inbox"),
+            "--state", str(tmp / "state.json"),
+            "--backups", str(tmp / "backups"),
+            "--reports", str(tmp / "reports"), "--cases", str(CURATOR_DIR / "cases"),
+            "--config", str(CURATOR_DIR / "config.json"), *extra]
+    return subprocess.run(args, capture_output=True, text=True)
+
+
+def write_lesson(inbox: Path, name: str, lesson: str, hint: str = "", ts: str = "2026-12-16T23:00:00-08:00"):
+    inbox.mkdir(parents=True, exist_ok=True)
+    obj = {"ts": ts, "job_id": name, "kind": "test", "source": "review", "lesson": lesson, "skill_hint": hint}
+    with open(inbox / f"{name}.jsonl", "a", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(obj) + "\n")
+
+
+class CuratorTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="curator-test-"))
+        self.skills = self.tmp / "skills"
+        shutil.copytree(DEPLOYED_SKILLS, self.skills)
+        self.inbox = self.tmp / "inbox"
+        self.inbox.mkdir()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # 1 ------------------------------------------------------------------
+    def test_01_dry_run_changes_nothing(self):
+        write_lesson(self.inbox, "dry-a", "staging sandbox widgets must persist under widget ledger when saving a skill", "job-runbook")
+        write_lesson(self.inbox, "dry-b", "staging sandbox widgets persist under the widget ledger before saving any skill", "job-runbook")
+        before = tree_hashes(self.skills)
+        r = run_curator(self.skills, self.tmp, "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("DRY_RUN", r.stdout)
+        self.assertEqual(before, tree_hashes(self.skills), "dry run changed skill files")
+        self.assertFalse((self.tmp / "state.json").exists(), "dry run wrote state")
+        self.assertFalse((self.tmp / "backups").exists(), "dry run wrote backups")
+        self.assertFalse((self.tmp / "reports").exists(), "dry run wrote reports")
+        print("  ok dry-run changed nothing (hashes identical, no state/backups/reports)")
+
+    # 2 ------------------------------------------------------------------
+    def test_02_good_patch_applies_with_backup(self):
+        write_lesson(self.inbox, "good-a", "widget ledger counts must be copied into the widget manifest before the nightly export runs", "job-runbook")
+        write_lesson(self.inbox, "good-b", "the widget manifest missed widget ledger counts before the nightly export; copy widget ledger counts into the manifest first", "job-runbook")
+        before = tree_hashes(self.skills)
+        r = run_curator(self.skills, self.tmp)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("[APPLIED] job-runbook", r.stdout, r.stdout)
+        text = (self.skills / "job-runbook" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("widget ledger", text.lower())
+        self.assertIn("## Curated rules (auto)", text)
+        self.assertLessEqual(len(text.encode("utf-8")), 8000)
+        # backup exists with a sha256 manifest matching the PRE-patch version
+        runs = [d for d in (self.tmp / "backups").iterdir() if d.is_dir()]
+        self.assertEqual(len(runs), 1, runs)
+        man = json.loads((runs[0] / "job-runbook" / "manifest.json").read_text(encoding="utf-8"))
+        self.assertIn("SKILL.md", man["files"])
+        self.assertEqual(man["files"]["SKILL.md"], before["job-runbook/SKILL.md"])
+        # selftest score did not go down
+        st = subprocess.run([PY, str(SELFTEST), str(self.skills / "job-runbook")], capture_output=True, text=True)
+        self.assertEqual(st.returncode, 0, st.stdout + st.stderr)
+        score = int(st.stdout.split("score=")[1].split("/")[0])
+        self.assertEqual(score, 100, st.stdout)
+        # a second run with the same inbox does nothing (lessons already processed)
+        r2 = run_curator(self.skills, self.tmp)
+        self.assertIn("new=0", r2.stdout, r2.stdout)
+        print("  ok good patch APPLIED, backup manifest matches pre-patch sha256, score 100")
+
+    # 3 ------------------------------------------------------------------
+    def test_03_force_worse_rolls_back(self):
+        before = tree_hashes(self.skills)
+        r = run_curator(self.skills, self.tmp, "--force-worse")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("[ROLLBACK]", r.stdout, r.stdout)
+        self.assertIn("match manifest", r.stdout)
+        self.assertEqual(before, tree_hashes(self.skills), "rollback did not restore original hashes")
+        runs = [d for d in (self.tmp / "backups").iterdir() if d.is_dir()]
+        man = json.loads((runs[0] / "game-design-doc" / "manifest.json").read_text(encoding="utf-8"))
+        for rel, sha in man["files"].items():
+            self.assertEqual(sha, hashlib.sha256((self.skills / "game-design-doc" / rel).read_bytes()).hexdigest())
+        print("  ok --force-worse rolled back; restored hashes match backup manifest")
+
+    # 4 ------------------------------------------------------------------
+    def test_04_oversize_patch_rejected_by_cap(self):
+        # system-map is 7972 bytes, any bullet pushes it over the 8000-byte cap
+        size = (self.skills / "system-map" / "SKILL.md").stat().st_size
+        self.assertGreater(size, 7600, f"fixture expectation: system-map near cap, got {size}")
+        write_lesson(self.inbox, "cap-a", "zebra quartzing flurbicated widgets must never exceed the physical cap test phrase alpha", "system-map")
+        write_lesson(self.inbox, "cap-b", "zebra quartzing flurbicated widgets exceed the physical cap test phrase alpha again", "system-map")
+        before = tree_hashes(self.skills)
+        r = run_curator(self.skills, self.tmp)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("REJECTED_CAP", r.stdout, r.stdout)
+        self.assertEqual(before, tree_hashes(self.skills), "cap rejection still changed files")
+        print("  ok oversize patch REJECTED_CAP; system-map unchanged")
+
+    # 5 ------------------------------------------------------------------
+    def test_05_staging_bad_meta_and_test_skill_rejected(self):
+        st = self.skills / "_staging"
+        # (a) invalid meta: missing keys / bad source
+        bad = st / "bad-meta-skill"
+        bad.mkdir(parents=True)
+        (bad / "SKILL.md").write_text("---\nname: bad-meta-skill\ndescription: Bad meta skill.\n---\n# x\n- y\n", encoding="utf-8")
+        (bad / "meta.json").write_text(json.dumps({"source": "guess", "calls": "many"}), encoding="utf-8")
+        # (b) 1-call guard test skill
+        one = st / "one-call-guard"
+        one.mkdir(parents=True)
+        (one / "SKILL.md").write_text("---\nname: one-call-guard\ndescription: One call guard test skill.\n---\n# x\n- y\n", encoding="utf-8")
+        (one / "meta.json").write_text(json.dumps({"source": "job", "job_id": "guard-1", "calls": 1,
+                                                   "verified": True, "owner_skill": ""}), encoding="utf-8")
+        # (c) no meta.json at all
+        nometa = st / "no-meta-skill"
+        nometa.mkdir(parents=True)
+        (nometa / "SKILL.md").write_text("---\nname: no-meta-skill\ndescription: No meta skill.\n---\n# x\n- y\n", encoding="utf-8")
+        r = run_curator(self.skills, self.tmp)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count("STAGING_REJECTED"), 3, r.stdout)
+        self.assertIn("calls 1 < 10", r.stdout)
+        for name in ("bad-meta-skill", "one-call-guard", "no-meta-skill"):
+            self.assertFalse((self.skills / name).exists(), f"{name} was promoted")
+            self.assertFalse((st / name).exists(), f"{name} still in _staging")
+        moved = list((self.tmp / "backups").glob("*/_staging_rejected/*"))
+        self.assertEqual(len(moved), 3, moved)
+        print("  ok staging: bad meta, missing meta and 1-call skill rejected and moved to backups")
+
+    # 6 ------------------------------------------------------------------
+    def test_06_staging_valid_promoted_and_duplicate_merged(self):
+        st = self.skills / "_staging"
+        good = st / "temp-harness-tip"
+        good.mkdir(parents=True)
+        (good / "SKILL.md").write_text(
+            "---\nname: temp-harness-tip\ndescription: Temporary harness tip from a verified job.\n---\n"
+            "# Temp harness tip\n\n- Check the harness exit code before reading its report.\n", encoding="utf-8")
+        (good / "meta.json").write_text(json.dumps({"source": "job", "job_id": "job-42", "calls": 24,
+                                                    "verified": True, "owner_skill": ""}), encoding="utf-8")
+        dup = st / "job-runbook-dup"
+        dup.mkdir(parents=True)
+        (dup / "SKILL.md").write_text(
+            "---\nname: job-runbook-dup\ndescription: Duplicate lesson for job-runbook.\n---\n"
+            "# dup\n\n- Always verify the job runbook checklist item before closing the job.\n", encoding="utf-8")
+        (dup / "meta.json").write_text(json.dumps({"source": "review", "job_id": "job-43", "calls": 12,
+                                                   "verified": True, "owner_skill": "job-runbook"}), encoding="utf-8")
+        r = run_curator(self.skills, self.tmp)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("STAGING_PROMOTED", r.stdout, r.stdout)
+        self.assertTrue((self.skills / "temp-harness-tip" / "SKILL.md").is_file())
+        self.assertFalse(good.exists())
+        self.assertIn("STAGING_MERGED", r.stdout, r.stdout)
+        self.assertIn("verify the job runbook checklist item", (self.skills / "job-runbook" / "SKILL.md").read_text(encoding="utf-8", errors="replace").lower())
+        self.assertFalse(dup.exists())
+        # backup of job-runbook exists before the merge write
+        self.assertTrue(list((self.tmp / "backups").glob("*/job-runbook/manifest.json")))
+        print("  ok staging: valid skill promoted, duplicate merged through guards")
+
+    # 7 ------------------------------------------------------------------
+    def test_07_root_outside_profile_or_temp_refused(self):
+        outside = Path(r"C:\AI\shared\hermes-tuning\repo-B")  # inside repo-B, not profile or %TEMP%
+        r = subprocess.run([PY, str(CURATOR), "--skills-root", str(outside), "--dry-run", "--no-llm"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("REFUSED", r.stdout)
+        print("  ok skills root outside profile/%TEMP% refused (exit 2)")
+
+    # 8 ------------------------------------------------------------------
+    def test_08_add_lesson_validation(self):
+        inbox = self.tmp / "al-inbox"
+        ok = subprocess.run([PY, str(ADD_LESSON), "--job-id", "job-9", "--kind", "game-build", "--source", "review",
+                             "--lesson", "first lesson line", "--lesson", "second lesson line",
+                             "--skill-hint", "job-runbook", "--inbox", str(inbox)], capture_output=True, text=True)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        lines = (inbox / "job-9.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 2)
+        rec = json.loads(lines[0])
+        self.assertEqual(set(rec), {"ts", "job_id", "kind", "source", "lesson", "skill_hint"})
+        bad_long = subprocess.run([PY, str(ADD_LESSON), "--job-id", "job-10", "--kind", "k", "--source", "review",
+                                   "--lesson", "x" * 301, "--inbox", str(inbox)], capture_output=True, text=True)
+        self.assertEqual(bad_long.returncode, 2)
+        self.assertIn("301 chars", bad_long.stdout)
+        bad_src = subprocess.run([PY, str(ADD_LESSON), "--job-id", "job-11", "--kind", "k", "--source", "nope",
+                                  "--lesson", "x", "--inbox", str(inbox)], capture_output=True, text=True)
+        self.assertEqual(bad_src.returncode, 2)
+        too_many = subprocess.run([PY, str(ADD_LESSON), "--job-id", "job-12", "--kind", "k", "--source", "boss",
+                                   "--lesson", "a", "--lesson", "b", "--lesson", "c", "--lesson", "d",
+                                   "--inbox", str(inbox)], capture_output=True, text=True)
+        self.assertEqual(too_many.returncode, 2)
+        self.assertFalse((inbox / "job-10.jsonl").exists() or (inbox / "job-11.jsonl").exists())
+        print("  ok add_lesson: 2 lines accepted, 301-char / bad-source / 4-lesson calls refused")
+
+    # 9 ------------------------------------------------------------------
+    def test_09_skill_save_rules_skill_present_and_linted(self):
+        rules = DEPLOYED_SKILLS / "skill-save-rules" / "SKILL.md"
+        text = rules.read_text(encoding="utf-8")
+        for phrase in ("10+ calls", "_staging", "meta.json", "Boss correction", "Auto-rollback"):
+            self.assertIn(phrase, text, f"skill-save-rules missing {phrase!r}")
+        r = subprocess.run([PY, str(SELFTEST), str(rules.parent)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("score=100", r.stdout, r.stdout)
+        print("  ok skill-save-rules deployed, lint clean, score 100")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

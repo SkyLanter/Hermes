@@ -1,0 +1,28 @@
+{
+  "skill": "skill-save-rules",
+  "required": [
+    "10+ calls",
+    "_staging",
+    "meta.json",
+    "Boss correction",
+    "verified"
+  ],
+  "forbidden": [
+    "FIXME",
+    "TBD",
+    "lorem ipsum"
+  ],
+  "lessons": [
+    {
+      "id": "staging-meta",
+      "groups": [
+        [
+          "_staging"
+        ],
+        [
+          "meta.json"
+        ]
+      ]
+    }
+  ]
+}

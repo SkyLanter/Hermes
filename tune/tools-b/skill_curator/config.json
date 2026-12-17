@@ -1,0 +1,13 @@
+{
+  "max_skill_bytes": 8000,
+  "max_pack_bytes": 64000,
+  "keep_backups": 14,
+  "min_calls": 10,
+  "repeat_threshold": 2,
+  "similarity": 0.25,
+  "match_min": 0.5,
+  "fallback_skill": "job-runbook",
+  "llm_profile": "hermes-tune",
+  "bullets_per_cluster": 1,
+  "max_bullet_chars": 240
+}

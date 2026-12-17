@@ -1,0 +1,29 @@
+{
+  "skill": "job-runbook",
+  "required": [
+    "progress.md",
+    "result.md",
+    "done.json",
+    "brief.md",
+    "Self-score"
+  ],
+  "forbidden": [
+    "FIXME",
+    "TBD",
+    "lorem ipsum"
+  ],
+  "lessons": [
+    {
+      "id": "build-in-job-folder",
+      "groups": [
+        [
+          "job folder",
+          "job root"
+        ],
+        [
+          "build"
+        ]
+      ]
+    }
+  ]
+}
