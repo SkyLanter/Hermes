@@ -99,8 +99,8 @@ def test_intake_injects_full_contract_for_every_kind():
             assert sample["schema"] == "hermes-done/1" and sample["kind"] == kind and sample["job_id"] == jid, sample
             assert isinstance(sample["files"], list) and sample["files"], sample
             assert isinstance(sample["loop_scores"], list) and len(sample["loop_scores"]) == sample["loops"], sample
-            for phrase in ("game -design" if False else "Game kinds (game-build, game-polish, game-packaging)",
-                           "game-design", "self_score", "loops", "ledger_ok", "processes_stopped"):
+            for phrase in ("game kinds (game-build, game-polish, game-packaging)", "game-design", "self_score",
+                           "loops", "ledger_ok", "processes_stopped"):
                 assert phrase.lower() in low, f"{kind}: missing contract phrase {phrase!r}"
             st = json.loads((D.SHARED / jid / "status.json").read_text(encoding="utf-8"))
             assert st.get("contract") == "hermes-done/1", st.get("contract")
@@ -339,6 +339,60 @@ def test_live_dispatcher_path_rewrite_tool():
         low = txt.lower()
         assert "jobs-tune" not in low and "hermes-tuning\\test-dispatcher" not in low and "hermes-tuning/test-dispatcher" not in low, "test paths leaked into live file"
         assert "def inject_completion_contract" in txt and "j[\"state\"] = \"needs-review\"" in txt
+
+
+def test_review_no_missing_done_json_good_result_gets_proof_fix_loop_then_passes():
+    """A1/A2 regression of the Lantern Drift defect: a review:no job whose result.md already scores 9.8/6 loops
+    but wrote no done.json is NOT accepted; it gets a proof-only fix loop, the brief keeps the contract block, and
+    the next attempt with done.json passes -> ready-for-qa."""
+    D.slack = lambda *a, **k: None
+    with patched_globals(), tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        D.SHARED = tmp / "shared"; D.SHARED.mkdir()
+        D.DROPPED = tmp / "dropped"; D.JOBS_LOCAL = tmp / "jobs-local"
+        D.PAUSED = tmp / "PAUSED"; D.BASE = tmp; D.LOG = tmp / "dispatcher.log"
+        jid = "20261217-060003-game-nodone"; key = jid + "__a1"
+        brief_txt = "title: tiny game\ndifficulty: hard\nreview: yes\nnotify: no\nkind: game-build\ngame: demo\n\n# body\n"
+        j = D.make_job(jid, "brief", brief_txt, HQ)
+        j.update({"state": "running", "device": "nuc", "key": key, "started": time.time() - 30,
+                  "review_loops": 0, "history": [], "attempts": []})
+        jd = D.SHARED / jid; jd.mkdir(parents=True)
+        bt = D.inject_completion_contract(brief_txt, jid, "game-build")
+        (jd / "brief.md").write_text(bt, encoding="utf-8")
+        # attempt a1: good result.md, no done.json
+        src = put_attempt_files(tmp, key, "game-build", 9.8, 6, True)
+        (src / "done.json").unlink()
+        d = make_collect_d(tmp); d.jobs[jid] = j
+        d.reports["nuc"]["jobs"][key] = {"state": "done", "exit": 0}
+        c = json.loads(json.dumps(HQ)); c["review"] = REVIEW_CFG; c["slack"] = {"enabled": False}
+        d.collect(c)
+        assert j["state"] == "needs-review", j["state"]
+        d.review(c)
+        assert j["state"] == "queued" and j["review_loops"] == 1, j
+        assert j.get("gate_fix_mode") == "proof-only", j.get("gate_fix_mode")
+        gj = json.loads((jd / "gate.json").read_text(encoding="utf-8"))
+        assert gj["pass"] is False and gj["missing"] == ["done.json missing"], gj
+        after = (jd / "brief.md").read_text(encoding="utf-8")
+        assert D.CONTRACT_HEADING in after, "fix loop wiped the injected contract from brief.md"
+        assert "Gate fix loop 1" in after and "do not rebuild" in after and "done.json missing" in after, after[-500:]
+        # attempt a2: same result.md now with done.json + the game proof files -> gate passes
+        src = put_attempt_files(tmp, key, "game-build", 9.8, 6, True)
+        (src / "build").mkdir(); (src / "build" / "index.html").write_text("<!doctype html><canvas></canvas>", encoding="utf-8")
+        (src / "qa").mkdir(); (src / "qa" / "selfreview.json").write_text('{"viewports": 5, "console_errors": 0}', encoding="utf-8")
+        (src / "upload").mkdir(); (src / "upload" / "game.zip").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+        dj = json.loads((src / "done.json").read_text(encoding="utf-8"))
+        dj.update({"build_dir": "build", "upload_zip": "upload/game.zip",
+                   "qa": {"selfreview_json": "qa/selfreview.json", "viewports_passed": 5, "console_errors": 0,
+                          "ad_break_ok": True, "ad_fail_ok": True, "vision_checked": 5, "vision_fail": 0}})
+        (src / "done.json").write_text(json.dumps(dj), encoding="utf-8")
+        j.update({"state": "running", "device": "nuc", "started": time.time() - 20})
+        d.reports["nuc"]["jobs"][key] = {"state": "done", "exit": 0}
+        d.collect(c)
+        assert j["state"] == "needs-review", j["state"]
+        d.review(c)
+        assert j["state"] == "ready-for-qa", j
+        st = json.loads((jd / "status.json").read_text(encoding="utf-8"))
+        assert st["gate_pass"] is True and st["self_score"] == 9.8 and st["self_loops"] == 6, st
 
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
