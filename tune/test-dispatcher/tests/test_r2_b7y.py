@@ -638,6 +638,27 @@ def test_skill_and_templates_documents_contract():
     assert len(head.split(b"\n")) == 5, "worker-reconciled.py header must be 5 lines"
 
 
+def test_relaunch_attempt_collects_into_same_child_shared_folder():
+    """A child's 2nd attempt (key <child>__a2) is collected from its own jobs-local folder into the SAME shared out
+    dir of the child id (<parent>/children/<child id>/out/), so a relaunch after missing outputs still lands in one
+    place and the parent's swarm records (which keep the child id) stay valid."""
+    with tempfile.TemporaryDirectory() as td:
+        shared, jl = Path(td) / "shared", Path(td) / "jobs-local"
+        pid, cid = "20261217-120000-parent", "20261217-120000-parent__s1"
+        d = jl / (cid + "__a2") / "work" / "out"
+        d.mkdir(parents=True)
+        (d / "part.py").write_text("v2\n", encoding="utf-8")
+        j = {"id": cid, "key": cid + "__a2", "swarm_role": "subjob", "swarm_parent": pid, "outputs": ["out/part.py"]}
+        info = SIO.collect_child_outputs(shared, jl, j)
+        want = shared / pid / "children" / cid / "out" / "out" / "part.py"
+        assert info["missing"] == [] and info["copied"] == ["out/part.py"], info
+        assert info["out_dir"] == str(shared / pid / "children" / cid / "out"), info
+        assert want.read_text(encoding="utf-8") == "v2\n"
+        # the sidecar the dispatcher pushes for that attempt names the child id (not the attempt key)
+        meta = SIO.child_meta(j, shared)
+        assert meta["child_id"] == cid and meta["out_dir"] == info["out_dir"], meta
+
+
 def main():
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     passed = failed = 0
