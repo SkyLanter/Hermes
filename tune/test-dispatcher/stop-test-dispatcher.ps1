@@ -1,0 +1,2 @@
+# stop-test-dispatcher.ps1 - stop ONLY the test worker/dispatcher (matches the test-dispatcher path in the command line).
+Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'hermes-tuning\\test-dispatcher\\(worker|dispatcher)\.py' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force; 'stopped ' + $_.ProcessId }

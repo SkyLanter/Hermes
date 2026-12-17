@@ -1,0 +1,42 @@
+﻿{
+    "enabled":  true,
+    "poll_s":  15,
+    "poll_busy_s":  5,
+    "settle_s":  20,
+    "devices":  {
+                    "nuc":  {
+                                "local":  true,
+                                "ram_gate_pct":  80,
+                                "max_jobs":  2
+                            }
+                },
+    "primary":  "nuc",
+    "difficulty_map":  {
+                           "hard":  [
+                                        "nuc"
+                                    ],
+                           "easy":  [
+                                        "nuc"
+                                    ]
+                       },
+    "max_retries":  2,
+    "offline_requeue_s":  90,
+    "job_timeout_min":  240,
+    "slack":  {
+                  "enabled":  false,
+                  "target":  "",
+                  "progress_min":  10,
+                  "status_min":  30
+              },
+    "review":  {
+                   "enabled":  true,
+                   "pass_score":  9,
+                   "max_loops":  2,
+                   "mode":  "hermes-self",
+                   "min_loops":  5
+               },
+    "max_attempts":  2,
+    "heartbeat_s":  60,
+    "stall_flag_min":  45,
+    "stall_kill_min":  90
+}
