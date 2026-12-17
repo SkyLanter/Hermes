@@ -93,6 +93,142 @@ def save_json(p: Path, data) -> None:
     os.replace(tmp, p)
 
 
+# ---- [B7y] swarm planner handoff + shared child outputs ----------------------------------------------------
+SWARM_CHILD_META = "swarm_child.json"
+
+
+def swarm_parent_id(key: str) -> str:
+    """Parent job id of a worker attempt key: '<job>__a1' -> '<job>' (child ids keep their '__s<n>' suffix)."""
+    return re.sub(r"__a\d+$", "", key or "")
+
+
+def publish_swarm_plan(key: str, d: Path):
+    """[B7y] A planner parent wrote swarm.json in its job folder (or work/): copy it to <SHARED>/<parent id>/swarm.json
+    so the dispatcher validates and fans out. Returns {'src','dst'} or None."""
+    src = None
+    for cand in (d / "swarm.json", d / "work" / "swarm.json"):
+        if cand.is_file():
+            src = cand
+            break
+    if src is None:
+        return None
+    dst_dir = SHARED / swarm_parent_id(key)
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst = dst_dir / "swarm.json"
+    tmp = dst_dir / ("swarm.json.tmp-" + str(os.getpid()))
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, dst)
+    return {"src": str(src), "dst": str(dst)}
+
+
+def _swarm_out_exists(p: Path) -> bool:
+    try:
+        if p.is_file():
+            return True
+        if p.is_dir():
+            for q in p.rglob("*"):
+                if q.is_file():
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def _swarm_rel(o):
+    if not isinstance(o, str):
+        return None
+    s = o.strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    if not s or s.startswith("/") or re.match(r"^[A-Za-z]:", s) or any(ch in s for ch in "*?[]"):
+        return None
+    parts = [p for p in s.split("/") if p not in ("", ".")]
+    if not parts or ".." in parts:
+        return None
+    return "/".join(parts)
+
+
+def collect_swarm_outputs(d: Path, meta=None):
+    """[B7y] Collect a finished swarm child's declared outputs from its job folder (work/ or root) into the absolute
+    shared output folder from swarm_child.json (<SHARED>/<parent>/children/<child job id>/out/). Works on any device.
+    Writes outputs_collected.json in the job folder; returns the record or None."""
+    meta = meta if isinstance(meta, dict) else load_json(d / SWARM_CHILD_META, None)
+    if not isinstance(meta, dict):
+        return None
+    out_dir = str(meta.get("out_dir") or "").strip()
+    outs = [o.strip() for o in (meta.get("outputs") or [])
+            if isinstance(o, str) and o.strip() and not o.strip().lower().startswith("branch:")]
+    if not out_dir or not outs:
+        return None
+    od = Path(out_dir)
+    found, missing, copied = [], [], []
+    for o in outs:
+        rel = _swarm_rel(o)
+        if not rel:
+            missing.append(o)
+            continue
+        target = od / rel
+        if _swarm_out_exists(target):
+            found.append(o)
+            continue
+        src = None
+        for cand in (d / "work" / rel, d / rel):
+            try:
+                if cand.exists():
+                    src = cand
+                    break
+            except OSError:
+                pass
+        if src is not None:
+            try:
+                if src.is_dir():
+                    shutil.copytree(src, target, dirs_exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, target)
+            except Exception as e:
+                log(f"OUTPUTS-COPY-ERR {d.name} {o}: {e!r}")
+                src = None
+        if _swarm_out_exists(target):
+            found.append(o)
+            if src is not None:
+                copied.append(o)
+        else:
+            missing.append(o)
+    rec = {"schema": "hermes-swarm-outputs/1", "at": time.time(), "job_key": d.name,
+           "child_id": meta.get("child_id"), "out_dir": out_dir, "outputs": outs,
+           "copied": copied, "found": found, "missing": missing}
+    try:
+        save_json(d / "outputs_collected.json", rec)
+    except Exception as e:
+        log(f"OUTPUTS-REC-ERR {d.name}: {e!r}")
+    log(f"OUTPUTS {d.name}: collected {len(copied)} copied, {len(found) - len(copied)} already there, "
+        f"{len(missing)} missing -> {out_dir}")
+    return rec
+
+
+def finish_swarm_io(key: str, s: dict) -> None:
+    """[B7y] After a job process ends: publish a planner parent's swarm.json and collect a swarm child's declared
+    outputs into the shared output folder. Updates the state dict s in place (outcome / plan / missing)."""
+    try:
+        pub = publish_swarm_plan(key, JOBS / key)
+        if pub:
+            s["swarm_plan_copied"] = pub["dst"]
+            s["outcome"] = "swarm-planned"
+            log(f"SWARM-PLANNED {key}: plan {pub['src']} -> {pub['dst']}")
+    except Exception as e:
+        log(f"SWARM-PLAN-ERR {key}: {e!r}")
+    try:
+        rec = collect_swarm_outputs(JOBS / key)
+        if rec is not None:
+            if rec.get("missing"):
+                s["swarm_outputs_missing"] = list(rec["missing"])
+            else:
+                s.pop("swarm_outputs_missing", None)
+    except Exception as e:
+        log(f"OUTPUTS-ERR {key}: {e!r}")
+
+
 def newest_activity(d: Path) -> float:
     """Latest mtime of any file in the folder besides the heartbeat itself."""
     newest = 0.0
@@ -295,6 +431,13 @@ def report() -> dict:
             except Exception:
                 pass
         jobs[f.stem] = {k: s.get(k) for k in ("state", "exit", "started", "ended", "pid")}
+        # [B7y] planner handoff / child output collection results for the dispatcher's collect()
+        if s.get("outcome"):
+            jobs[f.stem]["outcome"] = s.get("outcome")
+        if s.get("swarm_plan_copied"):
+            jobs[f.stem]["swarm_plan_copied"] = s.get("swarm_plan_copied")
+        if "swarm_outputs_missing" in s:
+            jobs[f.stem]["swarm_outputs_missing"] = s.get("swarm_outputs_missing")
         jobs[f.stem]["last_activity"] = last_activity
         jobs[f.stem]["child_writing"] = cw
         jobs[f.stem]["last_child_write"] = lcw
@@ -887,6 +1030,23 @@ def start_job(key: str, brief: Path, cfg: dict) -> None:
         if dst_pin.exists():
             dst_pin.unlink()
         shutil.move(str(src_pin), str(dst_pin))
+    # [B7y] swarm child output sidecar dropped by the dispatcher next to the brief (absolute shared out dir +
+    # declared outputs): validate BEFORE anything moves, then move it into the job folder for the exit hook.
+    src_sc = brief.with_name(brief.stem + ".swarm.json")
+    if src_sc.is_file():
+        try:
+            _meta = json.loads(src_sc.read_text(encoding="utf-8-sig"))
+            if not isinstance(_meta, dict) or not str(_meta.get("out_dir") or "").strip():
+                raise ValueError("swarm_child sidecar needs an out_dir")
+        except ValueError:
+            raise
+        except Exception as e:
+            raise ValueError(f"swarm_child sidecar is not valid JSON: {e}")
+        d.mkdir(parents=True, exist_ok=True)
+        dst_sc = d / SWARM_CHILD_META
+        if dst_sc.exists():
+            dst_sc.unlink()
+        shutil.move(str(src_sc), str(dst_sc))
     try:
         brief_text = brief.read_text(encoding="utf-8", errors="replace")
     except Exception:
@@ -1005,6 +1165,7 @@ def loop() -> None:
                     forget_heartbeat(key)
                     continue
                 s.update({"state": "done" if rc == 0 else "failed", "exit": rc, "ended": time.time()})
+                finish_swarm_io(key, s)  # [B7y] publish planner swarm.json / collect child outputs to the shared folder
                 save_json(STATE / f"{key}.json", s)
                 RUNNING.pop(key, None)
                 RUNNING_META.pop(key, None)
@@ -1018,6 +1179,7 @@ def loop() -> None:
             if not pid_alive(pid):
                 s = load_json(STATE / f"{key}.json", {})
                 s.update({"state": "done", "exit": None, "ended": time.time()})
+                finish_swarm_io(key, s)  # [B7y] same handoff/collection for an adopted job
                 save_json(STATE / f"{key}.json", s)
                 ADOPTED.pop(key, None)
                 forget_heartbeat(key)

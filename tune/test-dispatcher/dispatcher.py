@@ -365,8 +365,46 @@ def push_pin(name, dev, key, pin):
         return False
 
 
+def push_swarm_child(name, dev, key, meta):
+    """B7y: drop the swarm child output sidecar next to the brief as inbox/<key>.swarm.json (worker moves it to
+    <job>/swarm_child.json and collects the child's declared outputs into the absolute shared out dir on exit).
+    Written BEFORE push_brief so the sidecar is there when the brief appears."""
+    try:
+        data = json.dumps(meta, indent=1).encode("utf-8")
+        tmp = BASE / "inbox" / (key + ".swarm.json.tmp")
+        dst = BASE / "inbox" / (key + ".swarm.json")
+        tmp.write_bytes(data)
+        if dev.get("local"):
+            os.replace(tmp, dst)
+            return True
+        tgt = f"{dev['ssh']}:C:/AI/device-router/inbox/{key}.swarm.json.tmp"
+        rc, _, err = run(["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", str(tmp), tgt], 60)
+        if rc != 0:
+            log(f"SWARM-CHILD-PUSH-FAIL {key} -> {name}: {err.strip()[:200]}")
+            try: tmp.unlink()
+            except OSError: pass
+            return False
+        rc, _, err = run(SSH + [dev["ssh"], f"Move-Item -Force C:\\AI\\device-router\\inbox\\{key}.swarm.json.tmp C:\\AI\\device-router\\inbox\\{key}.swarm.json"], 30)
+        try: tmp.unlink()
+        except OSError: pass
+        return rc == 0
+    except Exception as e:
+        log(f"SWARM-CHILD-PUSH-ERR {key} -> {name}: {e!r}")
+        return False
+
+
+def swarm_io_mod():
+    """B7y helpers next to this file (swarm_io.py): planner handoff + cross-device child output collection."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import swarm_io
+    return swarm_io
+
+
 DELIVER_DIRS = ["build", "upload", "qa"]
-DELIVER_FILES = ["progress.md", "done.json", "output.txt", "result.md", "usage.json", "err.log"]
+DELIVER_FILES = ["progress.md", "done.json", "output.txt", "result.md", "usage.json", "err.log",
+                 "swarm.json", "outputs_collected.json"]
 DELIVER_SKIP = ("node_modules", ".git")
 DELIVERY_CAP_MB = 400
 
@@ -2355,6 +2393,16 @@ class D:
         if pin is not None and not push_pin(name, dev, new_key, pin):
             self.reports.pop(name, None)
             return False
+        if j.get("swarm_role") in ("subjob", "reassemble"):
+            # B7y: explicit absolute shared output/input paths in the brief + the child's output sidecar for the worker.
+            try:
+                si = swarm_io_mod()
+                si.ensure_brief_paths(SHARED, self.jobs, j)
+                if j.get("swarm_role") == "subjob" and not push_swarm_child(name, dev, new_key, si.child_meta(j, SHARED)):
+                    self.reports.pop(name, None)
+                    return False
+            except Exception as e:
+                log(f"SWARM-IO-ERR {j['id']}: {e!r}")
         if not push_brief(name, dev, new_key, SHARED / j["id"] / "brief.md"):
             self.reports.pop(name, None)
             return False
@@ -2559,7 +2607,47 @@ class D:
                                      "incomplete": deliv.get("incomplete"), "retries": deliv.get("retries")})
                 self.requeue(c, j, why, cls="infra")
                 continue
-            if st == "done" and out:
+            try:
+                si = swarm_io_mod()
+            except Exception:
+                si = None
+            planned = False
+            if si and not j.get("swarm_role") and not j.get("swarm_checked"):
+                try:
+                    planned = si.has_shared_plan(SHARED, j["id"]) or js.get("outcome") == "swarm-planned"
+                except Exception:
+                    planned = js.get("outcome") == "swarm-planned"
+            if si and j.get("swarm_role") == "subjob" and st == "done":
+                # B7y item 2: one absolute shared output folder per child; a child passes only when EVERY declared
+                # output exists there (collected from its device's work dir / delivered job folder).
+                oinfo = si.collect_child_outputs(SHARED, JOBS_LOCAL, j)
+                j["swarm_outputs"] = oinfo
+                if oinfo.get("missing"):
+                    why = ("declared outputs missing in shared folder " + oinfo["out_dir"] + ": "
+                           + ", ".join(oinfo["missing"]))
+                    j["history"].append({"t": time.time(), "event": "swarm-outputs-missing", "device": name,
+                                         "key": j["key"], "out_dir": oinfo["out_dir"], "missing": oinfo["missing"]})
+                    log(f"SWARM-OUTPUTS-MISSING {j['id']} on {name} key={j['key']}: {why} - child NOT passed, requeue class=quality")
+                    self.mark_attempt(j, j["key"], "failed", {"exit": js.get("exit"), "ended": time.time(), "reason": why})
+                    self.requeue(c, j, why, cls="quality")
+                    continue
+                log(f"SWARM-OUTPUTS-OK {j['id']} on {name}: {len(oinfo.get('found') or [])} declared output(s) in {oinfo['out_dir']}")
+            if planned:
+                # B7y item 1: explicit planning phase - a parent that wrote swarm.json never completes as a single
+                # job, even if it also wrote a passing done.json. No gate, no retry used; swarm.tick validates + fans out.
+                j.update({"ended": time.time(), "exit": js.get("exit")})
+                j["outcome"] = "swarm-planned"
+                j["swarm_planned"] = True
+                j["swarm_plan_path"] = str(SHARED / j["id"] / "swarm.json")
+                j["history"].append({"t": time.time(), "event": "swarm-planned", "device": name, "key": j["key"],
+                                     "plan": j["swarm_plan_path"]})
+                self.mark_attempt(j, j["key"], "done" if st == "done" else "failed",
+                                  {"ended": time.time(), "outcome": "swarm-planned", "exit": js.get("exit")})
+                j["state"] = "needs-review"
+                log(f"SWARM-PLANNED {j['id']} on {name} key={j['key']}: plan at {j['swarm_plan_path']} -> needs-review "
+                    "(no gate, no retry used; swarm.tick validates + fans out)")
+                self.jstatus(j)
+            elif st == "done" and out:
                 j.update({"ended": time.time(), "exit": js.get("exit")})
                 j["history"].append({"t": time.time(), "event": "done", "device": name})
                 self.mark_attempt(j, j["key"], "done", {"ended": time.time()})
@@ -2687,6 +2775,21 @@ class D:
         requeues. All other jobs: Fail -> missing list appended to brief.md (fix loop, up to review.max_loops),
         then parked. If only done.json is missing and result.md already passes, the fix loop asks only for the
         missing proof (no rebuild)."""
+        # B7y item 1: a parent with an unused swarm.json never completes as a single job: skip the done.json gate,
+        # use no retry; queue it so swarm.tick validates + fans out before schedule can relaunch it as one job.
+        for j in [x for x in self.jobs.values() if x["state"] == "needs-review"]:
+            if not c.get("swarm_enabled", True) or j.get("swarm_role") or j.get("swarm_checked"):
+                continue
+            d = SHARED / j["id"]
+            if not (d / "swarm.json").is_file():
+                continue
+            j["state"] = "queued"
+            j["swarm_planned"] = True
+            j["outcome"] = "swarm-planned"
+            j["swarm_plan_path"] = str(d / "swarm.json")
+            j["history"].append({"t": time.time(), "event": "swarm-planned-review", "plan": j["swarm_plan_path"]})
+            log(f"SWARM-PLANNED {j['id']}: plan present -> queued for validate + fan-out (gate skipped, no retry used)")
+            self.jstatus(j)
         rc_cfg = c.get("review") or {}
         if not rc_cfg.get("enabled"):
             return

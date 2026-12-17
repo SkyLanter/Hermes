@@ -33,7 +33,7 @@ Example: `examples/game-build-example.md` is a filled `game-build` brief for the
     # deployed copy: python C:/AI/shared/hermes-tuning/tools/template-lint.py
 
 It checks header lines (first 12 lines), the 9 sections in order, a valid kind, the done.json block,
-that every referenced path and skill name exists, required keywords per kind, the 78-line limit (70 contract lines + 6-line Swarm by default
+that every referenced path and skill name exists, required keywords per kind, the 78-line limit (70 contract lines + 5-line Swarm by default
 section), and the trailing `## Swarm by default` heading with its rule sentence.
 Exit 0 = all templates OK, exit 1 = list of problems. `--dir <folder>` lints another folder
 (for example a broken copy in `%TEMP%`).
@@ -46,6 +46,14 @@ Every brief template ends with a `## Swarm by default` section:
 
 - Skill: `tune/skills/swarm-planner/SKILL.md` (deployed as skill `swarm-planner`): when to split, how
   to split (output ownership, difficulty easy|hard, depends_on, Unreal label), reassemble, 3 worked examples.
+- B7y planner handoff: the parent writes `swarm.json` in the job root and finishes with outcome
+  `swarm-planned` (done.json `status`/`outcome`; no gate, no retry used); the worker copies the plan to
+  `<SHARED>/<parent_id>/swarm.json`, the dispatcher validates + fans out, and a parent with an unused
+  plan never completes as a single job (the reassemble job writes the parent's result.md + done.json).
+- B7y cross-device outputs: one absolute shared folder per child
+  `<SHARED>/<parent_id>/children/<child job id>/out/`; the worker collects declared outputs there from
+  any device and a child passes only when all declared outputs exist there; dependents and reassemble
+  get explicit absolute input paths in their briefs. Helpers: `tune/test-dispatcher/swarm_io.py`.
 - Plan schema `hermes-swarm/1` (parent_id, subjobs[{id,title,difficulty,kind,brief,outputs,depends_on}],
   reassemble{brief,checks}); valid example: `tune/templates/swarm-plan-example.json`.
 - Lint a plan with `python tune/tools/swarm-plan-lint.py swarm.json` (exit 0 pass, 1 with FAIL lines).

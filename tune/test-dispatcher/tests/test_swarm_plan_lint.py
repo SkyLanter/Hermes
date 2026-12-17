@@ -268,10 +268,12 @@ def test_skill_worked_examples_are_valid_plans():
             raise AssertionError(f"worked example {i} is not valid JSON: {e}")
         rc, out = lint_plan_file(data)
         assert rc == 0 and "SWARM-PLAN-LINT PASS" in out, f"worked example {i} fails lint:\n{out}"
-    # example 2 must show the QA-after-others dependency
+    # example 2 must not expect QA to test a build it cannot see: a merge sub-job comes first
     ex2 = json.loads(blocks[2])
-    qa = [s for s in ex2["subjobs"] if s["id"] == "qa"][0]
-    assert qa["depends_on"] == ["art", "audio", "ui"], qa
+    subs = {s["id"]: s for s in ex2["subjobs"]}
+    assert subs["qa"]["depends_on"] == ["merge"], subs["qa"]
+    assert sorted(subs["merge"]["depends_on"]) == ["art", "audio", "ui"], subs["merge"]
+    assert "merge" in ex2["reassemble"]["brief"].lower(), ex2["reassemble"]
 
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]

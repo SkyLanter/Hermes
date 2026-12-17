@@ -1,7 +1,7 @@
 ---
 name: swarm-planner
 description: Split a job into safe parallel sub-jobs and write swarm.json.
-version: 1.0.0
+version: 1.1.0
 author: Hermes tune
 license: MIT
 platforms: [windows]
@@ -21,8 +21,24 @@ a split.
 
 ## Decide: split or work as one job
 
-If the job has 2+ independent parts, write swarm.json per this skill before working; otherwise
-work as one job. Split only when ALL of these hold:
+If the job has 2+ independent parts, plan the split BEFORE doing any work:
+1. Decide the split (below).
+2. Write `swarm.json` in your job folder (job root, next to brief.md).
+3. Lint it (see below) and fix every FAIL line.
+4. Write `done.json` in the job root with `"status": "swarm-planned"` and `"outcome": "swarm-planned"`
+   (no self-score needed) and STOP. Do not do the work yourself.
+
+The device worker copies the plan to `<SHARED>/<parent_id>/swarm.json` (test dispatcher:
+`C:\AI\shared\jobs-tune\<parent_id>\swarm.json`). The dispatcher validates the plan and fans out one
+child job per sub-job; an invalid plan parks the parent as `needs-retard`, never a silent single-job
+completion. A parent that wrote swarm.json never completes as a single job: its own gate is skipped
+and it uses no retry - the reassemble job writes the parent's result.md + done.json proof.
+
+Planning-phase done.json (job root, beside swarm.json):
+`{"schema": "hermes-done/1", "job_id": "<parent job id>", "kind": "<kind>", "status": "swarm-planned", "outcome": "swarm-planned", "plan": "swarm.json"}`
+
+Otherwise work as one job as usual (worker runs it in its job folder; result.md + done.json gate).
+Split only when ALL of these hold:
 - 2+ independent parts that can be finished without each other's edits (separate files, areas or defects).
 - Every required output can be owned by exactly ONE sub-job (a relative file/folder path or a git branch).
 - A reassemble step can merge the pieces and prove the merge (final merge + self-check + done.json gate).
@@ -38,9 +54,16 @@ depends_on only for a real handoff); vague work with no clear output owner. If u
   (2..max_subjobs, 8 in the test dispatcher), never more than there are independent output owners.
 - Output ownership: outputs are relative paths or branch names. No two sub-jobs may own
   overlapping paths (the same path, or one folder containing the other). A sub-job edits only its
-  own outputs/branch.
-- depends_on: list of sub-job ids that must finish first; only for a real handoff (e.g. QA after
-  art/audio/UI). Independent sub-jobs use [] so they run in parallel. No cycles, no unknown ids.
+  own outputs/branch. Each child's declared outputs are collected on ANY device into ONE absolute
+  shared output folder per child: `<SHARED>/<parent_id>/children/<child job id>/out/<output>`
+  (test dispatcher: `C:\AI\shared\jobs-tune\<parent_id>\children\<child job id>\out\`). Write each
+  declared output there (or in your work folder at the same relative path - the worker copies it
+  up). A child job counts as passed only when every declared output exists in that shared folder.
+- depends_on: list of sub-job ids that must finish first; only for a real handoff (e.g. a merge or
+  QA sub-job after art/audio/UI). Dependent sub-jobs and the reassemble job get the finished
+  sub-jobs' absolute input paths appended to their briefs - read inputs from there, never from a
+  sub-job's own job folder. Independent sub-jobs use [] so they run in parallel. No cycles, no
+  unknown ids.
 - difficulty: "easy" = isolated docs/copy/template/text or small single-file fix; "hard" =
   invasive code, multi-file refactor, tricky debugging, performance or anything risky. Unsure -> "hard".
 - kind: normal job kind (coding, game-polish, game-build, game-design, game-packaging, writing,
@@ -79,10 +102,18 @@ depends_on only for a real handoff); vague work with no clear output owner. If u
 
 - id: unique slug; child job ids become `<parent_id>__s<n>`.
 - brief: full text (or `{"file": "path"}` / `{"text": "..."}`): inputs, files it may touch, rules,
-  acceptance tests, result.md + done.json ending (each child writes its own).
+  acceptance tests, result.md + done.json ending (each child writes its own). Its declared outputs
+  go to the absolute shared output folder listed in its own brief.
 - reassemble.brief: merge order, conflict rule, which files change in the parent.
 - reassemble.checks: concrete commands (tests, template-lint, self-review) that prove the merged
-  parent is done. The parent runs them plus its 5-loop self-check before writing done.json.
+  parent is done. The reassemble job (`<parent_id>__reassemble`) runs them plus its 5-loop
+  self-check and writes result.md + done.json for the parent. The parent itself does not write
+  done.json for the swarm - it only writes the planning done.json (outcome "swarm-planned").
+- Outputs: one absolute shared location per child, `<SHARED>/<parent_id>/children/<child job id>/out/`.
+  The worker collects the child's declared outputs there from whichever device ran it, and the
+  dispatcher checks them: missing outputs = child not passed (requeued, then failed).
+- QA of a merged artifact runs in reassemble or in a sub-job that depends_on the merge - never in a
+  sub-job that starts before the merged build exists.
 - Lint before working: `python C:\AI\shared\hermes-tuning\tools\swarm-plan-lint.py swarm.json`
   (deployed copy; repo copy `tune\tools\swarm-plan-lint.py`) must exit 0: it checks schema, unique
   ids, non-overlapping outputs, no cycles, easy|hard, reassemble.
@@ -113,9 +144,10 @@ Four different files -> four output owners, all parallel:
    "checks": ["run the game harness: 5 viewports, 0 console errors", "one fresh full re-read of result.md"]}}
 ```
 
-## Worked example 2 - game polish split art / audio / UI / QA
+## Worked example 2 - game polish split art / audio / UI / merge / QA
 
-One build folder, but each sub-job owns its own area; QA comes after the other three:
+One build folder, but each sub-job owns its own area; merge comes after the three pieces, and QA
+runs on the merged build (never before it exists):
 
 ```json
 {"schema": "hermes-swarm/1", "parent_id": "20261217-polish-lantern-drift",
@@ -129,11 +161,14 @@ One build folder, but each sub-job owns its own area; QA comes after the other t
    {"id": "ui", "title": "Polish UI: HUD + one-more-try card", "difficulty": "hard", "kind": "game-polish",
     "brief": "Edit build/lantern-drift/src/ui.js and hud.css only; text >= 13 px, no overlap.",
     "outputs": ["build/lantern-drift/src/ui.js", "build/lantern-drift/src/hud.css"], "depends_on": []},
+   {"id": "merge", "title": "Assemble art/audio/UI into one playable build", "difficulty": "easy", "kind": "game-polish",
+    "brief": "After art/audio/UI: copy their shared outputs into a single playable build folder dist/lantern-drift/, check every asset path resolves; note what changed in dist/lantern-drift/MERGE-NOTES.md.",
+    "outputs": ["dist/lantern-drift/"], "depends_on": ["art", "audio", "ui"]},
    {"id": "qa", "title": "Full QA pass: harness + vision + report", "difficulty": "easy", "kind": "game-polish",
-    "brief": "After art/audio/UI: run selfreview.js and vision checks on the merged build; write qa/ and result.md.",
-    "outputs": ["qa/"], "depends_on": ["art", "audio", "ui"]}
+    "brief": "After merge: run selfreview.js and vision checks on the merged build dist/lantern-drift/; write qa/ and your result.md.",
+    "outputs": ["qa/"], "depends_on": ["merge"]}
  ],
- "reassemble": {"brief": "art/audio/UI touch disjoint paths; QA runs last on the merged build. Parent writes done.json.",
+ "reassemble": {"brief": "art/audio/UI touch disjoint paths; merge assembles dist/lantern-drift/ and QA runs on it. Install dist/lantern-drift/ as build/lantern-drift/ if it is better, verify each child output in its shared folder, run the checks plus the 5-loop self-check, and write the parent's result.md + done.json.",
    "checks": ["qa/selfreview.json: 5 viewports, 0 console errors, ad break ok, ad fail ok", "qa vision: 5 checked, 0 fail"]}}
 ```
 
