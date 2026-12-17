@@ -71,3 +71,7 @@ separate decision. Never print or store portal credentials.
   present for that portal, zero console errors (skill `playwright-game-qa`).
 - Record `zip` size and cover dimensions in the checklist from real file stats, not from the
   intended values.
+
+## Curated rules (auto)
+
+- Pre-upload gate: test the built zip's Poki detection on *.poki-gdn.com and confirm adstarted blocks every timeout path; ship one zip per portal, only that portal's SDK script in index.html.

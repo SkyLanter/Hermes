@@ -433,9 +433,10 @@ def make_run_dir(backups_dir: Path) -> Path:
 
 
 def backup_skill(skill_dir: Path, run_dir: Path) -> Path:
+    """Copy the pre-run version of a skill once per run (wins: earliest = clean rollback target)."""
     dst = run_dir / skill_dir.name
     if dst.exists():
-        shutil.rmtree(dst)
+        return dst
     shutil.copytree(skill_dir, dst, ignore=shutil.ignore_patterns("__pycache__", ".git"))
     manifest = {"skill": skill_dir.name, "created": now_iso(),
                 "files": file_hashes(dst, skip_manifest=True)}
@@ -946,8 +947,11 @@ def render_md(r: dict) -> str:
     for c in r["clusters"]:
         tgt = c.get("target") or "-"
         src = c.get("patch_source", "")
-        lines.append(f"- x{c['size']} -> `{tgt}` ({c.get('target_reason') or '-'}; {src}): {c['status']} "
-                     f"{c.get('before', '')}->{c.get('after', '')} {('| ' + c['detail']) if c.get('detail') else ''}")
+        if c["status"] == "waiting":
+            lines.append(f"- x{c['size']} waiting (single, needs {r['config'].get('repeat_threshold', 2)}+): {c.get('lesson', '')[:120]}")
+            continue
+        lines.append(f"- x{c['size']} -> `{tgt}` ({c.get('target_reason') or '-'}; {src or '-'}): {c['status']} "
+                     f"{c.get('before', '')}->{c.get('after', '')}{(' | ' + c['detail']) if c.get('detail') else ''}")
         if c.get("bullets"):
             for b in c["bullets"]:
                 lines.append(f"  - {b}")

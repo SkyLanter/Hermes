@@ -34,13 +34,13 @@ def tree_hashes(root: Path) -> dict[str, str]:
     return out
 
 
-def run_curator(skills_root: Path, tmp: Path, *extra: str, inbox: Path | None = None):
+def run_curator(skills_root: Path, tmp: Path, *extra: str, inbox: Path | None = None, config: Path | None = None):
     args = [PY, str(CURATOR), "--skills-root", str(skills_root), "--no-llm", "--no-mirror",
             "--inbox", str(inbox or tmp / "inbox"),
             "--state", str(tmp / "state.json"),
             "--backups", str(tmp / "backups"),
             "--reports", str(tmp / "reports"), "--cases", str(CURATOR_DIR / "cases"),
-            "--config", str(CURATOR_DIR / "config.json"), *extra]
+            "--config", str(config or (CURATOR_DIR / "config.json")), *extra]
     return subprocess.run(args, capture_output=True, text=True)
 
 
@@ -223,6 +223,122 @@ class CuratorTests(unittest.TestCase):
         self.assertEqual(too_many.returncode, 2)
         self.assertFalse((inbox / "job-10.jsonl").exists() or (inbox / "job-11.jsonl").exists())
         print("  ok add_lesson: 2 lines accepted, 301-char / bad-source / 4-lesson calls refused")
+
+    # 10 -----------------------------------------------------------------
+    def test_10_two_patches_same_skill_keep_prerun_backup(self):
+        # two different clusters targeting the same skill in one run: the backup must keep
+        # the pre-run version (first backup wins), and both bullets must land.
+        write_lesson(self.inbox, "two-a", "quux pipeline latency probes must log quux milestone timings for every stage", "self-check-before-submit")
+        write_lesson(self.inbox, "two-b", "the quux pipeline latency probes missed quux milestone timings; log them for every stage", "self-check-before-submit")
+        write_lesson(self.inbox, "two-c", "beveled grommet checks must record the grommet torque value in the checklist json", "self-check-before-submit")
+        write_lesson(self.inbox, "two-d", "grommet torque value was missing from the checklist json; record beveled grommet checks every time", "self-check-before-submit")
+        before = tree_hashes(self.skills)
+        r = run_curator(self.skills, self.tmp)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count("[APPLIED] self-check-before-submit"), 2, r.stdout)
+        text = (self.skills / "self-check-before-submit" / "SKILL.md").read_text(encoding="utf-8").lower()
+        self.assertIn("quux", text)
+        self.assertIn("grommet", text)
+        runs = [d for d in (self.tmp / "backups").iterdir() if d.is_dir()]
+        man = json.loads((runs[0] / "self-check-before-submit" / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(man["files"]["SKILL.md"], before["self-check-before-submit/SKILL.md"])
+        print("  ok two patches to one skill: both applied, single pre-run backup kept")
+
+    # 11 -----------------------------------------------------------------
+    def test_11_rerun_after_state_reset_reports_covered_not_duplicate(self):
+        write_lesson(self.inbox, "idem-a", "wombat retry counters must reset after every published upload batch succeeds", "job-runbook")
+        write_lesson(self.inbox, "idem-b", "reset wombat retry counters once a published upload batch succeeds, never before", "job-runbook")
+        r = run_curator(self.skills, self.tmp)
+        self.assertIn("[APPLIED] job-runbook", r.stdout, r.stdout)
+        once = (self.skills / "job-runbook" / "SKILL.md").read_text(encoding="utf-8")
+        (self.tmp / "state.json").unlink()  # as if state were lost / a second machine ran
+        r2 = run_curator(self.skills, self.tmp)
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertIn("[COVERED] job-runbook", r2.stdout, r2.stdout)
+        self.assertNotIn("[APPLIED]", r2.stdout)
+        self.assertEqual(once, (self.skills / "job-runbook" / "SKILL.md").read_text(encoding="utf-8"))
+        print("  ok state reset: lesson reported COVERED, skill not patched twice")
+
+    # 12 -----------------------------------------------------------------
+    def test_12_backup_prune_keeps_last_14(self):
+        bdir = self.tmp / "backups"
+        for i in range(15):
+            (bdir / f"20260101-0000{i:02d}" / "dummy").mkdir(parents=True)
+        write_lesson(self.inbox, "pr-a", "narwhal checksum tables must be regenerated after the schema export finishes", "job-runbook")
+        write_lesson(self.inbox, "pr-b", "regenerate narwhal checksum tables when the schema export finishes, not before", "job-runbook")
+        r = run_curator(self.skills, self.tmp)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        runs = sorted(d.name for d in bdir.iterdir() if d.is_dir() and len(d.name) == 15)
+        self.assertEqual(len(runs), 14, runs)
+        self.assertNotIn("20260101-000000", runs)
+        self.assertNotIn("20260101-000001", runs)
+        self.assertIn("20260101-000002", runs)
+        print("  ok backup prune: 15 old + 1 new -> 14 kept, oldest 2 removed")
+
+    # 13 -----------------------------------------------------------------
+    def test_13_pack_cap_rejects_patch(self):
+        cfg = json.loads((CURATOR_DIR / "config.json").read_text(encoding="utf-8"))
+        cur_pack = sum(p.stat().st_size for p in self.skills.glob("*/SKILL.md"))
+        cfg["max_pack_bytes"] = cur_pack + 10  # room for only a tiny patch
+        cfgp = self.tmp / "tiny-config.json"
+        cfgp.write_text(json.dumps(cfg), encoding="utf-8")
+        write_lesson(self.inbox, "pk-a", "kestrel ledger snapshots must be archived to the winter vault directory nightly", "job-runbook")
+        write_lesson(self.inbox, "pk-b", "nightly archive kestrel ledger snapshots into the winter vault directory", "job-runbook")
+        before = tree_hashes(self.skills)
+        r = run_curator(self.skills, self.tmp, config=cfgp)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("REJECTED_CAP", r.stdout, r.stdout)
+        self.assertIn("pack cap", r.stdout, r.stdout)
+        self.assertEqual(before, tree_hashes(self.skills))
+        print("  ok pack cap: patch REJECTED_CAP (pack cap), skills unchanged")
+
+    # 14 -----------------------------------------------------------------
+    def test_14_since_skips_older_lessons(self):
+        write_lesson(self.inbox, "old-a", "osprey port reservations must be logged before writing any new brief", "job-runbook", ts="2026-12-16T20:00:00-08:00")
+        write_lesson(self.inbox, "old-b", "log osprey port reservations before writing a new brief", "job-runbook", ts="2026-12-16T20:05:00-08:00")
+        write_lesson(self.inbox, "new-a", "pelican queue counters must be reset after the nightly drain completes", "game-design-doc", ts="2026-12-16T23:00:00-08:00")
+        write_lesson(self.inbox, "new-b", "reset pelican queue counters when the nightly drain completes", "game-design-doc", ts="2026-12-16T23:05:00-08:00")
+        r = run_curator(self.skills, self.tmp, "--since", "2026-12-16T22:00:00-08:00")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("new=2", r.stdout, r.stdout)
+        self.assertIn("[APPLIED] game-design-doc", r.stdout, r.stdout)
+        self.assertNotIn("job-runbook", r.stdout)
+        self.assertNotIn("osprey", (self.skills / "job-runbook" / "SKILL.md").read_text(encoding="utf-8"))
+        print("  ok --since: only lessons newer than the cutoff are processed")
+
+    # 15 -----------------------------------------------------------------
+    def test_15_staging_duplicate_over_cap_rejected_to_backup(self):
+        st = self.skills / "_staging" / "system-map-dup"
+        st.mkdir(parents=True)
+        (st / "SKILL.md").write_text(
+            "---\nname: system-map-dup\ndescription: Duplicate system-map lesson.\n---\n"
+            "# dup\n\n- Always name the router config file path when describing model routing changes.\n",
+            encoding="utf-8")
+        (st / "meta.json").write_text(json.dumps({"source": "review", "job_id": "job-7", "calls": 15,
+                                                  "verified": True, "owner_skill": "system-map"}), encoding="utf-8")
+        before = tree_hashes(self.skills / "system-map")
+        r = run_curator(self.skills, self.tmp)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("STAGING_MERGE_REJECTED_CAP", r.stdout, r.stdout)
+        self.assertEqual(before, tree_hashes(self.skills / "system-map"), "system-map changed after cap rejection")
+        self.assertFalse(st.exists())
+        self.assertTrue(list((self.tmp / "backups").glob("*/_staging_rejected/system-map-dup/SKILL.md")))
+        print("  ok staging duplicate merge over cap: rejected, owner unchanged, staged moved to backup")
+
+    # 16 -----------------------------------------------------------------
+    def test_16_unmatched_cluster_falls_back_to_new_rule_line(self):
+        write_lesson(self.inbox, "fb-a", "zqxw vuyt srqp lkji plmn okij uhtg rdca mkjh", "totally-unknown-topic")
+        write_lesson(self.inbox, "fb-b", "zqxw vuyt srqp lkji plmn okij uhtg rdca mkjh again", "totally-unknown-topic")
+        before = tree_hashes(self.skills / "job-runbook")
+        r = run_curator(self.skills, self.tmp)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("[APPLIED] job-runbook", r.stdout, r.stdout)
+        rep = json.loads(next((self.tmp / "reports").glob("*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(rep["clusters"][0]["target_reason"], "new rule line (fallback)")
+        text = (self.skills / "job-runbook" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("zqxw", text)
+        self.assertNotEqual(before["SKILL.md"], tree_hashes(self.skills / "job-runbook")["SKILL.md"])
+        print("  ok unmatched cluster -> new rule line on fallback skill job-runbook")
 
     # 9 ------------------------------------------------------------------
     def test_09_skill_save_rules_skill_present_and_linted(self):

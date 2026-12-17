@@ -86,3 +86,7 @@ Keep gameplay state in plain objects with `update(dt)` so headless bots can driv
 
 Skill `self-check-before-submit`: numbers ledger, fresh read, 5-viewport playtest with ads
 and failing ads, vision review, result.md + done.json.
+
+## Curated rules (auto)
+
+- Clamp meta panel text at the 12px floor, never pure fractions of sf (drops to 9-11px on wide screens); then check the achievement float does not draw over the results card on wide screens.

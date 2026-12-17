@@ -68,3 +68,8 @@ Each tool call re-sends the whole conversation. A clean job stays well under ~15
 
 Run the loops described in skill `self-check-before-submit` (5+ loops, real tests, honest
 score). If the score is below the bar, say so in `result.md` and list what is missing.
+
+## Curated rules (auto)
+
+- If done.json is missing from the job root while result.md existed, write done.json next to result.md and keep the self-score line in result.md equal to the self-score field in done.json.
+- Reviewer cannot open anything under jobs-local, so every deliverable (build, upload, qa) must be copied to the shared job folder by the same step that creates it.

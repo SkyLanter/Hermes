@@ -66,3 +66,8 @@ If you cannot reach 9, say so plainly and list what is missing.
 - A loop table copied from a template with invented numbers.
 - Fixing the doc to match a bug instead of fixing the bug.
 - Claiming done while a step failed; report the failure first.
+
+## Curated rules (auto)
+
+- Sim numbers copied from pruned console output had to be recomputed twice: write every number to a JSON or txt file in work, then generate the doc numbers from those files, never retype stdout.
+- Ship the working ?debug=1 overlay, clamp captions to the wide-screen floor (11px fails), and keep the achievement toast off the game-over title.
