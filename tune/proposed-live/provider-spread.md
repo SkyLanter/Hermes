@@ -116,8 +116,11 @@ OpenCode Go children (name only in docs; value is a URL, not a secret).
    - Else take the assignment for the new child, store `assignment["pin"]` on the job record (and
      write it next to the brief as `provider_pin.json`), and log `res["line"]`.
 2. Worker (`worker.py`): `start_job()` reads `<jobdir>/provider_pin.json` if present and
-   `build_hermes_cmd()` appends `provider_spread.launch_args(pin)`:
+   `build_hermes_cmd()` inserts the pin flags right after `-p <profile>`:
    `... -p <profile> --provider <cli_provider> -m <cli_model> -z <prompt> --usage-file usage.json`.
+   (`python worker.py --print-cmd "<brief>" --config worker.json` today prints exactly
+   `hermes.exe -p hermes-tune -z "<prompt>" --usage-file usage.json`; the pin only inserts the two
+   flags after `-p hermes-tune`.)
    Log `PROVIDER-PIN <key> provider=<provider> model=deepseek-v4.1-flash-1214` at START. If a child
    dies and is re-queued, recompute with `choose()` passing surviving children's fixed pins; the
    new attempt gets its own pin. Cache the `result` in the job record (`j["provider_spread"]`) and
@@ -141,10 +144,10 @@ pin = next(a["pin"] for a in res["assignments"] if a["subjob"] == new_child_id)
 save_json(SHARED / child_id / "provider_pin.json", pin)
 log(res["line"])
 
-# worker.build_hermes_cmd: after the existing args
+# worker.build_hermes_cmd: after "-p", prof
 pin_file = Path(d) / "provider_pin.json"
-if pin_file.exists():
-    cmd += provider_spread.launch_args(load_json(pin_file))
+pin_args = provider_spread.launch_args(load_json(pin_file)) if pin_file.exists() else []
+cmd = list(cfg["hermes_cmd"]) + ["-p", prof] + pin_args + ["-z", prompt, "--usage-file", str(Path(d) / "usage.json")]
 ```
 
 ## 5. Rollback

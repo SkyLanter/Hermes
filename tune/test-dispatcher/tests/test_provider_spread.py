@@ -361,6 +361,25 @@ def test_custom_prefix_and_unknown_provider():
     check("pin_for unknown provider raises ValueError", raised)
 
 
+def test_dispatcher_health_shape():
+    # Exact shape dispatcher.provider_health(c, now) returns: providers{name:{state,why}}, all_limited, unknown.
+    h = {"providers": {"openkodo": {"state": "unknown", "why": "file missing"},
+                       "opencode": {"state": "limited", "why": "weekly 101%"},
+                       "goat": {"state": "ok", "why": ""}},
+         "all_limited": False, "unknown": True}
+    res = PS.choose(["s%d" % i for i in range(4)], h, NOW_BEFORE)
+    check("dispatcher shape: unknown usable, limited skipped",
+          counts_of(res) == {"openkodo": 1, "opencode_go": 0, "goat": 3}, str(res["counts"]))
+    h2 = {"providers": {"openkodo": {"state": "limited", "why": "d7 100%"},
+                        "opencode": {"state": "ok", "why": ""},
+                        "goat": {"state": "ok", "why": ""}},
+          "all_limited": False, "unknown": False}
+    res2 = PS.choose(["s%d" % i for i in range(4)], h2, NOW_BEFORE)
+    # 4 slots split 30/70 without OpenKodo: 1.2/2.8 -> 1/3.
+    check("dispatcher shape: openkodo limited -> 1/3",
+          counts_of(res2) == {"openkodo": 0, "opencode_go": 1, "goat": 3}, str(res2["counts"]))
+
+
 TESTS = [
     test_1_concurrent,
     test_2_concurrent,
@@ -379,6 +398,7 @@ TESTS = [
     test_fixed_running_pins,
     test_three_to_twenty_all_three_used,
     test_custom_prefix_and_unknown_provider,
+    test_dispatcher_health_shape,
 ]
 
 
