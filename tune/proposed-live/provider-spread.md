@@ -128,7 +128,9 @@ OpenCode Go children (name only in docs; value is a URL, not a secret).
 3. Parent job: the merge/reassemble step and the done.json gate stay as B7a/B7d design; provider
    spread never changes the parent's own provider (it keeps the profile default, OpenKodo first
    through the router).
-4. Small jobs that are not split never call `choose()` and run exactly as today.
+4. Small jobs that are not split never call `choose()` and run exactly as today. Existing worker
+   flags stay untouched (e.g. B5's `--reasoning max` for hard jobs); the pin only INSERTS the two
+   flags after `-p <profile>` and must never drop or reorder the others.
 
 Suggested code sketch (merge time, not applied in B7b):
 

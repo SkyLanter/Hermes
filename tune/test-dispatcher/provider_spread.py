@@ -39,9 +39,9 @@ Allocation (largest-remainder split, deterministic tie -> OpenCode Go, chain ord
   1. OpenKodo takes min(openkodo_capacity, n) first slots, clamped to n - len(healthy fallbacks)
      when n >= 3 so all 3 healthy subscriptions get at least one sub-job.
   2. Remaining slots split OpenCode Go / GOAT 30/70 (now < 2026-12-20 16:00 PT) or 50/50 (from
-     that moment on). Only WEIGHTED providers are the two fallbacks; if a fallback is limited its
-     sibling takes the rest; if BOTH fallbacks are limited, healthy OpenKodo absorbs the rest
-     (its router account cap is 13/host on the NUC, far above a swarm).
+     that moment on). Only the two fallbacks are weighted; if a fallback is limited its sibling
+     takes the rest; if BOTH fallbacks are limited, healthy OpenKodo absorbs the rest (the
+     router allows 13 concurrent OpenKodo calls on the NUC, far above a swarm).
   3. No healthy provider -> hold=True, assignments=[], held=<all ids>.
 
 Return dict:
