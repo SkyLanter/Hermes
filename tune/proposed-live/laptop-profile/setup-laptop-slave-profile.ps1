@@ -67,6 +67,17 @@ $dstEnvPath = Join-Path $dst $envName
 
 function Say([string]$m) { Write-Output $m }
 function Fail([string]$m) { Write-Output ("SLAVE-REFUSED " + $m); exit 2 }
+function Test-Elevated {
+    try {
+        $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $pr = New-Object Security.Principal.WindowsPrincipal($id)
+        return $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch { return $false }
+}
+function Get-HardlinkWarningText {
+    return ("env_link=hardlink (explicit fallback): a hardlink is only a second name for HARD\.env - if HARD\.env is atomically replaced on key rotation the link does NOT follow it, so key rotation must re-link (run -Rollback then -Apply with -EnvLinkMode Symlink from an elevated session)")
+}
+function Say-HardlinkWarning { Say ("WARNING " + (Get-HardlinkWarningText)) }
 function Get-Sha256([string]$p) {
     if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return '' }
     return (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLower()
@@ -194,35 +205,35 @@ function New-EnvLink([string]$srcEnv, [string]$dstEnv, [string]$mode) {
         # R3-CRED blocking fix: never create (or silently report) an absent source link.
         throw ("source " + $envName + " is missing: " + $srcEnv + " - refusing to create an env link")
     }
-    $tries = @()
-    if ($mode -eq 'Auto') { $tries = @('symlink', 'hardlink') } else { $tries = @($mode.ToLowerInvariant()) }
+    # R3-CRED: prefer Symlink. Auto/Symlink both mean symlink (default when elevated); a hardlink is
+    # only created when the caller explicitly passes -EnvLinkMode Hardlink (fallback, with warning).
+    $t = if ($mode -eq 'Hardlink') { 'hardlink' } else { 'symlink' }
+    $hint = if ($t -eq 'symlink') { ' - run this script elevated to create a symlink, or pass -EnvLinkMode Hardlink explicitly to accept the hardlink fallback (warning: key rotation must re-link)' } else { '' }
     $errs = @()
-    foreach ($t in $tries) {
-        try {
-            if ($t -eq 'symlink') {
-                New-Item -ItemType SymbolicLink -Path $dstEnv -Target $srcEnv -ErrorAction Stop | Out-Null
-            } else {
-                New-Item -ItemType HardLink -Path $dstEnv -Target $srcEnv -ErrorAction Stop | Out-Null
-            }
-        } catch {
-            $errs += ($t + ': ' + $_.Exception.Message)
-            if (Test-Path -LiteralPath $dstEnv) {
-                try {
-                    if (Test-ReparsePoint $dstEnv) { [IO.File]::Delete($dstEnv) } else { Remove-Item -LiteralPath $dstEnv -Force }
-                } catch { }
-            }
-            continue
+    try {
+        if ($t -eq 'symlink') {
+            New-Item -ItemType SymbolicLink -Path $dstEnv -Target $srcEnv -ErrorAction Stop | Out-Null
+        } else {
+            New-Item -ItemType HardLink -Path $dstEnv -Target $srcEnv -ErrorAction Stop | Out-Null
         }
-        $st = Get-EnvLinkState $srcEnv $dstEnv
-        if ($st.ok -and $st.kind -eq $t) { return $st.kind }
-        $errs += ($t + ': verification failed (kind=' + $st.kind + ')')
+    } catch {
+        $errs += ($t + ': ' + $_.Exception.Message)
         if (Test-Path -LiteralPath $dstEnv) {
             try {
                 if (Test-ReparsePoint $dstEnv) { [IO.File]::Delete($dstEnv) } else { Remove-Item -LiteralPath $dstEnv -Force }
             } catch { }
         }
+        throw ("cannot link " + $envName + " to " + $srcEnv + " without copying (" + ($errs -join ' | ') + ")" + $hint)
     }
-    throw ("cannot link " + $envName + " to " + $srcEnv + " without copying (" + ($errs -join ' | ') + ")")
+    $st = Get-EnvLinkState $srcEnv $dstEnv
+    if ($st.ok -and $st.kind -eq $t) { return $st.kind }
+    $errs += ($t + ': verification failed (kind=' + $st.kind + ')')
+    if (Test-Path -LiteralPath $dstEnv) {
+        try {
+            if (Test-ReparsePoint $dstEnv) { [IO.File]::Delete($dstEnv) } else { Remove-Item -LiteralPath $dstEnv -Force }
+        } catch { }
+    }
+    throw ("cannot link " + $envName + " to " + $srcEnv + " without copying (" + ($errs -join ' | ') + ")" + $hint)
 }
 function New-Backup([string]$stamp) {
     $dir = Join-Path $BackupRoot ("laptop-slave-" + $stamp)
@@ -247,6 +258,7 @@ function New-Backup([string]$stamp) {
         env_link_mode = 'none'
         env_link_target = ''
         env_copied = $false
+        hardlink_key_rotation_relink_required = $false
     }
     Write-JsonNoBom (Join-Path $dir 'manifest.json') $man
     return @{ dir = $dir; manifest = $man }
@@ -322,8 +334,10 @@ if ($workerObj -ne $null -and ($workerObj.PSObject.Properties.Name -contains 'jo
 }
 $srcEnvExists = Test-Path -LiteralPath $srcEnvPath -PathType Leaf
 $srcEnvStable = if ($srcEnvExists) { Test-EnvSanitizeStable $srcEnvPath } else { $false }
+$elevated = Test-Elevated
+$effectiveEnvMode = if ($EnvLinkMode -eq 'Hardlink') { 'hardlink' } else { 'symlink' }
 
-Say ("STATUS host=" + $env:COMPUTERNAME + " hermes_home=" + $HermesHome + " source=" + $SourceProfile + " target=" + $TargetProfile + " env_link_mode=" + $EnvLinkMode + " source_env_present=" + $srcEnvExists + " source_env_hermes_stable=" + $srcEnvStable)
+Say ("STATUS host=" + $env:COMPUTERNAME + " hermes_home=" + $HermesHome + " source=" + $SourceProfile + " target=" + $TargetProfile + " env_link_mode=" + $EnvLinkMode + " env_link_effective=" + $effectiveEnvMode + " elevated=" + $elevated + " source_env_present=" + $srcEnvExists + " source_env_hermes_stable=" + $srcEnvStable)
 Say ("STATUS target_exists=" + $exists + " created_by_this_script=" + $createdByUs + " worker_json_exists=" + $workerExists + " job_profile=" + $(if ($hasKey) { $curVal } else { '<missing>' }))
 
 if ($exists -and -not $createdByUs) { Fail "profile dir $dst already exists and was not created by this script; left untouched" }
@@ -347,6 +361,7 @@ if ($exists -and $createdByUs -and $hasKey -and $curVal -eq $TargetProfile) {
         $why = if ($envState.kind -eq 'copy') { 'refusing to keep a copied credential file' } else { 'no shared link to the source .env' }
         Fail ("existing profile $dst has $envName kind=" + $envState.kind + " (not a link to $srcEnvPath; " + $why + ") - run -Rollback then -Apply")
     }
+    if ($envState.kind -eq 'hardlink') { Say-HardlinkWarning }
     Say ("SLAVE-EXISTS created_by_this_script=True worker_job_profile=" + $curVal + " env_link=" + $envState.kind + " env_link_ok=True - nothing to do (idempotent)")
     Say ("VERIFY profile_dir=True profile_yaml=" + (Test-Path -LiteralPath (Join-Path $dst 'profile.yaml')) + " config_yaml=" + (Test-Path -LiteralPath (Join-Path $dst 'config.yaml')) + " env_link=" + $envState.kind + " env_link_ok=True env_copy_absent=True auth_json_absent=" + $noAuth)
     exit 0
@@ -392,6 +407,11 @@ if (-not $Apply -or $DryRun) {
     if ($srcEnvExists -and -not $srcEnvStable) {
         Say ("WHATIF WARN source .env is not in Hermes-normalized form (Hermes would rewrite it on load and replace the link with a copy); -Apply will refuse until HARD normalizes it")
     }
+    if ($EnvLinkMode -eq 'Hardlink') {
+        Say ("WHATIF WARN " + (Get-HardlinkWarningText))
+    } elseif (-not $elevated) {
+        Say ("WHATIF WARN env_link mode " + $EnvLinkMode + " prefers a symlink which needs an elevated session (currently not elevated); -Apply will try a symlink and refuse if the privilege is missing - run elevated, or pass -EnvLinkMode Hardlink explicitly (hardlink fallback warning: key rotation must re-link)")
+    }
     Say ("WHATIF clone " + $src + " -> " + $dst + " : " + ($plan -join '; '))
     Say ("WHATIF write " + (Join-Path $dst 'profile.yaml') + " (display_name Hermes's slave / laptop job profile)")
     Say ("WHATIF set worker.json job_profile=" + $TargetProfile + " in " + $WorkerJson + " (keep hermes_cmd, hermes_home, env)")
@@ -408,6 +428,7 @@ if (-not $srcEnvStable) {
 
 $bk = New-Backup $stamp
 $bk.manifest.created_profile = $true
+if ($EnvLinkMode -eq 'Hardlink') { Say-HardlinkWarning }
 Write-JsonNoBom (Join-Path $bk.dir 'manifest.json') $bk.manifest
 $dstExistedBefore = $exists
 New-Item -ItemType Directory -Path $dst -Force | Out-Null
@@ -424,6 +445,7 @@ $marker = [ordered]@{
         mode = 'pending'
         target = ''
         copied = $false
+        key_rotation_relink_required = $false
     }
 }
 if (-not (Test-Path -LiteralPath (Join-Path $dst $markerName))) {
@@ -448,9 +470,11 @@ $bk.manifest.created_profile = $true
 $bk.manifest.env_link_mode = $envState.kind
 $bk.manifest.env_link_target = $(if ($envState.src_exists) { $srcEnvPath } else { '' })
 $bk.manifest.env_copied = $false
+$bk.manifest.hardlink_key_rotation_relink_required = ($envState.kind -eq 'hardlink')
 Write-JsonNoBom (Join-Path $bk.dir 'manifest.json') $bk.manifest
 $marker.env_link.mode = $envState.kind
 $marker.env_link.target = $(if ($envState.src_exists) { $srcEnvPath } else { '' })
+$marker.env_link.key_rotation_relink_required = ($envState.kind -eq 'hardlink')
 Write-JsonNoBom (Join-Path $dst $markerName) $marker
 
 $copiedFiles = 0
@@ -496,6 +520,7 @@ $bk.manifest.worker_json_changed = $changed
 $bk.manifest.env_link_mode = $envState.kind
 $bk.manifest.env_link_target = $(if ($envState.src_exists) { $srcEnvPath } else { '' })
 $bk.manifest.env_copied = $false
+$bk.manifest.hardlink_key_rotation_relink_required = ($envState.kind -eq 'hardlink')
 Write-JsonNoBom (Join-Path $bk.dir 'manifest.json') $bk.manifest
 # re-read the written worker.json (verify as the worker would see it)
 $check = Read-JsonFile $WorkerJson

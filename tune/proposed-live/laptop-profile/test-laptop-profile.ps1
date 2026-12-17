@@ -19,6 +19,20 @@ $fails = 0
 $sentKey = 'SENTINEL-DRYCHECK-KEY-123'
 $sentKey2 = 'SENTINEL-DRYCHECK-GO-456'
 $sentAuth = 'SENTINEL-DRYCHECK-AUTH-789'
+$elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+function Test-SymlinkCapable {
+    $s = Join-Path $root ('symprobe-src-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.txt')
+    $t = Join-Path $root ('symprobe-dst-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.txt')
+    try {
+        [IO.File]::WriteAllText($s, 'probe')
+        New-Item -ItemType SymbolicLink -Path $t -Target $s -ErrorAction Stop | Out-Null
+        return $true
+    } catch { return $false }
+    finally {
+        Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $s -Force -ErrorAction SilentlyContinue
+    }
+}
 function Check([string]$name, [bool]$cond, [string]$detail = '') {
     if ($cond) { Write-Output ("SELFTEST_OK " + $name) }
     else { $script:fails++; Write-Output ("SELFTEST_FAIL " + $name + " " + $detail) }
@@ -100,6 +114,7 @@ function Find-HermesPayload {
 }
 
 try {
+    $symCapable = Test-SymlinkCapable
     New-Item -ItemType Directory -Path (Join-Path $hard 'plugins\refusal-router'), (Join-Path $hard 'skills\s1'),
         (Join-Path $hard 'memories'), (Join-Path $hard 'cron'), (Join-Path $hard 'logs') -Force | Out-Null
     $cfgYaml = "model:`n  provider: custom:openkodo`n  default: deepseek-v4.1-flash-1214`n  api_mode: chat_completions`nproviders:`n  openkodo:`n    base_url: https://api.openkodo.ai/v1`n    api_mode: chat_completions`n    key_env: OPENKODO_API_KEY`n"
@@ -133,11 +148,20 @@ try {
     Check 'dryrun_no_profile' (-not (Test-Path -LiteralPath $slave)) ''
     Check 'dryrun_worker_json_untouched' ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $sha0) ''
     Check 'dryrun_no_backup' (-not (Test-Path -LiteralPath (Join-Path $hh 'backups'))) ''
+    Check 'dryrun_default_mode_prefers_symlink' ($r.out -match 'env_link_mode=Auto' -and $r.out -match 'env_link_effective=symlink' -and
+        $r.out -match ('elevated=' + $elevated)) $r.out
+    if (-not $elevated) {
+        Check 'dryrun_not_elevated_warns_symlink_hint' ($r.out -match 'WHATIF WARN env_link mode Auto prefers a symlink' -and
+            $r.out -match 'Hardlink' -and $r.out -match 'key rotation must re-link') $r.out
+    } else {
+        Check 'dryrun_elevated_no_symlink_warn' ($r.out -notmatch 'WHATIF WARN env_link mode') $r.out
+    }
 
-    # 1. apply (AllowRunning: the NUC has the live/test worker processes; the sandbox has no real laptop worker)
+    # 1. apply (explicit hardlink fallback here so the sandbox works on an unelevated NUC session; warning required)
     $env:HERMES_SLAVE_SETUP_TEST = '1'
-    $r = RunSetup @('-Apply', '-AllowRunning')
+    $r = RunSetup @('-Apply', '-AllowRunning', '-EnvLinkMode', 'Hardlink')
     Check 'apply_rc0' ($r.code -eq 0) ("rc=" + $r.code + " " + $r.out)
+    Check 'apply_hardlink_explicit_warning' ($r.out -match 'WARNING env_link=hardlink \(explicit fallback\)' -and $r.out -match 'key rotation must re-link') $r.out
     Check 'apply_says_applied' ($r.out -match 'APPLIED profile=' -and $r.out -match 'VERIFY job_profile=hermes-slave') $r.out
     Check 'apply_cloned_files' ((Test-Path (Join-Path $slave 'config.yaml')) -and
         (Test-Path (Join-Path $slave 'SOUL.md')) -and (Test-Path (Join-Path $slave 'profile.yaml')) -and
@@ -182,11 +206,14 @@ try {
         if ($t.Contains($sentKey) -or $t.Contains($sentKey2) -or $t.Contains($sentAuth)) { $bkLeak = $true }
     }
     Check 'apply_backup_contains_no_secret_values' (-not $bkLeak) ''
-    Check 'apply_manifest_env_link_only' ($man1.env_copied -eq $false -and (@('symlink', 'hardlink') -contains [string]$man1.env_link_mode)) ("mode=" + $man1.env_link_mode + " copied=" + $man1.env_copied)
+    Check 'apply_manifest_env_link_only' ($man1.env_copied -eq $false -and (@('symlink', 'hardlink') -contains [string]$man1.env_link_mode) -and
+        $man1.hardlink_key_rotation_relink_required -eq ($man1.env_link_mode -eq 'hardlink')) ("mode=" + $man1.env_link_mode + " copied=" + $man1.env_copied)
+    Check 'apply_hardlink_manifest_flag' ($man1.env_link_mode -eq 'hardlink' -and $man1.hardlink_key_rotation_relink_required -eq $true) ("mode=" + $man1.env_link_mode)
     $marker1 = ([IO.File]::ReadAllText((Join-Path $slave '.tune-r1c-profile.json')) | ConvertFrom-Json)
     $markerText = [IO.File]::ReadAllText((Join-Path $slave '.tune-r1c-profile.json'))
     Check 'apply_marker_env_link_no_secret' ($marker1.schema -eq 'hermes-laptop-slave-profile/2' -and $marker1.env_link.copied -eq $false -and
         (@('symlink', 'hardlink') -contains [string]$marker1.env_link.mode) -and $marker1.env_link.target -match 'profiles\\HARD\\\.env$' -and
+        $marker1.env_link.key_rotation_relink_required -eq ($marker1.env_link.mode -eq 'hardlink') -and
         -not ($markerText.Contains($sentKey) -or $markerText.Contains($sentKey2) -or $markerText.Contains($sentAuth))) $markerText
     $sha1 = (Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash
 
@@ -235,6 +262,7 @@ print("DRYCHECK base_url=" + str(r.get("base_url")))
     $r = RunSetup @('-Apply', '-AllowRunning')
     Check 'second_apply_rc0' ($r.code -eq 0 -and $r.out -match 'SLAVE-EXISTS') ("rc=" + $r.code + " " + $r.out)
     Check 'second_apply_env_link_ok' ($r.out -match 'env_link_ok=True' -and $r.out -match 'env_copy_absent=True' -and $r.out -match 'auth_json_absent=True') $r.out
+    Check 'second_apply_hardlink_warns_relink' ($r.out -match 'WARNING env_link=hardlink' -and $r.out -match 'key rotation must re-link') $r.out
     Check 'second_apply_no_change' ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $sha1 -and
         @(Get-ChildItem -LiteralPath (Join-Path $hh 'backups') -Directory).Count -eq 1 -and
         (Test-LinkToSource $dstEnv (Join-Path $hard '.env'))) ''
@@ -264,6 +292,7 @@ print("DRYCHECK base_url=" + str(r.get("base_url")))
     Start-Sleep -Milliseconds 1100
     $r = RunSetup @('-Apply', '-AllowRunning', '-EnvLinkMode', 'Hardlink')
     Check 'hardlink_mode_apply' ($r.code -eq 0 -and $r.out -match 'env_link=hardlink' -and $r.out -match 'env_link_ok=True' -and
+        $r.out -match 'key rotation must re-link' -and
         (Test-LinkToSource $dstEnv (Join-Path $hard '.env'))) ("rc=" + $r.code + " " + $r.out)
     $stampH = ''
     if ($r.out -match 'STAMP=([0-9-]+)') { $stampH = $Matches[1] }
@@ -272,13 +301,33 @@ print("DRYCHECK base_url=" + str(r.get("base_url")))
         ((Get-FileHash -LiteralPath (Join-Path $hard '.env') -Algorithm SHA256).Hash -eq $hardEnvSha0) -and
         ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $sha0) -and -not (Test-Path -LiteralPath $slave)) ("rc=" + $r.code + " " + $r.out)
 
+    # 5b. default Auto mode: symlink when this host can create one (elevated/Developer Mode), otherwise refuses cleanly
+    # and never silently falls back to a hardlink; refusal names the explicit -EnvLinkMode Hardlink fallback.
+    Start-Sleep -Milliseconds 1100
+    $r = RunSetup @('-Apply', '-AllowRunning')
+    if ($symCapable) {
+        Check 'auto_default_uses_symlink' ($r.code -eq 0 -and $r.out -match 'env_link=symlink' -and $r.out -match 'env_link_ok=True' -and
+            (Test-Reparse $dstEnv) -and (Test-LinkToSource $dstEnv (Join-Path $hard '.env'))) ("rc=" + $r.code + " " + $r.out)
+        $stampA = ''
+        if ($r.out -match 'STAMP=([0-9-]+)') { $stampA = $Matches[1] }
+        $r = RunSetup @('-Rollback', '-RollbackStamp', $stampA)
+        Check 'auto_symlink_rollback_ok' ($r.code -eq 0 -and $r.out -match 'ROLLBACK-OK' -and -not (Test-Path -LiteralPath $slave) -and
+            ((Get-FileHash -LiteralPath (Join-Path $hard '.env') -Algorithm SHA256).Hash -eq $hardEnvSha0) -and
+            ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $sha0)) ("rc=" + $r.code + " " + $r.out)
+    } else {
+        Check 'auto_default_symlink_refused_no_silent_hardlink' ($r.code -eq 2 -and $r.out -match 'SLAVE-REFUSED' -and $r.out -match 'env link failed' -and
+            $r.out -match 'pass -EnvLinkMode Hardlink explicitly' -and $r.out -match 'key rotation must re-link' -and
+            -not (Test-Path -LiteralPath $slave) -and ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $sha0)) ("rc=" + $r.code + " " + $r.out)
+    }
+
     # 6. forced Symlink mode: succeeds if the session has the privilege, otherwise refuses cleanly with no profile/worker change
     Start-Sleep -Milliseconds 1100
     $r = RunSetup @('-Apply', '-AllowRunning', '-EnvLinkMode', 'Symlink')
     $symOk = ($r.code -eq 0 -and $r.out -match 'env_link=symlink' -and $r.out -match 'env_link_ok=True' -and (Test-LinkToSource $dstEnv (Join-Path $hard '.env')))
-    $symRefused = ($r.code -eq 2 -and $r.out -match 'SLAVE-REFUSED' -and $r.out -match 'env link failed' -and -not (Test-Path -LiteralPath $slave) -and
-        ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $sha0))
+    $symRefused = ($r.code -eq 2 -and $r.out -match 'SLAVE-REFUSED' -and $r.out -match 'env link failed' -and $r.out -match 'Hardlink' -and
+        -not (Test-Path -LiteralPath $slave) -and ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $sha0))
     Check 'symlink_mode_link_or_clean_refusal' ($symOk -or $symRefused) ("rc=" + $r.code + " " + $r.out)
+    Check 'symlink_mode_matches_host_capability' ($(if ($symCapable) { $symOk } else { $symRefused })) ("symCapable=" + $symCapable + " rc=" + $r.code + " " + $r.out)
     if ($symOk) {
         $stampS = ''
         if ($r.out -match 'STAMP=([0-9-]+)') { $stampS = $Matches[1] }
@@ -323,7 +372,7 @@ print("DRYCHECK base_url=" + str(r.get("base_url")))
     WriteText (Join-Path $hard '.env') $hardEnvText
     Remove-Item -LiteralPath $slave -Recurse -Force -ErrorAction SilentlyContinue
     WriteText $wj $wjJson
-    $r = RunSetup @('-Apply', '-AllowRunning')
+    $r = RunSetup @('-Apply', '-AllowRunning', '-EnvLinkMode', 'Hardlink')
     Check 'r3_reapply_rc0' ($r.code -eq 0 -and $r.out -match 'APPLIED profile=') ("rc=" + $r.code + " " + $r.out)
     $shaR3 = (Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash
     $bkR3 = @(Get-ChildItem -LiteralPath (Join-Path $hh 'backups') -Directory).Count
@@ -360,7 +409,7 @@ print("DRYCHECK base_url=" + str(r.get("base_url")))
     WriteText (Join-Path $hard '.env') $hardEnvText
     Remove-Item -LiteralPath $slave -Recurse -Force
     WriteText $wj $wjJson
-    $r = RunSetup @('-Apply', '-AllowRunning')
+    $r = RunSetup @('-Apply', '-AllowRunning', '-EnvLinkMode', 'Hardlink')
     Check 'r3_rebuild_profile_rc0' ($r.code -eq 0 -and $r.out -match 'APPLIED profile=') ("rc=" + $r.code + " " + $r.out)
     $shaR3b = (Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash
     $hardEnvHold = Join-Path $root 'hard-env-hold.txt'
