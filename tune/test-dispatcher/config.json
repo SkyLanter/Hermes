@@ -36,6 +36,8 @@
                    "min_loops":  5
                },
     "max_attempts":  2,
+    "max_builds":  2,
+    "max_builds_per_game":  1,
     "heartbeat_s":  60,
     "stall_flag_min":  45,
     "stall_kill_min":  90

@@ -45,6 +45,7 @@ DEFAULT_CFG = {
     "hard_keywords": ["game", "phaser", "code", "coding", "build", "playwright", "fix", "bug", "deploy", "app",
                       "script", "refactor", "test", "website", "heavy"],
     "max_retries": 2, "max_attempts": 2, "stall_flag_min": 45, "stall_kill_min": 90, "heartbeat_s": 60, "offline_requeue_s": 90, "job_timeout_min": 240,
+    "max_builds": 2, "max_builds_per_game": 1,
     "slack": {"enabled": False, "target": "", "progress_min": 10, "status_min": 30},
     "review": {"enabled": True, "mode": "hermes-self", "pass_score": 9, "min_loops": 5, "max_loops": 2},
 }
@@ -60,7 +61,7 @@ def log(m):
 
 def lj(p, d):
     try:
-        return json.loads(Path(p).read_text(encoding="utf-8"))
+        return json.loads(Path(p).read_text(encoding="utf-8-sig"))
     except Exception:
         return d
 
@@ -128,17 +129,116 @@ def push_brief(name, dev, key, src):
     return rc == 0
 
 
-def pull_results(name, dev, key, dest):
-    dest.mkdir(parents=True, exist_ok=True)
-    files = ["output.txt", "result.md", "usage.json", "err.log"]
+DELIVER_DIRS = ["build", "upload", "qa"]
+DELIVER_FILES = ["progress.md", "done.json", "output.txt", "result.md", "usage.json", "err.log"]
+DELIVER_SKIP = ("node_modules", ".git")
+DELIVERY_CAP_MB = 400
+
+
+def _copy_tree_capped(src, dst, budget):
+    """Copy a folder tree (skips node_modules/.git) using at most budget bytes.
+    Returns (copied_bytes, copied_files, skipped_bytes, skipped_files)."""
+    src = Path(src); dst = Path(dst)
+    copied = cfiles = skipped = sfiles = 0
+    for root, dirs, files in os.walk(src):
+        dirs[:] = sorted(x for x in dirs if x not in DELIVER_SKIP)
+        rel = os.path.relpath(root, src)
+        tdir = dst if rel == "." else dst / rel
+        Path(tdir).mkdir(parents=True, exist_ok=True)
+        for f in sorted(files):
+            sp = Path(root) / f
+            try:
+                sz = sp.stat().st_size
+            except OSError:
+                continue
+            if copied + sz > budget:
+                skipped += sz; sfiles += 1
+                continue
+            try:
+                shutil.copy2(sp, Path(tdir) / f)
+            except OSError as e:
+                log(f"DELIVERY-COPY-ERR {sp}: {e!r}")
+                continue
+            copied += sz; cfiles += 1
+    return copied, cfiles, skipped, sfiles
+
+
+def _remote_size(dev, rpath):
+    """Bytes under a remote folder (skipping node_modules/.git), or None when unknown."""
+    ps = ("$s=(Get-ChildItem -LiteralPath '" + rpath + "' -Recurse -File -ErrorAction SilentlyContinue | "
+          "Where-Object { $_.FullName -notmatch '\\\\(node_modules|\\.git)\\\\' } | "
+          "Measure-Object -Property Length -Sum).Sum; if ($null -eq $s) { $s = 0 }; [string][int64]$s")
+    rc, out, err = run(SSH + [dev.get("ssh", ""), ps], 90)
+    if rc != 0:
+        return None
+    for ln in reversed(out.strip().splitlines()):
+        ln = ln.strip()
+        if ln.isdigit():
+            return int(ln)
+    return None
+
+
+def pull_results(name, dev, key, dest, cap_mb=None):
+    """Contract 'Delivery': copy build/, upload/, qa/, progress.md, done.json + output.txt, result.md, usage.json,
+    err.log from the jobs-local attempt folder to the shared job folder (work/ fallback for attempted builds)."""
+    dest = Path(dest); dest.mkdir(parents=True, exist_ok=True)
+    cap = int((DELIVERY_CAP_MB if cap_mb is None else cap_mb) * 1024 * 1024)
+    base = JOBS_LOCAL / key
     if dev.get("local"):
-        for f in files:
-            s = Path(r"C:\AI\shared\jobs-tune\jobs-local") / key / f
-            if s.exists():
-                shutil.copyfile(s, dest / f)
+        budget = cap
+        for dname in DELIVER_DIRS:
+            src = base / dname; fb = False
+            if not src.exists() and (base / "work" / dname).exists():
+                src = base / "work" / dname; fb = True
+            if not src.is_dir():
+                continue
+            c, cf, sk, skf = _copy_tree_capped(src, dest / dname, budget)
+            budget = max(0, budget - c)
+            log(f"DELIVERY {key}: {dname}\\ <- {'work\\' if fb else ''}{cf} files {c / 1048576:.2f} MB"
+                + (f"; CAP SKIPPED {skf} files {sk / 1048576:.2f} MB" if skf else ""))
+        for f in DELIVER_FILES:
+            src = base / f; fb = False
+            if not src.exists() and (base / "work" / f).exists():
+                src = base / "work" / f; fb = True
+            if not src.is_file():
+                continue
+            try:
+                sz = src.stat().st_size
+            except OSError:
+                continue
+            if sz > budget:
+                log(f"DELIVERY CAP {key}: skipped {f} ({sz / 1048576:.2f} MB) - {cap / 1048576:.0f} MB job cap reached")
+                continue
+            try:
+                shutil.copyfile(src, dest / f)
+                budget = max(0, budget - sz)
+            except OSError as e:
+                log(f"DELIVERY-COPY-ERR {key}/{f}: {e!r}")
         return
-    for f in files:
-        run(["scp", "-q", "-o", "BatchMode=yes", f"{dev['ssh']}:C:/AI/shared/jobs-tune/jobs-local/{key}/{f}", str(dest / f)], 60)
+    sshhost = dev.get("ssh", "")
+    rbase = f"C:/AI/shared/jobs-tune/jobs-local/{key}"
+    budget = cap
+    for dname in DELIVER_DIRS:
+        rdir = f"{rbase}/{dname}"; fb = False
+        sz = _remote_size(dev, rdir)
+        if not sz and _remote_size(dev, f"{rbase}/work/{dname}"):
+            rdir = f"{rbase}/work/{dname}"; fb = True; sz = _remote_size(dev, rdir)
+        if not sz:
+            continue
+        if sz > budget:
+            log(f"DELIVERY CAP {key}: skipped {dname}/ ({sz / 1048576:.2f} MB) - {cap / 1048576:.0f} MB job cap reached")
+            continue
+        rc, _, err = run(["scp", "-q", "-r", "-o", "BatchMode=yes", f"{sshhost}:{rdir}", str(dest / dname)], 900)
+        if rc == 0:
+            budget = max(0, budget - sz)
+            log(f"DELIVERY {key}: {dname}\\ <- {'work\\' if fb else ''}remote {sz / 1048576:.2f} MB")
+        else:
+            log(f"DELIVERY-FAIL {key} {dname}/: {err.strip()[:200]}")
+    for f in DELIVER_FILES:
+        for rdir in (rbase, f"{rbase}/work"):
+            rc, _, err = run(["scp", "-q", "-o", "BatchMode=yes", f"{sshhost}:{rdir}/{f}", str(dest / f)], 120)
+            if rc == 0:
+                break
 
 
 def slack(c, text, job=None):
@@ -251,12 +351,32 @@ def write_drop_marker(slug, state="dropped", reason="", job_id=""):
     return clean
 
 
-def parse_brief(text, c):
+def parse_headers(text):
+    """Header lines at the top of a brief: difficulty, review, notify, title, stage, kind, game."""
     meta = {}
-    for line in text.splitlines()[:12]:
-        m = re.match(r"^\s*(difficulty|review|notify|title|stage)\s*:\s*(.+?)\s*$", line, re.I)
+    for line in (text or "").lstrip("\ufeff").splitlines()[:12]:
+        m = re.match(r"^\s*(difficulty|review|notify|title|stage|kind|game)\s*:\s*(.+?)\s*$", line, re.I)
         if m:
             meta[m.group(1).lower()] = m.group(2).strip()
+    return meta
+
+
+def make_job(jid, stem, text, c):
+    """Job dict from a brief text (used by intake and tests): headers kind/game feed the build-limit rule."""
+    meta = parse_headers(text)
+    diff, review, notify, title = parse_brief(text, c)
+    kind = (meta.get("kind") or "").strip().lower()
+    game_hdr = (meta.get("game") or "").strip()
+    game_slug = "-".join(slug_tokens(game_hdr)) if game_hdr else derive_game_slug(title or stem, jid)
+    is_build = kind in GAME_KINDS or (diff == "hard" and bool(game_hdr))
+    return {"id": jid, "title": title or stem, "difficulty": diff, "review": review, "notify": notify,
+            "state": "queued", "attempt": 0, "counted_attempts": 0, "retries": 0, "review_loops": 0, "stage": _stage_of(text),
+            "queued_at": time.time(), "game": game_slug, "kind": kind, "game_header": game_hdr, "is_build": is_build,
+            "history": [], "attempts": []}
+
+
+def parse_brief(text, c):
+    meta = parse_headers(text)
     diff = meta.get("difficulty", "").lower()
     if diff not in ("hard", "easy"):
         low = text.lower()
@@ -264,6 +384,350 @@ def parse_brief(text, c):
     review = meta.get("review", "yes" if diff == "hard" else "no").lower() in ("yes", "true", "1", "opus")
     notify = meta.get("notify", "yes").lower() not in ("no", "false", "0")
     return diff, review, notify, meta.get("title")
+
+
+# ---- score / loop parser (result.md + done.json) ----------------------------------------------------------
+GAME_KINDS = ("game-build", "game-polish", "game-packaging")
+DONE_KINDS = ("game-design", "game-build", "game-polish", "game-packaging", "writing", "research", "coding", "review")
+
+
+def _valid_score(v):
+    try:
+        f = float(v)
+    except Exception:
+        return None
+    return f if 0.0 <= f <= 10.0 else None
+
+
+def _last_valid(pattern, text):
+    for m in reversed(list(re.finditer(pattern, text))):
+        v = _valid_score(m.group(1))
+        if v is not None:
+            return v
+    return None
+
+
+def parse_loop_tables(text):
+    """Markdown tables with a Loop column and a Score column -> [{rows, last_score, header}]."""
+    out = []
+    lines = (text or "").splitlines()
+    i = 0
+    while i < len(lines):
+        if not lines[i].strip().startswith("|"):
+            i += 1
+            continue
+        j = i
+        while j < len(lines) and lines[j].strip().startswith("|"):
+            j += 1
+        block = lines[i:j]
+        i = j
+        if len(block) < 3:
+            continue
+        cells = lambda ln: [c.strip() for c in ln.strip().strip("|").split("|")]
+        hdr = [c.lower() for c in cells(block[0])]
+        loop_idx = score_idx = None
+        for k, h in enumerate(hdr):
+            if loop_idx is None and re.search(r"\bloop\b", h):
+                loop_idx = k
+            if score_idx is None and re.search(r"\bscore\b", h):
+                score_idx = k
+        if loop_idx is None or score_idx is None:
+            continue
+        rows, last_score = 0, None
+        for rl in block[2:]:
+            c = cells(rl)
+            if len(c) <= max(loop_idx, score_idx):
+                continue
+            lv = re.sub(r"[*`]", "", c[loop_idx]).strip()
+            if not re.match(r"^(?:#|l)?\s*\d+$", lv, re.I):
+                continue
+            rows += 1
+            m = re.search(r"(\d+(?:\.\d+)?)", re.sub(r"[*`]", "", c[score_idx]))
+            if m:
+                v = _valid_score(m.group(1))
+                if v is not None:
+                    last_score = v
+        if rows:
+            out.append({"rows": rows, "last_score": last_score, "header": block[0]})
+    return out
+
+
+SCORE_PATTERNS = [
+    ("self_score_line", r"(?im)^[\s>*#-]*(?:final\s+)?self[-_ ]?score\s*[:=]\s*(\d+(?:\.\d+)?)\s*/\s*10"),
+    ("self_score_line", r"(?im)^[\s>*#-]*(?:final\s+)?self[-_ ]?score\s*[:=]\s*(\d+(?:\.\d+)?)\s*$"),
+    ("self_score_inline", r"(?i)\b(?:final\s+)?self[-_ ]?score\s*[:=]\s*(\d+(?:\.\d+)?)\s*/\s*10"),
+    ("honest_status", r"(?i)honest\s+status\s*[:=]?\s*(\d+(?:\.\d+)?)\s*/\s*10"),
+    ("x_of_10_self_score", r"(?i)(\d+(?:\.\d+)?)\s*/\s*10\s*self[-_ ]?score"),
+]
+TAIL_SCORE_PATTERNS = [
+    r"(?im)^[\s>*#-]*(?:final\s+)?score\s*[:=]\s*(\d+(?:\.\d+)?)\s*/\s*10",
+    r"(?i)\bscore\s*[:=]\s*(\d+(?:\.\d+)?)\s*/\s*10",
+]
+
+
+def parse_result_md(text):
+    """Score and loop count from a result.md. Handles 'Self-score: X/10', 'Final self-score', 'Honest status: X/10',
+    'Score: X/10' near the end, 'X/10 self-score', bold/markdown variants, loop tables and loop-count wordings."""
+    raw = text or ""
+    flat = re.sub(r"[*`]+", "", raw)
+    score, score_src = None, None
+    for name, pat in SCORE_PATTERNS:
+        v = _last_valid(pat, flat)
+        if v is not None:
+            score, score_src = v, name
+            break
+    if score is None:
+        tail = "\n".join([l for l in flat.splitlines() if l.strip()][-40:])
+        for pat in TAIL_SCORE_PATTERNS:
+            v = _last_valid(pat, tail)
+            if v is not None:
+                score, score_src = v, "score_tail"
+                break
+    tables = parse_loop_tables(raw)
+    if score is None:
+        lt = [t for t in tables if t["last_score"] is not None]
+        if lt:
+            score, score_src = lt[-1]["last_score"], "loop_table_last_score"
+    loops, loops_src = None, None
+    ms = re.findall(r"(?i)completed\s+(\d+)\s+loops?\b", flat)
+    if ms:
+        loops, loops_src = int(ms[-1]), "completed_loops"
+    if loops is None and tables:
+        best = max(tables, key=lambda t: t["rows"])
+        loops, loops_src = int(best["rows"]), "loop_table_rows"
+    if loops is None:
+        cands = [int(x) for x in re.findall(r"(?i)\b(\d+)\s+(?:logged\s+|done\s+|total\s+)?(?:self[-_ ]?review\s+)?loops?\b", flat)
+                 if 1 <= int(x) <= 99]
+        if cands:
+            loops, loops_src = max(cands), "n_loops"
+    if loops is None:
+        heads = [int(x) for x in re.findall(r"(?im)^\s*#{1,6}\s+.*?\bloop\s+(\d+)\b", flat) if 1 <= int(x) <= 99]
+        if heads:
+            loops, loops_src = max(heads), "loop_headings"
+    return {"score": score, "loops": loops, "score_source": score_src, "loops_source": loops_src}
+
+
+def read_self_report(d):
+    """Prefer done.json self_score/loops; else parse result.md. Returns {score, loops, score_source, loops_source, note}."""
+    d = Path(d)
+    score = loops = None
+    score_src = loops_src = None
+    done = {}
+    try:
+        p = d / "done.json"
+        if p.is_file():
+            v = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(v, dict):
+                done = v
+    except Exception:
+        done = {}
+    ds = _gate_num(done.get("self_score"))
+    dl = _gate_num(done.get("loops"))
+    if ds is not None:
+        score, score_src = ds, "done.json"
+    if dl is not None:
+        loops, loops_src = int(dl), "done.json"
+    txt = ""
+    try:
+        p = d / "result.md"
+        if p.is_file():
+            txt = p.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        txt = ""
+    parsed = parse_result_md(txt) if txt else {"score": None, "loops": None, "score_source": None, "loops_source": None}
+    if score is None and parsed.get("score") is not None:
+        score, score_src = parsed["score"], "result.md:" + str(parsed.get("score_source"))
+    if loops is None and parsed.get("loops") is not None:
+        loops, loops_src = parsed["loops"], "result.md:" + str(parsed.get("loops_source"))
+    note = "" if score is not None else "no self-score found in done.json or result.md"
+    return {"score": score, "loops": loops, "score_source": score_src, "loops_source": loops_src, "note": note}
+
+
+# ---- done.json gate (contract section 'Gate') -------------------------------------------------------------
+def _gate_num(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return float(v)
+
+
+def _gate_path_ok(rel):
+    """Relative path inside the job folder only."""
+    if not isinstance(rel, str) or not rel.strip():
+        return False
+    r = rel.replace("\\", "/").strip()
+    if r.startswith("/") or re.match(r"^[A-Za-z]:", r):
+        return False
+    return ".." not in r.split("/")
+
+
+def _gate_exists(d, rel):
+    return _gate_path_ok(rel) and (Path(d) / str(rel).replace("\\", "/")).exists()
+
+
+def gate_check(d, review_cfg=None):
+    """Contract 'Gate' (pure read). Returns {pass, missing[], self_score, self_loops, score_source, kind, ...}."""
+    d = Path(d)
+    rc = review_cfg or {}
+    pass_score = float(rc.get("pass_score", 9))
+    min_loops = int(rc.get("min_loops", 5))
+    missing = []
+    info = {"pass": False, "missing": missing, "self_score": None, "self_loops": None, "score_source": None,
+            "kind": None, "done_json": False, "result_md_score": None}
+    rp = d / "result.md"
+    res_txt = ""
+    if rp.is_file():
+        try:
+            res_txt = rp.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            res_txt = ""
+    parsed = parse_result_md(res_txt) if res_txt else {"score": None, "loops": None, "score_source": None, "loops_source": None}
+    info["result_md_score"] = parsed.get("score")
+    if parsed.get("score") is not None:
+        info["self_score"] = parsed["score"]
+        info["self_loops"] = parsed.get("loops")
+        info["score_source"] = "result.md:" + str(parsed.get("score_source"))
+    dj = d / "done.json"
+    if not dj.is_file():
+        missing.append("done.json missing")
+        return info
+    info["done_json"] = True
+    try:
+        done = json.loads(dj.read_text(encoding="utf-8", errors="replace"))
+    except Exception as e:
+        missing.append(f"done.json invalid JSON: {e}")
+        return info
+    if not isinstance(done, dict):
+        missing.append("done.json is not a JSON object")
+        return info
+    ds = _gate_num(done.get("self_score"))
+    dl = _gate_num(done.get("loops"))
+    if ds is not None:
+        info["self_score"] = ds
+        info["score_source"] = "done.json"
+    if dl is not None:
+        info["self_loops"] = int(dl)
+    if done.get("schema") != "hermes-done/1":
+        missing.append(f"done.json schema {done.get('schema')!r} != 'hermes-done/1'")
+    if done.get("status") != "complete":
+        missing.append(f"done.json status {done.get('status')!r} != 'complete'")
+    kind = done.get("kind")
+    info["kind"] = kind
+    if kind not in DONE_KINDS:
+        missing.append(f"done.json kind {kind!r} is not a valid kind")
+    if ds is None:
+        missing.append("done.json self_score missing")
+    elif ds < pass_score:
+        missing.append(f"self_score {ds:g} < {pass_score:g}")
+    if dl is None:
+        missing.append("done.json loops missing")
+    elif int(dl) < min_loops:
+        missing.append(f"loops {int(dl)} < {min_loops}")
+    if done.get("ledger_ok") is not True:
+        missing.append("ledger_ok is not true")
+    if done.get("processes_stopped") is not True:
+        missing.append("processes_stopped is not true")
+    # 4. result.md exists and its self-score equals done.json self_score
+    if not rp.is_file():
+        missing.append("result.md missing")
+    elif parsed.get("score") is None:
+        missing.append("result.md self-score not found")
+    elif ds is not None and abs(float(parsed["score"]) - ds) > 1e-9:
+        missing.append(f"result.md self-score {parsed['score']:g} != done.json self_score {ds:g}")
+    # 5. game kinds
+    if kind in GAME_KINDS:
+        bd = done.get("build_dir")
+        if not _gate_path_ok(bd):
+            missing.append(f"build_dir missing or invalid ({bd!r})")
+        elif not (d / str(bd).replace("\\", "/")).is_dir():
+            missing.append(f"build_dir '{bd}' missing")
+        elif not (d / str(bd).replace("\\", "/") / "index.html").is_file():
+            missing.append(f"build_dir '{bd}' has no index.html")
+        qa = done.get("qa")
+        if not isinstance(qa, dict):
+            missing.append("qa block missing")
+            qa = {}
+        sr = qa.get("selfreview_json")
+        if not _gate_path_ok(sr):
+            missing.append(f"qa.selfreview_json missing or invalid ({sr!r})")
+        elif not (d / str(sr).replace("\\", "/")).is_file():
+            missing.append(f"qa.selfreview_json '{sr}' missing")
+        vp = _gate_num(qa.get("viewports_passed"))
+        if vp is None:
+            missing.append("qa.viewports_passed missing")
+        elif vp < 5:
+            missing.append(f"qa viewports_passed {vp:g} < 5")
+        ce = _gate_num(qa.get("console_errors"))
+        if ce is None:
+            missing.append("qa.console_errors missing")
+        elif ce != 0:
+            missing.append(f"qa console_errors {ce:g} != 0")
+        if qa.get("ad_break_ok") is not True:
+            missing.append("qa.ad_break_ok is not true")
+        if qa.get("ad_fail_ok") is not True:
+            missing.append("qa.ad_fail_ok is not true")
+        vc = _gate_num(qa.get("vision_checked"))
+        if vc is None:
+            missing.append("qa.vision_checked missing")
+        elif vc < 5:
+            missing.append(f"qa vision_checked {vc:g} < 5")
+        vf = _gate_num(qa.get("vision_fail"))
+        if vf is None:
+            missing.append("qa.vision_fail missing")
+        elif vf != 0:
+            missing.append(f"qa vision_fail {vf:g} != 0")
+        if kind in ("game-build", "game-packaging"):
+            uz = done.get("upload_zip")
+            if not _gate_path_ok(uz):
+                missing.append(f"upload_zip missing or invalid ({uz!r})")
+            elif not (d / str(uz).replace("\\", "/")).is_file():
+                missing.append(f"upload_zip '{uz}' missing")
+    # 6. game-design
+    elif kind == "game-design":
+        files = done.get("files")
+        if not isinstance(files, list) or not files:
+            missing.append("game-design files list missing in done.json")
+        elif not any(_gate_exists(d, f) for f in files):
+            missing.append("game-design design doc missing (none of the files listed in done.json exists)")
+    info["pass"] = not missing
+    return info
+
+
+def gate_job(d, review_cfg=None, job_id=None):
+    """Run gate_check and write gate.json into the job folder. Returns the gate result dict."""
+    d = Path(d)
+    res = gate_check(d, review_cfg)
+    res = dict(res)
+    res["job_id"] = job_id or d.name
+    res["at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        sj(d / "gate.json", res)
+    except Exception as e:
+        log(f"GATE-WRITE-ERR {d.name}: {e!r}")
+    return res
+
+
+# ---- build limits (audit F2-5): at most max_builds running, max_builds_per_game per game slug --------------
+def is_build_job(j):
+    """A build job = brief kind header is game-build/game-polish/game-packaging, OR difficulty hard with a game: header.
+    Tuning/coding jobs (even difficulty hard) are not builds unless they carry one of those."""
+    if "is_build" in j:
+        return bool(j.get("is_build"))
+    kind = str(j.get("kind") or "").strip().lower()
+    if kind in GAME_KINDS:
+        return True
+    return j.get("difficulty") == "hard" and bool(j.get("game_header"))
+
+
+def build_cap_ok(j, running_jobs, max_builds, max_builds_per_game):
+    builds = [x for x in running_jobs if x is not j and is_build_job(x)]
+    if len(builds) >= int(max_builds):
+        return False, f"max_builds ({int(max_builds)}) running"
+    slug = j.get("game") or ""
+    if slug:
+        same = [x for x in builds if (x.get("game") or "") == slug]
+        if len(same) >= int(max_builds_per_game):
+            return False, f"game {slug} already has {len(same)} build running (max {int(max_builds_per_game)})"
+    return True, "ok"
 
 
 def parse_stall_sec(text):
@@ -549,6 +1013,7 @@ class D:
             text = ensure_proto_header(text, f.stem)
             (d / "brief.md").write_text(text, encoding="utf-8")
             f.unlink()
+            meta = parse_headers(text)
             diff, review, notify, title = parse_brief(text, c)
             if "proto" in (jid + " " + str(title or f.stem)).lower():
                 btxt = (d / "brief.md").read_text(encoding="utf-8", errors="replace")
@@ -560,9 +1025,9 @@ class D:
                 stage = "prototype" if "proto" in (jid + " " + str(title or f.stem)).lower() else _stage_of(text)
             else:
                 stage = _stage_of(text)
-            j = {"id": jid, "title": title or f.stem, "difficulty": diff, "review": review, "notify": notify,
-                 "state": "queued", "attempt": 0, "counted_attempts": 0, "retries": 0, "review_loops": 0, "stage": stage, "queued_at": time.time(),
-                 "game": derive_game_slug(title or f.stem, jid), "history": [], "attempts": []}
+            j = make_job(jid, f.stem, text, c)
+            if stage and not j.get("stage"):
+                j["stage"] = stage
             stall_sec = parse_stall_sec(text)
             if stall_sec:
                 j["stall_sec"] = stall_sec  # test hook only; production jobs use config stall_min (20 min)
@@ -890,48 +1355,23 @@ class D:
                       f"[device-router] REVIEW FAIL {j['title']}: {score}/10 after {j['review_loops']} fix loops - parked, needs Retard")
 
     def self_review(self, d):
-        """Hermes self-review (Boss Dec 16 2026: Hermes reviews its own work on DeepSeek 1214; no Opus).
-        Reads the self-score Hermes writes in result.md (or status.json 'self_score'). Returns (score, loops, note)."""
-        score, loops, note = None, None, ""
-        try:
-            sj_ = d / "status.json"
-            if sj_.exists():
-                data = json.loads(sj_.read_text(encoding="utf-8", errors="replace"))
-                v = data.get("self_score")
-                if isinstance(v, (int, float)):
-                    score = float(v)
-                lv = data.get("self_loops", data.get("loops"))
-                if isinstance(lv, (int, float)):
-                    loops = int(lv)
-        except Exception:
-            pass
-        txt = ""
-        try:
-            txt = (d / "result.md").read_text(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
-        if txt:
-            pats = [
-                r"(?im)^\s*(?:final\s+)?self[- _]?score\s*[:=]\s*\**\s*(\d+(?:\.\d+)?)\s*/\s*10",
-                r"(?i)self[- _]?score\s*(?:of|is|:|=)?\s*\**\s*(\d+(?:\.\d+)?)\s*/\s*10",
-                r"(?i)\**\s*(\d+(?:\.\d+)?)\s*/\s*10\**\s*self[- _]?score",
-            ]
-            if score is None:
-                for pat in pats:
-                    ms = re.findall(pat, txt)
-                    if ms:
-                        score = float(ms[-1])
-                        break
-            if loops is None:
-                lm = re.findall(r"(?i)(\d+)\s+(?:logged\s+)?(?:self[- _]?review\s+)?loops", txt)
-                if lm:
-                    loops = max(int(x) for x in lm)
-        if score is None:
-            note = "no self-score found in result.md or status.json"
-        return score, loops, note
+        """Score/loops for status.json: prefers done.json self_score/loops, else parses result.md.
+        Kept for backwards compatibility; the gate (gate_check/gate_job) is what decides review pass."""
+        rep = read_self_report(d)
+        return rep["score"], rep["loops"], rep["note"]
+
+    def record_gate(self, j, res):
+        """Copy the gate result into status.json fields so status.json and result.md always agree."""
+        j["self_score"] = res.get("self_score")
+        j["self_loops"] = res.get("self_loops")
+        j["gate_pass"] = bool(res.get("pass"))
+        j["gate_missing"] = list(res.get("missing") or [])
+        j["score_source"] = res.get("score_source")
+        j.pop("review_note", None)
 
     def review(self, c):
-        """Self-review gate: no Opus / Claude / box reviewer is called. Pass needs self-score >= pass_score (9)."""
+        """Self-review gate: contract section 'Gate'. Pass (-> ready-for-qa) only when gate_check finds no missing item.
+        Fail -> missing list appended to brief.md (fix loop, up to review.max_loops), then parked."""
         rc_cfg = c.get("review") or {}
         if not rc_cfg.get("enabled"):
             return
@@ -940,41 +1380,82 @@ class D:
         max_loops = int(rc_cfg.get("max_loops", 2))
         for j in [x for x in self.jobs.values() if x["state"] == "needs-review"]:
             d = SHARED / j["id"]
-            score, loops, note = self.self_review(d)
-            if score is None:
-                msg = "waiting for Hermes self-score in result.md (Opus review removed)"
-                if j.get("review_note") != msg:
-                    j["review_note"] = msg
-                    log(f"SELF-REVIEW {j['id']}: {note}; left in needs-review")
-                    self.jstatus(j)
+            try:
+                res = gate_job(d, rc_cfg, job_id=j["id"])
+            except Exception as e:
+                log(f"GATE-ERR {j['id']}: {e!r}")
                 continue
-            loops_ok = loops is None or loops >= min_loops
-            (d / "review.md").write_text(
-                f"Reviewer: hermes-self (DeepSeek self-score)\n\nSelf-score: {score:g}/10\nLoops: {loops if loops is not None else 'not stated'}\n"
-                f"Pass rule: self-score >= {pass_score:g} and at least {min_loops} loops.\n", encoding="utf-8")
-            j["history"].append({"t": time.time(), "event": "review", "reviewer": "hermes-self", "score": score, "loops": loops})
-            j["review_score"] = score
-            j.pop("review_note", None)
-            if score >= pass_score and loops_ok:
+            self.record_gate(j, res)
+            missing = list(res.get("missing") or [])
+            if res.get("pass"):
+                score = res.get("self_score"); loops = res.get("self_loops")
+                try:
+                    (d / "review.md").write_text(
+                        f"Reviewer: hermes-self (DeepSeek self-score; done.json gate)\n\nGate: PASS\n"
+                        f"Self-score: {score:g}/10\nLoops: {loops}\n"
+                        f"Score source: {res.get('score_source')}\n"
+                        f"Pass rule: done.json hermes-done/1, self_score >= {pass_score:g}, loops >= {min_loops}, ledger_ok, "
+                        f"processes_stopped, result.md agrees, game files/qa present.\n", encoding="utf-8")
+                except Exception as e:
+                    log(f"REVIEW-MD-ERR {j['id']}: {e!r}")
+                j["history"].append({"t": time.time(), "event": "review", "reviewer": "hermes-self", "score": score,
+                                     "loops": loops, "gate": "pass"})
+                j["review_score"] = score
                 j["state"] = "ready-for-qa"
-                slack(c, f"[device-router] SELF-REVIEW PASS {j['title']}: Hermes self-score {score:g}/10 - ready for Retard QA", j)
-                log(f"SELF-REVIEW {j['id']}: {score:g}/10 loops={loops} -> ready-for-qa")
+                slack(c, f"[device-router] GATE PASS {j['title']}: self-score {score:g}/10, {loops} loops - ready for Retard QA", j)
+                log(f"GATE PASS {j['id']}: {score:g}/10 loops={loops} ({res.get('score_source')}) -> ready-for-qa")
                 self.jstatus(j)
                 continue
-            why = f"self-score {score:g}/10" + ("" if loops_ok else f", only {loops} loops (<{min_loops})")
+            why = "gate failed: " + "; ".join(missing)
+            j["history"].append({"t": time.time(), "event": "gate-fail", "missing": missing})
+            log(f"GATE FAIL {j['id']}: " + "; ".join(missing))
             if int(j.get("review_loops", 0)) < max_loops:
                 j["review_loops"] = int(j.get("review_loops", 0)) + 1
                 j["review_loop_pending"] = True
                 b = d / "brief.md"
-                b.write_text(b.read_text(encoding="utf-8", errors="replace") + f"\n\n## Self-review loop {j['review_loops']} ({why}; needs >= {pass_score:g}/10 after >= {min_loops} loops). "
-                             "Re-test the real game (Playwright, 5 viewports, ads, console), fix what you find, and rewrite result.md with the new self-score and loop count.\n", encoding="utf-8")
+                try:
+                    with open(b, "a", encoding="utf-8") as f:
+                        f.write(f"\n\n## Gate fix loop {j['review_loops']} ({time.strftime('%Y-%m-%d %H:%M')}): done.json gate FAILED "
+                                f"({len(missing)} missing). Fix every item, then rewrite result.md and done.json:\n\n"
+                                + "".join(f"- [ ] {m}\n" for m in missing))
+                except Exception as e:
+                    log(f"GATE-BRIEF-ERR {j['id']}: {e!r}")
                 j["state"] = "queued"
-                slack(c, f"[device-router] SELF-REVIEW {why} {j['title']} - sent back to Hermes (loop {j['review_loops']})", j)
-                log(f"SELF-REVIEW {j['id']}: {why} -> queued (fix loop {j['review_loops']})")
+                slack(c, f"[device-router] GATE FAIL {j['title']}: {len(missing)} missing item(s) - sent back to Hermes (loop {j['review_loops']}): "
+                         + "; ".join(missing)[:300], j)
+                log(f"GATE {j['id']}: sent back to Hermes with missing list (fix loop {j['review_loops']})")
                 self.jstatus(j)
                 continue
-            self.drop_job(c, j, d, "parked", f"{why} after {j['review_loops']} fix loops",
-                          f"[device-router] SELF-REVIEW FAIL {j['title']}: {why} after {j['review_loops']} fix loops - parked, needs Retard")
+            reason = f"{why} after {j['review_loops']} fix loops"[:400]
+            self.drop_job(c, j, d, "parked", reason,
+                          f"[device-router] GATE FAIL {j['title']}: {len(missing)} missing item(s) after {j['review_loops']} fix loops - parked, needs Retard")
+
+    # ---- scheduling: FIFO, build limits (max_builds, max_builds_per_game) ------------------------------------
+    def schedule(self, c):
+        """Launch queued jobs in FIFO order. Build jobs over the build limit are skipped (continue) so non-build jobs
+        behind them are never blocked; a device with no room stops the FIFO (break). Returns launched jobs."""
+        launched = []
+        max_b = c.get("max_builds"); max_b = 2 if max_b is None else int(max_b)
+        max_g = c.get("max_builds_per_game"); max_g = 1 if max_g is None else int(max_g)
+        running = [x for x in self.jobs.values() if x.get("state") == "running"]
+        queued = sorted([x for x in self.jobs.values() if x.get("state") == "queued"], key=lambda x: x.get("queued_at", 0))
+        for j in queued:
+            bld = is_build_job(j)
+            if bld:
+                ok, why = build_cap_ok(j, running, max_b, max_g)
+                if not ok:
+                    if j.get("build_wait_note") != why:
+                        j["build_wait_note"] = why
+                        log(f"BUILD-WAIT {j['id']}: {why}")
+                    continue
+            name = self.pick(c, j)
+            if not name:
+                break  # FIFO: wait for capacity / fresh RAM reading
+            if self.launch(c, j, name):
+                j.pop("build_wait_note", None)
+                launched.append(j)
+                running.append(j)
+        return launched
 
     # ---- main loop ----------------------------------------------------------------------------------------
     def tick(self):
@@ -999,14 +1480,12 @@ class D:
         active = c.get("enabled", True) and not (BASE / "STOP").exists() and not paused
         if active:
             self.enforce_attempt_cap(c)
-            for j in sorted([x for x in self.jobs.values() if x["state"] == "queued"], key=lambda x: x["queued_at"]):
-                name = self.pick(c, j)
-                if not name:
-                    break  # FIFO: wait for capacity / fresh RAM reading
-                if self.launch(c, j, name):
-                    rep = report(name, c["devices"][name])  # fresh reading right after launch
+            for lj_ in self.schedule(c):
+                nm = lj_.get("device")
+                if nm and nm in c["devices"]:
+                    rep = report(nm, c["devices"][nm])  # fresh reading right after launch
                     if rep:
-                        self.reports[name] = rep
+                        self.reports[nm] = rep
         if not paused:
             try:
                 self.review(c)
