@@ -14,8 +14,10 @@ Slack wording (only for jobs that allow Slack): skill `retard-slack-comm`.
 2. Read the rules card `C:\AI\shared\hermes-tuning\b\config\GAME-RULES.md` (~12 KB, ~3k tokens).
    Game jobs: open the archive `C:\hermes\home\jobs\games\GAME-QUALITY-LESSONS.md` (58 KB,
    append-only) ONLY when a rule needs the full story. Never edit or delete old lines there.
-3. If `progress.md` exists in the job root, read it before anything else. After ANY
-   compression/compaction notice: reread `progress.md` + the rules card BEFORE continuing.
+3. If `progress.md` exists in the job root, read it FIRST: it is the checkpoint — resume from
+   its "next step" instead of re-reading old history, old tool output or re-running commands
+   that already passed. After ANY compression/compaction notice reread `progress.md` + the
+   rules card BEFORE continuing.
 4. Check the job folder layout once (job root, `work\`, existing `build\`, `upload\`, `qa\`).
    Note what already exists so you extend instead of redoing.
 5. Write `progress.md` v1: plan steps, current state, next action.
@@ -42,7 +44,15 @@ loop passes so a crash or timeout loses nothing.
 
 ## 4. Call budget awareness
 
-Each tool call re-sends the whole conversation. A clean job stays well under ~150 calls.
+Each tool call re-sends the whole conversation, so every call costs money.
+- Budget: 150 model calls for easy jobs (writing, research, review, design, packaging) and
+  400 for hard jobs (game-build, game-polish, coding). Your brief or job type may give a
+  lower number; the lower one wins. One assistant turn with tool calls = 1 call.
+- At 80% of the budget (120 easy / 320 hard) stop starting new work and wrap up: refresh
+  `progress.md`, make sure the best passing artifact is in the job root, write `result.md`
+  and `done.json` with the honest state, stop your processes, reply. If a system notice says
+  the iteration or run-time budget is nearly exhausted, treat it as that 80% signal at once.
+- The hard cap can cut the last call, so checkpoint before you need to, not after.
 - Batch independent reads/commands into one turn; keep output short (head/tail, grep, line
   limits); never dump big files or logs.
 - Put logic in a script file and run it once instead of issuing many one-liners.
@@ -54,8 +64,9 @@ Each tool call re-sends the whole conversation. A clean job stays well under ~15
 ## 5. Finish (mandatory, in this order)
 
 1. Run the brief's verify commands one last time on the final files and record exact output.
-2. Stop every process you started (node, python, browser, server). Never kill anything you
-   did not start; report anything you could not stop.
+2. Stop every process you started (node, python, browser, server) BEFORE the final reply.
+   Never kill anything you did not start; report anything you could not stop. A finished job
+   must not be woken by late notices from a process it left running.
 3. Copy `build\`, `upload\`, `qa\` (and `evidence\` with `upload\`) into the job root.
 4. Write `result.md` in the job root: what changed, every commit (hash + message or "no git"),
    exact verify commands with results, open problems, loop table, then exactly these last two

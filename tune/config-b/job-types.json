@@ -1,0 +1,182 @@
+{
+  "schema": "hermes-job-types/1",
+  "updated": "2026-12-16",
+  "notes": "E-4 trimmed tools + E-5 call budgets per job type. toolsets = Hermes toolset names; mcp = MCP server names (build_args turns them into mcp-<name>; empty mcp -> no_mcp sentinel so no MCP server schema loads). max_turns == call_budget (hard 400, easy 150). run_budget_s is the wall-clock budget for --run-budget (hermes chat -q form) and the proposed agent.run_budget_seconds. Preloaded skills cost ~1.0-2.0k input tokens each on every call (measured), so each type preloads only the skills it must have; the rest stay installed for skill_view.",
+  "types": {
+    "game-design": {
+      "toolsets": [
+        "file",
+        "terminal",
+        "skills",
+        "todo"
+      ],
+      "skills": [
+        "job-runbook",
+        "game-design-doc"
+      ],
+      "mcp": [],
+      "max_turns": 150,
+      "call_budget": 150,
+      "run_budget_s": 3600,
+      "difficulty": "easy",
+      "why": "design doc only: reads rules, writes design.md; job-runbook + game-design-doc preloaded, system-map on demand; no browser/playwright, no code exec, no delegation"
+    },
+    "game-build": {
+      "toolsets": [
+        "file",
+        "terminal",
+        "code_execution",
+        "skills",
+        "todo"
+      ],
+      "skills": [
+        "job-runbook",
+        "phaser-arcade-build",
+        "playwright-game-qa",
+        "game-self-review"
+      ],
+      "mcp": [
+        "playwright"
+      ],
+      "max_turns": 400,
+      "call_budget": 400,
+      "run_budget_s": 14400,
+      "difficulty": "hard",
+      "why": "build + harness QA needs playwright MCP; no computer_use/cronjob/delegation/github; self-check-before-submit not preloaded (job-runbook + game-self-review cover it; -s costs ~1k tokens per skill per call)"
+    },
+    "game-polish": {
+      "toolsets": [
+        "file",
+        "terminal",
+        "code_execution",
+        "skills",
+        "todo"
+      ],
+      "skills": [
+        "job-runbook",
+        "phaser-arcade-build",
+        "playwright-game-qa",
+        "game-self-review"
+      ],
+      "mcp": [
+        "playwright"
+      ],
+      "max_turns": 400,
+      "call_budget": 400,
+      "run_budget_s": 14400,
+      "difficulty": "hard",
+      "why": "same surface as game-build: edit game, re-verify with playwright"
+    },
+    "game-packaging": {
+      "toolsets": [
+        "file",
+        "terminal",
+        "code_execution",
+        "skills",
+        "todo"
+      ],
+      "skills": [
+        "job-runbook",
+        "portal-ads-and-upload-kit"
+      ],
+      "mcp": [
+        "playwright"
+      ],
+      "max_turns": 150,
+      "call_budget": 150,
+      "run_budget_s": 3600,
+      "difficulty": "easy",
+      "why": "copy/zip/covers/upload kit + one short playwright smoke check; job-runbook + upload-kit skill; easy budget"
+    },
+    "coding": {
+      "toolsets": [
+        "file",
+        "terminal",
+        "code_execution",
+        "skills",
+        "todo"
+      ],
+      "skills": [
+        "job-runbook",
+        "self-check-before-submit"
+      ],
+      "mcp": [],
+      "max_turns": 400,
+      "call_budget": 400,
+      "run_budget_s": 14400,
+      "difficulty": "hard",
+      "why": "repo work, tests, commits; no browser/computer_use/github/cronjob/delegation; skill-save-rules stays on disk, loaded on demand with skill_view"
+    },
+    "writing": {
+      "toolsets": [
+        "file",
+        "terminal",
+        "skills",
+        "todo"
+      ],
+      "skills": [
+        "job-runbook"
+      ],
+      "mcp": [],
+      "max_turns": 150,
+      "call_budget": 150,
+      "run_budget_s": 3600,
+      "difficulty": "easy",
+      "why": "drafts documents only: no browser, computer_use, cronjob, mobile_device, delegation, code_execution"
+    },
+    "research": {
+      "toolsets": [
+        "file",
+        "web",
+        "skills",
+        "todo"
+      ],
+      "skills": [
+        "job-runbook"
+      ],
+      "mcp": [],
+      "max_turns": 150,
+      "call_budget": 150,
+      "run_budget_s": 3600,
+      "difficulty": "easy",
+      "why": "web search + extract + write cited notes; no browser automation, no terminal needed beyond file writes"
+    },
+    "review": {
+      "toolsets": [
+        "file",
+        "terminal",
+        "skills",
+        "todo"
+      ],
+      "skills": [
+        "job-runbook",
+        "self-check-before-submit"
+      ],
+      "mcp": [],
+      "max_turns": 150,
+      "call_budget": 150,
+      "run_budget_s": 3600,
+      "difficulty": "easy",
+      "why": "read-only inspection: file + terminal reads, findings report; no browser/computer_use/delegation"
+    },
+    "default": {
+      "toolsets": [
+        "file",
+        "terminal",
+        "code_execution",
+        "web",
+        "skills",
+        "todo"
+      ],
+      "skills": [
+        "job-runbook"
+      ],
+      "mcp": [],
+      "max_turns": 150,
+      "call_budget": 150,
+      "run_budget_s": 3600,
+      "difficulty": "easy",
+      "why": "fallback for briefs that match nothing: general file/terminal/web work, still trimmed of browser/computer_use/cronjob/delegation/MCP"
+    }
+  }
+}
