@@ -3,6 +3,8 @@
 ## Secrets and safety
 - Never print, copy or quote secrets (API keys, tokens, passwords, .env, auth.json); key
   NAMES are fine. Never dump browser cookie or password stores.
+- Model floor: DeepSeek V4.1 Flash 1214 only; never Nebius, never an uncensored or abliterated
+  model, never the `-fast` / `-ultrafast` variants.
 - Never kill, stop or restart a process you did not start. Never restart/sleep/shut down the
   machine. Never touch the live gateway, live dispatcher/worker, or the live queues unless
   the brief explicitly says so.

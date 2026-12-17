@@ -2,8 +2,9 @@
 
 ## Rule
 - DeepSeek V4.1 Flash 1214 only - every chat, delegation, subagent and vision/image check.
-- No other provider (the one removed Dec 15 2026 is never called and has no provider block),
-  never an uncensored or abliterated model, never the `-fast` / `-ultrafast` variants.
+- No other provider: Nebius was removed Dec 15 2026 and is never called (no provider block in
+  router.yaml or the profiles), never an uncensored or abliterated model, never the `-fast` /
+  `-ultrafast` variants. Keys live in env/auth files - never print or copy them.
 
 ## Smart router (refusal-router plugin)
 - Config: `C:\hermes\home\plugins\refusal-router\router.yaml` (hot-reloads on save; log
@@ -30,7 +31,7 @@
   port 9122; gateway standalone; slack disabled.
 - Every profile declares provider `openkodo` only (base `https://api.openkodo.ai/v1`, model
   `deepseek-v4.1-flash-1214`, context 1,000,000); the `strata` custom provider is a local
-  declared option, not the default. Keys live in env/auth files - never print or copy them.
+  declared option, not the default. No profile or router block lists Nebius.
 
 ## Hermes app
 - Update via Microsoft Store only. Windows scripts: use `npx.cmd` / `npm.cmd`; shims in
