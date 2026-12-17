@@ -134,6 +134,7 @@ def test_unreal_detection_headers_kind_markers():
     markers = {
         "uproject": "Open MyGame.uproject and add the module.",
         "uproject2": "edit C:/work/ProjectX.UPROJECT settings",
+        "uproject3": "open the .uproject file and regenerate project files",
         "ue5": "Target UE5 desktop build.",
         "ue5b": "migrate the project to UE 5.4",
         "ue4": "open the UE4 project",
@@ -172,7 +173,7 @@ def test_unreal_detection_no_false_positives_on_ordinary_prose():
         assert on is False, (txt, why)
     # markers must be the exact clear tokens; near misses do not trigger
     for near in ("MyGame.uprojectx", "UE50", "UE", "unreal engine", "unreal c++", "UnrealBlueprint",
-                 "cook the meal for the unreal deal", "package for an unreal price"):
+                 "cook the meal for the unreal deal", "package for an unreal price", "notauproject file"):
         on, why = D.detect_unreal(near, "coding")
         assert on is False, (near, why)
     # "UE alone" must not trigger even next to cook/package words (only UE5 does)

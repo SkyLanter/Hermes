@@ -825,7 +825,7 @@ def parse_headers(text):
 UNREAL_HEADER_YES = ("yes", "true", "1", "y")
 UNREAL_HEADER_NO = ("no", "false", "0", "n")
 UNREAL_MARKER_RES = (
-    ("uproject", re.compile(r"\b[\w.-]+\.uproject\b", re.I)),
+    ("uproject", re.compile(r"(?<![\w.-])[\w.-]*\.uproject\b", re.I)),
     ("ue5", re.compile(r"(?<![A-Za-z0-9])UE[ -]?[45](?:\.[0-9]+)?(?![A-Za-z0-9])")),
     ("unreal-engine", re.compile(r"\bUnreal\s+Engine\b")),
     ("unreal-5", re.compile(r"\bUnreal\s+(?:Engine\s+)?[45](?:\.[0-9]+)?\b")),
