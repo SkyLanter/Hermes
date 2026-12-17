@@ -387,16 +387,32 @@ stub swarm in a throwaway dispatcher+worker copy (evidence in the B7d job folder
   exist before (they are new files, listed in `$bk` above when they did exist); keep the
   `provider_pin_enabled: false` route as the soft rollback for pinning only.
 - Smoke / verification after deploy:
-  - `python -m unittest` on the merged test suite (all files in `tune\test-dispatcher\tests`, incl.
-    `test_swarm.py` 16, `test_provider_spread.py` 188 checks, `test_b7d_provider_pin.py` 12,
-    `test_batch_r1u.py`, `test_batch_c3.py`, `test_batch_a.py`, `test_batch_c1.py`,
-    `test_plan_lint.py`) with `HERMES_JOBTYPES_DIR` unset and `worker.json` `tools_dir` unset ->
-    uses the default tools dir; run once with `HERMES_JOBTYPES_DIR=C:\AI\shared\hermes-tuning\tools-B`
-    on the test copy as before.
+  - `python -m unittest` on the merged test suite (all files in `tune\test-dispatcher\tests`, verified
+    on tune-B7 at loop 4: `test_b7d_provider_pin.py` 11, `test_batch_a.py` 26, `test_batch_c1.py` 36,
+    `test_batch_c2.py` 5, `test_batch_c3.py` 20, `test_batch_r1.py` 9, `test_batch_r1c.py` 13,
+    `test_batch_r1u.py` 19, `test_provider_spread.py` 188 checks / 18 tests, `test_swarm.py` 16,
+    `test_swarm_plan_lint.py` 21 - all rc=0; `tune\tools-b\tests\test_*.py` rc=0) with
+    `HERMES_JOBTYPES_DIR` unset and `worker.json` `tools_dir` unset -> uses the default tools dir;
+    run once with `HERMES_JOBTYPES_DIR=C:\AI\shared\hermes-tuning\tools-B` on the test copy as before.
   - after start: `PROVIDER-HEALTH ... not blocking launches` in the log; a queued job log shows
     `ROUTE <id> ... unreal=yes -> nuc|scar` for an `unreal: true` sub-job (B7a/U); when the first
-    real swarm parent fails its gate with a `swarm.json`, the log shows `SWARM <parent> ...` fan-out,
-    three `PROVIDER-PIN` lines with the 3 different providers and `SWARM ... reassemble` lines.
+    real swarm parent fails its gate with a `swarm.json`, the log shows
+    `SWARM FANOUT <parent> -> 3 child job(s) (...); parent=swarming`, one `PROVIDER-SPREAD n=3 ...`
+    + three `PROVIDER-PIN <id> key=<key>: <provider> (--provider <cli> -m <model>)` lines with the
+    three different providers, `SWARM REASSEMBLE <parent>: all 3 sub-jobs passed their gate -> queued
+    <parent>__reassemble`, `SWARM COMPLETE <parent>: reassemble ... gate PASS (...)` and
+    `SWARM PROOF <parent>: copied result.md/done.json ...` (exact strings from swarm.py).
+  - B7d stub proof reference (throwaway copy, 2026-12-17 08:52-09:00 PT, `work\evidence\swarm_stub\`):
+    parent planner job gate-failed 3/10 -> `SWARM FANOUT` 3 children -> pins `s1=openkodo`,
+    `s2=goat`, `s3=opencode_go`, `ROUTE ...__s3 ... unreal=yes -> nuc`, all 3 children `GATE PASS
+    9/10 loops=1` -> `SWARM REASSEMBLE` (pinned openkodo) `GATE PASS 9/10 loops=1` -> `SWARM
+    COMPLETE` -> `SWARM PROOF` -> parent `ready-for-qa`; each child's `usage.json` shows its own
+    model/provider (`deepseek-v4.1-flash-1214`/custom, `deepseek/deepseek-v4.1-flash`/commandcode,
+    `deepseek-v4.1-flash`/opencode-go). Observed convention: children wrote their `outputs` files in
+    their working dir (`jobs-local\<key>\`), not in `SHARED\<id>\` as the reassemble brief lists as
+    "job folder" - the reassemble step still found them, but planner briefs should say
+    "write outputs into the job root (next to result.md)" or the reassemble brief should list the
+    working dir; open item, not a blocker.
   - unit-only checks for pinning: `python -m unittest discover -s tune\test-dispatcher\tests -p "test_b7d_provider_pin.py"`
     and `python tune\test-dispatcher\worker.py --print-cmd <brief with a provider_pin.json next to it> --config worker.json`.
 - B7d proof artifacts committed on `tune-B7`: `tune/test-dispatcher/tests/test_b7d_provider_pin.py`,

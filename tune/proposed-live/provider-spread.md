@@ -241,3 +241,35 @@ At merge, also:
   finds `jobtypes.py`; the live `worker.json` omits `tools_dir` and uses the live default
   `C:\\AI\\device-router\\tools`, which must contain `jobtypes.py` + `job-types.json` at merge
   (see `worker-reconciled.md`).
+
+## 8. B7d verification - stub swarm end to end (throwaway dispatcher + worker copy)
+
+Run 2026-12-17 08:52-09:00 PT in `C:\AI\shared\hermes-tuning\e2e-b7d-stub-085259` (own dispatcher
+pid 9760 + worker pid 14504 + own queue; TEST profile hermes-tune; NUC-only device; stopped after
+the run, stray hermes left = 0). Evidence copied to the B7d job folder
+`work\evidence\swarm_stub\{dispatcher.log,dispatcher_key_lines.txt,swarm.json,job_tree.json,run.log,
+stop_info.json,worker.log,jobs\*,worker_state\*}`.
+
+- Parent brief (`difficulty: easy`, `kind: coding`, `review: no`) carried `swarm.json`
+  (`hermes-swarm/1`, 3 independent children + reassemble): `s1` alpha, `s2` beta, `s3` unreal-part
+  (`unreal: true`, easy). The parent planner ran (implicit `-p hermes-tune`, no pin - it is not a
+  swarm child), rated itself 3/10 honestly -> gate failed -> fix loop -> next tick
+  `SWARM FANOUT <parent> -> 3 child job(s)`.
+- Dispatcher picked providers with `provider_spread.choose()` as children launched one after the
+  other in the same tick (n=1 -> n=2 -> n=3):
+  `s1: openkodo (--provider openkodo -m deepseek-v4.1-flash-1214)`,
+  `s2: goat (--provider commandcode -m deepseek/deepseek-v4.1-flash)`,
+  `s3: opencode_go (--provider opencode-go -m deepseek-v4.1-flash)` - all 3 used.
+- Routing: all `ROUTE ... -> nuc`; the Unreal child log line is
+  `ROUTE ...__s3 type=coding prio=normal unreal=yes -> nuc | nuc ram 61.1% ... reason=ok`
+  (B7a/U rule: NUC has room -> NUC, never Acer).
+- All 3 children ran in parallel (start 08:54:29; done 08:55:04 / 08:55:37 / 08:56:05 = 35s / 68s /
+  96s), each `usage.json` shows its own pinned model+provider (`deepseek-v4.1-flash-1214` /
+  `deepseek/deepseek-v4.1-flash` / `deepseek-v4.1-flash`), each `done.json` gate PASS 9/10 loops=1.
+- `SWARM REASSEMBLE` queued `...__reassemble` (pinned openkodo), it checked the 3 part files, wrote
+  `combined.txt` (`alpha=... beta=... unreal=...`), gate PASS 9/10 loops=1 -> `SWARM COMPLETE` ->
+  `SWARM PROOF` copied result.md/done.json to the parent -> parent `ready-for-qa` (full swarm
+  08:54:27-09:00:23, 6 min).
+- Observed: children wrote their `outputs` files in their working dir (`jobs-local\<key>\`) while
+  the reassemble brief lists `SHARED\<id>\` as "job folder"; reassemble still found them. Not a code
+  blocker - planner briefs / skill should say "outputs go in the job root next to result.md".
