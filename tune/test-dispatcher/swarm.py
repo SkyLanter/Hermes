@@ -9,28 +9,35 @@ Hermes's planner (B7c). Schema "hermes-swarm/1":
     "unreal": false,                                  # optional: true labels every child + reassemble Unreal
     "subjobs": [
       {"id": "alpha",                                 # unique, [A-Za-z0-9][A-Za-z0-9_.-]{0,40}
-       "title": "Alpha part",
-       "difficulty": "easy" | "hard",
+       "title": "Alpha part",                         # optional (defaults to the id)
+       "difficulty": "easy" | "hard",                 # lowercase only (planner lint and dispatcher agree)
        "kind": "coding",                              # any dispatcher kind (coding/writing/research/game-build...)
        "brief": "text..." | {"file": "subjobs/alpha.md"} | {"text": "..."},  # file = relative path inside the parent job folder
-       "outputs": ["src/a.py", "branch:feat-alpha"],  # relative paths and/or branch:<name>; must not overlap
-       "depends_on": ["beta"],                        # sub-job ids; a child runs only after they pass the gate
-       "unreal": false,                               # optional label (or "unreal" in kind/title) for the router
+       "outputs": ["src/a.py", "branch:feat-alpha"],  # relative path or branch:<name> (prefix required; git: legacy alias)
+       "depends_on": ["beta"],                        # optional; sub-job ids that must pass the gate first
+       "unreal": false,                               # optional bool (or Unreal markers in kind/title/brief) for the router
        "device": "nuc" | "scar" | "acer"},            # optional hint; hard/Unreal -> acer is rejected
       ...
     ],
-    "reassemble": {"brief": "...", "checks": ["..."], "kind": "coding", "difficulty": "hard"}
+    "reassemble": {"brief": "...", "checks": ["..."], "kind": "coding", "difficulty": "hard", "unreal": false}
   }
 
-Keys are strict (like B7c's swarm-plan-lint): unknown keys are rejected so a typo such as "depend_on" cannot
-silently drop a dependency. Schema-compatible with the B7c planner/linter; the optional B7a extras are root
-"unreal", sub-job device hints and reassemble kind/difficulty/unreal.
+Keys are strict and identical to tune/tools/swarm-plan-lint.py (B7x alignment): unknown keys are rejected so a
+typo such as "depend_on" cannot silently drop a dependency. Both sides allow the same optional fields: root
+"unreal"; sub-job "title" (optional, defaults to id), device hints and "unreal"; reassemble "kind",
+"difficulty" and "unreal". "unreal" must be a real JSON boolean and difficulty must be lowercase "easy"/"hard".
 
 Rules enforced here (validate_plan):
-  * schema + parent_id match, unique sub-job ids, 1..max_subjobs sub-jobs, difficulty easy|hard, kind present,
-    brief text or an existing relative file inside the parent job folder, outputs non-empty and non-overlapping.
-  * outputs overlap = same path, one path is a parent folder of another, or the same branch:<name> twice
-    (branch and path namespaces are separate). Absolute paths and ".." are rejected.
+  * schema + parent_id match, unique sub-job ids, 1..min(max_subjobs, 8 default) sub-jobs, difficulty easy|hard
+    (lowercase), kind present, brief text or an existing relative file inside the parent job folder, outputs
+    non-empty and non-overlapping.
+  * One shared output canonicalization (canonical_output_detail), also loaded by tune/tools/swarm-plan-lint.py:
+    collapse every "." segment, normalize "\\" to "/" and lowercase (Windows), reject "..", wildcards (* ? [ ]),
+    trailing dots/spaces on any segment, empty segments, absolute paths/drives and ":" in paths. A branch output
+    must use the "branch:<name>" prefix ("git:<name>" is accepted as a legacy alias). Overlap = same canonical
+    path, one path is a parent folder of another, same branch name, or a branch name identical to another
+    sub-job's path name (cross-namespace same names are rejected - the B7a claim that branches and paths are
+    separate namespaces is gone).
   * depends_on must name existing sub-jobs and form no cycle.
   * "hard flag rules": a hard sub-job (or any Unreal sub-job) may never carry an Acer device hint; the Acer is
     easy-only except as the router's last resort for Unreal (dispatcher routing, REWORK1 U). Device hints are
@@ -42,13 +49,22 @@ Rules enforced here (validate_plan):
 Flow (tick):
   1. A queued parent carrying swarm.json is validated -> parent state "swarming", each sub-job queued as its own
      child job <parent>__s<n> (n = 1-based position in the plan) in its own job folder with its own brief and the
-     mandatory hermes-done/1 contract. Children without unmet depends_on start queued; the rest wait as
+     mandatory hermes-done/1 contract. A re-fan-out of a requeued parent (previous swarm closed, parent queued
+     again) uses a fresh generation in every id: <parent>__f<g>__s<n> and <parent>__f<g>__reassemble, archives
+     the old parent proof files, and never reuses old child folders (an old done.json can never be accepted).
+     Fan-out is atomic: every child dict and folder is built first, then children + parent swarm record + state
+     are registered together; any error rolls back registered children and archives created folders and marks
+     the parent needs-retard. Children without unmet depends_on start queued; the rest wait as
      "waiting-deps" and become queued when every dependency child is "ready-for-qa" (its done.json gate passed).
   2. Children are ordinary jobs: the existing scheduler launches them in parallel into every free device slot,
      routes them with route(), collects them, and runs the existing done.json gate on each.
   3. When every child passed its gate, a reassemble job <parent>__reassemble (difficulty/kind/brief/checks from
      plan.reassemble) is queued. Only when the reassemble job passes its own done.json gate does the parent
-     become "ready-for-qa" (gate fields copied from the reassemble job).
+     become "ready-for-qa" (gate fields copied from the reassemble job). Unreal classification uses the shared
+     dispatcher detector (dispatcher.is_unreal_job, R2-U): explicit flag, kind/title/brief text (UE5, .uproject,
+     "Unreal Engine", ...) and inheritance from an Unreal parent job / plan-level unreal for children AND the
+     reassemble job. Build caps (global max_builds and per-game max_builds_per_game) stay on for game-build,
+     game-packaging and Unreal cook/package/build sub-jobs; only light/partial kinds are exempt.
   4. Any child or the reassemble job ending in failed/dropped/needs-retard/cancelled/superseded -> the parent
      becomes "needs-retard" with the child's id and reason; remaining queued/running siblings are cancelled.
 
@@ -65,13 +81,17 @@ SCHEMA = "hermes-swarm/1"
 DONE_STATE = "ready-for-qa"
 FAIL_STATES = ("failed", "dropped", "needs-retard", "cancelled", "superseded")
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,40}$")
-# Strict key sets (same idea as B7c's swarm-plan-lint: catch typos like "depend_on" that would otherwise be
-# silently ignored and run a dependent sub-job too early). The B7a extras are optional and documented:
-#   root: "unreal" (whole plan is Unreal); subjob: device hints + unreal; reassemble: kind/difficulty/unreal/device hints.
+# Strict key sets shared (identical) with tune/tools/swarm-plan-lint.py: catch typos like "depend_on" that would
+# otherwise be silently ignored and run a dependent sub-job too early. Optional fields (B7x alignment):
+#   root: "unreal" (whole plan is Unreal); subjob: title (defaults to id), device hints, unreal;
+#   reassemble: kind, difficulty, unreal.
 ROOT_KEYS = ("schema", "parent_id", "subjobs", "reassemble", "unreal")
 SUBJOB_KEYS = ("id", "title", "difficulty", "kind", "brief", "outputs", "depends_on", "unreal",
                "device", "target", "machine", "target_device", "host")
 REASSEMBLE_KEYS = ("brief", "checks", "kind", "difficulty", "unreal")
+MAX_SUBJOBS = 8
+WILDCARD_CHARS = ("*", "?", "[", "]")
+BUILD_KINDS = ("game-build", "game-packaging")
 
 
 def _now():
@@ -90,53 +110,164 @@ def _truthy(v):
     return str(v or "").strip().lower() in ("1", "true", "yes", "y", "on")
 
 
-def is_unreal(entry, plan_unreal=False):
-    """Unreal label for the router: explicit "unreal": true, or "unreal" in kind/title, or plan-level unreal.
-    The router rule itself (NUC first, then Scar, Acer only as last resort for non-hard Unreal; hard Unreal
-    never on the Acer) lives in the dispatcher routing code (REWORK1 U); swarm only labels children and
-    never places them itself."""
+def is_build_kind(kind):
+    """True for kinds that must keep the dispatcher's global and per-game build caps (review A5): game-build,
+    game-packaging and Unreal cook/package/build sub-jobs. Light/partial kinds (coding, writing, research,
+    review, game-design, game-polish, unreal-coding, ...) stay exempt so sibling sub-jobs of one game are not
+    serialised."""
+    k = str(kind or "").strip().lower()
+    if k in BUILD_KINDS:
+        return True
+    if "unreal" in k and any(tok in k for tok in ("cook", "package", "packag", "build")):
+        return True
+    return False
+
+
+def is_unreal(entry, plan_unreal=False, parent=None, dm=None, brief_text=""):
+    """Unreal label via the dispatcher's shared detector (R2-U): delegates to dispatcher.is_unreal_job(), which
+    covers an explicit flag, kind/title/brief text (UE5, .uproject/.uplugin, "Unreal Engine", Unreal C++, ...;
+    bare prose "unreal" is not enough) and inheritance from an Unreal parent job dict or plan-level unreal.
+    Swarm only labels children/reassemble; the routing rule itself (NUC -> Scar, Acer last resort for easy,
+    never Acer for hard Unreal) lives in dispatcher.route()."""
     if plan_unreal:
         return True
     if not isinstance(entry, dict):
         return False
-    if _truthy(entry.get("unreal")):
+    j = dict(entry)
+    if brief_text:
+        j["brief"] = brief_text
+    elif isinstance(j.get("brief"), dict):
+        b = j["brief"]
+        if isinstance(b.get("text"), str):
+            j["brief"] = b["text"]
+        else:
+            j.pop("brief", None)
+    if parent is not None and "parent" not in j:
+        j["parent"] = parent
+    try:
+        dm = dm or _default_dm()
+    except Exception:
+        dm = None
+    fn = getattr(dm, "is_unreal_job", None) if dm is not None else None
+    if fn is not None:
+        try:
+            return bool(fn(j))
+        except Exception:
+            pass
+    # Defensive fallback only when the dispatcher module is unavailable (swarm.py is never shipped alone in
+    # production); mirrors the shared R2-U detector's explicit flag, parent inheritance and text markers.
+    if j.get("unreal") is True or str(j.get("unreal", "")).strip().lower() in ("yes", "true"):
         return True
-    hay = (str(entry.get("kind") or "") + " " + str(entry.get("title") or "")).lower()
-    return "unreal" in hay
+    if isinstance(parent, dict) and parent.get("unreal") is True:
+        return True
+    text = " ".join(str(j.get(k) or "") for k in ("kind", "title", "brief"))
+    return bool(re.search(r"(?i)(?:\bue[45]\b|\.uproject\b|\.uplugin\b|unreal\s+(?:engine|editor|c\+\+))", text))
+
+
+def canonical_output_detail(raw):
+    """Canonicalize one declared output. ONE shared function used by swarm.py (dispatcher validation) and
+    tune/tools/swarm-plan-lint.py (which loads it from this file). Returns ((kind, name) | None, reason) where
+    kind is "branch" (branch:<name>, legacy git:<name> alias) or "path".
+
+    Windows-safe policy:
+      * "\\" normalizes to "/"; names case-fold to lower (Windows is case-insensitive)
+      * every "." segment is collapsed (src/./a.py == src/a.py; ./a.py == a.py)
+      * ".." rejected; wildcards * ? [ ] rejected; trailing dots/spaces on any segment rejected
+      * empty segments ("a//b"), absolute paths/drives, ":" inside a path and control chars rejected
+      * branch names: plain branch paths, no wildcards/.. /spaces/empty segments; trailing dot/space rejected
+    """
+    if not isinstance(raw, str):
+        return None, "output must be a string"
+    if not raw.strip():
+        return None, "empty output"
+    if raw != raw.strip():
+        return None, "leading/trailing whitespace is not allowed"
+    if any(ord(ch) < 32 or ch == "\x7f" for ch in raw):
+        return None, "control characters are not allowed"
+    if any(ch in raw for ch in WILDCARD_CHARS):
+        return None, "wildcards (* ? [ ]) are not allowed"
+    s = raw.replace("\\", "/")
+    low = s.lower()
+    if low.startswith("branch:") or low.startswith("git:"):
+        b = s.split(":", 1)[1]
+        if not b:
+            return None, "empty branch name"
+        if b.startswith("/") or b.endswith("/"):
+            return None, "branch name must not start or end with '/'"
+        if ":" in b:
+            return None, "branch name must not contain ':'"
+        if any(ch.isspace() for ch in b):
+            return None, "branch name must not contain whitespace"
+        out = []
+        for part in b.split("/"):
+            if part == "":
+                return None, "empty segment in branch name"
+            if part == ".":
+                continue
+            if part == "..":
+                return None, "'..' is not allowed"
+            if part.endswith(".") or part.endswith(" "):
+                return None, "trailing dot/space is not allowed"
+            out.append(part.lower())
+        if not out:
+            return None, "empty branch name"
+        return ("branch", "/".join(out)), ""
+    if s.startswith("/") or re.match(r"^[A-Za-z]:", s):
+        return None, "absolute paths are not allowed"
+    if ":" in s:
+        return None, "':' is not allowed in a path"
+    if s.endswith("/"):
+        s = s.rstrip("/")
+        if not s:
+            return None, "empty output"
+    out = []
+    for part in s.split("/"):
+        if part == "":
+            return None, "empty segment (double slash) is not allowed"
+        if part == ".":
+            continue
+        if part == "..":
+            return None, "'..' is not allowed"
+        if part.endswith(".") or part.endswith(" "):
+            return None, "trailing dot/space is not allowed"
+        if part.startswith(" "):
+            return None, "leading space is not allowed"
+        out.append(part.lower())
+    if not out:
+        return None, "empty output"
+    return ("path", "/".join(out)), ""
+
+
+def canonical_output(raw):
+    """-> ("branch", name) | ("path", relpath) | None (the normalized form outputs_overlap expects)."""
+    return canonical_output_detail(raw)[0]
 
 
 def normalize_output(o):
-    """-> ("branch", name) | ("path", relpath) | None. Outputs are relative paths or branch:<name>."""
-    if not isinstance(o, str):
-        return None
-    s = o.strip().replace("\\", "/")
-    if not s:
-        return None
-    low = s.lower()
-    if low.startswith("branch:") or low.startswith("git:"):
-        b = s.split(":", 1)[1].strip()
-        if not b or b.startswith("/") or ".." in b.split("/") or any(ch.isspace() for ch in b):
-            return None
-        return ("branch", b.lower())
-    if s.startswith("/") or re.match(r"^[A-Za-z]:", s):
-        return None
-    while s.startswith("./"):
-        s = s[2:]
-    s = re.sub(r"/+", "/", s).rstrip("/")
-    if not s or s == "." or ".." in s.split("/"):
-        return None
-    return ("path", s.lower())
+    """Backward-compatible B7a name for canonical_output()."""
+    return canonical_output(o)
 
 
 def outputs_overlap(a, b):
-    """True when two normalized outputs collide. Branches collide only with the same branch name; paths
-    collide when equal or when one is a parent folder of the other."""
+    """True when two canonical outputs collide. Paths collide when equal or one is a parent folder of the other;
+    branches collide on the same branch name; cross-namespace outputs collide when the names are identical
+    (B7x policy: cross-namespace same names are rejected, so planner lint and dispatcher share one rule)."""
     if a[0] != b[0]:
-        return False
+        return a[1] == b[1]
     if a[0] == "branch":
         return a[1] == b[1]
     x, y = a[1], b[1]
     return x == y or x.startswith(y + "/") or y.startswith(x + "/")
+
+
+def _child_id(parent_id, n, generation=1):
+    gen = int(generation or 1)
+    return f"{parent_id}__s{n}" if gen <= 1 else f"{parent_id}__f{gen}__s{n}"
+
+
+def _reassemble_id(parent_id, generation=1):
+    gen = int(generation or 1)
+    return f"{parent_id}__reassemble" if gen <= 1 else f"{parent_id}__f{gen}__reassemble"
 
 
 def _brief_text(val, job_dir, what):
@@ -167,9 +298,10 @@ def _brief_text(val, job_dir, what):
     return None, f"{what}: brief must be text or an object with file"
 
 
-def validate_plan(plan, parent_id, c, job_dir=None):
+def validate_plan(plan, parent_id, c, job_dir=None, parent=None, generation=1, dm=None):
     """Validate a hermes-swarm/1 plan. Returns (ok, errors, norm) where norm is the normalized plan used by
-    fan-out (child ids, resolved brief text, dependency child ids, unreal labels, reassemble block)."""
+    fan-out (child ids for this fan-out generation, resolved brief text, dependency child ids, unreal labels
+    from the shared dispatcher detector incl. parent inheritance, reassemble block)."""
     errors = []
     if not isinstance(plan, dict):
         return False, ["swarm.json must be a JSON object"], None
@@ -178,7 +310,8 @@ def validate_plan(plan, parent_id, c, job_dir=None):
     if str(plan.get("parent_id") or "") != str(parent_id):
         errors.append(f'parent_id {plan.get("parent_id")!r} does not match parent job {parent_id!r}')
     cfg = c or {}
-    max_sub = int(cfg.get("max_subjobs", 8))
+    # Default max is 8 sub-jobs; the planner lint rejects >8 statically, so the dispatcher clamps config to 8 too.
+    max_sub = max(1, min(int(cfg.get("max_subjobs", MAX_SUBJOBS)), MAX_SUBJOBS))
     for k in plan:
         if k not in ROOT_KEYS:
             errors.append(f"plan root: unknown key {k!r} (allowed: {', '.join(ROOT_KEYS)})")
@@ -188,7 +321,9 @@ def validate_plan(plan, parent_id, c, job_dir=None):
         subs = []
     if len(subs) > max_sub:
         errors.append(f"too many subjobs: {len(subs)} > max_subjobs {max_sub}")
-    plan_unreal = _truthy(plan.get("unreal"))
+    if "unreal" in plan and not isinstance(plan["unreal"], bool):
+        errors.append(f"plan root: unreal must be true or false when present (got {plan.get('unreal')!r})")
+    plan_unreal = plan.get("unreal") is True
     known_devs = set((cfg.get("devices") or {}).keys())
     raw = []
     seen = []
@@ -210,12 +345,17 @@ def validate_plan(plan, parent_id, c, job_dir=None):
                 errors.append(f"duplicate subjob id {sid!r}")
             else:
                 seen.append(sid.lower())
-        diff = str(s.get("difficulty") or "").strip().lower()
-        if diff not in ("easy", "hard"):
-            errors.append(f"subjob {tag}: difficulty must be easy or hard (got {s.get('difficulty')!r})")
+        diff_raw = s.get("difficulty")
+        diff = diff_raw if diff_raw in ("easy", "hard") else ""
+        if diff_raw not in ("easy", "hard"):
+            errors.append(f"subjob {tag}: difficulty must be easy or hard, lowercase (got {diff_raw!r})")
+        if "unreal" in s and not isinstance(s["unreal"], bool):
+            errors.append(f"subjob {tag}: unreal must be true or false when present (got {s.get('unreal')!r})")
         kind = str(s.get("kind") or "").strip().lower()
         if not kind:
             errors.append(f"subjob {tag}: missing kind")
+        if "title" in s and (not isinstance(s["title"], str) or not s["title"].strip()):
+            errors.append(f"subjob {tag}: title must be a non-empty string when present")
         title = _one_line(s.get("title")) or tag
         btext, bref = _brief_text(s.get("brief"), job_dir, f"subjob {tag} brief")
         if btext is None:
@@ -226,12 +366,13 @@ def validate_plan(plan, parent_id, c, job_dir=None):
             errors.append(f"subjob {tag}: outputs must be a non-empty list (relative paths or branch:<name>)")
         else:
             for o in outs_raw:
-                n = normalize_output(o)
+                n, why = canonical_output_detail(o)
                 if n is None:
-                    errors.append(f"subjob {tag}: invalid output {o!r} (relative path or branch:<name>)")
+                    errors.append(f"subjob {tag}: invalid output {o!r}: {why} (relative path or branch:<name>)")
                 elif n not in norm_outs:
                     norm_outs.append(n)
-        unreal = is_unreal(s, plan_unreal)
+        unreal = is_unreal(s, plan_unreal, parent=parent, dm=dm,
+                           brief_text=btext if isinstance(btext, str) else "")
         dev_hint = ""
         for k in ("device", "target", "machine", "target_device", "host"):
             if isinstance(s.get(k), str) and s.get(k).strip():
@@ -325,24 +466,33 @@ def validate_plan(plan, parent_id, c, job_dir=None):
             errors.append("reassemble.checks must be a list of non-empty strings")
         else:
             checks = [x.strip() for x in checks_in]
-        rkind = str(re_.get("kind") or "coding").strip().lower() or "coding"
-        rdiff = str(re_.get("difficulty") or "").strip().lower()
-        if rdiff and rdiff not in ("easy", "hard"):
-            errors.append("reassemble.difficulty must be easy or hard when set")
-        runreal = bool(is_unreal(re_, plan_unreal))
+        rkind_raw = re_.get("kind")
+        if rkind_raw is not None and (not isinstance(rkind_raw, str) or not rkind_raw.strip()):
+            errors.append(f"reassemble.kind must be a non-empty string when set (got {rkind_raw!r})")
+        rkind = str(rkind_raw or "coding").strip().lower() or "coding"
+        if "unreal" in re_ and not isinstance(re_["unreal"], bool):
+            errors.append(f"reassemble.unreal must be true or false when present (got {re_.get('unreal')!r})")
+        rdiff_raw = re_.get("difficulty")
+        if rdiff_raw is not None and rdiff_raw not in ("easy", "hard"):
+            errors.append(f"reassemble.difficulty must be easy or hard, lowercase, when set (got {rdiff_raw!r})")
+        rdiff = rdiff_raw if rdiff_raw in ("easy", "hard") else ""
+        runreal = bool(is_unreal(re_, plan_unreal, parent=parent, dm=dm,
+                                 brief_text=rb if isinstance(rb, str) else ""))
         norm_re = {"brief_text": rb or "", "brief_ref": rref if isinstance(rref, str) else "",
                    "checks": list(checks), "kind": rkind, "difficulty": rdiff,
                    "unreal": runreal}
     if errors:
         return False, errors, None
-    id_to_child = {r["id"]: f"{parent_id}__s{r['index']}" for r in raw if r["id"]}
+    gen = int(generation or 1)
+    id_to_child = {r["id"]: _child_id(parent_id, r["index"], gen) for r in raw if r["id"]}
     norm_subs = []
     for r in raw:
         x = dict(r)
-        x["child_id"] = f"{parent_id}__s{r['index']}"
+        x["child_id"] = _child_id(parent_id, r["index"], gen)
         x["depends_child"] = [id_to_child[d] for d in r["depends_raw"] if d in id_to_child]
         norm_subs.append(x)
-    return True, [], {"plan_unreal": plan_unreal, "subjobs": norm_subs, "reassemble": norm_re}
+    return True, [], {"plan_unreal": plan_unreal, "subjobs": norm_subs, "reassemble": norm_re,
+                      "generation": gen, "reassemble_id": _reassemble_id(parent_id, gen)}
 
 
 # ---- dispatcher hook ----------------------------------------------------------------------------------------
@@ -358,6 +508,7 @@ def _reject(d, p, c, dm, reason):
     p["state"] = "needs-retard"
     p["reason"] = str(reason)[:600]
     p["ended"] = now
+    p["swarm_checked"] = False  # a requeued parent revalidates swarm.json instead of being skipped forever
     p.setdefault("history", []).append({"t": now, "event": "swarm-rejected", "reason": p["reason"]})
     dm.log(f"SWARM REJECTED {p['id']}: {p['reason']}")
     try:
@@ -367,10 +518,70 @@ def _reject(d, p, c, dm, reason):
     d.jstatus(p)
 
 
+def _archive_folder(dm, p, folder):
+    """Move a child/stale folder aside under <parent>/_swarm-rollback so a failed fan-out leaves no usable orphan
+    folder and a reused id never picks up old files. Returns the archived path or None."""
+    try:
+        if not folder.exists():
+            return None
+        root = (dm.SHARED / p["id"]) / "_swarm-rollback"
+        root.mkdir(parents=True, exist_ok=True)
+        stamp = int(time.time() * 1000)
+        dest = root / f"{folder.name}.{stamp}"
+        n = 1
+        while dest.exists():
+            dest = root / f"{folder.name}.{stamp}-{n}"
+            n += 1
+        folder.rename(dest)
+        return dest
+    except Exception as e:  # pragma: no cover - defensive
+        try:
+            dm.log(f"SWARM ARCHIVE-ERR {p['id']} {folder}: {e!r}")
+        except Exception:
+            pass
+        return None
+
+
+def _archive_parent_proof(dm, p):
+    """Before a re-fan-out (requeued parent with a closed previous swarm), move the parent's old proof files
+    aside so the old done.json/result.md can never be mistaken for the new fan-out's output."""
+    pdir = dm.SHARED / p["id"]
+    names = ("done.json", "result.md", "gate.json", "review.md")
+    existing = [n for n in names if (pdir / n).is_file()]
+    if not existing:
+        return []
+    root = pdir / "_swarm-rollback"
+    root.mkdir(parents=True, exist_ok=True)
+    prev = p.get("swarm") if isinstance(p.get("swarm"), dict) else {}
+    prev_gen = int(prev.get("generation") or p.get("swarm_fanout_count") or 0)
+    stamp = int(time.time() * 1000)
+    dest = root / f"parent-proof-gen{prev_gen}-{stamp}"
+    n = 1
+    while dest.exists():
+        dest = root / f"parent-proof-gen{prev_gen}-{stamp}-{n}"
+        n += 1
+    dest.mkdir(parents=True, exist_ok=True)
+    moved = []
+    for name in existing:
+        srcf, dstf = pdir / name, dest / name
+        try:
+            srcf.rename(dstf)
+            moved.append((srcf, dstf))
+        except Exception as e:  # pragma: no cover
+            try:
+                dm.log(f"SWARM PROOF-ARCHIVE-ERR {p['id']} {name}: {e!r}")
+            except Exception:
+                pass
+    return moved
+
+
 def _make_child(d, c, dm, p, r, cid):
     diff, kind, title = r["difficulty"], r["kind"], _one_line(r["title"]) or r["id"]
+    is_unreal_child = bool(r.get("unreal"))
     headers = [f"difficulty: {diff}", f"kind: {kind}", f"title: {title}",
                f"notify: {'yes' if p.get('notify', True) else 'no'}"]
+    if is_unreal_child:
+        headers.append("unreal: yes")
     outs = r.get("outputs_raw") or [("branch:" + o[1]) if o[0] == "branch" else o[1] for o in r["outputs"]]
     deps_txt = ", ".join(r.get("depends_raw") or []) or "none"
     body = (r.get("brief_text") or "").strip()
@@ -384,17 +595,23 @@ def _make_child(d, c, dm, p, r, cid):
             "Work only on your own outputs. The parent job is completed by a reassemble job after every sub-job "
             "passes its own done.json gate.\n")
     base = "\n".join(headers) + "\n\n" + body + "\n\n" + note
-    j = dm.make_job(cid, "swarm-" + (r["id"] or "sub"), base, c)
+    # parent=p: the shared R2-U detector (dispatcher.is_unreal_job) inherits Unreal from an Unreal parent as
+    # well as detecting Unreal markers in this child's brief text/kind/title; swarm never routes jobs itself.
+    j = dm.make_job(cid, "swarm-" + (r["id"] or "sub"), base, c, parent=p)
+    # Keep the shared detector authoritative if the rendered child brief adds Unreal evidence (e.g. a
+    # .uproject output path) that the plan-level check could not see yet.
+    is_unreal_child = bool(is_unreal_child or j.get("unreal"))
     j.update({"title": title, "difficulty": diff, "kind": kind,
               "swarm_parent": p["id"], "swarm_role": "subjob", "swarm_sub": r["id"],
               "outputs": list(outs), "depends_on": list(r.get("depends_child") or []),
-              "unreal": bool(r.get("unreal")), "priority": p.get("priority", "normal"),
+              "unreal": is_unreal_child, "priority": p.get("priority", "normal"),
               "queued_at": time.time() + r["index"] * 0.000001,
-              # A swarm sub-job is a partial task with its own disjoint outputs, not a whole game build/packaging
-              # pass: the per-game / global build caps would otherwise serialise sibling sub-jobs of one game
-              # (B7c's game-polish example). The reassemble job stays a normal job, so the build caps still
-              # apply to the merged result. RAM gates, max_jobs and provider routing are unchanged.
-              "is_build": False})
+              # Build caps (review A5): keep is_build True for whole-build/packaging kinds and Unreal
+              # cook/package/build sub-jobs so the dispatcher's global and per-game caps apply; exempt only
+              # light/partial kinds (coding, docs, game-polish, etc.) so siblings of one game can run together.
+              "is_build": is_build_kind(kind)})
+    if is_unreal_child and not j.get("unreal_marker"):
+        j["unreal_marker"] = "swarm plan unreal label"
     if r.get("device_hint"):
         j["swarm_device_hint"] = r["device_hint"]
     j["game"] = p.get("game") or j.get("game", "")
@@ -405,6 +622,9 @@ def _make_child(d, c, dm, p, r, cid):
     hint = kind if kind in getattr(dm, "DONE_KINDS", ()) else ""
     text = dm.inject_completion_contract(base, cid, hint)
     cd = dm.SHARED / cid
+    if cd.exists():
+        # A stale folder already at this id (e.g. crashed earlier attempt): archive it before writing fresh files.
+        _archive_folder(dm, p, cd)
     cd.mkdir(parents=True, exist_ok=True)
     (cd / "brief.md").write_text(text, encoding="utf-8")
     return j
@@ -415,7 +635,13 @@ def _start_swarm(d, p, c, dm, pdir, pfile):
         plan = json.loads(pfile.read_text(encoding="utf-8-sig"))
     except Exception as e:
         return _reject(d, p, c, dm, f"swarm.json is not valid JSON: {e}")
-    ok, errors, norm = validate_plan(plan, p["id"], c, job_dir=pdir)
+    prev = p.get("swarm") if isinstance(p.get("swarm"), dict) else {}
+    if prev:
+        generation = int(prev.get("generation") or 1) + 1
+    else:
+        generation = int(p.get("swarm_fanout_count") or 0) + 1
+    ok, errors, norm = validate_plan(plan, p["id"], c, job_dir=pdir, parent=p,
+                                     generation=generation, dm=dm)
     if not ok:
         return _reject(d, p, c, dm, "invalid swarm plan: " + "; ".join(errors))
     n = len(norm["subjobs"])
@@ -426,72 +652,124 @@ def _start_swarm(d, p, c, dm, pdir, pfile):
         d.jstatus(p)
         return
     now = time.time()
-    p["state"] = "swarming"
-    p["swarm_started"] = now
+    gen = int(norm.get("generation") or generation)
+    old_swarm = p.get("swarm") if isinstance(p.get("swarm"), dict) else None
+
+    # Phase 1: build every child dict and folder first. Nothing is registered in d.jobs yet; any error
+    # archives every folder this attempt created and marks the parent needs-retard (no orphan children).
+    built = []   # (cid, job)
+    made = []    # (cid, folder)
+    try:
+        for r in norm["subjobs"]:
+            cid = r["child_id"]
+            cd = dm.SHARED / cid
+            made.append((cid, cd))
+            j = _make_child(d, c, dm, p, r, cid)
+            built.append((cid, j))
+    except Exception as e:
+        for _cid, cd in made:
+            if cd.exists():
+                _archive_folder(dm, p, cd)
+        p["swarm_checked"] = False
+        return _reject(d, p, c, dm, f"swarm fan-out build failed, rolled back: {e!r}")
+
+    # Phase 2: register children, p["swarm"] and parent state together; on any error roll back all of it.
     children = []
-    for r in norm["subjobs"]:
-        cid = r["child_id"]
-        j = _make_child(d, c, dm, p, r, cid)
-        d.jobs[cid] = j
-        children.append(cid)
-        d.jstatus(j)
-    rid = f"{p['id']}__reassemble"
-    p["swarm"] = {"children": children, "reassemble_id": rid, "reassemble_created": False,
-                  "plan_path": str(pfile), "reassemble": norm["reassemble"],
-                  "plan_unreal": bool(norm["plan_unreal"]),
-                  "subjob_map": {r["id"]: r["child_id"] for r in norm["subjobs"]},
-                  "closed": False}
-    p.setdefault("history", []).append({"t": now, "event": "swarm-fanout", "children": children,
-                                        "reassemble_id": rid})
-    dm.log(f"SWARM FANOUT {p['id']} -> {len(children)} child job(s) ({', '.join(children)}); parent=swarming")
-    d.jstatus(p)
+    registered = []
+    moved_proof = []
+    rid = norm.get("reassemble_id") or _reassemble_id(p["id"], gen)
+    try:
+        if prev:
+            moved_proof = _archive_parent_proof(dm, p)
+        for cid, j in built:
+            d.jobs[cid] = j
+            registered.append(cid)
+            children.append(cid)
+        sw = {"children": children, "reassemble_id": rid, "reassemble_created": False,
+              "plan_path": str(pfile), "reassemble": norm["reassemble"],
+              "plan_unreal": bool(norm["plan_unreal"]), "generation": gen,
+              "subjob_map": {r["id"]: r["child_id"] for r in norm["subjobs"]},
+              "closed": False}
+        p["swarm"] = sw
+        p["swarm_fanout_count"] = gen
+        p["swarm_started"] = now
+        # Fresh fan-out: drop stale parent gate/result fields from a previous generation.
+        for _k in ("ended", "reason", "gate_pass", "self_score", "self_loops", "reassemble_id", "swarm_skipped"):
+            p.pop(_k, None)
+        p["state"] = "swarming"
+        for cid in children:
+            d.jstatus(d.jobs[cid])
+        d.jstatus(p)
+        p.setdefault("history", []).append({"t": now, "event": "swarm-fanout", "children": children,
+                                            "reassemble_id": rid, "generation": gen})
+        dm.log(f"SWARM FANOUT {p['id']} -> {len(children)} child job(s) ({', '.join(children)}); "
+               f"parent=swarming (fan-out #{gen})")
+    except Exception as e:
+        for cid in registered:
+            d.jobs.pop(cid, None)
+        for _cid, cd in made:
+            if cd.exists():
+                _archive_folder(dm, p, cd)
+        for srcf, dstf in moved_proof:
+            try:
+                if dstf.exists() and not srcf.exists():
+                    dstf.rename(srcf)
+            except Exception:
+                pass
+        if old_swarm is not None:
+            p["swarm"] = old_swarm
+        else:
+            p.pop("swarm", None)
+        p.pop("swarm_started", None)
+        p["swarm_checked"] = False
+        return _reject(d, p, c, dm, f"swarm fan-out register failed, rolled back: {e!r}")
 
 
 def _create_reassemble(d, p, c, dm):
-    sw = p.get("swarm") or {}
+    sw = p["swarm"]
     re_ = sw.get("reassemble") or {}
-    kids = sw.get("children") or []
-    rid = sw.get("reassemble_id") or (p["id"] + "__reassemble")
-    kind = str(re_.get("kind") or "coding").strip().lower() or "coding"
-    diff = str(re_.get("difficulty") or p.get("difficulty") or "hard").strip().lower()
-    if diff not in ("easy", "hard"):
-        diff = "hard"
-    title = _one_line(f"Reassemble {p.get('title', p['id'])}")
-    headers = [f"difficulty: {diff}", f"kind: {kind}", f"title: {title}",
-               f"notify: {'yes' if p.get('notify', True) else 'no'}"]
+    rid = sw.get("reassemble_id") or _reassemble_id(p["id"], sw.get("generation") or 1)
+    rdiff = re_.get("difficulty") or "hard"
+    rkind = re_.get("kind") or "coding"
+    rtitle = _one_line(re_.get("title")) or "Reassemble " + p.get("title", p["id"])
     body = (re_.get("brief_text") or "").strip()
+    # Shared R2-U detector incl. parent inheritance, plan-level unreal and explicit reassemble.unreal; the
+    # reassemble job is a child of the parent.
+    re_entry = {"kind": rkind, "title": rtitle, "difficulty": rdiff, "brief": body}
+    if isinstance(re_.get("unreal"), bool):
+        re_entry["unreal"] = re_["unreal"]
+    unreal = bool(is_unreal(re_entry, plan_unreal=bool(sw.get("plan_unreal")), parent=p, dm=dm))
     checks = re_.get("checks") or []
-    lines = [f"## Swarm reassemble ({p['id']})", "",
-             f"All {len(kids)} sub-jobs passed their done.json gate. Merge their branches / collect their files "
-             "(each sub-job wrote only its own outputs), run every check below, then run your own self-review "
-             "(5+ loops) and write result.md + done.json.", ""]
-    if body:
-        lines += [body, ""]
-    if checks:
-        lines += ["## Reassembly checks (all must pass before done.json)"] + [f"- [ ] {x}" for x in checks] + [""]
-    lines.append("## Sub-jobs")
-    for cid in kids:
-        ch = d.jobs.get(cid) or {}
-        outs = ch.get("outputs") or []
-        lines.append(f"- `{cid}` ({ch.get('swarm_sub', '')}): {_one_line(ch.get('title', ''))} — outputs: "
-                     f"{', '.join(outs)}; job folder: {dm.SHARED / cid}")
-    text0 = "\n".join(headers) + "\n\n" + "\n".join(lines) + "\n"
-    hint = kind if kind in getattr(dm, "DONE_KINDS", ()) else "coding"
-    text = dm.inject_completion_contract(text0, rid, hint)
-    j = dm.make_job(rid, "swarm-reassemble", text, c)
-    p_unreal = is_unreal({"kind": p.get("kind"), "title": p.get("title")})
-    unreal = bool(re_.get("unreal")) or bool(sw.get("plan_unreal")) or p_unreal
-    j.update({"title": title, "difficulty": diff, "kind": kind, "swarm_parent": p["id"],
-              "swarm_role": "reassemble", "unreal": unreal, "depends_on": list(kids), "queued_at": time.time()})
-    j["game"] = p.get("game") or j.get("game", "")
+    now = _now()
+    headers = [f"difficulty: {rdiff}", f"kind: {rkind}", f"title: {rtitle}",
+               f"notify: {'yes' if p.get('notify', True) else 'no'}"]
+    if unreal:
+        headers.append("unreal: yes")
+    note = ("## Swarm reassemble\n\n"
+            f"- parent job: {p['id']}\n"
+            f"- children completed: {', '.join(sw.get('children') or [])}\n"
+            "- every sub-job passed its gate. Assemble/verify the combined result, then complete the parent "
+            "completion contract below.\n"
+            "- required checks:\n" + "\n".join(f"  - [ ] {x}" for x in checks) + "\n")
+    base_re = "\n".join(headers) + "\n\n" + body + "\n\n" + note
+    j = dm.make_job(rid, "swarm-reassemble", base_re, c, parent=p)
+    unreal = bool(unreal or j.get("unreal"))
+    j.update({"swarm_parent": p["id"], "swarm_role": "reassemble", "priority": p.get("priority", "normal"),
+              "unreal": unreal, "is_build": is_build_kind(rkind)})
+    if unreal and not j.get("unreal_marker"):
+        j["unreal_marker"] = "swarm reassemble unreal label"
+    hint = rkind if rkind in getattr(dm, "DONE_KINDS", ()) else ""
+    text = dm.inject_completion_contract(base_re, rid, hint)
     rd = dm.SHARED / rid
     rd.mkdir(parents=True, exist_ok=True)
     (rd / "brief.md").write_text(text, encoding="utf-8")
     d.jobs[rid] = j
     sw["reassemble_created"] = True
-    p.setdefault("history", []).append({"t": time.time(), "event": "swarm-reassemble", "reassemble": rid})
-    dm.log(f"SWARM REASSEMBLE {p['id']}: all {len(kids)} sub-jobs passed their gate -> queued {rid}")
+    sw["subjob_map"] = sw.get("subjob_map") or {}
+    p.setdefault("history", []).append({"t": now, "event": "swarm-reassemble-created", "reassemble_id": rid})
+    dm.log(f"SWARM REASSEMBLE {p['id']} -> queued {rid} (difficulty={rdiff}, kind={rkind}, unreal={unreal})")
     d.jstatus(j)
+    d.jstatus(p)
 
 
 def _mirror_proof(d, p, c, dm, r):
@@ -628,7 +906,12 @@ def tick(d, c, dm=None):
     c = c or {}
     if c.get("swarm_enabled", True):
         for p in list(d.jobs.values()):
-            if p.get("state") != "queued" or p.get("swarm_role") or p.get("swarm_checked"):
+            if p.get("state") != "queued" or p.get("swarm_role"):
+                continue
+            sw = p.get("swarm")
+            # Ignore a queued parent whose plan was already checked/ignored, EXCEPT a parent whose previous swarm
+            # was closed and has been requeued (quality gate fix loop): it gets a fresh fan-out generation.
+            if p.get("swarm_checked") and not (isinstance(sw, dict) and sw.get("closed")):
                 continue
             pdir = dm.SHARED / p["id"]
             pfile = pdir / "swarm.json"
