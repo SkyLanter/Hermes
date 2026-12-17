@@ -439,7 +439,7 @@ def parse_loop_tables(text):
             if len(c) <= max(loop_idx, score_idx):
                 continue
             lv = re.sub(r"[*`]", "", c[loop_idx]).strip()
-            if not re.match(r"^(?:#|l)?\s*\d+$", lv, re.I):
+            if not re.match(r"^(?:loop\s*|l|#)?\s*\d+$", lv, re.I):
                 continue
             rows += 1
             m = re.search(r"(\d+(?:\.\d+)?)", re.sub(r"[*`]", "", c[score_idx]))
