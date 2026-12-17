@@ -104,7 +104,7 @@ try {
         (Join-Path $hard 'memories'), (Join-Path $hard 'cron'), (Join-Path $hard 'logs') -Force | Out-Null
     $cfgYaml = "model:`n  provider: custom:openkodo`n  default: deepseek-v4.1-flash-1214`n  api_mode: chat_completions`nproviders:`n  openkodo:`n    base_url: https://api.openkodo.ai/v1`n    api_mode: chat_completions`n    key_env: OPENKODO_API_KEY`n"
     WriteText (Join-Path $hard 'config.yaml') $cfgYaml
-    $hardEnvText = "OPENKODO_API_KEY=$sentKey`nOPENCODE_GO_API_KEY=$sentKey2`n"
+    $hardEnvText = "OPENKODO_API_KEY=$sentKey`r`nOPENCODE_GO_API_KEY=$sentKey2`r`n"
     WriteText (Join-Path $hard '.env') $hardEnvText
     $hardAuthText = '{"version":1,"providers":{"nous":{"token":"' + $sentAuth + '"}}}'
     WriteText (Join-Path $hard 'auth.json') $hardAuthText
@@ -128,6 +128,7 @@ try {
     $r = RunSetup @()
     Check 'dryrun_rc0' ($r.code -eq 0) ("rc=" + $r.code + " " + $r.out)
     Check 'dryrun_says_whatif' ($r.out -match 'WHATIF clone' -and $r.out -match 'SLAVE-DRYRUN') $r.out
+    Check 'dryrun_source_env_stable' ($r.out -match 'source_env_hermes_stable=True') $r.out
     Check 'dryrun_plans_env_link_no_copy' ($r.out -match 'link \.env ->' -and $r.out -match 'no copy' -and $r.out -notmatch 'file \.env') $r.out
     Check 'dryrun_no_profile' (-not (Test-Path -LiteralPath $slave)) ''
     Check 'dryrun_worker_json_untouched' ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $sha0) ''
@@ -297,6 +298,16 @@ print("DRYCHECK base_url=" + str(r.get("base_url")))
     $r = RunSetup @('-Apply', '-AllowRunning')
     Check 'old_copied_env_profile_refused' ($r.code -eq 2 -and $r.out -match 'SLAVE-REFUSED' -and $r.out -match 'not a link' -and
         (Test-Path (Join-Path $slave '.env')) -and ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $shaCopied)) ("rc=" + $r.code + " " + $r.out)
+
+    # 8. a source .env Hermes would rewrite on load (trailing spaces) is refused; a link would become a copy
+    Remove-Item -LiteralPath $slave -Recurse -Force
+    WriteText $wj $wjJson
+    $bkCountBefore = @(Get-ChildItem -LiteralPath (Join-Path $hh 'backups') -Directory).Count
+    WriteText (Join-Path $hard '.env') ("OPENKODO_API_KEY=$sentKey   `r`nOPENCODE_GO_API_KEY=$sentKey2`r`n")
+    $r = RunSetup @('-Apply', '-AllowRunning')
+    Check 'unstable_source_env_refused' ($r.code -eq 2 -and $r.out -match 'SLAVE-REFUSED' -and $r.out -match 'Hermes-normalized' -and
+        -not (Test-Path -LiteralPath $slave) -and ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $sha0) -and
+        (@(Get-ChildItem -LiteralPath (Join-Path $hh 'backups') -Directory).Count -eq $bkCountBefore)) ("rc=" + $r.code + " " + $r.out)
 }
 finally {
     Remove-Item Env:\HERMES_SLAVE_SETUP_TEST -ErrorAction SilentlyContinue

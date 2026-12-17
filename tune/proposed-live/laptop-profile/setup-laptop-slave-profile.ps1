@@ -158,6 +158,35 @@ function Get-EnvLinkState([string]$srcEnv, [string]$dstEnv) {
         ok = $ok; copied = ($kind -eq 'copy')
     }
 }
+function Test-EnvSanitizeStable([string]$p) {
+    # Mirrors Hermes env_loader._dotenv_rewrite(): Hermes rewrites a .env (tmp + atomic replace) only if
+    # UTF-16 BOM/NUL bytes or a missing final newline or leading/trailing spaces on a non-comment line make
+    # sanitize change it. An atomic replace of a symlink/hardlink would turn the profile .env into a copy.
+    try { $raw = [IO.File]::ReadAllBytes($p) } catch { return $false }
+    if ($raw.Length -eq 0) { return $true }
+    if ($raw.Length -ge 4) {
+        $u32le = ($raw[0] -eq 0xFF -and $raw[1] -eq 0xFE -and $raw[2] -eq 0 -and $raw[3] -eq 0)
+        $u32be = ($raw[0] -eq 0 -and $raw[1] -eq 0 -and $raw[2] -eq 0xFE -and $raw[3] -eq 0xFF)
+        if ($u32le -or $u32be) { return $true }  # Hermes refuses to rewrite UTF-32 (left untouched)
+    }
+    if ($raw.Length -ge 2 -and (($raw[0] -eq 0xFF -and $raw[1] -eq 0xFE) -or ($raw[0] -eq 0xFE -and $raw[1] -eq 0xFF))) { return $false }
+    foreach ($b in $raw) { if ($b -eq 0) { return $false } }
+    $start = 0
+    if ($raw.Length -ge 3 -and $raw[0] -eq 0xEF -and $raw[1] -eq 0xBB -and $raw[2] -eq 0xBF) { $start = 3 }
+    try { $txt = (New-Object System.Text.UTF8Encoding($false, $true)).GetString($raw, $start, $raw.Length - $start) } catch { return $false }
+    if ($txt.Length -eq 0) { return $true }
+    if (-not ($txt.EndsWith("`n") -or $txt.EndsWith("`r"))) { return $false }
+    $lines = [regex]::Split($txt, "`r`n|`r|`n")
+    $n = $lines.Count
+    if ($n -gt 0 -and $lines[$n - 1] -eq '') { $n-- }
+    for ($i = 0; $i -lt $n; $i++) {
+        $ln = $lines[$i]
+        if ($ln.Trim().Length -eq 0) { continue }
+        if ($ln.TrimStart().StartsWith('#')) { continue }
+        if ($ln -ne $ln.Trim()) { return $false }
+    }
+    return $true
+}
 function New-EnvLink([string]$srcEnv, [string]$dstEnv, [string]$mode) {
     if (-not (Test-Path -LiteralPath $srcEnv -PathType Leaf)) { return 'absent' }
     $tries = @()
@@ -286,8 +315,10 @@ $hasKey = $false; $curVal = ''
 if ($workerObj -ne $null -and ($workerObj.PSObject.Properties.Name -contains 'job_profile')) {
     $hasKey = $true; $curVal = [string]$workerObj.job_profile
 }
+$srcEnvExists = Test-Path -LiteralPath $srcEnvPath -PathType Leaf
+$srcEnvStable = if ($srcEnvExists) { Test-EnvSanitizeStable $srcEnvPath } else { $true }
 
-Say ("STATUS host=" + $env:COMPUTERNAME + " hermes_home=" + $HermesHome + " source=" + $SourceProfile + " target=" + $TargetProfile + " env_link_mode=" + $EnvLinkMode)
+Say ("STATUS host=" + $env:COMPUTERNAME + " hermes_home=" + $HermesHome + " source=" + $SourceProfile + " target=" + $TargetProfile + " env_link_mode=" + $EnvLinkMode + " source_env_hermes_stable=" + $srcEnvStable)
 Say ("STATUS target_exists=" + $exists + " created_by_this_script=" + $createdByUs + " worker_json_exists=" + $workerExists + " job_profile=" + $(if ($hasKey) { $curVal } else { '<missing>' }))
 
 if ($exists -and -not $createdByUs) { Fail "profile dir $dst already exists and was not created by this script; left untouched" }
@@ -337,12 +368,18 @@ foreach ($x in $excluded) {
 }
 if ($src -and (Test-Path -LiteralPath (Join-Path $src 'auth.json'))) { $plan += 'skip auth.json (never copied)' }
 if (-not $Apply -or $DryRun) {
+    if ($srcEnvExists -and -not $srcEnvStable) {
+        Say ("WHATIF WARN source .env is not in Hermes-normalized form (Hermes would rewrite it on load and replace the link with a copy); -Apply will refuse until HARD normalizes it")
+    }
     Say ("WHATIF clone " + $src + " -> " + $dst + " : " + ($plan -join '; '))
     Say ("WHATIF write " + (Join-Path $dst 'profile.yaml') + " (display_name Hermes's slave / laptop job profile)")
     Say ("WHATIF set worker.json job_profile=" + $TargetProfile + " in " + $WorkerJson + " (keep hermes_cmd, hermes_home, env)")
     Say ("WHATIF backup " + (Join-Path $BackupRoot ("laptop-slave-" + $stamp)) + " (worker.json + manifest.json)")
     Say ("SLAVE-DRYRUN target=" + $TargetProfile + " env_link_mode=" + $EnvLinkMode + " - nothing changed (add -Apply)")
     exit 0
+}
+if ($srcEnvExists -and -not $srcEnvStable) {
+    Fail "source .env $srcEnvPath is not in Hermes-normalized form (Hermes would rewrite it on load and replace the link with a regular copy); run the $SourceProfile profile once so Hermes normalizes it, then re-run -Apply"
 }
 
 $bk = New-Backup $stamp

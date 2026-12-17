@@ -91,6 +91,18 @@ code was executed):
   symlink then hardlink; `Symlink`/`Hardlink` force one mode; if the chosen mode fails the script refuses (exit 2)
   and cleans up. No new stored secret copy; no `auth.json` copied; the backup never contains `.env` or
   `auth.json`.
+- Runtime rewrite check: Hermes `env_loader._sanitize_env_file_if_needed()` runs before the dotenv parse and
+  rewrites `.env` with tmp + atomic replace only when `_dotenv_rewrite()` changes it (UTF-16 BOM/NUL bytes, missing
+  final newline, or leading/trailing spaces on a non-comment line). An atomic replace of a symlink/hardlink would
+  turn the profile `.env` into a regular secret copy. A read-only byte probe of `HARD\.env` on both laptops
+  (counts only, no values) gave: 2205 bytes, 20 key lines + comments, valid UTF-8, no UTF-16/UTF-32 BOM, 0 NUL
+  bytes, 29 LF / 29 CRLF, ends with a newline, 0 lines with leading/trailing whitespace => Hermes-normalized and
+  sanitize-stable, so loading it through the link does not rewrite it. The script mirrors this check in PowerShell
+  (`Test-EnvSanitizeStable`, accepts the laptops' CRLF), prints `source_env_hermes_stable=True` in STATUS, and
+  refuses `-Apply` if the source `.env` is not normalized (a warning in dry run). After a future key rotation (HARD
+  `.env` atomically replaced) a symlink keeps pointing at the new file, while a hardlink may split into a stale
+  independent copy; re-run `-Apply` (it detects the split as kind=copy and refuses) or re-link with
+  `-EnvLinkMode Symlink` from a privileged session. Never edit secrets through the `hermes-slave` path.
 - Dry provider check (no network call): Hermes `resolve_profile_env` on the sandbox root returns
   `...\profiles\hermes-slave`, `load_hermes_dotenv()` loads the linked `.env`, `load_config()` shows
   `model.provider=custom:openkodo`, and `resolve_declared_api_key_provider("openkodo")` returns the test
@@ -132,7 +144,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File $p -Apply                   
 Expected `-Apply` output (shape; stamp/dirs counts depend on the laptop):
 
 ```
-STATUS host=SCAR hermes_home=C:\hermes\home source=HARD target=hermes-slave env_link_mode=Auto
+STATUS host=SCAR hermes_home=C:\hermes\home source=HARD target=hermes-slave env_link_mode=Auto source_env_hermes_stable=True
 STATUS target_exists=False created_by_this_script=False worker_json_exists=True job_profile=<missing>
 APPLIED profile=C:\hermes\home\profiles\hermes-slave files=4 dirs=N env_link=hardlink env_link_ok=True env_copied=False worker_json_changed=True backup=C:\hermes\home\backups\laptop-slave-<stamp>
 VERIFY job_profile=hermes-slave hermes_cmd_kept=True hermes_home_kept=True config_yaml=True env_link=hardlink env_link_ok=True env_copy_absent=True auth_json_absent=True
@@ -187,16 +199,17 @@ refused; both are single-file links with no secret copy.
 
 ## NUC verification (R2-CRED rework, 2026-12-17; laptops untouched - read-only only)
 
-- `test-laptop-profile.ps1` (sandbox in `%TEMP%`, synthetic `HARD` profile with placeholder keys): `SELFTEST_ALL_PASS`
-  (43 `SELFTEST_OK` checks, exit 0), including:
-  `apply_env_is_link_to_HARD_not_a_copy`, `apply_env_copy_absent_verify`, `apply_auth_json_not_copied`,
-  `apply_no_credential_values_copied`, `apply_no_auth_secret_files_in_profile`, `apply_source_env_unchanged`,
-  `apply_backup_contains_no_secret_values`, `apply_manifest_env_link_only`, `drycheck_payload_found`,
-  `drycheck_loads_profile_env_through_link`, `drycheck_provider_resolves_key`, `drycheck_no_real_call`,
-  `drycheck_source_env_unchanged`, `second_apply_rc0`, `second_apply_env_link_ok`, `second_apply_no_change`,
-  `rollback_worker_json_exact`, `rollback_profile_removed`, `rollback_keeps_source_env`, `rollback_keeps_foreign_dir`,
-  `hardlink_mode_apply`, `hardlink_rollback_keeps_source_env`, `symlink_mode_link_or_clean_refusal`,
-  `old_copied_env_profile_refused`, `sandbox_cleaned`.
+- `test-laptop-profile.ps1` (sandbox in `%TEMP%`, synthetic `HARD` profile with placeholder keys and CRLF `.env`
+  like the laptops): `SELFTEST_ALL_PASS` (46 `SELFTEST_OK` checks, exit 0), including:
+  `dryrun_source_env_stable`, `apply_env_is_link_to_HARD_not_a_copy`, `apply_env_copy_absent_verify`,
+  `apply_auth_json_not_copied`, `apply_no_credential_values_copied`, `apply_no_auth_secret_files_in_profile`,
+  `apply_source_env_unchanged`, `apply_backup_contains_no_secret_values`, `apply_manifest_env_link_only`,
+  `apply_marker_env_link_no_secret`, `drycheck_payload_found`, `drycheck_loads_profile_env_through_link`,
+  `drycheck_provider_resolves_key`, `drycheck_no_real_call`, `drycheck_source_env_unchanged`, `second_apply_rc0`,
+  `second_apply_env_link_ok`, `second_apply_no_change`, `rollback_worker_json_exact`, `rollback_profile_removed`,
+  `rollback_keeps_source_env`, `rollback_keeps_foreign_dir`, `hardlink_mode_apply`,
+  `hardlink_rollback_keeps_source_env`, `symlink_mode_link_or_clean_refusal`, `old_copied_env_profile_refused`,
+  `unstable_source_env_refused`, `sandbox_cleaned`.
   In the NUC session (not elevated) `Auto` chose `hardlink`; the forced-`Symlink` case is accepted either as a
   real symlink on a privileged run or a clean refusal with unchanged `worker.json` and no profile dir.
 - Earlier R1-C NUC suite results (unchanged by this rework, re-run after the fix): dispatcher suites c1 36/36,
