@@ -318,6 +318,54 @@ def test_supervisor_dry_run_reports_without_acting():
     assert p2.returncode == 0, (p2.returncode, p2.stderr)
     assert "DRYRUN" in p2.stdout and "STALE" in p2.stdout and "would" in p2.stdout, p2.stdout
     assert "no process stopped" in p2.stdout.lower()
+    # only real python/pythonw dispatcher processes may be selected, never hermes.exe job commands that quote the path
+    assert "hermes.exe" not in p2.stdout.lower() and "--usage-file" not in p2.stdout, p2.stdout[:500]
+
+
+def test_dispatcher_main_loop_logs_startup_sha_and_writes_heartbeat_each_tick():
+    tmp = TMP / "mainloop"
+    tmp.mkdir(parents=True, exist_ok=True)
+    (tmp / "config.json").write_text("{}", encoding="utf-8")
+    old = (D.BASE, D.SHARED, D.QUEUE, D.DROPPED, D.PAUSED, D.JOBS_LOCAL, D.CFGF, D.STATEF, D.LOG, D.HEARTBEAT,
+           D.D, D.write_heartbeat, D.sha12, D.log, D.time.sleep)
+    logs = []
+
+    class FakeD:
+        jobs = {}
+
+        def tick(self):
+            c = json.loads(json.dumps(D.DEFAULT_CFG))
+            c["slack"] = {"enabled": False}
+            return c
+
+    def fake_sleep(_s):
+        raise SystemExit(0)
+
+    try:
+        D.BASE, D.SHARED, D.QUEUE, D.DROPPED = tmp, tmp, tmp / "queue", tmp / "dropped"
+        D.PAUSED, D.JOBS_LOCAL = tmp / "PAUSED", tmp / "jobs"
+        D.CFGF, D.STATEF, D.LOG, D.HEARTBEAT = tmp / "config.json", tmp / "state.json", tmp / "dispatcher.log", tmp / "dispatcher-heartbeat.json"
+        D.D = FakeD
+        D.log = lambda m: logs.append(str(m))
+        D.time.sleep = fake_sleep
+        try:
+            D.main()
+        except SystemExit:
+            pass
+    finally:
+        (D.BASE, D.SHARED, D.QUEUE, D.DROPPED, D.PAUSED, D.JOBS_LOCAL, D.CFGF, D.STATEF, D.LOG, D.HEARTBEAT,
+         D.D, D.write_heartbeat, D.sha12, D.log, D.time.sleep) = old
+    start = [m for m in logs if m.startswith("dispatcher started pid=")]
+    assert start, logs[:5]
+    want_d = hashlib.sha256((DISP_DIR / "dispatcher.py").read_bytes()).hexdigest()[:12]
+    want_c = hashlib.sha256(b"{}").hexdigest()[:12]
+    assert f"dispatcher_sha={want_d}" in start[0] and f"config_sha={want_c}" in start[0], start[0]
+    tick_logs = [m for m in logs if m.startswith("TICK ")]
+    assert tick_logs and "p95=" in tick_logs[-1], logs
+    hb = json.loads((tmp / "dispatcher-heartbeat.json").read_text(encoding="utf-8"))
+    assert hb["ticks"] == 1 and len(hb["recent_tick_s"]) == 1 and hb["tick_s"] >= 0, hb
+    assert hb["dispatcher_sha"] == want_d and hb["config_sha"] == want_c, hb
+    assert time.time() - hb["at"] < 10 and hb["last_tick"] == hb["at"]
 
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]

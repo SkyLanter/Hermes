@@ -25,8 +25,12 @@ if (Test-Path -LiteralPath $Heartbeat) {
     $reason = 'heartbeat missing'
 }
 $stale = ($null -eq $age) -or ($age -gt $StaleSeconds)
+# Match ONLY the real dispatcher process: a python/pythonw process whose script argument is the test
+# dispatcher.py. Do NOT match by substring alone - job briefs (hermes.exe -p ... -z "<brief>") quote
+# this path and would otherwise match and get killed.
+$dispPattern = '^\s*"?[^"]*pythonw?(\.exe)?"?\s+"?C:\\AI\\shared\\hermes-tuning\\test-dispatcher\\dispatcher\.py"?\s*$'
 $procs = @(Get-CimInstance Win32_Process | Where-Object {
-    $_.CommandLine -and ($_.CommandLine -match 'hermes-tuning\\test-dispatcher\\dispatcher\.py')
+    $_.Name -match '^pythonw?\.exe$' -and $_.CommandLine -and ($_.CommandLine -match $dispPattern)
 })
 if (-not $stale) {
     "OK age=$age s <= $StaleSeconds s; test dispatcher pid(s): $(($procs | ForEach-Object { $_.ProcessId }) -join ',')"
@@ -47,7 +51,7 @@ if ($DryRun) {
     exit 0
 }
 foreach ($p in $procs) {
-    if ($p.CommandLine -match 'hermes-tuning\\test-dispatcher\\dispatcher\.py') {
+    if ($p.Name -match '^pythonw?\.exe$' -and $p.CommandLine -match $dispPattern) {
         Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
         "stopped test dispatcher pid $($p.ProcessId)"
     }
