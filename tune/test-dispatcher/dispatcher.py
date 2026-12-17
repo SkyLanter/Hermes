@@ -53,7 +53,7 @@ Routing core (Batch C1, audit F3-4 / F3-6 / F3-7 / E-6). Every feature has a con
     design, prototype, build, polish) is held during peak unless >= peak_min_offpeak (0.70) of its expected_minutes[type]
     falls in off-peak; brief header urgent: yes bypasses the hold. Running jobs continue; providers never change.
 """
-import ctypes, datetime, json, os, re, shutil, sqlite3, subprocess, sys, time
+import ctypes, datetime, hashlib, json, os, queue, re, shutil, sqlite3, subprocess, sys, threading, time
 from pathlib import Path
 
 BASE = Path(r"C:\AI\shared\hermes-tuning\test-dispatcher")
@@ -66,6 +66,8 @@ HERMES_HOME = Path(r"C:\hermes\home")
 CFGF = BASE / "config.json"
 STATEF = BASE / "dispatcher-state.json"
 LOG = BASE / "dispatcher.log"
+HEARTBEAT = BASE / "dispatcher-heartbeat.json"   # F3-5 dispatcher heartbeat (worker.py owns BASE/heartbeat.json)
+CALL_TIMEOUT_MAX = 15.0                          # F3-5: no synchronous slow call may block the loop longer than this
 PY_REMOTE = r"C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe"
 WORKER = r"C:\AI\shared\hermes-tuning\test-dispatcher\worker.py"
 for _d in (QUEUE, BASE / "inbox", DROPPED):
@@ -167,11 +169,46 @@ NOWIN = 0x08000000
 
 
 def run(cmd, timeout=40, inp=None):
+    """F3-5: every synchronous call is clamped to CALL_TIMEOUT_MAX (15 s) so a slow Slack/SSH/scp/report
+    call can never hang the dispatcher loop for long."""
     try:
-        p = subprocess.run(cmd, capture_output=True, timeout=timeout, creationflags=NOWIN, input=inp)
+        tout = min(float(timeout), float(CALL_TIMEOUT_MAX))
+    except Exception:
+        tout = float(CALL_TIMEOUT_MAX)
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=tout, creationflags=NOWIN, input=inp)
         return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
     except Exception as e:
         return -1, "", repr(e)
+
+
+def sha12(path) -> str:
+    """First 12 hex chars of a file's sha256 (for the startup log / heartbeat)."""
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()[:12]
+    except Exception:
+        return "missing"
+
+
+def write_heartbeat(tick_s=None, ticks=0, recent=None):
+    """F3-5 dispatcher heartbeat, written after every loop tick. Separate from worker.py's heartbeat.json."""
+    now = time.time()
+    sj(HEARTBEAT, {"at": now, "last_tick": now, "tick_s": round(float(tick_s), 4) if tick_s is not None else 0.0,
+                   "ticks": int(ticks), "pid": os.getpid(), "dispatcher_sha": sha12(Path(__file__)),
+                   "config_sha": sha12(CFGF), "recent_tick_s": list(recent or [])[-200:]})
+
+
+def tick_p95(values):
+    """p95 of a sample of tick durations (nearest-rank)."""
+    vals = sorted(float(v) for v in values if v is not None)
+    if not vals:
+        return 0.0
+    import math
+    return vals[max(0, min(len(vals) - 1, math.ceil(0.95 * len(vals)) - 1))]
 
 
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
@@ -316,13 +353,35 @@ def pull_results(name, dev, key, dest, cap_mb=None):
                 break
 
 
+_SLACK_Q = queue.Queue()
+_SLACK_THREAD = None
+_SLACK_LOCK = threading.Lock()
+
+
+def _slack_loop():
+    while True:
+        cmd = _SLACK_Q.get()
+        try:
+            rc, _, err = run(cmd, CALL_TIMEOUT_MAX)
+            if rc != 0:
+                log(f"SLACK-FAIL rc={rc} {err.strip()[:200]}")
+        except Exception as e:
+            log(f"SLACK-ERR {e!r}")
+
+
 def slack(c, text, job=None):
+    """F3-5: Slack sends run in a background daemon thread (bounded by CALL_TIMEOUT_MAX) so the
+    dispatcher loop never waits on Slack. Disabled (or notify false) -> no-op."""
+    global _SLACK_THREAD
     s = c.get("slack") or {}
     if not s.get("enabled") or (job is not None and not job.get("notify", True)):
         return
-    rc, _, err = run(["hermes", "send", "-q", "--to", s.get("target", "slack:C0CQTK01328"), text], 60)
-    if rc != 0:
-        log(f"SLACK-FAIL rc={rc} {err.strip()[:200]}")
+    cmd = ["hermes", "send", "-q", "--to", s.get("target", "slack:C0CQTK01328"), text]
+    with _SLACK_LOCK:
+        if _SLACK_THREAD is None or not _SLACK_THREAD.is_alive():
+            _SLACK_THREAD = threading.Thread(target=_slack_loop, name="slack-send", daemon=True)
+            _SLACK_THREAD.start()
+    _SLACK_Q.put(cmd)
 
 
 def kill_pid(dev, pid):
@@ -2132,13 +2191,30 @@ def main():
                 return
     sj(lock, {"pid": os.getpid()})
     d = D()
-    log("dispatcher started pid=%d" % os.getpid())
+    log("dispatcher started pid=%d dispatcher_sha=%s config_sha=%s" % (os.getpid(), sha12(Path(__file__)), sha12(CFGF)))
+    try:
+        write_heartbeat(0.0, 0, [])
+    except Exception:
+        pass
+    ticks = 0
+    recent = []
     while True:
+        t0 = time.time()
         try:
             c = d.tick()
         except Exception as e:
             log(f"TICK-ERR {e!r}")
             c = DEFAULT_CFG
+        dur = time.time() - t0
+        ticks += 1
+        recent.append(round(dur, 4))
+        if len(recent) > 200:
+            recent = recent[-200:]
+        try:
+            write_heartbeat(dur, ticks, recent)
+        except Exception:
+            pass
+        log(f"TICK {dur:.3f}s ticks={ticks} p95={tick_p95(recent):.3f}s")
         busy = any(j["state"] == "queued" for j in d.jobs.values()) or any(QUEUE.glob("*.md"))
         time.sleep(c.get("poll_busy_s", 5) if busy else c.get("poll_s", 15))
 
