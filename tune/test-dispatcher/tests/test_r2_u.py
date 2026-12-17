@@ -321,6 +321,36 @@ def test_u2_brief_header_flag_in_child_dict():
     assert r["device"] == "scar" and "unreal=yes" in r["line"], r
 
 
+def test_u2_intake_then_schedule_end_to_end():
+    """A brief with `unreal: no` + a .uproject is treated as Unreal end to end: intake -> schedule picks Scar."""
+    c = make_cfg()
+    qdir = TMP / "queue_e2e"
+    shared = TMP / "shared_e2e"
+    qdir.mkdir(parents=True, exist_ok=True)
+    shared.mkdir(parents=True, exist_ok=True)
+    txt = brief("asset fix", "kind: coding\nunreal: no\n",
+                "# Task\nOpen MyGame.uproject and fix the import.\n")
+    f = qdir / "e2e.md"
+    f.write_text(txt, encoding="utf-8")
+    old_t = time.time() - 30
+    os.utime(f, (old_t, old_t))
+    orig = (D.QUEUE, D.SHARED, D.PAUSED, D.DROPPED)
+    D.QUEUE, D.SHARED, D.PAUSED, D.DROPPED = qdir, shared, shared / "PAUSED", shared / "dropped"
+    LOGS.clear()
+    try:
+        d = make_d([], reports={"nuc": st(76), "scar": st(50), "acer": st(50)})
+        d.jobs = {}
+        d.intake(c)
+        assert len(d.jobs) == 1
+        with fake_time(NOW):
+            launched = d.schedule(c)
+    finally:
+        D.QUEUE, D.SHARED, D.PAUSED, D.DROPPED = orig
+    j = launched[0] if launched else None
+    assert j is not None and j["unreal"] is True and j["device"] == "scar", (j, LOGS)
+    assert any("WARNING" in m and "unreal: no" in m for m in LOGS), LOGS
+
+
 # ---- U-3: child of an Unreal parent inherits unreal: true ------------------------------------------------------
 def test_u3_child_inherits_from_unreal_parent():
     parent = {"id": "p1", "unreal": True}
@@ -400,6 +430,7 @@ TESTS = [
     test_u2_negative_flag_in_child_job,
     test_u2_negative_flag_at_launch,
     test_u2_brief_header_flag_in_child_dict,
+    test_u2_intake_then_schedule_end_to_end,
     test_u3_child_inherits_from_unreal_parent,
     test_gate_loop_scores_length_must_cover_loops,
 ]
