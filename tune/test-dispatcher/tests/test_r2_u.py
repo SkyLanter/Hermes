@@ -198,6 +198,19 @@ def test_u2_detect_negative_flag_vs_definitive_markers():
         assert on is False and not any("WARNING" in m for m in LOGS), (val, why, LOGS)
 
 
+def test_u2_detect_explicit_header_arg_and_bare_uproject():
+    # explicit header= argument (not only a header line in text): "no" never hides a definitive marker
+    for hv in ("no", "false", "0"):
+        LOGS.clear()
+        on, why = D.detect_unreal("Open MyGame.uproject now", "coding", hv)
+        assert on is True and any("WARNING" in m for m in LOGS), (hv, why, LOGS)
+    on, why = D.detect_unreal("open the .uproject file", "coding")
+    assert on is True and "uproject" in why, why
+    LOGS.clear()
+    child = {"id": "cx", "kind": "coding", "unreal": False, "brief": "We use Unreal Engine for this title."}
+    assert D.is_unreal_job(child) is True and any("WARNING" in m for m in LOGS), LOGS
+
+
 def test_u2_negative_flag_at_intake():
     c = make_cfg()
     qdir = TMP / "queue_u2"
@@ -426,6 +439,7 @@ TESTS = [
     test_u1_case_insensitive_engine_names_trigger,
     test_u1_bare_unreal_and_word_boundaries_do_not_trigger,
     test_u2_detect_negative_flag_vs_definitive_markers,
+    test_u2_detect_explicit_header_arg_and_bare_uproject,
     test_u2_negative_flag_at_intake,
     test_u2_negative_flag_in_child_job,
     test_u2_negative_flag_at_launch,
