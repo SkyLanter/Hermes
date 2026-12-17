@@ -1176,8 +1176,9 @@ def _dev_ram_gb(st):
 
 
 def device_check(c, j, name, st, now, cost=None):
-    """F3-4 check of one device for one job -> (True eligible | False full/offline | None settling, text, info).
-    text is the ROUTE fragment, e.g. 'ram 72% projected 77% < 80' or 'offline'."""
+    """F3-4 check of one device for one job -> (eligible: bool, text, info).
+    text is the ROUTE fragment, e.g. 'ram 72% projected 77% < 80' or 'offline'. Jobs launched on this device inside
+    the settle window are already inside projected (state pending_pct), so no settle wait is needed."""
     dev = ((c or {}).get("devices") or {}).get(name, {}) or {}
     if dev.get("disabled"):
         return False, "disabled", {}
@@ -1204,10 +1205,6 @@ def device_check(c, j, name, st, now, cost=None):
         free = rg * (100.0 - projected) / 100.0
         if free < reserve:
             return False, f"{txt} free {free:.1f}GB < {reserve:g}GB reserve", {"projected": projected, "free_gb": free}
-    settle = float((c or {}).get("settle_s", 20))
-    last = float(st.get("last_launch") or 0)
-    if st.get("settling") or (last and now - last < settle):
-        return None, f"{txt} settling", {"projected": projected}
     mj = dev.get("max_jobs")
     if mj and int(st.get("running") or 0) >= int(mj):
         return False, f"{txt} max_jobs {int(mj)}", {"projected": projected}
@@ -1229,13 +1226,13 @@ def _parts(c, j, states, now, cost=None):
 
 def route(c, j, states, now=None, health=None):
     """THE routing function (dispatcher + route-replay). Pure. states: {name: {online, worker_alive, ram, ram_gb,
-    disabled, running, settling, pending_pct, last_launch}}. Returns dict with device (name or None), held, wait,
-    hold_class, reason, parts, type, prio, line."""
+    disabled, running, pending_pct}}. Returns dict with device (name or None), held, hold_class ("" | peak | limit |
+    capacity), reason, parts, type, prio, cost_pct, line."""
     now = time.time() if now is None else float(now)
     c = c or DEFAULT_CFG
     typ, prio = job_type(j, c), job_priority(j)
     cost = ram_cost_pct(j, c)
-    res = {"device": None, "type": typ, "prio": prio, "wait": False, "held": False, "hold_class": "",
+    res = {"device": None, "type": typ, "prio": prio, "held": False, "hold_class": "",
            "reason": "", "parts": [], "cost_pct": cost, "now": now}
     # 1) per-job / global holds that do not depend on any device
     rnb = float(j.get("retry_not_before") or 0)
@@ -1265,23 +1262,17 @@ def route(c, j, states, now=None, health=None):
     for i, name in enumerate(order):
         ok, why, _info = device_check(c, j, name, states.get(name), now, cost)
         res["parts"].append(f"{name} {why}")
-        if ok is True:
+        if ok:
             res["device"] = name
             res["reason"] = "ok"
             # informational status of the remaining devices (same format as the brief's example line)
             for other in order[i + 1:]:
                 res["parts"].append(f"{other} {device_check(c, j, other, states.get(other), now, cost)[1]}")
             break
-        if ok is None:
-            res["wait"] = True
     if res["device"] is None:
         res["held"] = True
-        if res["wait"]:
-            res["hold_class"] = "settling"
-            res["reason"] = "settling: waiting for fresh RAM reading"
-        else:
-            res["hold_class"] = "capacity"
-            res["reason"] = "no device room"
+        res["hold_class"] = "capacity"
+        res["reason"] = "no device room"
     res["line"] = route_line(j, res)
     return res
 
@@ -1561,9 +1552,7 @@ class D:
                   "ram_gb": ((rep or {}).get("ram_gb") or (rep or {}).get("total_gb") or dev.get("ram_gb") or 16.0),
                   "disabled": bool(dev.get("disabled")),
                   "running": sum(1 for x in self.jobs.values() if x.get("state") == "running" and x.get("device") == name),
-                  "settling": False, "pending_pct": 0.0, "last_launch": last}
-            if rep and last and now - last < settle and float(rep.get("at", 0) or 0) < last + settle:
-                st["settling"] = True
+                  "pending_pct": 0.0, "last_launch": last}
             pend = 0.0
             for x in self.jobs.values():
                 if x.get("state") == "running" and x.get("device") == name:
@@ -1641,12 +1630,14 @@ class D:
         if route_res is None:
             route_res = j.pop("_route_res", None)
         if route_res is None:
+            # forced launch (review relaunch or manual call): log the device status as it is right now
             try:
-                route_res = self.route_job(c, j)
+                tnow = time.time()
+                route_res = {"device": name, "type": job_type(j, c), "prio": job_priority(j), "reason": "forced",
+                             "parts": _parts(c, j, self.device_states(c, tnow), tnow)}
             except Exception:
-                route_res = None
-        if route_res is None:
-            route_res = {"device": name, "type": job_type(j, c), "prio": job_priority(j), "reason": "ok", "parts": []}
+                route_res = {"device": name, "type": job_type(j, c), "prio": job_priority(j), "reason": "forced",
+                             "parts": []}
         route_res = dict(route_res)
         route_res["device"] = name
         log(route_line(j, route_res))
@@ -2060,7 +2051,7 @@ class D:
                     self.jstatus(j)  # expose hold_reason/hold_class in status.json for the dashboard
                 j["hold_reason"] = res["reason"]
                 j["hold_class"] = res.get("hold_class", "")
-                if res.get("hold_class") in ("peak", "limit", "settling"):
+                if res.get("hold_class") in ("peak", "limit"):
                     continue  # global/per-job hold: let other queued jobs behind it try
                 break  # no device room: stop the pass (FIFO, as before)
             j.pop("hold_reason", None)

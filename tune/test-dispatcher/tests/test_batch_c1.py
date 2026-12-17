@@ -292,16 +292,20 @@ def test_pending_settle_window_counts_new_launches():
     assert r["device"] == "nuc", r
 
 
-def test_settling_device_waits_not_overflow_only_if_nothing_else():
-    c = make_cfg(TMP / "p_r8")
-    now = 1000.0
-    s = states3(nuc=st(40, settling=True, last_launch=now - 3))
-    r = D.route(c, job("x", typ="coding"), s, now, health=NOHEALTH)
-    assert r["device"] == "scar", r  # nuc settling -> overflow is allowed while pending RAM is counted
-    s = states3(nuc=st(40, settling=True, last_launch=now - 3), scar=st(online=False), acer=st(online=False))
-    r = D.route(c, job("x", typ="coding"), s, now, health=NOHEALTH)
-    assert r["device"] is None and r["wait"] and r["hold_class"] == "settling", r
-    assert "settling" in r["reason"], r
+def test_second_launch_uses_pending_projection_not_settle_wait():
+    """F3-4: after a launch on nuc its RAM% is not in the reading yet; the projection counts it, so nuc can take a
+    second job immediately when it still fits (no legacy settle wait) and a third overflows when it does not."""
+    p = write_providers(TMP / "p_r8", 1000.0)
+    c = make_cfg(p)
+    c["max_builds"] = 5
+    c["max_builds_per_game"] = 5
+    j1, j2, j3 = job("a1", typ="build", queued_at=1), job("a2", typ="build", queued_at=2), job("a3", typ="build", queued_at=3)
+    d = make_d([j1, j2, j3], reports={"nuc": st(40, last_launch=0.0), "scar": st(50), "acer": st(50)}, last_launch={"scar": 1000.0, "acer": 1000.0})
+    with fake_time(1000.0):
+        launched = [x["id"] for x in d.schedule(c)]
+    # nuc: 40+15=55 (a1), then 40+15+15 pending=70 (a2), then 40+15+30 pending=85 >= 80 -> a3 overflows to scar
+    assert launched == ["a1", "a2", "a3"], launched
+    assert j1["device"] == "nuc" and j2["device"] == "nuc" and j3["device"] == "scar", (j1.get("device"), j2.get("device"), j3.get("device"))
 
 
 def test_nuc_first_configurable_and_only_configured_devices():
@@ -687,7 +691,7 @@ TESTS = [
     test_ram_cost_table_and_default,
     test_reserve_gb_blocks_small_device,
     test_pending_settle_window_counts_new_launches,
-    test_settling_device_waits_not_overflow_only_if_nothing_else,
+    test_second_launch_uses_pending_projection_not_settle_wait,
     test_nuc_first_configurable_and_only_configured_devices,
     test_route_line_format,
     test_providers_all_limited_holds_with_reason,
