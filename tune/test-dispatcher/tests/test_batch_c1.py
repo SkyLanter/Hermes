@@ -218,13 +218,19 @@ def test_route_nuc_over_80_hard_to_scar_easy_to_acer():
     assert ">= 80" in " | ".join(r["parts"]), r["parts"]
 
 
-def test_route_scar_full_or_offline_acer_taken():
+def test_route_scar_full_or_offline_hard_queues_easy_gets_acer():
+    """R1-C C4: a hard job never falls over to the Acer; an easy job does."""
     c = make_cfg(TMP / "p_r3")
-    s = states3(nuc=st(82), scar=st(80), acer=st(40))  # scar 80+15=95 >= 85
+    s = states3(nuc=st(82), scar=st(80), acer=st(40))  # scar 80+15=95 >= 85, acer fine but hard-forbidden
     r = D.route(c, job("h", typ="build"), s, MON_0100, health=NOHEALTH)
+    assert r["device"] is None and r["held"] and r["hold_class"] == "capacity", r
+    assert "acer" not in r["line"], r["line"]
+    r = D.route(c, job("e", typ="build", difficulty="easy"), s, MON_0100, health=NOHEALTH)
     assert r["device"] == "acer", r
     s = states3(nuc=st(82), scar=st(online=False), acer=st(40))
     r = D.route(c, job("h", typ="build"), s, MON_0100, health=NOHEALTH)
+    assert r["device"] is None and "scar offline" in " | ".join(r["parts"]), r
+    r = D.route(c, job("e", typ="writing", difficulty="easy"), s, MON_0100, health=NOHEALTH)
     assert r["device"] == "acer" and "scar offline" in " | ".join(r["parts"]), r
 
 
@@ -330,12 +336,15 @@ def test_nuc_first_configurable_and_only_configured_devices():
 def test_route_line_format():
     c = make_cfg(TMP / "p_line")
     s = states3(nuc=st(72), scar=st(online=False), acer=st(50))
-    r = D.route(c, job("job-1", typ="build"), s, MON_0100, health=NOHEALTH)
+    r = D.route(c, job("job-1", typ="build", difficulty="easy"), s, MON_0100, health=NOHEALTH)
     line = r["line"]
-    rx = r"^ROUTE job-1 type=build prio=normal -> acer \| nuc ram 72% projected 87% >= 80 \| scar offline \| acer ram 50% projected 65% < 85 \| reason=ok$"
+    rx = r"^ROUTE job-1 type=build prio=normal -> acer \| nuc ram 72% projected 87% >= 80 \| acer ram 50% projected 65% < 85 \| scar offline \| reason=ok$"
     assert re.match(rx, line), line
+    # same states, hard job: the Acer is not in the order at all (R1-C C4)
+    rh = D.route(c, job("job-3", typ="build", difficulty="hard"), s, MON_0100, health=NOHEALTH)
+    assert re.match(r"^ROUTE job-3 type=build prio=normal -> none \| nuc ram 72% projected 87% >= 80 \| scar offline \| reason=no device room$", rh["line"]), rh["line"]
     r2 = D.route(c, job("job-2", typ="polish", prio="high"), states3(), MON_0100, health=NOHEALTH)
-    assert re.match(r"^ROUTE job-2 type=polish prio=high -> nuc \| nuc ram 50% projected 60% < 80 \| scar ram 50% projected 60% < 85 \| acer ram 50% projected 60% < 85 \| reason=ok$", r2["line"]), r2["line"]
+    assert re.match(r"^ROUTE job-2 type=polish prio=high -> nuc \| nuc ram 50% projected 60% < 80 \| scar ram 50% projected 60% < 85 \| reason=ok$", r2["line"]), r2["line"]
 
 
 # ---- F3-6 provider health -------------------------------------------------------------------------------------
@@ -675,7 +684,11 @@ def test_hold_reason_written_to_status_and_no_internal_keys():
 def test_laptop_cross_overflow_and_running_job_during_peak():
     c = make_cfg(TMP / "p_x", peak_hold_enabled=True)
     s = states3(nuc=st(79), scar=st(80), acer=st(50))          # nuc 79+15=94 >= 80; scar 80+15=95 >= 85; acer ok
-    assert D.route(c, job("h", typ="build", difficulty="hard"), s, SAT_0200, health=NOHEALTH)["device"] == "acer"
+    # R1-C C4: no laptop-to-laptop overflow may put a hard job on the Acer -> it waits (held, capacity)
+    r = D.route(c, job("h", typ="build", difficulty="hard"), s, SAT_0200, health=NOHEALTH)
+    assert r["device"] is None and r["held"] and r["hold_class"] == "capacity", r
+    r = D.route(c, job("e", typ="build", difficulty="easy"), s, SAT_0200, health=NOHEALTH)
+    assert r["device"] == "acer", r
     s = states3(nuc=st(79), scar=st(50), acer=st(84))          # nuc 79+2=81 >= 80; acer 84+2=86 >= 85 -> easy goes to scar
     assert D.route(c, job("e", typ="writing", difficulty="easy"), s, SAT_0200, health=NOHEALTH)["device"] == "scar"
     # a heavy job already running during peak is never requeued/held by schedule()
@@ -739,7 +752,7 @@ TESTS = [
     test_queue_key_priority_then_fifo,
     test_route_nuc_first,
     test_route_nuc_over_80_hard_to_scar_easy_to_acer,
-    test_route_scar_full_or_offline_acer_taken,
+    test_route_scar_full_or_offline_hard_queues_easy_gets_acer,
     test_route_all_full_or_offline_queues,
     test_projected_ram_blocks_and_passes,
     test_ram_cost_table_and_default,

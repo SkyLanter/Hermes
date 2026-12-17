@@ -50,6 +50,18 @@ same tested change as the test worker (`tune\test-dispatcher\worker.py`):
 
 `worker.json` in this folder is the proposed live config (`"job_profile": "hermes-slave"`).
 
+## Laptops (R1-C C2, read-only evidence 2026-12-17)
+
+Both laptops (Scar, Acer) run the same `worker.py` (sha256 `021c3a474675`, 27870 B, identical to the NUC live
+`C:\AI\device-router\worker.py`) and today launch hard jobs with `-p hard` and easy jobs with no `-p` (default
+profile). Their `C:\hermes\home\profiles` contains only `HARD` - no `hermes-slave` profile exists on either
+laptop. Decision: create `hermes-slave` on each laptop by cloning `HARD`, and set `worker.json`
+`"job_profile": "hermes-slave"` (exact steps, backup and rollback: `..\laptop-profile\README.md`, script
+`setup-laptop-slave-profile.ps1`). The same `worker.py.patch` (or the REWORK1 B reconciled `worker.py`) applies to
+the laptop files because they are byte-identical to the NUC live file. Laptop `worker.json` files keep their own
+`hermes_cmd`/`env` keys (Acer uses `C:\hermes\payload\venv\Scripts\python.exe -m hermes_cli.main` with
+`PYTHONPATH`); the setup script preserves them.
+
 ## Apply (Retard, merge time)
 
 ```powershell

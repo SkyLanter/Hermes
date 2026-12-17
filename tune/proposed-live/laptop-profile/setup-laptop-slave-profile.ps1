@@ -1,0 +1,253 @@
+# setup-laptop-slave-profile.ps1 - R1-C C2: create the 'hermes-slave' profile on a laptop (clone of HARD) and
+# point the laptop worker at it (worker.json "job_profile": "hermes-slave").
+#
+# Runs ON the laptop (Scar / Acer) at merge time by Retard. NOT run by the tuning job (laptops are read-only here).
+# Default is a DRY RUN: prints WHATIF lines and changes nothing. Add -Apply to write. -Rollback undoes one apply
+# (it executes the rollback; add -DryRun to only print what a rollback would do).
+#
+# What -Apply does (in this order):
+#   1. refuses when a device-router worker.py process is running (unless -AllowRunning): the running worker keeps
+#      the old worker.json in memory, and a job must not be launched in the middle of the switch;
+#   2. refuses when profiles\hermes-slave already exists and was NOT created by this script (marker file
+#      .tune-r1c-profile.json) - an existing profile is never overwritten or deleted;
+#   3. writes a backup folder <HermesHome>\backups\laptop-slave-<stamp>\ with worker.json (if present) and
+#      manifest.json (schema, paths, sha256 before, created flags) BEFORE changing anything;
+#   4. copies the clone set from profiles\HARD to profiles\hermes-slave: config.yaml, .env, SOUL.md, hwiki.json,
+#      log_hash_salt and the dirs plugins, skills, memories, hooks, platforms, skins. It does NOT copy state.db*,
+#      locks, logs, sessions, cron, caches, backups, telemetry, pairing, plans, projects.db, plugin-data, runtime;
+#   5. writes profiles\hermes-slave\profile.yaml (display name/description) and the marker file;
+#   6. sets "job_profile": "hermes-slave" in worker.json, keeping every other key (hermes_cmd, hermes_home, env)
+#      untouched; writes UTF-8 without BOM so json.load() in worker.py can read it.
+# Idempotent: a second -Apply after a successful apply prints SLAVE-EXISTS / VERIFY lines and exits 0.
+#
+# Rollback: -Rollback [-RollbackStamp <stamp>] (default: newest laptop-slave-* manifest): restores worker.json
+# byte-for-byte from the backup and removes the profile dir only when the manifest says this script created it.
+#
+# Exit codes: 0 ok / nothing to do; 2 refused or failed.
+[CmdletBinding()]
+param(
+    [string]$HermesHome = 'C:\hermes\home',
+    [string]$SourceProfile = 'HARD',
+    [string]$TargetProfile = 'hermes-slave',
+    [string]$WorkerJson = 'C:\AI\device-router\worker.json',
+    [string]$BackupRoot = '',
+    [switch]$Apply,
+    [switch]$DryRun,
+    [switch]$Rollback,
+    [string]$RollbackStamp = '',
+    [switch]$AllowRunning
+)
+$ErrorActionPreference = 'Stop'
+if (-not $BackupRoot) { $BackupRoot = Join-Path $HermesHome 'backups' }
+$profilesDir = Join-Path $HermesHome 'profiles'
+$src = Join-Path $profilesDir $SourceProfile
+$dst = Join-Path $profilesDir $TargetProfile
+$markerName = '.tune-r1c-profile.json'
+$cloneDirs = @('plugins', 'skills', 'memories', 'hooks', 'platforms', 'skins')
+$cloneFiles = @('config.yaml', '.env', 'SOUL.md', 'hwiki.json', 'log_hash_salt')
+$excluded = @('state.db', 'sessions', 'cron', 'logs', 'backups', 'cache', 'audio_cache', 'image_cache', 'telemetry',
+              'pairing', 'plans', 'projects.db', 'plugin-data', 'runtime', 'plugin-update-checks', 'workspace')
+
+function Say([string]$m) { Write-Output $m }
+function Fail([string]$m) { Write-Output ("SLAVE-REFUSED " + $m); exit 2 }
+function Get-Sha256([string]$p) {
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return '' }
+    return (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLower()
+}
+function Get-WorkerPid {
+    $p = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match 'device-router\\worker\.py' } | Select-Object -First 1
+    if ($p) { return [int]$p.ProcessId }
+    return 0
+}
+function Read-JsonFile([string]$p) {
+    $raw = [IO.File]::ReadAllText($p, [Text.Encoding]::UTF8)
+    if ($raw.Length -gt 0 -and $raw[0] -eq [char]0xFEFF) { $raw = $raw.Substring(1) }
+    return ($raw | ConvertFrom-Json)
+}
+function Write-JsonNoBom([string]$p, $obj) {
+    $json = $obj | ConvertTo-Json -Depth 12
+    $enc = New-Object System.Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText($p, $json + "`r`n", $enc)
+}
+function New-Backup([string]$stamp) {
+    $dir = Join-Path $BackupRoot ("laptop-slave-" + $stamp)
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $hadWorker = Test-Path -LiteralPath $WorkerJson -PathType Leaf
+    $wsha = ''
+    if ($hadWorker) {
+        Copy-Item -LiteralPath $WorkerJson -Destination (Join-Path $dir 'worker.json') -Force
+        $wsha = Get-Sha256 $WorkerJson
+    }
+    $man = [ordered]@{
+        schema = 'hermes-laptop-slave/1'
+        stamp = $stamp
+        hermes_home = $HermesHome
+        source_profile = $SourceProfile
+        target_profile = $TargetProfile
+        worker_json = $WorkerJson
+        worker_json_existed = $hadWorker
+        worker_json_sha256_before = $wsha
+        created_profile = $false
+        worker_json_changed = $false
+    }
+    Write-JsonNoBom (Join-Path $dir 'manifest.json') $man
+    return @{ dir = $dir; manifest = $man }
+}
+
+# ---------------------------------------------------------------- ROLLBACK
+if ($Rollback) {
+    if (-not (Test-Path -LiteralPath $BackupRoot)) { Fail "no backup root $BackupRoot" }
+    $cands = @(Get-ChildItem -LiteralPath $BackupRoot -Directory -Filter 'laptop-slave-*' -ErrorAction SilentlyContinue |
+        Sort-Object Name)
+    if ($cands.Count -eq 0) { Fail "no laptop-slave-* backup under $BackupRoot" }
+    $pick = $null
+    if ($RollbackStamp) {
+        $pick = $cands | Where-Object { $_.Name -eq ("laptop-slave-" + $RollbackStamp) } | Select-Object -First 1
+        if (-not $pick) { Fail "backup laptop-slave-$RollbackStamp not found" }
+    } else {
+        $pick = $cands[-1]
+    }
+    $mp = Join-Path $pick.FullName 'manifest.json'
+    if (-not (Test-Path -LiteralPath $mp)) { Fail "manifest missing in $($pick.FullName)" }
+    $man = Read-JsonFile $mp
+    if ($DryRun) {
+        Say ("WHATIF rollback: would restore " + $man.worker_json + " from " + (Join-Path $pick.FullName 'worker.json'))
+        Say ("WHATIF rollback: would remove profile dir " + $dst + " (created_profile=" + $man.created_profile + ")")
+        Say ("ROLLBACK-DRYRUN backup=" + $pick.Name)
+        exit 0
+    }
+    if ($man.worker_json_existed) {
+        $bk = Join-Path $pick.FullName 'worker.json'
+        if (-not (Test-Path -LiteralPath $bk)) { Fail "backup worker.json missing in $($pick.FullName)" }
+        Copy-Item -LiteralPath $bk -Destination $man.worker_json -Force
+        $after = Get-Sha256 $man.worker_json
+        if ($after -ne $man.worker_json_sha256_before) { Fail "worker.json restore hash mismatch ($after)" }
+        Say ("ROLLBACK worker.json restored sha256=" + $after.Substring(0, 12) + " from=" + $pick.Name)
+    }
+    if ($man.created_profile -and (Test-Path -LiteralPath $dst)) {
+        $mk = Join-Path $dst $markerName
+        if (-not (Test-Path -LiteralPath $mk)) { Fail "refusing to delete $dst - no $markerName marker (not created by this script)" }
+        Remove-Item -LiteralPath $dst -Recurse -Force
+        Say ("ROLLBACK profile removed " + $dst)
+    }
+    Say ("ROLLBACK-OK backup=" + $pick.Name)
+    exit 0
+}
+
+# ---------------------------------------------------------------- VALIDATE / STATUS
+if (-not (Test-Path -LiteralPath $src -PathType Container)) { Fail "source profile dir not found: $src" }
+$exists = Test-Path -LiteralPath $dst -PathType Container
+$markerPath = Join-Path $dst $markerName
+$createdByUs = $exists -and (Test-Path -LiteralPath $markerPath -PathType Leaf)
+$workerObj = $null
+$workerExists = Test-Path -LiteralPath $WorkerJson -PathType Leaf
+if ($workerExists) { try { $workerObj = Read-JsonFile $WorkerJson } catch { Fail "worker.json unreadable: $WorkerJson" } }
+$hasKey = $false; $curVal = ''
+if ($workerObj -ne $null -and ($workerObj.PSObject.Properties.Name -contains 'job_profile')) {
+    $hasKey = $true; $curVal = [string]$workerObj.job_profile
+}
+
+Say ("STATUS host=" + $env:COMPUTERNAME + " hermes_home=" + $HermesHome + " source=" + $SourceProfile + " target=" + $TargetProfile)
+Say ("STATUS target_exists=" + $exists + " created_by_this_script=" + $createdByUs + " worker_json_exists=" + $workerExists + " job_profile=" + $(if ($hasKey) { $curVal } else { '<missing>' }))
+
+if ($exists -and -not $createdByUs) { Fail "profile dir $dst already exists and was not created by this script; left untouched" }
+if (-not $workerExists) { Fail "worker.json not found: $WorkerJson" }
+if ($workerObj.PSObject.Properties.Name -contains 'job_profile' -and $curVal -ne $TargetProfile -and -not $exists) {
+    Fail "worker.json already has job_profile='$curVal' (expected '$TargetProfile' or missing); left untouched"
+}
+if ($exists -and $createdByUs -and $hasKey -and $curVal -eq $TargetProfile) {
+    $nSrc = @(Get-ChildItem -LiteralPath $src -Force | Where-Object { $cloneFiles -contains $_.Name -or $cloneDirs -contains $_.Name }).Count
+    Say ("SLAVE-EXISTS created_by_this_script=True worker_job_profile=" + $curVal + " - nothing to do (idempotent)")
+    Say ("VERIFY profile_dir=True profile_yaml=" + (Test-Path -LiteralPath (Join-Path $dst 'profile.yaml')) + " config_yaml=" + (Test-Path -LiteralPath (Join-Path $dst 'config.yaml')) + " env_file=" + (Test-Path -LiteralPath (Join-Path $dst '.env')))
+    exit 0
+}
+
+$wp = Get-WorkerPid
+if ($Apply -and $wp -ne 0 -and -not $AllowRunning) {
+    Fail "device-router worker.py is running (pid $wp); stop the laptop worker during the merge window first (or pass -AllowRunning)"
+}
+
+# ---------------------------------------------------------------- PLAN / APPLY
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$plan = @()
+foreach ($f in $cloneFiles) {
+    if (Test-Path -LiteralPath (Join-Path $src $f) -PathType Leaf) {
+        $plan += ("file " + $f + " (" + (Get-Item -LiteralPath (Join-Path $src $f)).Length + " B)")
+    }
+}
+foreach ($d in $cloneDirs) {
+    if (Test-Path -LiteralPath (Join-Path $src $d) -PathType Container) {
+        $n = @(Get-ChildItem -LiteralPath (Join-Path $src $d) -Recurse -Force -ErrorAction SilentlyContinue |
+            Where-Object { -not $_.PSIsContainer }).Count
+        $plan += ("dir " + $d + "/ (" + $n + " files)")
+    }
+}
+foreach ($x in $excluded) {
+    if (Test-Path -LiteralPath (Join-Path $src $x)) { $plan += ("skip " + $x) }
+}
+if (-not $Apply -or $DryRun) {
+    Say ("WHATIF clone " + $src + " -> " + $dst + " : " + ($plan -join '; '))
+    Say ("WHATIF write " + (Join-Path $dst 'profile.yaml') + " (display_name Hermes's slave / laptop job profile)")
+    Say ("WHATIF set worker.json job_profile=" + $TargetProfile + " in " + $WorkerJson + " (keep hermes_cmd, hermes_home, env)")
+    Say ("WHATIF backup " + (Join-Path $BackupRoot ("laptop-slave-" + $stamp)) + " (worker.json + manifest.json)")
+    Say ("SLAVE-DRYRUN target=" + $TargetProfile + " - nothing changed (add -Apply)")
+    exit 0
+}
+
+$bk = New-Backup $stamp
+New-Item -ItemType Directory -Path $dst -Force | Out-Null
+$copiedFiles = 0
+foreach ($f in $cloneFiles) {
+    $sp = Join-Path $src $f
+    if (Test-Path -LiteralPath $sp -PathType Leaf) {
+        Copy-Item -LiteralPath $sp -Destination (Join-Path $dst $f) -Force
+        $copiedFiles++
+    }
+}
+$copiedDirs = 0
+foreach ($d in $cloneDirs) {
+    $sp = Join-Path $src $d
+    if (Test-Path -LiteralPath $sp -PathType Container) {
+        Copy-Item -LiteralPath $sp -Destination (Join-Path $dst $d) -Recurse -Force
+        $copiedDirs++
+    }
+}
+foreach ($d in @('memories', 'workspace')) {
+    $dp = Join-Path $dst $d
+    if (-not (Test-Path -LiteralPath $dp)) { New-Item -ItemType Directory -Path $dp -Force | Out-Null }
+}
+$enc = New-Object System.Text.UTF8Encoding($false)
+$profileYaml = @"
+display_name: "Hermes's slave"
+description: "Laptop job profile (cloned from $SourceProfile for device-router jobs, R1-C C2)."
+description_auto: false
+"@
+[IO.File]::WriteAllText((Join-Path $dst 'profile.yaml'), $profileYaml + "`n", $enc)
+$marker = [ordered]@{
+    schema = 'hermes-laptop-slave-profile/1'
+    created_by = 'tune/proposed-live/laptop-profile/setup-laptop-slave-profile.ps1'
+    source_profile = $SourceProfile
+    target_profile = $TargetProfile
+    backup = $bk.dir
+    stamp = $stamp
+}
+Write-JsonNoBom (Join-Path $dst $markerName) $marker
+
+$changed = $false
+if (-not ($hasKey -and $curVal -eq $TargetProfile)) {
+    $workerObj | Add-Member -NotePropertyName job_profile -NotePropertyValue $TargetProfile -Force
+    Write-JsonNoBom $WorkerJson $workerObj
+    $changed = $true
+}
+$bk.manifest.created_profile = $true
+$bk.manifest.worker_json_changed = $changed
+Write-JsonNoBom (Join-Path $bk.dir 'manifest.json') $bk.manifest
+# re-read the written worker.json (verify as the worker would see it)
+$check = Read-JsonFile $WorkerJson
+$ok = ($check.PSObject.Properties.Name -contains 'job_profile') -and ([string]$check.job_profile -eq $TargetProfile)
+Say ("APPLIED profile=" + $dst + " files=" + $copiedFiles + " dirs=" + $copiedDirs + " worker_json_changed=" + $changed + " backup=" + $bk.dir)
+Say ("VERIFY job_profile=" + $(if ($ok) { [string]$check.job_profile } else { 'MISSING' }) + " hermes_cmd_kept=" + ($null -ne $check.hermes_cmd) + " hermes_home_kept=" + ($null -ne $check.hermes_home) + " config_yaml=" + (Test-Path -LiteralPath (Join-Path $dst 'config.yaml')) + " env_file=" + (Test-Path -LiteralPath (Join-Path $dst '.env')))
+if (-not $ok) { Fail "verification failed: worker.json job_profile not $TargetProfile after write" }
+if ($env:HERMES_SLAVE_SETUP_TEST -eq '1') { Say ("STAMP=" + $stamp) }
+exit 0

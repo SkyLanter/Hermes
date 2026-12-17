@@ -67,8 +67,7 @@
     "nuc_first": true,
     "overflow_order": {
         "hard": [
-            "scar",
-            "acer"
+            "scar"
         ],
         "easy": [
             "acer",

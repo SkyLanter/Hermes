@@ -5,12 +5,12 @@
      "slack": {"enabled": True, "target": "slack:C0CQTK01328", "progress_min": 10, "status_min": 30},
      "review": {"enabled": True, "mode": "hermes-self", "pass_score": 9, "min_loops": 5, "max_loops": 2},
 +    # Laptop worker auto-restart (merge-time patch, off by default): when a remote device's report says
-+    # worker_alive=false (or the SSH report fails), run `schtasks /Run /TN DeviceRouterWorker` on that laptop
-+    # over SSH at most once per restart_cooldown_s. Requires the DeviceRouterWorker scheduled task installed by
-+    # tune\proposed-live\laptop-runners\install-laptop-runner-task.ps1. Local (NUC) workers are never touched.
++    # worker_alive=false (or the SSH report fails), run `schtasks /Run /TN HermesMerge-DeviceRouterWorker` on that laptop
++    # over SSH at most once per restart_cooldown_s. Requires the HermesMerge-DeviceRouterWorker scheduled task installed by
++    # E-9-laptop-autostart (repo-D merge-scripts, E-9-apply.ps1). Local (NUC) workers are never touched.
 +    "auto_restart_worker": False,
 +    "restart_cooldown_s": 300,
-+    "restart_task_name": "DeviceRouterWorker",
++    "restart_task_name": "HermesMerge-DeviceRouterWorker",
  }
  
  
@@ -22,7 +22,7 @@
 +
 +
 +def maybe_restart_worker(name, dev, c, now=None):
-+    """Restart a dead REMOTE laptop worker via its scheduled task (`schtasks /Run /TN DeviceRouterWorker`) over SSH.
++    """Restart a dead REMOTE laptop worker via its scheduled task (`schtasks /Run /TN HermesMerge-DeviceRouterWorker`) over SSH.
 +    Off by default: does nothing unless config.json sets "auto_restart_worker": true. Never touches the local NUC
 +    worker, and does nothing while PAUSED / STOP exists. At most one attempt per device per restart_cooldown_s
 +    (default 300 s). Returns True only when the restart command returned rc 0."""
@@ -36,7 +36,7 @@
 +    if last and now - last < cool:
 +        return False
 +    _WORKER_RESTARTS[name] = now
-+    task = str(c.get("restart_task_name") or "DeviceRouterWorker")
++    task = str(c.get("restart_task_name") or "HermesMerge-DeviceRouterWorker")
 +    rc, out, err = run(SSH + [dev.get("ssh", ""), f"schtasks /Run /TN {task}"], 25)
 +    log(f"WORKER-RESTART {name} rc={rc} task={task} {('OK' if rc == 0 else (err or out).strip()[:160])}")
 +    return rc == 0

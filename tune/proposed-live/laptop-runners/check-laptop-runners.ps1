@@ -2,7 +2,7 @@
 #
 # For each laptop (Scar, Acer) it runs only read-only commands (process list, heartbeat.json read,
 # Get-ScheduledTask read, worker.log tail) and prints:
-#   worker process (pid, start time, command line), heartbeat age + pid, DeviceRouterWorker task state,
+#   worker process (pid, start time, command line), heartbeat age + pid, HermesMerge-DeviceRouterWorker task state,
 #   last run/result/next run, last worker.log line, and a verdict.
 # Nothing is started, stopped, installed or modified; the SSH session closes before the script exits.
 # Exit code 0 when every laptop is reachable, a worker.py process is running and heartbeat age <= HeartbeatMaxAgeS;
@@ -44,7 +44,7 @@ if (Test-Path -LiteralPath $hbPath) {
         $o += ('HEARTBEAT_RAM=' + $hb.ram)
     } catch { $o += 'HEARTBEAT_AGE_S=unreadable' }
 } else { $o += 'HEARTBEAT_AGE_S=missing' }
-$t = Get-ScheduledTask -TaskName 'DeviceRouterWorker' -TaskPath '\' -ErrorAction SilentlyContinue
+$t = Get-ScheduledTask -TaskName 'HermesMerge-DeviceRouterWorker' -TaskPath '\' -ErrorAction SilentlyContinue
 if ($t) {
     $ti = $t | Get-ScheduledTaskInfo
     $o += ('TASK_STATE=' + $t.State)
@@ -95,7 +95,7 @@ foreach ($h in $Hosts) {
     }
     if ($vals['TASK_STATE']) {
         if ($vals['TASK_STATE'] -eq 'not-installed') {
-            Write-Output '  task           : DeviceRouterWorker not installed'
+            Write-Output '  task           : HermesMerge-DeviceRouterWorker not installed'
         } else {
             Write-Output ("  task           : state={0} last_run={1} last_result={2} next_run={3}" -f $vals['TASK_STATE'], $vals['TASK_LAST_RUN'], $vals['TASK_LAST_RESULT'], $vals['TASK_NEXT_RUN'])
         }
@@ -104,7 +104,7 @@ foreach ($h in $Hosts) {
     $ok = $workerOk -and $ageOk
     if (-not $ok) { $allOk = $false }
     $verdict = if ($ok) { 'OK (worker running, heartbeat fresh)' } else { 'FAIL (worker missing or heartbeat stale)' }
-    if ($vals['TASK_STATE'] -eq 'not-installed') { $verdict += ' [DeviceRouterWorker task not installed]' }
+    if ($vals['TASK_STATE'] -eq 'not-installed') { $verdict += ' [HermesMerge-DeviceRouterWorker task not installed]' }
     Write-Output ("  verdict        : {0}" -f $verdict)
     Write-Output ''
 }

@@ -30,10 +30,15 @@ def test_overflow_sim_scenarios_against_test_dispatcher():
     out = OV.run_sim(str(DISP_DIR / "dispatcher.py"), None)
     assert out["all_pass"], json.dumps(out, indent=1)
     got = {r["scenario"]: r["got"] for r in out["scenarios"]}
-    assert got == {"nuc83-hard": "scar", "nuc83-easy": "acer", "scar-offline-hard": "acer",
+    assert got == {"nuc83-hard": "scar", "nuc83-easy": "acer", "scar-offline-hard": "queue (none)",
+                   "scar-offline-easy": "acer", "scar-full-hard": "queue (none)",
                    "both-offline": "queue (none)"}, got
     for r in out["scenarios"]:
         assert "nuc ram 83%" in " | ".join(r["parts"]), r
+    # R1-C C4: hard scenarios (scar offline / scar full / both offline) never mention the Acer at all
+    for r in out["scenarios"]:
+        if r["scenario"].endswith("-hard"):
+            assert "acer" not in r["line"].lower(), r["line"]
     assert out["routing_function"] == "route()", out["routing_function"]
 
 
@@ -42,8 +47,8 @@ def test_overflow_sim_cli_json_exit_zero():
                        capture_output=True, text=True, timeout=60)
     assert p.returncode == 0, p.stdout[-400:] + p.stderr[-400:]
     data = json.loads(p.stdout)
-    assert data["all_pass"] is True and len(data["scenarios"]) == 4
-    # all four scenarios are recorded as PASS with a ROUTE line
+    assert data["all_pass"] is True and len(data["scenarios"]) == 6
+    # all six scenarios are recorded as PASS with a ROUTE line
     assert all(r["line"].startswith("ROUTE ") for r in data["scenarios"])
 
 
@@ -73,7 +78,8 @@ def test_patch_is_opt_in_and_targets_remote_only():
     text = (PACKAGE / "restart-dead-worker.patch").read_text(encoding="utf-8")
     assert '"auto_restart_worker": False' in text
     assert '"restart_cooldown_s": 300' in text
-    assert '"restart_task_name": "DeviceRouterWorker"' in text
+    assert '"restart_task_name": "HermesMerge-DeviceRouterWorker"' in text
+    assert "E-9-laptop-autostart" in text            # the one installer that registers that task name
     assert "def maybe_restart_worker" in text
     assert "dev.get(\"local\")" in text
     assert "schtasks /Run /TN {task}" in text
@@ -83,28 +89,22 @@ def test_patch_is_opt_in_and_targets_remote_only():
 
 
 def test_package_files_present_and_documented():
-    for name in ("install-laptop-runner-task.ps1", "uninstall-laptop-runner-task.ps1",
-                 "check-laptop-runners.ps1", "restart-dead-worker.patch", "README.md"):
+    """R1-C C3: ONE task name, ONE installer. E-9-laptop-autostart (repo-D) registers the task; this package no
+    longer ships a competing installer - only the read-only check, the opt-in restart patch and the README."""
+    for name in ("check-laptop-runners.ps1", "restart-dead-worker.patch", "README.md"):
         p = PACKAGE / name
         assert p.is_file() and p.stat().st_size > 500, name
-    inst = (PACKAGE / "install-laptop-runner-task.ps1").read_text(encoding="utf-8")
-    assert "-MultipleInstances IgnoreNew" in inst
-    assert "-RestartCount 3" in inst
-    assert "-AtLogOn" in inst and "-RepetitionInterval" in inst
-    assert "pythonw" in inst.lower() and "worker.py" in inst
-    assert "Export-ScheduledTask" in inst
+    # the old competing installer is gone (single owner = E-9), not even as a backup copy in the repo
+    for gone in ("install-laptop-runner-task.ps1", "uninstall-laptop-runner-task.ps1"):
+        assert not (PACKAGE / gone).exists(), gone
     chk = (PACKAGE / "check-laptop-runners.ps1").read_text(encoding="utf-8")
     assert "-EncodedCommand" in chk and "BatchMode=yes" in chk
     assert "Stop-Process" not in chk and "Start-ScheduledTask" not in chk and "Unregister-" not in chk
+    assert "HermesMerge-DeviceRouterWorker" in chk
     readme = (PACKAGE / "README.md").read_text(encoding="utf-8")
     assert "Post-reboot check steps" in readme and "Rollback" in readme and "Backups" in readme
-
-
-def test_uninstall_is_guarded():
-    text = (PACKAGE / "uninstall-laptop-runner-task.ps1").read_text(encoding="utf-8")
-    assert "Unregister-ScheduledTask" in text and "Register-ScheduledTask" in text
-    assert "worker\\.py" in text and "Stop-Process" in text
-    assert "[switch]$StopWorker" in text
+    assert "HermesMerge-DeviceRouterWorker" in readme
+    assert "E-9-laptop-autostart" in readme and "hermes-slave" in readme and "laptop-profile" in readme
 
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]

@@ -17,6 +17,8 @@ Routing (config.json, all values editable live):
   * NUC takes the job while its RAM < devices.nuc.ram_gate_pct (80).
   * Otherwise overflow by difficulty: hard -> Scar first, easy -> Acer first (difficulty_map). A laptop takes a job
     while its RAM < its gate (85) and it is online; if the preferred one is over/offline, the other one is used.
+  * R1-U Unreal exception (Boss 07:33 PT Dec 17): Unreal jobs go NUC -> Scar -> Acer last resort (easy Unreal only;
+    hard never on the Acer). Detection and exact rules are in the R1-U block near the routing core.
   * F3-4 replaced the old settle wait: a launch's expected RAM% is added as pending (up to settle_s, 20 s, while the
     reading predates it), and the next job is checked against RAM% + its cost + pending.
   * Optional max_jobs per device (null = off). If every device is over its gate, the job waits in the queue.
@@ -58,6 +60,22 @@ Routing core (Batch C1, audit F3-4 / F3-6 / F3-7 / E-6). Every feature has a con
   * ROUTE log: one line per routing decision in dispatcher.log, e.g.
     "ROUTE <id> type=build prio=normal -> nuc | nuc ram 72% projected 77% < 80 | scar offline | reason=ok"
     logged when the decision or reason changes, and always immediately before every START line.
+  * R1-C C1 result copies: pull_results() is the only call path exempt from the 15 s cap; it uses a size-aware
+    timeout (transfer_timeout: base 120 s + bytes/1 MiB/s, max 7200 s), copies to <name>.part staging, verifies
+    file count + exact per-file sizes, retries (transfer_retries) and never delivers a partial copy (collect()
+    requeues on an incomplete delivery instead of marking the job done).
+  * R1-C C4 hard never on Acer: HARD_NEVER_DEVICES = ("acer",) is filtered out of route_order() for hard jobs
+    whatever config/overflow_order/difficulty_map says, device_check() refuses it, launch() refuses a direct
+    hard->acer launch, and DEFAULT_CFG overflow_order hard is ["scar"] (easy ["acer","scar"]).
+  * R1-U Unreal rule (Boss 07:33 PT Dec 17): any Unreal job or sub-job (detect_unreal/is_unreal_job: brief header
+    "unreal: yes", kind containing "unreal", or a clear marker - .uproject, UE5, "Unreal Engine", "Unreal C++",
+    "Unreal Blueprint", UnrealEditor/UnrealBuildTool/UnrealPak/RunUAT/BuildCookRun, cook/package near Unreal/UE5;
+    header "unreal: no" overrides) routes NUC first (under gate), then Scar (under gate), and the Acer ONLY as a
+    last resort for an EASY Unreal job when NUC and Scar are both ineligible (offline/worker down/over RAM
+    gate/max_jobs/avoid). Hard Unreal jobs never go to the Acer. The order is UNREAL_ORDER in route_order() and
+    needs no config key; retries, infra requeues, offline rerouting and laptop-to-laptop overflow re-enter the same
+    route(). Swarm children (B7) use the same router: set "unreal": true (or a kind containing unreal) on the child
+    job, or create it with make_job() from its brief text; ROUTE lines for Unreal jobs carry unreal=yes.
   * E-6 peak-aware scheduling: peak = Mon-Fri 01:00-04:00 and 06:00-10:00 UTC (= 5-8 PM and 10 PM-2 AM Pacific, i.e.
     Sunday 5 PM through Friday 2 AM PT, the UTC day offset handled by evaluating the fixed UTC windows). Weekends are
     off-peak all day. Fixed PST rule documented here instead of zoneinfo: Pacific is UTC-8 in December/January; if the
@@ -65,7 +83,7 @@ Routing core (Batch C1, audit F3-4 / F3-6 / F3-7 / E-6). Every feature has a con
     design, prototype, build, polish) is held during peak unless >= peak_min_offpeak (0.70) of its expected_minutes[type]
     falls in off-peak; brief header urgent: yes bypasses the hold. Running jobs continue; providers never change.
 """
-import ctypes, datetime, hashlib, json, os, queue, re, shutil, sqlite3, subprocess, sys, threading, time
+import base64, ctypes, datetime, hashlib, json, os, queue, re, shutil, sqlite3, subprocess, sys, threading, time
 from pathlib import Path
 
 BASE = Path(r"C:\AI\shared\hermes-tuning\test-dispatcher")
@@ -80,6 +98,17 @@ STATEF = BASE / "dispatcher-state.json"
 LOG = BASE / "dispatcher.log"
 HEARTBEAT = BASE / "dispatcher-heartbeat.json"   # F3-5 dispatcher heartbeat (worker.py owns BASE/heartbeat.json)
 CALL_TIMEOUT_MAX = 15.0                          # F3-5: no synchronous slow call may block the loop longer than this
+# R1-C C1: result transfers (pull_results) are the only calls exempt from the 15 s loop cap. Their timeout is
+# size-aware: transfer_base_s + bytes / transfer_min_bps, clamped to [base, max]. Probes keep the 15 s cap.
+TRANSFER_BASE_S = 120.0
+TRANSFER_MIN_BPS = 1048576.0     # design floor 1 MiB/s: a 400 MB result gets 120 + 400 = 520 s (LAN scp is faster)
+TRANSFER_MAX_S = 7200.0
+TRANSFER_RETRIES = 2             # extra attempts per item (attempts = 1 + retries); each attempt is verified
+HARD_NEVER_DEVICES = ("acer",)   # Boss rule (R1-C C4): a hard job must NEVER run on the Acer, on any path
+# R1-U Boss rule (07:33 PT Dec 17): Unreal -> NUC, then Scar; Acer ONLY as a last resort for an EASY Unreal job when
+# the NUC and the Scar are both unavailable (offline) or over their RAM gates. Hard Unreal never goes to the Acer.
+UNREAL_ORDER = {"hard": ["nuc", "scar"], "easy": ["nuc", "scar", "acer"]}
+UNREAL_LAST_RESORT = ("acer",)
 PY_REMOTE = r"C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe"
 WORKER = r"C:\AI\shared\hermes-tuning\test-dispatcher\worker.py"
 for _d in (QUEUE, BASE / "inbox", DROPPED):
@@ -118,7 +147,11 @@ DEFAULT_CFG = {
                           "goat": "limit-state-commandcode.json"},
     # F3-7: Boss's machine order (nuc first while under its gate, then overflow by difficulty), configurable.
     "nuc_first": True,
-    "overflow_order": {"hard": ["scar", "acer"], "easy": ["acer", "scar"]},
+    # R1-C C4: hard overflow is Scar ONLY - the Acer is never a hard-job device (also enforced in code by
+    # HARD_NEVER_DEVICES, so a config that still lists acer for hard cannot send a hard job there).
+    "overflow_order": {"hard": ["scar"], "easy": ["acer", "scar"]},
+    # R1-C C1: result-copy timeout = clamp(base + bytes/transfer_min_bps, base, max); retries = extra attempts.
+    "transfer_base_s": 120, "transfer_min_bps": 1048576, "transfer_max_s": 7200, "transfer_retries": 2,
     "limit_retry_s": 600,          # limit class: wait this long before retrying (does not count against attempts)
     "infra_avoid_s": 60,           # infra class: keep the job off the device that just failed it for this long
     # E-6: peak-aware scheduling. peak_hold_enabled is FALSE by default (tuning jobs run during peak).
@@ -193,10 +226,51 @@ def run(cmd, timeout=40, inp=None):
     except Exception:
         tout = float(CALL_TIMEOUT_MAX)
     try:
-        p = subprocess.run(cmd, capture_output=True, timeout=tout, creationflags=NOWIN, input=inp)
+        # R1-C C1: never inherit the console stdin - ssh/scp must not wait on input, and CreateProcess fails
+        # with PermissionError when the inherited stdin handle is closed (verified with real ssh from a
+        # non-interactive python process, 2026-12-17).
+        p = subprocess.run(cmd, capture_output=True, timeout=tout, creationflags=NOWIN,
+                           input=(b"" if inp is None else inp))
         return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
     except Exception as e:
         return -1, "", repr(e)
+
+
+def run_transfer(cmd, timeout):
+    """R1-C C1: the ONLY long-running call path (result pulls in pull_results). Deliberately NOT clamped to
+    CALL_TIMEOUT_MAX (15 s): copying a big laptop result (game.zip, videos, frames; ~400 MB) over scp takes
+    minutes. The caller passes a size-aware timeout from transfer_timeout()."""
+    try:
+        tout = max(1.0, float(timeout))
+    except Exception:
+        tout = float(TRANSFER_BASE_S)
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=tout, creationflags=NOWIN, input=b"")
+        return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        return -1, "", f"timeout after {tout:g}s"
+    except Exception as e:
+        return -1, "", repr(e)
+
+
+def transfer_timeout(size_bytes, c=None):
+    """R1-C C1: size-aware timeout for ONE result transfer: clamp(base + bytes / min_bps, base, max).
+    400 MB at the 1 MiB/s design floor -> 520 s; small files -> base (120 s); never below base, never above max."""
+    c = c or {}
+    try:
+        base = float(c.get("transfer_base_s", TRANSFER_BASE_S))
+    except Exception:
+        base = TRANSFER_BASE_S
+    try:
+        bps = float(c.get("transfer_min_bps", TRANSFER_MIN_BPS)) or TRANSFER_MIN_BPS
+    except Exception:
+        bps = TRANSFER_MIN_BPS
+    try:
+        mx = float(c.get("transfer_max_s", TRANSFER_MAX_S))
+    except Exception:
+        mx = TRANSFER_MAX_S
+    need = base + max(0.0, float(size_bytes or 0)) / bps
+    return min(max(base, mx), max(base, need))
 
 
 def sha12(path) -> str:
@@ -319,26 +393,150 @@ def _copy_tree_capped(src, dst, budget):
     return copied, cfiles, skipped, sfiles
 
 
-def _remote_size(dev, rpath):
-    """Bytes under a remote folder (skipping node_modules/.git), or None when unknown."""
-    ps = ("$s=(Get-ChildItem -LiteralPath '" + rpath + "' -Recurse -File -ErrorAction SilentlyContinue | "
+def _ps_command(ps):
+    """Encode a PowerShell script as UTF-16LE base64 for `powershell -NoProfile -NonInteractive -EncodedCommand`
+    (R1-C C1: no quoting/escaping issues over SSH for listing big result trees)."""
+    return "powershell -NoProfile -NonInteractive -EncodedCommand " + base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
+
+
+def _local_manifest(root):
+    """R1-C C1: {relative posix path: size} for every file under root, skipping node_modules/.git (what DELIVERY
+    copies). Used to verify a copy: same keys + same per-file byte sizes as the remote listing (count + bytes)."""
+    root = Path(root)
+    out = {}
+    if not root.is_dir():
+        return out
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in DELIVER_SKIP)
+        for f in sorted(filenames):
+            fp = Path(dirpath) / f
+            try:
+                out[fp.relative_to(root).as_posix()] = int(fp.stat().st_size)
+            except OSError:
+                continue
+    return out
+
+
+def _prune_skipped(root):
+    """R1-C C1: drop node_modules/.git from a staging copy before it is verified/replaced into the delivered folder."""
+    root = Path(root)
+    if not root.is_dir():
+        return
+    for dirpath, dirnames, _files in os.walk(root):
+        for d in list(dirnames):
+            if d in DELIVER_SKIP:
+                shutil.rmtree(Path(dirpath) / d, ignore_errors=True)
+                dirnames.remove(d)
+
+
+def _remote_manifest(dev, rdir, timeout):
+    """R1-C C1: remote folder listing as {relative posix path: size} (read-only, one SSH command).
+    {} when the folder is missing/empty; None when the listing could not be read or parsed."""
+    root = str(rdir).replace("/", "\\").rstrip("\\")
+    ps = ("$ErrorActionPreference='SilentlyContinue';"
+          "$root='" + root.replace("'", "''") + "';"
+          "$r=@(Get-ChildItem -LiteralPath $root -Recurse -File -ErrorAction SilentlyContinue | "
           "Where-Object { $_.FullName -notmatch '\\\\(node_modules|\\.git)\\\\' } | "
-          "Measure-Object -Property Length -Sum).Sum; if ($null -eq $s) { $s = 0 }; [string][int64]$s")
-    rc, out, err = run(SSH + [dev.get("ssh", ""), ps], 90)
+          "ForEach-Object { @{ p=$_.FullName.Substring($root.Length).TrimStart('\\','/').Replace('\\','/'); s=[int64]$_.Length } });"
+          "if ($r.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject $r -Compress -Depth 4 }")
+    rc, out, err = run_transfer(SSH + [dev.get("ssh", ""), _ps_command(ps)], timeout)
     if rc != 0:
+        log(f"DELIVERY-MANIFEST-ERR {dev.get('ssh')}:{rdir}: rc={rc} {(err or out).strip()[:200]}")
         return None
+    line = ""
+    for ln in reversed(out.strip().splitlines()):
+        st = ln.strip()
+        if st.startswith("[") or st.startswith("{"):   # array (normal) or a single serialized object
+            line = st
+            break
+    if not line:
+        if out.count("[]"):
+            return {}
+        log(f"DELIVERY-MANIFEST-ERR {dev.get('ssh')}:{rdir}: unparseable listing ({out.strip()[:160]!r})")
+        return None
+    try:
+        items = json.loads(line)
+    except Exception as e:
+        log(f"DELIVERY-MANIFEST-ERR {dev.get('ssh')}:{rdir}: json {e!r}")
+        return None
+    man = {}
+    for it in items if isinstance(items, list) else [items]:
+        try:
+            rel = str(it["p"]).replace("\\", "/").lstrip("/")
+            if rel:
+                man[rel] = int(it["s"])
+        except Exception:
+            continue
+    return man
+
+
+def _remote_file_size(dev, rpath, timeout):
+    """R1-C C1: size in bytes of one remote file; None when it does not exist; -1 when the SSH probe failed
+    (transport error - must never be read as 'missing')."""
+    rp = str(rpath).replace("/", "\\")
+    ps = ("$ErrorActionPreference='SilentlyContinue';"
+          "$p='" + rp.replace("'", "''") + "';"
+          "if (Test-Path -LiteralPath $p -PathType Leaf) { [string](Get-Item -LiteralPath $p).Length } else { 'MISSING' }")
+    rc, out, err = run_transfer(SSH + [dev.get("ssh", ""), _ps_command(ps)], timeout)
+    if rc != 0:
+        log(f"DELIVERY-SIZE-ERR {dev.get('ssh')}:{rpath}: rc={rc} {(err or out).strip()[:200]}")
+        return -1
     for ln in reversed(out.strip().splitlines()):
         ln = ln.strip()
         if ln.isdigit():
             return int(ln)
+        if ln == "MISSING":
+            return None
     return None
 
 
-def pull_results(name, dev, key, dest, cap_mb=None):
+class RealTransport:
+    """R1-C C1: SSH/scp transport for pull_results. Tests pass a local fake with the same 4 methods."""
+
+    def __init__(self, ssh_cmd=None):
+        self.ssh_cmd = list(ssh_cmd or [])
+
+    def _cmd(self, cmd):
+        return self.ssh_cmd + cmd if self.ssh_cmd else cmd
+
+    def manifest(self, dev, rdir, timeout):
+        return _remote_manifest(dev, rdir, timeout)
+
+    def size(self, dev, rpath, timeout):
+        return _remote_file_size(dev, rpath, timeout)
+
+    def copy_tree(self, dev, rdir, staging, timeout):
+        rc, _, err = run_transfer(self._cmd(["scp", "-q", "-r", "-o", "BatchMode=yes",
+                                             f"{dev.get('ssh', '')}:{rdir}", str(staging)]), timeout)
+        if rc != 0:
+            log(f"DELIVERY-SCP-ERR tree {dev.get('ssh')}:{rdir} rc={rc}: {(err or '').strip()[:200]}")
+        return rc == 0
+
+    def copy_file(self, dev, rpath, dst, timeout):
+        rc, _, err = run_transfer(self._cmd(["scp", "-q", "-o", "BatchMode=yes",
+                                             f"{dev.get('ssh', '')}:{rpath}", str(dst)]), timeout)
+        if rc != 0:
+            log(f"DELIVERY-SCP-ERR file {dev.get('ssh')}:{rpath} rc={rc}: {(err or '').strip()[:200]}")
+        return rc == 0
+
+
+def pull_results(name, dev, key, dest, cap_mb=None, c=None, transport=None):
     """Contract 'Delivery': copy build/, upload/, qa/, progress.md, done.json + output.txt, result.md, usage.json,
-    err.log from the jobs-local attempt folder to the shared job folder (work/ fallback for attempted builds)."""
+    err.log from the jobs-local attempt folder to the shared job folder (work/ fallback for attempted builds).
+
+    R1-C C1 (laptop results): remote copies use the size-aware transfer_timeout() (never the 15 s loop cap), go to
+    a '<name>.part' staging dir first and are VERIFIED (file count + exact per-file byte sizes) before they replace
+    the delivered folder. An interrupted/partial copy is detected (staging removed, never delivered), retried up to
+    1 + transfer_retries times, then reported in the returned dict with ok=False so collect() requeues instead of
+    marking the job done. Returns {"ok", "files", "bytes", "retries", "incomplete", "skipped", "dirs"}."""
     dest = Path(dest); dest.mkdir(parents=True, exist_ok=True)
     cap = int((DELIVERY_CAP_MB if cap_mb is None else cap_mb) * 1024 * 1024)
+    c = c or {}
+    try:
+        extra = max(0, int(c.get("transfer_retries", TRANSFER_RETRIES)))
+    except Exception:
+        extra = TRANSFER_RETRIES
+    summary = {"ok": True, "files": 0, "bytes": 0, "retries": 0, "incomplete": [], "skipped": [], "dirs": []}
     base = JOBS_LOCAL / key
     if dev.get("local"):
         budget = cap
@@ -348,10 +546,20 @@ def pull_results(name, dev, key, dest, cap_mb=None):
                 src = base / "work" / dname; fb = True
             if not src.is_dir():
                 continue
-            c, cf, sk, skf = _copy_tree_capped(src, dest / dname, budget)
-            budget = max(0, budget - c)
-            log(f"DELIVERY {key}: {dname}\\ <- {'work\\' if fb else ''}{cf} files {c / 1048576:.2f} MB"
+            before = _local_manifest(src)
+            c_, cf, sk, skf = _copy_tree_capped(src, dest / dname, budget)
+            after = _local_manifest(dest / dname)
+            verified = (sum(after.values()) + sk == sum(before.values()) and len(after) + skf == len(before))
+            budget = max(0, budget - c_)
+            summary["files"] += cf; summary["bytes"] += c_; summary["dirs"].append(dname)
+            if skf:
+                summary["skipped"].append(f"{dname}/ ({skf} files, {sk / 1048576:.2f} MB over cap)")
+            log(f"DELIVERY {key}: {dname}\\ <- {'work\\' if fb else ''}{cf} files {c_ / 1048576:.2f} MB"
                 + (f"; CAP SKIPPED {skf} files {sk / 1048576:.2f} MB" if skf else ""))
+            if not verified:
+                summary["ok"] = False; summary["incomplete"].append(dname)
+                log(f"DELIVERY-INCOMPLETE {key} {dname}/ local copy mismatch: expected {len(before)} files "
+                    f"{sum(before.values())} B, got {len(after)} files {sum(after.values())} B - NOT delivered")
         for f in DELIVER_FILES:
             src = base / f; fb = False
             if not src.exists() and (base / "work" / f).exists():
@@ -364,37 +572,128 @@ def pull_results(name, dev, key, dest, cap_mb=None):
                 continue
             if sz > budget:
                 log(f"DELIVERY CAP {key}: skipped {f} ({sz / 1048576:.2f} MB) - {cap / 1048576:.0f} MB job cap reached")
+                summary["skipped"].append(f)
                 continue
             try:
                 shutil.copyfile(src, dest / f)
+                if (dest / f).stat().st_size != sz:
+                    raise OSError(f"size mismatch after copy ({sz} B expected)")
                 budget = max(0, budget - sz)
+                summary["files"] += 1; summary["bytes"] += sz
             except OSError as e:
                 log(f"DELIVERY-COPY-ERR {key}/{f}: {e!r}")
-        return
+                summary["ok"] = False; summary["incomplete"].append(f)
+        return summary
+
     sshhost = dev.get("ssh", "")
+    tr = transport or RealTransport()
     rbase = f"C:/AI/shared/jobs-tune/jobs-local/{key}"
     budget = cap
+    mto = transfer_timeout(0, c)          # listing timeout: base (120 s) is plenty for a 400 MB tree
     for dname in DELIVER_DIRS:
-        rdir = f"{rbase}/{dname}"; fb = False
-        sz = _remote_size(dev, rdir)
-        if not sz and _remote_size(dev, f"{rbase}/work/{dname}"):
-            rdir = f"{rbase}/work/{dname}"; fb = True; sz = _remote_size(dev, rdir)
-        if not sz:
-            continue
-        if sz > budget:
-            log(f"DELIVERY CAP {key}: skipped {dname}/ ({sz / 1048576:.2f} MB) - {cap / 1048576:.0f} MB job cap reached")
-            continue
-        rc, _, err = run(["scp", "-q", "-r", "-o", "BatchMode=yes", f"{sshhost}:{rdir}", str(dest / dname)], 900)
-        if rc == 0:
-            budget = max(0, budget - sz)
-            log(f"DELIVERY {key}: {dname}\\ <- {'work\\' if fb else ''}remote {sz / 1048576:.2f} MB")
-        else:
-            log(f"DELIVERY-FAIL {key} {dname}/: {err.strip()[:200]}")
-    for f in DELIVER_FILES:
-        for rdir in (rbase, f"{rbase}/work"):
-            rc, _, err = run(["scp", "-q", "-o", "BatchMode=yes", f"{sshhost}:{rdir}/{f}", str(dest / f)], 120)
-            if rc == 0:
+        rdir = ""; fb = False; man = None; merr = False
+        for cand, cand_fb in ((f"{rbase}/{dname}", False), (f"{rbase}/work/{dname}", True)):
+            m = tr.manifest(dev, cand, mto)
+            if m is None:                  # R1-C C1: transport/listing failure is NOT "folder missing"
+                merr = True
                 break
+            if m:                          # non-empty listing wins (same as before: empty/missing -> work fallback)
+                rdir, fb, man = cand, cand_fb, m
+                break
+        if merr:
+            log(f"DELIVERY-INCOMPLETE {key} {dname}/: remote listing failed after {mto:.0f}s - NOT delivered (not treated as missing)")
+            summary["ok"] = False; summary["incomplete"].append(dname)
+            continue
+        if not man:
+            continue
+        total = sum(man.values()); nfiles = len(man)
+        if total > budget:
+            log(f"DELIVERY CAP {key}: skipped {dname}/ ({total / 1048576:.2f} MB) - {cap / 1048576:.0f} MB job cap reached")
+            summary["skipped"].append(dname)
+            continue
+        good = False
+        for attempt in range(1, extra + 2):
+            staging = dest / (dname + ".part")
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
+            tmo = transfer_timeout(total, c)
+            t0 = time.time()
+            cok = tr.copy_tree(dev, rdir, staging, tmo)
+            if cok:
+                _prune_skipped(staging)
+            got = _local_manifest(staging) if staging.is_dir() else {}
+            if cok and got == man:
+                target = dest / dname
+                if target.exists():
+                    shutil.rmtree(target, ignore_errors=True)
+                os.replace(staging, target)
+                budget = max(0, budget - total)
+                summary["files"] += nfiles; summary["bytes"] += total; summary["dirs"].append(dname)
+                log(f"DELIVERY {key}: {dname}\\ <- {'work\\' if fb else ''}remote {nfiles} files {total / 1048576:.2f} MB "
+                    f"VERIFIED (count+bytes) timeout={tmo:.0f}s attempt={attempt}")
+                good = True
+                break
+            missing = sum(1 for r in man if r not in got)
+            mism = sum(1 for r in man if r in got and got[r] != man[r])
+            extra_f = sum(1 for r in got if r not in man)
+            log(f"DELIVERY-INCOMPLETE {key} {dname}/ attempt {attempt}/{extra + 1}: rc_ok={cok} expected {nfiles} files "
+                f"{total / 1048576:.2f} MB, got {len(got)} files {sum(got.values()) / 1048576:.2f} MB "
+                f"(missing={missing} size_mismatch={mism} extra={extra_f}) in {time.time() - t0:.1f}s - NOT delivered")
+            shutil.rmtree(staging, ignore_errors=True)
+            if attempt <= extra:
+                summary["retries"] += 1
+        if not good:
+            summary["ok"] = False; summary["incomplete"].append(dname)
+    for f in DELIVER_FILES:
+        rpath = ""; rsz = None; serr = False
+        for cand in (f"{rbase}/{f}", f"{rbase}/work/{f}"):
+            szf = tr.size(dev, cand, mto)
+            if szf is None:
+                continue
+            if int(szf) < 0:               # R1-C C1: SSH probe failed -> not the same as "file missing"
+                serr = True
+                break
+            rpath, rsz = cand, int(szf)
+            break
+        if serr:
+            log(f"DELIVERY-INCOMPLETE {key} {f}: remote size probe failed - NOT delivered (not treated as missing)")
+            summary["ok"] = False; summary["incomplete"].append(f)
+            continue
+        if rpath == "":
+            continue
+        if rsz > budget:
+            log(f"DELIVERY CAP {key}: skipped {f} ({rsz / 1048576:.2f} MB) - {cap / 1048576:.0f} MB job cap reached")
+            summary["skipped"].append(f)
+            continue
+        good = False
+        for attempt in range(1, extra + 2):
+            tmpf = dest / (f + ".part")
+            try:
+                tmpf.unlink(missing_ok=True)
+            except OSError:
+                pass
+            tmo = transfer_timeout(rsz, c)
+            t0 = time.time()
+            cok = tr.copy_file(dev, rpath, tmpf, tmo)
+            got = tmpf.stat().st_size if tmpf.is_file() else -1
+            if cok and got == rsz:
+                os.replace(tmpf, dest / f)
+                budget = max(0, budget - rsz)
+                summary["files"] += 1; summary["bytes"] += rsz
+                log(f"DELIVERY {key}: {f} <- remote {rsz} B VERIFIED timeout={tmo:.0f}s attempt={attempt}")
+                good = True
+                break
+            log(f"DELIVERY-INCOMPLETE {key} {f} attempt {attempt}/{extra + 1}: rc_ok={cok} expected {rsz} B got {got} B "
+                f"in {time.time() - t0:.1f}s - NOT delivered")
+            try:
+                tmpf.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if attempt <= extra:
+                summary["retries"] += 1
+        if not good:
+            summary["ok"] = False; summary["incomplete"].append(f)
+    return summary
 
 
 _SLACK_Q = queue.Queue()
@@ -531,13 +830,100 @@ def write_drop_marker(slug, state="dropped", reason="", job_id=""):
 
 def parse_headers(text):
     """Header lines at the top of a brief: difficulty, review, notify, title, stage, kind, game,
-    type, priority, urgent (Batch C1 routing headers)."""
+    type, priority, urgent (Batch C1 routing headers), unreal (R1-U: yes/no)."""
     meta = {}
     for line in (text or "").lstrip("\ufeff").splitlines()[:12]:
-        m = re.match(r"^\s*(difficulty|review|notify|title|stage|kind|game|type|priority|urgent)\s*:\s*(.+?)\s*$", line, re.I)
+        m = re.match(r"^\s*(difficulty|review|notify|title|stage|kind|game|type|priority|urgent|unreal)\s*:\s*(.+?)\s*$", line, re.I)
         if m:
             meta[m.group(1).lower()] = m.group(2).strip()
     return meta
+
+
+# ---- R1-U Unreal rule: detection vocabulary ---------------------------------------------------------------------
+# Boss rule 07:33 PT Dec 17: any Unreal job or sub-job goes to the NUC first, then the Scar, and to the Acer ONLY as
+# a last resort when the NUC and the Scar are both unavailable (offline) or over their RAM gates (NUC 80%, Scar 85%).
+# Hard Unreal jobs never go to the Acer (hard never goes to the Acer at all, R1-C C4).
+# Detection rule, in order (tests/test_batch_r1u.py covers every branch and the false positives):
+#   1. brief header "unreal: no" (false/0/n)            -> NOT Unreal (explicit override, beats kind/markers)
+#   2. brief header "unreal: yes" (true/1/y)            -> Unreal
+#   3. kind header containing "unreal" (unreal, unreal-cpp, unreal-blueprint, ...) -> Unreal
+#   4. a clear marker anywhere in the brief text        -> Unreal:
+#        <name>.uproject (any case), UE5 / UE4 / UE-5 / UE 5, "Unreal Engine", "Unreal 5"/"Unreal 4",
+#        "Unreal C++", "Unreal Blueprint(s)",
+#        UnrealEditor / UnrealBuildTool / UnrealPak / RunUAT / BuildCookRun,
+#        cook/cooking/cooked/package/packaging within 40 chars of "Unreal"/"Unreal Engine"/"UE5" on one line.
+#   5. otherwise NOT Unreal: ordinary prose words ("unreal deal", "feels unreal", "a blueprint for the app",
+#      "package", "cook", "UE" alone, lowercase "unreal") never trigger.
+UNREAL_HEADER_YES = ("yes", "true", "1", "y")
+UNREAL_HEADER_NO = ("no", "false", "0", "n")
+UNREAL_MARKER_RES = (
+    ("uproject", re.compile(r"(?<![\w.-])[\w.-]*\.uproject\b", re.I)),
+    ("ue5", re.compile(r"(?<![A-Za-z0-9])UE[ -]?[45](?:\.[0-9]+)?(?![A-Za-z0-9])")),
+    ("unreal-engine", re.compile(r"\bUnreal\s+Engine\b")),
+    ("unreal-5", re.compile(r"\bUnreal\s+(?:Engine\s+)?[45](?:\.[0-9]+)?\b")),
+    ("unreal-cpp", re.compile(r"\bUnreal\s+C\+\+")),
+    ("unreal-blueprint", re.compile(r"\bUnreal\s+Blueprints?\b")),
+    ("unreal-tools", re.compile(r"\b(?:UnrealEditor|UnrealBuildTool|UnrealPak|RunUAT|BuildCookRun)\b")),
+    ("unreal-cook-package", re.compile(r"(?i:\b(?:cook|cooking|cooked|package|packaging)\b)[^\n]{0,40}\b(?:Unreal(?:\s+Engine)?|UE5)\b")),
+    ("unreal-cook-package", re.compile(r"\b(?:Unreal(?:\s+Engine)?|UE5)\b[^\n]{0,40}(?i:\b(?:cook|cooking|cooked|package|packaging)\b)")),
+)
+
+
+def detect_unreal(text, kind="", header=None):
+    """R1-U: (is_unreal: bool, why: str). Exact rule in the R1-U comment above. header defaults to the brief's
+    `unreal:` header line. Header "no" wins over everything; then header "yes"; then kind; then clear markers."""
+    text = text or ""
+    if header is None:
+        header = parse_headers(text).get("unreal", "")
+    h = str(header or "").strip().lower()
+    if h in UNREAL_HEADER_NO:
+        return False, f"header unreal: {h}"
+    k = str(kind or "").strip().lower()
+    if h in UNREAL_HEADER_YES:
+        return True, "header unreal: yes"
+    if "unreal" in k:
+        return True, f"kind {k} contains unreal"
+    for name, rx in UNREAL_MARKER_RES:
+        m = rx.search(text)
+        if m:
+            return True, f"marker {name}: {m.group(0).strip()[:60]}"
+    return False, ""
+
+
+def is_unreal_job(j):
+    """R1-U public predicate, shared by the dispatcher router and B7 swarm children (one router, no duplicated
+    routing). True when the job dict has unreal: true/yes/1, or (no explicit unreal flag) a kind containing
+    'unreal'. An explicit unreal: false/no/0 always wins. make_job() sets j["unreal"] via detect_unreal(); a
+    planner-authored swarm child only needs {"unreal": true} or a kind containing unreal."""
+    if not isinstance(j, dict):
+        return False
+    u = j.get("unreal")
+    if isinstance(u, bool):
+        return u
+    if u is not None:
+        if isinstance(u, str):
+            s = u.strip().lower()
+            if s in UNREAL_HEADER_NO:
+                return False
+            if s in UNREAL_HEADER_YES or s == "unreal":
+                return True
+        else:
+            return bool(u)
+    if "unreal" in str(j.get("kind") or "").lower():
+        return True
+    # a hand-built/planner child job with only a title or embedded brief text: clear markers still flag it
+    title = str(j.get("title") or "")
+    if title:
+        on, _why = detect_unreal(title, "")
+        if on:
+            return True
+    for key in ("brief", "text"):
+        t = j.get(key)
+        if isinstance(t, str) and t.strip():
+            on, _why = detect_unreal(t, str(j.get("kind") or ""))
+            if on:
+                return True
+    return False
 
 
 def make_job(jid, stem, text, c):
@@ -556,10 +942,12 @@ def make_job(jid, stem, text, c):
     if prio not in PRIORITIES:
         prio = "normal"
     urgent = (meta.get("urgent") or "").strip().lower() in ("yes", "true", "1")
+    unreal, unreal_why = detect_unreal(text, kind, meta.get("unreal"))
     return {"id": jid, "title": title or stem, "difficulty": diff, "review": review, "notify": notify,
             "state": "queued", "attempt": 0, "counted_attempts": 0, "retries": 0, "review_loops": 0, "stage": _stage_of(text),
             "queued_at": time.time(), "game": game_slug, "kind": kind, "game_header": game_hdr, "is_build": is_build,
             "type": jtype, "priority": prio, "urgent": urgent,
+            "unreal": unreal, "unreal_marker": unreal_why,
             "contract": CONTRACT_MARK, "history": [], "attempts": []}
 
 
@@ -1327,21 +1715,41 @@ def classify_failure(why="", out=""):
 # ---- F3-4 / F3-7 routing decision (pure) ---------------------------------------------------------------------
 def route_order(c, j, states=None):
     """Device order for this job: primary (NUC) first while nuc_first is true, then overflow_order[difficulty]
-    (config; legacy difficulty_map is the fallback). Only devices configured in c["devices"] (or present in states)."""
-    prim = (c or {}).get("primary", "nuc")
-    ov = ((c or {}).get("overflow_order") or {}).get(j.get("difficulty"))
-    if not ov:
-        ov = [d for d in ((c or {}).get("difficulty_map") or {}).get(j.get("difficulty", "hard"), []) if d != prim]
-    known = set(((c or {}).get("devices") or {}).keys()) or set((states or {}).keys())
-    order = []
-    if (c or {}).get("nuc_first", True) and prim not in ov:
-        order.append(prim)
-    for d in ov:
-        if d not in order:
-            order.append(d)
+    (config; legacy difficulty_map is the fallback). Only devices configured in c["devices"] (or present in states).
+    R1-C C4: a HARD job never gets a HARD_NEVER_DEVICES device (the Acer): forbidden names are dropped from the
+    order here, whatever the config says (overflow_order, legacy difficulty_map, retries, infra avoidance).
+    R1-U Unreal rule: an UNREAL job ignores overflow_order/difficulty_map and uses UNREAL_ORDER - NUC, then Scar,
+    then (EASY Unreal only) the Acer last. Hard / non-easy Unreal jobs never have the Acer in their order."""
+    c = c or {}
+    diff = j.get("difficulty")
+    prim = c.get("primary", "nuc")
+    known = set((c.get("devices") or {}).keys()) or set((states or {}).keys())
+    uj = is_unreal_job(j)
+    if uj:
+        order = list(UNREAL_ORDER["easy" if diff == "easy" else "hard"])
+    else:
+        ov = (c.get("overflow_order") or {}).get(diff)
+        if not ov:
+            ov = [d for d in (c.get("difficulty_map") or {}).get(diff or "hard", []) if d != prim]
+        order = []
+        if c.get("nuc_first", True) and prim not in ov:
+            order.append(prim)
+        for d in ov:
+            if d not in order:
+                order.append(d)
+        if not order:
+            order = [prim]
+    forbidden = HARD_NEVER_DEVICES if diff == "hard" else ()
+    if uj and diff != "easy":
+        forbidden = tuple(dict.fromkeys(list(forbidden) + list(UNREAL_LAST_RESORT)))
+    order = [d for d in order if d not in forbidden and d in known]
     if not order:
-        order = [prim]
-    return [d for d in order if d in known] or list(known)[:1]
+        # fallback: primary if allowed (and configured when any device is configured), else first known allowed one
+        if prim not in forbidden and (not known or prim in known):
+            order = [prim]
+        else:
+            order = [d for d in sorted(known) if d not in forbidden][:1]
+    return order
 
 
 def _dev_ram_gb(st):
@@ -1357,6 +1765,10 @@ def device_check(c, j, name, st, now, cost=None):
     text is the ROUTE fragment, e.g. 'ram 72% projected 77% < 80' or 'offline'. Jobs launched on this device inside
     the settle window are already inside projected (state pending_pct), so no settle wait is needed."""
     dev = ((c or {}).get("devices") or {}).get(name, {}) or {}
+    if j.get("difficulty") == "hard" and name in HARD_NEVER_DEVICES:
+        return False, "forbidden for hard jobs (hard never runs on the Acer)", {}
+    if is_unreal_job(j) and name in UNREAL_LAST_RESORT and j.get("difficulty") != "easy":
+        return False, "last resort for easy Unreal only (hard/unreal non-easy never runs on the Acer)", {}
     if dev.get("disabled"):
         return False, "disabled", {}
     if not st or not st.get("online"):
@@ -1390,10 +1802,12 @@ def device_check(c, j, name, st, now, cost=None):
 
 def route_line(j, res):
     """ROUTE log line for a decision:
-    ROUTE <id> type=<type> prio=<prio> -> <device|none> | <dev status> | ... | reason=<reason>"""
+    ROUTE <id> type=<type> prio=<prio> [unreal=yes] -> <device|none> | <dev status> | ... | reason=<reason>
+    unreal=yes is present only for Unreal jobs (R1-U); non-Unreal lines are byte-identical to before."""
     parts = res.get("parts") or []
     dev = res.get("device") or "none"
-    return (f"ROUTE {j.get('id')} type={res.get('type') or job_type(j)} prio={res.get('prio') or job_priority(j)} "
+    u = " unreal=yes" if is_unreal_job(j) else ""
+    return (f"ROUTE {j.get('id')} type={res.get('type') or job_type(j)} prio={res.get('prio') or job_priority(j)}{u} "
             f"-> {dev} | " + " | ".join(parts) + f" | reason={res.get('reason') or 'ok'}")
 
 
@@ -1409,8 +1823,9 @@ def route(c, j, states, now=None, health=None):
     c = c or DEFAULT_CFG
     typ, prio = job_type(j, c), job_priority(j)
     cost = ram_cost_pct(j, c)
+    uj = is_unreal_job(j)
     res = {"device": None, "type": typ, "prio": prio, "held": False, "hold_class": "",
-           "reason": "", "parts": [], "cost_pct": cost, "now": now}
+           "reason": "", "parts": [], "cost_pct": cost, "now": now, "unreal": uj}
     # 1) per-job / global holds that do not depend on any device
     rnb = float(j.get("retry_not_before") or 0)
     if rnb > now:
@@ -1449,7 +1864,12 @@ def route(c, j, states, now=None, health=None):
     if res["device"] is None:
         res["held"] = True
         res["hold_class"] = "capacity"
-        res["reason"] = "no device room"
+        if uj and j.get("difficulty") == "easy":
+            res["reason"] = "no device room (unreal easy: NUC, Scar and Acer last resort all unavailable or over RAM gate)"
+        elif uj:
+            res["reason"] = "no device room (unreal hard: NUC and Scar unavailable or over RAM gate; Acer never for hard)"
+        else:
+            res["reason"] = "no device room"
     res["line"] = route_line(j, res)
     return res
 
@@ -1787,6 +2207,25 @@ class D:
     def launch(self, c, j, name, route_res=None):
         if route_res is None:
             route_res = j.pop("_route_res", None)
+        if j.get("difficulty") == "hard" and name in HARD_NEVER_DEVICES:
+            # R1-C C4: belt and braces - no path (schedule, review relaunch, manual call) may start a hard job there.
+            log(f"ROUTE-FORBIDDEN {j['id']}: hard job refused on {name} (hard jobs never run on the Acer)")
+            return False
+        if is_unreal_job(j) and name in UNREAL_LAST_RESORT:
+            # R1-U belt and braces: the Acer is last resort for an EASY Unreal job only, and only while NUC and Scar
+            # are both ineligible (offline / worker down / over RAM gate / max_jobs / avoid).
+            if j.get("difficulty") != "easy":
+                log(f"ROUTE-FORBIDDEN {j['id']}: unreal job refused on {name} (Acer is last resort for easy Unreal only)")
+                return False
+            # Always verify at launch time (also closes a stubbed pick() / forced route_res bypass): Acer is only
+            # allowed while NUC and Scar are both ineligible right now.
+            tnow = time.time()
+            sts = self.device_states(c, tnow)
+            for other in ("nuc", "scar"):
+                ok, why, _ = device_check(c, j, other, sts.get(other), tnow)
+                if ok:
+                    log(f"ROUTE-FORBIDDEN {j['id']}: unreal easy job refused on {name} while {other} is eligible ({why})")
+                    return False
         dev = c["devices"][name]
         if j.get("state") == "dropped" or (SHARED / j["id"] / "DROPPED.md").exists():
             j["state"] = "dropped"
@@ -2022,10 +2461,18 @@ class D:
                     slack(c, f"[device-router] still running {j['title']} on {name.upper()} ({mins} min)", j)
                 continue
             dest = SHARED / j["id"]
-            pull_results(name, dev, j["key"], dest)
+            deliv = pull_results(name, dev, j["key"], dest, c=c)
             out = (dest / "output.txt").read_text(encoding="utf-8", errors="replace").strip() if (dest / "output.txt").exists() else ""
             if PAUSED.exists():
                 self.pause_job(c, j, f"hustle paused; worker state={st} exit={js.get('exit')}")
+                continue
+            if isinstance(deliv, dict) and not deliv.get("ok", True):
+                # R1-C C1: a partial/unverified result copy is NEVER delivered: flag, requeue infra, try again later.
+                why = "result delivery incomplete: " + (", ".join(str(x) for x in (deliv.get("incomplete") or [])) or "unknown")
+                log(f"DELIVERY-INCOMPLETE {j['id']} on {name} key={j['key']} ({why}) - job NOT marked done, requeue class=infra")
+                j["history"].append({"t": time.time(), "event": "delivery-incomplete", "device": name, "key": j["key"],
+                                     "incomplete": deliv.get("incomplete"), "retries": deliv.get("retries")})
+                self.requeue(c, j, why, cls="infra")
                 continue
             if st == "done" and out:
                 j.update({"ended": time.time(), "exit": js.get("exit")})
