@@ -147,7 +147,7 @@ def test_shared_output_canonicalization_and_cross_namespace_overlap():
     assert S.normalize_output("src/./a.py") == ("path", "src/a.py")
     assert S.canonical_output_detail("src/./a.py")[0] == S.canonical_output_detail("src/a.py")[0]
     for bad in ("src/*", "src/a?.py", "src/[ab].py", "a.py.", "a.py ", "a.py ./x", "src//a.py",
-                "src/../a.py", "../a.py", "/etc/x", "C:/tmp/a", "c:tmp/a", "branch:feat/*",
+                "src/../a.py", "src//", "../a.py", "/etc/x", "C:/tmp/a", "c:tmp/a", "branch:feat/*",
                 "branch:../x", "branch:feat.", "branch:feat x", "."):
         res, why = S.canonical_output_detail(bad)
         assert res is None, (bad, res)
@@ -242,6 +242,22 @@ def test_build_caps_keep_heavy_kinds_and_exempt_light_kinds():
         TS.pass_gate(env.d, env.c, pid + "__s1", kind="game-build", score=9.0, loops=5)
         env.d.schedule(env.c)
         assert any(jid == pid + "__s2" for jid, _dev in env.launched), env.launched
+    finally:
+        env.close()
+
+    # reassemble keeps build classification too (game-packaging)
+    env = TS.Env("t_b7x_caps_re", devices=TS.DEV3)
+    try:
+        pid = "20261217-100202-b7x-capsre"
+        pl = tiny_plan(pid, ["a.txt"], ["b.txt"])
+        pl["reassemble"]["kind"] = "game-packaging"
+        TS.add_parent(env, pid, pl)
+        S.tick(env.d, env.c, D)
+        TS.pass_gate(env.d, env.c, pid + "__s1")
+        TS.pass_gate(env.d, env.c, pid + "__s2")
+        S.tick(env.d, env.c, D)
+        rid = pid + "__reassemble"
+        assert rid in env.d.jobs and env.d.jobs[rid]["is_build"] is True, env.d.jobs.get(rid)
     finally:
         env.close()
 
@@ -347,6 +363,12 @@ def test_is_unreal_uses_shared_detector_markers_and_parent():
     assert S.is_unreal({"kind": "unreal-coding", "brief": "plain"}) is True
     assert S.is_unreal({"kind": "coding", "brief": "plain"}, parent={"id": "p", "unreal": True}) is True
     assert S.is_unreal({"kind": "coding", "brief": "plain"}, parent={"id": "p", "unreal": False}) is False
+    assert S.is_unreal({"kind": "coding", "brief": "plain", "unreal": False},
+                       parent={"id": "p", "unreal": True}) is True  # Unreal parent beats a negative flag
+    pl_txt = tiny_plan("p", ["a.py"], ["b.py"])
+    pl_txt["subjobs"][0]["brief"] = {"text": "Open game.uproject and export."}
+    ok, errs, norm_txt = S.validate_plan(pl_txt, "p", TS.make_cfg(TS.DEV3), dm=D)
+    assert ok and norm_txt["subjobs"][0]["unreal"] is True and norm_txt["subjobs"][1]["unreal"] is False, errs
     assert S.is_unreal({"kind": "coding", "brief": "plain"}, plan_unreal=True) is True
     assert S.is_unreal({"kind": "coding", "brief": "plain"}, parent=True) is True
     assert S.is_unreal({"kind": "coding", "brief": "plain"}, parent="unreal") is True
@@ -574,6 +596,12 @@ def test_lint_and_dispatcher_schema_alignment():
     assert rc == 1 and "parent_id" in out.lower(), out
     ok, errs, _ = S.validate_plan(bad_pid, "123", c, dm=D)
     assert not ok and any("parent_id" in e.lower() for e in errs), errs
+
+    lint = _load_lint_module()
+    assert lint.ROOT_KEYS == S.ROOT_KEYS
+    assert lint.SUBJOB_KEYS == S.SUBJOB_KEYS
+    assert lint.REASSEMBLE_KEYS == S.REASSEMBLE_KEYS
+    assert lint.MAX_SUBJOBS == S.MAX_SUBJOBS == 8
 
     # branch: prefix is documented in both the linter and the dispatcher-side module
     stext = (DISP_DIR / "swarm.py").read_text(encoding="utf-8")

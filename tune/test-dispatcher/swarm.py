@@ -223,6 +223,8 @@ def canonical_output_detail(raw):
         return None, "absolute paths are not allowed"
     if ":" in s:
         return None, "':' is not allowed in a path"
+    if "//" in s:
+        return None, "empty segment (double slash) is not allowed"
     if s.endswith("/"):
         s = s.rstrip("/")
         if not s:
