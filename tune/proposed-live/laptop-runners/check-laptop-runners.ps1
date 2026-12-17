@@ -94,7 +94,11 @@ foreach ($h in $Hosts) {
         Write-Output ("  heartbeat      : {0}" -f $vals['HEARTBEAT_AGE_S'])
     }
     if ($vals['TASK_STATE']) {
-        Write-Output ("  task           : state={0} last_run={1} last_result={2} next_run={3}" -f $vals['TASK_STATE'], $vals['TASK_LAST_RUN'], $vals['TASK_LAST_RESULT'], $vals['TASK_NEXT_RUN'])
+        if ($vals['TASK_STATE'] -eq 'not-installed') {
+            Write-Output '  task           : DeviceRouterWorker not installed'
+        } else {
+            Write-Output ("  task           : state={0} last_run={1} last_result={2} next_run={3}" -f $vals['TASK_STATE'], $vals['TASK_LAST_RUN'], $vals['TASK_LAST_RESULT'], $vals['TASK_NEXT_RUN'])
+        }
     }
     if ($vals['WORKER_LOG_LAST']) { Write-Output ("  worker.log     : {0}" -f $vals['WORKER_LOG_LAST']) }
     $ok = $workerOk -and $ageOk
