@@ -147,8 +147,10 @@ function Get-EnvLinkState([string]$srcEnv, [string]$dstEnv) {
             $ok = $false
         }
     } elseif (-not $srcExists) {
+        # R3-CRED blocking fix: both .env files absent is NOT ok (a profile without a shared link
+        # to an existing HARD\.env must never be accepted as valid).
         $kind = 'absent'
-        $ok = $true
+        $ok = $false
     } else {
         $kind = 'missing'
         $ok = $false
@@ -188,7 +190,10 @@ function Test-EnvSanitizeStable([string]$p) {
     return $true
 }
 function New-EnvLink([string]$srcEnv, [string]$dstEnv, [string]$mode) {
-    if (-not (Test-Path -LiteralPath $srcEnv -PathType Leaf)) { return 'absent' }
+    if (-not (Test-Path -LiteralPath $srcEnv -PathType Leaf)) {
+        # R3-CRED blocking fix: never create (or silently report) an absent source link.
+        throw ("source " + $envName + " is missing: " + $srcEnv + " - refusing to create an env link")
+    }
     $tries = @()
     if ($mode -eq 'Auto') { $tries = @('symlink', 'hardlink') } else { $tries = @($mode.ToLowerInvariant()) }
     $errs = @()
@@ -316,9 +321,9 @@ if ($workerObj -ne $null -and ($workerObj.PSObject.Properties.Name -contains 'jo
     $hasKey = $true; $curVal = [string]$workerObj.job_profile
 }
 $srcEnvExists = Test-Path -LiteralPath $srcEnvPath -PathType Leaf
-$srcEnvStable = if ($srcEnvExists) { Test-EnvSanitizeStable $srcEnvPath } else { $true }
+$srcEnvStable = if ($srcEnvExists) { Test-EnvSanitizeStable $srcEnvPath } else { $false }
 
-Say ("STATUS host=" + $env:COMPUTERNAME + " hermes_home=" + $HermesHome + " source=" + $SourceProfile + " target=" + $TargetProfile + " env_link_mode=" + $EnvLinkMode + " source_env_hermes_stable=" + $srcEnvStable)
+Say ("STATUS host=" + $env:COMPUTERNAME + " hermes_home=" + $HermesHome + " source=" + $SourceProfile + " target=" + $TargetProfile + " env_link_mode=" + $EnvLinkMode + " source_env_present=" + $srcEnvExists + " source_env_hermes_stable=" + $srcEnvStable)
 Say ("STATUS target_exists=" + $exists + " created_by_this_script=" + $createdByUs + " worker_json_exists=" + $workerExists + " job_profile=" + $(if ($hasKey) { $curVal } else { '<missing>' }))
 
 if ($exists -and -not $createdByUs) { Fail "profile dir $dst already exists and was not created by this script; left untouched" }
@@ -327,9 +332,18 @@ if ($workerObj.PSObject.Properties.Name -contains 'job_profile' -and $curVal -ne
     Fail "worker.json already has job_profile='$curVal' (expected '$TargetProfile' or missing); left untouched"
 }
 if ($exists -and $createdByUs -and $hasKey -and $curVal -eq $TargetProfile) {
+    # R3-CRED: the idempotent re-run is a successful -Apply path, so it requires an existing,
+    # Hermes-normalized source .env and a verified symlink or hardlink - and it runs the same
+    # unstable-source refusal as the fresh apply path.
+    if (-not $srcEnvExists) {
+        Fail ("existing profile $dst cannot be accepted: source " + $envName + " is missing: $srcEnvPath (no shared link to an existing source) - restore it or run -Rollback then -Apply")
+    }
+    if (-not $srcEnvStable) {
+        Fail ("source " + $envName + " $srcEnvPath is not in Hermes-normalized form (Hermes would rewrite it on load and replace the link with a regular copy); run the $SourceProfile profile once so Hermes normalizes it, then re-run -Apply")
+    }
     $envState = Get-EnvLinkState $srcEnvPath $dstEnvPath
     $noAuth = -not (Test-Path -LiteralPath (Join-Path $dst 'auth.json'))
-    if (-not $envState.ok) {
+    if (-not $envState.ok -or @('symlink', 'hardlink') -notcontains $envState.kind) {
         $why = if ($envState.kind -eq 'copy') { 'refusing to keep a copied credential file' } else { 'no shared link to the source .env' }
         Fail ("existing profile $dst has $envName kind=" + $envState.kind + " (not a link to $srcEnvPath; " + $why + ") - run -Rollback then -Apply")
     }
@@ -355,10 +369,10 @@ foreach ($f in $cloneFiles) {
         $plan += ("file " + $f + " (" + (Get-Item -LiteralPath (Join-Path $src $f)).Length + " B)")
     }
 }
-if (Test-Path -LiteralPath $srcEnvPath -PathType Leaf) {
+if ($srcEnvExists) {
     $plan += ("link " + $envName + " -> " + $srcEnvPath + " (no copy; mode=" + $EnvLinkMode + ")")
 } else {
-    $plan += ("no " + $envName + " in " + $SourceProfile + " (no env link)")
+    $plan += ("MISSING " + $envName + " in " + $SourceProfile + " (-Apply will refuse: a profile env link requires an existing source; credentials are never copied)")
 }
 foreach ($d in $cloneDirs) {
     if (Test-Path -LiteralPath (Join-Path $src $d) -PathType Container) {
@@ -372,6 +386,9 @@ foreach ($x in $excluded) {
 }
 if ($src -and (Test-Path -LiteralPath (Join-Path $src 'auth.json'))) { $plan += 'skip auth.json (never copied)' }
 if (-not $Apply -or $DryRun) {
+    if (-not $srcEnvExists) {
+        Say ("WHATIF WARN source .env is missing: " + $srcEnvPath + " - -Apply will refuse (every applied profile requires a shared link to an existing, Hermes-normalized source .env)")
+    }
     if ($srcEnvExists -and -not $srcEnvStable) {
         Say ("WHATIF WARN source .env is not in Hermes-normalized form (Hermes would rewrite it on load and replace the link with a copy); -Apply will refuse until HARD normalizes it")
     }
@@ -382,7 +399,10 @@ if (-not $Apply -or $DryRun) {
     Say ("SLAVE-DRYRUN target=" + $TargetProfile + " env_link_mode=" + $EnvLinkMode + " - nothing changed (add -Apply)")
     exit 0
 }
-if ($srcEnvExists -and -not $srcEnvStable) {
+if (-not $srcEnvExists) {
+    Fail ("source " + $envName + " is missing: " + $srcEnvPath + " - refusing -Apply (every applied profile requires a shared link to an existing, Hermes-normalized source .env; credentials are never copied)")
+}
+if (-not $srcEnvStable) {
     Fail "source .env $srcEnvPath is not in Hermes-normalized form (Hermes would rewrite it on load and replace the link with a regular copy); run the $SourceProfile profile once so Hermes normalizes it, then re-run -Apply"
 }
 
@@ -420,7 +440,7 @@ if ($preLinkState.ok -and $preLinkState.dst_exists) {
     }
 }
 $envState = Get-EnvLinkState $srcEnvPath $dstEnvPath
-if (-not $envState.ok) {
+if (-not $envState.ok -or @('symlink', 'hardlink') -notcontains $envState.kind) {
     if (-not $dstExistedBefore) { try { Remove-Item -LiteralPath $dst -Recurse -Force } catch { } }
     Fail ("env link verification failed (kind=" + $envState.kind + "); profile not created")
 }
@@ -485,6 +505,6 @@ $noAuth = -not (Test-Path -LiteralPath (Join-Path $dst 'auth.json'))
 Say ("APPLIED profile=" + $dst + " files=" + $copiedFiles + " dirs=" + $copiedDirs + " env_link=" + $stFinal.kind + " env_link_ok=" + $stFinal.ok + " env_copied=False worker_json_changed=" + $changed + " backup=" + $bk.dir)
 Say ("VERIFY job_profile=" + $(if ($ok) { [string]$check.job_profile } else { 'MISSING' }) + " hermes_cmd_kept=" + ($null -ne $check.hermes_cmd) + " hermes_home_kept=" + ($null -ne $check.hermes_home) + " config_yaml=" + (Test-Path -LiteralPath (Join-Path $dst 'config.yaml')) + " env_link=" + $stFinal.kind + " env_link_ok=" + $stFinal.ok + " env_copy_absent=" + (-not $stFinal.copied) + " auth_json_absent=" + $noAuth)
 if (-not $ok) { Fail "verification failed: worker.json job_profile not $TargetProfile after write" }
-if (-not $stFinal.ok) { Fail "verification failed: .env is not a link to HARD\.env (kind=$($stFinal.kind))" }
+if (-not $stFinal.ok -or @('symlink', 'hardlink') -notcontains $stFinal.kind) { Fail "verification failed: .env is not a link to HARD\.env (kind=$($stFinal.kind))" }
 if ($env:HERMES_SLAVE_SETUP_TEST -eq '1') { Say ("STAMP=" + $stamp) }
 exit 0

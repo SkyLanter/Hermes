@@ -318,6 +318,71 @@ print("DRYCHECK base_url=" + str(r.get("base_url")))
     Check 'unstable_source_env_refused' ($r.code -eq 2 -and $r.out -match 'SLAVE-REFUSED' -and $r.out -match 'Hermes-normalized' -and
         -not (Test-Path -LiteralPath $slave) -and ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $sha0) -and
         (@(Get-ChildItem -LiteralPath (Join-Path $hh 'backups') -Directory).Count -eq $bkCountBefore)) ("rc=" + $r.code + " " + $r.out)
+
+    # 9. R3-CRED blocking regressions: existing source/stable/link required on every -Apply path
+    WriteText (Join-Path $hard '.env') $hardEnvText
+    Remove-Item -LiteralPath $slave -Recurse -Force -ErrorAction SilentlyContinue
+    WriteText $wj $wjJson
+    $r = RunSetup @('-Apply', '-AllowRunning')
+    Check 'r3_reapply_rc0' ($r.code -eq 0 -and $r.out -match 'APPLIED profile=') ("rc=" + $r.code + " " + $r.out)
+    $shaR3 = (Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash
+    $bkR3 = @(Get-ChildItem -LiteralPath (Join-Path $hh 'backups') -Directory).Count
+
+    # 9a. idempotent re-run: exit 0, SLAVE-EXISTS, link verified, no changes
+    $r = RunSetup @('-Apply', '-AllowRunning')
+    Check 'r3_idempotent_rerun_ok' ($r.code -eq 0 -and $r.out -match 'SLAVE-EXISTS' -and $r.out -match 'env_link=(symlink|hardlink)' -and $r.out -match 'env_link_ok=True' -and
+        ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $shaR3) -and
+        (@(Get-ChildItem -LiteralPath (Join-Path $hh 'backups') -Directory).Count -eq $bkR3) -and
+        (Test-LinkToSource (Join-Path $slave '.env') (Join-Path $hard '.env'))) ("rc=" + $r.code + " " + $r.out)
+
+    # 9b. unstable existing profile: idempotent path must ALSO run the unstable-source refusal (no SLAVE-EXISTS ok)
+    WriteText (Join-Path $hard '.env') ("OPENKODO_API_KEY=$sentKey   `r`nOPENCODE_GO_API_KEY=$sentKey2`r`n")
+    $r = RunSetup @('-Apply', '-AllowRunning')
+    Check 'r3_unstable_existing_profile_refused' ($r.code -eq 2 -and $r.out -match 'SLAVE-REFUSED' -and $r.out -match 'Hermes-normalized' -and
+        $r.out -notmatch 'SLAVE-EXISTS' -and ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $shaR3) -and
+        (@(Get-ChildItem -LiteralPath (Join-Path $hh 'backups') -Directory).Count -eq $bkR3) -and
+        (Test-Path -LiteralPath (Join-Path $slave 'config.yaml'))) ("rc=" + $r.code + " " + $r.out)
+    WriteText (Join-Path $hard '.env') $hardEnvText
+    $r = RunSetup @('-Apply', '-AllowRunning')
+    Check 'r3_idempotent_after_restore_ok' ($r.code -eq 0 -and $r.out -match 'SLAVE-EXISTS') ("rc=" + $r.code + " " + $r.out)
+
+    # 9c. copied .env in an existing complete profile refused (never silently replaced/kept)
+    $dstEnvR3 = Join-Path $slave '.env'
+    if (Test-Reparse $dstEnvR3) { [IO.File]::Delete($dstEnvR3) } else { Remove-Item -LiteralPath $dstEnvR3 -Force }
+    Copy-Item -LiteralPath (Join-Path $hard '.env') -Destination $dstEnvR3 -Force
+    $copyShaR3 = (Get-FileHash -LiteralPath $dstEnvR3 -Algorithm SHA256).Hash
+    $r = RunSetup @('-Apply', '-AllowRunning')
+    Check 'r3_existing_copied_env_refused' ($r.code -eq 2 -and $r.out -match 'SLAVE-REFUSED' -and $r.out -match 'not a link' -and
+        $r.out -notmatch 'SLAVE-EXISTS' -and ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $shaR3) -and
+        ((Get-FileHash -LiteralPath $dstEnvR3 -Algorithm SHA256).Hash -eq $copyShaR3)) ("rc=" + $r.code + " " + $r.out)
+
+    # 9d. both .env files absent on an existing profile must NOT be ok=SLAVE-EXISTS
+    WriteText (Join-Path $hard '.env') $hardEnvText
+    Remove-Item -LiteralPath $slave -Recurse -Force
+    WriteText $wj $wjJson
+    $r = RunSetup @('-Apply', '-AllowRunning')
+    Check 'r3_rebuild_profile_rc0' ($r.code -eq 0 -and $r.out -match 'APPLIED profile=') ("rc=" + $r.code + " " + $r.out)
+    $shaR3b = (Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash
+    $hardEnvHold = Join-Path $root 'hard-env-hold.txt'
+    Move-Item -LiteralPath (Join-Path $hard '.env') -Destination $hardEnvHold -Force
+    $r = RunSetup @('-Apply', '-AllowRunning')
+    Check 'r3_both_env_absent_idempotent_refused' ($r.code -eq 2 -and $r.out -match 'SLAVE-REFUSED' -and $r.out -notmatch 'SLAVE-EXISTS' -and
+        $r.out -match 'missing' -and ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $shaR3b)) ("rc=" + $r.code + " " + $r.out)
+
+    # 9e. missing source: dry run warns, -Apply refuses non-zero, nothing created/changed
+    Remove-Item -LiteralPath (Join-Path $slave '.env') -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $slave -Recurse -Force -ErrorAction SilentlyContinue
+    WriteText $wj $wjJson
+    $shaNoSrc = (Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash
+    $bkNoSrc = @(Get-ChildItem -LiteralPath (Join-Path $hh 'backups') -Directory).Count
+    $r = RunSetup @()
+    Check 'r3_missing_source_dryrun_warns' ($r.code -eq 0 -and $r.out -match 'WHATIF WARN source \.env is missing' -and $r.out -match 'source_env_present=False' -and
+        -not (Test-Path -LiteralPath $slave)) ("rc=" + $r.code + " " + $r.out)
+    $r = RunSetup @('-Apply', '-AllowRunning')
+    Check 'r3_missing_source_refused' ($r.code -eq 2 -and $r.out -match 'SLAVE-REFUSED' -and $r.out -match 'source \.env is missing' -and
+        -not (Test-Path -LiteralPath $slave) -and ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $shaNoSrc) -and
+        (@(Get-ChildItem -LiteralPath (Join-Path $hh 'backups') -Directory).Count -eq $bkNoSrc)) ("rc=" + $r.code + " " + $r.out)
+    Move-Item -LiteralPath $hardEnvHold -Destination (Join-Path $hard '.env') -Force
 }
 finally {
     Remove-Item Env:\HERMES_SLAVE_SETUP_TEST -ErrorAction SilentlyContinue
