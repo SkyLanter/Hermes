@@ -306,6 +306,21 @@ def test_u2_negative_flag_at_launch():
         D.push_brief, D.slack, D.SHARED, D.PAUSED = orig
 
 
+def test_u2_brief_header_flag_in_child_dict():
+    # a planner child dict carrying its brief text: `unreal:` header lines in brief/text still count
+    assert D.is_unreal_job({"id": "c1", "title": "child", "brief": "title: c\nunreal: yes\nplain work\n"}) is True
+    assert D.is_unreal_job({"id": "c2", "title": "child", "brief": "title: c\nunreal: no\nplain work\n"}) is False
+    LOGS.clear()
+    c3 = {"id": "c3", "title": "child", "kind": "coding", "brief": "unreal: no\nOpen MyGame.uproject and add it.\n"}
+    assert D.is_unreal_job(c3) is True
+    assert any("WARNING" in m for m in LOGS), LOGS
+    # routed NUC -> Scar, never Acer-first
+    c = make_cfg()
+    ch = job("pc1", difficulty="easy", kind="coding", title="child", brief="title: c\nunreal: yes\nplain work\n")
+    r = D.route(c, ch, states3(nuc=st(76), scar=st(50), acer=st(50)), NOW, health=NOHEALTH)
+    assert r["device"] == "scar" and "unreal=yes" in r["line"], r
+
+
 # ---- U-3: child of an Unreal parent inherits unreal: true ------------------------------------------------------
 def test_u3_child_inherits_from_unreal_parent():
     parent = {"id": "p1", "unreal": True}
@@ -384,6 +399,7 @@ TESTS = [
     test_u2_negative_flag_at_intake,
     test_u2_negative_flag_in_child_job,
     test_u2_negative_flag_at_launch,
+    test_u2_brief_header_flag_in_child_dict,
     test_u3_child_inherits_from_unreal_parent,
     test_gate_loop_scores_length_must_cover_loops,
 ]

@@ -803,7 +803,8 @@ def write_drop_marker(slug, state="dropped", reason="", job_id=""):
 
 def parse_headers(text):
     """Header lines at the top of a brief: difficulty, review, notify, title, stage, kind, game,
-    type, priority, urgent (Batch C1 routing headers), unreal (R1-U: yes/no)."""
+    type, priority, urgent (Batch C1 routing headers), unreal (R1-U/R2-U: yes/no; a "no" never overrides
+    definitive Unreal evidence - see detect_unreal/is_unreal_job)."""
     meta = {}
     for line in (text or "").lstrip("\ufeff").splitlines()[:12]:
         m = re.match(r"^\s*(difficulty|review|notify|title|stage|kind|game|type|priority|urgent|unreal)\s*:\s*(.+?)\s*$", line, re.I)
@@ -891,6 +892,7 @@ def is_unreal_job(j, parent=None):
       * the job has an explicit positive flag: unreal true/yes/1/"unreal";
       * a child job's parent is Unreal (U-3 inheritance): pass the parent job dict as parent=parent_job, or embed
         it as j["parent"]; an Unreal parent makes the child Unreal even when the child has no marker of its own;
+      * a positive `unreal: yes` header inside its brief/text;
       * definitive evidence on the job itself: kind containing "unreal", or a clear marker (U-1: .uproject/.uplugin,
         UE4/UE5, "unreal engine", "unreal editor", "unreal 4/5", "Unreal C++", ...) in its title/brief/text.
     An explicit unreal: false/no/0 flag suppresses ONLY jobs with no definitive evidence and no Unreal parent (U-2);
@@ -916,6 +918,19 @@ def is_unreal_job(j, parent=None):
             neg = not pos
     if pos:
         return True
+    # a planner child dict carrying its brief text: an `unreal:` header line inside brief/text still counts
+    hdr = ""
+    for key in ("brief", "text"):
+        t = j.get(key)
+        if isinstance(t, str) and t.strip():
+            hv = parse_headers(t).get("unreal", "")
+            if hv:
+                hdr = str(hv).strip().lower()
+                break
+    if hdr in UNREAL_HEADER_YES:
+        return True
+    if hdr in UNREAL_HEADER_NO:
+        neg = True
     # U-2: definitive evidence on the job itself (never hidden by an explicit negative flag)
     kind = str(j.get("kind") or "")
     ev = False
