@@ -54,10 +54,11 @@ SECRET_PATTERNS = [
     ("Slack token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
     ("AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{20,}")),
-    ("Bearer token", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]{20,}")),
+    ("Bearer token", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]{8,}")),
     ("assigned secret", re.compile(
-        r"(?i)\b(?:api[_-]?key|apikey|secret|password|passwd|token|"
-        r"client[_-]?secret|access[_-]?key)\b\s*[:=]\s*['\"]?[A-Za-z0-9._~+/-]{12,}")),
+        r"(?i)(?<![A-Za-z])(?:api[_\s-]?key|apikey|client[_\s-]?secret|access[_\s-]?key|"
+        r"password|passwd|passphrase|pwd|pass|secret|token)\b['\"]?\s*[:=]\s*"
+        r"(?:['\"][^'\"\n]{4,}['\"]|[^\s'\",;]{4,})")),
 ]
 
 
@@ -153,6 +154,7 @@ def vault_paths(vault_root=None):
 
 
 def append_log(vault_root, line):
+    line, _ = redact_secrets(str(line))
     p = vault_paths(vault_root)["log"]
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -324,9 +326,14 @@ def render_index(title, rows):
         "|---|---|---|---|---|",
     ]
     for r in rows:
-        link = r["link"]
-        cell = f"[{r.get('file') or Path(link).name}]({link})"
-        out.append(f"| {r['date']} | {r['source']} | {r['type']} | {r['keywords']} | {cell} |")
+        link = redact_secrets(str(r["link"]))[0]
+        file_name = redact_secrets(str(r.get("file") or Path(r["link"]).name))[0]
+        date = redact_secrets(str(r.get("date", "")))[0]
+        source = redact_secrets(str(r.get("source", "")))[0]
+        typ = redact_secrets(str(r.get("type", "")))[0]
+        kws = redact_secrets(str(r.get("keywords", "")))[0]
+        cell = f"[{file_name}]({link})"
+        out.append(f"| {date} | {source} | {typ} | {kws} | {cell} |")
     return "\n".join(out) + "\n"
 
 
@@ -625,24 +632,37 @@ def roundup(*, source, date=None, vault_root=None, update=False,
         "",
     ]
     kw_counts = {}
+    copied_redacted = 0
     for m in day_notes:
+        # Older notes may still hold a raw secret: redact everything before copying/truncating.
+        title, n = redact_secrets(_note_title(m))
+        copied_redacted += n
+        body_src, n = redact_secrets(m.get("body") or "")
+        copied_redacted += n
+        note_kws = []
         for k in m.get("keywords", []):
+            kc, n = redact_secrets(str(k))
+            copied_redacted += n
+            if kc and kc not in note_kws:
+                note_kws.append(kc)
+        for k in note_kws:
             kl = str(k).lower()
             if kl not in ("roundup", "daily"):
                 kw_counts[kl] = kw_counts.get(kl, 0) + 1
-        title = _note_title(m)
         snippet = ""
-        for ln in (m.get("body") or "").splitlines():
+        for ln in body_src.splitlines():
             s = ln.strip()
             if s and not s.startswith("#") and not s.startswith("- "):
                 snippet = s[:120]
                 break
         stamp = (m.get("date") or "")[11:16]
-        kws_short = ", ".join(m.get("keywords", [])[:5])
+        kws_short = ", ".join(note_kws[:5])
         entry = f"- {stamp} [{m.get('type')}] {title} (keywords: {kws_short})"
         if snippet:
             entry += f" - {snippet}"
         entry += f" -> {m['path'].name}"
+        entry, n = redact_secrets(entry)
+        copied_redacted += n
         lines.append(entry[:400])
     body = "\n".join(lines)
     if len(body) > MAX_BODY:
@@ -674,6 +694,7 @@ def roundup(*, source, date=None, vault_root=None, update=False,
     )
     res["count"] = len(day_notes)
     res["date_summarized"] = day
+    res["redacted"] = res.get("redacted", 0) + copied_redacted
     return res
 
 
@@ -790,7 +811,7 @@ def build_parser():
 
 def _report_result(prefix, res, stream=sys.stdout):
     action = res.get("action")
-    path = res.get("path", "")
+    path = redact_secrets(str(res.get("path", "")))[0]
     if action == "written":
         extra = []
         if res.get("redacted"):
@@ -842,8 +863,9 @@ def main(argv=None):
                 print(f"no matches for {args.query!r}")
                 return 0
             for i, (score, r) in enumerate(hits, 1):
-                print(f"{i}. [score={score}] {r['date']} | {r['source']} | {r['type']} | "
-                      f"{r['keywords']} | {r['abs_path']} ({r['index']})")
+                line = (f"{i}. [score={score}] {r['date']} | {r['source']} | {r['type']} | "
+                        f"{r['keywords']} | {r['abs_path']} ({r['index']})")
+                print(redact_secrets(line)[0])
             return 0
         if args.command == "recent":
             rows = recent_notes(limit=args.limit, source=args.source or None,
@@ -852,8 +874,9 @@ def main(argv=None):
                 print("no notes")
                 return 0
             for i, r in enumerate(rows, 1):
-                print(f"{i}. {r['date']} | {r['source']} | {r['type']} | "
-                      f"{r['keywords']} | {r['abs_path']} ({r['index']})")
+                line = (f"{i}. {r['date']} | {r['source']} | {r['type']} | "
+                        f"{r['keywords']} | {r['abs_path']} ({r['index']})")
+                print(redact_secrets(line)[0])
             return 0
         if args.command == "roundup":
             res = roundup(
