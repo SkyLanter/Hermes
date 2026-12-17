@@ -38,7 +38,27 @@ Status: PROPOSED (test copy only). Nothing merged or deployed to the live router
 
 ## Proof (real queue job, own temp dispatcher + worker)
 
-See the R1-B result.md for the job key, the log lines (`TOOLTRIM`, `BUDGET`, `REASONING`, `START ... profile=`),
-the commit hash and the sha256 of this copy. The temp instance lived under the job's `work\proof-instance`
-(temp base/inbox/state/queue/jobs-local, copies of dispatcher.py + the reconciled worker with only the
-path constants repointed, temp `worker.json` with `job_profile: hermes-tune` and `tools_dir: tools-B`).
+Run 2026-12-17 08:14-08:15 PT on the NUC, test copy only, temp instance under this job's
+`work\proof-instance` (temp `base/`, `shared/queue`, `shared/jobs-local`, copies of `dispatcher.py` +
+the reconciled worker with only the path constants repointed, temp `worker.json` with
+`job_profile: hermes-tune` and `tools_dir: C:\AI\shared\hermes-tuning\tools-B`, review off).
+A real queue brief (`b2-proof-ping`, `difficulty: hard`, `kind: coding`) was dropped in the temp queue
+at 08:14:24 and executed by the real `hermes` CLI in profile `hermes-tune`:
+
+- dispatcher: `QUEUED 20261217-081424-b2-proof-ping difficulty=hard review=False ... contract=hermes-done/1`
+  -> `ROUTE ... -> nuc` -> `START ... on nuc (key 20261217-081424-b2-proof-ping__a1, difficulty hard ...)`
+  -> `DONE 20261217-081424-b2-proof-ping on nuc in 73s`
+- worker.log hook lines:
+  - `BUDGET 20261217-081424-b2-proof-ping__a1 type=coding calls=400 wrap=320` (B4b)
+  - `TOOLTRIM 20261217-081424-b2-proof-ping__a1 type=coding args=-t file,terminal,code_execution,skills,todo,no_mcp -s job-runbook,self-check-before-submit` (B4)
+  - `REASONING 20261217-081424-b2-proof-ping__a1 type=coding effort=max` (R1-B B4 fail-closed)
+  - `START 20261217-081424-b2-proof-ping__a1 pid=12496 ram=66.0% difficulty=hard profile=hermes-tune` (C3/C5)
+  - `END 20261217-081424-b2-proof-ping__a1 exit=0`
+- the job really ran: `done.json` (schema hermes-done/1, job_id 20261217-081424-b2-proof-ping__a1, status
+  complete), `result.md` ending `Self-score: 9/10` / `Completed 5 loops`, `work/proof.txt` = `ok`,
+  `usage.json`, exit 0.
+- temp processes stopped after the run (`taskkill /PID 16584` worker, `/PID 9868` dispatcher; verified
+  gone with tasklist; the running TEST worker pid 18592 and dispatcher pid 9948 were never touched).
+
+The sha256 of the copy in `repo\tune\proposed-live\worker-reconciled.py` equals
+`sha256(repo-B\tune\test-dispatcher\worker.py)` (recorded in this job's result.md).

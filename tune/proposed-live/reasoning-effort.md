@@ -53,3 +53,13 @@ python "C:/AI/shared/hermes-tuning/repo-B/tune/tools-b/tests/test_jobtypes.py"
 - Chat hard turns in the TEST profile get `thinking_effort=max`; live default profile chat unchanged.
 - Keyword rules only promote when the weighted classifier would otherwise pick coding/default; a
   review/research/writing/game header or strong signal is preserved.
+
+### R1-B B4 tests (machine-checked, Dec 17 2026)
+
+- `python C:\AI\shared\hermes-tuning\tools-B\tests\test_jobtypes.py` -> 43 tests OK; includes
+  classification-error hold, broken job-types JSON hold (hard job never launched without max),
+  retry/provider-reject hold with max retries + requeue backoff, easy-coding normal, self-review.
+- `python C:\AI\shared\hermes-tuning\repo-B\tune\profile-plugins\verify-guard\tests\test_selfreview_max.py`
+  -> 5 tests OK: easy job brief keeps `medium`; `[verify-guard] Before you tell Boss...` and
+  `[verify-guard] Your draft reply...` nudges inside that easy job raise the request to
+  `thinking=enabled`, `reasoning_effort=max`; hard job brief is max; plain easy chat unchanged.
