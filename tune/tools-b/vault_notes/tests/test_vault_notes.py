@@ -126,6 +126,26 @@ class VaultNoteTests(unittest.TestCase):
         self.assertEqual(len(list((self.vault / "Hermes" / "notes").glob("*.md"))), 20)
 
     # 3 ---------------------------------------------------------------
+    def test_cli_body_file_and_root_option_before_subcommand(self):
+        src = self.tmp / "body.txt"
+        src.write_text("Body loaded from a text file for the CLI test.", encoding="utf-8")
+        r = subprocess.run(
+            [sys.executable, str(SCRIPT), "--vault-root", str(self.vault), "write",
+             "--source", "hermes", "--type", "procedure", "--title", "Body file note",
+             "--body-file", str(src), "--date", "2026-12-17T03:20-08:00",
+             "--keywords", "body-file, cli, procedure, vault, note"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = vault_note.parse_index_rows(self.vault / "Hermes" / "00-INDEX.md")
+        self.assertEqual(len(rows), 1)
+        meta = vault_note.parse_note_file(self.vault / "Hermes" / Path(rows[0]["link"]))
+        self.assertIn("Body loaded from a text file", meta["body"])
+        r2 = self.cli("write", "--vault-root", str(self.vault), "--source", "hermes",
+                      "--type", "fact", "--body", "both", "--body-file", str(src),
+                      "--keywords", "a, b, c, d, e")
+        self.assertEqual(r2.returncode, 2)
+        self.assertIn("not both", r2.stderr)
+
     def test_keywords_five_to_ten(self):
         with self.assertRaises(ValueError):
             vault_note.write_note(source="hermes", type="fact", body="x",

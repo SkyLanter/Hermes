@@ -99,23 +99,6 @@ def clean_tag(tag):
     return re.sub(r"\s+", " ", t).strip().lower()
 
 
-def normalize_keywords(keywords):
-    raw = split_list(keywords)
-    cleaned = []
-    for k in raw:
-        ck = clean_keyword(k)
-        if ck and ck not in cleaned:
-            cleaned.append(ck)
-    if len(cleaned) < MIN_KEYWORDS:
-        raise ValueError(
-            f"need {MIN_KEYWORDS}-{MAX_KEYWORDS} keywords, got {len(cleaned)}: {cleaned}")
-    truncated = False
-    if len(cleaned) > MAX_KEYWORDS:
-        cleaned = cleaned[:MAX_KEYWORDS]
-        truncated = True
-    return cleaned, truncated
-
-
 def now_iso():
     return dt.datetime.now().astimezone().isoformat(timespec="minutes")
 
@@ -667,7 +650,7 @@ def roundup(*, source, date=None, vault_root=None, update=False,
 
     ranked = sorted(kw_counts.items(), key=lambda kv: (-kv[1], kv[0]))
     kws = []
-    for k in ["roundup", "daily", day, source] + [k for k, _ in ranked]:
+    for k in ["roundup", "daily", day, source] + [k for k, _ in ranked if len(k) <= 40]:
         ck = clean_keyword(k)
         if ck and ck not in kws:
             kws.append(ck)
