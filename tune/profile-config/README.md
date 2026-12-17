@@ -1,6 +1,6 @@
 # hermes-tune profile config (E-5 Option A, applied to the TEST profile)
 
-Patched live file: `C:\hermes\home\profiles\hermes-tune\config.yaml` (median 2026-12-16 23:55 PT).
+Patched live file: `C:\hermes\home\profiles\hermes-tune\config.yaml` (edited 2026-12-16 23:55 PT).
 Backup of the pre-change file: `C:\AI\shared\hermes-tuning\b\backups\config-20261216-235515\config.yaml`.
 
 Only two lines were added under the existing `agent:` key; every other byte is identical:
