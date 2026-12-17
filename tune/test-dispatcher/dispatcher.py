@@ -89,7 +89,7 @@ Routing core (Batch C1, audit F3-4 / F3-6 / F3-7 / E-6). Every feature has a con
     design, prototype, build, polish) is held during peak unless >= peak_min_offpeak (0.70) of its expected_minutes[type]
     falls in off-peak; brief header urgent: yes bypasses the hold. Running jobs continue; providers never change.
 """
-import base64, ctypes, datetime, hashlib, json, os, queue, re, shutil, sqlite3, subprocess, sys, threading, time
+import base64, ctypes, datetime, hashlib, json, math, os, queue, re, shutil, sqlite3, subprocess, sys, threading, time
 from pathlib import Path
 
 BASE = Path(r"C:\AI\shared\hermes-tuning\test-dispatcher")
@@ -1133,7 +1133,8 @@ Write `done.json` (valid JSON) in the job root next to `result.md`:
 
 The gate checks the following; it passes only when ALL of these hold:
 1. done.json is a JSON object with schema "hermes-done/1", status "complete", and a valid kind ({kinds}).
-2. self_score >= 9 and loops >= 5; loop_scores is a list of at least `loops` numbers (record one score per loop).
+2. self_score >= 9 and loops >= 5; loop_scores is a list of at least `loops` numbers (record one score per loop;
+   the example below has loop_scores length == loops).
 3. ledger_ok is true (numbers ledger + one fresh full re-read of result.md done after the last change) and
    processes_stopped is true (a JSON boolean, not a string; stop every server/browser/node process you started).
 4. result.md exists, its self-score line equals done.json self_score, and it ends with exactly these two lines:
@@ -1314,9 +1315,15 @@ def read_self_report(d):
 
 # ---- done.json gate (contract section 'Gate') -------------------------------------------------------------
 def _gate_num(v):
+    """Finite number only: rejects bools, non-numbers and NaN/Infinity (json.loads accepts NaN/Infinity literals,
+    so a done.json with NaN self_score/loops/loop_scores must fail the gate cleanly; R3-U 7)."""
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
-    return float(v)
+    try:
+        f = float(v)
+    except Exception:
+        return None
+    return f if math.isfinite(f) else None
 
 
 def _gate_path_ok(rel):

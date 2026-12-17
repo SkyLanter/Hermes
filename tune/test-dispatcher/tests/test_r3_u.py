@@ -20,6 +20,7 @@ Run:
 """
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -387,6 +388,46 @@ def test_r3_u4_backfill_carried_over_queue_jobs():
         D.STATEF, D.SHARED, D.JOBS_LOCAL, D._STATE_JOBS = saved
 
 
+# ---- R3-U 5: gate number parsing NaN/Infinity + contract example loop_scores length == loops --------------------
+def test_r3_u5_gate_num_rejects_nan_inf_and_contract_example():
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        assert D._gate_num(bad) is None, bad
+    assert D._gate_num(True) is None and D._gate_num(False) is None
+    assert D._gate_num("9") is None and D._gate_num(None) is None
+    assert D._gate_num(9) == 9.0 and D._gate_num(8.5) == 8.5 and D._gate_num(0) == 0.0
+    tmp = TMP / "r3u5_gate"
+    tmp.mkdir(exist_ok=True)
+    (tmp / "result.md").write_text("done\n\nSelf-score: 9/10\nCompleted 5 loops\n", encoding="utf-8")
+    base = {"schema": "hermes-done/1", "status": "complete", "kind": "coding", "result_md": "result.md",
+            "self_score": 9.0, "loops": 5, "loop_scores": [6.0, 7.0, 8.0, 8.5, 9.0], "ledger_ok": True,
+            "processes_stopped": True, "files": ["result.md"], "commits": [], "open_items": []}
+    (tmp / "done.json").write_text(json.dumps(base), encoding="utf-8")
+    ok = D.gate_check(tmp, {"pass_score": 9, "min_loops": 5})
+    assert ok["pass"] is True, ok
+    raw = json.dumps(base)
+    variants = [
+        ('"self_score": 9.0', '"self_score": NaN', "self_score missing"),
+        ('"self_score": 9.0', '"self_score": Infinity', "self_score missing"),
+        ('"loops": 5', '"loops": Infinity', "loops missing"),
+        ('"loops": 5', '"loops": NaN', "loops missing"),
+        ('"loop_scores": [6.0, 7.0, 8.0, 8.5, 9.0]', '"loop_scores": [6.0, 7.0, 8.0, 8.5, NaN]', "loop_scores"),
+        ('"loop_scores": [6.0, 7.0, 8.0, 8.5, 9.0]', '"loop_scores": [6.0, 7.0, 8.0, 8.5, Infinity]', "loop_scores"),
+    ]
+    for old, new, want in variants:
+        (tmp / "done.json").write_text(raw.replace(old, new), encoding="utf-8")
+        res = D.gate_check(tmp, {"pass_score": 9, "min_loops": 5})
+        assert res["pass"] is False, (new, res)
+        assert any(want in m for m in res["missing"]), (new, res["missing"])
+    # contract example: loop_scores length == loops (and scores non-decreasing)
+    ctext = D.completion_contract("j1", "coding")
+    assert "at least `loops` numbers" in ctext
+    m = re.search(r"```json\s*(\{.*?\})\s*```", ctext, re.S)
+    assert m, "contract JSON example not found"
+    ex = json.loads(m.group(1))
+    assert ex["loops"] == len(ex["loop_scores"]) and ex["loops"] >= 5, (ex["loops"], ex["loop_scores"])
+    assert ex["loop_scores"] == sorted(ex["loop_scores"]), ex["loop_scores"]
+
+
 TESTS = [
     test_r3_u1_astra_child_embedded_kind_header_detects_and_routes,
     test_r3_u2_extra_unreal_spellings,
@@ -394,6 +435,7 @@ TESTS = [
     test_r3_u3_flag_words_and_unknown_header_warning,
     test_r3_u4_parent_job_id_lookup_and_true,
     test_r3_u4_backfill_carried_over_queue_jobs,
+    test_r3_u5_gate_num_rejects_nan_inf_and_contract_example,
 ]
 
 
