@@ -428,7 +428,7 @@ stub swarm in a throwaway dispatcher+worker copy (evidence in the B7d job folder
   - B7d2 repo cleanup: `repo\tune\proposed-live\worker-reconciled.py` resynced from repo-B7
     `tune\test-dispatcher\worker.py` (`d7ecf40`; 5-line [B7d2] header + byte-identical body, sha256
     `d08d483f...`) on branch `tune` commits `bfdf3e2`, `c929ceb`; repo-B7 docs updated in `2631069`,
-    `5dfbe20`.
+    `5dfbe20`, `8d6ba21` and this doc commit.
   - unit-only checks for pinning: `python -m unittest discover -s tune\test-dispatcher\tests -p "test_b7d_provider_pin.py"`
     and `python tune\test-dispatcher\worker.py --print-cmd <brief with a provider_pin.json next to it> --config worker.json`.
 - B7d proof artifacts committed on `tune-B7`: `tune/test-dispatcher/tests/test_b7d_provider_pin.py`,
