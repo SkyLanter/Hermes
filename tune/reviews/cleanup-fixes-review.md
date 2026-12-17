@@ -36,7 +36,7 @@ HKLM\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings: ActiveHoursStart=17  ActiveHo
 HKLM\SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy\Settings: PausedQualityStatus=0  PausedFeatureStatus=0
 wuauserv: Stopped, StartType=Manual
 WU RebootRequired=False   CBS RebootPending=True   LastBootUpTime=12/16/2026 12:26:39   explorer.exe count=1
-WU client events (last 8): 12/16/2026 14:41 Store-app installs only (e.g. GamingApp, Alarm, RawImageExtension); no restart events
+WU client events (last 8): 12/16/2026 14:41 Store-app installs only (e.g. Microsoft.GamingApp, MICROSOFT.WINDOWSALARMS); no restart events
 Tasks:
   \AcerUpdIA             Disabled
   \AcerUpdSmall          Disabled
@@ -83,7 +83,7 @@ No warning appears at or after the 18:45 change.
 
 Wiki folder exists: NUC yes; Scar `Test-Path=True` (12 items); Acer `Test-Path=True` (12 items).
 
-Real-session check: no live-profile session has started since the fix — NUC default gateway has been in a `Reconnecting local ... no adapter yet` loop (attempt 52 at 21:39) and hermes-slave was restarted at 19:08 with no inbound message after that; Scar/Acer `agent.log` last `Memory provider` lines are the 17:55 warning and a 15:33 `claude-mem` line. The only post-fix session in any log is this test session on `hermes-tune`: `2026-12-16 21:47:00` and `21:52:23` → `Memory provider 'hwiki' activated` (wiki `99-TUNE-TEST\wiki`), i.e. the same plugin with a valid `hwiki.json`.
+Real-session check: no live-profile session has started since the fix — NUC default gateway has been in a `Reconnecting local ... no adapter yet` loop (attempt 56 at 21:59:48) and hermes-slave was restarted at 19:08 with no inbound message after that; Scar/Acer `agent.log` last `Memory provider` lines are the 17:55 warning and a 15:33 `claude-mem` line. The only post-fix session in any log is this test session on `hermes-tune`: `2026-12-16 21:47:00` and `21:52:23` → `Memory provider 'hwiki' activated` (wiki `99-TUNE-TEST\wiki`), i.e. the same plugin with a valid `hwiki.json`.
 
 Risks / open item: the live profiles have not yet produced a post-fix session, so "no hwiki unavailable warning" is proven only by absence of any log line after the fix plus the tune session. First thing to check after the next live session: `grep -i "hwiki" logs\agent.log | tail`.
 
@@ -106,7 +106,7 @@ hermes-slave-autostart.ps1 (793 B, verbatim):
   }
 Get-CimInstance Win32_Process -Filter 'ProcessId=16552': hermes.exe -p hermes-slave serve --isolated ... (CreationDate 12/16/2026 19:08:21)
 netstat: 100.87.220.115:9121 LISTENING pid 16552
-WindowsApps alias -> Program Files\WindowsApps\NousResearchInc.HermesAgent_2026.8340.2061.0_x64__sznbd6dv1j3v4\app\resources\agent-payload\bin\hermes.exe
+WindowsApps alias: C:\Users\skyla\AppData\Local\Microsoft\WindowsApps\NousResearchInc.HermesAgent_sznbd6dv1j3v4\hermes.exe is a 0-byte app-execution alias (12/15 20:08); Get-AppxPackage InstallLocation = C:\Program Files\WindowsApps\NousResearchInc.HermesAgent_2026.8340.2061.0_x64__sznbd6dv1j3v4 (app\resources\agent-payload\bin\hermes.exe present)
 Scheduled tasks matching Hermes*: only HermesOpenKodoUsageRefresh + HermesOpenCodeUsageRefresh (no second slave starter)
 ```
 Profile `-p hermes-slave` matches the `profiles\hermes-slave` config (webapp port 9121, host 100.87.220.115). Not tested by a restart (brief forbids it).
@@ -130,7 +130,7 @@ Backups had usage-openkodo.json on nuc/scar/acer (199/201/202 B at 17:47/17:55/1
 ```
 All three tasks are Ready, run every 5 minutes, last result 0, and each output file was < 5 minutes old at check time. The usage files on all 3 machines carry the same resets (`resets_5h_at 2026-12-17T09:17:39Z`, `resets_7d_at 2026-12-23T18:17:39Z`, `period_end 2027-01-16T18:17:39Z`).
 
-Observation (outside fix 4, not a failure): the OpenCode-Go usage task differs per machine — NUC `HermesOpenCodeUsageRefresh` Ready (PT15M, fresh 21:47), Scar's is Disabled (last run 12/15 21:29), Acer has none. The cost-footer also polls OpenCode Go live itself (`OPENCODE_POLL_S=120`, `OPENCODE_LIVE_MAX_AGE_S=1800`), so the stale `usage-opencode.json` on the laptops is low impact.
+Observation (outside fix 4, not a failure): the OpenCode-Go usage task differs per machine — NUC `HermesOpenCodeUsageRefresh` Ready (repetition 15 min: last run 22:02:35 result 0, next 22:17:34), Scar's is Disabled (last run 12/15 21:29), Acer has none. The cost-footer also polls OpenCode Go live itself (`OPENCODE_POLL_S=120`, `OPENCODE_LIVE_MAX_AGE_S=1800`), so the stale `usage-opencode.json` on the laptops is low impact.
 
 ---
 
@@ -169,7 +169,7 @@ All also have `rotation_mode: off`, `error_to_next_provider: true`, `split_ratio
 
 Reload proof (plugin hot-reload): NUC `refusal-router.log` 19:02:05, 19:04:16, 19:09:59, 20:45:15 → `loaded ... chain=['openkodo', 'opencode_go', 'commandcode'], rotation_mode=off`; Scar 18:45:32 & 19:09:08; Acer 18:45:14 & 19:07:50 (same chain/rotation).
 
-Risks (cosmetic only): the 4 laptop copies have two comment lines with double-encoded bullets (`Â·` instead of `·`) from the PowerShell edit; the three NUC `config.yaml` files got a UTF-8 BOM (PyYAML still loads the first key as `model`). Neither affects behaviour; no change needed.
+Risks (cosmetic only): the 4 laptop copies have 2 comment lines each with non-ASCII mojibake bullets (the `·` separators came out as `Â·`-style bytes) from the PowerShell edit; the three NUC `config.yaml` files got a UTF-8 BOM (PyYAML still loads the first key as `model`). Neither affects behaviour; no change needed.
 
 ---
 
@@ -186,7 +186,7 @@ dispatcher.py: 1074 lines, mtime 19:03:58
   stale leftovers: line 802 comment "# ---- Opus review gate"; dead methods at 821-891
 Process: pythonw.exe pid 12616, CreationDate 12/16/2026 19:04:42 (after the 19:03:58 files)
 dispatcher.log: "2026-12-16 19:04:42 dispatcher started pid=12616"; no REVIEW lines after restart
-Old log lines 14:45 "REVIEW ... by opus-box: 6/10" and 14:56 "opus unavailable" are from the pre-restart process
+Old log lines from the pre-restart process: 14:44:53 and 14:45:18 `REVIEW ... by opus-box: 7/10` / `6/10 -> queued (fix loop 2, ...)`, 14:56:24 `REVIEW opus unavailable ... rc=1 Not logged in`
 ```
 
 Risks: `external_review()` and `apply_review()` (about 70 lines) plus `# ---- Opus review gate` remain as dead code, and `test_guards.py` still calls `apply_review` as a unit test, so it should only be removed together with that test in a planned cleanup. Until then nothing calls the Claude/Opus path: `review()` = `self_review()` only, highest self-score gate `pass_score: 9`, minimum loops 5.
@@ -231,9 +231,9 @@ None of the 20 missing names occurs in the slave `config.yaml` (count 0 each): t
 
 ## Cross-cutting observations (not part of the 8 fixes)
 
-- NUC default gateway keeps logging `Reconnecting local (attempt N) ... no adapter yet, next retry in 300s` (15:39:38 attempt 181, 21:59:48 attempt 56 — the counter resets when the gateway rewraps) and `Nous auth keepalive requires re-login: No access token found for Nous Portal login` at 21:50:34. Worth a look; unrelated to the 8 fixes.
+- NUC default gateway keeps logging `Reconnecting local (attempt N) ... no adapter yet, next retry in 300s` (15:39:38 attempt 181; 21:59:48 attempt 56 — the counter started over after a gateway restart) and `Nous auth keepalive requires re-login: No access token found for Nous Portal login` at 21:50:34. Worth a look; unrelated to the 8 fixes.
 - HARD profile on NUC is parked (`profiles\HARD\gateway.parked`, 15:25), which explains the Dec 14 HARD curator state and the absence of post-fix HARD log lines.
-- Fix edits left a UTF-8 BOM on the three NUC `config.yaml` files and double-encoded two comment bullets in the four laptop `router.yaml` files; both harmless.
+- Fix edits left a UTF-8 BOM on the three NUC `config.yaml` files and non-ASCII mojibake bullets in 2 comment lines per file in the four laptop `router.yaml` files; both harmless.
 
 ## Proposed live changes (apply only at merge time; not run by this job)
 
