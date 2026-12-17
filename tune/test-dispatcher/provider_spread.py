@@ -1,0 +1,415 @@
+"""B7b: spread concurrently-running swarm sub-jobs across all 3 provider subscriptions (TEST copy).
+
+Rules (Boss, 07:27-07:30 PT Dec 17 2026):
+  * Spread sub-jobs over OpenKodo (first, by its capacity), then OpenCode Go / GOAT at 30/70 until
+    Sun 2026-12-20 16:00 PT, then 50/50. Every one of the 3 subscriptions is used when 3 or more
+    sub-jobs run at once (while they are healthy).
+  * A limited / unhealthy provider is skipped (its slots move to the healthy providers).
+  * All providers limited / unhealthy -> HOLD (no sub-job is launched without a provider).
+  * NEVER Nebius. Any request for Nebius is refused with NebiusRefused (also pin_for("nebius")).
+  * Model is ALWAYS DeepSeek V4.1 Flash 1214. The canonical "model" field is always
+    "deepseek-v4.1-flash-1214"; "pin.cli_model" carries the provider's wire slug for the same 1214
+    model (see router.yaml providers and hermes-tune config.yaml auxiliary fallback_chain).
+  * Deterministic and logged: no randomness, no clock reads inside allocation (only the `now`
+    argument decides the 30/70 vs 50/50 split), and every choose() logs one PROVIDER-SPREAD line.
+
+Public API:
+  choose(subjobs, health=None, now=None, *, openkodo_capacity=None) -> dict
+  pin_for(provider) -> dict            launch flags + model slugs for one provider
+  launch_args(assignment_or_provider) -> list[str]   ["--provider", P, "-m", M] for hermes CLI
+  switch_epoch() -> float              epoch of Sun 2026-12-20 16:00 PT (2026-12-21 00:00 UTC)
+  NebiusRefused(ValueError)
+
+subjobs: ordered list of sub-job ids (str/int) or dicts.
+  dict keys: "id"/"name"/"subjob"/"key" (id), and optionally "provider" / "pinned_provider" /
+  "requested_provider" / "preferred_provider" to pin an ALREADY-RUNNING sub-job to the provider it
+  was launched with (so a later choose() for the same running set keeps its pin stable). Any
+  Nebius request raises NebiusRefused.
+
+health: dispatcher.provider_health(c, now) output
+        {"providers": {"openkodo": {"state": "ok|limited|unknown", ...}, "opencode": {...},
+                        "goat": {...}}, "all_limited": bool, ...}
+        or a flat dict {"openkodo": "ok", "opencode": "limited", "goat": "ok"} / {"providers": {...}}.
+        Missing entries / "unknown" are treated as usable (dispatcher rule: unknown never blocks).
+        Optional "openkodo_capacity" (top level, or providers.openkodo.capacity) sets OpenKodo's
+        spread capacity (default DEFAULT_OPENKODO_CAPACITY = 1; clamped so 3+ concurrent sub-jobs
+        always use all 3 healthy subscriptions).
+
+Allocation (largest-remainder split, deterministic tie -> OpenCode Go, chain order):
+  1. OpenKodo takes min(openkodo_capacity, n) first slots, clamped to n - len(healthy fallbacks)
+     when n >= 3 so all 3 healthy subscriptions get at least one sub-job.
+  2. Remaining slots split OpenCode Go / GOAT 30/70 (now < 2026-12-20 16:00 PT) or 50/50 (from
+     that moment on). Only WEIGHTED providers are the two fallbacks; if a fallback is limited its
+     sibling takes the rest; if BOTH fallbacks are limited, healthy OpenKodo absorbs the rest
+     (its router account cap is 13/host on the NUC, far above a swarm).
+  3. No healthy provider -> hold=True, assignments=[], held=<all ids>.
+
+Return dict:
+  schema "provider-spread/1", at, mode ("assign"|"hold"|"empty"), hold, held, reason,
+  model, ratio_opencode_go, ratio_goat, switch_at, counts, providers_used,
+  assignments: [{index, subjob, provider, provider_label, model, pin, fixed}], health, line.
+"""
+from __future__ import annotations
+
+import logging
+import time
+from datetime import datetime, timezone
+
+SCHEMA = "provider-spread/1"
+MODEL = "deepseek-v4.1-flash-1214"
+
+OPENKODO = "openkodo"
+OPENCODE_GO = "opencode_go"
+GOAT = "goat"
+PROVIDERS = (OPENKODO, OPENCODE_GO, GOAT)
+
+LABELS = {OPENKODO: "OpenKodo", OPENCODE_GO: "OpenCode Go", GOAT: "GOAT"}
+
+# Health keys accepted for each provider (dispatcher uses openkodo/opencode/goat; the router chain
+# names are openkodo/opencode_go/commandcode).
+HEALTH_KEYS = {
+    OPENKODO: ("openkodo",),
+    OPENCODE_GO: ("opencode_go", "opencode", "opencode-go"),
+    GOAT: ("goat", "commandcode", "command_code"),
+}
+
+DEFAULT_OPENKODO_CAPACITY = 1
+MIN_CONCURRENT_FOR_ALL_THREE = 3
+REFUSED_PROVIDERS = ("nebius",)
+
+# Per-launch Hermes pin. Verified in the hermes-tune profile (Dec 17 2026):
+#   hermes chat --help: --provider PROVIDER ("Built-in or a user-defined name from `providers:` in
+#   config.yaml") and -m/--model MODEL; worker.py build_hermes_cmd builds the same argv.
+#   openkodo     -> user-defined providers.openkodo (config.yaml model.provider custom:openkodo),
+#                   model slug deepseek-v4.1-flash-1214.
+#   opencode-go  -> Hermes built-in provider registry, model slug deepseek-v4.1-flash (= 1214).
+#   commandcode  -> Hermes built-in provider registry, model slug deepseek/deepseek-v4.1-flash.
+_PINS = {
+    OPENKODO: {"cli_provider": "openkodo", "cli_model": "deepseek-v4.1-flash-1214",
+               "api_key_env": "OPENKODO_API_KEY"},
+    OPENCODE_GO: {"cli_provider": "opencode-go", "cli_model": "deepseek-v4.1-flash",
+                  "api_key_env": "OPENCODE_GO_API_KEY"},
+    GOAT: {"cli_provider": "commandcode", "cli_model": "deepseek/deepseek-v4.1-flash",
+           "api_key_env": "COMMANDCODE_API_KEY"},
+}
+
+# Sun 2026-12-20 16:00 America/Los_Angeles (PST, UTC-8) == 2026-12-21 00:00 UTC == 1797811200.
+SWITCH_AT_PT_LOCAL = "2026-12-20T16:00:00-08:00"
+SWITCH_AT_EPOCH_FALLBACK = 1797811200.0
+
+_UNAVAILABLE_HINTS = (
+    "limit", "unhealth", "down", "disable", "paus", "error", "offline", "fail", "exceed",
+    "full", "unavailable", "blocked", "rate_limit",
+)
+
+logger = logging.getLogger("provider_spread")
+
+
+class NebiusRefused(ValueError):
+    """Raised whenever Nebius is requested: Nebius is never used (Boss rule)."""
+
+
+def switch_epoch():
+    """Epoch seconds of the 30/70 -> 50/50 switch: Sun 2026-12-20 16:00 PT (PST, UTC-8)."""
+    try:
+        from zoneinfo import ZoneInfo  # stdlib on 3.9+; tzdata present on this host
+        return datetime(2026, 12, 20, 16, 0, tzinfo=ZoneInfo("America/Los_Angeles")).timestamp()
+    except Exception:
+        # December is PST (UTC-8, no DST): 16:00 PST == 00:00 UTC next day.
+        return float(SWITCH_AT_EPOCH_FALLBACK)
+
+
+def _check_nebius(value, where):
+    if "nebius" in str(value or "").strip().lower():
+        raise NebiusRefused(
+            "Nebius is refused (%s): Nebius is never used (Boss rule). Only OpenKodo, OpenCode Go "
+            "and GOAT are allowed, model DeepSeek V4.1 Flash 1214." % where)
+
+
+def normalize_provider(provider):
+    """Provider id -> openkodo|opencode_go|goat, or None. Raises NebiusRefused for Nebius."""
+    _check_nebius(provider, "provider name")
+    s = str(provider or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if s in ("openkodo", "kodo", "custom:openkodo"):
+        return OPENKODO
+    if s in ("opencode_go", "opencode", "opencodego", "custom:opencode_go"):
+        return OPENCODE_GO
+    if s in ("goat", "commandcode", "command_code", "custom:commandcode"):
+        return GOAT
+    return None
+
+
+def pin_for(provider):
+    """Launch pin for one provider: CLI --provider value, wire model slug, and canonical model."""
+    key = normalize_provider(provider)
+    if key is None:
+        raise ValueError("unknown provider %r; allowed: %s" % (provider, ", ".join(PROVIDERS)))
+    pin = dict(_PINS[key])
+    pin["provider"] = key
+    pin["canonical_model"] = MODEL
+    return pin
+
+
+def launch_args(assignment_or_provider):
+    """Hermes CLI flags pinning one launch: [--provider, <provider>, -m, <model>]."""
+    if isinstance(assignment_or_provider, dict):
+        prov = assignment_or_provider.get("provider")
+        if not prov and isinstance(assignment_or_provider.get("pin"), dict):
+            prov = assignment_or_provider["pin"].get("provider")
+    else:
+        prov = assignment_or_provider
+    pin = pin_for(prov)
+    return ["--provider", pin["cli_provider"], "-m", pin["cli_model"]]
+
+
+def _norm_state(value):
+    if isinstance(value, dict):
+        for k in ("state", "status", "health"):
+            if k in value:
+                return _norm_state(value[k])
+        if "healthy" in value:
+            return "ok" if value["healthy"] else "unhealthy"
+        return "unknown"
+    if isinstance(value, bool):
+        return "ok" if value else "unhealthy"
+    if value is None:
+        return "unknown"
+    return str(value).strip().lower() or "unknown"
+
+
+def provider_state(health, provider):
+    """Normalized health state string for one provider (ok|limited|unhealthy|unknown|...)."""
+    key = normalize_provider(provider)
+    if key is None or not isinstance(health, dict):
+        return "unknown"
+    provs = health.get("providers") if isinstance(health.get("providers"), dict) else health
+    for k in HEALTH_KEYS[key]:
+        if k in provs:
+            return _norm_state(provs[k])
+    low = {str(k).lower(): v for k, v in provs.items()}
+    for k in HEALTH_KEYS[key]:
+        if k.lower() in low:
+            return _norm_state(low[k.lower()])
+    return "unknown"
+
+
+def _available(health, provider):
+    st = provider_state(health, provider)
+    if st in ("", "unknown", "ok", "healthy", "available", "up", "ready"):
+        return True
+    if any(h in st for h in _UNAVAILABLE_HINTS):
+        return False
+    # Any other explicit non-ok state is treated as unhealthy (skip it).
+    return False
+
+
+def _openkodo_capacity(health, override):
+    v = override
+    if v is None and isinstance(health, dict):
+        v = health.get("openkodo_capacity")
+        if v is None and isinstance(health.get("providers"), dict):
+            ok = health["providers"].get("openkodo")
+            if not isinstance(ok, dict):
+                ok = health["providers"].get("openkodo_capacity")
+            if isinstance(ok, dict):
+                v = ok.get("capacity")
+        if v is None:
+            v = health.get("capacity")
+    try:
+        cap = int(v) if v is not None else DEFAULT_OPENKODO_CAPACITY
+    except (TypeError, ValueError):
+        cap = DEFAULT_OPENKODO_CAPACITY
+    return max(1, cap)
+
+
+def _split_weighted(total, ratio_opencode, ratio_goat):
+    """Largest-remainder split of `total` slots between OpenCode Go and GOAT. Tie -> OpenCode Go."""
+    if total <= 0:
+        return 0, 0
+    raw = {OPENCODE_GO: total * ratio_opencode, GOAT: total * ratio_goat}
+    base = {OPENCODE_GO: int(raw[OPENCODE_GO]), GOAT: int(raw[GOAT])}
+    left = total - base[OPENCODE_GO] - base[GOAT]
+    order = sorted(
+        (OPENCODE_GO, GOAT),
+        key=lambda k: (-(raw[k] - base[k]), 0 if k == OPENCODE_GO else 1),
+    )
+    for k in order[:left]:
+        base[k] += 1
+    return base[OPENCODE_GO], base[GOAT]
+
+
+def _target_counts(n, avail, ratio_opencode, ratio_goat, kodo_capacity):
+    """Target slot counts per provider for n concurrent sub-jobs (deterministic)."""
+    counts = {p: 0 for p in PROVIDERS}
+    if n <= 0 or not avail:
+        return counts
+    fallback = [p for p in (OPENCODE_GO, GOAT) if p in avail]
+    kodo = 0
+    if OPENKODO in avail:
+        kodo = min(kodo_capacity, n)
+        if n >= MIN_CONCURRENT_FOR_ALL_THREE and fallback:
+            # Keep room for every healthy fallback so all 3 subscriptions are in use at >= 3.
+            kodo = min(kodo, max(0, n - len(fallback)))
+        counts[OPENKODO] = kodo
+    rest = n - kodo
+    if rest > 0:
+        if len(fallback) == 2:
+            go, gt = _split_weighted(rest, ratio_opencode, ratio_goat)
+            counts[OPENCODE_GO] = go
+            counts[GOAT] = gt
+        elif len(fallback) == 1:
+            counts[fallback[0]] += rest
+        elif OPENKODO in avail:
+            # Both fallbacks limited/unhealthy: healthy OpenKodo takes the rest.
+            counts[OPENKODO] += rest
+    return counts
+
+
+def _norm_subjobs(subjobs):
+    if subjobs is None:
+        subjobs = []
+    if isinstance(subjobs, (str, bytes)) or not hasattr(subjobs, "__iter__"):
+        raise TypeError("subjobs must be an ordered list of sub-job ids or dicts")
+    out = []
+    for i, s in enumerate(subjobs):
+        fixed = None
+        if isinstance(s, dict):
+            sid = None
+            for k in ("id", "name", "subjob", "key"):
+                if s.get(k) not in (None, ""):
+                    sid = s.get(k)
+                    break
+            if sid is None:
+                sid = "subjob-%d" % i
+            for k in ("provider", "pinned_provider", "requested_provider", "preferred_provider"):
+                val = s.get(k)
+                if val in (None, ""):
+                    continue
+                _check_nebius(val, "subjob[%d].%s" % (i, k))
+                key = normalize_provider(val)
+                if key is None:
+                    raise ValueError("subjob[%d].%s: unknown provider %r; allowed: %s"
+                                     % (i, k, val, ", ".join(PROVIDERS)))
+                fixed = key
+            out.append({"index": i, "id": str(sid), "fixed": fixed})
+        else:
+            out.append({"index": i, "id": str(s) if s is not None else "subjob-%d" % i,
+                        "fixed": None})
+    return out
+
+
+def _fill_slots(norm, avail, counts, ratio_opencode, ratio_goat):
+    """Assign providers to sub-jobs: keep fixed pins, fill the rest from the target counts."""
+    fixed_counts = {p: 0 for p in PROVIDERS}
+    for s in norm:
+        if s["fixed"]:
+            fixed_counts[s["fixed"]] += 1
+    unassigned = [s for s in norm if not s["fixed"]]
+    slots = []
+    for p in PROVIDERS:
+        if p in avail:
+            slots.extend([p] * max(0, counts[p] - fixed_counts[p]))
+    # If fixed pins overfilled some targets, the target slots can fall short (or run over).
+    if len(slots) < len(unassigned):
+        left = len(unassigned) - len(slots)
+        fallback = [p for p in (OPENCODE_GO, GOAT) if p in avail]
+        if len(fallback) == 2:
+            go, gt = _split_weighted(left, ratio_opencode, ratio_goat)
+            slots.extend([OPENCODE_GO] * go + [GOAT] * gt)
+        elif len(fallback) == 1:
+            slots.extend([fallback[0]] * left)
+        elif OPENKODO in avail:
+            slots.extend([OPENKODO] * left)
+    slots = slots[:len(unassigned)]
+    assigned = {}
+    for s in norm:
+        if s["fixed"]:
+            assigned[s["index"]] = s["fixed"]
+    for s, p in zip(unassigned, slots):
+        assigned[s["index"]] = p
+    return assigned
+
+
+def choose(subjobs, health=None, now=None, *, openkodo_capacity=None):
+    """Assign each concurrently-running sub-job a provider. Deterministic, logged, pure."""
+    at = time.time() if now is None else float(now)
+    sw = switch_epoch()
+    ratio_goat = 0.7 if at < sw else 0.5
+    ratio_go = round(1.0 - ratio_goat, 6)
+    ratio_label = "30/70" if ratio_goat == 0.7 else "50/50"
+
+    norm = _norm_subjobs(subjobs)
+    n = len(norm)
+    ids = [s["id"] for s in norm]
+    cap = _openkodo_capacity(health, openkodo_capacity)
+    states = {p: provider_state(health, p) for p in PROVIDERS}
+
+    result = {
+        "schema": SCHEMA,
+        "at": at,
+        "mode": "assign",
+        "hold": False,
+        "held": [],
+        "reason": "",
+        "model": MODEL,
+        "ratio_opencode_go": ratio_go,
+        "ratio_goat": ratio_goat,
+        "switch_at": sw,
+        "openkodo_capacity": cap,
+        "counts": {p: 0 for p in PROVIDERS},
+        "providers_used": [],
+        "assignments": [],
+        "health": states,
+        "line": "",
+    }
+
+    if n == 0:
+        result["mode"] = "empty"
+        result["line"] = "PROVIDER-SPREAD n=0 ratio=%s -> empty" % ratio_label
+        logger.info(result["line"])
+        return result
+
+    avail = [p for p in PROVIDERS if _available(health, p)]
+    if isinstance(health, dict) and health.get("all_limited") is True:
+        avail = []
+    if not avail:
+        result.update(mode="hold", hold=True, held=ids,
+                      reason="all providers limited" if all(
+                          s == "limited" for s in states.values()) else "all providers unavailable")
+        result["line"] = ("PROVIDER-SPREAD n=%d ratio=%s HOLD reason=%s health=%s"
+                          % (n, ratio_label, result["reason"],
+                             ",".join("%s:%s" % (p, states[p]) for p in PROVIDERS)))
+        logger.info(result["line"])
+        return result
+
+    counts = _target_counts(n, avail, ratio_go, ratio_goat, cap)
+    assigned = _fill_slots(norm, avail, counts, ratio_go, ratio_goat)
+
+    actual = {p: 0 for p in PROVIDERS}
+    assignments = []
+    for s in norm:
+        p = assigned.get(s["index"])
+        if p not in PROVIDERS:
+            # Defensive: should never happen when avail is non-empty.
+            p = avail[0]
+        pin = pin_for(p)
+        actual[p] += 1
+        assignments.append({
+            "index": s["index"],
+            "subjob": s["id"],
+            "provider": p,
+            "provider_label": LABELS[p],
+            "model": MODEL,
+            "pin": pin,
+            "fixed": bool(s["fixed"]),
+        })
+
+    result["counts"] = actual
+    result["providers_used"] = [p for p in PROVIDERS if actual[p] > 0]
+    result["assignments"] = assignments
+    result["line"] = ("PROVIDER-SPREAD n=%d ratio=%s kodo_cap=%d -> counts %s | %s"
+                      % (n, ratio_label, cap,
+                         " ".join("%s=%d" % (p, actual[p]) for p in PROVIDERS),
+                         " ".join("%s=%s" % (a["subjob"], a["provider"]) for a in assignments)))
+    logger.info(result["line"])
+    return result
