@@ -17,8 +17,9 @@ Routing (config.json, all values editable live):
   * NUC takes the job while its RAM < devices.nuc.ram_gate_pct (80).
   * Otherwise overflow by difficulty: hard -> Scar first, easy -> Acer first (difficulty_map). A laptop takes a job
     while its RAM < its gate (85) and it is online; if the preferred one is over/offline, the other one is used.
-  * R1-U Unreal exception (Boss 07:33 PT Dec 17): Unreal jobs go NUC -> Scar -> Acer last resort (easy Unreal only;
-    hard never on the Acer). Detection and exact rules are in the R1-U block near the routing core.
+  * R1-U/R2-U Unreal exception (Boss 07:33 PT Dec 17): Unreal jobs go NUC -> Scar -> Acer last resort (easy Unreal
+    only; hard never on the Acer). Detection (R2-U: engine names any case, negative flag never overrides definitive
+    markers, child inherits from an Unreal parent) and exact rules are in the R1-U/R2-U block near the routing core.
   * F3-4 replaced the old settle wait: a launch's expected RAM% is added as pending (up to settle_s, 20 s, while the
     reading predates it), and the next job is checked against RAM% + its cost + pending.
   * Optional max_jobs per device (null = off). If every device is over its gate, the job waits in the queue.
@@ -110,8 +111,8 @@ TRANSFER_MIN_BPS = 1048576.0     # design floor 1 MiB/s: a 400 MB result gets 12
 TRANSFER_MAX_S = 7200.0
 TRANSFER_RETRIES = 2             # extra attempts per item (attempts = 1 + retries); each attempt is verified
 HARD_NEVER_DEVICES = ("acer",)   # Boss rule (R1-C C4): a hard job must NEVER run on the Acer, on any path
-# R1-U Boss rule (07:33 PT Dec 17): Unreal -> NUC, then Scar; Acer ONLY as a last resort for an EASY Unreal job when
-# the NUC and the Scar are both unavailable (offline) or over their RAM gates. Hard Unreal never goes to the Acer.
+# R1-U/R2-U Boss rule (07:33 PT Dec 17): Unreal -> NUC, then Scar; Acer ONLY as a last resort for an EASY Unreal job
+# when the NUC and the Scar are both unavailable (offline) or over their RAM gates. Hard Unreal never goes to the Acer.
 UNREAL_ORDER = {"hard": ["nuc", "scar"], "easy": ["nuc", "scar", "acer"]}
 UNREAL_LAST_RESORT = ("acer",)
 PY_REMOTE = r"C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe"
@@ -813,7 +814,7 @@ def parse_headers(text):
     return meta
 
 
-# ---- R1-U Unreal rule: detection vocabulary ---------------------------------------------------------------------
+# ---- R1-U/R2-U Unreal rule: detection vocabulary ----------------------------------------------------------------
 # Boss rule 07:33 PT Dec 17: any Unreal job or sub-job goes to the NUC first, then the Scar, and to the Acer ONLY as
 # a last resort when the NUC and the Scar are both unavailable (offline) or over their RAM gates (NUC 80%, Scar 85%).
 # Hard Unreal jobs never go to the Acer (hard never goes to the Acer at all, R1-C C4).
@@ -1259,7 +1260,8 @@ def _gate_exists(d, rel):
 
 
 def gate_check(d, review_cfg=None):
-    """Contract 'Gate' (pure read). Returns {pass, missing[], self_score, self_loops, score_source, kind, ...}."""
+    """Contract 'Gate' (pure read). Returns {pass, missing[], self_score, self_loops, score_source, kind, ...}.
+    R2-U: loop_scores must be a list of numbers with at least `loops` entries (loops >= min_loops)."""
     d = Path(d)
     rc = review_cfg or {}
     pass_score = float(rc.get("pass_score", 9))
