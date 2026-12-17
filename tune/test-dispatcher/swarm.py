@@ -314,7 +314,9 @@ def validate_plan(plan, parent_id, c, job_dir=None, parent=None, generation=1, d
         return False, ["swarm.json must be a JSON object"], None
     if plan.get("schema") != SCHEMA:
         errors.append(f'schema must be "{SCHEMA}" (got {plan.get("schema")!r})')
-    if str(plan.get("parent_id") or "") != str(parent_id):
+    if not isinstance(plan.get("parent_id"), str) or not plan["parent_id"].strip():
+        errors.append(f'parent_id must be a non-empty string (got {plan.get("parent_id")!r})')
+    elif str(plan.get("parent_id")) != str(parent_id):
         errors.append(f'parent_id {plan.get("parent_id")!r} does not match parent job {parent_id!r}')
     cfg = c or {}
     # Default max is 8 sub-jobs; the planner lint rejects >8 statically, so the dispatcher clamps config to 8 too.
@@ -338,7 +340,8 @@ def validate_plan(plan, parent_id, c, job_dir=None, parent=None, generation=1, d
         if not isinstance(s, dict):
             errors.append(f"subjob #{i} is not an object")
             continue
-        sid = str(s.get("id") or "").strip()
+        sid_raw = s.get("id")
+        sid = sid_raw.strip() if isinstance(sid_raw, str) else ""
         tag = sid or f"#{i}"
         for k in s:
             if k not in SUBJOB_KEYS:
@@ -358,7 +361,8 @@ def validate_plan(plan, parent_id, c, job_dir=None, parent=None, generation=1, d
             errors.append(f"subjob {tag}: difficulty must be easy or hard, lowercase (got {diff_raw!r})")
         if "unreal" in s and not isinstance(s["unreal"], bool):
             errors.append(f"subjob {tag}: unreal must be true or false when present (got {s.get('unreal')!r})")
-        kind = str(s.get("kind") or "").strip().lower()
+        kind_raw = s.get("kind")
+        kind = kind_raw.strip().lower() if isinstance(kind_raw, str) else ""
         if not kind:
             errors.append(f"subjob {tag}: missing kind")
         if "title" in s and (not isinstance(s["title"], str) or not s["title"].strip()):
@@ -376,13 +380,17 @@ def validate_plan(plan, parent_id, c, job_dir=None, parent=None, generation=1, d
                 n, why = canonical_output_detail(o)
                 if n is None:
                     errors.append(f"subjob {tag}: invalid output {o!r}: {why} (relative path or branch:<name>)")
-                elif n not in norm_outs:
+                elif n in norm_outs:
+                    errors.append(f"subjob {tag}: duplicate output {o!r}")
+                else:
                     norm_outs.append(n)
         unreal = is_unreal(s, plan_unreal, parent=parent, dm=dm,
                            brief_text=btext if isinstance(btext, str) else "")
         dev_hint = ""
         for k in ("device", "target", "machine", "target_device", "host"):
-            if isinstance(s.get(k), str) and s.get(k).strip():
+            if k in s and (not isinstance(s[k], str) or not s[k].strip()):
+                errors.append(f"subjob {tag}: {k} must be a non-empty string when present")
+            elif isinstance(s.get(k), str) and s.get(k).strip():
                 dev_hint = s.get(k).strip().lower()
                 break
         if dev_hint:
@@ -474,7 +482,7 @@ def validate_plan(plan, parent_id, c, job_dir=None, parent=None, generation=1, d
         else:
             checks = [x.strip() for x in checks_in]
         rkind_raw = re_.get("kind")
-        if rkind_raw is not None and (not isinstance(rkind_raw, str) or not rkind_raw.strip()):
+        if "kind" in re_ and (not isinstance(rkind_raw, str) or not rkind_raw.strip()):
             errors.append(f"reassemble.kind must be a non-empty string when set (got {rkind_raw!r})")
         rkind = str(rkind_raw or "coding").strip().lower() or "coding"
         if "unreal" in re_ and not isinstance(re_["unreal"], bool):

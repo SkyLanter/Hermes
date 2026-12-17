@@ -553,6 +553,28 @@ def test_lint_and_dispatcher_schema_alignment():
     ok, errs, _ = S.validate_plan(nine, pid, c, dm=D)
     assert not ok and any("too many subjobs" in e for e in errs), errs
 
+    # required-field types / duplicate output / device-hint types align on both sides
+    for mutate, needle in (
+        (lambda d: d["subjobs"][0].__setitem__("id", 5), "id"),
+        (lambda d: d["subjobs"][0].__setitem__("id", "-bad"), "id"),
+        (lambda d: d["subjobs"][0].__setitem__("kind", 7), "kind"),
+        (lambda d: d["subjobs"][0].__setitem__("outputs", ["a.py", "./A.PY"]), "duplicate output"),
+        (lambda d: d["subjobs"][0].__setitem__("device", 123), "device"),
+        (lambda d: d["reassemble"].__setitem__("kind", None), "kind"),
+    ):
+        bad = json.loads(json.dumps(opt))
+        mutate(bad)
+        rc, out = run_lint(bad)
+        assert rc == 1 and needle in out.lower(), (needle, out)
+        ok, errs, _ = S.validate_plan(bad, pid, c, dm=D)
+        assert not ok and any(needle in e.lower() for e in errs), (needle, errs)
+    bad_pid = json.loads(json.dumps(opt))
+    bad_pid["parent_id"] = 123
+    rc, out = run_lint(bad_pid)
+    assert rc == 1 and "parent_id" in out.lower(), out
+    ok, errs, _ = S.validate_plan(bad_pid, "123", c, dm=D)
+    assert not ok and any("parent_id" in e.lower() for e in errs), errs
+
     # branch: prefix is documented in both the linter and the dispatcher-side module
     stext = (DISP_DIR / "swarm.py").read_text(encoding="utf-8")
     ltext = LINT.read_text(encoding="utf-8")

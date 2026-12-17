@@ -25,12 +25,13 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
 SCHEMA = "hermes-swarm/1"
 DIFFICULTIES = ("easy", "hard")
-ID_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,40}$")
 MAX_SUBJOBS = 8
 ROOT_KEYS = ("schema", "parent_id", "subjobs", "reassemble", "unreal")
 SUBJOB_KEYS = ("id", "title", "difficulty", "kind", "brief", "outputs", "depends_on", "unreal",
@@ -183,8 +184,8 @@ def lint_plan(data):
             sid = None
         else:
             label = f"subjob {sid!r}"
-            if any(c not in ID_CHARS for c in sid):
-                errs.append(f"{label}: id may only use letters, digits, '.', '_' and '-'")
+            if not ID_RE.match(sid):
+                errs.append(f"{label}: id must be 1-41 chars of letters, digits, . _ -")
             if sid.lower() in ids_lower:
                 errs.append(f"{label}: duplicate id (ids must be unique, case-insensitive)")
             else:
@@ -206,6 +207,9 @@ def lint_plan(data):
 
         if "unreal" in sj and not isinstance(sj["unreal"], bool):
             errs.append(f"{label}: unreal must be true or false when present, got {sj['unreal']!r}")
+        for k in ("device", "target", "machine", "target_device", "host"):
+            if k in sj and not is_text(sj.get(k)):
+                errs.append(f"{label}: {k} must be a non-empty string when present")
 
         outs = sj.get("outputs")
         if not isinstance(outs, list) or not outs:
