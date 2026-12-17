@@ -14,6 +14,12 @@ section 12), then start with `gate_since` unset so the first start writes the re
 `tune/test-dispatcher/config.json` (test nuc-only config). Execute inside the single integrated A/B/C/D(+B7) run
 order in section 13 (references `repo-D\merge-scripts\README.md`; repo-D is linked, not edited).
 
+Block rule (R3-PLAN): every PowerShell block below is a standalone script (or runs inside `& { ... }`); a
+variable from an earlier block is never assumed to still exist - each block reloads what it needs from files
+(`C:\AI\device-router\backups\LAST-BK.txt` holds `$bk`; `$bk\backup-manifest.json` holds the count/manifest) and
+checks `$LASTEXITCODE` after every python/verification command. No `\"` escapes are used inside double-quoted
+PowerShell strings: multi-line python goes into a script file (here-string) and runs as `python <file> <args>`.
+
 ## 0. Verified live layout (read-only, 2026-12-17)
 
 Commands the operator can re-run to re-verify before merging (read-only):
@@ -67,7 +73,15 @@ Expected output: `SYNTAX OK`, `WROTE C:\AI\device-router\dispatcher.py.new`, `RE
 Confirm the generated dispatcher before swapping (read-only):
 
 ```powershell
-python -W ignore -c "t=open(r'C:\AI\device-router\dispatcher.py.new',encoding='utf-8').read(); print(all(s in t for s in ['BASE = Path(r\"C:\AI\device-router\")','SHARED = Path(r\"C:\AI\shared\jobs\")','JOBS_LOCAL = Path(r\"C:\AI\jobs-local\")','WORKER = r\"C:\AI\device-router\worker.py\"','def inject_completion_contract','CONTRACT_HEADING'])); print('jobs-tune' in t, 'hermes-tuning\\test-dispatcher' in t)"
+$chk = @'
+t = open(r"C:\AI\device-router\dispatcher.py.new", encoding="utf-8").read()
+need = ['BASE = Path(r"C:\AI\device-router")', 'SHARED = Path(r"C:\AI\shared\jobs")', 'JOBS_LOCAL = Path(r"C:\AI\jobs-local")', 'WORKER = r"C:\AI\device-router\worker.py"', 'def inject_completion_contract', 'CONTRACT_HEADING']
+print(all(s in t for s in need))
+print("jobs-tune" in t, "hermes-tuning\\test-dispatcher" in t)
+'@
+Set-Content -Path "$env:LOCALAPPDATA\Temp\check-live-dispatcher.py" -Value $chk -Encoding ascii
+python -W ignore "$env:LOCALAPPDATA\Temp\check-live-dispatcher.py"
+if ($LASTEXITCODE -ne 0) { throw "dispatcher.new marker check failed" }
 ```
 
 must print `True` then `False False`.
@@ -1065,11 +1079,15 @@ $outW = 'C:\AI\device-router\worker.py.new'
 python -c "import ast,sys; ast.parse(open(sys.argv[1],encoding='utf-8').read()); print('SYNTAX OK')" $outW
 if ($LASTEXITCODE -ne 0) { throw 'worker.py.new syntax check failed' }
 $workerLiveHash = (Get-FileHash $outW -Algorithm SHA256).Hash.ToLower()
+Set-Content -Path C:\AI\device-router\worker-live-hash.txt -Value $workerLiveHash -Encoding ascii
+if ((Get-Content C:\AI\device-router\worker-live-hash.txt -Raw).Trim() -ne $workerLiveHash) { throw "worker-live-hash.txt write mismatch" }
 Write-Output "WORKER-BUILD OK $outW sha256=$workerLiveHash"
 ```
 
-Expected: `SYNTAX OK` then `WORKER-BUILD OK C:\AI\device-router\worker.py.new sha256=<64 hex>`; record
-`$workerLiveHash` - the same value is verified on the NUC and on each laptop.
+Expected: `SYNTAX OK` then `WORKER-BUILD OK C:\AI\device-router\worker.py.new sha256=<64 hex>`. The same value is
+written to `C:\AI\device-router\worker-live-hash.txt` and copied to each laptop together with `worker.py.new` (scp
+block before 12.3). C2: each laptop session reads that literal file from disk and validates it BEFORE installing
+(64 lowercase hex, equal to the sha256 of its `worker.py.new`); no hash is typed or copy-pasted between sessions.
 
 ### 12.1b Live tools dir (required by the reconciled worker; fail-closed without it)
 
@@ -1080,6 +1098,7 @@ merge creates it on the NUC and on each laptop from the authoritative repo-B sou
 backup and rollback. On the NUC, after 12.1 and before 12.2:
 
 ```powershell
+$bk = (Get-Content C:\AI\device-router\backups\LAST-BK.txt -Raw).Trim()
 $srcT = 'C:\AI\shared\hermes-tuning\repo-B\tune\tools-b\jobtypes.py'
 $srcJ = 'C:\AI\shared\hermes-tuning\repo-B\tune\config-b\job-types.json'
 $wantT = '1b08d251fd7cd27089ea44c9d819fa93a7cecdd950c8db2cd88dcbf8df64fe85'
@@ -1114,6 +1133,12 @@ Expected: `JOBTYPES OK writing normal | coding max` then `TOOLS INSTALLED ...`. 
 ### 12.2 NUC worker install (after sections 5 and 6 and 12.1b, before section 7 start)
 
 ```powershell
+# standalone block: reload shared variables from files
+$bk = (Get-Content C:\AI\device-router\backups\LAST-BK.txt -Raw).Trim()
+$man = Get-Content "$bk\backup-manifest.json" -Raw | ConvertFrom-Json
+$workerLiveHash = (Get-Content C:\AI\device-router\worker-live-hash.txt -Raw).Trim()
+if ($workerLiveHash -notmatch '^[0-9a-f]{64}$') { throw "worker-live-hash.txt invalid - rerun 12.1" }
+if ((Get-FileHash C:\AI\device-router\worker.py.new -Algorithm SHA256).Hash.ToLower() -ne $workerLiveHash) { throw "NUC worker.py.new differs from worker-live-hash.txt" }
 if ((Get-FileHash C:\AI\device-router\worker.py -Algorithm SHA256).Hash.ToLower() -ne $man.files.'worker.py'.sha256) { throw "live worker.py changed since the final backup" }
 if ((Get-FileHash C:\AI\device-router\worker.json -Algorithm SHA256).Hash.ToLower() -ne $man.files.'worker.json'.sha256) { throw "live worker.json changed since the final backup" }
 if ((Get-FileHash C:\AI\device-router\tools\jobtypes.py -Algorithm SHA256).Hash.ToLower() -ne '1b08d251fd7cd27089ea44c9d819fa93a7cecdd950c8db2cd88dcbf8df64fe85') { throw "live tools dir jobtypes.py missing/wrong - run 12.1b first" }
@@ -1137,22 +1162,40 @@ section 4 manifest) before the old worker is started.
 
 ### 12.3 Laptops Scar and Acer - per-machine stop, profile, backup, install, verify, restart
 
-Run 12.3 per laptop, Scar first then Acer. The steps run ON the laptop (local elevated PowerShell or through
-`ssh scar` / `ssh acer`): stop the old worker with the command-line check, run the profile setup script, keep a
-per-machine backup of `worker.py`/`worker.json`, install the SAME NUC-built `worker.py.new`, verify the hash and the
-dry-run argv, then start the worker via its E-9 task. Put `worker.py.new` and the profile script on each laptop
-first, from the NUC right after 12.1 and BEFORE the NUC 12.2 Move-Item consumes `worker.py.new`:
+Run 12.3 per laptop, Scar first then Acer. The steps run ON the laptop in an ELEVATED PowerShell session (local
+or RDP; `-EnvLinkMode Symlink` needs it) or through `ssh scar` / `ssh acer` if that shell is elevated. Order
+(C1/C2/C3): validate the NUC hash file (12.3.0), stop the old worker with the command-line check (12.3.1), back up
+and hash BOTH `worker.json` and `worker.py` to `$lbk` BEFORE the profile script (12.3.1b), run the profile script
+with `-EnvLinkMode Symlink` and stop immediately on any failure (12.3.2), set the X1 compression limits (12.3.2c),
+install the tools dir (12.3.2b), install the SAME NUC-built `worker.py.new` and verify the hash and the dry-run argv
+(12.3.3), record `$lbk`/`$tlbk`/stamp (12.3.4), then start the worker via its E-9 task in 12.4. Put `worker.py.new`,
+`worker-live-hash.txt`, `reconcile-compression.py` and the profile script on each laptop first, from the NUC right
+after 12.1 and BEFORE the NUC 12.2 Move-Item consumes `worker.py.new`:
 
 ```powershell
-# on the NUC, after 12.1 (worker.py.new exists), before 12.2
+# on the NUC, after 12.1 (worker.py.new + worker-live-hash.txt exist) and 6.2 (reconcile-compression.py exists), before 12.2
+$bk = (Get-Content C:\AI\device-router\backups\LAST-BK.txt -Raw).Trim()
 foreach ($m in 'scar','acer') {
   scp C:/AI/device-router/worker.py.new "${m}:C:/AI/device-router/worker.py.new"
+  scp C:/AI/device-router/worker-live-hash.txt "${m}:C:/AI/device-router/worker-live-hash.txt"
+  scp "$bk\scripts\reconcile-compression.py" "${m}:C:/AI/device-router/reconcile-compression.py"
   scp C:/AI/shared/hermes-tuning/repo/tune/proposed-live/laptop-profile/setup-laptop-slave-profile.ps1 "${m}:C:/AI/device-router/setup-laptop-slave-profile.ps1"
 }
 ```
 
 ```powershell
-# (laptop, Scar then Acer) 12.3.1 verify + stop the old worker (worker.pid is JSON {"pid": N})
+# (laptop, Scar then Acer; elevated session needed for -EnvLinkMode Symlink)
+$lpy = 'C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe'
+if (-not (Test-Path $lpy)) { throw "laptop python not found: $lpy" }
+
+# 12.3.0 (C2) read the literal NUC hash from the file copied in the scp block and validate BEFORE anything is installed
+$workerLiveHash = (Get-Content C:\AI\device-router\worker-live-hash.txt -Raw).Trim()
+if ($workerLiveHash -notmatch '^[0-9a-f]{64}$') { throw "worker-live-hash.txt is not a 64-hex sha256 - copy it from the NUC after 12.1" }
+if (-not (Test-Path C:\AI\device-router\worker.py.new)) { throw "worker.py.new missing on this laptop - scp it from the NUC first" }
+if ((Get-FileHash C:\AI\device-router\worker.py.new -Algorithm SHA256).Hash.ToLower() -ne $workerLiveHash) { throw "laptop worker.py.new hash differs from the NUC recorded worker-live-hash.txt - do NOT install" }
+Write-Output "LAPTOP HASH OK $env:COMPUTERNAME worker_live_hash=$workerLiveHash"
+
+# 12.3.1 verify + stop the old worker (worker.pid is JSON {"pid": N})
 $wp = [int]((Get-Content C:\AI\device-router\worker.pid -Raw | ConvertFrom-Json).pid)
 $pw = Get-CimInstance Win32_Process -Filter "ProcessId=$wp"
 $pw | Select-Object ProcessId,Name,CommandLine | Format-List
@@ -1160,14 +1203,41 @@ if ($pw -and $pw.CommandLine -notmatch 'device-router\\worker\.py') { throw "pid
 if ($pw) { Stop-Process -Id $wp -Force; Start-Sleep -Seconds 2 }
 if (Get-Process -Id $wp -ErrorAction SilentlyContinue) { throw "laptop worker pid $wp still alive" }
 
-# 12.3.2 hermes-slave profile + worker.json job_profile (script refuses while a device-router worker runs; prints its backup stamp - record it)
+# 12.3.1b (C1) back up and hash BOTH pre-merge worker files to $lbk right here, BEFORE the profile script touches worker.json
+$lbk = "C:\AI\device-router\backups\worker-merge-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+New-Item -ItemType Directory -Force -Path $lbk | Out-Null
+Copy-Item C:\AI\device-router\worker.py, C:\AI\device-router\worker.json -Destination $lbk -Force
+& $lpy -c "import hashlib,json,pathlib,sys; b=pathlib.Path(sys.argv[1]); d={'worker_py': hashlib.sha256((b/'worker.py').read_bytes()).hexdigest(), 'worker_json': hashlib.sha256((b/'worker.json').read_bytes()).hexdigest()}; (b/'hashes.json').write_text(json.dumps(d,indent=1)+'\n',encoding='ascii'); print('LAPTOP-BACKUP', str(b), d['worker_py'], d['worker_json'])" $lbk
+if ($LASTEXITCODE -ne 0) { throw "laptop backup hash write failed - STOP before the profile script" }
+$lbkH = Get-Content "$lbk\hashes.json" -Raw | ConvertFrom-Json
+if ($lbkH.worker_py -ne (Get-FileHash "$lbk\worker.py" -Algorithm SHA256).Hash.ToLower()) { throw "lbk worker.py backup hash mismatch" }
+if ($lbkH.worker_json -ne (Get-FileHash "$lbk\worker.json" -Algorithm SHA256).Hash.ToLower()) { throw "lbk worker.json backup hash mismatch" }
+
+# 12.3.2 hermes-slave profile (C3: STOP immediately if any script run fails; -EnvLinkMode Symlink needs the elevated session)
 $pscript = 'C:\AI\device-router\setup-laptop-slave-profile.ps1'   # copied from the NUC in the scp block above
-powershell -NoProfile -ExecutionPolicy Bypass -File $pscript
-powershell -NoProfile -ExecutionPolicy Bypass -File $pscript -Apply
-powershell -NoProfile -ExecutionPolicy Bypass -File $pscript -Apply   # second run: SLAVE-EXISTS (idempotent)
+powershell -NoProfile -ExecutionPolicy Bypass -File $pscript -DryRun *> "$lbk\profile-dryrun.log"
+$rc = $LASTEXITCODE; Get-Content "$lbk\profile-dryrun.log"
+if ($rc -ne 0) { throw "setup-laptop-slave-profile.ps1 -DryRun failed exit=$rc - STOP here, do not install (rollback: section 9.6)" }
+powershell -NoProfile -ExecutionPolicy Bypass -File $pscript -Apply -EnvLinkMode Symlink *> "$lbk\profile-apply-1.log"
+$rc = $LASTEXITCODE; Get-Content "$lbk\profile-apply-1.log"
+if ($rc -ne 0) { throw "setup-laptop-slave-profile.ps1 -Apply -EnvLinkMode Symlink failed exit=$rc (Symlink needs an elevated session) - STOP here, do not install (rollback: section 9.6)" }
+powershell -NoProfile -ExecutionPolicy Bypass -File $pscript -Apply -EnvLinkMode Symlink *> "$lbk\profile-apply-2.log"   # second run: SLAVE-EXISTS (idempotent)
+$rc = $LASTEXITCODE; Get-Content "$lbk\profile-apply-2.log"
+if ($rc -ne 0) { throw "setup-laptop-slave-profile.ps1 idempotent re-apply failed exit=$rc - STOP here (rollback: section 9.6)" }
+$applied = [string](Select-String -Path "$lbk\profile-apply-1.log" -Pattern '^APPLIED ' | Select-Object -Last 1)
+$pstamp = ([regex]::Match($applied, 'laptop-slave-(\d{8}-\d{6})')).Groups[1].Value
+if ($pstamp -notmatch '^\d{8}-\d{6}$') { throw "profile backup stamp not found in the APPLIED line of profile-apply-1.log - STOP" }
+$pm = Get-Content "C:\hermes\home\backups\laptop-slave-$pstamp\manifest.json" -Raw | ConvertFrom-Json
+if ($pm.worker_json_sha256_before -ne $lbkH.worker_json) { throw "manifest worker_json_sha256_before differs from the pre-merge worker.json backup hash - STOP" }
 $wj = Get-Content C:\AI\device-router\worker.json -Raw | ConvertFrom-Json
 if ($wj.job_profile -ne 'hermes-slave' -or -not $wj.hermes_cmd) { throw "laptop worker.json missing job_profile/hermes_cmd" }
-Write-Output "LAPTOP PROFILE OK job_profile=hermes-slave keys=$((($wj.PSObject.Properties.Name) -join ','))"
+$l = Get-Item C:\hermes\home\profiles\hermes-slave\.env
+if ($l.LinkType -ne 'SymbolicLink' -or @($l.Target) -notcontains 'C:\hermes\home\profiles\HARD\.env') { throw "hermes-slave .env is not a symlink to HARD\.env (link check)" }
+Write-Output "LAPTOP PROFILE OK job_profile=hermes-slave stamp=$pstamp keys=$((($wj.PSObject.Properties.Name) -join ','))"
+
+# 12.3.2c (X1) laptop compression limits: HARD + hermes-slave threshold_tokens 128000, proactive_prune_tokens 0 (backed up, read back)
+& $lpy C:\AI\device-router\reconcile-compression.py C:\AI\device-router\backups\compression-merge "hard=C:\hermes\home\profiles\HARD\config.yaml" "slave=C:\hermes\home\profiles\hermes-slave\config.yaml"
+if ($LASTEXITCODE -ne 0) { throw "laptop compression reconcile (X1) failed - STOP (rollback: 9.6 step 4)" }
 
 # 12.3.2b live tools dir (same two files as 12.1b; default LIVE_TOOLS_DIR is on this laptop too)
 $wantT = '1b08d251fd7cd27089ea44c9d819fa93a7cecdd950c8db2cd88dcbf8df64fe85'
@@ -1181,34 +1251,34 @@ if ((Get-FileHash "$toolsDir\jobtypes.py" -Algorithm SHA256).Hash.ToLower() -ne 
 if ((Get-FileHash "$toolsDir\job-types.json" -Algorithm SHA256).Hash.ToLower() -ne $wantJ) { throw "laptop job-types.json hash mismatch" }
 Write-Output "LAPTOP TOOLS INSTALLED $env:COMPUTERNAME tlbk=$tlbk"
 
-# 12.3.3 per-machine backup, install the NUC-built worker, hash verify, dry-run argv
-$wts = Get-Date -Format 'yyyyMMdd-HHmmss'
-$lbk = "C:\AI\device-router\backups\worker-merge-$wts"
-New-Item -ItemType Directory -Force -Path $lbk | Out-Null
-Copy-Item C:\AI\device-router\worker.py, C:\AI\device-router\worker.json -Destination $lbk -Force
-Get-FileHash "$lbk\worker.py","$lbk\worker.json" -Algorithm SHA256 | Format-Table Path,Hash -AutoSize | Out-File "$lbk\hashes.txt"
-if (-not (Test-Path C:\AI\device-router\worker.py.new)) { throw "worker.py.new missing on this laptop - scp it from the NUC first" }
-if ((Get-FileHash C:\AI\device-router\worker.py.new -Algorithm SHA256).Hash.ToLower() -ne $workerLiveHash) { throw "laptop worker.py.new hash != NUC build hash" }
+# 12.3.3 install the NUC-built worker (hash validated in 12.3.0), hash verify, dry-run argv
 Move-Item -Force C:\AI\device-router\worker.py.new C:\AI\device-router\worker.py
 Remove-Item C:\AI\device-router\__pycache__\worker.*.pyc -ErrorAction SilentlyContinue
 if ((Get-FileHash C:\AI\device-router\worker.py -Algorithm SHA256).Hash.ToLower() -ne $workerLiveHash) { throw "installed laptop worker hash mismatch" }
-$lpy = 'C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe'
 Set-Content -Path C:\AI\device-router\worker-probe.md -Value "title: probe`ndifficulty: easy`nkind: writing`n" -Encoding ascii
 $pc = & $lpy C:\AI\device-router\worker.py --print-cmd C:\AI\device-router\worker-probe.md | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw "laptop worker --print-cmd failed" }
 Remove-Item C:\AI\device-router\worker-probe.md -ErrorAction SilentlyContinue
 if ($pc.error -or $pc.job_profile -ne 'hermes-slave') { throw "laptop worker --print-cmd not hermes-slave: $($pc | ConvertTo-Json -Compress)" }
 if ($pc.tools_dir -ne 'C:\AI\device-router\tools') { throw "laptop worker --print-cmd tools_dir is not the live tools dir: $($pc.tools_dir)" }
 if ($pc.command -notmatch ' -p hermes-slave( |$)') { throw "laptop worker argv missing -p hermes-slave: $($pc.command)" }
 if ($pc.command -notmatch '( -t | -s )') { throw "laptop worker argv missing the jobtypes tool trim: $($pc.command)" }
-Write-Output "LAPTOP WORKER INSTALLED $env:COMPUTERNAME sha256=$workerLiveHash lbk=$lbk"
+
+# 12.3.4 (C2) record per-laptop values: $lbk, $tlbk, profile stamp, NUC hash, before/after worker.json hashes
+New-Item -ItemType Directory -Force -Path C:\AI\device-router\backups | Out-Null
+$rec = [ordered]@{ host = $env:COMPUTERNAME; lbk = $lbk; tlbk = $tlbk; profile_stamp = $pstamp; worker_live_hash = $workerLiveHash; worker_py_sha256_before = $lbkH.worker_py; worker_json_sha256_before = $lbkH.worker_json; worker_json_sha256_after = (Get-FileHash C:\AI\device-router\worker.json -Algorithm SHA256).Hash.ToLower(); profile_manifest_worker_json_sha256_before = $pm.worker_json_sha256_before }
+$rec | ConvertTo-Json | Set-Content C:\AI\device-router\backups\laptop-merge-record.json -Encoding ascii
+Write-Output "LAPTOP WORKER INSTALLED $env:COMPUTERNAME sha256=$workerLiveHash lbk=$lbk tlbk=$tlbk stamp=$pstamp"
 ```
 
-Per-machine laptop rollback (if 12.3 ran): on the laptop stop the new worker with the same `Get-CimInstance`
-command-line check, then `$pscript -Rollback -RollbackStamp <stamp>`, restore
-`"$lbk\worker.py"` and `"$lbk\worker.json"` byte-for-byte over `C:\AI\device-router\`, verify each hash equals
-`$lbk\hashes.txt`, restore the pre-merge tools dir if `$tlbk` holds files (otherwise remove the merge-created
-`C:\AI\device-router\tools`) and remove `C:\AI\device-router\tools-src-merge`, then follow section 9.6 (stop the
-E-9 task, run repo-D E-9 rollback, start the old worker only after the pre-merge state is restored).
+Per-machine laptop rollback (if 12.3 ran): section 9.6 steps 1-7 on that laptop - stop the E-9 task FIRST
+(`Stop-ScheduledTask -TaskName HermesMerge-DeviceRouterWorker`), stop the new worker (same `Get-CimInstance`
+command-line check as 9.3), then `$pscript -Rollback -RollbackStamp <stamp>`; restore ONLY the pre-merge
+`<lbk>\worker.py` and `<lbk>\worker.json` byte-for-byte and verify them against `<lbk>\hashes.json` and the script
+manifest `worker_json_sha256_before`; restore the compression configs (9.6 step 4) and the tools dir from `$tlbk`;
+run repo-D E-9 rollback; then start the old worker with the exact command in 9.6 step 7. `$lbk`, `$tlbk` and
+`<stamp>` are the values recorded in `C:\AI\device-router\backups\laptop-merge-record.json` (printed as
+`LAPTOP WORKER INSTALLED ... lbk=... tlbk=... stamp=...`).
 
 ### 12.4 E-9 tasks + laptop worker start (12.3 done on both laptops; C-2 settled by section 6)
 
@@ -1222,8 +1292,9 @@ E-9-laptop-autostart\E-9-apply.ps1 -Remote scar,acer -Apply -Timestamp <ts>
 ssh scar "powershell -NoProfile -Command Start-ScheduledTask -TaskName HermesMerge-DeviceRouterWorker"
 # wait ~30 s, then: check-laptop-runners.ps1 (read-only) must show worker pid, heartbeat <= 90 s, task HermesMerge-DeviceRouterWorker Ready
 powershell -NoProfile -ExecutionPolicy Bypass -File C:\AI\shared\hermes-tuning\repo\tune\proposed-live\laptop-runners\check-laptop-runners.ps1
-ssh scar "powershell -NoProfile -Command \"Select-String -Path C:\AI\device-router\worker.log -Pattern 'START|worker started' | Select-Object -Last 3\""
+ssh scar powershell -NoProfile -Command Get-Content C:\AI\device-router\worker.log -Tail 25   # expect worker started pid=... (no CONFIG-FAIL)
 ssh acer "powershell -NoProfile -Command Start-ScheduledTask -TaskName HermesMerge-DeviceRouterWorker"
+ssh acer powershell -NoProfile -Command Get-Content C:\AI\device-router\worker.log -Tail 25
 # wait ~30 s, re-run check-laptop-runners.ps1; expect both hosts OK
 ```
 
