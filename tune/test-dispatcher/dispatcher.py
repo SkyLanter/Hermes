@@ -17,8 +17,9 @@ Routing (config.json, all values editable live):
   * NUC takes the job while its RAM < devices.nuc.ram_gate_pct (80).
   * Otherwise overflow by difficulty: hard -> Scar first, easy -> Acer first (difficulty_map). A laptop takes a job
     while its RAM < its gate (85) and it is online; if the preferred one is over/offline, the other one is used.
-  * R1-U Unreal exception (Boss 07:33 PT Dec 17): Unreal jobs go NUC -> Scar -> Acer last resort (easy Unreal only;
-    hard never on the Acer). Detection and exact rules are in the R1-U block near the routing core.
+  * R1-U/R2-U Unreal exception (Boss 07:33 PT Dec 17): Unreal jobs go NUC -> Scar -> Acer last resort (easy Unreal
+    only; hard never on the Acer). Detection (R2-U: engine names any case, negative flag never overrides definitive
+    markers, child inherits from an Unreal parent) and exact rules are in the R1-U/R2-U block near the routing core.
   * F3-4 replaced the old settle wait: a launch's expected RAM% is added as pending (up to settle_s, 20 s, while the
     reading predates it), and the next job is checked against RAM% + its cost + pending.
   * Optional max_jobs per device (null = off). If every device is over its gate, the job waits in the queue.
@@ -67,15 +68,20 @@ Routing core (Batch C1, audit F3-4 / F3-6 / F3-7 / E-6). Every feature has a con
   * R1-C C4 hard never on Acer: HARD_NEVER_DEVICES = ("acer",) is filtered out of route_order() for hard jobs
     whatever config/overflow_order/difficulty_map says, device_check() refuses it, launch() refuses a direct
     hard->acer launch, and DEFAULT_CFG overflow_order hard is ["scar"] (easy ["acer","scar"]).
-  * R1-U Unreal rule (Boss 07:33 PT Dec 17): any Unreal job or sub-job (detect_unreal/is_unreal_job: brief header
-    "unreal: yes", kind containing "unreal", or a clear marker - .uproject, UE5, "Unreal Engine", "Unreal C++",
-    "Unreal Blueprint", UnrealEditor/UnrealBuildTool/UnrealPak/RunUAT/BuildCookRun, cook/package near Unreal/UE5;
-    header "unreal: no" overrides) routes NUC first (under gate), then Scar (under gate), and the Acer ONLY as a
-    last resort for an EASY Unreal job when NUC and Scar are both ineligible (offline/worker down/over RAM
-    gate/max_jobs/avoid). Hard Unreal jobs never go to the Acer. The order is UNREAL_ORDER in route_order() and
-    needs no config key; retries, infra requeues, offline rerouting and laptop-to-laptop overflow re-enter the same
-    route(). Swarm children (B7) use the same router: set "unreal": true (or a kind containing unreal) on the child
-    job, or create it with make_job() from its brief text; ROUTE lines for Unreal jobs carry unreal=yes.
+  * R1-U/R2-U Unreal rule (Boss 07:33 PT Dec 17): any Unreal job or sub-job (detect_unreal/is_unreal_job: brief header
+    "unreal: yes", kind containing "unreal", or a clear marker - .uproject/.uplugin, UE4/UE5, "Unreal Engine",
+    "Unreal Editor", "Unreal 4/5", "Unreal C++", "Unreal Blueprint", UnrealEditor/UnrealBuildTool/UnrealPak/RunUAT/
+    BuildCookRun, cook/package near Unreal/UE5 - engine names matched in ANY case with word boundaries; bare
+    lowercase "unreal" prose stays excluded) routes NUC first (under gate), then Scar (under gate), and the Acer ONLY
+    as a last resort for an EASY Unreal job when NUC and Scar are both ineligible (offline/worker down/over RAM
+    gate/max_jobs/avoid). Hard Unreal jobs never go to the Acer. R2-U: an explicit "unreal: no"/false flag never
+    overrides definitive Unreal evidence (.uproject/.uplugin, kind containing unreal, engine markers): the job is
+    treated as Unreal and a WARNING is logged. Child job of an Unreal parent inherits unreal: true -
+    is_unreal_job(child, parent=parent_job). The order is UNREAL_ORDER in route_order() and needs no config key;
+    retries, infra requeues, offline rerouting and laptop-to-laptop overflow re-enter the same route(). Swarm
+    children (B7) use the same router: is_unreal_job(child, parent=parent_job) (or "unreal": true / kind containing
+    unreal), or create it with make_job(..., parent=parent_job) from its brief text; ROUTE lines for Unreal jobs
+    carry unreal=yes.
   * E-6 peak-aware scheduling: peak = Mon-Fri 01:00-04:00 and 06:00-10:00 UTC (= 5-8 PM and 10 PM-2 AM Pacific, i.e.
     Sunday 5 PM through Friday 2 AM PT, the UTC day offset handled by evaluating the fixed UTC windows). Weekends are
     off-peak all day. Fixed PST rule documented here instead of zoneinfo: Pacific is UTC-8 in December/January; if the
@@ -105,8 +111,8 @@ TRANSFER_MIN_BPS = 1048576.0     # design floor 1 MiB/s: a 400 MB result gets 12
 TRANSFER_MAX_S = 7200.0
 TRANSFER_RETRIES = 2             # extra attempts per item (attempts = 1 + retries); each attempt is verified
 HARD_NEVER_DEVICES = ("acer",)   # Boss rule (R1-C C4): a hard job must NEVER run on the Acer, on any path
-# R1-U Boss rule (07:33 PT Dec 17): Unreal -> NUC, then Scar; Acer ONLY as a last resort for an EASY Unreal job when
-# the NUC and the Scar are both unavailable (offline) or over their RAM gates. Hard Unreal never goes to the Acer.
+# R1-U/R2-U Boss rule (07:33 PT Dec 17): Unreal -> NUC, then Scar; Acer ONLY as a last resort for an EASY Unreal job
+# when the NUC and the Scar are both unavailable (offline) or over their RAM gates. Hard Unreal never goes to the Acer.
 UNREAL_ORDER = {"hard": ["nuc", "scar"], "easy": ["nuc", "scar", "acer"]}
 UNREAL_LAST_RESORT = ("acer",)
 PY_REMOTE = r"C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe"
@@ -830,7 +836,8 @@ def write_drop_marker(slug, state="dropped", reason="", job_id=""):
 
 def parse_headers(text):
     """Header lines at the top of a brief: difficulty, review, notify, title, stage, kind, game,
-    type, priority, urgent (Batch C1 routing headers), unreal (R1-U: yes/no)."""
+    type, priority, urgent (Batch C1 routing headers), unreal (R1-U/R2-U: yes/no; a "no" never overrides
+    definitive Unreal evidence - see detect_unreal/is_unreal_job)."""
     meta = {}
     for line in (text or "").lstrip("\ufeff").splitlines()[:12]:
         m = re.match(r"^\s*(difficulty|review|notify|title|stage|kind|game|type|priority|urgent|unreal)\s*:\s*(.+?)\s*$", line, re.I)
@@ -839,96 +846,165 @@ def parse_headers(text):
     return meta
 
 
-# ---- R1-U Unreal rule: detection vocabulary ---------------------------------------------------------------------
+# ---- R1-U/R2-U Unreal rule: detection vocabulary ----------------------------------------------------------------
 # Boss rule 07:33 PT Dec 17: any Unreal job or sub-job goes to the NUC first, then the Scar, and to the Acer ONLY as
 # a last resort when the NUC and the Scar are both unavailable (offline) or over their RAM gates (NUC 80%, Scar 85%).
 # Hard Unreal jobs never go to the Acer (hard never goes to the Acer at all, R1-C C4).
-# Detection rule, in order (tests/test_batch_r1u.py covers every branch and the false positives):
-#   1. brief header "unreal: no" (false/0/n)            -> NOT Unreal (explicit override, beats kind/markers)
-#   2. brief header "unreal: yes" (true/1/y)            -> Unreal
-#   3. kind header containing "unreal" (unreal, unreal-cpp, unreal-blueprint, ...) -> Unreal
-#   4. a clear marker anywhere in the brief text        -> Unreal:
-#        <name>.uproject (any case), UE5 / UE4 / UE-5 / UE 5, "Unreal Engine", "Unreal 5"/"Unreal 4",
-#        "Unreal C++", "Unreal Blueprint(s)",
-#        UnrealEditor / UnrealBuildTool / UnrealPak / RunUAT / BuildCookRun,
-#        cook/cooking/cooked/package/packaging within 40 chars of "Unreal"/"Unreal Engine"/"UE5" on one line.
-#   5. otherwise NOT Unreal: ordinary prose words ("unreal deal", "feels unreal", "a blueprint for the app",
-#      "package", "cook", "UE" alone, lowercase "unreal") never trigger.
+# Detection rule, in order (tests/test_batch_r1u.py + tests/test_r2_u.py cover every branch and false positives):
+#   R2-U U-1: engine names are matched in ANY case with word boundaries: "unreal engine", "unreal editor",
+#   "unreal 4/5" (Unreal 4, Unreal 5, Unreal 5.4), "ue4"/"ue5", .uproject/.uplugin, "Unreal C++", "Unreal
+#   Blueprint(s)", UnrealEditor/UnrealBuildTool/UnrealPak/RunUAT/BuildCookRun. Bare "unreal" prose ("unreal results",
+#   "feels unreal", "unreal deal") stays excluded.
+#   R2-U U-2: an explicit "unreal: no"/false flag only suppresses jobs with NO definitive evidence. Definitive
+#   evidence = kind containing unreal, or a clear marker above. When a negative flag meets definitive evidence the
+#   job is treated as Unreal and a WARNING is logged (never silently downgraded).
+#   R2-U U-3: a child job of an Unreal parent inherits unreal: true via is_unreal_job(child, parent=parent_job)
+#   (or make_job(..., parent=parent_job)).
+#   1. brief header "unreal: yes" (true/1/y)            -> Unreal
+#   2. definitive evidence (kind / clear marker)        -> Unreal; if header "unreal: no" -> WARNING + Unreal
+#   3. brief header "unreal: no" (false/0/n), no evidence -> NOT Unreal (explicit)
+#   4. otherwise NOT Unreal.
 UNREAL_HEADER_YES = ("yes", "true", "1", "y")
 UNREAL_HEADER_NO = ("no", "false", "0", "n")
 UNREAL_MARKER_RES = (
     ("uproject", re.compile(r"(?<![\w.-])[\w.-]*\.uproject\b", re.I)),
-    ("ue5", re.compile(r"(?<![A-Za-z0-9])UE[ -]?[45](?:\.[0-9]+)?(?![A-Za-z0-9])")),
-    ("unreal-engine", re.compile(r"\bUnreal\s+Engine\b")),
-    ("unreal-5", re.compile(r"\bUnreal\s+(?:Engine\s+)?[45](?:\.[0-9]+)?\b")),
-    ("unreal-cpp", re.compile(r"\bUnreal\s+C\+\+")),
-    ("unreal-blueprint", re.compile(r"\bUnreal\s+Blueprints?\b")),
-    ("unreal-tools", re.compile(r"\b(?:UnrealEditor|UnrealBuildTool|UnrealPak|RunUAT|BuildCookRun)\b")),
+    ("uplugin", re.compile(r"(?<![\w.-])[\w.-]*\.uplugin\b", re.I)),
+    ("ue4-ue5", re.compile(r"(?<![A-Za-z0-9])UE[ -]?[45](?:\.[0-9]+)?(?![A-Za-z0-9])", re.I)),
+    ("unreal-engine", re.compile(r"\bunreal\s+engine\b", re.I)),
+    ("unreal-editor", re.compile(r"\bunreal\s+editor\b", re.I)),
+    ("unreal-4-5", re.compile(r"\bunreal\s+(?:engine\s+)?[45](?:\.[0-9]+)?\b", re.I)),
+    ("unreal-cpp", re.compile(r"\bunreal\s+c\+\+", re.I)),
+    ("unreal-blueprint", re.compile(r"\bunreal\s+blueprints?\b", re.I)),
+    ("unreal-tools", re.compile(r"\b(?:UnrealEditor|UnrealBuildTool|UnrealPak|RunUAT|BuildCookRun)\b", re.I)),
     ("unreal-cook-package", re.compile(r"(?i:\b(?:cook|cooking|cooked|package|packaging)\b)[^\n]{0,40}\b(?:Unreal(?:\s+Engine)?|UE5)\b")),
     ("unreal-cook-package", re.compile(r"\b(?:Unreal(?:\s+Engine)?|UE5)\b[^\n]{0,40}(?i:\b(?:cook|cooking|cooked|package|packaging)\b)")),
 )
 
 
-def detect_unreal(text, kind="", header=None):
-    """R1-U: (is_unreal: bool, why: str). Exact rule in the R1-U comment above. header defaults to the brief's
-    `unreal:` header line. Header "no" wins over everything; then header "yes"; then kind; then clear markers."""
-    text = text or ""
-    if header is None:
-        header = parse_headers(text).get("unreal", "")
-    h = str(header or "").strip().lower()
-    if h in UNREAL_HEADER_NO:
-        return False, f"header unreal: {h}"
+def _unreal_evidence(text, kind=""):
+    """R2-U: definitive Unreal evidence in kind or text -> (True, why) / (False, ""). No header parsing here: the
+    engine-name markers are case-insensitive with word boundaries (U-1) and never match bare lowercase prose
+    "unreal" (e.g. "unreal results")."""
     k = str(kind or "").strip().lower()
-    if h in UNREAL_HEADER_YES:
-        return True, "header unreal: yes"
     if "unreal" in k:
         return True, f"kind {k} contains unreal"
     for name, rx in UNREAL_MARKER_RES:
-        m = rx.search(text)
+        m = rx.search(text or "")
         if m:
             return True, f"marker {name}: {m.group(0).strip()[:60]}"
     return False, ""
 
 
-def is_unreal_job(j):
-    """R1-U public predicate, shared by the dispatcher router and B7 swarm children (one router, no duplicated
-    routing). True when the job dict has unreal: true/yes/1, or (no explicit unreal flag) a kind containing
-    'unreal'. An explicit unreal: false/no/0 always wins. make_job() sets j["unreal"] via detect_unreal(); a
-    planner-authored swarm child only needs {"unreal": true} or a kind containing unreal."""
+def detect_unreal(text, kind="", header=None, jid=""):
+    """R1-U/R2-U: (is_unreal: bool, why: str). Rule in the R1-U comment above. header defaults to the brief's
+    `unreal:` header line. Header "yes" -> Unreal. Definitive evidence (kind containing unreal or a clear marker)
+    -> Unreal; if the header says "no" the contradiction is logged as a WARNING and the job stays Unreal (U-2).
+    Header "no" without definitive evidence -> NOT Unreal. Otherwise NOT Unreal."""
+    text = text or ""
+    if header is None:
+        header = parse_headers(text).get("unreal", "")
+    h = str(header or "").strip().lower()
+    if h in UNREAL_HEADER_YES:
+        return True, "header unreal: yes"
+    ev, why = _unreal_evidence(text, kind)
+    if ev:
+        if h in UNREAL_HEADER_NO:
+            log(f"WARNING detect_unreal {jid or '?'}: explicit unreal: {h} ignored - definitive Unreal evidence "
+                f"({why}); job treated as Unreal")
+        return True, why
+    if h in UNREAL_HEADER_NO:
+        return False, f"header unreal: {h}"
+    return False, ""
+
+
+def is_unreal_job(j, parent=None):
+    """R1-U/R2-U public predicate, shared by the dispatcher router and B7 swarm children (one router, no duplicated
+    routing). Signature: is_unreal_job(job_dict, parent=None) -> bool.
+
+    True when:
+      * the job has an explicit positive flag: unreal true/yes/1/"unreal";
+      * a child job's parent is Unreal (U-3 inheritance): pass the parent job dict as parent=parent_job, or embed
+        it as j["parent"]; an Unreal parent makes the child Unreal even when the child has no marker of its own;
+      * a positive `unreal: yes` header inside its brief/text;
+      * definitive evidence on the job itself: kind containing "unreal", or a clear marker (U-1: .uproject/.uplugin,
+        UE4/UE5, "unreal engine", "unreal editor", "unreal 4/5", "Unreal C++", ...) in its title/brief/text.
+    An explicit unreal: false/no/0 flag suppresses ONLY jobs with no definitive evidence and no Unreal parent (U-2);
+    when definitive evidence or an Unreal parent exists the negative flag is ignored, the job is treated as Unreal
+    and a WARNING is logged. make_job() sets j["unreal"] via detect_unreal() and accepts parent=parent_job; a
+    planner-authored swarm child can simply pass its parent to is_unreal_job(child, parent)."""
     if not isinstance(j, dict):
         return False
+    jid = j.get("id") or "?"
     u = j.get("unreal")
+    pos = neg = False
     if isinstance(u, bool):
-        return u
-    if u is not None:
+        pos, neg = u, not u
+    elif u is not None:
         if isinstance(u, str):
             s = u.strip().lower()
             if s in UNREAL_HEADER_NO:
-                return False
-            if s in UNREAL_HEADER_YES or s == "unreal":
-                return True
+                neg = True
+            elif s in UNREAL_HEADER_YES or s == "unreal":
+                pos = True
         else:
-            return bool(u)
-    if "unreal" in str(j.get("kind") or "").lower():
+            pos = bool(u)
+            neg = not pos
+    if pos:
         return True
-    # a hand-built/planner child job with only a title or embedded brief text: clear markers still flag it
-    title = str(j.get("title") or "")
-    if title:
-        on, _why = detect_unreal(title, "")
-        if on:
-            return True
+    # a planner child dict carrying its brief text: an `unreal:` header line inside brief/text still counts
+    hdr = ""
     for key in ("brief", "text"):
         t = j.get(key)
         if isinstance(t, str) and t.strip():
-            on, _why = detect_unreal(t, str(j.get("kind") or ""))
-            if on:
-                return True
+            hv = parse_headers(t).get("unreal", "")
+            if hv:
+                hdr = str(hv).strip().lower()
+                break
+    if hdr in UNREAL_HEADER_YES:
+        return True
+    if hdr in UNREAL_HEADER_NO:
+        neg = True
+    # U-2: definitive evidence on the job itself (never hidden by an explicit negative flag)
+    kind = str(j.get("kind") or "")
+    ev = False
+    why = ""
+    texts = []
+    for key in ("title", "brief", "text"):
+        t = j.get(key)
+        if isinstance(t, str) and t.strip():
+            texts.append(t)
+    if texts:
+        ev, why = _unreal_evidence("\n".join(texts), kind)
+    elif "unreal" in kind.lower():
+        ev, why = True, f"kind {kind.lower()} contains unreal"
+    if ev:
+        if neg:
+            log(f"WARNING is_unreal_job {jid}: explicit unreal: {u} ignored - definitive Unreal evidence ({why}); "
+                f"job treated as Unreal")
+        return True
+    # U-3: child inherits unreal: true from an Unreal parent
+    if parent is None and isinstance(j.get("parent"), dict):
+        parent = j.get("parent")
+    parent_on = False
+    if isinstance(parent, dict):
+        parent_on = is_unreal_job(parent)
+    elif isinstance(parent, bool):
+        parent_on = parent
+    elif isinstance(parent, str):
+        parent_on = parent.strip().lower() in UNREAL_HEADER_YES or parent.strip().lower() == "unreal"
+    if parent_on:
+        if neg:
+            log(f"WARNING is_unreal_job {jid}: explicit unreal: {u} on child ignored - parent job is Unreal; "
+                f"child treated as Unreal")
+        return True
     return False
 
 
-def make_job(jid, stem, text, c):
+def make_job(jid, stem, text, c, parent=None):
     """Job dict from a brief text (used by intake and tests): headers kind/game feed the build-limit rule,
-    headers type/priority/urgent feed routing (Batch C1)."""
+    headers type/priority/urgent feed routing (Batch C1). parent=parent_job makes a child of an Unreal parent
+    inherit unreal: true (R2-U U-3); an explicit "unreal: no" contradicted by evidence or an Unreal parent keeps
+    the job Unreal and logs a WARNING (R2-U U-2)."""
     meta = parse_headers(text)
     diff, review, notify, title = parse_brief(text, c)
     kind = (meta.get("kind") or "").strip().lower()
@@ -942,7 +1018,12 @@ def make_job(jid, stem, text, c):
     if prio not in PRIORITIES:
         prio = "normal"
     urgent = (meta.get("urgent") or "").strip().lower() in ("yes", "true", "1")
-    unreal, unreal_why = detect_unreal(text, kind, meta.get("unreal"))
+    unreal, unreal_why = detect_unreal(text, kind, meta.get("unreal"), jid=jid)
+    if not unreal and parent is not None and is_unreal_job(parent):
+        if str(meta.get("unreal") or "").strip().lower() in UNREAL_HEADER_NO:
+            log(f"WARNING make_job {jid}: explicit unreal: {meta.get('unreal')} ignored - parent job is Unreal; "
+                f"child treated as Unreal")
+        unreal, unreal_why = True, "inherited from Unreal parent"
     return {"id": jid, "title": title or stem, "difficulty": diff, "review": review, "notify": notify,
             "state": "queued", "attempt": 0, "counted_attempts": 0, "retries": 0, "review_loops": 0, "stage": _stage_of(text),
             "queued_at": time.time(), "game": game_slug, "kind": kind, "game_header": game_hdr, "is_build": is_build,
@@ -1010,7 +1091,7 @@ Write `done.json` (valid JSON) in the job root next to `result.md`:
 
 The gate checks the following; it passes only when ALL of these hold:
 1. done.json is a JSON object with schema "hermes-done/1", status "complete", and a valid kind ({kinds}).
-2. self_score >= 9 and loops >= 5; loop_scores is a non-empty list of numbers (record one score per loop).
+2. self_score >= 9 and loops >= 5; loop_scores is a list of at least `loops` numbers (record one score per loop).
 3. ledger_ok is true (numbers ledger + one fresh full re-read of result.md done after the last change) and
    processes_stopped is true (a JSON boolean, not a string; stop every server/browser/node process you started).
 4. result.md exists, its self-score line equals done.json self_score, and it ends with exactly these two lines:
@@ -1211,7 +1292,8 @@ def _gate_exists(d, rel):
 
 
 def gate_check(d, review_cfg=None):
-    """Contract 'Gate' (pure read). Returns {pass, missing[], self_score, self_loops, score_source, kind, ...}."""
+    """Contract 'Gate' (pure read). Returns {pass, missing[], self_score, self_loops, score_source, kind, ...}.
+    R2-U: loop_scores must be a list of numbers with at least `loops` entries (loops >= min_loops)."""
     d = Path(d)
     rc = review_cfg or {}
     pass_score = float(rc.get("pass_score", 9))
@@ -1272,6 +1354,9 @@ def gate_check(d, review_cfg=None):
     ls = done.get("loop_scores")
     if not isinstance(ls, list) or not ls or any(_gate_num(x) is None for x in ls):
         missing.append("loop_scores missing or not a non-empty list of numbers")
+    elif dl is not None and len(ls) < int(dl):
+        # R2-U (requested by Opus+Astra): one score per loop - a 5-loop claim needs at least 5 loop_scores
+        missing.append(f"loop_scores has {len(ls)} entries < loops {int(dl)}")
     if done.get("ledger_ok") is not True:
         missing.append("ledger_ok is not true")
     if done.get("processes_stopped") is not True:

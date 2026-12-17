@@ -1,0 +1,1080 @@
+# [B7d2] Synced from repo-B7 tune/test-dispatcher/worker.py on branch tune-B7 at commit d7ecf40 (2026-12-17).
+# This copy replaces the stale R1-B worker-reconciled.py in repo tune/proposed-live.
+# Body (all lines after this 5-line header) is byte-identical to that repo-B7 file, sha256:
+# d08d483ffe99adbcd3f74b5b0389580a3b2130d57f801827085afc6b4cd8cbbe
+# (including the [B7d] PROVIDER_PINS / validate_provider_pin block). Source of truth is repo-B7 tune-B7.
+# [R1-B] RECONCILED worker: ONE worker.py with B4/B4b/B5 hooks + C3 resolve_job_profile + C5 profile allowlist + B2 configurable tool paths.
+# Single source: repo-B tune/test-dispatcher/worker.py; copied to repo tune/proposed-live/worker-reconciled.py only (never a second edit).
+# TEST COPY defaults below; at merge worker.json sets hermes_home/profile (hermes-slave) and tools_dir (live default C:\AI\device-router\tools).
+# TEST COPY (hermes tuning) - runs every job in profile hermes-tune; inbox/state under test-dispatcher.
+r"""device-router worker (runs on NUC, Acer and Scar in the user's session).
+Picks briefs dropped into C:\AI\device-router\inbox\<jobkey>.md, runs each as a one-shot headless Hermes job
+(hermes -z) in C:\AI\shared\jobs-tune\jobs-local\<jobkey>\ and records state in C:\AI\device-router\state\<jobkey>.json.
+The NUC dispatcher reads "python worker.py --report" over SSH (or locally) and collects results.
+Config: C:\AI\device-router\worker.json  {"hermes_cmd": ["...hermes.exe"], "hermes_home": "C:\\hermes\\home", "job_profile": "hermes-slave"}
+F3-3: every job runs in the profile named by "job_profile" (-p <profile>); a missing/empty/"default"
+job_profile is refused (CONFIG-FAIL log, no new starts, inbox briefs stay queued - never a fallback to the
+default profile = Retarded Hermes). Dry run: worker.py --print-cmd <brief.md> [--config worker.json].
+Stop: create C:\AI\device-router\WORKER-STOP (no new jobs start; running ones finish).
+
+Heartbeat / stall guard: a running job gets a heartbeat file (C:\AI\shared\jobs-tune\jobs-local\<key>\heartbeat)
+created at start and refreshed roughly every minute while the job is producing progress (new or
+changed files in its job folder / work tree). A wedged or silent job stops refreshing it, so the
+dispatcher's stall reaper can tell a slow-but-working job from a stuck one without ever killing a
+healthy job. The report includes last_activity for the reaper.
+"""
+import ctypes, json, os, re, subprocess, sys, time, shutil, sqlite3, threading
+from pathlib import Path
+try:
+    import psutil
+except Exception:
+    psutil = None
+
+BASE = Path(r"C:\AI\shared\hermes-tuning\test-dispatcher")
+INBOX = BASE / "inbox"
+STATE = BASE / "state"
+WRITER = BASE / "writer"
+JOBS = Path(r"C:\AI\shared\jobs-tune\jobs-local")
+SHARED = Path(r"C:\AI\shared\jobs-tune")
+LOG = BASE / "worker.log"
+CFG = BASE / "worker.json"
+for _d in (INBOX, STATE, JOBS, WRITER):
+    _d.mkdir(parents=True, exist_ok=True)
+
+HB_NAME = "heartbeat"
+HB_SCAN_EVERY = 15.0
+HB_RECENT_ON_ADOPT = 120.0
+HEARTBEAT_ACTIVITY = {}
+HEARTBEAT_SCAN_AT = {}
+
+
+class MEMSTAT(ctypes.Structure):
+    _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong), ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong), ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong), ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong), ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+
+def ram_pct() -> float:
+    m = MEMSTAT(); m.dwLength = ctypes.sizeof(MEMSTAT)
+    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+    return round(100.0 * (1 - m.ullAvailPhys / m.ullTotalPhys), 1)
+
+
+def pid_alive(pid) -> bool:
+    try:
+        pid = int(pid or 0)
+    except Exception:
+        return False
+    if not pid:
+        return False
+    h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    code = ctypes.c_ulong()
+    ok = ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+    ctypes.windll.kernel32.CloseHandle(h)
+    return bool(ok) and code.value == 259  # STILL_ACTIVE
+
+
+def log(msg: str) -> None:
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    except Exception:
+        pass
+
+
+def load_json(p: Path, default):
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def save_json(p: Path, data) -> None:
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def newest_activity(d: Path) -> float:
+    """Latest mtime of any file in the folder besides the heartbeat itself."""
+    newest = 0.0
+    try:
+        for root, dirs, files in os.walk(d):
+            dirs[:] = [x for x in dirs if x not in ("node_modules", ".git")]
+            for f in files:
+                if f == HB_NAME:
+                    continue
+                try:
+                    m = os.path.getmtime(os.path.join(root, f))
+                    if m > newest:
+                        newest = m
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return newest
+
+
+_ACT_CACHE = {}
+
+
+def session_activity(key: str, hermes_home: str) -> float:
+    """Latest session activity for sessions whose cwd contains this job key.
+    Batch C3 (F3-5): only read the sessions table (one aggregate query per DB, no messages scan of the
+    1.5 GB state.db). sessions.last_activity_at is Hermes's own activity timestamp (seconds, may lag
+    the newest message by ~30 s which is far inside the 45/90 min stall thresholds)."""
+    newest = 0.0
+    hh = Path(hermes_home)
+    dbs = [hh / "state.db"]
+    try:
+        if (hh / "profiles").exists():
+            dbs += sorted((hh / "profiles").glob("*/state.db"))
+    except OSError:
+        pass
+    like = "%" + key + "%"
+    for db in dbs:
+        if not db.exists():
+            continue
+        try:
+            con = sqlite3.connect("file:" + str(db) + "?mode=ro", uri=True, timeout=1)
+            try:
+                try:
+                    r = con.execute("SELECT MAX(last_activity_at) FROM sessions WHERE cwd LIKE ?", (like,)).fetchone()
+                    if r and r[0]:
+                        newest = max(newest, float(r[0]))
+                except sqlite3.OperationalError:
+                    # very old schema without last_activity_at: fall back to per-session message max
+                    for sid, la in con.execute("SELECT id, started_at FROM sessions WHERE cwd LIKE ?", (like,)):
+                        try:
+                            if la and float(la) > newest:
+                                newest = float(la)
+                        except Exception:
+                            pass
+                        try:
+                            r = con.execute("SELECT MAX(timestamp) FROM messages WHERE session_id=?", (sid,)).fetchone()
+                            if r and r[0] and float(r[0]) > newest:
+                                newest = float(r[0])
+                        except Exception:
+                            pass
+            finally:
+                con.close()
+        except Exception:
+            pass
+    return newest
+
+
+def activity_all(key: str, d: Path, hermes_home: str, use_cache: bool = True) -> float:
+    """Newest write across job folder, jobs-local key, shared job folder, hermes out key, and session/log activity."""
+    now = time.time()
+    ck = (key, hermes_home)
+    ent = _ACT_CACHE.get(ck)
+    if use_cache and ent and now - ent[0] < 10:
+        return ent[1]
+    job_id = key.rsplit("__a", 1)[0]
+    newest = max(
+        newest_activity(d),
+        newest_activity(JOBS / key),
+        newest_activity(SHARED / job_id),
+        newest_activity(Path(hermes_home) / "jobs" / "games" / "out" / key),
+        session_activity(key, hermes_home),
+    )
+    _ACT_CACHE[ck] = (now, newest)
+    return newest
+
+
+def child_write_state(key: str, pid) -> tuple:
+    """Persistent poll-to-poll IO write counter for the job process + children.
+    Returns (writer_recent, last_child_write_ts). A live child that writes files is never killed."""
+    try:
+        pid = int(pid or 0)
+        if not pid or psutil is None:
+            return False, 0.0
+        p = psutil.Process(pid)
+        procs = [p] + p.children(recursive=True)
+        total = 0
+        for q in procs:
+            try:
+                io = q.io_counters()
+                total += int(getattr(io, "write_bytes", 0) or 0) + int(getattr(io, "write_chars", 0) or 0)
+            except Exception:
+                pass
+        now = time.time()
+        sp = WRITER / (key + ".json")
+        prev = load_json(sp, {})
+        last = float(prev.get("last_write") or 0.0)
+        if prev.get("pid") == pid and total > int(prev.get("total") or 0):
+            last = now
+        save_json(sp, {"pid": pid, "total": total, "at": now, "last_write": last})
+        return bool(last and now - last < 120), last
+    except Exception:
+        return False, 0.0
+
+
+def touch_heartbeat(key: str, at: float = None) -> None:
+    try:
+        hb = JOBS / key / HB_NAME
+        hb.write_text(f"{at or time.time():.3f}\n", encoding="utf-8")
+        if at:
+            os.utime(hb, (at, at))
+    except Exception:
+        pass
+
+
+def init_heartbeat(key: str, age_from_activity: bool = False, hermes_home: str = None) -> None:
+    """Start (or adopt) a job heartbeat. On adoption its mtime is the job's real last file activity,
+    so the reaper sees slow-but-working vs stuck without trusting the worker blindly."""
+    hh = hermes_home or load_json(CFG, {}).get("hermes_home", r"C:\hermes\home")
+    d = JOBS / key
+    newest = activity_all(key, d, hh)
+    HEARTBEAT_ACTIVITY[key] = newest
+    HEARTBEAT_SCAN_AT[key] = time.time()
+    touch_heartbeat(key, newest if (age_from_activity and newest > 0) else time.time())
+
+
+def maintain_heartbeats() -> None:
+    """Refresh the heartbeat when the job has made progress since the last scan."""
+    now = time.time()
+    hh = load_json(CFG, {}).get("hermes_home", r"C:\hermes\home")
+    for key in list(RUNNING) + list(ADOPTED):
+        last = HEARTBEAT_SCAN_AT.get(key, 0.0)
+        if now - last < HB_SCAN_EVERY:
+            continue
+        HEARTBEAT_SCAN_AT[key] = now
+        d = JOBS / key
+        if not d.exists():
+            continue
+        newest = activity_all(key, d, hh)
+        prev = HEARTBEAT_ACTIVITY.get(key)
+        if prev is None:
+            HEARTBEAT_ACTIVITY[key] = newest
+            # Adopted after a worker restart: only keep it warm if it is active right now.
+            if newest > now - HB_RECENT_ON_ADOPT:
+                touch_heartbeat(key, newest)
+            continue
+        if newest > prev + 0.5:
+            HEARTBEAT_ACTIVITY[key] = newest
+            touch_heartbeat(key, newest)
+
+
+def forget_heartbeat(key: str) -> None:
+    HEARTBEAT_ACTIVITY.pop(key, None)
+    HEARTBEAT_SCAN_AT.pop(key, None)
+
+
+def report() -> dict:
+    jobs = {}
+    hb = load_json(BASE / "heartbeat.json", {})
+    hh = load_json(CFG, {}).get("hermes_home", r"C:\hermes\home")
+    for f in STATE.glob("*.json"):
+        s = load_json(f, {})
+        running = s.get("state") == "running"
+        if running and not pid_alive(s.get("pid", 0)):
+            # finished a moment ago and the live worker will record it within ~3 s; otherwise the worker that owned it is gone
+            same_worker = hb.get("pid") == s.get("worker_pid") and time.time() - float(hb.get("at", 0)) < 15
+            s["state"] = "running" if same_worker else "lost"
+            running = s.get("state") == "running"
+        # F3-5 cheap report: db/disk activity scans are only needed for running jobs (stall detection).
+        # Finished jobs just report their recorded timestamps and never touch state.db.
+        hbm = 0.0
+        if running:
+            try:
+                p = JOBS / f.stem / HB_NAME
+                if p.exists():
+                    hbm = p.stat().st_mtime
+            except OSError:
+                pass
+            last_activity = max(float(s.get("started") or 0), hbm)
+            try:
+                last_activity = max(last_activity, activity_all(f.stem, JOBS / f.stem, hh))
+            except Exception:
+                pass
+        else:
+            last_activity = max(float(s.get("started") or 0), float(s.get("ended") or 0))
+        cw, lcw = False, 0.0
+        if running and s.get("pid"):
+            try:
+                cw, lcw = child_write_state(f.stem, s.get("pid"))
+            except Exception:
+                pass
+        jobs[f.stem] = {k: s.get(k) for k in ("state", "exit", "started", "ended", "pid")}
+        jobs[f.stem]["last_activity"] = last_activity
+        jobs[f.stem]["child_writing"] = cw
+        jobs[f.stem]["last_child_write"] = lcw
+    pending = [f.stem for f in INBOX.glob("*.md")]
+    return {"host": os.environ.get("COMPUTERNAME", "?"), "ram": ram_pct(), "at": time.time(), "jobs": jobs,
+            "pending": pending, "worker_alive": time.time() - float(hb.get("at", 0)) < 30,
+            "running": sum(1 for j in jobs.values() if j["state"] == "running")}
+
+
+PROMPT = ("You are running a headless job dispatched by the NUC device-router. Your task brief is included below (also saved as {d}\\brief.md) - "
+          "read it and do exactly what it says. Work inside the folder {d}\\work. When you finish, write your final "
+          "report to {d}\\result.md and reply with a one-paragraph summary. If your context is ever compressed or "
+          "compacted, before continuing you must reread progress.md (or brief.md and result.md when there is no "
+          "progress.md) plus the lessons file named in the brief or C:\\hermes\\home\\jobs\\games\\GAME-QUALITY-LESSONS.md.")
+
+# Same default keyword list as dispatcher.py DEFAULT_CFG["hard_keywords"].
+HARD_KEYWORDS = ("game", "phaser", "code", "coding", "build", "playwright", "fix", "bug", "deploy", "app",
+                 "script", "refactor", "test", "website", "heavy")
+
+
+def brief_is_hard(text: str) -> bool:
+    """difficulty: hard|easy in the first 12 lines (as the dispatcher parses it), else keyword fallback."""
+    diff = ""
+    for line in text.splitlines()[:12]:
+        m = re.match(r"^\s*difficulty\s*:\s*(.+?)\s*$", line, re.I)
+        if m:
+            diff = m.group(1).strip().lower()
+            break
+    if diff in ("hard", "easy"):
+        return diff == "hard"
+    low = text.lower()
+    return any(re.search(r"\b" + re.escape(k) + r"\b", low) for k in HARD_KEYWORDS)
+
+
+# ---- Session titles for job sessions (Boss 2026-12-16). Best-effort: never fails or delays a job. ----
+import re
+
+# Session titles for device-router jobs (Boss 2026-12-16): "<Game or Project Name> · <stage>".
+_STAGES = {"build", "design", "packaging", "polish", "marketing", "fix", "review", "prototype", "playtest", "test"}
+
+
+def _tc(words):
+    return " ".join(w[:1].upper() + w[1:].lower() for w in words if w)
+
+
+def job_title(key: str) -> str:
+    """'20261216-125508-build-pick-01-lantern-drift-retry__a1' -> 'Lantern Drift · build'."""
+    s = re.sub(r"__a\d+$", "", str(key or "").strip())
+    s = re.sub(r"^\d{8}-\d{6}-", "", s)
+    low = s.lower()
+    stage = None
+    if "stage1-proto" in low:
+        stage = "prototype"
+        s = re.sub(r"(?i)stage1-proto-?", "", s)
+    parts = [p for p in s.split("-") if p]
+    out = []
+    passn = None
+    i = 0
+    while i < len(parts):
+        p = parts[i].lower()
+        if p == "pick" and i + 1 < len(parts) and parts[i + 1].isdigit():
+            i += 2
+            continue
+        if p == "retry":
+            i += 1
+            continue
+        m = re.fullmatch(r"pass(\d+)", p)
+        if m:
+            passn = m.group(1)
+            i += 1
+            continue
+        out.append(parts[i])
+        i += 1
+    if out and out[0].lower() in _STAGES and len(out) > 1:
+        stage = out.pop(0).lower()
+    name = _tc(out) or "Job"
+    if stage and passn:
+        stage = stage + " " + passn
+    elif passn and not stage:
+        stage = "pass " + passn
+    return name + (" - " + stage if stage else "")
+
+
+def legacy_title(brief: str, cwd: str) -> str:
+    """Older (Dec 15) job sessions: brief file name or work-folder name."""
+    b = (brief or "").strip()
+    cwd = cwd or ""
+    if b:
+        b = re.sub(r"\.(md|txt)$", "", b)
+    if "marketing-dec14" in cwd or re.match(r"^H\d+", b):
+        rest = re.sub(r"^H\d+-", "", b) if b else ""
+        return (_tc(rest.split("-")) or "Marketing") + " \u00b7 marketing"
+    if "playtest" in cwd.lower():
+        name = cwd.rstrip("\\/").split("\\")[-1]
+        return _tc(name.split("-")) + " \u00b7 playtest"
+    src = b or cwd.rstrip("\\/").split("\\")[-1]
+    parts = [p for p in src.split("-") if p]
+    stage = None
+    if parts and re.fullmatch(r"G\d+", parts[0], re.I):
+        parts.pop(0)
+    if len(parts) > 1 and parts[0].lower() == "fix19":
+        stage = "fix"
+        parts.pop(0)
+        if parts and parts[0].isdigit():
+            parts.pop(0)
+    if not parts:
+        return ""
+    return _tc(parts) + (" \u00b7 " + stage if stage else " \u00b7 job")
+
+
+def _title_dbs(home: str) -> list:
+    return _title_dbs_plus(home)
+
+
+def _find_job_sessions(home: str, key: str, since: float) -> list:
+    """[(db, session_id, title)] for one-shot sessions of this job key started around the job start."""
+    found = []
+    needle = "jobs-tune\\jobs-local\\" + key
+    for db in _title_dbs(home):
+        if not os.path.exists(db):
+            continue
+        try:
+            c = sqlite3.connect("file:" + db.replace("\\", "/") + "?mode=ro", uri=True, timeout=5)
+            try:
+                rows = c.execute("select id, cwd, title from sessions where source='oneshot' and started_at >= ?",
+                                 (since - 120,)).fetchall()
+                for sid, cwd, title in rows:
+                    if needle.lower() in (cwd or "").lower():
+                        found.append((db, sid, title))
+                        continue
+                    m = c.execute("select content from messages where session_id=? and role='user' order by id limit 1",
+                                  (sid,)).fetchone()
+                    if m and needle.lower() in (m[0] or "").lower():
+                        found.append((db, sid, title))
+            finally:
+                c.close()
+        except Exception as e:
+            log(f"TITLE-SCAN-ERR {key}: {e!r}")
+    return found
+
+
+def _set_title_if_untitled(db: str, sid: str, base: str) -> str:
+    """Set title only when the session is still untitled. Titles are unique per DB, so add (2), (3)... on clash."""
+    c = sqlite3.connect(db, timeout=10)
+    try:
+        c.execute("begin immediate")
+        row = c.execute("select title, source from sessions where id=?", (sid,)).fetchone()
+        if not row or row[1] != "oneshot" or (row[0] or "").strip():
+            c.execute("rollback")
+            return ""
+        title = base
+        n = 2
+        while c.execute("select 1 from sessions where title=? and id<>?", (title, sid)).fetchone():
+            title = f"{base} ({n})"
+            n += 1
+            if n > 200:
+                c.execute("rollback")
+                return ""
+        c.execute("update sessions set title=?, title_source='user' where id=? and (title is null or title='')",
+                  (title, sid))
+        c.execute("commit")
+        return title
+    except Exception:
+        try:
+            c.execute("rollback")
+        except Exception:
+            pass
+        raise
+    finally:
+        c.close()
+
+
+def title_job_sessions(key: str, home: str, since: float) -> int:
+    done = 0
+    try:
+        try:
+            brief_text = (JOBS / key / "brief.md").read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            brief_text = ""
+        base = project_title(key, brief_text)
+        assign_job_projects(key, home, since, brief_text)
+        for db, sid, title in _find_job_sessions(home, key, since):
+            if (title or "").strip():
+                continue
+            t = _set_title_if_untitled(db, sid, base)
+            if t:
+                done += 1
+                log(f"TITLE {key} -> {t}")
+    except Exception as e:
+        try:
+            log(f"TITLE-ERR {key}: {e!r}")
+        except Exception:
+            pass
+    return done
+
+
+def _title_job_later(key: str, home: str, since: float) -> None:
+    try:
+        deadline = time.time() + 180
+        while time.time() < deadline:
+            time.sleep(5)
+            if title_job_sessions(key, home, since):
+                return
+    except Exception:
+        pass
+
+
+def schedule_job_title(key: str, home: str, since: float) -> None:
+    try:
+        threading.Thread(target=_title_job_later, args=(key, home, since), daemon=True).start()
+    except Exception:
+        pass
+
+
+
+# ---- PROJECT FOLDERS for job sessions (Boss 2026-12-16 6:06 PM). Best-effort: never fails or delays a job. ----
+# Hermes "projects" (projects.db, per profile) are the app's folders. A session lands in a project when
+# sessions.project_id is that project's id, or when its cwd is inside one of the project's folders.
+PROJECT_LABELS = {"hustle": "Hustle", "sassy-closet": "Sassy Closet", "calcpad": "CalcPad"}
+MAX_INLINE_BRIEF = 24000  # chars; keeps the Windows command line under its 32,767 limit
+
+
+def _title_dbs_plus(home: str) -> list:
+    dbs = [os.path.join(home, "state.db")]
+    pdir = os.path.join(home, "profiles")
+    if os.path.isdir(pdir):
+        for n in sorted(os.listdir(pdir)):
+            p = os.path.join(pdir, n, "state.db")
+            if os.path.exists(p) and p.lower() not in [d.lower() for d in dbs]:
+                dbs.append(p)
+    return dbs
+
+
+def classify_project(key: str, brief: str) -> str:
+    """Return project slug: 'calcpad', 'sassy-closet', 'hustle', or '' when unclear."""
+    lines = (brief or "").splitlines()
+    m = re.search(r"(?im)^\s*project\s*:\s*(.+?)\s*$", "\n".join(lines[:15]))
+    if m:
+        v = m.group(1).lower()
+        if "calc" in v:
+            return "calcpad"
+        if "sassy" in v or "closet" in v or "shop" in v:
+            return "sassy-closet"
+        if "hustle" in v or "money" in v:
+            return "hustle"
+    k = re.sub(r"^\d{8}-\d{6}-", "", re.sub(r"__a\d+$", "", str(key or ""))).lower()
+    head = "\n".join(lines[:25]).lower()
+    if re.search(r"calc ?pad", k) or re.search(r"(?im)^\s*(title|project)\s*:.*calc ?pad", head):
+        return "calcpad"
+    if re.search(r"sassy|closet", k) or re.search(r"(?im)^\s*(title|project)\s*:.*(sassy|closet)", head):
+        return "sassy-closet"
+    if re.search(r"hustle|money-?lab|gumroad|medium|bayline|\bdot\b|game|design|build|polish|packaging|proto|marketing|backlog|pitch|portal|playtest", k):
+        return "hustle"
+    if re.search(r"money-?lab|gumroad|crazygames|\bpoki\b|\bgame\b", head):
+        return "hustle"
+    return ""
+
+
+def project_title(key: str, brief: str) -> str:
+    base = job_title(key)
+    slug = classify_project(key, brief)
+    return ("[" + PROJECT_LABELS[slug] + "] " + base) if slug else base
+
+
+def _project_id_for(pdb: str, slug: str) -> str:
+    if not slug or not os.path.exists(pdb):
+        return ""
+    try:
+        c = sqlite3.connect("file:" + pdb.replace("\\", "/") + "?mode=ro", uri=True, timeout=5)
+        try:
+            row = c.execute("select id from projects where slug=? and archived=0", (slug,)).fetchone()
+            return row[0] if row else ""
+        finally:
+            c.close()
+    except Exception:
+        return ""
+
+
+def assign_job_projects(key: str, home: str, since: float, brief: str) -> int:
+    """Stamp project_id on this job's one-shot sessions when still unset."""
+    slug = classify_project(key, brief)
+    if not slug:
+        return 0
+    done = 0
+    for db, sid, title in _find_job_sessions(home, key, since):
+        pid = _project_id_for(os.path.join(os.path.dirname(db), "projects.db"), slug)
+        if not pid:
+            continue
+        try:
+            c = sqlite3.connect(db, timeout=10)
+            try:
+                cur = c.execute("update sessions set project_id=? where id=? and project_id is null", (pid, sid))
+                c.commit()
+                if cur.rowcount:
+                    done += 1
+                    log(f"PROJECT {key} {sid[:24]} -> {slug} ({pid})")
+            finally:
+                c.close()
+        except Exception as e:
+            log(f"PROJECT-ERR {key}: {e!r}")
+    return done
+
+
+def build_job_prompt(d, brief_text: str, cfg: dict = None) -> str:
+    head = PROMPT.format(d=d)
+    body = (brief_text or "").strip()
+    if len(body) > MAX_INLINE_BRIEF:
+        body = body[:MAX_INLINE_BRIEF] + "\n\n[brief truncated here; full brief: " + str(d) + "\\brief.md]"
+    prompt = head + "\n\n===== JOB BRIEF =====\n" + body + "\n===== END JOB BRIEF ====="
+    return prompt + _b4b_budget_line(brief_text, getattr(d, "name", ""), cfg=cfg)  # [B4b] per-type call budget line; "" on error
+# ---- end project folders
+
+# ---- end session titles 
+RUNNING: dict = {}
+ADOPTED: dict = {}  # jobs started by an earlier worker process that are still alive: key -> pid
+RUNNING_META: dict = {}  # [B5/R1-B B4] key -> argv/cwd/env for the max-preserving retry/hold path
+
+
+# [R1-B B2] Hook/tool locations are configurable and default at merge to the LIVE tool location.
+# Precedence: env HERMES_JOBTYPES_DIR > worker.json "tools_dir" > LIVE_TOOLS_DIR.
+# The TEST copy overrides via worker.json "tools_dir" (C:\AI\shared\hermes-tuning\tools-B) or env.
+LIVE_TOOLS_DIR = r"C:\AI\device-router\tools"
+
+
+def _b4_tools_dir(cfg: dict = None) -> str:
+    """[R1-B B2] folder holding jobtypes.py (+ job-types.json live). Live default, configurable."""
+    env = (os.environ.get("HERMES_JOBTYPES_DIR") or "").strip()
+    if env:
+        return env
+    if isinstance(cfg, dict) and str(cfg.get("tools_dir") or "").strip():
+        return str(cfg["tools_dir"]).strip()
+    return LIVE_TOOLS_DIR
+
+
+def _b4_jobtypes(cfg: dict = None):
+    """[B4/B4b] import jobtypes.py from the configured tools dir (live default at merge)."""
+    tb = _b4_tools_dir(cfg)
+    if tb not in sys.path:
+        sys.path.insert(0, tb)
+    import jobtypes
+    return jobtypes
+
+
+def _b4_tooltrim_args(brief_text: str, key: str = "", cfg: dict = None) -> list:
+    """[B4] E-4: per-job-type -t/-s args from jobtypes.py; any error -> [] (old cmd)."""
+    try:
+        jobtypes = _b4_jobtypes(cfg)
+        jt = jobtypes.classify(brief_text); args = jobtypes.build_args(jt)
+        log(f"TOOLTRIM {key} type={jt} args={' '.join(args)[:200]}")
+        return args
+    except Exception as e:
+        log(f"TOOLTRIM {key} fallback to old cmd: {type(e).__name__}: {e}")
+        return []
+
+
+def _b4b_budget_line(brief_text: str, key: str = "", cfg: dict = None) -> str:
+    """[B4b] E-5: one-line per-type call budget after the brief (the profile ceiling is one value for all types); any error -> "" (prompt unchanged)."""
+    try:
+        jobtypes = _b4_jobtypes(cfg)
+        jt = jobtypes.classify(brief_text)
+        budget = int(jobtypes.call_budget(jt)); wrap = int(budget * 0.8)
+        log(f"BUDGET {key} type={jt} calls={budget} wrap={wrap}")
+        return (f"\n[Call budget: {budget} calls for this {jt} job. At {wrap} calls, "
+                f"checkpoint and wrap up: progress.md, result.md, done.json.]")
+    except Exception as e:
+        log(f"BUDGET {key} fallback to prompt without budget line: {type(e).__name__}: {e}")
+        return ""
+
+
+# ---- [B5 / R1-B B4] per-job-type reasoning effort: FAIL CLOSED, never strip max ----------------
+# Hard jobs (and self-review passes inside any job, handled by verify-guard) must ALWAYS run with
+# --reasoning max. If classification fails or a provider rejects reasoning_effort, the job is HELD /
+# retried WITH the same --reasoning max argv - never relaunched on the old no-reasoning command.
+_B5_PROVIDER_REJECT = re.compile(r"reasoning[_\s-]?effort", re.I)
+B5_MAX_REASONING_RETRIES = 2          # same-argv retries while a provider keeps rejecting reasoning_effort
+B5_HOLD_BACKOFF_S = 300.0             # seconds before the requeued brief is offered to the worker again
+_B5_HOLD_LOGGED: dict = {}            # key -> last hold log time (log throttle)
+
+
+class HoldJob(Exception):
+    """[R1-B B4] Raised when a job must not be launched now (reasoning requirement cannot be
+    guaranteed). start_job raises it BEFORE moving the brief, so the brief stays queued in the
+    inbox and the job is never marked failed."""
+
+
+def _b5_effort_for(brief_text: str, cfg: dict = None) -> tuple:
+    """(job_type, effort) for this brief, effort in {max, normal}. Fail-closed: a classification or
+    job-types.json error raises HoldJob instead of guessing normal effort."""
+    try:
+        jobtypes = _b4_jobtypes(cfg)
+        jt = jobtypes.classify(brief_text)
+        fn = getattr(jobtypes, "reasoning_for_brief", None) or jobtypes.reasoning_for
+        effort = str(fn(brief_text) if fn is getattr(jobtypes, "reasoning_for_brief", None) else fn(jt)).strip().lower()
+        if effort not in ("max", "normal"):
+            raise ValueError(f"bad reasoning effort {effort!r} for type {jt!r}")
+        return jt, effort
+    except HoldJob:
+        raise
+    except Exception as e:
+        raise HoldJob(f"job-type classification failed: {type(e).__name__}: {e}") from e
+
+
+def _b5_reasoning_args(brief_text: str, key: str = "", cfg: dict = None) -> list:
+    """[B4] ["--reasoning", "max"] for hard types, [] for normal. Never falls back to the old command:
+    a classification/config error raises HoldJob so the job stays queued."""
+    try:
+        jt, effort = _b5_effort_for(brief_text, cfg)
+    except HoldJob as e:
+        log(f"REASONING-HOLD {key}: {e}; brief stays queued")
+        raise
+    if effort == "max":
+        log(f"REASONING {key} type={jt} effort=max")
+        return ["--reasoning", "max"]
+    log(f"REASONING {key} type={jt} effort=normal")
+    return []
+
+
+def _b5_cmd_is_max(cmd: list) -> bool:
+    try:
+        i = list(cmd).index("--reasoning")
+        return i + 1 < len(cmd) and str(cmd[i + 1]).strip().lower() == "max"
+    except (ValueError, AttributeError):
+        return False
+
+
+def _b5_assert_hard_max(key: str, brief_text: str, cmd: list, cfg: dict = None) -> None:
+    """[B4] Last line of defence: a hard job can never be launched without --reasoning max."""
+    jt, effort = _b5_effort_for(brief_text, cfg)
+    if effort == "max" and not _b5_cmd_is_max(cmd):
+        raise HoldJob(f"refusing to launch {jt} job {key} without --reasoning max")
+
+
+def _b5_reasoning_rejected(cmd: list, err_text: str) -> bool:
+    """[B4] True only when the failing argv carried --reasoning and the error text names
+    reasoning_effort (e.g. an HTTP 400 from a provider that rejects the parameter)."""
+    try:
+        return "--reasoning" in list(cmd or []) and bool(_B5_PROVIDER_REJECT.search(err_text or ""))
+    except Exception:
+        return False
+
+
+def _b5_hold_after_reject(key: str, s: dict) -> bool:
+    """[R1-B B4] A provider rejected --reasoning max. NEVER strip the flag: retry the SAME argv
+    (still --reasoning max) up to B5_MAX_REASONING_RETRIES times; after that HOLD the job (state
+    held), put its brief back in the inbox and retry later with max. Returns True when a retry was
+    launched (process alive); False when the caller should finalize/cleanup."""
+    try:
+        meta = RUNNING_META.get(key)
+        if not meta:
+            return False
+        cmd = list(meta.get("cmd") or [])
+        if not _b5_cmd_is_max(cmd):
+            return False  # normal-effort job (no --reasoning) or non-max argv: nothing to preserve
+        d = meta["d"]
+        text = ""
+        for name in ("err.log", "output.txt"):
+            try:
+                text += (d / name).read_text(encoding="utf-8", errors="replace")[-8000:]
+            except Exception:
+                pass
+        if not _b5_reasoning_rejected(cmd, text):
+            return False
+        tries = int(s.get("reasoning_retry") or 0)
+        if tries < B5_MAX_REASONING_RETRIES:
+            out = open(d / "output.txt", "ab"); err = open(d / "err.log", "ab")
+            p2 = subprocess.Popen(cmd, cwd=meta["cwd"], env=meta["env"], stdout=out, stderr=err,
+                                  stdin=subprocess.DEVNULL, creationflags=0x08000000 | 0x00000200)
+            out.close(); err.close()
+            RUNNING[key] = p2
+            s.update({"state": "running", "pid": p2.pid, "reasoning_retry": tries + 1})
+            save_json(STATE / f"{key}.json", s)
+            log(f"REASONING {key} provider rejected reasoning_effort -> retry {tries + 1}/{B5_MAX_REASONING_RETRIES} WITH --reasoning max (flag kept)")
+            return True
+        # retries exhausted -> HOLD: no further run until the backoff passes; brief requeued for a max retry
+        backoff = float(os.environ.get("HERMES_B5_HOLD_BACKOFF_S") or B5_HOLD_BACKOFF_S)
+        until = time.time() + backoff
+        s.update({"state": "held", "ended": time.time(), "reasoning_retry": tries,
+                  "hold_reason": "provider rejected reasoning_effort; --reasoning max not available",
+                  "retry_after": until})
+        save_json(STATE / f"{key}.json", s)
+        inbox_brief = INBOX / f"{key}.md"
+        if not inbox_brief.exists() and (d / "brief.md").exists():
+            shutil.copyfile(d / "brief.md", inbox_brief)
+        log(f"REASONING-HOLD {key}: provider rejected reasoning_effort after {tries} retries -> job HELD (never run at normal effort); brief requeued, next try after {time.strftime('%H:%M:%S', time.localtime(until))}")
+        return False
+    except Exception as e:
+        log(f"REASONING-HOLD-ERR {key}: {type(e).__name__}: {e}")
+        return False
+
+
+# [R1-B C5] Narrow job-profile allowlist. Live NUC queue jobs use hermes-slave; REWORK1 C C2 gave the
+# laptops the same hermes-slave profile (cloned from HARD, worker.json "job_profile": "hermes-slave");
+# the TEST copy uses hermes-tune. Any other profile (including path-like names) is refused.
+ALLOWED_JOB_PROFILES = ("hermes-slave", "hermes-tune")
+
+
+def resolve_job_profile(cfg: dict) -> str:
+    """F3-3 + C5: the Hermes profile every job runs in is chosen by config (worker.json "job_profile").
+    Refuses missing/empty/invalid names, the default profile and anything outside the narrow
+    allowlist ALLOWED_JOB_PROFILES, so a job can never fall back to Retarded Hermes or an unplanned
+    profile; the brief stays queued (ValueError -> CONFIG-FAIL, never marked failed)."""
+    raw = cfg.get("job_profile") if isinstance(cfg, dict) else None
+    prof = raw.strip() if isinstance(raw, str) else ""
+    if not prof:
+        raise ValueError("job_profile is required in worker config; refusing to fall back to the default profile")
+    if prof.lower() == "default":
+        raise ValueError("job_profile 'default' is refused (would run jobs in Retarded Hermes); set a named profile")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", prof):
+        raise ValueError(f"job_profile {prof!r} is not a valid profile name")
+    if prof not in ALLOWED_JOB_PROFILES:
+        raise ValueError(f"job_profile {prof!r} is not in the allowed job-profile allowlist "
+                         f"{list(ALLOWED_JOB_PROFILES)}; refusing (brief stays queued)")
+    return prof
+
+
+# ---- [B7d] provider pins: B7b provider_spread.choose() -> one provider per swarm sub-job ---------------------
+# The dispatcher writes inbox/<key>.pin.json next to the brief; start_job moves it into the job folder as
+# provider_pin.json and build_hermes_cmd adds `--provider <cli> -m <model>` (never --api-key: keys stay in the
+# profile key_env). Kept in sync with provider_spread._PINS by tests/test_b7d_provider_pin.py.
+PROVIDER_PINS = {
+    "openkodo": {"cli_provider": "openkodo", "cli_model": "deepseek-v4.1-flash-1214"},
+    "opencode_go": {"cli_provider": "opencode-go", "cli_model": "deepseek-v4.1-flash"},
+    "goat": {"cli_provider": "commandcode", "cli_model": "deepseek/deepseek-v4.1-flash"},
+}
+REFUSED_PROVIDERS = ("nebius",)  # Boss rule: never Nebius
+
+
+def validate_provider_pin(pin) -> dict:
+    """[B7d] Normalize + validate a pin dict; ValueError on Nebius, unknown provider, or CLI flags that do not
+    match the provider's table entry (so a job can never launch on a provider nobody chose)."""
+    if not isinstance(pin, dict):
+        raise ValueError("provider_pin.json must be a JSON object")
+    prov = str(pin.get("provider") or "").strip().lower()
+    cp0 = str(pin.get("cli_provider") or "").lower(); cm0 = str(pin.get("cli_model") or "").lower()
+    if prov in REFUSED_PROVIDERS or "nebius" in prov or "nebius" in cp0 or "nebius" in cm0:
+        raise ValueError(f"provider pin {prov or pin!r} is refused: provider nebius is never allowed")
+    if prov not in PROVIDER_PINS:
+        raise ValueError(f"provider_pin.json: unknown provider {prov!r} (allowed: {', '.join(PROVIDER_PINS)})")
+    want = PROVIDER_PINS[prov]
+    out = dict(pin); out["provider"] = prov
+    cp = str(out.get("cli_provider") or want["cli_provider"]).strip()
+    cm = str(out.get("cli_model") or want["cli_model"]).strip()
+    if (cp, cm) != (want["cli_provider"], want["cli_model"]):
+        raise ValueError(f"provider_pin.json: {prov} pin must be --provider {want['cli_provider']} -m "
+                         f"{want['cli_model']} (got --provider {cp} -m {cm})")
+    out["cli_provider"], out["cli_model"] = cp, cm
+    return out
+
+
+def read_provider_pin(d):
+    """[B7d] Provider pin for job folder d (d/provider_pin.json) or None; ValueError on an invalid pin."""
+    p = Path(d) / "provider_pin.json"
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
+    except Exception as e:
+        raise ValueError(f"provider_pin.json is not valid JSON: {e}")
+    return validate_provider_pin(data)
+
+
+def build_hermes_cmd(cfg: dict, brief_text: str, d) -> list:
+    """Exact hermes argv for one job: always -p <job_profile> (never the default profile)."""
+    prof = resolve_job_profile(cfg)
+    cmd = list(cfg["hermes_cmd"]) + ["-p", prof, "-z", build_job_prompt(d, brief_text, cfg), "--usage-file", str(Path(d) / "usage.json")]
+    pin = read_provider_pin(d)  # [B7d] dispatcher-chosen provider pin (swarm sub-jobs); None = router decides
+    if pin:
+        cmd += ["--provider", pin["cli_provider"], "-m", pin["cli_model"]]  # never --api-key: keys stay in the profile
+    cmd += _b4_tooltrim_args(brief_text, getattr(d, "name", ""), cfg)  # [B4] per-job-type -t/-s trim; [] on any error
+    cmd += _b5_reasoning_args(brief_text, getattr(d, "name", ""), cfg)  # [R1-B B4] --reasoning max for hard types; HoldJob on classification error
+    _b5_assert_hard_max(getattr(d, "name", ""), brief_text, cmd, cfg)  # [R1-B B4] hard job can never go out without max
+    return cmd
+
+
+def start_job(key: str, brief: Path, cfg: dict) -> None:
+    profile = resolve_job_profile(cfg)  # refuse empty/default BEFORE touching the brief or launching anything
+    d = JOBS / key
+    # [B7d] provider pin dropped by the dispatcher next to the brief: validate it BEFORE anything moves
+    # (a bad pin raises ValueError -> brief stays queued in the inbox, nothing launches) then move it in.
+    src_pin = brief.with_name(brief.stem + ".pin.json")
+    if src_pin.is_file():
+        try:
+            validate_provider_pin(json.loads(src_pin.read_text(encoding="utf-8-sig")))
+        except ValueError:
+            raise
+        except Exception as e:
+            raise ValueError(f"provider_pin.json is not valid JSON: {e}")
+        d.mkdir(parents=True, exist_ok=True)
+        dst_pin = d / "provider_pin.json"
+        if dst_pin.exists():
+            dst_pin.unlink()
+        shutil.move(str(src_pin), str(dst_pin))
+    try:
+        brief_text = brief.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        brief_text = ""
+    # [R1-B B4] build + validate the command BEFORE moving the brief: a HoldJob leaves it queued in the inbox.
+    cmd = build_hermes_cmd(cfg, brief_text, d)
+    (d / "work").mkdir(parents=True, exist_ok=True)
+    dst_brief = d / "brief.md"
+    if dst_brief.exists():
+        dst_brief.unlink()  # retry after a hold: replace the previous copy
+    shutil.move(str(brief), str(dst_brief))
+    env = dict(os.environ)
+    env["HERMES_HOME"] = cfg.get("hermes_home", r"C:\hermes\home")
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["HERMES_DEVICE_ROUTER_JOB"] = key
+    hard = brief_is_hard(brief_text)
+    env.pop("HERMES_MANAGED_DIR", None)
+    env.update({str(k): str(v) for k, v in (cfg.get("env") or {}).items()})
+    out = open(d / "output.txt", "wb"); err = open(d / "err.log", "wb")
+    p = subprocess.Popen(cmd, cwd=str(d / "work"), env=env, stdout=out, stderr=err, stdin=subprocess.DEVNULL,
+                         creationflags=0x08000000 | 0x00000200)  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    out.close(); err.close()
+    save_json(STATE / f"{key}.json", {"state": "running", "pid": p.pid, "started": time.time(), "ram_at_start": ram_pct(),
+                                      "worker_pid": os.getpid(), "profile": profile})
+    init_heartbeat(key)
+    RUNNING[key] = p
+    RUNNING_META[key] = {"cmd": cmd, "cwd": str(d / "work"), "env": env, "d": d, "profile": profile}  # [B5] fallback retry
+    schedule_job_title(key, env["HERMES_HOME"], time.time())
+    log(f"START {key} pid={p.pid} ram={ram_pct()}% difficulty={'hard' if hard else 'easy'} profile={profile}")
+
+
+def print_cmd(argv: list) -> int:
+    """Dry-run: print the exact hermes argv for a brief without creating folders, moving files or launching."""
+    if "--print-cmd" not in argv:
+        return 2
+    i = argv.index("--print-cmd")
+    if i + 1 >= len(argv):
+        print("usage: worker.py --print-cmd <brief.md|brief text> [--config worker.json]")
+        return 2
+    arg = argv[i + 1]
+    cfg_path = CFG
+    if "--config" in argv:
+        try:
+            cfg_path = Path(argv[argv.index("--config") + 1])
+        except Exception:
+            print("usage: worker.py --print-cmd <brief.md|brief text> [--config worker.json]")
+            return 2
+    cfg_data = load_json(cfg_path, None)
+    if not isinstance(cfg_data, dict):
+        print(json.dumps({"error": f"cannot read worker config {cfg_path}"}))
+        return 1
+    p = Path(arg)
+    try:
+        if p.is_file():
+            brief_text = p.read_text(encoding="utf-8", errors="replace")
+            key = p.stem
+        else:
+            brief_text = arg
+            key = "print-cmd"
+    except OSError:
+        brief_text = arg
+        key = "print-cmd"
+    try:
+        cmd = build_hermes_cmd(cfg_data, brief_text, JOBS / key)
+        prof = resolve_job_profile(cfg_data)
+    except Exception as e:
+        print(json.dumps({"error": str(e), "config": str(cfg_path), "dry_run": True}, indent=1))
+        return 1
+    print(json.dumps({"dry_run": True, "config": str(cfg_path), "job_profile": prof,
+                      "tools_dir": _b4_tools_dir(cfg_data),
+                      "difficulty": "hard" if brief_is_hard(brief_text) else "easy",
+                      "argv": cmd, "command": subprocess.list2cmdline(cmd)}, indent=1))
+    return 0
+
+
+def loop() -> None:
+    log("worker started pid=%d" % os.getpid())
+    for f in STATE.glob("*.json"):
+        s = load_json(f, {})
+        if s.get("state") == "running" and pid_alive(s.get("pid", 0)):
+            ADOPTED[f.stem] = s.get("pid"); s["worker_pid"] = os.getpid(); save_json(f, s)
+            init_heartbeat(f.stem, age_from_activity=True)
+            log(f"ADOPT {f.stem} pid={s.get('pid')}")
+    last_clean = 0.0
+    cfg_ok = None
+    while True:
+        cfg = load_json(CFG, {})
+        try:
+            resolve_job_profile(cfg)
+            if cfg_ok is False:
+                log("CONFIG-OK job_profile restored")
+            cfg_ok = True
+        except Exception as e:
+            # F3-3: refuse to run new jobs without a named profile; keep reaping running jobs, leave inbox queued
+            if cfg_ok is not False:
+                log(f"CONFIG-FAIL {e}; no new jobs will start until job_profile is set")
+            cfg_ok = False
+        try:
+            save_json(BASE / "heartbeat.json", {"at": time.time(), "pid": os.getpid(), "ram": ram_pct(), "running": len(RUNNING) + len(ADOPTED)})
+        except Exception:
+            pass
+        try:
+            maintain_heartbeats()
+        except Exception:
+            pass
+        for key, p in list(RUNNING.items()):
+            rc = p.poll()
+            if rc is not None:
+                s = load_json(STATE / f"{key}.json", {})
+                # [R1-B B4] provider rejected reasoning_effort -> retry WITH --reasoning max, then HOLD; never strip max
+                if rc != 0 and _b5_hold_after_reject(key, s):
+                    continue
+                if rc != 0 and s.get("state") == "held":
+                    RUNNING.pop(key, None)
+                    RUNNING_META.pop(key, None)
+                    forget_heartbeat(key)
+                    continue
+                s.update({"state": "done" if rc == 0 else "failed", "exit": rc, "ended": time.time()})
+                save_json(STATE / f"{key}.json", s)
+                RUNNING.pop(key, None)
+                RUNNING_META.pop(key, None)
+                forget_heartbeat(key)
+                log(f"END {key} exit={rc}")
+                try:
+                    title_job_sessions(key, load_json(CFG, {}).get("hermes_home", r"C:\hermes\home"), float(s.get("started") or time.time()))
+                except Exception:
+                    pass
+        for key, pid in list(ADOPTED.items()):
+            if not pid_alive(pid):
+                s = load_json(STATE / f"{key}.json", {})
+                s.update({"state": "done", "exit": None, "ended": time.time()})
+                save_json(STATE / f"{key}.json", s)
+                ADOPTED.pop(key, None)
+                forget_heartbeat(key)
+                log(f"END {key} (adopted, exit unknown)")
+                try:
+                    title_job_sessions(key, load_json(CFG, {}).get("hermes_home", r"C:\hermes\home"), float(s.get("started") or time.time()))
+                except Exception:
+                    pass
+        if cfg_ok and not (BASE / "WORKER-STOP").exists() and cfg.get("hermes_cmd"):
+            for b in sorted(INBOX.glob("*.md"), key=lambda f: f.stat().st_mtime):
+                _hs = load_json(STATE / f"{b.stem}.json", {})
+                if isinstance(_hs, dict) and _hs.get("state") == "held" and float(_hs.get("retry_after") or 0) > time.time():
+                    continue  # [R1-B B4] held (max reasoning unavailable): retry only after the backoff
+                try:
+                    start_job(b.stem, b, cfg)
+                except HoldJob as e:
+                    # [R1-B B4] classification/reasoning requirement cannot be met: brief stays queued, nothing marked failed
+                    if time.time() - _B5_HOLD_LOGGED.get(b.stem, 0) > 60:
+                        log(f"REASONING-HOLD {b.stem}: {e}; brief stays queued")
+                        _B5_HOLD_LOGGED[b.stem] = time.time()
+                    break
+                except ValueError as e:
+                    # F3-3 profile refusal: never mark the job failed or delete its brief; leave it queued
+                    log(f"CONFIG-FAIL {b.stem}: {e}; brief stays queued")
+                    break
+                except Exception as e:
+                    log(f"START-FAIL {b.stem}: {e!r}")
+                    save_json(STATE / f"{b.stem}.json", {"state": "failed", "exit": -1, "error": repr(e)[:300], "ended": time.time()})
+                    try:
+                        b.unlink()
+                    except Exception:
+                        pass
+        if time.time() - last_clean > 3600:
+            last_clean = time.time()
+            for f in STATE.glob("*.json"):
+                try:
+                    if time.time() - f.stat().st_mtime > 3 * 86400:
+                        f.unlink(); shutil.rmtree(JOBS / f.stem, ignore_errors=True)
+                except Exception:
+                    pass
+        time.sleep(3)
+
+
+if __name__ == "__main__":
+    if "--report" in sys.argv:
+        print(json.dumps(report()))
+    elif "--print-cmd" in sys.argv:
+        sys.exit(print_cmd(sys.argv[1:]))
+    else:
+        lock = BASE / "worker.pid"
+        old = load_json(lock, {})
+        if old.get("pid") and old.get("pid") != os.getpid() and pid_alive(old.get("pid")):
+            sys.exit(0)  # already running
+        save_json(lock, {"pid": os.getpid()})
+        loop()

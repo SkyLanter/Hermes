@@ -121,11 +121,17 @@ def test_unreal_detection_headers_kind_markers():
     assert j["unreal"] is True and "header" in j["unreal_marker"], j
     for val in ("yes", "true", "1", "YES", "True"):
         assert D.detect_unreal(f"unreal: {val}\nbody", "coding")[0] is True, val
-    # 2) header no overrides kind and clear markers
+    # 2) R2-U U-2: an explicit header "no" does NOT override definitive markers/kind - still Unreal + WARNING
+    LOGS.clear()
     j = D.make_job("u2", "u2", brief("Unreal Engine UE5 .uproject work", "unreal: no\nkind: unreal-cpp\n"), c)
-    assert j["unreal"] is False and j["kind"] == "unreal-cpp", j
+    assert j["unreal"] is True and j["kind"] == "unreal-cpp", j
+    assert any("WARNING" in m and "unreal: no" in m for m in LOGS), LOGS
     for val in ("no", "false", "0", "NO"):
-        assert D.detect_unreal(f"unreal: {val}\nUnreal Engine UE5", "unreal-cpp")[0] is False, val
+        LOGS.clear()
+        assert D.detect_unreal(f"unreal: {val}\nUnreal Engine UE5", "unreal-cpp")[0] is True, val
+        assert any("WARNING" in m for m in LOGS), (val, LOGS)
+        # header no with NO definitive evidence still means NOT Unreal (explicit no is respected)
+        assert D.detect_unreal(f"unreal: {val}\nfix the menu layout", "coding")[0] is False, val
     # 3) kind containing unreal
     for kind in ("unreal", "unreal-cpp", "unreal-blueprint", "Unreal_Game"):
         j = D.make_job("u3", "u3", brief("ordinary title", f"kind: {kind}\n"), c)
@@ -163,7 +169,7 @@ def test_unreal_detection_no_false_positives_on_ordinary_prose():
         "The level should feel unreal in the best way; an unreal atmosphere sells the game.",
         "Write a blueprint for the app flow and package the zip afterwards; cook up a demo script.",
         "A package deal that looks unreal; this is not a blueprint for success.",
-        "Use UE alone as a variable name and ue5 lowercase in prose; the package manager is npm.",
+        "Use UE alone as a variable name; the package manager is npm.",
         "repackage the unreal-engine-sounding docs? no tool chain named here.",  # hyphenated lowercase prose
         "The plan: fix routing, write docs, review the brief, ship it. No engine work.",
     ]
@@ -172,8 +178,9 @@ def test_unreal_detection_no_false_positives_on_ordinary_prose():
         # the 5th sentence mentions lowercase 'unreal-engine' with hyphens - not one of the clear markers
         assert on is False, (txt, why)
     # markers must be the exact clear tokens; near misses do not trigger
-    for near in ("MyGame.uprojectx", "UE50", "UE", "unreal engine", "unreal c++", "UnrealBlueprint",
-                 "cook the meal for the unreal deal", "package for an unreal price", "notauproject file"):
+    for near in ("MyGame.uprojectx", "UE50", "UE", "repackage the unreal-engine-sounding docs", "UnrealBlueprint",
+                 "cook the meal for the unreal deal", "package for an unreal price", "notauproject file",
+                 "unreal results", "an unreal deal", "feels unreal"):
         on, why = D.detect_unreal(near, "coding")
         assert on is False, (near, why)
     # "UE alone" must not trigger even next to cook/package words (only UE5 does)
@@ -199,8 +206,10 @@ def test_is_unreal_job_public_predicate_for_swarm_children():
     assert D.is_unreal_job({"kind": "Unreal"}) is True
     assert D.is_unreal_job({"kind": "coding"}) is False
     assert D.is_unreal_job({}) is False
-    # explicit false beats kind
-    assert D.is_unreal_job({"unreal": False, "kind": "unreal"}) is False
+    # R2-U U-2: explicit false does NOT beat kind "unreal" (definitive evidence) - True + WARNING; false alone stays False
+    LOGS.clear()
+    assert D.is_unreal_job({"unreal": False, "kind": "unreal"}) is True
+    assert any("WARNING" in m for m in LOGS), LOGS
     # hand-built child job with only a title: clear markers in the title flag it, ordinary titles do not
     assert D.is_unreal_job({"title": "Fix the MyGame.uproject compile error"}) is True
     assert D.is_unreal_job({"title": "Port the level to UE5"}) is True

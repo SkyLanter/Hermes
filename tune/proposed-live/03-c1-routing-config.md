@@ -61,7 +61,24 @@ Notes for the merge:
 - Deploy of the live dispatcher itself is Retard's call; this job only deployed the TEST copy
   (`deploy-test.ps1 -Part dispatcher`).
 
-## R1-U Unreal rule (no config key; code-enforced)
+## Live config reconciliation at merge (R2-PLAN C-2)
+
+Not applied by any job. The merge plan (`dispatcher-merge-plan.md`, section 6) performs this backed-up, verified
+step while the router is stopped and before the single unpause:
+- verify the live `config.json` still matches the section 4 final-backup hash, then write atomically:
+  `overflow_order = {"hard": ["scar"], "easy": ["acer", "scar"]}`, `devices.nuc.ram_gate_pct = 80`,
+  `devices.scar.ram_gate_pct = 85`, `devices.acer.ram_gate_pct = 85`, `review.enabled = true`,
+  `review.pass_score = 9`, `review.min_loops = 5`; `gate_since` stays absent/null until first start (the dispatcher
+  writes the real cutover time on its first start);
+- keep every other key (`slack`, `difficulty_map`, `max_jobs`, `review.max_loops`, `review.mode`, ...); the keys in
+  the JSON block above stay optional because the `dispatcher.py` defaults match;
+- record before/after SHA-256 in `backups\batchA-<ts>\final\config-reconcile.json` and a byte-exact
+  `config.reconciled.json` snapshot; the step prints the reconciled values and the snapshot hash;
+- rollback restores the section 4 `config.json` byte-for-byte and checks its SHA-256 equals the manifest;
+- the smoke's laptop routing overlay (temporary `devices.*.disabled` flags) is always restored byte-for-byte to
+  `config.reconciled.json` and hash-verified (merge plan section 8.4).
+
+## R1-U / R2-U Unreal rule (no config key; code-enforced)
 
 Boss rule 07:33 PT Dec 17: any Unreal job or sub-job goes to the NUC first, then the Scar, and to the Acer ONLY as a
 last resort when the NUC and the Scar are both unavailable (offline) or over their RAM gates (NUC 80%, Scar 85%).
@@ -69,16 +86,21 @@ Hard Unreal jobs never go to the Acer (hard never goes to the Acer at all, R1-C 
 rule is in `dispatcher.py` (`UNREAL_ORDER`, `UNREAL_LAST_RESORT`) like `HARD_NEVER_DEVICES`, so a live config with
 or without `overflow_order` behaves the same.
 
-Detection (`detect_unreal` / `is_unreal_job`), first match wins:
-1. brief header `unreal: no|false|0` -> not Unreal (explicit override);
-2. brief header `unreal: yes|true|1` -> Unreal;
-3. `kind:` containing `unreal` (`unreal`, `unreal-cpp`, `unreal-blueprint`, ...) -> Unreal;
-4. a clear marker anywhere in the brief text: `<name>.uproject`, `UE5` / `UE4` / `UE-5` / `UE 5`, `Unreal Engine`,
-   `Unreal 5` / `Unreal 4`, `Unreal C++`, `Unreal Blueprint(s)`, `UnrealEditor` / `UnrealBuildTool` / `UnrealPak` /
-   `RunUAT` / `BuildCookRun`, or cook/cooking/cooked/package/packaging within 40 chars of
-   `Unreal`/`Unreal Engine`/`UE5` on one line;
-5. otherwise not Unreal: ordinary prose ("unreal deal", "feels unreal", "a blueprint for the app", "package",
-   "cook", "UE" alone, lowercase "unreal") never triggers.
+Detection (`detect_unreal` / `is_unreal_job(job, parent=None)`), R1-U plus R2-U fixes:
+1. brief header `unreal: yes|true|1` -> Unreal;
+2. brief header `unreal: no|false|0` is NOT an override when a definitive marker (rule 3 or 4) is present: the job
+   is still treated as Unreal and a WARNING is logged (`unreal: no conflicts with Unreal markers ...`); the negative
+   flag only stands for a brief with no definitive marker (checked at intake, child job and direct launch);
+3. `kind:` containing `unreal` in any case (`unreal`, `unreal-cpp`, `unreal-blueprint`, ...) -> Unreal;
+4. a clear engine marker anywhere in the brief text, in ANY case with word boundaries: `.uproject` / `.uplugin`,
+   `unreal engine`, `unreal editor`, `unreal 4` / `unreal 5`, `ue4` / `ue5` / `UE-5` / `UE 5`, `Unreal C++`,
+   `Unreal Blueprint(s)`, `UnrealEditor` / `UnrealBuildTool` / `UnrealPak` / `RunUAT` / `BuildCookRun`, or
+   cook/cooking/cooked/package/packaging within 40 chars of `unreal`/`unreal engine`/`ue5` on one line;
+5. otherwise not Unreal: bare `unreal` prose ("unreal results", "unreal deal", "feels unreal"), "a blueprint for
+   the app", "package", "cook", "UE" alone never trigger;
+6. children: `is_unreal_job(job, parent=None)` is True when the job is Unreal itself OR its parent job is Unreal -
+   a child job of an Unreal parent inherits `unreal: true`; swarm/B7 call it with the parent job (it also accepts
+   `make_job(..., parent=parent_job)` children).
 
 Routing: `UNREAL_ORDER = {"hard": ["nuc", "scar"], "easy": ["nuc", "scar", "acer"]}` - NUC under 80%, then Scar
 under 85%, then (EASY Unreal only) Acer under 85% when NUC and Scar are both ineligible (offline, worker not
@@ -86,6 +108,6 @@ running, over RAM gate, max_jobs reached, infra-avoided). A held Unreal job stay
 `no device room (unreal hard: NUC and Scar unavailable or over RAM gate; Acer never for hard)` or the matching
 `unreal easy` reason. ROUTE lines for Unreal jobs carry `unreal=yes` after `prio=`; non-Unreal lines are unchanged.
 The same `route()` runs for new jobs, retries, infra requeues, offline rerouting, schedule and the direct-launch
-guard; B7 swarm children use the same router (set `"unreal": true` on the child, give it a kind containing unreal
-or a title/`brief`/`text` with a clear marker, or create it with `make_job()` from its brief). No live config
-change is required for this rule.
+guard; B7 swarm children use the same router (`is_unreal_job(child, parent=parent_job)`, or set `"unreal": true` on
+the child, give it a kind containing unreal or a title/`brief`/`text` with a clear marker). No live config change is
+required for this rule.
