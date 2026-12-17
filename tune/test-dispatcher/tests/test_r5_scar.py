@@ -108,7 +108,8 @@ class Scar(unittest.TestCase):
         self.assertEqual(job["key"], "test__a1")
 
     def test_pickup(self):
-        cfg = dict(job_profile="hermes-tune", hermes_cmd=["fake"])
+        cfg = dict(job_profile="hermes-tune", hermes_cmd=["fake"],
+                   tools_dir=str(Path(__file__).resolve().parents[2] / "tools-b"))
         (self.root / "scar-processes.txt").write_text("blender")
         brief = self.root / "test__a1.md"
         brief.write_text("test")

@@ -2259,7 +2259,7 @@ Step 0 file over the live path). Never merge forward after a failed step without
 - `tune\proposed-live\laptop-profile\setup-laptop-slave-profile.ps1` = `6efb7a3c7f36567b69f45dc1d20fbc80089cf7528134f6fc43399186c2729d7e`
 - `tune\test-dispatcher\config.json` = `534cfce211ae6c5f77cd26c320be7df574fe65761edbe7524129d087a3d40b31` (test config, NOT copied live)
 - `tune\proposed-live\build-live-dispatcher.ps1` = `ea068e693bb17a7e66eaa8e5d1e7a1f54d5d192067f99feb2630c4db4ef9d90c`
-- `tune\templates\examples\game-build-example.md` = `7483a5f862f4a0c0e7c61a3717f94cc929b103a8a74b6ba05782901c001bd73d`
+- `tune\templates\examples\game-build-example.md` = `9f75c853ee999612a7ed573c311f86e8ce410ca37700a4cb476d7403c5798b9f`
 - `tune\proposed-live\worker-reconciled.py` = `5d00aec718c154ce994aba3c91aa99efe67eeaaff54c95d9348d3f42ebcb121a` (body sha256 `e9980567cba32b043b25b36bf8262a5faa83dc126c8c1079acead8d8fe0ef219`)
 - `repo-B\tune\tools-b\jobtypes.py` = `1b08d251fd7cd27089ea44c9d819fa93a7cecdd950c8db2cd88dcbf8df64fe85` (live `C:\AI\device-router\tools\jobtypes.py`, section 12.1b)
 - `repo-B\tune\config-b\job-types.json` = `6c8623395461f922d0fb3ecfe14e90babf2693c1fd524e6fb799b2c3c6e5c2d9` (live `C:\AI\device-router\tools\job-types.json`, section 12.1b)
