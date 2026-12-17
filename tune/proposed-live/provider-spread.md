@@ -273,3 +273,36 @@ stop_info.json,worker.log,jobs\*,worker_state\*}`.
 - Observed: children wrote their `outputs` files in their working dir (`jobs-local\<key>\`) while
   the reassemble brief lists `SHARED\<id>\` as "job folder"; reassemble still found them. Not a code
   blocker - planner briefs / skill should say "outputs go in the job root next to result.md".
+
+## 9. B7d2 verification - same stub swarm with the REAL gate (pass_score 9, min_loops 5)
+
+B7d's stub harness had set review pass_score 7 / min_loops 1, so children passed with loops=1. The
+[B7d2] follow-up re-ran the same 3-child stub swarm with the shipped `DEFAULT_CFG["review"]`
+(`{"enabled": true, "mode": "hermes-self", "pass_score": 9, "min_loops": 5, "max_loops": 2}`), asserted
+equal in the harness (`work\stub_swarm_e2e.py` in job `20261217-093512-rework1-B7d2-real-gate-swarm__a1`,
+`config_check.json`). Run 2026-12-17 09:43:23-09:51:42 PT in
+`C:\AI\shared\hermes-tuning\e2e-b7d2-real-094323` (own temp dispatcher pid 14364 + worker pid 5780, own
+queue, profile hermes-tune, NUC-only; stopped after the run, stray hermes left = 0; TEST dispatcher
+9948 / worker 18592 untouched).
+
+- Real-threshold gate failure on the parent planner: `GATE FAIL ...: done.json status 'incomplete' !=
+  'complete'; self_score 3 < 9; loops 1 < 5` -> fix loop -> next tick `SWARM FANOUT ... -> 3 child job(s)`.
+- 3 children started in the same tick (09:44:50) with all 3 pins used: s1 openkodo
+  (`--provider openkodo -m deepseek-v4.1-flash-1214`), s2 goat (`--provider commandcode -m
+  deepseek/deepseek-v4.1-flash`), s3 opencode_go (`--provider opencode-go -m deepseek-v4.1-flash`);
+  reassemble pinned openkodo. `nebius` occurrences in dispatcher.log = 0.
+- Routing: all 3 children `-> nuc`; the Unreal child `unreal=yes -> nuc` (never Acer).
+- Each child and the reassemble really did 5 quick self-review loops (`progress.md` has 5 loop lines,
+  `result.md` ends `Self-score: 9/10` / `Completed 5 loops`, `done.json` loops 5, loop_scores
+  [9,9,9,9,9]) and the real gate passed them: `GATE PASS ...__s1: 9/10 loops=5`, `__s2: 9/10 loops=5`,
+  `__s3: 9/10 loops=5` (09:45:50 / 09:46:37 / 09:50:39). s3 (opencode_go) took 349s because its first
+  API call took 232.6s; s1 60s, s2 106s.
+- `SWARM REASSEMBLE` fired only after all 3 child passes (09:50:41), reassemble `GATE PASS ... 9/10
+  loops=5` (09:51:32), `SWARM COMPLETE ... (self-score 9.0/10, 5 loops) -> ready-for-qa` (09:51:34),
+  `SWARM PROOF` copied result.md/done.json to the parent; parent `ready-for-qa` (full run 8.4 min).
+- Harness verification: `work\evidence\swarm_stub_real\verification.txt` 64/64 checks PASS; evidence
+  includes `config_check.json`, `dispatcher_key_lines.txt`, `stop_info.json`, copied jobs + jobs_local
+  folders (progress.md, result.md, done.json, status.json, gate.json, usage.json, outputs).
+- [B7d2] also replaced the stale `repo\tune\proposed-live\worker-reconciled.py` with a synced copy of
+  repo-B7 `tune\test-dispatcher\worker.py` (`d7ecf40`, body sha256 `d08d483f...`), committed on branch
+  `tune` (`bfdf3e2`, `c929ceb`).

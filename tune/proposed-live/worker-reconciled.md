@@ -9,9 +9,9 @@ Status: PROPOSED (test copy only). Nothing merged or deployed to the live router
   It carries the B4/B4b/B5 hooks, C3 `resolve_job_profile`, C5 allowlist, B2 tools path and the [B7d]
   `PROVIDER_PINS` / `validate_provider_pin` / `read_provider_pin` block.
 - In `repo` (branch `tune`) it exists ONLY as `tune\proposed-live\worker-reconciled.py`. Since [B7d2]
-  (commit `bfdf3e2` on branch `tune`) that file is a 4-line [B7d2] provenance header (source repo-B7
-  tune-B7 commit `d7ecf40`) followed by a body byte-identical to the source (`tail -n +5` sha256 equals
-  the sha256 above). Do not edit the copy.
+  (commits `bfdf3e2` and `c929ceb` on branch `tune`) that file is a 5-line [B7d2] provenance header
+  (source repo-B7 tune-B7 commit `d7ecf40`, body sha256) followed by a body byte-identical to the source
+  (`tail -n +6` sha256 equals the sha256 above). Do not edit the copy.
 - REWORK1 C reported that it made **no** `worker.py` change (`tune\proposed-live\worker-patch-from-R1-C.md`:
   C1/C4 are dispatcher + tools, C2 is the laptop profile script). The C3 `resolve_job_profile` already in
   repo tune's worker is carried in this file, together with the B4/B4b/B5 hooks and the C5 allowlist,
@@ -30,6 +30,7 @@ Status: PROPOSED (test copy only). Nothing merged or deployed to the live router
 | C3 `resolve_job_profile` | `-p <job_profile>` for every job; missing/empty/`default` refused |
 | C5 `ALLOWED_JOB_PROFILES` | `("hermes-slave", "hermes-tune")` only. Live NUC queue jobs = `hermes-slave`; REWORK1 C C2 gave Scar/Acer the same cloned `hermes-slave` profile; TEST copy = `hermes-tune`. Anything else (unknown, `hard`, path-like/traversal names, wrong case) raises `ValueError` -> CONFIG-FAIL log, brief stays queued, never marked failed |
 | B2 hook/tool path | `_b4_tools_dir(cfg)`: env `HERMES_JOBTYPES_DIR` > `worker.json` `"tools_dir"` > `LIVE_TOOLS_DIR = C:\AI\device-router\tools`. No hardcoded `tools-B` in code |
+| B7d provider pins `PROVIDER_PINS` / `validate_provider_pin` / `read_provider_pin` | dispatcher-chosen pin (openkodo / opencode_go / goat) arrives as `provider_pin.json` in the job folder; worker refuses nebius, unknown providers and CLI flags that do not match the table, then appends `--provider <cli_provider> -m <cli_model>` (never `--api-key`; keys stay in the profile key_env) |
 
 ## Live tool location (default at merge)
 
@@ -66,7 +67,7 @@ at 08:14:24 and executed by the real `hermes` CLI in profile `hermes-tune`:
 - temp processes stopped after the run (`taskkill /PID 16584` worker, `/PID 9868` dispatcher; verified
   gone with tasklist; the running TEST worker pid 18592 and dispatcher pid 9948 were never touched).
 
-[B7d2] sync: `git -C C:/AI/shared/hermes-tuning/repo show bfdf3e2:tune/proposed-live/worker-reconciled.py`
-holds a 4-line [B7d2] header (source repo-B7 tune-B7 `d7ecf40`) + the exact repo-B7
-`tune\test-dispatcher\worker.py` body; `tail -n +5` of that file has sha256
-`d08d483ffe99adbcd3f74b5b0389580a3b2130d57f801827085afc6b4cd8cbbe`, equal to the repo-B7 source.
+[B7d2] sync: `git -C C:/AI/shared/hermes-tuning/repo show c929ceb:tune/proposed-live/worker-reconciled.py`
+holds a 5-line [B7d2] header (source repo-B7 tune-B7 `d7ecf40`, body sha256
+`d08d483ffe99adbcd3f74b5b0389580a3b2130d57f801827085afc6b4cd8cbbe`) + the exact repo-B7
+`tune\test-dispatcher\worker.py` body; `tail -n +6` of that file has that same sha256.
