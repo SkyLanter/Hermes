@@ -185,6 +185,8 @@ def test_r3_u1_astra_child_embedded_kind_header_detects_and_routes():
 def test_r3_u2_extra_unreal_spellings():
     positives = [
         "work in the unreal-engine repo",
+        "fix-unreal-engine-menu",
+        "repackage the unreal-engine-sounding docs (hyphenated unreal-engine accepted)",
         "bump unreal_engine to the new version",
         "open UnrealEngine and rebuild the project",
         "UE4Editor crashed on launch",
@@ -207,7 +209,6 @@ def test_r3_u2_extra_unreal_spellings():
         "unreal results this week are great",
         "that feels unreal, great work",
         "an unreal deal for the app",
-        "repackage the unreal-engine-sounding docs? no tool chain named here.",
         "UnrealBlueprint is one joined word",
         "myUnrealEngineWidget variable name",
         "MyGame.umapx",
@@ -219,9 +220,87 @@ def test_r3_u2_extra_unreal_spellings():
         assert D.is_unreal_job({"id": "n", "title": txt}) is False, txt
 
 
+# ---- R3-U 3: make_job resolved title/stem + flag words & unknown-header warnings --------------------------------
+def test_r3_u3_make_job_resolved_title_and_stem_in_detection():
+    c = make_cfg()
+    body = "difficulty: easy\nreview: no\nnotify: no\nkind: coding\n\n# Task\nFix the menu.\n"
+    LOGS.clear()
+    j = D.make_job("u3a", "fix-unreal-engine-menu", body, c)
+    assert j["unreal"] is True and j["title"] == "fix-unreal-engine-menu", j
+    assert any("unreal-engine" in m for m in [j.get("unreal_marker", "")]), j.get("unreal_marker")
+    assert not any("False ignored" in m for m in LOGS), LOGS
+    # explicit unreal: no + stem evidence -> contradiction warning prints the real header value, not False
+    LOGS.clear()
+    j2 = D.make_job("u3b", "fix-unreal-engine-menu", body.replace("kind: coding", "kind: coding\nunreal: no"), c)
+    assert j2["unreal"] is True, j2
+    assert any("WARNING" in m and "unreal: no" in m for m in LOGS), LOGS
+    assert not any("False ignored" in m or "None" in m for m in LOGS if "WARNING" in m), LOGS
+    # title header marker counts too
+    ttext = "title: Unreal Engine menu fix\ndifficulty: easy\nreview: no\nnotify: no\n\n# Task\nFix it.\n"
+    LOGS.clear()
+    j3 = D.make_job("u3c", "plain-stem", ttext, c)
+    assert j3["unreal"] is True and not any("WARNING" in m for m in LOGS), (j3, LOGS)
+    # .uproject in stem
+    LOGS.clear()
+    j4 = D.make_job("u3d", "update-MyGame.uproject", body, c)
+    assert j4["unreal"] is True and not any("WARNING" in m for m in LOGS), (j4, LOGS)
+    # plain stem + plain body with unreal: no stays non-Unreal
+    LOGS.clear()
+    j5 = D.make_job("u3e", "fix-menu", body.replace("kind: coding", "kind: coding\nunreal: no"), c)
+    assert j5["unreal"] is False and not any("WARNING" in m for m in LOGS), (j5, LOGS)
+    # resulting job routes NUC -> Scar, never Acer-first
+    assert D.route_order(c, j) == ["nuc", "scar", "acer"]
+    r = D.route(c, j, states3(nuc=st(76), scar=st(50), acer=st(50)), NOW, health=NOHEALTH)
+    assert r["device"] == "scar", r
+
+
+def test_r3_u3_flag_words_and_unknown_header_warning():
+    for val in ("on", "ON", "enabled", "Yes", "yes (UE project)", "true (UE)"):
+        LOGS.clear()
+        on, why = D.detect_unreal(f"unreal: {val}\ntitle: t\nbody", "coding")
+        assert on is True and not any("WARNING" in m for m in LOGS), (val, why, LOGS)
+        assert D.is_unreal_job({"id": "f", "unreal": val}) is True, val
+    for val in ("off", "OFF", "disabled", "no (plain)", "0"):
+        LOGS.clear()
+        on, why = D.detect_unreal(f"unreal: {val}\ntitle: t\nbody", "coding")
+        assert on is False and not any("WARNING" in m for m in LOGS), (val, why, LOGS)
+        assert D.is_unreal_job({"id": "f", "unreal": val}) is False, val
+    # unknown value: WARNING prints the actual value (not None) and falls back to evidence
+    for val in ("maybe", "sometimes", "UE project"):
+        LOGS.clear()
+        on, why = D.detect_unreal(f"unreal: {val}\ntitle: t\nplain work", "coding")
+        assert on is False, (val, why)
+        assert any("WARNING" in m and val in m for m in LOGS), (val, LOGS)
+        LOGS.clear()
+        assert D.is_unreal_job({"id": "f", "unreal": val}) is False
+        assert any("WARNING" in m and val in m for m in LOGS), (val, LOGS)
+    LOGS.clear()
+    on, why = D.detect_unreal("unreal: maybe\nOpen MyGame.uproject now", "coding")
+    assert on is True and any("WARNING" in m and "maybe" in m for m in LOGS), (on, why, LOGS)
+    # embedded header unknown in a child dict -> WARNING with the actual value
+    LOGS.clear()
+    ch = {"id": "c6", "title": "child", "brief": "unreal: sometimes\nFix the menu."}
+    assert D.is_unreal_job(ch) is False
+    assert any("WARNING" in m and "sometimes" in m for m in LOGS), LOGS
+    # embedded unreal: no + evidence with NO top-level unreal flag -> warning prints "no", never None
+    LOGS.clear()
+    ch3 = {"id": "c8", "title": "child", "brief": "unreal: no\nOpen MyGame.uproject."}
+    assert D.is_unreal_job(ch3) is True
+    msgs = [m for m in LOGS if "WARNING" in m]
+    assert msgs and all("None" not in m for m in msgs) and any("unreal: no" in m for m in msgs), msgs
+    # top-level False + embedded no -> prints a real value, never None
+    LOGS.clear()
+    ch2 = {"id": "c7", "title": "child", "unreal": False, "brief": "unreal: no\nOpen MyGame.uproject."}
+    assert D.is_unreal_job(ch2) is True
+    msgs = [m for m in LOGS if "WARNING" in m]
+    assert msgs and all("None" not in m for m in msgs), msgs
+
+
 TESTS = [
     test_r3_u1_astra_child_embedded_kind_header_detects_and_routes,
     test_r3_u2_extra_unreal_spellings,
+    test_r3_u3_make_job_resolved_title_and_stem_in_detection,
+    test_r3_u3_flag_words_and_unknown_header_warning,
 ]
 
 

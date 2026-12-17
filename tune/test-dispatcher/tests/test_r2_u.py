@@ -158,7 +158,8 @@ def test_u1_bare_unreal_and_word_boundaries_do_not_trigger():
         "unreal results after the refactor",
         "that feels unreal, great work",
         "The level should feel unreal in the best way; an unreal atmosphere sells the game.",
-        "repackage the unreal-engine-sounding docs? no tool chain named here.",
+        # R3-U 2: "repackage the unreal-engine-sounding docs" is now accepted (hyphenated unreal-engine spelling;
+        # false positive = Scar before Acer, acceptable per round-3 brief)
         "Use UE alone as a variable name; the package manager is npm.",
         "UE cook settings are weird",
         "package the UE demo",

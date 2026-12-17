@@ -832,17 +832,41 @@ def parse_headers(text):
 #   2. definitive evidence (kind / clear marker)        -> Unreal; if header "unreal: no" -> WARNING + Unreal
 #   3. brief header "unreal: no" (false/0/n), no evidence -> NOT Unreal (explicit)
 #   4. otherwise NOT Unreal.
-UNREAL_HEADER_YES = ("yes", "true", "1", "y")
-UNREAL_HEADER_NO = ("no", "false", "0", "n")
+UNREAL_HEADER_YES = ("yes", "true", "1", "y", "on", "enabled", "enable")
+UNREAL_HEADER_NO = ("no", "false", "0", "n", "off", "disabled", "disable")
+
+
+def _unreal_flag(v):
+    """R3-U 6: parse an unreal flag / header value -> (state, shown). state is True/False for common truthy/falsy
+    words (yes/true/1/y/on/enabled, no/false/0/n/off/disabled; leading word wins so 'yes (UE project)' is yes),
+    None when absent or unrecognised. shown is the actual value text (never None) for WARNING messages."""
+    if v is None:
+        return None, ""
+    if isinstance(v, bool):
+        return v, "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return bool(v), str(v)
+    raw = str(v).strip()
+    if not raw:
+        return None, ""
+    m = re.match(r"([a-z0-9]+)", raw.lower())
+    tok = m.group(1) if m else raw.lower()
+    if tok in UNREAL_HEADER_YES or tok == "unreal":
+        return True, raw
+    if tok in UNREAL_HEADER_NO:
+        return False, raw
+    return None, raw
+
+
 UNREAL_MARKER_RES = (
-    ("unreal-kind", re.compile(r"\bunreal[-_](?:cpp|c\+\+|blueprints?|engine|editor|project|games?|levels?|cook|packaging?|build)(?![-\w])", re.I)),
+    ("unreal-kind", re.compile(r"\bunreal[-_](?:cpp|c\+\+|blueprints?|engine|editor|project|games?|levels?|cook|packaging?|build)(?!\w)", re.I)),
     ("uproject", re.compile(r"(?<![\w.-])[\w.-]*\.uproject\b", re.I)),
     ("uplugin", re.compile(r"(?<![\w.-])[\w.-]*\.uplugin\b", re.I)),
     ("ue4-ue5", re.compile(r"(?<![A-Za-z0-9])UE[ -]?[45](?:\.[0-9]+)?(?![A-Za-z0-9])", re.I)),
     ("ue-editor", re.compile(r"(?<![A-Za-z0-9])UE[45](?:Editor|BuildTool|Pak)(?![A-Za-z0-9])", re.I)),
-    ("unreal-engine", re.compile(r"\bunreal[\s_-]*engine(?![-\w])", re.I)),
-    ("unreal-editor", re.compile(r"\bunreal[\s_-]+editor(?![-\w])", re.I)),
-    ("unreal-domain", re.compile(r"\bunreal[\s_-]+(?:project|games?|levels?)(?![-\w])", re.I)),
+    ("unreal-engine", re.compile(r"\bunreal[\s_-]*engine(?!\w)", re.I)),
+    ("unreal-editor", re.compile(r"\bunreal[\s_-]+editor(?!\w)", re.I)),
+    ("unreal-domain", re.compile(r"\bunreal[\s_-]+(?:project|games?|levels?)(?!\w)", re.I)),
     ("unreal-4-5", re.compile(r"\bunreal\s+(?:engine\s+)?[45](?:\.[0-9]+)?\b", re.I)),
     ("unreal-cpp", re.compile(r"\bunreal\s+c\+\+", re.I)),
     ("unreal-blueprint", re.compile(r"\bunreal\s+blueprints?\b", re.I)),
@@ -876,17 +900,19 @@ def detect_unreal(text, kind="", header=None, jid=""):
     text = text or ""
     if header is None:
         header = parse_headers(text).get("unreal", "")
-    h = str(header or "").strip().lower()
-    if h in UNREAL_HEADER_YES:
-        return True, "header unreal: yes"
+    flag, shown = _unreal_flag(header)
+    if flag is None and shown:
+        log(f"WARNING detect_unreal {jid or '?'}: unrecognised unreal header value {shown!r} ignored (use yes/no)")
+    if flag is True:
+        return True, f"header unreal: {shown}"
     ev, why = _unreal_evidence(text, kind)
     if ev:
-        if h in UNREAL_HEADER_NO:
-            log(f"WARNING detect_unreal {jid or '?'}: explicit unreal: {h} ignored - definitive Unreal evidence "
+        if flag is False:
+            log(f"WARNING detect_unreal {jid or '?'}: explicit unreal: {shown} ignored - definitive Unreal evidence "
                 f"({why}); job treated as Unreal")
         return True, why
-    if h in UNREAL_HEADER_NO:
-        return False, f"header unreal: {h}"
+    if flag is False:
+        return False, f"header unreal: {shown}"
     return False, ""
 
 
@@ -909,39 +935,37 @@ def is_unreal_job(j, parent=None):
         return False
     jid = j.get("id") or "?"
     u = j.get("unreal")
-    pos = neg = False
-    if isinstance(u, bool):
-        pos, neg = u, not u
-    elif u is not None:
-        if isinstance(u, str):
-            s = u.strip().lower()
-            if s in UNREAL_HEADER_NO:
-                neg = True
-            elif s in UNREAL_HEADER_YES or s == "unreal":
-                pos = True
-        else:
-            pos = bool(u)
-            neg = not pos
+    flag, shown = _unreal_flag(u)
+    pos = flag is True
+    neg = flag is False
+    neg_val = shown if neg else ""
+    if flag is None and shown:
+        log(f"WARNING is_unreal_job {jid}: unrecognised unreal flag value {shown!r} ignored (use yes/no)")
     if pos:
         return True
     # a planner child dict carrying its brief text: `unreal:` and `kind:` header lines inside brief/text count
     # (R3-U Astra blocking: kind: unreal-cpp inside an embedded brief is definitive evidence, not only top-level kind)
-    hdr = ""
     kind_hdrs = []
     for key in ("brief", "text"):
         t = j.get(key)
         if isinstance(t, str) and t.strip():
             meta = parse_headers(t)
             hv = meta.get("unreal", "")
-            if hv and not hdr:
-                hdr = str(hv).strip().lower()
+            if hv:
+                hflag, hshown = _unreal_flag(hv)
+                if hflag is None and hshown:
+                    log(f"WARNING is_unreal_job {jid}: unrecognised unreal header value {hshown!r} in {key} "
+                        f"ignored (use yes/no)")
+                elif hflag is True:
+                    pos = True
+                elif hflag is False:
+                    neg = True
+                    neg_val = hshown
             kh = meta.get("kind", "")
             if kh:
                 kind_hdrs.append(str(kh).strip())
-    if hdr in UNREAL_HEADER_YES:
+    if pos:
         return True
-    if hdr in UNREAL_HEADER_NO:
-        neg = True
     # U-2: definitive evidence on the job itself (never hidden by an explicit negative flag)
     kind = " ".join(k for k in ([str(j.get("kind") or "").strip()] + kind_hdrs) if k)
     ev = False
@@ -954,8 +978,8 @@ def is_unreal_job(j, parent=None):
     ev, why = _unreal_evidence("\n".join(texts), kind)
     if ev:
         if neg:
-            log(f"WARNING is_unreal_job {jid}: explicit unreal: {u} ignored - definitive Unreal evidence ({why}); "
-                f"job treated as Unreal")
+            log(f"WARNING is_unreal_job {jid}: explicit unreal: {neg_val} ignored - definitive Unreal evidence "
+                f"({why}); job treated as Unreal")
         return True
     # U-3: child inherits unreal: true from an Unreal parent
     if parent is None and isinstance(j.get("parent"), dict):
@@ -969,7 +993,7 @@ def is_unreal_job(j, parent=None):
         parent_on = parent.strip().lower() in UNREAL_HEADER_YES or parent.strip().lower() == "unreal"
     if parent_on:
         if neg:
-            log(f"WARNING is_unreal_job {jid}: explicit unreal: {u} on child ignored - parent job is Unreal; "
+            log(f"WARNING is_unreal_job {jid}: explicit unreal: {neg_val} on child ignored - parent job is Unreal; "
                 f"child treated as Unreal")
         return True
     return False
@@ -982,6 +1006,7 @@ def make_job(jid, stem, text, c, parent=None):
     the job Unreal and logs a WARNING (R2-U U-2)."""
     meta = parse_headers(text)
     diff, review, notify, title = parse_brief(text, c)
+    resolved_title = title or stem or ""
     kind = (meta.get("kind") or "").strip().lower()
     game_hdr = (meta.get("game") or "").strip()
     game_slug = "-".join(slug_tokens(game_hdr)) if game_hdr else derive_game_slug(title or stem, jid)
@@ -993,13 +1018,19 @@ def make_job(jid, stem, text, c, parent=None):
     if prio not in PRIORITIES:
         prio = "normal"
     urgent = (meta.get("urgent") or "").strip().lower() in ("yes", "true", "1")
-    unreal, unreal_why = detect_unreal(text, kind, meta.get("unreal"), jid=jid)
+    # R3-U 3: detection sees the resolved title too (title header, else the brief file stem) so a stem marker is
+    # detected at intake instead of producing a misleading "explicit unreal: False ignored" warning later.
+    det_text = text or ""
+    if resolved_title and resolved_title not in det_text:
+        det_text = det_text + "\n" + resolved_title
+    unreal, unreal_why = detect_unreal(det_text, kind, meta.get("unreal"), jid=jid)
     if not unreal and parent is not None and is_unreal_job(parent):
-        if str(meta.get("unreal") or "").strip().lower() in UNREAL_HEADER_NO:
-            log(f"WARNING make_job {jid}: explicit unreal: {meta.get('unreal')} ignored - parent job is Unreal; "
+        uflag, ushown = _unreal_flag(meta.get("unreal"))
+        if uflag is False:
+            log(f"WARNING make_job {jid}: explicit unreal: {ushown} ignored - parent job is Unreal; "
                 f"child treated as Unreal")
         unreal, unreal_why = True, "inherited from Unreal parent"
-    return {"id": jid, "title": title or stem, "difficulty": diff, "review": review, "notify": notify,
+    return {"id": jid, "title": resolved_title, "difficulty": diff, "review": review, "notify": notify,
             "state": "queued", "attempt": 0, "counted_attempts": 0, "retries": 0, "review_loops": 0, "stage": _stage_of(text),
             "queued_at": time.time(), "game": game_slug, "kind": kind, "game_header": game_hdr, "is_build": is_build,
             "type": jtype, "priority": prio, "urgent": urgent,
