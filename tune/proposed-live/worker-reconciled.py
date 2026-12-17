@@ -1,7 +1,8 @@
 # [B7d2] Synced from repo-B7 tune/test-dispatcher/worker.py on branch tune-B7 at commit d7ecf40 (2026-12-17).
-# This copy replaces the stale R1-B worker-reconciled.py in repo tune/proposed-live; lines 5+ below are
-# byte-identical to that repo-B7 file (including the [B7d] PROVIDER_PINS / validate_provider_pin block).
-# Source of truth is repo-B7 tune-B7; do not edit here.
+# This copy replaces the stale R1-B worker-reconciled.py in repo tune/proposed-live.
+# Body (all lines after this 5-line header) is byte-identical to that repo-B7 file, sha256:
+# d08d483ffe99adbcd3f74b5b0389580a3b2130d57f801827085afc6b4cd8cbbe
+# (including the [B7d] PROVIDER_PINS / validate_provider_pin block). Source of truth is repo-B7 tune-B7.
 # [R1-B] RECONCILED worker: ONE worker.py with B4/B4b/B5 hooks + C3 resolve_job_profile + C5 profile allowlist + B2 configurable tool paths.
 # Single source: repo-B tune/test-dispatcher/worker.py; copied to repo tune/proposed-live/worker-reconciled.py only (never a second edit).
 # TEST COPY defaults below; at merge worker.json sets hermes_home/profile (hermes-slave) and tools_dir (live default C:\AI\device-router\tools).
