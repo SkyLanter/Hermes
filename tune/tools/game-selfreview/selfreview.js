@@ -485,7 +485,7 @@ async function startGame(page, cfg, mobile) {
   return { attempts, state_before: s0 === undefined ? null : s0, state_after: s1 === undefined ? null : s1, started: !!started };
 }
 
-const RANDOM_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', ' ', 'a', 'd', 'w', 's', 'Enter', '1', '2', '3', 'p', 'Escape'];
+const RANDOM_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', ' ', 'a', 'd', 'w', 's', 'Enter', '1', '2', '3'];
 
 async function randomInput(page, mobile) {
   const vp = page.viewportSize();
@@ -860,10 +860,13 @@ async function runAdsFailing(browser, baseUrl, cfg, outDir) {
     detail.analysis = {
       ad_call_attempted: waited.found,
       frames_changed: framesChanged,
+      frames_changed_before_input: s1.changed,
+      frames_changed_after_input: s2.changed,
       max_frame_diff: maxDiff,
       uncaught_errors_after_fail: newPageErrors,
       ad_active_left_over: adActiveLeft,
-      state_after_fail: stateAfter === undefined ? null : stateAfter
+      state_right_after_fail: detail.steps.state_after_ad_fail === undefined ? null : detail.steps.state_after_ad_fail,
+      state_at_end: stateAfter === undefined ? null : stateAfter
     };
     detail.errors = { console_errors: errs.console_errors, page_errors: errs.page_errors, failed_requests: errs.failed_requests };
     const continued = framesChanged && newPageErrors.length === 0 && adActiveLeft !== true;
