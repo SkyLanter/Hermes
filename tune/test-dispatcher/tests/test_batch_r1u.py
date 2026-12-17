@@ -205,6 +205,9 @@ def test_is_unreal_job_public_predicate_for_swarm_children():
     assert D.is_unreal_job({"title": "Port the level to UE5"}) is True
     assert D.is_unreal_job({"title": "Polish the Phaser game UI"}) is False
     assert D.is_unreal_job({"title": "an unreal deal for the app"}) is False
+    # planner child dict carrying its brief text (B7 schema) is flagged from the text markers too
+    assert D.is_unreal_job({"title": "child 2", "brief": "Cook the map content for Unreal and upload."}) is True
+    assert D.is_unreal_job({"title": "child 3", "brief": "Fix the Phaser HUD; package the zip."}) is False
     # rule constants exposed for B7/docs
     assert D.UNREAL_ORDER == {"hard": ["nuc", "scar"], "easy": ["nuc", "scar", "acer"]}
     assert D.UNREAL_LAST_RESORT == ("acer",)
@@ -504,6 +507,12 @@ def test_swarm_child_jobs_get_the_unreal_rule_from_the_same_router(tmp=None):
     child = job("parent__s2", difficulty="easy", unreal=True)
     r = D.route(c, child, states3(nuc=st(70), scar=st(50), acer=st(50)), NOW, health=NOHEALTH)
     assert r["device"] == "scar", r
+    # (b2) planner child dict with the brief text and no flag/kind marker: markers in the text still flag it
+    child_b = job("parent__s2b", difficulty="easy", title="child export step",
+                  brief="Open MyGame.uproject and package for Unreal.")
+    assert D.is_unreal_job(child_b) is True
+    r_b = D.route(c, child_b, states3(nuc=st(70), scar=st(50), acer=st(50)), NOW, health=NOHEALTH)
+    assert r_b["device"] == "scar" and "unreal=yes" in r_b["line"], r_b
     # (c) planner-authored child with kind containing unreal and no flag
     child2 = job("parent__s3", difficulty="easy", kind="unreal-cook")
     assert D.is_unreal_job(child2) is True

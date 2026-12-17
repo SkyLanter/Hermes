@@ -879,12 +879,18 @@ def is_unreal_job(j):
             return bool(u)
     if "unreal" in str(j.get("kind") or "").lower():
         return True
-    # a hand-built/planner child job with only a title: clear markers in the title still flag it
+    # a hand-built/planner child job with only a title or embedded brief text: clear markers still flag it
     title = str(j.get("title") or "")
     if title:
         on, _why = detect_unreal(title, "")
         if on:
             return True
+    for key in ("brief", "text"):
+        t = j.get(key)
+        if isinstance(t, str) and t.strip():
+            on, _why = detect_unreal(t, str(j.get("kind") or ""))
+            if on:
+                return True
     return False
 
 

@@ -86,5 +86,6 @@ running, over RAM gate, max_jobs reached, infra-avoided). A held Unreal job stay
 `no device room (unreal hard: NUC and Scar unavailable or over RAM gate; Acer never for hard)` or the matching
 `unreal easy` reason. ROUTE lines for Unreal jobs carry `unreal=yes` after `prio=`; non-Unreal lines are unchanged.
 The same `route()` runs for new jobs, retries, infra requeues, offline rerouting, schedule and the direct-launch
-guard; B7 swarm children use the same router (set `"unreal": true` on the child, give it a kind containing unreal,
-or create it with `make_job()` from its brief). No live config change is required for this rule.
+guard; B7 swarm children use the same router (set `"unreal": true` on the child, give it a kind containing unreal
+or a title/`brief`/`text` with a clear marker, or create it with `make_job()` from its brief). No live config
+change is required for this rule.
