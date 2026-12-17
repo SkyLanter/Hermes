@@ -48,6 +48,9 @@ DEFAULT_CFG = {
     "max_builds": 2, "max_builds_per_game": 1,
     "slack": {"enabled": False, "target": "", "progress_min": 10, "status_min": 30},
     "review": {"enabled": True, "mode": "hermes-self", "pass_score": 9, "min_loops": 5, "max_loops": 2},
+    # Epoch seconds when the done.json gate first went live. Used on the first start of the gate code and
+    # persisted in dispatcher-state.json ("gate_since"); later starts reuse the persisted value.
+    "gate_since": None,
 }
 
 
@@ -697,16 +700,16 @@ def gate_check(d, review_cfg=None):
 
 
 def is_legacy_job(j, gate_since=None):
-    """True for a job queued before the done.json gate existed. Legacy = no contract marker set at intake
-    (new jobs get contract hermes-done/1), or queued_at earlier than the gate's first start (gate_since)."""
-    if j.get("contract") != CONTRACT_MARK:
-        return True
+    """True only for a job queued BEFORE the done.json gate first went live (gate_since, epoch seconds).
+    Decided by time only: the contract marker is informational, so a missing marker alone is NEVER legacy
+    (jobs intaken by an older still-running dispatcher lack it but are post-gate). If gate_since is unknown
+    (None) nothing is legacy, so a job can never be parked just because its marker is missing."""
+    if gate_since is None:
+        return False
     try:
-        if gate_since is not None and float(j.get("queued_at") or 0) < float(gate_since):
-            return True
+        return float(j.get("queued_at") or 0) < float(gate_since)
     except Exception:
-        return True
-    return False
+        return False
 
 
 def proof_only_fix(res, pass_score, min_loops):
@@ -866,8 +869,25 @@ class D:
         st = lj(STATEF, {})
         self.jobs = st.get("jobs", {})          # id -> job dict
         self.last_launch = st.get("last_launch", {})
-        # First start of the done.json gate: jobs queued before this (or without the intake contract marker) are legacy.
-        self.gate_since = st.get("gate_since") or time.time()
+        # Gate start time (legacy = queued_at < gate_since). Order: persisted state, then config.json
+        # "gate_since" (test dispatcher: 2026-12-16 21:31:39 PT = 1797485499.0), then now.
+        gs = None
+        persisted = st.get("gate_since")
+        if persisted is not None:
+            try:
+                gs = float(persisted)
+            except Exception:
+                gs = None
+        if gs is None:
+            conf_gs = cfg().get("gate_since")
+            if conf_gs is not None and not isinstance(conf_gs, bool):
+                try:
+                    gs = float(conf_gs)
+                except Exception:
+                    gs = None
+        if gs is None:
+            gs = time.time()
+        self.gate_since = gs
         self.reports = {}
         self.down_since = {}
         self.last_status_post = 0
@@ -875,6 +895,8 @@ class D:
             if "counted_attempts" not in j:
                 # Crash/timeout attempts only; review fix loops do not count toward max_attempts.
                 j["counted_attempts"] = 0 if int(j.get("review_loops", 0) or 0) > 0 else int(j.get("attempt", 0) or 0)
+        if st.get("gate_since") != gs:
+            self.save()  # persist on the first start of the gate code so later starts reuse it
 
     def normalize_proto_briefs(self):
         """Add stage: prototype to queued prototype briefs (name contains proto/prototype) that lack it."""
@@ -1411,10 +1433,11 @@ class D:
 
     def review(self, c):
         """Self-review gate: contract section 'Gate'. Pass (-> ready-for-qa) only when gate_check finds no missing item.
-        Legacy jobs (no contract marker at intake / queued before gate_since): gate.json + status.json only, state
-        needs-retard, never append to brief.md and never requeue. New jobs: Fail -> missing list appended to brief.md
-        (fix loop, up to review.max_loops), then parked. If only done.json is missing and result.md already passes,
-        the fix loop asks only for the missing proof (no rebuild)."""
+        Legacy jobs (queued before gate_since): a PASS goes to ready-for-qa like any other job (proof is proof);
+        a FAIL writes gate.json + status.json only, state needs-retard, never appends to brief.md and never
+        requeues. All other jobs: Fail -> missing list appended to brief.md (fix loop, up to review.max_loops),
+        then parked. If only done.json is missing and result.md already passes, the fix loop asks only for the
+        missing proof (no rebuild)."""
         rc_cfg = c.get("review") or {}
         if not rc_cfg.get("enabled"):
             return
@@ -1430,8 +1453,9 @@ class D:
                 continue
             self.record_gate(j, res)
             missing = list(res.get("missing") or [])
-            if is_legacy_job(j, getattr(self, "gate_since", None)):
-                # Queued before the gate existed: informational only. No brief append, no fix loop, never relaunch.
+            if is_legacy_job(j, getattr(self, "gate_since", None)) and not res.get("pass"):
+                # Queued before the gate existed and gate FAILED: informational only. No brief append, no fix loop,
+                # never relaunch. A legacy job whose gate PASSES falls through to the normal ready-for-qa path.
                 j["state"] = "needs-retard"
                 j["reason"] = "legacy job (queued before the done.json gate): gate run for information only, not relaunched"
                 j["gate_mode"] = "legacy-informational"

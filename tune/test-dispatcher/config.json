@@ -35,6 +35,7 @@
                    "mode":  "hermes-self",
                    "min_loops":  5
                },
+    "gate_since":  1797485499,
     "max_attempts":  2,
     "max_builds":  2,
     "max_builds_per_game":  1,
