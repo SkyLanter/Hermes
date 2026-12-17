@@ -84,7 +84,8 @@ depends_on only for a real handoff); vague work with no clear output owner. If u
 - reassemble.checks: concrete commands (tests, template-lint, self-review) that prove the merged
   parent is done. The parent runs them plus its 5-loop self-check before writing done.json.
 - Lint before working: `python C:\AI\shared\hermes-tuning\tools\swarm-plan-lint.py swarm.json`
-  must exit 0 (checks schema, unique ids, non-overlapping outputs, no cycles, easy|hard, reassemble).
+  (deployed copy; repo copy `tune\tools\swarm-plan-lint.py`) must exit 0: it checks schema, unique
+  ids, non-overlapping outputs, no cycles, easy|hard, reassemble.
 
 ## Worked example 1 - 4-defect fix job (4 independent sub-jobs)
 
