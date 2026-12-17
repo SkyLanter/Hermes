@@ -218,7 +218,7 @@ def test_review_gate_fix_loop_and_park():
             (jd / "brief.md").write_text("# fixture brief\n", encoding="utf-8")
             j = {"id": jid, "title": "fixture fail", "state": "needs-review", "review": True, "notify": False,
                  "difficulty": "hard", "game": "demo-game", "review_loops": 0, "history": [], "attempts": [],
-                 "queued_at": 1, "device": "nuc", "key": jid + "__a1"}
+                 "queued_at": 1, "device": "nuc", "key": jid + "__a1", "contract": "hermes-done/1"}
             d, _ = make_test_d([j])
             d.review({"review": REVIEW_CFG})
             assert j["state"] == "queued" and j["review_loops"] == 1 and j.get("review_loop_pending") is True, j
@@ -247,7 +247,7 @@ def test_review_gate_fix_loop_and_park():
             (jd2 / "brief.md").write_text("# fixture brief\n", encoding="utf-8")
             j2 = {"id": jid2, "title": "fixture pass", "state": "needs-review", "review": True, "notify": False,
                   "difficulty": "hard", "game": "demo-game", "review_loops": 0, "history": [], "attempts": [],
-                  "queued_at": 2, "device": "nuc", "key": jid2 + "__a1"}
+                  "queued_at": 2, "device": "nuc", "key": jid2 + "__a1", "contract": "hermes-done/1"}
             d2, _ = make_test_d([j2])
             d2.review({"review": REVIEW_CFG})
             assert j2["state"] == "ready-for-qa", j2
@@ -256,6 +256,147 @@ def test_review_gate_fix_loop_and_park():
             assert st2["self_loops"] == 5 and st2["score_source"] == "done.json", st2
             assert (jd2 / "gate.json").exists() and (jd2 / "review.md").exists()
             assert json.loads((jd2 / "gate.json").read_text(encoding="utf-8"))["pass"] is True
+        finally:
+            D.SHARED, D.DROPPED, D.slack, D.notify_thread = saved
+
+
+def test_legacy_needs_review_not_relaunched():
+    """Legacy job (no contract marker at intake) in needs-review: gate for info only, needs-retard, no requeue, brief unchanged."""
+    saved = (D.SHARED, D.DROPPED, D.slack, D.notify_thread)
+    LOGS.clear()
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        D.SHARED = base
+        D.DROPPED = base / "dropped"
+        D.slack = lambda *a, **k: None
+        try:
+            # (a) legacy job with no done.json, result.md passes 9.5/5 (the live baseline failure case)
+            jid = "20261216-193027-baseline-legacy-nodone"
+            jd = base / jid
+            shutil.copytree(FIX / "gate_pass", jd)
+            (jd / "done.json").unlink()
+            (jd / "status.json").unlink(missing_ok=True)
+            brief_txt = "# legacy brief\n\noriginal text, must stay byte-identical\n"
+            (jd / "brief.md").write_text(brief_txt, encoding="utf-8")
+            j = {"id": jid, "title": "legacy baseline", "state": "needs-review", "review": True, "notify": False,
+                 "difficulty": "hard", "game": "lantern-drift", "review_loops": 0, "history": [], "attempts": [],
+                 "queued_at": 1, "device": "nuc", "key": jid + "__a1"}  # no "contract" key -> legacy
+            d, launched = make_test_d([j])
+            d.gate_since = 1000.0
+            d.review({"review": REVIEW_CFG})
+            assert j["state"] == "needs-retard", j["state"]
+            assert launched == [], f"legacy job must not be launched: {launched}"
+            assert j["review_loops"] == 0 and not j.get("review_loop_pending"), j
+            assert (jd / "brief.md").read_text(encoding="utf-8") == brief_txt, "brief.md was modified for a legacy job"
+            gj = json.loads((jd / "gate.json").read_text(encoding="utf-8"))
+            assert gj["pass"] is False and gj["missing"] == ["done.json missing"], gj
+            assert gj["self_score"] == 9.5 and gj["self_loops"] == 5, gj
+            st = json.loads((jd / "status.json").read_text(encoding="utf-8"))
+            assert st["state"] == "needs-retard" and st["gate_missing"] == ["done.json missing"], st
+            assert st["self_score"] == 9.5 and st["self_loops"] == 5, st
+            assert st["gate_pass"] is False and st["gate_mode"] == "legacy-informational", st
+            leg = [l for l in LOGS if "GATE LEGACY" in l and jid in l]
+            assert len(leg) == 1 and "needs-retard" in leg[0], LOGS
+            # a second tick must not log again (state left needs-review)
+            n_logs = len(LOGS)
+            d.review({"review": REVIEW_CFG})
+            assert len(LOGS) == n_logs, "legacy job re-processed on the next review pass"
+
+            # (b) legacy job with a fully passing done.json: informational only, still needs-retard (Retard decides)
+            jid2 = "20261216-193028-baseline-legacy-passing"
+            jd2 = base / jid2
+            shutil.copytree(FIX / "gate_pass", jd2)
+            brief2 = "# legacy brief 2\n"
+            (jd2 / "brief.md").write_text(brief2, encoding="utf-8")
+            j2 = {"id": jid2, "title": "legacy passing", "state": "needs-review", "review": True, "notify": False,
+                  "difficulty": "hard", "game": "lantern-drift", "review_loops": 0, "history": [], "attempts": [],
+                  "queued_at": 2, "device": "nuc", "key": jid2 + "__a1"}
+            d2, launched2 = make_test_d([j2])
+            d2.review({"review": REVIEW_CFG})
+            assert j2["state"] == "needs-retard" and launched2 == [], j2
+            assert (jd2 / "brief.md").read_text(encoding="utf-8") == brief2, "brief.md modified"
+            assert json.loads((jd2 / "gate.json").read_text(encoding="utf-8"))["pass"] is True
+            st2 = json.loads((jd2 / "status.json").read_text(encoding="utf-8"))
+            assert st2["gate_pass"] is True and st2["gate_missing"] == [] and st2["state"] == "needs-retard", st2
+
+            # (c) contract marker set, but queued before gate_since -> still legacy
+            jid3 = "20261216-193029-queued-pre-gate"
+            jd3 = base / jid3
+            shutil.copytree(FIX / "gate_pass", jd3)
+            (jd3 / "done.json").unlink()
+            (jd3 / "brief.md").write_text("# pre-gate\n", encoding="utf-8")
+            j3 = {"id": jid3, "title": "pre gate", "state": "needs-review", "review": True, "notify": False,
+                  "difficulty": "hard", "game": "lantern-drift", "review_loops": 0, "history": [], "attempts": [],
+                  "queued_at": 5, "device": "nuc", "key": jid3 + "__a1", "contract": "hermes-done/1"}
+            d3, launched3 = make_test_d([j3])
+            d3.gate_since = 1000.0
+            assert D.is_legacy_job(j3, 1000.0) is True and D.is_legacy_job(j3, 1.0) is False
+            d3.review({"review": REVIEW_CFG})
+            assert j3["state"] == "needs-retard" and launched3 == [], j3
+            assert (jd3 / "brief.md").read_text(encoding="utf-8") == "# pre-gate\n"
+        finally:
+            D.SHARED, D.DROPPED, D.slack, D.notify_thread = saved
+
+
+def test_new_job_missing_done_json_proof_only_fix_loop():
+    """New job (contract marker) with done.json missing but result.md passing 9.5/5: fix loop asks only for the proof."""
+    saved = (D.SHARED, D.DROPPED, D.slack, D.notify_thread)
+    LOGS.clear()
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        D.SHARED = base
+        D.DROPPED = base / "dropped"
+        D.slack = lambda *a, **k: None
+        try:
+            jid = "20261216-220001-new-proof-only"
+            jd = base / jid
+            shutil.copytree(FIX / "gate_pass", jd)
+            (jd / "done.json").unlink()
+            (jd / "brief.md").write_text("# new brief\n", encoding="utf-8")
+            j = {"id": jid, "title": "new proof only", "state": "needs-review", "review": True, "notify": False,
+                 "difficulty": "hard", "game": "demo-game", "review_loops": 0, "history": [], "attempts": [],
+                 "queued_at": 5000, "device": "nuc", "key": jid + "__a1", "contract": "hermes-done/1"}
+            d, launched = make_test_d([j])
+            d.gate_since = 1000.0
+            d.review({"review": REVIEW_CFG})
+            assert j["state"] == "queued" and launched == [], j
+            assert j["review_loops"] == 1 and j.get("review_loop_pending") is True, j
+            assert j.get("gate_fix_mode") == "proof-only", j
+            bt = (jd / "brief.md").read_text(encoding="utf-8")
+            assert "Gate fix loop 1" in bt and "- [ ] done.json missing" in bt, bt
+            assert "do not rebuild; only produce the missing proof" in bt.lower(), bt
+            assert "Fix every item" not in bt, bt
+            assert "## Gate fix loop" in bt.split("\n")[-6] or bt.count("## Gate fix loop") == 1, bt
+            st = json.loads((jd / "status.json").read_text(encoding="utf-8"))
+            assert st["gate_pass"] is False and st["gate_missing"] == ["done.json missing"], st
+            assert st["gate_fix_mode"] == "proof-only" and st["self_score"] == 9.5 and st["self_loops"] == 5, st
+            gj = json.loads((jd / "gate.json").read_text(encoding="utf-8"))
+            assert gj["pass"] is False and gj["missing"] == ["done.json missing"], gj
+            assert any("proof-only" in l for l in LOGS), LOGS
+
+            # missing done.json but result.md failing (8.0) -> ordinary full fix wording, no proof-only phrase
+            jid2 = "20261216-220002-new-failing-result"
+            jd2 = base / jid2
+            shutil.copytree(FIX / "gate_pass", jd2)
+            (jd2 / "done.json").unlink()
+            t = (jd2 / "result.md").read_text(encoding="utf-8").replace("Self-score: 9.5/10", "Self-score: 8/10")
+            (jd2 / "result.md").write_text(t, encoding="utf-8")
+            (jd2 / "brief.md").write_text("# new brief 2\n", encoding="utf-8")
+            j2 = {"id": jid2, "title": "new fail", "state": "needs-review", "review": True, "notify": False,
+                  "difficulty": "hard", "game": "demo-game", "review_loops": 0, "history": [], "attempts": [],
+                  "queued_at": 5001, "device": "nuc", "key": jid2 + "__a1", "contract": "hermes-done/1"}
+            d2, _ = make_test_d([j2])
+            d2.review({"review": REVIEW_CFG})
+            assert j2["state"] == "queued" and j2.get("gate_fix_mode") == "full", j2
+            bt2 = (jd2 / "brief.md").read_text(encoding="utf-8")
+            assert "Fix every item" in bt2 and "only produce the missing proof" not in bt2.lower(), bt2
+
+            # make_job sets the contract marker at intake; is_legacy_job unit checks
+            mj = D.make_job("j9", "b9", brief("j9", "new coding job", "kind: coding\n"), HQ)
+            assert mj.get("contract") == "hermes-done/1", mj
+            assert D.is_legacy_job(mj, None) is False and D.is_legacy_job({}, None) is True
+            assert D.is_legacy_job({"contract": "hermes-done/1", "queued_at": 10}, 20.0) is True
+            assert D.is_legacy_job({"contract": "hermes-done/1", "queued_at": 30}, 20.0) is False
         finally:
             D.SHARED, D.DROPPED, D.slack, D.notify_thread = saved
 
@@ -484,6 +625,8 @@ TESTS = [
     test_gate_game_design,
     test_gate_blocked_paths,
     test_review_gate_fix_loop_and_park,
+    test_legacy_needs_review_not_relaunched,
+    test_new_job_missing_done_json_proof_only_fix_loop,
     test_build_rule_kinds,
     test_build_counter_third_build_waits,
     test_build_counter_same_game_second_waits,
