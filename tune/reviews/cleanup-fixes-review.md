@@ -46,7 +46,7 @@ Tasks:
   \AcerCMUpdateTask2.1.20072  Ready  next=12/17/2026 02:37:54  daily  ->  "C:\Program Files (x86)\Acer\Amundsen\2.1.20072\AWC.exe" /task
 ```
 
-What changed vs backup: active hours moved from 08-17 to 17-11 and written both as policy (`SetActiveHours=1`) and in UX\Settings; `AUOptions=2` (notify before download) and `NoAutoUpdate=0` added under `...\AU`; 4 of the 5 Acer tasks turned off. `NoAutoRebootWithLoggedOnUsers=1` was already there.
+What changed vs backup: active hours moved from 08-17 to 17-11 and written both as policy (`SetActiveHours=1`) and in UX\Settings; `AUOptions=2` (notify before download) and `NoAutoUpdate=0` added under `...\AU`; 4 of the 5 Acer tasks turned off (`task-AcerWin11Upgrade4am.xml` already had `<Enabled>false</Enabled>` in the backup, the other 4 XML exports carry no Enabled=false). `NoAutoRebootWithLoggedOnUsers=1` was already there.
 
 Does it block a reboot tonight? WU: yes. No WU restart is pending (`WU RebootRequired=False`), downloads need approval (`AUOptions=2`), 21:5x PT is inside the 17:00-11:00 active-hours window, auto-restart is blocked while skyla is logged on (`NoAutoRebootWithLoggedOnUsers=1`, explorer running), wuauserv is stopped, and the 5 Acer update/scan tasks are Disabled.
 
@@ -72,10 +72,10 @@ Acer default / HARD                           hwiki.json present    wiki_path=..
 ```
 Backup (17:04-17:50): NUC default, NUC hermes-slave, Scar default, Acer default were already `provider: hwiki`; NUC HARD, Scar HARD, Acer HARD were `provider: claude-mem`. So the fix = 3 HARD providers switched to hwiki + `hwiki.json` created on all 7 at 18:45 (the two 17:50/17:55 warnings happened because hwiki was already selected while `hwiki.json` did not exist yet).
 
-Log scan for "hwiki ... unavailable":
+Log scan for `hwiki.*unavailable` (warning text: "Memory provider 'hwiki' is selected but reports unavailable - external memory is disabled for this session"):
 ```
-NUC hermes-slave   1 event  17:50:54  (agent.log + errors.log)   [before fix]
-Scar default       1 event  17:55:27  (gateway-stdio.log, agent.log, errors.log)  [before fix]
+NUC hermes-slave   1 event  17:50:54  agent.log + errors.log                  [before fix]
+Scar default       1 event  17:55:27  agent.log, errors.log, gateway-stdio.log [before fix]
 NUC default        0        NUC HARD 0        Acer default 0        Acer HARD 0
 ```
 No warning appears at or after the 18:45 change.
@@ -93,11 +93,15 @@ Risks / open item: the live profiles have not yet produced a post-fix session, s
 ```
 Startup\Hermes_slave_autostart.vbs:
   CreateObject("WScript.Shell").Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\hermes\home\gateway-service\hermes-slave-autostart.ps1", 0, False
-hermes-slave-autostart.ps1 (793 B):
+hermes-slave-autostart.ps1 (793 B, verbatim):
+  # Hermes's slave autostart (user-level): dedicated isolated web server for profile hermes-slave on 100.87.220.115:9121.
+  # Created Dec 16 2026 by Retard. Does not touch the main gateway on 9120.
   $env:HERMES_HOME = 'C:\hermes\home'
   Start-Sleep -Seconds 35
-  if (-not (Get-NetTCPConnection -State Listen -LocalPort 9121 -ErrorAction SilentlyContinue)) {
-    Start-Process 'C:\Users\skyla\AppData\Local\Microsoft\WindowsApps\NousResearchInc.HermesAgent_sznbd6dv1j3v4\hermes.exe' -ArgumentList '-p','hermes-slave','serve','--isolated','--host','100.87.220.115','--port','9121','--skip-build' -WindowStyle Hidden
+  $up = Get-NetTCPConnection -State Listen -LocalPort 9121 -EA SilentlyContinue
+  if (-not $up) {
+    $exe = 'C:\Users\skyla\AppData\Local\Microsoft\WindowsApps\NousResearchInc.HermesAgent_sznbd6dv1j3v4\hermes.exe'
+    Start-Process -FilePath $exe -ArgumentList '-p','hermes-slave','serve','--isolated','--host','100.87.220.115','--port','9121','--skip-build' -WindowStyle Hidden
   }
 Get-CimInstance Win32_Process -Filter 'ProcessId=16552': hermes.exe -p hermes-slave serve --isolated ... (CreationDate 12/16/2026 19:08:21)
 netstat: 100.87.220.115:9121 LISTENING pid 16552
@@ -118,8 +122,8 @@ Suggested change (optional hardening): `tune/proposed-live/02-slave-autostart-ha
 NUC  \HermesOpenKodoUsageRefresh  Ready  rep=PT5M + AtLogon  StartWhenAvailable=True  limit=PT3M
      last=12/16/2026 21:46:41  next=21:51:40  result=0
      action=wscript.exe //B //Nologo "C:\hermes\home\plugins\cost-footer\refresh-openkodo-usage.vbs"  (-> python.exe refresh-openkodo-usage.py)
-     usage-openkodo.json mtime 21:46, 201 B: {"h5":1.57,"d7":8.66,"plan":8.44,"plan_name":"Pro", ...}
-Scar \HermesOpenKodoUsageRefresh  Ready  rep=PT5M  last=21:44:18  result=0 ; \HermesOpenKodoUsageRefresh -> usage-openkodo.json mtime 21:44:19 (HARD copy same)
+     usage-openkodo.json mtime 21:46:41 at check, 201 B (202 B after the 21:56 run): {"h5":1.57,"d7":8.66,"plan":8.44,"plan_name":"Pro", ...}
+Scar \HermesOpenKodoUsageRefresh  Ready  rep=PT5M  last=21:44:18  result=0 ; usage-openkodo.json mtime 21:44:19 (HARD copy same)
 Acer \HermesOpenKodoUsageRefresh  Ready  rep=PT5M  last=21:43:58  result=0 ; usage-openkodo.json mtime 21:43:59 (HARD copy same)
 Backups had usage-openkodo.json on nuc/scar/acer (199/201/202 B at 17:47/17:55/15:33)
 ```
@@ -214,7 +218,7 @@ None of the 20 missing names occurs in the slave `config.yaml` (count 0 each): t
 
 ## Cross-cutting observations (not part of the 8 fixes)
 
-- NUC default gateway has been logging `Reconnecting local (attempt N) ... no adapter yet, next retry in 300s` since ~15:39 (attempt 52 at 21:39) and `Nous auth keepalive requires re-login: No access token found for Nous Portal login` at 21:35. Worth a look; unrelated to the 8 fixes.
+- NUC default gateway keeps logging `Reconnecting local (attempt N) ... no adapter yet, next retry in 300s` (15:39:38 attempt 181, 21:59:48 attempt 56 — the counter resets when the gateway rewraps) and `Nous auth keepalive requires re-login: No access token found for Nous Portal login` at 21:50:34. Worth a look; unrelated to the 8 fixes.
 - HARD profile on NUC is parked (`profiles\HARD\gateway.parked`, 15:25), which explains the Dec 14 HARD curator state and the absence of post-fix HARD log lines.
 - Fix edits left a UTF-8 BOM on the three NUC `config.yaml` files and double-encoded two comment bullets in the four laptop `router.yaml` files; both harmless.
 
