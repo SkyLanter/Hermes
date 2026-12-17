@@ -14,9 +14,35 @@ from test_r3_plan import TEXT, S2, S6, S8, S9, S12, S13, in_order
 class RoundFive(unittest.TestCase):
     def test_x1_runtime_verification(self):
         x1 = S6.split("### 6.2 ")[1].split("### 6.3 ")[0]
-        in_order(x1, "Verify after the 6.3 gateway restart", "ctx >= 640000",
-                 "threshold=256000", "tail_budget=128000", "record the resolved values",
-                 "tell the owner", "Do not change models")
+        values = {k: float(v) for k, v in re.findall(r"^  (\w+): ([0-9.]+)$", x1, re.M)}
+        trigger, tail = re.findall(r"`(min\([^`]+\))`", x1)[:2]
+        for ctx, expected in [(512000, 102400), (640000, 128000), (1000000, 128000)]:
+            scope = dict(values, context_length=ctx, min=min, int=int, __builtins__={})
+            self.assertEqual(eval(trigger, scope), 256000)
+            self.assertEqual(eval(tail, scope), expected)
+        self.assertEqual(values["proactive_prune_tokens"], 0)
+        self.assertIn("ctx >= 640000", x1)
+        self.assertIn("HOLDS acceptance", x1)
+
+    def test_delayed_publication_blocks_rollback(self):
+        check = re.search(r'python -c "(import json,sys; jobs=.*?)"', S9)[1]
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "state"
+            job = dict(state="publish-unknown", device="scar", key="test__a1")
+            worker = re.search(r'-c "(import json,sys; r=json.load\(sys.stdin\).*?)"', S9)[1]
+            in_order(S9, "while ($true)", "\n  Assert-PublicationDrain", "ROLLBACK-DRAINED",
+                     "\nAssert-PublicationDrain", "state-at-rollback.json")
+            for pending in ([], [], ["test__a1"]):
+                remote = subprocess.run([sys.executable, "-c", worker], text=True, capture_output=True,
+                                        input=json.dumps(dict(pending=pending, jobs={}, running=0)))
+                self.assertEqual(remote.returncode == 0, not pending)
+                path.write_text(json.dumps(dict(jobs=dict(test=job))))
+                result = subprocess.run([sys.executable, "-c", check, str(path)], capture_output=True)
+                self.assertEqual(result.returncode, 1, pending)
+                self.assertIn(b"test__a1", result.stdout)
+            job["state"] = "done"
+            path.write_text(json.dumps(dict(jobs=dict(test=job))))
+            subprocess.run([sys.executable, "-c", check, str(path)], check=True)
 
     def test_intake_contract_without_watcher(self):
         stems = json.loads(re.search(r'^c\["smoke_only_allowlist"\] = (.*)$', S6, re.M)[1])
