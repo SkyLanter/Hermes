@@ -666,6 +666,11 @@ def _start_swarm(d, p, c, dm, pdir, pfile):
     if n < min_split:
         p["swarm_skipped"] = f"plan has {n} sub-job(s) < swarm_min_split {min_split}; running parent as one job"
         dm.log(f"SWARM SKIP {p['id']}: {p['swarm_skipped']}")
+        if p.get("swarm_planned"):
+            # The planner stopped after planning: tell the relaunched parent to do the work itself.
+            with open(pdir / "brief.md", "a", encoding="utf-8") as f:
+                f.write("\n\n## Swarm skipped\n\nYour swarm.json has too few sub-jobs to split. Do NOT plan again: do "
+                        "the whole job yourself as one job and finish with result.md + done.json as usual.\n")
         d.jstatus(p)
         return
     now = time.time()
@@ -943,7 +948,11 @@ def tick(d, c, dm=None):
             if not pfile.is_file():
                 continue
             p["swarm_checked"] = True
-            _start_swarm(d, p, c, dm, pdir, pfile)
+            try:
+                _start_swarm(d, p, c, dm, pdir, pfile)
+            except Exception as e:
+                # Never fall through to schedule(): that would run a parent with an unused plan as a single job.
+                _reject(d, p, c, dm, f"swarm fan-out error: {e!r}")
     for p in list(d.jobs.values()):
         if p.get("state") == "swarming":
             _advance(d, p, c, dm)

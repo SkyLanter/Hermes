@@ -53,7 +53,9 @@ Every brief template ends with a `## Swarm by default` section:
 - B7y cross-device outputs: one absolute shared folder per child
   `<SHARED>/<parent_id>/children/<child job id>/out/`; the worker collects declared outputs there from
   any device and a child passes only when all declared outputs exist there; dependents and reassemble
-  get explicit absolute input paths in their briefs. Helpers: `tune/test-dispatcher/swarm_io.py`.
+  get explicit absolute input paths in their briefs. Helpers: `tune/test-dispatcher/swarm_io.py`
+  (the dispatcher copies outputs from, and inputs to, a laptop's own disk; `branch:<name>` outputs travel
+  as `out/_branches/<name>.bundle`).
 - Plan schema `hermes-swarm/1` (parent_id, subjobs[{id,title,difficulty,kind,brief,outputs,depends_on}],
   reassemble{brief,checks}); valid example: `tune/templates/swarm-plan-example.json`.
 - Lint a plan with `python tune/tools/swarm-plan-lint.py swarm.json` (exit 0 pass, 1 with FAIL lines).

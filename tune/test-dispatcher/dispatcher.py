@@ -563,6 +563,34 @@ class RealTransport:
             log(f"DELIVERY-SCP-ERR file {dev.get('ssh')}:{rpath} rc={rc}: {(err or '').strip()[:200]}")
         return rc == 0
 
+    def push_tree(self, dev, local, rdir, man, timeout):
+        """B7y: copy a local folder to rdir on a laptop: upload into a "rdir.push" staging folder, verify it against
+        man (same paths + sizes), then swap it in. A partial upload never replaces the old folder."""
+        host = dev.get("ssh", "")
+        part = str(rdir).rstrip("/") + ".push"
+        name = Path(local).name
+
+        def q(x):
+            return "'" + str(x).replace("/", "\\").replace("'", "''") + "'"
+        prep = (f"$ErrorActionPreference='Stop'; $p={q(part)}; if (Test-Path -LiteralPath $p) {{ Remove-Item "
+                f"-LiteralPath $p -Recurse -Force }}; [void](New-Item -ItemType Directory -Force -Path $p)")
+        swap = (f"$ErrorActionPreference='Stop'; $p={q(part)}; $o={q(rdir)}; if (Test-Path -LiteralPath $o) {{ "
+                f"Move-Item -LiteralPath $o -Destination (Join-Path $p '_old') }}; "
+                f"Move-Item -LiteralPath (Join-Path $p {q(name)}) -Destination $o; "
+                f"Remove-Item -LiteralPath $p -Recurse -Force")
+        base = transfer_timeout(0)
+        rc, _, err = run_transfer(self._cmd(SSH + [host, _ps_command(prep)]), base)
+        if rc == 0:
+            rc, _, err = run_transfer(self._cmd(["scp", "-q", "-r", "-o", "BatchMode=yes", str(local),
+                                                 f"{host}:{part}/"]), timeout)
+        if rc == 0 and self.manifest(dev, f"{part}/{name}", base) != man:
+            rc, err = -1, "uploaded folder does not match the local files"
+        if rc == 0:
+            rc, _, err = run_transfer(self._cmd(SSH + [host, _ps_command(swap)]), base)
+        if rc != 0:
+            log(f"SWARM-PUSH-ERR {host}:{rdir} rc={rc}: {(err or '').strip()[:200]}")
+        return rc == 0
+
 
 def pull_results(name, dev, key, dest, cap_mb=None, c=None, transport=None):
     """Contract 'Delivery': copy build/, upload/, qa/, progress.md, done.json + output.txt, result.md, usage.json,
@@ -2311,7 +2339,9 @@ class D:
         entries = [{"id": x["id"], "provider": (x.get("provider_pin") or {}).get("provider")} for x in running]
         entries.append({"id": j.get("id") or "job"})
         try:
-            res = ps.choose(entries, health=h, now=now)
+            av = j.get("provider_avoid") or {}  # B7z: provider that just failed this sub-job, until a time
+            res = ps.choose(entries, health=h, now=now,
+                            avoid=[av["provider"]] if float(av.get("until") or 0) > now else None)
         except Exception as e:
             log(f"PROVIDER-SPREAD-ERR {j.get('id')}: {e!r}")
             return None, {"hold": True, "reason": f"provider spread error: {e}",
@@ -2325,6 +2355,35 @@ class D:
         pin.update({"schema": "provider-spread/pin/1", "provider": a.get("provider"), "model": a.get("model"),
                     "job_id": j.get("id"), "assigned_at": now})
         return pin, res
+
+    def provider_failover(self, c, j, err):
+        """B7z: a pinned swarm sub-job ended on a provider limit/error -> requeue it without using a retry and make the
+        next launch pick another provider. At most 3 times per job: job output can look like a provider error, and
+        then the normal counted path must take over. Returns True when the job was requeued here."""
+        pin = j.get("provider_pin") or {}
+        if not j.get("swarm_parent") or not pin.get("provider") or int(j.get("provider_failovers", 0)) >= 3:
+            return False
+        try:
+            import provider_spread as ps
+            now = time.time()
+            running = [{"id": x["id"], "provider": x["provider_pin"]["provider"]} for x in self.jobs.values()
+                       if x.get("state") == "running" and x.get("id") != j["id"] and x.get("provider_pin")]
+            fo = ps.failover(pin["provider"], err, subjob=j["id"], running=running, now=now,
+                             health=provider_health(c, now) if c.get("provider_health_enabled", True) else None)
+        except Exception as e:
+            log(f"PROVIDER-FAILOVER-ERR {j['id']}: {e!r}")
+            return False
+        if not str(err).strip() or fo["action"] == "none":
+            return False
+        log(fo["line"])
+        j["provider_failovers"] = int(j.get("provider_failovers", 0)) + 1
+        self.requeue(c, j, f"provider {pin['provider']} {fo['error_class']}", cls=fo["requeue"]["cls"])
+        if fo["action"] == "switch" and j.get("state") == "queued":
+            j["provider_avoid"] = {"provider": pin["provider"], "until": now + float(c.get("limit_retry_s", 600))}
+            j.pop("retry_not_before", None)  # another provider is free: no need to wait for this one
+            j.pop("hold_reason", None)
+            self.jstatus(j)
+        return True
 
     # ---- launch / collect ---------------------------------------------------------------------------------
     def launch(self, c, j, name, route_res=None):
@@ -2398,11 +2457,20 @@ class D:
             try:
                 si = swarm_io_mod()
                 si.ensure_brief_paths(SHARED, self.jobs, j)
+                if not dev.get("local"):
+                    # Every device has its own disk: copy the inputs to the device the router chose.
+                    ok_in, why_in = si.push_inputs(SHARED, self.jobs, j, dev, RealTransport(), _local_manifest,
+                                                   lambda n: transfer_timeout(n, c))
+                    if not ok_in:
+                        log(f"SWARM-INPUT-PUSH-FAIL {j['id']} -> {name}: {why_in} - not started")
+                        self.reports.pop(name, None)
+                        return False
                 if j.get("swarm_role") == "subjob" and not push_swarm_child(name, dev, new_key, si.child_meta(j, SHARED)):
                     self.reports.pop(name, None)
                     return False
             except Exception as e:
-                log(f"SWARM-IO-ERR {j['id']}: {e!r}")
+                log(f"SWARM-IO-ERR {j['id']}: {e!r} - not started")
+                return False  # never start a swarm job without its shared paths / output sidecar
         if not push_brief(name, dev, new_key, SHARED / j["id"] / "brief.md"):
             self.reports.pop(name, None)
             return False
@@ -2612,7 +2680,7 @@ class D:
             except Exception:
                 si = None
             planned = False
-            if si and not j.get("swarm_role") and not j.get("swarm_checked"):
+            if si and c.get("swarm_enabled", True) and not j.get("swarm_role") and not j.get("swarm_checked"):
                 try:
                     planned = si.has_shared_plan(SHARED, j["id"]) or js.get("outcome") == "swarm-planned"
                 except Exception:
@@ -2620,7 +2688,20 @@ class D:
             if si and j.get("swarm_role") == "subjob" and st == "done":
                 # B7y item 2: one absolute shared output folder per child; a child passes only when EVERY declared
                 # output exists there (collected from its device's work dir / delivered job folder).
+                if not dev.get("local"):
+                    pr = si.pull_child_outputs(SHARED, j, dev, RealTransport(), _local_manifest,
+                                               lambda n: transfer_timeout(n, c),
+                                               retries=int(c.get("transfer_retries", TRANSFER_RETRIES)), log=log)
+                    if not pr["ok"]:
+                        why = f"result delivery incomplete: swarm outputs from {name}: {pr['why']}"
+                        log(f"DELIVERY-INCOMPLETE {j['id']} on {name} key={j['key']} ({why}) - requeue class=infra")
+                        j["history"].append({"t": time.time(), "event": "delivery-incomplete", "device": name,
+                                             "key": j["key"], "incomplete": ["swarm outputs"]})
+                        self.requeue(c, j, why, cls="infra")
+                        continue
                 oinfo = si.collect_child_outputs(SHARED, JOBS_LOCAL, j)
+                # An output the worker could not deliver from this attempt never passes on an older attempt's copy.
+                oinfo["missing"] += [o for o in (js.get("swarm_outputs_missing") or []) if o not in oinfo["missing"]]
                 j["swarm_outputs"] = oinfo
                 if oinfo.get("missing"):
                     why = ("declared outputs missing in shared folder " + oinfo["out_dir"] + ": "
@@ -2638,6 +2719,8 @@ class D:
                 j.update({"ended": time.time(), "exit": js.get("exit")})
                 j["outcome"] = "swarm-planned"
                 j["swarm_planned"] = True
+                if j.pop("_counted_this_attempt", False) and int(j.get("counted_attempts", 0)) > 0:
+                    j["counted_attempts"] = int(j["counted_attempts"]) - 1  # planning never uses up an attempt
                 j["swarm_plan_path"] = str(SHARED / j["id"] / "swarm.json")
                 j["history"].append({"t": time.time(), "event": "swarm-planned", "device": name, "key": j["key"],
                                      "plan": j["swarm_plan_path"]})
@@ -2660,6 +2743,10 @@ class D:
             else:
                 self.mark_attempt(j, j["key"], "failed", {"exit": js.get("exit"), "ended": time.time()})
                 why = f"{st} exit={js.get('exit')}" + ("" if out else " (no output)")
+                errf = dest / "err.log"
+                errt = errf.read_text(encoding="utf-8", errors="replace")[-2000:] if errf.is_file() else ""
+                if self.provider_failover(c, j, (errt + "\n" + out[-2000:]).strip()):
+                    continue
                 self.requeue(c, j, why, cls=classify_failure(why, out))
 
     # ---- Opus review gate ---------------------------------------------------------------------------------

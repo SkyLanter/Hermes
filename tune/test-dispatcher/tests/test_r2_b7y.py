@@ -7,9 +7,9 @@ Covers Opus+Astra B7 rejection items 1 and 2:
      valid unused plan NEVER completes as a single job (even with a passing done.json); unsplittable jobs run
      normally; an invalid plan ends needs-retard.
   2. one absolute shared output folder per child (<SHARED>/<parent_id>/children/<child job id>/out/); the worker
-     collects declared outputs there from any device; a child passes only when ALL declared outputs exist there;
-     dependents/reassemble briefs carry explicit absolute input paths; a simulated second-device work dir is
-     collected into the shared folder.
+     collects declared outputs there and the dispatcher copies them from (and inputs to) a laptop's own disk; a child passes only when ALL declared outputs exist there;
+     dependents/reassemble briefs carry explicit absolute input paths; the simulated second device
+     has a separate disk, so nothing reaches the NUC unless the dispatcher copies it.
   3. swarm-planner SKILL.md + plan templates: planning-phase protocol, reassemble writes the parent proof,
      example 2 has a merge sub-job before QA.
 
@@ -19,7 +19,9 @@ Run:  python tune\\test-dispatcher\\tests\\test_r2_b7y.py
 """
 import importlib.util
 import json
+import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -38,6 +40,8 @@ import worker as W  # noqa: E402
 LOGS = []
 D.log = lambda m: LOGS.append(str(m))
 W.log = lambda m: LOGS.append(str(m))
+if os.name != "nt":
+    W.ram_pct = lambda: 40.0  # worker.report() reads RAM through a Windows API
 TMPROOT = Path(tempfile.mkdtemp(prefix="b7ytest-"))
 GLOBALS = ("SHARED", "QUEUE", "DROPPED", "PAUSED", "JOBS_LOCAL", "BASE", "CFGF", "STATEF", "LOG")
 WGLOBALS = ("SHARED", "JOBS", "BASE", "INBOX", "STATE", "CFG", "LOG")
@@ -116,6 +120,71 @@ class Env:
     def close(self):
         for k, v in self._orig.items():
             setattr(D, k, v)
+
+
+class ScarDisk:
+    """A second device with its OWN disk. Same 5 methods as dispatcher.RealTransport, but every remote path is mapped
+    to a separate local folder, so a file is on the 'NUC' only if the dispatcher really copied it."""
+
+    def __init__(self, root):
+        self.shared, self.jobs, self.inbox = root / "shared", root / "jobs-local", root / "inbox"
+        for p in (self.shared, self.jobs, self.inbox):
+            p.mkdir(parents=True)
+        self.broken = False
+
+    def path(self, rpath):
+        r = str(rpath).replace("\\", "/")
+        for pre, base in (("C:/AI/shared/jobs-tune/jobs-local", self.jobs), (str(D.SHARED).replace("\\", "/"), self.shared)):
+            if r.startswith(pre):
+                return base / r[len(pre):].lstrip("/")
+        raise AssertionError("unexpected remote path " + r)
+
+    def manifest(self, dev, rdir, timeout):
+        return D._local_manifest(self.path(rdir))
+
+    def size(self, dev, rpath, timeout):
+        p = self.path(rpath)
+        return p.stat().st_size if p.is_file() else None
+
+    def copy_tree(self, dev, rdir, staging, timeout):
+        shutil.copytree(self.path(rdir), staging)
+        if self.broken:  # interrupted copy: one file is lost
+            next(p for p in Path(staging).rglob("*") if p.is_file()).unlink()
+        return True
+
+    def copy_file(self, dev, rpath, dst, timeout):
+        shutil.copyfile(self.path(rpath), dst)
+        return True
+
+    def push_tree(self, dev, local, rdir, man, timeout):
+        if self.broken:
+            return False
+        dst = self.path(rdir)
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(local, dst)
+        return D._local_manifest(dst) == man
+
+    def run_child(self, key, outputs):
+        """What the Scar's worker does: job folder from the inbox, the job writes into work/, exit hook collects."""
+        d = self.jobs / key
+        (d / "work").mkdir(parents=True)
+        shutil.move(str(self.inbox / (key + ".swarm.json")), str(d / "swarm_child.json"))
+        meta = json.loads((d / "swarm_child.json").read_text(encoding="utf-8"))
+        meta["out_dir"] = str(self.path(meta["out_dir"]))  # same absolute path in production; own disk here
+        W.save_json(d / "swarm_child.json", meta)
+        for rel, text in outputs.items():
+            (d / "work" / rel).parent.mkdir(parents=True, exist_ok=True)
+            (d / "work" / rel).write_text(text, encoding="utf-8")
+        write_done(meta["child_id"], root=d)
+        s = {"state": "done", "exit": 0, "last_activity": time.time()}
+        old = W.JOBS, W.SHARED
+        W.JOBS, W.SHARED = self.jobs, self.shared
+        try:
+            W.finish_swarm_io(key, s)
+        finally:
+            W.JOBS, W.SHARED = old
+        return s
 
 
 class WEnv:
@@ -272,19 +341,27 @@ def test_worker_collects_declared_outputs_any_device():
         (d / "work" / "notes" / "deep").mkdir(parents=True)
         (d / "work" / "notes" / "index.md").write_text("# notes\n", encoding="utf-8")
         (d / "work" / "notes" / "deep" / "extra.md").write_text("x\n", encoding="utf-8")
+        repo = d / "work" / "repo"
+        for cmd in (["init", "-q", str(repo)], ["-C", str(repo), "checkout", "-q", "-b", "feat-a"],
+                    ["-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q",
+                     "--allow-empty", "-m", "x"]):
+            subprocess.run(["git"] + cmd, check=True, capture_output=True)
         out_dir = W.SHARED / pid / "children" / cid / "out"
         meta = {"schema": SIO.META_SCHEMA, "parent_id": pid, "child_id": cid, "subjob": "a",
                 "outputs": ["src/part.py", "notes/", "branch:feat-a"],
                 "out_dir": str(out_dir)}
         W.save_json(d / "swarm_child.json", meta)
         rec = W.collect_swarm_outputs(d)
-        assert rec and rec["missing"] == [] and sorted(rec["copied"]) == ["notes/", "src/part.py"], rec
+        assert rec and rec["missing"] == [] and sorted(rec["copied"]) == ["branch:feat-a", "notes/", "src/part.py"], rec
+        assert (out_dir / "_branches" / "feat-a.bundle").is_file(), "a declared branch is delivered as a bundle"
+        gone = W.collect_swarm_outputs(d, dict(meta, outputs=["branch:no-such-branch"]))
+        assert gone["missing"] == ["branch:no-such-branch"], gone
         assert (out_dir / "src" / "part.py").read_text(encoding="utf-8") == "print('a')\n"
         assert (out_dir / "notes" / "deep" / "extra.md").is_file()
         assert (d / "outputs_collected.json").is_file()
-        # idempotent: a second run copies nothing and still finds everything
+        # idempotent: a second run copies nothing (bundles are rebuilt) and still finds everything
         rec2 = W.collect_swarm_outputs(d)
-        assert rec2["copied"] == [] and sorted(rec2["found"]) == ["notes/", "src/part.py"], rec2
+        assert rec2["copied"] == ["branch:feat-a"] and sorted(rec2["found"]) == ["branch:feat-a", "notes/", "src/part.py"], rec2
         # a child that wrote straight into the absolute shared folder is accepted too
         d2 = W.JOBS / (cid + "__a2")
         d2.mkdir(parents=True)
@@ -459,85 +536,309 @@ def test_child_passes_only_when_all_declared_outputs_in_shared_folder():
         env.close()
 
 
-def test_second_device_outputs_collected_into_one_shared_folder():
-    """A child runs on the Scar (simulated: its own isolated work dir, remote reports, stubbed transfer): the
-    outputs it wrote on that device are collected into the absolute shared folder and the child then passes."""
-    env = Env("d_remote_outputs", devices=DEV2,
-              difficulty_map={"hard": ["nuc", "scar"], "easy": ["nuc", "scar"]},
-              overflow_order={"hard": ["nuc", "scar"], "easy": ["nuc", "scar"]})
-    orig_pull = D.pull_results
+def remote_env(name):
+    """Env whose jobs can be launched for real on a simulated Scar with its own disk."""
+    env = Env(name, devices=DEV2)
+    scar = ScarDisk(env.tmp / "scar-disk")
+    saved = {k: getattr(D, k) for k in ("RealTransport", "push_swarm_child", "push_brief")}
+
+    def push_child(name, dev, key, meta):
+        (scar.inbox / (key + ".swarm.json")).write_text(json.dumps(meta), encoding="utf-8")
+        return True
+
+    def push_brief(name, dev, key, src):
+        shutil.copyfile(src, scar.inbox / (key + ".md"))
+        return True
+
+    D.RealTransport = lambda: scar
+    D.push_swarm_child = push_child
+    D.push_brief = push_brief
+
+    def close():
+        for k, v in saved.items():
+            setattr(D, k, v)
+        env.close()
+    return env, scar, close
+
+
+def scar_round(env, scar, jid, outputs):
+    """Launch jid on the Scar (real launch), let its worker finish, collect on the NUC."""
+    j = env.d.jobs[jid]
+    env.d.reports["scar"] = report()
+    assert D.D.launch(env.d, env.c, j, "scar"), j.get("hold_reason")
+    s = scar.run_child(j["key"], outputs)
+    env.d.reports["scar"] = report(jobs={j["key"]: s})
+    env.d.collect(env.c)
+    return j
+
+
+def test_second_device_outputs_and_inputs_cross_separate_disks():
+    """Child a runs on the Scar, whose disk is separate: its outputs reach the NUC only through the dispatcher. The
+    dependent child b, also on the Scar, gets a's output at the absolute path in its brief."""
+    env, scar, close = remote_env("d_remote_outputs")
     try:
         pid = "20261217-140000-remote"
         p = add_parent(env, pid, plan(pid, [sub("a", ["src/a.py"], difficulty="hard"),
-                                            sub("b", ["src/b.py"], difficulty="hard")]))
+                                            sub("b", ["src/b.py"], difficulty="hard", depends_on=["a"])]))
         S.tick(env.d, env.c, D)
         assert p["state"] == "swarming", p.get("reason")
-        ka = pid + "__s1"
-        env.d.schedule(env.c)
-        assert (ka, "nuc") in env.launched and (pid + "__s2", "nuc") in env.launched, env.launched
-        # --- move child a onto the Scar: its work dir is a separate isolated folder on "another device"
-        remote_jobs = TMPROOT / "d_remote_outputs" / "scar-device-jobs"
-        rkey = ka + "__a1"
-        rdir = remote_jobs / rkey
-        (rdir / "work" / "src").mkdir(parents=True)
-        (rdir / "work" / "src" / "a.py").write_text("print('from scar')\n", encoding="utf-8")
-        out_a = D.SHARED / pid / "children" / ka / "out"
-        meta = {"schema": SIO.META_SCHEMA, "parent_id": pid, "child_id": ka, "subjob": "a",
-                "outputs": ["src/a.py"], "out_dir": str(out_a)}
-        W.save_json(rdir / "swarm_child.json", meta)
-        wsave = {k: getattr(W, k) for k in WGLOBALS}
-        try:
-            # the Scar worker's exit hook: collect from ITS job folder into the shared folder
-            W.JOBS = remote_jobs
-            W.SHARED = D.SHARED
-            rec = W.collect_swarm_outputs(rdir)
-        finally:
-            for k, v in wsave.items():
-                setattr(W, k, v)
-        assert rec["missing"] == [] and rec["copied"] == ["src/a.py"], rec
-        assert (out_a / "src" / "a.py").read_text(encoding="utf-8") == "print('from scar')\n"
-        # --- Scar delivers only the job proof files (output.txt, done.json ...) - NOT work/ outputs; pull_results
-        # is stubbed to simulate scp from the remote jobs-local folder.
-        write_done(ka, root=rdir)
-        (rdir / "outputs_collected.json").write_text(json.dumps(rec), encoding="utf-8")
-
-        def fake_pull(name, dev, key, dest, cap_mb=None, c=None, transport=None):
-            dest = Path(dest)
-            dest.mkdir(parents=True, exist_ok=True)
-            src = remote_jobs / key
-            n = 0
-            for f in D.DELIVER_FILES:
-                if (src / f).is_file():
-                    shutil.copyfile(src / f, dest / f)
-                    n += 1
-            return {"ok": True, "files": n, "bytes": 0, "retries": 0, "incomplete": [], "skipped": [], "dirs": []}
-
-        D.pull_results = fake_pull
-        ja = env.d.jobs[ka]
-        ja.update({"state": "running", "device": "scar", "key": rkey,
-                   "started": time.time()})
-        env.d.reports["scar"] = report(jobs={rkey: {"state": "done", "exit": 0, "outcome": None,
-                                                     "last_activity": time.time()}})
-        env.d.reports["nuc"] = report(jobs={})
-        env.d.collect(env.c)
-        assert ja["state"] == "needs-review", (ja["state"], ja.get("reason"))
-        assert logs_have("SWARM-OUTPUTS-OK " + ka)
-        assert (D.SHARED / ka / "outputs_collected.json").is_file(), "child proof record delivered too"
+        ka, kb = pid + "__s1", pid + "__s2"
+        out_a, out_b = SIO.child_out_dir(D.SHARED, pid, ka), SIO.child_out_dir(D.SHARED, pid, kb)
+        ja = scar_round(env, scar, ka, {"src/a.py": "from scar\n", "junk.txt": "undeclared"})
+        assert ja["state"] == "needs-review", (ja["state"], ja["history"][-2:])
+        assert (out_a / "src" / "a.py").read_text(encoding="utf-8") == "from scar\n"
+        assert not (out_a.parent / "out.part").exists(), "staging folder is removed"
         env.d.review(env.c)
-        assert ja["state"] == "ready-for-qa", (ja["state"], ja.get("reason"))
-        # a child that lost its shared output on the way (not in out dir and not in delivered job folder) fails
-        jb = env.d.jobs[pid + "__s2"]
-        jb.update({"state": "running", "device": "nuc", "key": pid + "__s2__a1", "started": time.time()})
-        lb = D.JOBS_LOCAL / jb["key"]
-        lb.mkdir(parents=True, exist_ok=True)
-        write_done(jb["id"], root=lb)
-        env.d.reports["nuc"] = report(jobs={jb["key"]: {"state": "done", "exit": 0, "last_activity": time.time()}})
+        assert ja["state"] == "ready-for-qa", ja.get("reason")
+        # b: a's folder on the Scar is wiped first, so only push_inputs can put the input there
+        shutil.rmtree(scar.path(out_a))
+        S.tick(env.d, env.c, D)
+        assert env.d.jobs[kb]["state"] == "queued"
+        jb = env.d.jobs[kb]
+        assert D.D.launch(env.d, env.c, jb, "scar")
+        assert scar.path(out_a / "src" / "a.py").read_text(encoding="utf-8") == "from scar\n"
+        assert str(out_a / "src" / "a.py") in (scar.inbox / (jb["key"] + ".md")).read_text(encoding="utf-8")
+        # b finishes without its declared output -> not passed
+        env.d.reports["scar"] = report(jobs={jb["key"]: scar.run_child(jb["key"], {"other.txt": "x"})})
         env.d.collect(env.c)
-        assert jb["state"] == "queued" and any(h.get("event") == "swarm-outputs-missing" for h in jb["history"]), \
-            jb["history"][-3:]
+        assert jb["state"] == "queued" and any(h.get("event") == "swarm-outputs-missing" for h in jb["history"])
+        # next attempt delivers it; reassemble on the NUC finds both files
+        jb = scar_round(env, scar, kb, {"src/b.py": "b\n"})
+        assert jb["state"] == "needs-review" and (out_b / "src" / "b.py").is_file(), jb["history"][-2:]
     finally:
-        D.pull_results = orig_pull
+        close()
+
+
+def test_second_device_later_attempt_replaces_older_output_and_broken_copy_is_infra():
+    env, scar, close = remote_env("d_remote_retry")
+    try:
+        pid = "20261217-141000-retry"
+        add_parent(env, pid, plan(pid, [sub("a", ["src/a.py"]), sub("b", ["src/b.py"])]))
+        S.tick(env.d, env.c, D)
+        ka = pid + "__s1"
+        out_a = SIO.child_out_dir(D.SHARED, pid, ka)
+        (out_a / "src").mkdir(parents=True)
+        (out_a / "src" / "a.py").write_text("attempt on the nuc\n", encoding="utf-8")
+        # inputs/own files cannot be copied to the Scar -> the job is not started there
+        scar.broken = True
+        assert not D.D.launch(env.d, env.c, env.d.jobs[ka], "scar") and env.d.jobs[ka]["state"] == "queued"
+        assert logs_have("SWARM-INPUT-PUSH-FAIL " + ka)
+        scar.broken = False
+        env.d.reports["scar"] = report()
+        ja = env.d.jobs[ka]
+        assert D.D.launch(env.d, env.c, ja, "scar")
+        st = scar.run_child(ja["key"], {"src/a.py": "newer, from scar\n"})
+        env.d.reports["scar"] = report(jobs={ja["key"]: st})
+        scar.broken = True
+        env.d.collect(env.c)
+        assert ja["state"] == "queued" and ja["retry_class"] == "infra" and "scar" in ja["avoid"], ja["history"][-1]
+        assert (out_a / "src" / "a.py").read_text(encoding="utf-8") == "attempt on the nuc\n", "partial copy not used"
+        scar.broken = False
+        ja = scar_round(env, scar, ka, {"src/a.py": "newest\n"})
+        assert ja["state"] == "needs-review", ja["history"][-2:]
+        assert (out_a / "src" / "a.py").read_text(encoding="utf-8") == "newest\n", "stale output must be replaced"
+    finally:
+        close()
+
+
+def test_push_tree_stages_verifies_then_swaps():
+    calls = []
+    src = TMPROOT / "push" / "out"
+    src.mkdir(parents=True)
+    (src / "a.txt").write_text("a", encoding="utf-8")
+    saved = D.run_transfer, D._remote_manifest
+    try:
+        D.run_transfer = lambda cmd, timeout: (calls.append(cmd), (0, "", ""))[1]
+        D._remote_manifest = lambda dev, rdir, timeout: (calls.append(rdir), {"a.txt": 1})[1]
+        ok = D.RealTransport().push_tree({"ssh": "scar"}, src, "C:/AI/shared/jobs-tune/p/children/c/out", {"a.txt": 1}, 9)
+        assert ok and len(calls) == 4, calls
+        assert calls[1][0] == "scp" and calls[1][-1] == "scar:C:/AI/shared/jobs-tune/p/children/c/out.push/", calls[1]
+        assert calls[2] == "C:/AI/shared/jobs-tune/p/children/c/out.push/out"
+        calls.clear()
+        assert not D.RealTransport().push_tree({"ssh": "scar"}, src, "C:/x/out", {"a.txt": 2}, 9)
+        assert len(calls) == 3, "a bad upload is never swapped in"
+    finally:
+        D.run_transfer, D._remote_manifest = saved
+
+
+def test_later_attempt_on_same_device_replaces_older_output():
+    we = WEnv("w_stale")
+    try:
+        pid, cid = "20261217-150100-p", "20261217-150100-p__s1"
+        out = W.SHARED / pid / "children" / cid / "out"
+        out.mkdir(parents=True)
+        d = W.JOBS / (cid + "__a2")
+        (d / "work").mkdir(parents=True)
+        for f in ("a.txt", "b.txt"):
+            (out / f).write_text("attempt 1", encoding="utf-8")
+            os.utime(out / f, (1000, 1000))
+            (d / "work" / f).write_text("attempt 2", encoding="utf-8")
+        W.save_json(d / "swarm_child.json", {"out_dir": str(out), "outputs": ["a.txt", "b.txt"], "child_id": cid})
+        os.utime(d / "swarm_child.json", (2000, 2000))
+        # b.txt: the child wrote the final version straight into the shared folder after its work copy
+        (out / "b.txt").write_text("final", encoding="utf-8")
+        os.utime(d / "work" / "b.txt", (3000, 3000))
+        rec = W.collect_swarm_outputs(d)
+        assert rec["missing"] == [] and rec["copied"] == ["a.txt"], rec
+        assert (out / "a.txt").read_text(encoding="utf-8") == "attempt 2"
+        assert (out / "b.txt").read_text(encoding="utf-8") == "final"
+    finally:
+        we.close()
+
+
+def test_worker_reported_missing_output_never_passes_on_older_copy():
+    env = Env("d_worker_missing")
+    try:
+        pid = "20261217-150200-p"
+        add_parent(env, pid, plan(pid, [sub("a", ["a.py"]), sub("b", ["b.py"])]))
+        S.tick(env.d, env.c, D)
+        ka = pid + "__s1"
+        od = SIO.child_out_dir(D.SHARED, pid, ka)
+        od.mkdir(parents=True)
+        (od / "a.py").write_text("old attempt", encoding="utf-8")
+        ja = env.d.jobs[ka]
+        ja.update({"state": "running", "device": "nuc", "key": ka + "__a1", "started": time.time()})
+        write_done(ka, root=D.JOBS_LOCAL / ja["key"])
+        env.d.reports["nuc"] = report(jobs={ja["key"]: {"state": "done", "exit": 0, "swarm_outputs_missing": ["a.py"]}})
+        env.d.collect(env.c)
+        assert ja["state"] == "queued" and ja["history"][-1]["class"] == "quality", ja["history"][-1]
+    finally:
         env.close()
+
+
+def test_plan_brief_files_are_inlined_before_handoff():
+    we = WEnv("w_inline")
+    try:
+        pid = "20261217-150300-p"
+        d = W.JOBS / (pid + "__a1")
+        (d / "subjobs").mkdir(parents=True)
+        (d / "subjobs" / "a.md").write_text("Do part a.", encoding="utf-8")
+        pl = plan(pid, [sub("a", ["a.py"], brief={"file": "subjobs/a.md"}), sub("b", ["b.py"])])
+        (d / "swarm.json").write_text(json.dumps(pl), encoding="utf-8")
+        W.publish_swarm_plan(d.name, d)
+        got = json.loads((W.SHARED / pid / "swarm.json").read_text(encoding="utf-8"))
+        assert got["subjobs"][0]["brief"] == {"text": "Do part a."}
+        # collect() delivers the job folder's copy on top, so that one must carry the text too
+        assert json.loads((d / "swarm.json").read_text(encoding="utf-8")) == got
+        ok, errors, _ = S.validate_plan(got, pid, make_cfg(), job_dir=W.SHARED / pid, dm=D)
+        assert ok, errors
+        # a sub-job never plans a swarm of its own
+        k = W.JOBS / (pid + "__s1__a1")
+        k.mkdir()
+        (k / "swarm.json").write_text(json.dumps(pl), encoding="utf-8")
+        assert W.publish_swarm_plan(k.name, k) is None and not (W.SHARED / (pid + "__s1")).exists()
+    finally:
+        we.close()
+
+
+def test_ordinary_job_prompt_has_planning_phase():
+    d = Path("jobs") / "20261217-x__a1"
+    txt = W._swarm_plan_line(d, "title: x\n\nDo it.", {})
+    assert "parent_id 20261217-x)" in txt and "swarm-planned" in txt and "whole job as one job" in txt, txt
+    assert txt in W.build_job_prompt(d, "title: x\n\nDo it.", {}), "part of every ordinary prompt"
+    for name in ("p__s1__a1", "p__f2__s3__a2", "p__reassemble__a1"):
+        assert W._swarm_plan_line(Path("jobs") / name, "x", {}) == "", name
+    for head in ("Gate fix loop 1 (x)", "Review loop 1", "Swarm skipped"):
+        assert W._swarm_plan_line(d, "x\n\n## " + head, {}) == "", head
+    assert W._swarm_plan_line(d, "x", {"swarm_enabled": False}) == ""
+
+
+def test_too_small_plan_costs_no_attempt_and_runs_as_one_job():
+    env = Env("d_small_plan")
+    try:
+        pid = "20261217-150400-small"
+        p = add_parent(env, pid)
+        env.d.schedule(env.c)
+        assert p["counted_attempts"] == 1
+        p["_counted_this_attempt"] = True  # set by the real launch()
+        local = D.JOBS_LOCAL / p["key"]
+        local.mkdir(parents=True)
+        (local / "swarm.json").write_text(json.dumps(plan(pid, [sub("a", ["a.py"])])), encoding="utf-8")
+        env.d.reports["nuc"] = report(jobs={p["key"]: {"state": "done", "exit": 0, "outcome": "swarm-planned"}})
+        env.d.collect(env.c)
+        assert p["counted_attempts"] == 0, "planning must not use up an attempt"
+        env.d.review(env.c)
+        env.d.swarm_tick(env.c)
+        assert p["state"] == "queued" and p.get("swarm_skipped"), p.get("reason")
+        assert "## Swarm skipped" in (D.SHARED / pid / "brief.md").read_text(encoding="utf-8")
+        env.d.schedule(env.c)
+        assert p["state"] == "running"
+        pass_gate(env.d, env.c, pid)
+    finally:
+        env.close()
+
+
+def test_fanout_crash_never_runs_planned_parent_as_single_job():
+    env = Env("d_crash")
+    saved = S.validate_plan
+    try:
+        pid = "20261217-150500-crash"
+        p = add_parent(env, pid, plan(pid, [sub("a", ["a.py"]), sub("b", ["b.py"])]))
+
+        def boom(*a, **k):
+            raise RuntimeError("boom")
+        S.validate_plan = boom
+        env.d.swarm_tick(env.c)
+        assert p["state"] == "needs-retard" and "boom" in p["reason"], (p["state"], p.get("reason"))
+        assert env.d.schedule(env.c) == [] and env.launched == []
+    finally:
+        S.validate_plan = saved
+        env.close()
+
+
+def test_provider_limit_mid_run_switches_provider_without_using_a_retry():
+    """Real collect() -> failover -> real launch(): the next attempt is pinned to a different provider."""
+    env = Env("d_failover", provider_pin_enabled=True)
+    try:
+        pid = "20261217-150700-failover"
+        p = add_parent(env, pid, plan(pid, [sub("a", ["a.py"]), sub("b", ["b.py"])]))
+        env.d.swarm_tick(env.c)
+        j = env.d.jobs[pid + "__s1"]
+
+        def fail_once(err):
+            env.d.reports["nuc"] = report()
+            assert D.D.launch(env.d, env.c, j, "nuc"), j.get("hold_reason")
+            prov = j["provider_pin"]["provider"]
+            local = D.JOBS_LOCAL / j["key"]
+            local.mkdir(parents=True)
+            (local / "err.log").write_text(err, encoding="utf-8")
+            env.d.reports["nuc"] = report(jobs={j["key"]: {"state": "failed", "exit": 1}})
+            env.d.collect(env.c)
+            return prov
+
+        used = [fail_once("HTTP 429 rate limit exceeded") for _ in range(3)]
+        assert used[0] != used[1] and used[1] != used[2], used
+        assert j["state"] == "queued" and not j.get("retries") and j["counted_attempts"] == 0, j["history"][-1]
+        assert "retry_not_before" not in j and p["state"] == "swarming"
+        # the 4th provider error falls back to the normal counted path, so this can never loop for ever
+        fail_once("HTTP 502 Bad Gateway")
+        assert j["retries"] == 1 and j["counted_attempts"] == 1, j["history"][-1]
+    finally:
+        env.close()
+
+
+def test_swarm_children_go_through_the_router():
+    """The Scar busy-app rule (Unreal/Blender running -> no jobs) lives in route(). Children are placed only by
+    schedule() -> route(): when route() refuses the Scar they wait, even with a "scar" hint in the plan."""
+    env = Env("d_router", devices=DEV2)
+    saved = D.route
+    try:
+        pid = "20261217-150600-router"
+        add_parent(env, pid, plan(pid, [sub("a", ["a.py"], difficulty="hard", device="scar"), sub("b", ["b.py"])]))
+        asked = []
+
+        def busy_scar(c, j, states, now, health=None):
+            asked.append(j["id"])
+            return {"device": None, "reason": "scar busy: UnrealEditor running", "hold_class": "peak", "line": "ROUTE hold"}
+        D.route = busy_scar
+        env.d.swarm_tick(env.c)
+        assert env.d.schedule(env.c) == [] and env.launched == []
+        assert asked == [pid + "__s1", pid + "__s2"], asked
+        assert "scar busy" in env.d.jobs[pid + "__s1"]["hold_reason"]
+    finally:
+        D.route = saved
+        env.close()
+    assert ".launch(" not in (DISP_DIR / "swarm.py").read_text(encoding="utf-8"), "swarm.py never launches a job itself"
 
 
 def test_launch_adds_shared_paths_to_briefs_and_child_sidecar():

@@ -5,7 +5,7 @@ Status: PROPOSED (test copy only). Nothing merged or deployed to the live router
 ## Single source
 
 - Source of truth (since REWORK1 B7 merge + B7d pin block): `C:\AI\shared\hermes-tuning\repo-B7\tune\test-dispatcher\worker.py`
-  (branch `tune-B7`, commit `ae99cf5`), sha256 `7e812ad22e9a196a6077ed0822fa871801b182d121ee725e88e0f5c0a18d4456`.
+  (branch `tune-B7`, after commit `2eed1af`, final B7y fixes), sha256 `7fbe811fc913f4c53e03d83366a56244d072243a37d0dc5bb686479959ca0603`.
   It carries the B4/B4b/B5 hooks, C3 `resolve_job_profile`, C5 allowlist, B2 tools path and the [B7d]
   `PROVIDER_PINS` / `validate_provider_pin` / `read_provider_pin` block.
 - In `repo` (branch `tune`) it exists ONLY as `tune\proposed-live\worker-reconciled.py`. Since [B7d2]
@@ -77,3 +77,8 @@ collection to `worker.py`; `worker-reconciled.py` was rebuilt as the 5-line [B7d
 repo-B7 tune-B7 `ae99cf5`, body sha256
 `7e812ad22e9a196a6077ed0822fa871801b182d121ee725e88e0f5c0a18d4456`) + that exact `worker.py` body
 (`tail -n +6` sha256 equals it); commit `da6d88b`.
+
+[R2-B7y final] sync: `worker.py` after commit `2eed1af` (planning-phase prompt line, plan brief files inlined,
+later attempts replace older outputs, `branch:` outputs as git bundles). `worker-reconciled.py` = 5-line header +
+that exact body, sha256 `7fbe811fc913f4c53e03d83366a56244d072243a37d0dc5bb686479959ca0603`.
+The dispatcher also needs `swarm_io.py` next to `dispatcher.py` and `swarm.py` on the NUC.

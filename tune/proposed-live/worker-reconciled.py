@@ -1,7 +1,7 @@
-# [B7d2] Synced from repo-B7 tune/test-dispatcher/worker.py on branch tune-B7 at commit ae99cf5 (2026-12-17).
+# [B7d2] Synced from repo-B7 tune/test-dispatcher/worker.py on branch tune-B7 after commit 2eed1af, final B7y fixes (2026-12-17).
 # This copy replaces the stale R1-B worker-reconciled.py in repo tune/proposed-live.
 # Body (all lines after this 5-line header) is byte-identical to that repo-B7 file, sha256:
-# 7e812ad22e9a196a6077ed0822fa871801b182d121ee725e88e0f5c0a18d4456
+# 7fbe811fc913f4c53e03d83366a56244d072243a37d0dc5bb686479959ca0603
 # (including the [B7d] PROVIDER_PINS block and the [B7y] swarm planner handoff / shared child output collection). Source of truth is repo-B7 tune-B7.
 # [R1-B] RECONCILED worker: ONE worker.py with B4/B4b/B5 hooks + C3 resolve_job_profile + C5 profile allowlist + B2 configurable tool paths.
 # Single source: repo-B tune/test-dispatcher/worker.py; copied to repo tune/proposed-live/worker-reconciled.py only (never a second edit).
@@ -107,9 +107,37 @@ def swarm_parent_id(key: str) -> str:
     return re.sub(r"__a\d+$", "", key or "")
 
 
+def is_swarm_member(key: str) -> bool:
+    """[B7y] True for a swarm sub-job or reassemble attempt key (these never plan a swarm of their own)."""
+    return bool(re.search(r"__(?:s\d+|reassemble)$", swarm_parent_id(key)))
+
+
+def _swarm_inline_briefs(src: Path, d: Path) -> None:
+    """[B7y] Only swarm.json itself reaches the dispatcher, so replace {"file": "x.md"} briefs by their text. A file
+    that cannot be found is left as it is: the dispatcher then rejects the plan with a clear reason."""
+    try:
+        plan = json.loads(src.read_text(encoding="utf-8-sig"))
+        entries = [e for e in list(plan.get("subjobs") or []) + [plan.get("reassemble")] if isinstance(e, dict)]
+    except Exception:
+        return
+    changed = False
+    for e in entries:
+        b = e.get("brief")
+        rel = _swarm_rel(b.get("file") or b.get("path")) if isinstance(b, dict) else None
+        for base in ((src.parent, d, d / "work") if rel else ()):
+            if (base / rel).is_file():
+                e["brief"] = {"text": (base / rel).read_text(encoding="utf-8", errors="replace")}
+                changed = True
+                break
+    if changed:
+        save_json(src, plan)
+
+
 def publish_swarm_plan(key: str, d: Path):
     """[B7y] A planner parent wrote swarm.json in its job folder (or work/): copy it to <SHARED>/<parent id>/swarm.json
     so the dispatcher validates and fans out. Returns {'src','dst'} or None."""
+    if is_swarm_member(key):
+        return None
     src = None
     for cand in (d / "swarm.json", d / "work" / "swarm.json"):
         if cand.is_file():
@@ -117,6 +145,7 @@ def publish_swarm_plan(key: str, d: Path):
             break
     if src is None:
         return None
+    _swarm_inline_briefs(src, d)
     dst_dir = SHARED / swarm_parent_id(key)
     dst_dir.mkdir(parents=True, exist_ok=True)
     dst = dst_dir / "swarm.json"
@@ -153,50 +182,103 @@ def _swarm_rel(o):
     return "/".join(parts)
 
 
+def _swarm_branch(o):
+    """[B7y] 'branch:<name>' (or legacy 'git:<name>') -> '<name>', else None."""
+    m = re.match(r"^\s*(?:branch|git):(.*)$", o, re.I) if isinstance(o, str) else None
+    return m.group(1).strip() if m else None
+
+
+def _swarm_bundle(d: Path, branch: str, target: Path) -> bool:
+    """[B7y] Bundle a declared git branch from a repo in the job's work folder (work/ or work/<repo>) into target."""
+    work = d / "work"
+    for repo in [work] + (sorted(work.iterdir()) if work.is_dir() else []):
+        if not (repo / ".git").exists():
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + ".tmp")
+        r = subprocess.run(["git", "-C", str(repo), "bundle", "create", str(tmp), "refs/heads/" + branch],
+                           capture_output=True, stdin=subprocess.DEVNULL, timeout=300,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if r.returncode == 0 and tmp.is_file():
+            os.replace(tmp, target)
+            return True
+        if tmp.exists():
+            tmp.unlink()
+    return False
+
+
+def _swarm_copy(src: Path, target: Path, since: float) -> int:
+    """[B7y] Copy src (file or folder) to target file by file; returns the number of files copied. This attempt's work
+    copy replaces an earlier attempt's output. A target the child wrote itself during this attempt (after since) and
+    that is newer than its work copy is kept."""
+    if src.is_file():
+        pairs = [(src, target)]
+    else:
+        pairs = []
+        for root, dirs, files in os.walk(src):
+            dirs[:] = [x for x in dirs if x not in ("node_modules", ".git")]
+            pairs += [(Path(root) / f, target / os.path.relpath(Path(root) / f, src)) for f in files]
+    n = 0
+    for a, b in pairs:
+        if b.is_file():
+            x, y = a.stat(), b.stat()
+            if x.st_size == y.st_size and a.read_bytes() == b.read_bytes():
+                continue
+            if y.st_mtime > since and y.st_mtime > x.st_mtime:
+                continue
+        b.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(a, b)
+        n += 1
+    return n
+
+
 def collect_swarm_outputs(d: Path, meta=None):
     """[B7y] Collect a finished swarm child's declared outputs from its job folder (work/ or root) into the absolute
-    shared output folder from swarm_child.json (<SHARED>/<parent>/children/<child job id>/out/). Works on any device.
-    Writes outputs_collected.json in the job folder; returns the record or None."""
+    output folder from swarm_child.json (<SHARED>/<parent>/children/<child job id>/out/). On a laptop that folder is on
+    the laptop's own disk; the dispatcher then copies it to its machine (swarm_io.pull_child_outputs). A
+    "branch:<name>" output is delivered as _branches/<name>.bundle. Writes outputs_collected.json in the job folder;
+    returns the record or None."""
     meta = meta if isinstance(meta, dict) else load_json(d / SWARM_CHILD_META, None)
     if not isinstance(meta, dict):
         return None
     out_dir = str(meta.get("out_dir") or "").strip()
-    outs = [o.strip() for o in (meta.get("outputs") or [])
-            if isinstance(o, str) and o.strip() and not o.strip().lower().startswith("branch:")]
+    outs = [o.strip() for o in (meta.get("outputs") or []) if isinstance(o, str) and o.strip()]
     if not out_dir or not outs:
         return None
+    try:
+        since = (d / SWARM_CHILD_META).stat().st_mtime  # the sidecar arrives just before the attempt starts
+    except OSError:
+        since = 0.0
     od = Path(out_dir)
     found, missing, copied = [], [], []
     for o in outs:
-        rel = _swarm_rel(o)
+        branch = _swarm_branch(o)
+        rel = _swarm_rel(o if branch is None else branch)
         if not rel:
             missing.append(o)
             continue
+        if branch is not None:
+            rel = f"_branches/{rel}.bundle"
         target = od / rel
-        if _swarm_out_exists(target):
-            found.append(o)
-            continue
-        src = None
-        for cand in (d / "work" / rel, d / rel):
+        n = 0
+        try:
+            src = next((x for x in (d / "work" / rel, d / rel) if x.exists()), None)
+            if src is not None:
+                n = _swarm_copy(src, target, since)
+            elif branch is not None:
+                n = int(_swarm_bundle(d, branch, target))
+        except Exception as e:
+            # A half-copied output must not count as delivered: drop it here so the child is not passed.
+            log(f"OUTPUTS-COPY-ERR {d.name} {o}: {e!r}")
+            missing.append(o)
             try:
-                if cand.exists():
-                    src = cand
-                    break
+                shutil.rmtree(target) if target.is_dir() else target.unlink(missing_ok=True)
             except OSError:
                 pass
-        if src is not None:
-            try:
-                if src.is_dir():
-                    shutil.copytree(src, target, dirs_exist_ok=True)
-                else:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src, target)
-            except Exception as e:
-                log(f"OUTPUTS-COPY-ERR {d.name} {o}: {e!r}")
-                src = None
+            continue
         if _swarm_out_exists(target):
             found.append(o)
-            if src is not None:
+            if n:
                 copied.append(o)
         else:
             missing.append(o)
@@ -746,8 +828,24 @@ def assign_job_projects(key: str, home: str, since: float, brief: str) -> int:
     return done
 
 
+def _swarm_plan_line(d, brief_text: str, cfg: dict = None) -> str:
+    """[B7y] Explicit planning phase for every ordinary job. It names the brief's completion contract because that one
+    asks for a "complete" done.json, which a planner must not write. Nothing is added for sub-jobs and
+    reassemble jobs, for fix loops, or after the dispatcher declined a too-small plan ("Swarm skipped").
+    worker.json "swarm_enabled": false turns it off (set it together with the dispatcher's swarm_enabled)."""
+    key = getattr(d, "name", "")
+    if (cfg or {}).get("swarm_enabled", True) is False or is_swarm_member(key) or re.search(
+            r"(?m)^## (?:Gate fix loop|Review loop|Swarm skipped)\b", brief_text or ""):
+        return ""
+    return (f"\n\n[Planning phase, before any work: decide whether this job has 2+ independent parts (swarm-planner "
+            f"skill). If yes, write {d}\\swarm.json (schema hermes-swarm/1, parent_id {swarm_parent_id(key)}), then "
+            f"{d}\\done.json with \"status\" and \"outcome\" set to \"swarm-planned\", and STOP without doing any of the "
+            f"work; this replaces the brief's completion contract for this run. If no, do not write swarm.json and do the "
+            f"whole job as one job.]")
+
+
 def build_job_prompt(d, brief_text: str, cfg: dict = None) -> str:
-    head = PROMPT.format(d=d)
+    head = PROMPT.format(d=d) + _swarm_plan_line(d, brief_text, cfg)  # [B7y] "" for swarm members and fix loops
     body = (brief_text or "").strip()
     if len(body) > MAX_INLINE_BRIEF:
         body = body[:MAX_INLINE_BRIEF] + "\n\n[brief truncated here; full brief: " + str(d) + "\\brief.md]"

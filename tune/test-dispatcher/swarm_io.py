@@ -12,7 +12,12 @@ Protocol (schema notes for the swarm-planner skill):
   child outputs: one absolute shared folder per child job:
       <SHARED>/<parent_id>/children/<child job id>/out/
       A child writes each declared output there (or in its work folder, same relative path - the worker copies it
-      up). A child counts as passed only when every declared path output exists in that shared folder.
+      up). A child counts as passed only when every declared output exists in that shared folder on the dispatcher
+      machine. A git output "branch:<name>" is delivered as the bundle file out/_branches/<name>.bundle.
+  devices: the folder has the same absolute path on every machine, but each machine has its own disk and Syncthing
+      mirrors it with a delay nobody controls. So after a child finishes on a laptop the dispatcher copies its
+      declared outputs back over scp (pull_child_outputs), and before a swarm job starts on a laptop it copies the
+      inputs there (push_inputs). Both copies are verified (paths + sizes); Syncthing timing is never relied on.
   inputs: dependent children and the reassemble job get explicit absolute input paths (the dependency's shared
       output folder + declared outputs) appended to their brief before the brief is pushed.
 
@@ -35,7 +40,7 @@ MAX_SECTION_BYTES = 6000
 
 def is_path_output(o):
     """Declared output that is a file/folder path (git 'branch:<name>' outputs have no file to collect)."""
-    return isinstance(o, str) and o.strip() != "" and not o.strip().lower().startswith("branch:")
+    return isinstance(o, str) and o.strip() != "" and branch_name(o) is None
 
 
 def path_outputs(outputs):
@@ -57,6 +62,21 @@ def safe_rel(o):
     if not parts or any(p == ".." for p in parts):
         return None
     return "/".join(parts)
+
+
+def branch_name(o):
+    """'branch:<name>' (or the legacy 'git:<name>') -> '<name>', else None."""
+    m = re.match(r"^\s*(?:branch|git):(.*)$", o, re.I) if isinstance(o, str) else None
+    return m.group(1).strip() if m else None
+
+
+def out_rel(o):
+    """Relative path of a declared output inside the shared out folder (branch -> bundle file); None when unsafe."""
+    b = branch_name(o)
+    if b is None:
+        return safe_rel(o)
+    rel = safe_rel(b)
+    return f"_branches/{rel}.bundle" if rel else None
 
 
 def child_out_dir(shared, parent_id, child_id):
@@ -98,12 +118,13 @@ def child_meta(j, shared):
 
 def _abs_lines(out_dir, outputs):
     lines = []
-    for o in path_outputs(outputs):
-        rel = safe_rel(o)
-        lines.append("  - " + (str(out_dir / rel) if rel else str(o)))
     for o in outputs or []:
-        if not is_path_output(o) and isinstance(o, str) and o.strip():
-            lines.append("  - " + o.strip() + " (git branch; no file in the shared folder)")
+        rel = out_rel(o)
+        line = "  - " + (str(out_dir / rel) if rel else str(o))
+        b = branch_name(o)
+        if rel and b:
+            line += f" (git bundle of branch {b}; write: git bundle create <file> {b}; read: git fetch <file> {b})"
+        lines.append(line)
     return lines
 
 
@@ -175,14 +196,7 @@ def ensure_brief_paths(shared, jobs, j):
                 cj = jobs.get(cid) or {}
                 od = child_out_dir(shared, j.get("swarm_parent"), cid)
                 rl.append(f"- `{cid}` ({cj.get('swarm_sub', '')}) - {cj.get('title', '')}:")
-                for o in cj.get("outputs") or []:
-                    rel = safe_rel(o) if is_path_output(o) else None
-                    if rel:
-                        rl.append("  - " + str(od / rel))
-                    elif is_path_output(o):
-                        rl.append("  - " + str(o))
-                    elif isinstance(o, str) and o.strip():
-                        rl.append("  - " + o.strip() + " (git branch; no file in the shared folder)")
+                rl += _abs_lines(od, cj.get("outputs") or [])
                 rl.append("  (whole folder: " + str(od) + ")")
             rl += ["",
                    "Verify every declared output exists in its shared folder before merging. The child job folders "
@@ -191,23 +205,94 @@ def ensure_brief_paths(shared, jobs, j):
             add += [""] + rl
     if not add:
         return res
-    try:
-        _write_if_changed(b, text.rstrip("\n") + "\n" + "\n".join(add) + "\n")
-        j["swarm_brief_paths_at"] = time.time()
-    except OSError:
-        pass
+    # A write error propagates: launch() must not start a swarm job whose brief lacks its input/output paths.
+    _write_if_changed(b, text.rstrip("\n") + "\n" + "\n".join(add) + "\n")
+    j["swarm_brief_paths_at"] = time.time()
     return res
 
 
+# ---- verified copies between the dispatcher machine and a laptop ------------------------------------------------
+def _posix(p):
+    return str(p).replace("\\", "/")
+
+
+def _rm(p):
+    p = Path(p)
+    if p.is_dir():
+        shutil.rmtree(p, ignore_errors=True)
+    elif p.exists():
+        p.unlink()
+
+
+def pull_child_outputs(shared, j, dev, tr, manifest, timeout, retries=1, log=lambda m: None):
+    """Copy a finished child's declared outputs from the laptop that ran it into the shared out folder here.
+
+    tr: dispatcher transport (manifest/copy_tree); manifest(path): local {rel: size}; timeout(bytes): seconds.
+    Fresh copies replace older ones from an earlier attempt; outputs the laptop does not have are left alone.
+    Returns {"ok": bool, "files": n, "why": str}; ok=False means a transfer problem, never "output missing"."""
+    od = child_out_dir(shared, j.get("swarm_parent"), j["id"])
+    rels = [r for r in (out_rel(o) for o in (j.get("outputs") or [])) if r]
+    man = tr.manifest(dev, _posix(od), timeout(0))
+    if man is None:
+        return {"ok": False, "files": 0, "why": "remote listing of the child's out folder failed"}
+
+    def under(f, rel):
+        return f.lower() == rel.lower() or f.lower().startswith(rel.lower() + "/")
+
+    want = {f: n for f, n in man.items() if ".sync-conflict-" not in f and any(under(f, r) for r in rels)}
+    if not want:
+        return {"ok": True, "files": 0, "why": "nothing on the device"}
+    staging = od.parent / (OUT + ".part")
+    od.mkdir(parents=True, exist_ok=True)
+    try:
+        for attempt in range(1, int(retries) + 2):
+            _rm(staging)
+            ok = tr.copy_tree(dev, _posix(od), staging, timeout(sum(man.values())))
+            got = manifest(staging) if staging.is_dir() else {}
+            if ok and all(got.get(f) == n for f, n in want.items()):
+                for r in rels:
+                    if any(under(f, r) for f in want):
+                        _rm(od / r)
+                for f in want:
+                    (od / f).parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(staging / f, od / f)
+                return {"ok": True, "files": len(want), "why": ""}
+            log(f"SWARM-PULL-INCOMPLETE {j['id']} attempt {attempt}: expected {len(want)} file(s), got {len(got)}")
+        return {"ok": False, "files": 0, "why": "copy from the device was incomplete"}
+    finally:
+        _rm(staging)
+
+
+def input_ids(jobs, j):
+    """Child job ids whose out folders this swarm job needs on its device: a sub-job's dependencies plus its own
+    folder (so a fix loop on another device continues from the collected state), or every child for reassemble."""
+    if j.get("swarm_role") == "subjob":
+        return [x for x in (j.get("depends_on") or []) if x in jobs] + [j["id"]]
+    if j.get("swarm_role") == "reassemble":
+        pj = jobs.get(j.get("swarm_parent")) or {}
+        return list((pj.get("swarm") or {}).get("children") or [])
+    return []
+
+
+def push_inputs(shared, jobs, j, dev, tr, manifest, timeout):
+    """Copy every input folder of a swarm job to the same absolute path on the laptop. Returns (ok, why)."""
+    for cid in input_ids(jobs, j):
+        od = child_out_dir(shared, j.get("swarm_parent"), cid)
+        man = manifest(od)
+        if man and not tr.push_tree(dev, od, _posix(od), man, timeout(sum(man.values()))):
+            return False, f"could not copy the files of {cid} to the device"
+    return True, ""
+
+
 def collect_child_outputs(shared, jobs_local, j):
-    """Collect a finished child's declared path outputs into its shared output folder.
+    """Collect a finished child's declared outputs into its shared output folder.
 
     Already-there outputs are kept; missing ones are copied from the delivered job folder (<SHARED>/<child id>/ and
     its work/ subfolder) or from this machine's jobs-local attempt folder. Returns a summary dict.
     """
     shared = Path(shared)
     od = child_out_dir(shared, j.get("swarm_parent"), j["id"])
-    outs = path_outputs(j.get("outputs") or [])
+    outs = [o.strip() for o in (j.get("outputs") or []) if isinstance(o, str) and o.strip()]
     delivered = shared / j["id"]
     locals_ = []
     try:
@@ -217,7 +302,7 @@ def collect_child_outputs(shared, jobs_local, j):
         pass
     found, missing, copied = [], [], []
     for o in outs:
-        rel = safe_rel(o)
+        rel = out_rel(o)
         if not rel:
             missing.append(o)
             continue

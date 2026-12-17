@@ -59,6 +59,11 @@ depends_on only for a real handoff); vague work with no clear output owner. If u
   (test dispatcher: `C:\AI\shared\jobs-tune\<parent_id>\children\<child job id>\out\`). Write each
   declared output there (or in your work folder at the same relative path - the worker copies it
   up). A child job counts as passed only when every declared output exists in that shared folder.
+  On a laptop the folder is on that laptop's disk: the router copies a finished child's outputs to the
+  NUC, and copies the inputs to a laptop before a dependent sub-job or the reassemble job starts there.
+- A git branch output is written `branch:<name>` and delivered as the git bundle
+  `out/_branches/<name>.bundle` (the worker makes it when the repo is in the work folder; otherwise the
+  sub-job runs `git bundle create <file> <name>`). Read it with `git fetch <file> <name>`.
 - depends_on: list of sub-job ids that must finish first; only for a real handoff (e.g. a merge or
   QA sub-job after art/audio/UI). Dependent sub-jobs and the reassemble job get the finished
   sub-jobs' absolute input paths appended to their briefs - read inputs from there, never from a
@@ -73,7 +78,7 @@ depends_on only for a real handoff); vague work with no clear output owner. If u
   NUC first, then the Scar, and to the Acer ONLY as a last resort when NUC and Scar are both
   unavailable (offline) or over their RAM gates. Hard Unreal jobs never go to the Acer.
 - Do NOT pick devices or providers in swarm.json - the dispatcher/router routes each child and
-  spreads them. Providers: OpenKodo first, then OpenCode Go / GOAT (30/70 until Sun Dec 20 4 PM PT,
+  spreads them. While Unreal or Blender runs on the Scar the router sends no job at all there. Providers: OpenKodo first, then OpenCode Go / GOAT (30/70 until Sun Dec 20 4 PM PT,
   then 50/50), then queue; never Nebius; DeepSeek V4.1 Flash 1214 only.
 
 ## swarm.json (schema hermes-swarm/1, written in the job root before working)
@@ -101,7 +106,7 @@ depends_on only for a real handoff); vague work with no clear output owner. If u
 ```
 
 - id: unique slug; child job ids become `<parent_id>__s<n>`.
-- brief: full text (or `{"file": "path"}` / `{"text": "..."}`): inputs, files it may touch, rules,
+- brief: full text (or `{"file": "path"}` relative to the job folder / `{"text": "..."}`): inputs, files it may touch, rules,
   acceptance tests, result.md + done.json ending (each child writes its own). Its declared outputs
   go to the absolute shared output folder listed in its own brief.
 - reassemble.brief: merge order, conflict rule, which files change in the parent.
