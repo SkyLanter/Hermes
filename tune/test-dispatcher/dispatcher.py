@@ -206,7 +206,11 @@ def run(cmd, timeout=40, inp=None):
     except Exception:
         tout = float(CALL_TIMEOUT_MAX)
     try:
-        p = subprocess.run(cmd, capture_output=True, timeout=tout, creationflags=NOWIN, input=inp)
+        # R1-C C1: never inherit the console stdin - ssh/scp must not wait on input, and CreateProcess fails
+        # with PermissionError when the inherited stdin handle is closed (verified with real ssh from a
+        # non-interactive python process, 2026-12-17).
+        p = subprocess.run(cmd, capture_output=True, timeout=tout, creationflags=NOWIN,
+                           input=(b"" if inp is None else inp))
         return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
     except Exception as e:
         return -1, "", repr(e)
@@ -221,7 +225,7 @@ def run_transfer(cmd, timeout):
     except Exception:
         tout = float(TRANSFER_BASE_S)
     try:
-        p = subprocess.run(cmd, capture_output=True, timeout=tout, creationflags=NOWIN)
+        p = subprocess.run(cmd, capture_output=True, timeout=tout, creationflags=NOWIN, input=b"")
         return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
     except subprocess.TimeoutExpired:
         return -1, "", f"timeout after {tout:g}s"

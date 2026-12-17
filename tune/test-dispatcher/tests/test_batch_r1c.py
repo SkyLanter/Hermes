@@ -304,6 +304,8 @@ def test_c1_transfer_timeout_math():
     src = inspect.getsource(D.run_transfer)
     assert "tout = max(1.0, float(timeout))" in src and "min(float(timeout)" not in src
     assert "min(tout" not in src and "min(float" not in src, "run_transfer must not be clamped to the 15 s call cap"
+    # stdin must be a closed pipe, never the inherited console handle (ssh/scp PermissionError in non-interactive runs)
+    assert "input=b\"\"" in src and "input=(b\"\" if inp is None else inp)" in inspect.getsource(D.run)
     src_pull = inspect.getsource(D.pull_results)
     assert "run_transfer(" not in src_pull and "tr.copy_tree(" in src_pull and "transport or RealTransport()" in src_pull
     # a real tiny command through run_transfer works with a long timeout argument
