@@ -41,13 +41,16 @@ agent:
   budget_warning_ratio: 0.8   # built-in checkpoint notice at 80% of max_turns
 ```
 
-Backup before the edit: `C:\AI\shared\hermes-tuning\b\backups\config-20261216-235515\config.yaml`.
+Backup before the edit (B3: moved out of the Syncthing-synced tree; it holds the original
+credentials and lives only in a protected folder, ACL = NUC\skyla + SYSTEM):
+`C:\Users\skyla\HermesProtectedBackups\config-20261216-235515\config.yaml`.
+The old path `b\backups\config-20261216-235515\` now holds only a README pointer.
 Only those two lines were added; every other byte is identical (diff in
 `tune\profile-config\README.md`; redacted repo copy at `tune\profile-config\config.yaml`).
-Rollback:
+Rollback (B3 scheme - restores only from the protected original, never from a redacted tuning copy):
 
 ```bash
-cp "/c/AI/shared/hermes-tuning/b/backups/config-20261216-235515/config.yaml" "/c/hermes/home/profiles/hermes-tune/config.yaml"
+python "C:/AI/shared/hermes-tuning/tools/protected_backup.py" restore "C:/hermes/home/profiles/hermes-tune/config.yaml" "C:/Users/skyla/HermesProtectedBackups/config-20261216-235515/config.yaml"
 ```
 
 Nothing was restarted. Proof measured 2026-12-16 (evidence in the B4b job folder):
@@ -102,8 +105,13 @@ Then `build_args` can append `--max-turns N` and the worker needs no change of s
 
 ## Merge-time steps (live)
 
-1. Back up each job profile config first, e.g.
-   `mkdir -p b\backups\config-<time> && cp <profile>\config.yaml b\backups\config-<time>\config.yaml`.
+1. Back up each job profile config first WITHOUT copying its secrets into `C:\AI\shared`
+   (Syncthing-synced). Use `tools\protected_backup.py backup <profile>\config.yaml config-<time>`:
+   it puts the byte-exact credential-bearing original in `C:\Users\skyla\HermesProtectedBackups\
+   config-<time>\config.yaml` (ACL current user + SYSTEM only, outside the synced tree) and writes
+   only `b\backups\config-<time>\config.redacted.yaml` + `POINTER.md` + `manifest.json`
+   (protected path + sha256) into the tuning backups. Rollback = `protected_backup.py restore
+   <profile>\config.yaml <protected path>`; the redacted copy is refused for restore.
 2. Apply the same two keys under the existing `agent:` key of every profile the worker launches
    jobs in (the `job_profile` named in live worker.json, plus any profile used by a hard-job
    path): `max_turns: 400` and `budget_warning_ratio: 0.8`. Keep all other bytes identical.
