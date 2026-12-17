@@ -96,6 +96,30 @@ def pin_files(env):
     return sorted(p.name for p in (D.BASE / "inbox").glob("*.pin.json"))
 
 
+def test_dispatcher_defaults_enable_swarm_and_pinning():
+    """Merge-safety: the mixed DEFAULT_CFG (repo-B config defaults + B7a swarm + B7d pin) must keep both on."""
+    dc = D.DEFAULT_CFG
+    assert dc.get("provider_pin_enabled") is True, dc.get("provider_pin_enabled")
+    assert dc.get("swarm_enabled") is True, dc.get("swarm_enabled")
+    assert dc.get("max_subjobs") == 8, dc.get("max_subjobs")
+    assert dc.get("swarm_min_split") == 2, dc.get("swarm_min_split")
+    assert "nebius" in PS.REFUSED_PROVIDERS
+    assert PS.MODEL == "deepseek-v4.1-flash-1214"
+    # a config file from before the merge (no provider_pin_enabled / swarm keys) still pins + swarms via defaults
+    c = make_cfg()
+    for k in ("provider_pin_enabled", "swarm_enabled", "max_subjobs", "swarm_min_split"):
+        c.pop(k, None)
+    env = Env("defaults")  # Env writes make_cfg(); emulate an old config file
+    try:
+        D.CFGF.write_text(json.dumps(c), encoding="utf-8")
+        env.d.c = c
+        j = add_child(env, "old-cfg-child")
+        pin, res = env.d.spread_pick(c, j)
+        assert pin and pin.get("provider") in ("openkodo", "opencode_go", "goat"), pin
+    finally:
+        env.close()
+
+
 # ---- worker tests -------------------------------------------------------------------------------------------
 def test_pin_table_matches_provider_spread():
     for prov, want in W.PROVIDER_PINS.items():
@@ -349,6 +373,7 @@ def test_reassemble_job_pinned_and_spread_disabled_path():
 
 
 TESTS = [
+    test_dispatcher_defaults_enable_swarm_and_pinning,
     test_pin_table_matches_provider_spread,
     test_worker_cmd_without_pin_unchanged,
     test_worker_cmd_with_pin_each_provider,

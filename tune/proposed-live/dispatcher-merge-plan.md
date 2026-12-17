@@ -388,7 +388,7 @@ stub swarm in a throwaway dispatcher+worker copy (evidence in the B7d job folder
   `provider_pin_enabled: false` route as the soft rollback for pinning only.
 - Smoke / verification after deploy:
   - `python -m unittest` on the merged test suite (all files in `tune\test-dispatcher\tests`, verified
-    on tune-B7 at loop 4: `test_b7d_provider_pin.py` 11, `test_batch_a.py` 26, `test_batch_c1.py` 36,
+    on tune-B7 at loop 5: `test_b7d_provider_pin.py` 12, `test_batch_a.py` 26, `test_batch_c1.py` 36,
     `test_batch_c2.py` 5, `test_batch_c3.py` 20, `test_batch_r1.py` 9, `test_batch_r1c.py` 13,
     `test_batch_r1u.py` 19, `test_provider_spread.py` 188 checks / 18 tests, `test_swarm.py` 16,
     `test_swarm_plan_lint.py` 21 - all rc=0; `tune\tools-b\tests\test_*.py` rc=0) with
