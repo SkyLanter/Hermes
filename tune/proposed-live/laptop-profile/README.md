@@ -121,3 +121,20 @@ before (or leave the queue paused until the merge is accepted).
 
 `worker.json` on the two laptops differs (`hermes_cmd`/`env`): the script preserves every existing key, so each
 laptop keeps its own launcher. The script does not install `hermes-slave` on the NUC (it already exists there).
+
+## NUC verification (R1-C, 2026-12-17; laptops untouched - read-only only)
+
+- `test-laptop-profile.ps1` (sandbox in `%TEMP%`, synthetic `HARD` profile): `SELFTEST_ALL_PASS` - dry run no-op,
+  clone set + skipped files, `job_profile` set with keys kept and no BOM, second `-Apply` idempotent, foreign dir
+  refused, rollback restores `worker.json` byte-for-byte (`rollback_worker_json_exact`) and removes the created
+  profile, rollback refuses to delete a foreign dir.
+- Dispatcher suites on the NUC: c1 36/36, c2 5/5, c3 20/20, r1 9/9, a 26/26, r1c 13/13.
+- E-9 selftest (repo-D): `SELFTEST_ALL_PASS` including the legacy-name fixture (backup/replace/no-duplicate/rollback).
+- Real read-only transport probe from the NUC using `dispatcher._remote_manifest` / `_remote_file_size`
+  (evidence: job `work\transport-live-readonly.txt`): Scar missing dir `{}` in 1.2 s, `C:\AI\device-router`
+  22 files in 1.0 s, heartbeat.json 77 B; Acer missing dir `{}` in 3.4 s, 28 files in 3.6 s, heartbeat.json 78 B.
+  The probe ran with PATH trimmed to `C:\Windows\System32\OpenSSH` because the Hermes-bundled git `ssh.exe`
+  under WindowsApps is Access-denied for a native python subprocess in this session; a production pythonw
+  dispatcher uses the system OpenSSH `ssh.exe` (same one live `report()` uses).
+- Not run here (prohibited by the job rules): `setup-laptop-slave-profile.ps1 -Apply` on a real laptop, and any
+  change to the laptops' tasks/services. Those are merge-time steps owned by Retard.
