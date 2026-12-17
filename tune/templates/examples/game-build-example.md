@@ -7,12 +7,12 @@ kind: game-build
 game: test-dummy
 
 ## 2. Goal
-Build test-dummy as a complete playable HTML5 game in build/test-dummy/ (index.html at root, no build step; one-button tap loop for 13+, original art and names).
+Build test-dummy: tap the drifting block 10 times in 20 s, 3 lives (lost only from level 2), daily seed challenge, one-more-try card; 13+ tone, original art and names.
 
 ## 3. Inputs
-- Brief: brief.md and design doc build/test-dummy/design.md in the job root
-- Rules: C:\hermes\home\jobs\games\GAME-QUALITY-LESSONS.md (read first, obey R1-R9)
-- Starter kit: none
+- Brief: brief.md (this filled example of tune/templates/game-build.md)
+- Design doc: design.md in the job root
+- Rules: C:\hermes\home\jobs\games\GAME-QUALITY-LESSONS.md (read first, obey R1-R9); starter kit: none
 
 ## 4. Required skills
 - `job-runbook` - start and end every dispatched job
