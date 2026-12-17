@@ -432,6 +432,85 @@ print("DRYCHECK base_url=" + str(r.get("base_url")))
         -not (Test-Path -LiteralPath $slave) -and ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $shaNoSrc) -and
         (@(Get-ChildItem -LiteralPath (Join-Path $hh 'backups') -Directory).Count -eq $bkNoSrc)) ("rc=" + $r.code + " " + $r.out)
     Move-Item -LiteralPath $hardEnvHold -Destination (Join-Path $hard '.env') -Force
+
+    # 10. R3-CRED: secret scan of the clone set (config.yaml, plugins/, hooks/) by file name and key name;
+    # values are never printed; env-reference keys (key_env, *_env) are allowed; platforms is dropped.
+    $scanSent = 'SCAN-SECRET-SENTINEL-999'
+    $shaScan = (Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash
+    $bkScan = @(Get-ChildItem -LiteralPath (Join-Path $hh 'backups') -Directory).Count
+    $cfgPath = Join-Path $hard 'config.yaml'
+    $cfgOrig = [IO.File]::ReadAllText($cfgPath)
+    [IO.File]::AppendAllText($cfgPath, ("api_key: " + $scanSent + "`n"))
+    $r = RunSetup @()
+    Check 'secret_scan_dryrun_warns_config_api_key' ($r.code -eq 0 -and $r.out -match 'WHATIF WARN embedded secret material' -and
+        $r.out -match 'config\.yaml line \d+ key=api_key' -and -not $r.out.Contains($scanSent)) $r.out
+    $r = RunSetup @('-Apply', '-AllowRunning', '-EnvLinkMode', 'Hardlink')
+    Check 'secret_scan_config_api_key_refused' ($r.code -eq 2 -and $r.out -match 'SLAVE-REFUSED' -and $r.out -match 'embedded secret material' -and
+        $r.out -match 'config\.yaml line \d+ key=api_key' -and -not $r.out.Contains($scanSent) -and -not (Test-Path -LiteralPath $slave) -and
+        ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $shaScan) -and
+        (@(Get-ChildItem -LiteralPath (Join-Path $hh 'backups') -Directory).Count -eq $bkScan)) ("rc=" + $r.code + " " + $r.out)
+    [IO.File]::WriteAllText($cfgPath, $cfgOrig)
+
+    New-Item -ItemType Directory -Path (Join-Path $hard 'plugins\refusal-router'), (Join-Path $hard 'hooks'), (Join-Path $hard 'platforms') -Force | Out-Null
+
+    $pluginCfg = Join-Path $hard 'plugins\refusal-router\config.json'
+    WriteText $pluginCfg ("{`n  `"api_key`": `"" + $scanSent + "`"`n}`n")
+    $r = RunSetup @('-Apply', '-AllowRunning', '-EnvLinkMode', 'Hardlink')
+    Check 'secret_scan_plugin_key_refused' ($r.code -eq 2 -and $r.out -match 'embedded secret material' -and
+        $r.out -match 'plugins.refusal-router.config\.json line 2 key=api_key' -and -not $r.out.Contains($scanSent) -and
+        -not (Test-Path -LiteralPath $slave)) ("rc=" + $r.code + " " + $r.out)
+    Remove-Item -LiteralPath $pluginCfg -Force
+
+    $hookAuth = Join-Path $hard 'hooks\auth.json'
+    WriteText $hookAuth '{ }'
+    $r = RunSetup @('-Apply', '-AllowRunning', '-EnvLinkMode', 'Hardlink')
+    Check 'secret_scan_filename_auth_json_refused' ($r.code -eq 2 -and $r.out -match 'embedded secret material' -and
+        $r.out -match 'hooks.auth\.json \(file name\)' -and -not (Test-Path -LiteralPath $slave)) ("rc=" + $r.code + " " + $r.out)
+    Remove-Item -LiteralPath $hookAuth -Force
+
+    $plugEnvDir = Join-Path $hard 'plugins\leak'
+    New-Item -ItemType Directory -Path $plugEnvDir -Force | Out-Null
+    WriteText (Join-Path $plugEnvDir '.env') 'DUMMY=1'
+    $r = RunSetup @('-Apply', '-AllowRunning', '-EnvLinkMode', 'Hardlink')
+    Check 'secret_scan_filename_dotenv_refused' ($r.code -eq 2 -and $r.out -match 'embedded secret material' -and
+        $r.out -match 'leak.\.env \(file name\)' -and -not (Test-Path -LiteralPath $slave)) ("rc=" + $r.code + " " + $r.out)
+    Remove-Item -LiteralPath $plugEnvDir -Recurse -Force
+
+    $hookPy = Join-Path $hard 'hooks\notify.py'
+    WriteText $hookPy ("def go():`n    token = `"" + $scanSent + "`"`n")
+    $r = RunSetup @('-Apply', '-AllowRunning', '-EnvLinkMode', 'Hardlink')
+    Check 'secret_scan_hook_key_refused' ($r.code -eq 2 -and $r.out -match 'embedded secret material' -and
+        $r.out -match 'hooks.notify\.py line 2 key=token' -and -not $r.out.Contains($scanSent) -and
+        -not (Test-Path -LiteralPath $slave)) ("rc=" + $r.code + " " + $r.out)
+    Remove-Item -LiteralPath $hookPy -Force
+
+    # env-reference keys are not secrets; platforms is skipped and its token is never cloned.
+    $pluginReadme = Join-Path $hard 'plugins\refusal-router\README.md'
+    WriteText $pluginReadme ("api_key_env: OPENKODO_API_KEY`ntoken_env: SOME_TOKEN_ENV`n")
+    $platSecret = 'PLATFORM-SECRET-SENTINEL-321'
+    WriteText (Join-Path $hard 'platforms\discord.json') ("{`n  `"token`": `"" + $platSecret + "`"`n}`n")
+    $r = RunSetup @()
+    Check 'platforms_skip_and_env_refs_not_flagged' ($r.code -eq 0 -and $r.out -match 'skip platforms \(not cloned' -and
+        $r.out -notmatch 'WHATIF WARN embedded') ("rc=" + $r.code + " " + $r.out)
+    Start-Sleep -Milliseconds 1100
+    $r = RunSetup @('-Apply', '-AllowRunning', '-EnvLinkMode', 'Hardlink')
+    $platLeak = $false
+    if ($r.code -eq 0 -and (Test-Path -LiteralPath $slave)) {
+        if (Test-Path -LiteralPath (Join-Path $slave 'platforms')) { $platLeak = $true }
+        foreach ($f in @(Get-ChildItem -LiteralPath $slave -Recurse -Force -File -ErrorAction SilentlyContinue)) {
+            if ($f.Name -eq '.env' -or $f.Length -gt 4000000) { continue }
+            try { $t = [IO.File]::ReadAllText($f.FullName) } catch { continue }
+            if ($t.Contains($platSecret)) { $platLeak = $true }
+        }
+    }
+    Check 'platforms_not_cloned_no_platform_token_copy' ($r.code -eq 0 -and $r.out -match 'APPLIED profile=' -and -not $platLeak -and
+        -not (Test-Path -LiteralPath (Join-Path $slave 'platforms')) -and
+        (Test-Path -LiteralPath (Join-Path $slave 'plugins\refusal-router\README.md'))) ("rc=" + $r.code + " " + $r.out)
+    $stampP = ''
+    if ($r.out -match 'STAMP=([0-9-]+)') { $stampP = $Matches[1] }
+    $r = RunSetup @('-Rollback', '-RollbackStamp', $stampP)
+    Check 'platforms_rollback_ok' ($r.code -eq 0 -and $r.out -match 'ROLLBACK-OK' -and -not (Test-Path -LiteralPath $slave) -and
+        ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $shaScan)) ("rc=" + $r.code + " " + $r.out)
 }
 finally {
     Remove-Item Env:\HERMES_SLAVE_SETUP_TEST -ErrorAction SilentlyContinue

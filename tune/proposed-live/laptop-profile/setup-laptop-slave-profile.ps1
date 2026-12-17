@@ -58,7 +58,10 @@ $src = Join-Path $profilesDir $SourceProfile
 $dst = Join-Path $profilesDir $TargetProfile
 $markerName = '.tune-r1c-profile.json'
 $envName = '.env'
-$cloneDirs = @('plugins', 'skills', 'memories', 'hooks', 'platforms', 'skins')
+# R3-CRED: platforms is NOT cloned - headless device-router jobs run `hermes -p hermes-slave -z ...` with no
+# gateway/chat platform, and platform configs commonly hold bot tokens, so leaving them out avoids one class of
+# credential copy (Hermes recreates platforms/ on demand if it ever needs it).
+$cloneDirs = @('plugins', 'skills', 'memories', 'hooks', 'skins')
 $cloneFiles = @('config.yaml', 'SOUL.md', 'hwiki.json', 'log_hash_salt')
 $excluded = @('state.db', 'sessions', 'cron', 'logs', 'backups', 'cache', 'audio_cache', 'image_cache', 'telemetry',
               'pairing', 'plans', 'projects.db', 'plugin-data', 'runtime', 'plugin-update-checks', 'workspace')
@@ -199,6 +202,52 @@ function Test-EnvSanitizeStable([string]$p) {
         if ($ln -ne $ln.Trim()) { return $false }
     }
     return $true
+}
+function Find-SecretNameHits([string]$srcRoot, [string[]]$scanFiles, [string[]]$scanDirs) {
+    # R3-CRED: scan the clone set (config.yaml, plugins/, hooks/) by file name and key name for embedded
+    # credential material. Returns short "relpath [line N key=K]" strings only - values are NEVER read into
+    # the result or printed. Env-reference keys (key_env, *_env, *_env_vars, *_from_env) are references, not
+    # secrets, and are allowed.
+    $keyRx = [regex]'(?i)(^|[._\-])(api[_-]?key|apikey|tokens?|secrets?|passwd|password)([._\-]|$)'
+    $nameRx = [regex]'(?i)(^|[._\-])(api[_-]?key|apikey|tokens?|secrets?|passwd|password)([._\-]|$)|\.env($|\.)|(^|[._\-])auth\.json($|\.)'
+    $envRefRx = [regex]'(?i)(^|[._\-])env(_vars?)?$|_from_env$'
+    $hits = New-Object System.Collections.ArrayList
+    $files = New-Object System.Collections.ArrayList
+    foreach ($f in $scanFiles) {
+        $p = Join-Path $srcRoot $f
+        if (Test-Path -LiteralPath $p -PathType Leaf) { [void]$files.Add($p) }
+    }
+    foreach ($d in $scanDirs) {
+        $p = Join-Path $srcRoot $d
+        if (Test-Path -LiteralPath $p -PathType Container) {
+            foreach ($fi in @(Get-ChildItem -LiteralPath $p -Recurse -Force -File -ErrorAction SilentlyContinue)) { [void]$files.Add($fi.FullName) }
+        }
+    }
+    foreach ($fp in $files) {
+        $rel = $fp
+        if ($fp.StartsWith($srcRoot, [StringComparison]::OrdinalIgnoreCase)) { $rel = $fp.Substring($srcRoot.Length).TrimStart('\', '/') }
+        $name = [IO.Path]::GetFileName($fp)
+        if ($nameRx.IsMatch($name)) {
+            [void]$hits.Add(($rel + ' (file name)'))
+            continue
+        }
+        try { $bytes = [IO.File]::ReadAllBytes($fp) } catch { continue }
+        if ($bytes.Length -eq 0) { continue }
+        $isBin = $false
+        foreach ($b in $bytes) { if ($b -eq 0) { $isBin = $true; break } }
+        if ($isBin) { continue }
+        $text = [Text.Encoding]::UTF8.GetString($bytes)
+        $ln = 0
+        foreach ($line in [regex]::Split($text, "`r`n|`r|`n")) {
+            $ln++
+            $m = [regex]::Match($line, '^\s*(?:-\s*)?["'']?([A-Za-z_][A-Za-z0-9_.\-]*)["'']?\s*[:=]')
+            if (-not $m.Success) { continue }
+            $k = $m.Groups[1].Value
+            if ($envRefRx.IsMatch($k)) { continue }
+            if ($keyRx.IsMatch($k)) { [void]$hits.Add(($rel + ' line ' + $ln + ' key=' + $k)) }
+        }
+    }
+    return @($hits)
 }
 function New-EnvLink([string]$srcEnv, [string]$dstEnv, [string]$mode) {
     if (-not (Test-Path -LiteralPath $srcEnv -PathType Leaf)) {
@@ -371,6 +420,13 @@ $preLinkState = Get-EnvLinkState $srcEnvPath $dstEnvPath
 if ($Apply -and -not $DryRun -and $exists -and $preLinkState.dst_exists -and -not $preLinkState.ok) {
     Fail ("existing profile $dst has $envName kind=" + $preLinkState.kind + " (not a link to $srcEnvPath) - run -Rollback then -Apply")
 }
+# R3-CRED: scan everything -Apply would clone (config.yaml, plugins/, hooks/) for embedded credential material.
+$secretScanFiles = @('config.yaml')
+$secretScanDirs = @('plugins', 'hooks')
+$secretHits = @(Find-SecretNameHits $src $secretScanFiles $secretScanDirs)
+if ($secretHits.Count -gt 0) {
+    Say ("STATUS clone_set_secret_hits=" + $secretHits.Count)
+}
 $wp = Get-WorkerPid
 if ($Apply -and $wp -ne 0 -and -not $AllowRunning) {
     Fail "device-router worker.py is running (pid $wp); stop the laptop worker during the merge window first (or pass -AllowRunning)"
@@ -399,8 +455,12 @@ foreach ($d in $cloneDirs) {
 foreach ($x in $excluded) {
     if (Test-Path -LiteralPath (Join-Path $src $x)) { $plan += ("skip " + $x) }
 }
+if (Test-Path -LiteralPath (Join-Path $src 'platforms')) { $plan += 'skip platforms (not cloned: headless jobs need no chat platform; avoids copying platform tokens)' }
 if ($src -and (Test-Path -LiteralPath (Join-Path $src 'auth.json'))) { $plan += 'skip auth.json (never copied)' }
 if (-not $Apply -or $DryRun) {
+    if ($secretHits.Count -gt 0) {
+        Say ("WHATIF WARN embedded secret material in clone set: " + ($secretHits -join '; ') + " - -Apply will refuse (values never printed)")
+    }
     if (-not $srcEnvExists) {
         Say ("WHATIF WARN source .env is missing: " + $srcEnvPath + " - -Apply will refuse (every applied profile requires a shared link to an existing, Hermes-normalized source .env)")
     }
@@ -424,6 +484,9 @@ if (-not $srcEnvExists) {
 }
 if (-not $srcEnvStable) {
     Fail "source .env $srcEnvPath is not in Hermes-normalized form (Hermes would rewrite it on load and replace the link with a regular copy); run the $SourceProfile profile once so Hermes normalizes it, then re-run -Apply"
+}
+if ($secretHits.Count -gt 0) {
+    Fail ("embedded secret material found in clone set: " + ($secretHits -join '; ') + " - refusing -Apply (values never printed); move credentials out of the cloned files (use key_env references) and re-run")
 }
 
 $bk = New-Backup $stamp
