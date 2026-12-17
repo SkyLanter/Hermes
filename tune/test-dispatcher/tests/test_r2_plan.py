@@ -95,7 +95,7 @@ def test_plan_has_the_expected_sections_in_order():
     pos = [mp.index(m) for m in markers]
     assert pos == sorted(pos), list(zip(markers, pos))
     assert "PROPOSAL ONLY" in mp
-    assert "REWORK2 R2-PLAN" in mp
+    assert "REWORK2 R2-PLAN" in mp and "R3-PLAN" in mp
 
 
 def test_final_backup_is_taken_after_stop_hashed_and_verified():
@@ -134,7 +134,9 @@ def test_rollback_starts_with_paused_drains_and_verifies_pid_command_lines():
     assert "STATE" or True
     # exact Get-CimInstance command-line verification before stopping
     assert 'Get-CimInstance Win32_Process -Filter "ProcessId=$procId"' in rb
-    assert "if ($p.CommandLine -notmatch $pair[1]) { throw" in rb
+    # a reused pid is never stopped (R3: it is skipped, then a command-line scan proves no live router is left)
+    assert "if ($p.CommandLine -notmatch $pair[1]) { Write-Output" in rb and "not stopped\"; continue }" in rb
+    assert "live router process without a matching pid file" in rb
     assert "device-router\\\\dispatcher\\.py" in rb and "device-router\\\\worker\\.py" in rb
     assert rb.index("@('dispatcher.pid'") < rb.index("@('worker.pid'")
     # restores EXACTLY the section 4 copy, hash-verified against the manifest
@@ -164,6 +166,7 @@ def test_one_unpause_point_and_controlled_smoke_queue():
     assert "### 8.1 Pre-unpause checklist" in s8
     for token in ("setup-laptop-slave-profile.ps1 -Apply", "section 12 worker", "E-9", "check-laptop-runners.ps1", "heartbeat <= 90 s"):
         assert token in s8, token
+    assert r"C:\AI\device-router\tools" in s8 and "jobtypes.py" in s8
     # mandatory laptop delivery smoke (real scp path) with both laptops and overlay restore
     assert "### 8.4 Mandatory laptop delivery smoke" in s8
     assert "ROUTE" in s8 and "START" in s8 and "GATE PASS" in s8 and "DELIVERY" in s8 and "VERIFIED" in s8
@@ -214,6 +217,8 @@ def test_config_reconciliation_c2_is_backed_up_verified_and_reversible():
     assert '$reconciledCfgHash = (Get-FileHash C:\\AI\\device-router\\config.json -Algorithm SHA256).Hash.ToLower()' in s6
     assert "CONFIG-RECONCILED sha256_before=" in s6 and "CONFIG SNAPSHOT" in s6
     assert "overflow_order {'hard': ['scar'], 'easy': ['acer', 'scar']}" in s6
+    assert 'Set-Content -Path "$bk\\reconcile-config.py"' in s6
+    assert 'python "$bk\\reconcile-config.py" $bk' in s6
     # rollback restores the backed-up config
     rb = _sec9(mp)
     assert 'Copy-Item "$bk\\config.json"' in rb and "restore mismatch: $n" in rb
@@ -238,10 +243,30 @@ def test_worker_deploy_c3_is_the_one_authoritative_step():
     assert "c['job_profile']='hermes-slave'" in s12
     assert "--print-cmd" in s12 and " -p hermes-slave" in s12
     assert "NUC WORKER INSTALLED" in s12
+    # live tools dir (12.1b): fail-closed worker needs jobtypes.py + job-types.json on NUC and laptops
+    assert "### 12.1b Live tools dir" in s12
+    assert "$wantT = '1b08d251fd7cd27089ea44c9d819fa93a7cecdd950c8db2cd88dcbf8df64fe85'" in s12
+    assert "$wantJ = '6c8623395461f922d0fb3ecfe14e90babf2693c1fd524e6fb799b2c3c6e5c2d9'" in s12
+    assert r"repo-B\tune\tools-b\jobtypes.py" in s12 and r"repo-B\tune\config-b\job-types.json" in s12
+    assert "HoldJob" in s12 and "JOBTYPES OK" in s12 and "TOOLS INSTALLED" in s12
+    assert "tools-src-merge" in s12 and "LAPTOP TOOLS INSTALLED" in s12
+    assert "tools-before" in s12 and "EXISTED" in s12
+    assert "jobtypes self-test failed" in s12
+    assert "tools_dir -ne 'C:\\AI\\device-router\\tools'" in s12
+    assert s12.count("tools_dir -ne 'C:\\AI\\device-router\\tools'") == 2
+    assert "worker argv missing the jobtypes tool trim" in s12
+    # tools rollback in section 9.5
+    rb = _sec9(mp)
+    assert r'Remove-Item -Recurse -Force C:\AI\device-router\tools' in rb
+    assert r'$bk\tools-before\EXISTED' in rb
+    assert r"Remove-Item -Recurse -Force C:\AI\device-router\tools-src-merge" in rb
     # laptops: per-machine backup, stop, profile, install, hash verify, rollback
     assert r"backups\worker-merge-" in s12
-    assert "setup-laptop-slave-profile.ps1 -Apply" in s12
-    assert "setup-laptop-slave-profile.ps1 -Rollback -RollbackStamp" in s12
+    assert "setup-laptop-slave-profile.ps1" in s12
+    assert "-File $pscript -Apply" in s12
+    assert "$pscript -Rollback -RollbackStamp" in s12
+    assert "SLAVE-EXISTS" in s12
+    assert "scp C:/AI/device-router/worker.py.new" in s12
     assert "LAPTOP WORKER INSTALLED" in s12
     assert "LAPTOP PROFILE OK" in s12
     assert "scar" in s12 and "acer" in s12
@@ -309,11 +334,14 @@ def test_no_hardcoded_job_count_in_expected_checks():
     s7 = _sec7(mp)
     assert "assert n==int(sys.argv[1]), (n, sys.argv[1])" in s7
     assert "legacy==int(sys.argv[1])" in s7
+    assert "pid files missing after start" in s7
     assert "STATE OK jobs" in s7
     assert "PAUSED disappeared before the smoke" in s7
     assert "dispatcher started pid=$dp dispatcher_sha=$dh config_sha=$ch" in s7
     assert "heartbeat hashes mismatch" in s7
-    assert "Select-String -Path C:\\AI\\device-router\\dispatcher.log -Pattern 'Traceback'" in s7
+    # R3-PLAN non-blocking fix: tracebacks are counted ONLY after the new dispatcher startup line
+    assert "TRACEBACKS-AFTER-START" in s7
+    assert "idx[-1]" in s7
 
 
 def test_routing_config_doc_c2_and_r2u_rule():
@@ -341,6 +369,8 @@ def test_source_hash_lines_match_all_files():
         ("build-live-dispatcher.ps1", REPO_TUNE / "proposed-live" / "build-live-dispatcher.ps1"),
         ("game-build-example.md", REPO_TUNE / "templates" / "examples" / "game-build-example.md"),
         ("worker-reconciled.py", REPO_TUNE / "proposed-live" / "worker-reconciled.py"),
+        ("jobtypes.py", REPO_TUNE.parents[1] / "repo-B" / "tune" / "tools-b" / "jobtypes.py"),
+        ("job-types.json", REPO_TUNE.parents[1] / "repo-B" / "tune" / "config-b" / "job-types.json"),
     ]
     for name, path in files:
         m = re.search(r"`[^`\n]*" + re.escape(name) + r"` = `([0-9a-f]{64})`", s16)
@@ -354,6 +384,19 @@ def test_source_hash_lines_match_all_files():
         assert m.group(1) == hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def test_docs_point_at_authoritative_worker_step():
+    PLIVE = REPO_TUNE / "proposed-live"
+    sl = (PLIVE / "slave-jobs" / "README.md").read_text(encoding="utf-8")
+    lr = (PLIVE / "laptop-runners" / "README.md").read_text(encoding="utf-8")
+    assert "DO NOT patch live worker.py here" in sl
+    assert "dispatcher-merge-plan.md` section 12" in sl
+    assert "must NOT be git-applied" in sl
+    assert "Do not hand-reverse `worker.py.patch` on live" in sl
+    assert "dispatcher-merge-plan.md` section 13" in lr
+    assert "section 12.3" in lr and "section 8.2" in lr and "12.1b" in lr
+    assert "tools dir" in lr
+
+
 TESTS = [
     test_plan_has_the_expected_sections_in_order,
     test_final_backup_is_taken_after_stop_hashed_and_verified,
@@ -365,6 +408,7 @@ TESTS = [
     test_integrated_abcd_b7_run_order_references_repo_d,
     test_no_hardcoded_job_count_in_expected_checks,
     test_routing_config_doc_c2_and_r2u_rule,
+    test_docs_point_at_authoritative_worker_step,
     test_source_hash_lines_match_all_files,
 ]
 

@@ -78,7 +78,7 @@ step while the router is stopped and before the single unpause:
 - the smoke's laptop routing overlay (temporary `devices.*.disabled` flags) is always restored byte-for-byte to
   `config.reconciled.json` and hash-verified (merge plan section 8.4).
 
-## R1-U / R2-U Unreal rule (no config key; code-enforced)
+## R1-U / R2-U Unreal rule, R3-U detection (no config key; code-enforced)
 
 Boss rule 07:33 PT Dec 17: any Unreal job or sub-job goes to the NUC first, then the Scar, and to the Acer ONLY as a
 last resort when the NUC and the Scar are both unavailable (offline) or over their RAM gates (NUC 80%, Scar 85%).
@@ -86,28 +86,56 @@ Hard Unreal jobs never go to the Acer (hard never goes to the Acer at all, R1-C 
 rule is in `dispatcher.py` (`UNREAL_ORDER`, `UNREAL_LAST_RESORT`) like `HARD_NEVER_DEVICES`, so a live config with
 or without `overflow_order` behaves the same.
 
-Detection (`detect_unreal` / `is_unreal_job(job, parent=None)`), R1-U plus R2-U fixes:
-1. brief header `unreal: yes|true|1` -> Unreal;
-2. brief header `unreal: no|false|0` is NOT an override when a definitive marker (rule 3 or 4) is present: the job
+Detection (`detect_unreal` / `is_unreal_job(job, parent=None)`), current rule (R1-U, R2-U, R3-U):
+1. brief header `unreal: yes|true|1|y|on|enabled` -> Unreal (the first word counts, so `yes (UE project)` is yes); an
+   unknown value is ignored with a WARNING;
+2. brief header `unreal: no|false|0` (also `n|off|disabled`) is NOT an override when a definitive marker (rule 3 or 4) is present: the job
    is still treated as Unreal and a WARNING is logged (`unreal: no conflicts with Unreal markers ...`); the negative
    flag only stands for a brief with no definitive marker (checked at intake, child job and direct launch);
-3. `kind:` containing `unreal` in any case (`unreal`, `unreal-cpp`, `unreal-blueprint`, ...) -> Unreal;
-4. a clear engine marker anywhere in the brief text, in ANY case with word boundaries: `.uproject` / `.uplugin`,
-   `unreal engine`, `unreal editor`, `unreal 4` / `unreal 5`, `ue4` / `ue5` / `UE-5` / `UE 5`, `Unreal C++`,
-   `Unreal Blueprint(s)`, `UnrealEditor` / `UnrealBuildTool` / `UnrealPak` / `RunUAT` / `BuildCookRun`, or
-   cook/cooking/cooked/package/packaging within 40 chars of `unreal`/`unreal engine`/`ue5` on one line;
+3. `kind:` containing `unreal` in any case (kinds `unreal-*`: `unreal`, `unreal-cpp`, `unreal-blueprint`, ...) -> Unreal,
+   as the job's own kind or as a `kind:` header inside the brief text of a child job;
+4. a clear engine marker anywhere in the brief text or the title (the file name when there is no `title:`),
+   in ANY case with word boundaries: `.uproject` / `.uplugin` / `.uasset` / `.umap`, `unreal engine` / `unreal-engine` /
+   `unreal_engine` / `UnrealEngine`, `unreal editor`, `unreal project` / `unreal game` / `unreal level`, `unreal 4` /
+   `unreal 5`, `ue4` / `ue5` / `UE-5` / `UE 5`, `UE4Editor` / `UE5Editor`, `unreal-cpp` and the other `unreal-*` kind
+   words, `Unreal C++`, `Unreal Blueprint(s)`, `UnrealEditor` / `UnrealBuildTool` / `UnrealPak` / `RunUAT` /
+   `BuildCookRun`. One exception to "any case": cook/cooking/cooked/package/packaging within 40 chars of `Unreal`,
+   `Unreal Engine` or `UE5` on one line counts only with the engine name written with capitals;
 5. otherwise not Unreal: bare `unreal` prose ("unreal results", "unreal deal", "feels unreal"), "a blueprint for
    the app", "package", "cook", "UE" alone never trigger;
 6. children: `is_unreal_job(job, parent=None)` is True when the job is Unreal itself OR its parent job is Unreal -
-   a child job of an Unreal parent inherits `unreal: true`; swarm/B7 call it with the parent job (it also accepts
-   `make_job(..., parent=parent_job)` children).
+   a child job of an Unreal parent inherits `unreal: true`, and an `unreal: no` on the child does not cancel it. The
+   parent can be the parent job, an embedded `job["parent"]`, or a parent job id known to the dispatcher state.
+   `is_unreal_job` only answers; it does not store the flag on the child. Swarm/B7 therefore create the child with
+   `make_job(..., parent=parent_job)`, set `child["unreal"] = True`, or embed the parent;
+7. jobs queued before the merge (no `unreal` field) are checked again from their brief file when the new dispatcher
+   starts (`UNREAL-BACKFILL` log lines); if the brief file cannot be read, the check is repeated before dispatch.
 
 Routing: `UNREAL_ORDER = {"hard": ["nuc", "scar"], "easy": ["nuc", "scar", "acer"]}` - NUC under 80%, then Scar
 under 85%, then (EASY Unreal only) Acer under 85% when NUC and Scar are both ineligible (offline, worker not
-running, over RAM gate, max_jobs reached, infra-avoided). A held Unreal job stays queued with
+running, over RAM gate, max_jobs reached, infra-avoided, Scar busy-app guard below). A held Unreal job stays queued with
 `no device room (unreal hard: NUC and Scar unavailable or over RAM gate; Acer never for hard)` or the matching
 `unreal easy` reason. ROUTE lines for Unreal jobs carry `unreal=yes` after `prio=`; non-Unreal lines are unchanged.
 The same `route()` runs for new jobs, retries, infra requeues, offline rerouting, schedule and the direct-launch
 guard; B7 swarm children use the same router (`is_unreal_job(child, parent=parent_job)`, or set `"unreal": true` on
 the child, give it a kind containing unreal or a title/`brief`/`text` with a clear marker). No live config change is
 required for this rule.
+
+## X3 Scar busy-app rule (owner, 2026-12-17 11:32; code-enforced, on by default)
+
+While Unreal or Blender runs on the Scar, the Scar gets ZERO jobs of any kind: easy, hard, Unreal, retries, infra
+requeues and swarm children. Process names (without `.exe`, any case): `UnrealEditor`, `UE4Editor`, `UE5Editor`,
+`UnrealBuildTool`, `ShaderCompileWorker`, `UnrealEditor-Cmd`, `CrashReportClientEditor`, `blender`.
+
+- Hard jobs (Unreal or not) then run only on the NUC under its 80% gate, otherwise they stay queued; never the Acer.
+- Easy jobs go NUC, then Acer under 85%. Easy Unreal jobs may use the Acer as their last resort, because the Scar
+  counts as unavailable.
+- The dispatcher reads the Scar process list over ssh every tick and again right before a launch. If it cannot read the
+  list, the Scar counts as busy (fail closed). Log: `SKIP scar: Unreal or Blender running (treated as busy)` or
+  `SKIP scar: application probe failed or timed out (treated as busy)`; ROUTE lines show `scar Unreal or Blender
+  running`.
+- A job already running on the Scar is not killed when one of these apps starts.
+- Optional config keys; the `dispatcher.py` defaults already match, so nothing has to be added to the live config:
+  `scar_guard_enabled` (default true) and `scar_guard_processes` (default: the list above). The merge refuses a live
+  config with `scar_guard_enabled: false`.
+- Deploy, live check and rollback: merge plan sections 5.1 and 8.4.

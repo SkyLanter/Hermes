@@ -287,10 +287,10 @@ def test_pin_pushed_before_brief():
         seen = {}
         real_push = D.push_brief
 
-        def spy(name, dev, key, src):
+        def spy(name, dev, key, src, c):
             seen["pin_exists"] = (D.BASE / "inbox" / (key + ".pin.json")).is_file()
             seen["key"] = key
-            return real_push(name, dev, key, src)
+            return real_push(name, dev, key, src, c)
 
         D.push_brief = spy
         try:

@@ -540,17 +540,18 @@ def remote_env(name):
     """Env whose jobs can be launched for real on a simulated Scar with its own disk."""
     env = Env(name, devices=DEV2)
     scar = ScarDisk(env.tmp / "scar-disk")
-    saved = {k: getattr(D, k) for k in ("RealTransport", "push_swarm_child", "push_brief")}
+    saved = {k: getattr(D, k) for k in ("RealTransport", "push_swarm_child", "push_brief", "run")}
 
     def push_child(name, dev, key, meta):
         (scar.inbox / (key + ".swarm.json")).write_text(json.dumps(meta), encoding="utf-8")
         return True
 
-    def push_brief(name, dev, key, src):
+    def push_brief(name, dev, key, src, c=None):
         shutil.copyfile(src, scar.inbox / (key + ".md"))
         return True
 
     D.RealTransport = lambda: scar
+    D.run = lambda *args, **kwargs: (0, "clear", "")  # Simulated Scar process probe
     D.push_swarm_child = push_child
     D.push_brief = push_brief
 

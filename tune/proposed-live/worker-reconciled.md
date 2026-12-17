@@ -10,7 +10,7 @@ Status: PROPOSED (test copy only). Nothing merged or deployed to the live router
   `PROVIDER_PINS` / `validate_provider_pin` / `read_provider_pin` block.
 - In `repo` (branch `tune`) it exists ONLY as `tune\proposed-live\worker-reconciled.py`. Since [B7d2]
   (commits `bfdf3e2` and `c929ceb` on branch `tune`) that file is a 5-line [B7d2] provenance header
-  (source repo-B7 tune-B7 commit `d7ecf40`, body sha256) followed by a body byte-identical to the source
+  (source repo-B7 tune-B7 after commit `2eed1af`, body sha256) followed by a body byte-identical to the source
   (`tail -n +6` sha256 equals the sha256 above). Do not edit the copy.
 - REWORK1 C reported that it made **no** `worker.py` change (`tune\proposed-live\worker-patch-from-R1-C.md`:
   C1/C4 are dispatcher + tools, C2 is the laptop profile script). The C3 `resolve_job_profile` already in

@@ -89,7 +89,7 @@ Routing core (Batch C1, audit F3-4 / F3-6 / F3-7 / E-6). Every feature has a con
     design, prototype, build, polish) is held during peak unless >= peak_min_offpeak (0.70) of its expected_minutes[type]
     falls in off-peak; brief header urgent: yes bypasses the hold. Running jobs continue; providers never change.
 """
-import base64, ctypes, datetime, hashlib, json, os, queue, re, shutil, sqlite3, subprocess, sys, threading, time
+import base64, ctypes, datetime, hashlib, json, math, os, queue, re, shutil, sqlite3, subprocess, sys, threading, time
 from pathlib import Path
 
 BASE = Path(r"C:\AI\shared\hermes-tuning\test-dispatcher")
@@ -155,6 +155,9 @@ DEFAULT_CFG = {
     "nuc_first": True,
     # R1-C C4: hard overflow is Scar ONLY - the Acer is never a hard-job device (also enforced in code by
     # HARD_NEVER_DEVICES, so a config that still lists acer for hard cannot send a hard job there).
+    "scar_guard_enabled": True,
+    "scar_guard_processes": ["UnrealEditor", "UnrealEditor-Cmd", "UE4Editor", "UE5Editor",
+                             "UnrealBuildTool", "ShaderCompileWorker", "CrashReportClientEditor", "blender"],
     "overflow_order": {"hard": ["scar"], "easy": ["acer", "scar"]},
     # R1-C C1: result-copy timeout = clamp(base + bytes/transfer_min_bps, base, max); retries = extra attempts.
     "transfer_base_s": 120, "transfer_min_bps": 1048576, "transfer_max_s": 7200, "transfer_retries": 2,
@@ -311,6 +314,54 @@ def tick_p95(values):
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
 
 
+def scar_guard(c, name):
+    return name == "scar" and (c or {}).get("scar_guard_enabled", True) is not False
+
+
+def busy_reason(st):
+    for key in ("busy_app", "unreal_or_blender_running"):
+        if key in st and st[key] is not False:
+            return "Unreal or Blender running" if st[key] is True else "application probe failed"
+    return ""
+
+
+def scar_busy(c, dev, rep, publish_key=None):
+    """Fail closed on missing reports, SSH errors and incomplete process listings."""
+    reason = busy_reason(rep or {})
+    if rep is not None and not reason:
+        try:
+            names = c.get("scar_guard_processes", DEFAULT_CFG["scar_guard_processes"])
+            if not isinstance(names, list) or not names or not all(
+                    isinstance(n, str) and re.fullmatch(r"[\w.-]+", n) for n in names):
+                raise ValueError("invalid scar_guard_processes")
+            targets = ",".join("'" + n.removesuffix(".exe") + "'" for n in names)
+            # Recheck on the remote host immediately before making a staged brief visible.
+            publish = ""
+            if publish_key is not None:
+                path = "C:/AI/device-router/inbox/" + publish_key.replace("'", "''")
+                publish = f"Move-Item -LiteralPath '{path}.tmp' -Destination '{path}.md' -Force; "
+            ps = ("$ErrorActionPreference='Stop'; $names=@(" + targets + "); "
+                  "$p=@(Get-Process -ErrorAction Stop); if (!$p.Count) {exit 1}; "
+                  "if ($p | Where-Object {$names -contains $_.ProcessName}) {'busy'} else {" + publish + "'clear'}")
+            rc, out, _ = run(SSH + [dev["ssh"], _ps_command(ps)], 10)
+            if rc == 0 and out.strip() == "clear":
+                return False
+            reason = "Unreal or Blender running" if rc == 0 and out.strip() == "busy" else ""
+        except Exception:
+            reason = ""
+    log("SKIP scar: " + (reason or "application probe failed or timed out") + " (treated as busy)")
+    return True
+
+
+def guarded_report(c, name, dev):
+    rep = report(name, dev)
+    if scar_guard(c, name):
+        busy = scar_busy(c, dev, rep)
+        if rep is not None:
+            rep["busy_app"] = busy
+    return rep
+
+
 def report(name, dev):
     if dev.get("local"):
         rc, out, err = run([sys.executable, WORKER, "--report"], 30)
@@ -324,7 +375,7 @@ def report(name, dev):
         return None
 
 
-def push_brief(name, dev, key, src):
+def push_brief(name, dev, key, src, c=None):
     if dev.get("local"):
         shutil.copyfile(src, BASE / "inbox" / (key + ".tmp"))
         os.replace(BASE / "inbox" / (key + ".tmp"), BASE / "inbox" / (key + ".md"))
@@ -334,6 +385,8 @@ def push_brief(name, dev, key, src):
     if rc != 0:
         log(f"PUSH-FAIL {key} -> {name}: {err.strip()[:200]}")
         return False
+    if scar_guard(c, name):
+        return not scar_busy(c or DEFAULT_CFG, dev, {}, publish_key=key)
     rc, _, err = run(SSH + [dev["ssh"], f"Move-Item -Force C:\\AI\\device-router\\inbox\\{key}.tmp C:\\AI\\device-router\\inbox\\{key}.md"], 30)
     return rc == 0
 
@@ -930,18 +983,107 @@ def parse_headers(text):
 #   2. definitive evidence (kind / clear marker)        -> Unreal; if header "unreal: no" -> WARNING + Unreal
 #   3. brief header "unreal: no" (false/0/n), no evidence -> NOT Unreal (explicit)
 #   4. otherwise NOT Unreal.
-UNREAL_HEADER_YES = ("yes", "true", "1", "y")
-UNREAL_HEADER_NO = ("no", "false", "0", "n")
+UNREAL_HEADER_YES = ("yes", "true", "1", "y", "on", "enabled", "enable")
+UNREAL_HEADER_NO = ("no", "false", "0", "n", "off", "disabled", "disable")
+_STATE_JOBS = None   # latest loaded jobs map (D.__init__/save) for parent job-id lookups
+
+
+_UNREAL_WARNED = set()
+
+
+def _warn_unreal(jid, category, message):
+    key = (jid, category)
+    if jid and jid != "?":
+        if key in _UNREAL_WARNED:
+            return
+        _UNREAL_WARNED.add(key)
+    log(message)
+
+
+def _lookup_job_id(pid):
+    """R3-U 4: resolve a parent job id from the live jobs map, falling back to dispatcher-state.json."""
+    pid = str(pid or "").strip()
+    if not pid:
+        return None
+    if isinstance(_STATE_JOBS, dict):
+        pj = _STATE_JOBS.get(pid)
+        if isinstance(pj, dict):
+            return pj
+    try:
+        st = lj(STATEF, {})
+        if isinstance(st, dict) and isinstance(st.get("jobs"), dict):
+            pj = st["jobs"].get(pid)
+            if isinstance(pj, dict):
+                return pj
+    except Exception:
+        pass
+    return None
+
+
+def _parent_is_unreal(parent, depth=0):
+    """True when parent (job dict, bool flag, or job id string looked up in dispatcher state) is Unreal."""
+    if depth >= 64:
+        return False
+    if parent is None:
+        return False
+    if isinstance(parent, bool):
+        return parent
+    if isinstance(parent, dict):
+        return is_unreal_job(parent, _depth=depth + 1)
+    if isinstance(parent, str):
+        s = parent.strip()
+        if not s:
+            return False
+        low = s.lower()
+        if low in UNREAL_HEADER_YES or low == "unreal":
+            return True
+        if low in UNREAL_HEADER_NO:
+            return False
+        pj = _lookup_job_id(s)
+        if pj is None:
+            _warn_unreal(s, "missing-parent", f"WARNING Unreal parent job {s!r} not found")
+            return False
+        return is_unreal_job(pj, _depth=depth + 1)
+    return False
+
+
+def _unreal_flag(v):
+    """R3-U 6: parse an unreal flag / header value -> (state, shown). state is True/False for common truthy/falsy
+    words (yes/true/1/y/on/enabled, no/false/0/n/off/disabled; leading word wins so 'yes (UE project)' is yes),
+    None when absent or unrecognised. shown is the actual value text (never None) for WARNING messages."""
+    if v is None:
+        return None, ""
+    if isinstance(v, bool):
+        return v, "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return bool(v), str(v)
+    raw = str(v).strip()
+    if not raw:
+        return None, ""
+    m = re.match(r"([a-z0-9]+)", raw.lower())
+    tok = m.group(1) if m else raw.lower()
+    if tok in UNREAL_HEADER_YES or tok == "unreal":
+        return True, raw
+    if tok in UNREAL_HEADER_NO:
+        return False, raw
+    return None, raw
+
+
 UNREAL_MARKER_RES = (
+    ("unreal-kind", re.compile(r"(?<![A-Za-z0-9])unreal[-_](?:cpp|c\+\+|blueprints?|engine|editor|projects?|games?|levels?|cook|packag(?:e|ing)|build)(?![A-Za-z])", re.I)),
     ("uproject", re.compile(r"(?<![\w.-])[\w.-]*\.uproject\b", re.I)),
     ("uplugin", re.compile(r"(?<![\w.-])[\w.-]*\.uplugin\b", re.I)),
     ("ue4-ue5", re.compile(r"(?<![A-Za-z0-9])UE[ -]?[45](?:\.[0-9]+)?(?![A-Za-z0-9])", re.I)),
-    ("unreal-engine", re.compile(r"\bunreal\s+engine\b", re.I)),
-    ("unreal-editor", re.compile(r"\bunreal\s+editor\b", re.I)),
+    ("ue-editor", re.compile(r"(?<![A-Za-z0-9])UE[45](?:Editor|BuildTool|Pak)(?![A-Za-z0-9])", re.I)),
+    ("unreal-engine", re.compile(r"(?<![A-Za-z0-9])unreal[\s_-]*engine(?![A-Za-z])", re.I)),
+    ("unreal-editor", re.compile(r"(?<![A-Za-z0-9])unreal[\s_-]+editor(?![A-Za-z])", re.I)),
+    ("unreal-domain", re.compile(r"(?<![A-Za-z0-9])unreal[\s_-]+(?:projects?|games?|levels?)(?![A-Za-z])", re.I)),
     ("unreal-4-5", re.compile(r"\bunreal\s+(?:engine\s+)?[45](?:\.[0-9]+)?\b", re.I)),
     ("unreal-cpp", re.compile(r"\bunreal\s+c\+\+", re.I)),
     ("unreal-blueprint", re.compile(r"\bunreal\s+blueprints?\b", re.I)),
     ("unreal-tools", re.compile(r"\b(?:UnrealEditor|UnrealBuildTool|UnrealPak|RunUAT|BuildCookRun)\b", re.I)),
+    ("uasset", re.compile(r"(?<![\w.-])[\w.-]*\.uasset\b", re.I)),
+    ("umap", re.compile(r"(?<![\w.-])[\w.-]*\.umap\b", re.I)),
     ("unreal-cook-package", re.compile(r"(?i:\b(?:cook|cooking|cooked|package|packaging)\b)[^\n]{0,40}\b(?:Unreal(?:\s+Engine)?|UE5)\b")),
     ("unreal-cook-package", re.compile(r"\b(?:Unreal(?:\s+Engine)?|UE5)\b[^\n]{0,40}(?i:\b(?:cook|cooking|cooked|package|packaging)\b)")),
 )
@@ -969,21 +1111,23 @@ def detect_unreal(text, kind="", header=None, jid=""):
     text = text or ""
     if header is None:
         header = parse_headers(text).get("unreal", "")
-    h = str(header or "").strip().lower()
-    if h in UNREAL_HEADER_YES:
-        return True, "header unreal: yes"
+    flag, shown = _unreal_flag(header)
+    if flag is None and shown:
+        _warn_unreal(jid, "unknown", f"WARNING detect_unreal {jid or '?'}: unrecognised unreal header value {shown!r} ignored (use yes/no)")
+    if flag is True:
+        return True, f"header unreal: {shown}"
     ev, why = _unreal_evidence(text, kind)
     if ev:
-        if h in UNREAL_HEADER_NO:
-            log(f"WARNING detect_unreal {jid or '?'}: explicit unreal: {h} ignored - definitive Unreal evidence "
+        if flag is False:
+            _warn_unreal(jid, "contradiction", f"WARNING detect_unreal {jid or '?'}: explicit unreal: {shown} ignored - definitive Unreal evidence "
                 f"({why}); job treated as Unreal")
         return True, why
-    if h in UNREAL_HEADER_NO:
-        return False, f"header unreal: {h}"
+    if flag is False:
+        return False, f"header unreal: {shown}"
     return False, ""
 
 
-def is_unreal_job(j, parent=None):
+def is_unreal_job(j, parent=None, *, _depth=0):
     """R1-U/R2-U public predicate, shared by the dispatcher router and B7 swarm children (one router, no duplicated
     routing). Signature: is_unreal_job(job_dict, parent=None) -> bool.
 
@@ -1002,36 +1146,39 @@ def is_unreal_job(j, parent=None):
         return False
     jid = j.get("id") or "?"
     u = j.get("unreal")
-    pos = neg = False
-    if isinstance(u, bool):
-        pos, neg = u, not u
-    elif u is not None:
-        if isinstance(u, str):
-            s = u.strip().lower()
-            if s in UNREAL_HEADER_NO:
-                neg = True
-            elif s in UNREAL_HEADER_YES or s == "unreal":
-                pos = True
-        else:
-            pos = bool(u)
-            neg = not pos
+    flag, shown = _unreal_flag(u)
+    pos = flag is True
+    neg = flag is False
+    neg_val = shown if neg else ""
+    if flag is None and shown:
+        _warn_unreal(jid, "unknown", f"WARNING is_unreal_job {jid}: unrecognised unreal flag value {shown!r} ignored (use yes/no)")
     if pos:
         return True
-    # a planner child dict carrying its brief text: an `unreal:` header line inside brief/text still counts
-    hdr = ""
+    # a planner child dict carrying its brief text: `unreal:` and `kind:` header lines inside brief/text count
+    # (R3-U Astra blocking: kind: unreal-cpp inside an embedded brief is definitive evidence, not only top-level kind)
+    kind_hdrs = []
     for key in ("brief", "text"):
         t = j.get(key)
         if isinstance(t, str) and t.strip():
-            hv = parse_headers(t).get("unreal", "")
+            meta = parse_headers(t)
+            hv = meta.get("unreal", "")
             if hv:
-                hdr = str(hv).strip().lower()
-                break
-    if hdr in UNREAL_HEADER_YES:
+                hflag, hshown = _unreal_flag(hv)
+                if hflag is None and hshown:
+                    _warn_unreal(jid, "unknown", f"WARNING is_unreal_job {jid}: unrecognised unreal header value {hshown!r} in {key} "
+                        f"ignored (use yes/no)")
+                elif hflag is True:
+                    pos = True
+                elif hflag is False:
+                    neg = True
+                    neg_val = hshown
+            kh = meta.get("kind", "")
+            if kh:
+                kind_hdrs.append(str(kh).strip())
+    if pos:
         return True
-    if hdr in UNREAL_HEADER_NO:
-        neg = True
     # U-2: definitive evidence on the job itself (never hidden by an explicit negative flag)
-    kind = str(j.get("kind") or "")
+    kind = " ".join(k for k in ([str(j.get("kind") or "").strip()] + kind_hdrs) if k)
     ev = False
     why = ""
     texts = []
@@ -1039,31 +1186,21 @@ def is_unreal_job(j, parent=None):
         t = j.get(key)
         if isinstance(t, str) and t.strip():
             texts.append(t)
-    if texts:
-        ev, why = _unreal_evidence("\n".join(texts), kind)
-    elif "unreal" in kind.lower():
-        ev, why = True, f"kind {kind.lower()} contains unreal"
+    ev, why = _unreal_evidence("\n".join(texts), kind)
     if ev:
         if neg:
-            log(f"WARNING is_unreal_job {jid}: explicit unreal: {u} ignored - definitive Unreal evidence ({why}); "
-                f"job treated as Unreal")
+            _warn_unreal(jid, "contradiction", f"WARNING is_unreal_job {jid}: explicit unreal: {neg_val} ignored - definitive Unreal evidence "
+                f"({why}); job treated as Unreal")
         return True
-    # U-3: child inherits unreal: true from an Unreal parent
-    if parent is None and isinstance(j.get("parent"), dict):
+    # U-3: child inherits unreal: true from an Unreal parent (dict, bool, or job id string in dispatcher state)
+    if parent is None and isinstance(j.get("parent"), (dict, bool, str)):
         parent = j.get("parent")
-    parent_on = False
-    if isinstance(parent, dict):
-        parent_on = is_unreal_job(parent)
-    elif isinstance(parent, bool):
-        parent_on = parent
-    elif isinstance(parent, str):
-        parent_on = parent.strip().lower() in UNREAL_HEADER_YES or parent.strip().lower() == "unreal"
-    if parent_on:
+    if _parent_is_unreal(parent, _depth):
         if neg:
-            log(f"WARNING is_unreal_job {jid}: explicit unreal: {u} on child ignored - parent job is Unreal; "
+            _warn_unreal(jid, "contradiction", f"WARNING is_unreal_job {jid}: explicit unreal: {neg_val} on child ignored - parent job is Unreal; "
                 f"child treated as Unreal")
         return True
-    return False
+    return bool(j.get("unreal_pending"))
 
 
 def make_job(jid, stem, text, c, parent=None):
@@ -1073,6 +1210,7 @@ def make_job(jid, stem, text, c, parent=None):
     the job Unreal and logs a WARNING (R2-U U-2)."""
     meta = parse_headers(text)
     diff, review, notify, title = parse_brief(text, c)
+    resolved_title = title or stem or ""
     kind = (meta.get("kind") or "").strip().lower()
     game_hdr = (meta.get("game") or "").strip()
     game_slug = "-".join(slug_tokens(game_hdr)) if game_hdr else derive_game_slug(title or stem, jid)
@@ -1084,13 +1222,19 @@ def make_job(jid, stem, text, c, parent=None):
     if prio not in PRIORITIES:
         prio = "normal"
     urgent = (meta.get("urgent") or "").strip().lower() in ("yes", "true", "1")
-    unreal, unreal_why = detect_unreal(text, kind, meta.get("unreal"), jid=jid)
-    if not unreal and parent is not None and is_unreal_job(parent):
-        if str(meta.get("unreal") or "").strip().lower() in UNREAL_HEADER_NO:
-            log(f"WARNING make_job {jid}: explicit unreal: {meta.get('unreal')} ignored - parent job is Unreal; "
+    # R3-U 3: detection sees the resolved title too (title header, else the brief file stem) so a stem marker is
+    # detected at intake instead of producing a misleading "explicit unreal: False ignored" warning later.
+    det_text = text or ""
+    if resolved_title and resolved_title not in det_text:
+        det_text = det_text + "\n" + resolved_title
+    unreal, unreal_why = detect_unreal(det_text, kind, meta.get("unreal"), jid=jid)
+    if not unreal and parent is not None and _parent_is_unreal(parent):
+        uflag, ushown = _unreal_flag(meta.get("unreal"))
+        if uflag is False:
+            _warn_unreal(jid, "contradiction", f"WARNING make_job {jid}: explicit unreal: {ushown} ignored - parent job is Unreal; "
                 f"child treated as Unreal")
         unreal, unreal_why = True, "inherited from Unreal parent"
-    return {"id": jid, "title": title or stem, "difficulty": diff, "review": review, "notify": notify,
+    return {"id": jid, "title": resolved_title, "difficulty": diff, "review": review, "notify": notify,
             "state": "queued", "attempt": 0, "counted_attempts": 0, "retries": 0, "review_loops": 0, "stage": _stage_of(text),
             "queued_at": time.time(), "game": game_slug, "kind": kind, "game_header": game_hdr, "is_build": is_build,
             "type": jtype, "priority": prio, "urgent": urgent,
@@ -1157,7 +1301,8 @@ Write `done.json` (valid JSON) in the job root next to `result.md`:
 
 The gate checks the following; it passes only when ALL of these hold:
 1. done.json is a JSON object with schema "hermes-done/1", status "complete", and a valid kind ({kinds}).
-2. self_score >= 9 and loops >= 5; loop_scores is a list of at least `loops` numbers (record one score per loop).
+2. self_score >= 9 and loops >= 5; loop_scores is a list of at least `loops` numbers (record one score per loop;
+   the example below has loop_scores length == loops).
 3. ledger_ok is true (numbers ledger + one fresh full re-read of result.md done after the last change) and
    processes_stopped is true (a JSON boolean, not a string; stop every server/browser/node process you started).
 4. result.md exists, its self-score line equals done.json self_score, and it ends with exactly these two lines:
@@ -1338,9 +1483,15 @@ def read_self_report(d):
 
 # ---- done.json gate (contract section 'Gate') -------------------------------------------------------------
 def _gate_num(v):
+    """Finite number only: rejects bools, non-numbers and NaN/Infinity (json.loads accepts NaN/Infinity literals,
+    so a done.json with NaN self_score/loops/loop_scores must fail the gate cleanly; R3-U 7)."""
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
-    return float(v)
+    try:
+        f = float(v)
+    except Exception:
+        return None
+    return f if math.isfinite(f) else None
 
 
 def _gate_path_ok(rel):
@@ -1924,6 +2075,8 @@ def device_check(c, j, name, st, now, cost=None):
         return False, "disabled", {}
     if not st or not st.get("online"):
         return False, "offline", {}
+    if scar_guard(c, name) and busy_reason(st):
+        return False, busy_reason(st), {}
     if st.get("worker_alive") is False:
         return False, "worker not running", {}
     av = (j.get("avoid") or {}).get(name, 0)
@@ -2056,8 +2209,50 @@ class D:
             if "counted_attempts" not in j:
                 # Crash/timeout attempts only; review fix loops do not count toward max_attempts.
                 j["counted_attempts"] = 0 if int(j.get("review_loops", 0) or 0) > 0 else int(j.get("attempt", 0) or 0)
-        if st.get("gate_since") != gs:
-            self.save()  # persist on the first start of the gate code so later starts reuse it
+        global _STATE_JOBS
+        _STATE_JOBS = self.jobs
+        n_backfill = 0
+        try:
+            n_backfill = self.backfill_unreal()
+        except Exception as e:
+            log(f"WARNING backfill_unreal failed: {e}")
+        if st.get("gate_since") != gs or n_backfill:
+            self.save()  # persist gate cutover / backfilled unreal flags
+
+    def backfill_unreal(self, job=None):
+        """Classify active legacy jobs. Retry unavailable briefs before dispatch."""
+        changed = 0
+        items = self.jobs.items() if job is None else [(job["id"], job)]
+        for jid, j in items:
+            if not isinstance(j, dict) or j.get("state") in (
+                    "done", "failed", "cancelled", "superseded", "ready-for-qa", "review-failed"):
+                continue
+            if "unreal" in j and j.get("unreal") is not None:
+                continue
+            text = None
+            for b in (SHARED / jid / "brief.md", JOBS_LOCAL / jid / "brief.md"):
+                try:
+                    if b.is_file():
+                        text = b.read_text(encoding="utf-8", errors="replace")
+                        break
+                except Exception:
+                    pass
+            meta = parse_headers(text) if text else {}
+            kind = " ".join(k for k in (str(j.get("kind") or "").strip(), str(meta.get("kind") or "").strip()) if k)
+            title = str(j.get("title") or "")
+            det_text = text or ""
+            if title and title not in det_text:
+                det_text = det_text + "\n" + title
+            on, why = detect_unreal(det_text, kind, meta.get("unreal", ""), jid=jid)
+            if text is None and not on:
+                j["unreal_pending"] = True
+                continue
+            j.pop("unreal_pending", None)
+            j["unreal"] = bool(on)
+            j["unreal_marker"] = why or "backfill from brief file"
+            changed += 1
+            log(f"UNREAL-BACKFILL {jid}: unreal={bool(on)} ({j['unreal_marker']})")
+        return changed
 
     def normalize_proto_briefs(self):
         """Add stage: prototype to queued prototype briefs (name contains proto/prototype) that lack it."""
@@ -2091,6 +2286,8 @@ class D:
                 pass
 
     def save(self):
+        global _STATE_JOBS
+        _STATE_JOBS = self.jobs
         st = {"jobs": self.jobs, "last_launch": self.last_launch}
         gs = getattr(self, "gate_since", None)
         if gs is not None:
@@ -2271,6 +2468,8 @@ class D:
         rep = self.reports.get(name)
         if not rep:
             return False, "offline"
+        if scar_guard(c, name) and busy_reason(rep):
+            return False, busy_reason(rep)
         if not rep.get("worker_alive"):
             return False, "worker not running"
         last = float(self.last_launch.get(name, 0))
@@ -2300,6 +2499,8 @@ class D:
                   "disabled": bool(dev.get("disabled")),
                   "running": sum(1 for x in self.jobs.values() if x.get("state") == "running" and x.get("device") == name),
                   "pending_pct": 0.0, "last_launch": last}
+            if scar_guard(c, name):
+                st["busy_app"] = bool(busy_reason(rep or {}))
             pend = 0.0
             for x in self.jobs.values():
                 if x.get("state") == "running" and x.get("device") == name:
@@ -2310,11 +2511,16 @@ class D:
             states[name] = st
         return states
 
+    def _retry_unreal(self, j):
+        if j.get("unreal_pending") and self.backfill_unreal(j):
+            self.save()
+
     def route_job(self, c, j, now=None, health=None):
         """F3-4/F3-6/F3-7: routing decision for one job through the shared pure route() function."""
         now = time.time() if now is None else float(now)
         if health is None and c.get("provider_health_enabled", True):
             health = provider_health(c, now)
+        self._retry_unreal(j)
         return route(c, j, self.device_states(c, now), now, health=health)
 
     def pick(self, c, j):
@@ -2421,6 +2627,10 @@ class D:
         if not review_launch and old_counted >= cap:
             self.fail_job(c, j, f"max attempts ({cap}) reached")
             return False
+        if scar_guard(c, name) and scar_busy(c, dev, self.reports.get(name)):
+            if name in self.reports:
+                self.reports[name]["busy_app"] = True
+            return False
         old_key = j.get("key")
         attempt_total = old_attempt + 1
         new_key = f"{j['id']}__a{attempt_total}"
@@ -2471,7 +2681,7 @@ class D:
             except Exception as e:
                 log(f"SWARM-IO-ERR {j['id']}: {e!r} - not started")
                 return False  # never start a swarm job without its shared paths / output sidecar
-        if not push_brief(name, dev, new_key, SHARED / j["id"] / "brief.md"):
+        if not push_brief(name, dev, new_key, SHARED / j["id"] / "brief.md", c):
             self.reports.pop(name, None)
             return False
         j["attempt"] = attempt_total
@@ -2990,6 +3200,7 @@ class D:
                         j["build_wait_note"] = why
                         log(f"BUILD-WAIT {j['id']}: {why}")
                     continue
+            self._retry_unreal(j)
             res = route(c, j, self.device_states(c, now), now, health=h)
             name = res.get("device")
             if not name:
@@ -3036,7 +3247,7 @@ class D:
         for name, dev in c["devices"].items():
             if dev.get("disabled"):
                 continue
-            rep = report(name, dev)
+            rep = guarded_report(c, name, dev)
             if rep is None:
                 self.down_since.setdefault(name, time.time())
                 self.reports.pop(name, None)
@@ -3061,7 +3272,7 @@ class D:
             for lj_ in self.schedule(c):
                 nm = lj_.get("device")
                 if nm and nm in c["devices"]:
-                    rep = report(nm, c["devices"][nm])  # fresh reading right after launch
+                    rep = guarded_report(c, nm, c["devices"][nm])  # fresh reading right after launch
                     if rep:
                         self.reports[nm] = rep
         if not paused:

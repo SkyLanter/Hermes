@@ -170,15 +170,15 @@ def test_unreal_detection_no_false_positives_on_ordinary_prose():
         "Write a blueprint for the app flow and package the zip afterwards; cook up a demo script.",
         "A package deal that looks unreal; this is not a blueprint for success.",
         "Use UE alone as a variable name; the package manager is npm.",
-        "repackage the unreal-engine-sounding docs? no tool chain named here.",  # hyphenated lowercase prose
+        # R3-U 2: "repackage the unreal-engine-sounding docs" is now detected (hyphenated unreal-engine spelling;
+        # false positive = Scar before Acer, explicitly acceptable in the round-3 brief)
         "The plan: fix routing, write docs, review the brief, ship it. No engine work.",
     ]
     for txt in prose:
         on, why = D.detect_unreal(txt, "coding")
-        # the 5th sentence mentions lowercase 'unreal-engine' with hyphens - not one of the clear markers
         assert on is False, (txt, why)
     # markers must be the exact clear tokens; near misses do not trigger
-    for near in ("MyGame.uprojectx", "UE50", "UE", "repackage the unreal-engine-sounding docs", "UnrealBlueprint",
+    for near in ("MyGame.uprojectx", "UE50", "UE", "UnrealBlueprint",
                  "cook the meal for the unreal deal", "package for an unreal price", "notauproject file",
                  "unreal results", "an unreal deal", "feels unreal"):
         on, why = D.detect_unreal(near, "coding")
