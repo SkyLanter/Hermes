@@ -518,20 +518,37 @@ class VaultNoteTests(unittest.TestCase):
             "commits": ["abc1234 [B6] demo commit"], "open_items": ["nothing open"],
         }), encoding="utf-8")
         before = snapshot_tree(job)
+        # [R1-B B5] AUTOMATIC job note = approved sanitized fields only; no result.md prose, no lessons
         res = vault_note_from_job.write_from_job(job, vault_root=self.vault)
         self.assertEqual(snapshot_tree(job), before)
-        self.assertEqual(len(res["lessons_found"]), 3)
+        self.assertEqual(res["lessons_found"], [])
+        self.assertIsNone(res["lesson"], "automatic note must not extract arbitrary result.md prose")
+        self.assertFalse(res["prose_included"])
+        self.assertEqual(res["auto_fields"], list(vault_note_from_job.AUTO_FIELDS))
         self.assertEqual(res["job_result"]["action"], "written")
-        self.assertEqual(res["lesson"]["action"], "written")
 
         job_meta = vault_note.parse_note_file(Path(res["job_result"]["path"]))
         self.assertEqual(job_meta["type"], "job-result")
         self.assertEqual(job_meta["job_id"], job.name)
         self.assertTrue(5 <= len(job_meta["keywords"]) <= 10)
         self.assertIn("9.0/10", job_meta["body"])
-        self.assertIn("verified it with real output", job_meta["body"])
+        self.assertNotIn("verified it with real output", job_meta["body"],
+                         "unrestricted result.md prose must not be copied automatically")
+        self.assertNotIn("Always rerun the linter", job_meta["body"])
+        self.assertIn("Auto fields:", job_meta["body"])
+        rows = vault_note.parse_index_rows(self.vault / "Hermes" / "00-INDEX.md")
+        self.assertEqual(len(rows), 1)
 
-        lesson_meta = vault_note.parse_note_file(Path(res["lesson"]["path"]))
+        # manual opt-in (explicit --include-summary / --include-lessons) adds redacted prose + lesson note
+        res2 = vault_note_from_job.write_from_job(
+            job, vault_root=self.vault, include_summary=True, include_lessons=True, update=True)
+        self.assertEqual(snapshot_tree(job), before)
+        self.assertTrue(res2["prose_included"])
+        self.assertEqual(len(res2["lessons_found"]), 3)
+        self.assertEqual(res2["lesson"]["action"], "written")
+        job_meta2 = vault_note.parse_note_file(Path(res2["job_result"]["path"]))
+        self.assertIn("verified it with real output", job_meta2["body"])
+        lesson_meta = vault_note.parse_note_file(Path(res2["lesson"]["path"]))
         self.assertEqual(lesson_meta["type"], "lesson")
         self.assertEqual(lesson_meta["job_id"], job.name)
         self.assertTrue(5 <= len(lesson_meta["keywords"]) <= 10)
@@ -722,32 +739,155 @@ class VaultNoteTests(unittest.TestCase):
         (job / "done.json").write_text(json.dumps({
             "schema": "hermes-done/1", "job_id": job.name, "kind": "coding",
             "status": "complete", "self_score": 9.0, "loops": 5,
-            "commits": ["abc1234 [B6] fix password=hunter2fake"],
-            "open_items": ["rotate Bearer abcdef123456xyz"],
+            "commits": ["abc1234 [B6] fix password=hunter2fake and pwd: q7"],
+            "open_items": ["rotate Bearer abcdef123456xyz", "password=Zx and token: k3"],
         }), encoding="utf-8")
         before = snapshot_tree(job)
+        # automatic note: structured fields only (result.md prose is NOT auto-copied)
         res = vault_note_from_job.write_from_job(job, vault_root=self.vault)
         self.assertEqual(snapshot_tree(job), before)
         self.assertEqual(res["job_result"]["action"], "written")
-        self.assertIsNotNone(res["lesson"])
-        self.assertEqual(res["lesson"]["action"], "written")
+        self.assertIsNone(res["lesson"], "automatic note must not copy result.md prose")
+        body = vault_note.parse_note_file(Path(res["job_result"]["path"]))["body"]
+        self.assertNotIn("hunter2fake", body)
+        self.assertIn("[REDACTED]", body)
+        # explicit opt-in still redacts result.md prose + lessons (short secrets included)
+        res2 = vault_note_from_job.write_from_job(
+            job, vault_root=self.vault, include_summary=True, include_lessons=True, update=True)
+        self.assertEqual(snapshot_tree(job), before)
+        self.assertIsNotNone(res2["lesson"])
+        self.assertEqual(res2["lesson"]["action"], "written")
+        all_secrets = ("hunter2fake", "abcdef123456xyz", "ZZZZ9999fake", "FAKE",
+                       "q7", "Zx", "k3")
         paths = [
-            Path(res["job_result"]["path"]), Path(res["lesson"]["path"]),
+            Path(res["job_result"]["path"]), Path(res2["lesson"]["path"]),
             self.vault / "Hermes" / "00-INDEX.md",
             self.vault / "Hermes" / "notes" / ".vault-notes.log",
         ]
         for p in paths:
             text = p.read_text(encoding="utf-8")
-            for secret in ("hunter2fake", "abcdef123456xyz", "ZZZZ9999fake", "FAKE"):
+            for secret in all_secrets:
                 self.assertNotIn(secret, text, f"secret leaked into {p.name}: {secret}")
                 self.assertNotIn(secret, p.name)
         for key in ("job_result", "lesson"):
-            for kw in res[key]["keywords"]:
-                for secret in ("hunter2fake", "abcdef123456xyz", "ZZZZ9999fake", "FAKE"):
+            for kw in res2[key]["keywords"]:
+                for secret in all_secrets:
                     self.assertNotIn(secret, kw)
-        for lesson in res["lessons_found"]:
-            for secret in ("hunter2fake", "abcdef123456xyz", "ZZZZ9999fake", "FAKE"):
+        for lesson in res2["lessons_found"]:
+            for secret in all_secrets:
                 self.assertNotIn(secret, lesson)
+
+
+    # 18 --------------------------------------------------------------
+    def test_b5_short_assigned_secrets_any_nonempty_value(self):
+        body = ("Assignments: password=ab pwd: q7 pass: z9 token: k3 secret: m5 "
+                "api_key=w2 Bearer abc. Prose: password rules and token count and "
+                "Bearer tokens stay readable.")
+        res = vault_note.write_note(
+            source="hermes", type="lesson", title="short secrets", body=body,
+            keywords="alpha, bravo, charlie, delta, echo, foxtrot",
+            date="2026-12-17T11:00-08:00", vault_root=self.vault)
+        self.assertEqual(res["action"], "written")
+        self.assertGreaterEqual(res["redacted"], 7, "all 7 short assigned/Bearer secrets redacted")
+        note_text = Path(res["path"]).read_text(encoding="utf-8")
+        index_text = (self.vault / "Hermes" / "00-INDEX.md").read_text(encoding="utf-8")
+        assign_line = next(ln for ln in note_text.splitlines() if ln.startswith("Assignments"))
+        self.assertEqual(assign_line.count("[REDACTED]"), 7,
+                         f"expected 7 redactions in the assignments line: {assign_line}")
+        for secret in ("=ab", "pwd: q7", "pass: z9", "token: k3", "secret: m5",
+                       "api_key=w2", "Bearer abc"):
+            self.assertNotIn(secret, note_text)
+            self.assertNotIn(secret, index_text)
+        self.assertIn("password rules", note_text)
+        self.assertIn("token count", note_text)
+        self.assertIn("Bearer tokens", note_text)
+        self.assertIn("[REDACTED]", note_text)
+
+    # 19 --------------------------------------------------------------
+    def test_b5_real_retard_brain_index_temp_copy_readonly(self):
+        real = Path(r"C:\Users\skyla\Documents\HermesVault\00-RETARD-BRAIN\00-INDEX.md")
+        if not real.is_file():
+            self.skipTest(f"real index missing: {real}")
+        live_hash = hashlib.sha256(real.read_bytes()).hexdigest()
+        brain = self.vault / "00-RETARD-BRAIN"
+        brain.mkdir(parents=True)
+        copy = brain / "00-INDEX.md"
+        shutil.copyfile(real, copy)  # %TEMP% copy only; the live file is only read
+        copy_hash = hashlib.sha256(copy.read_bytes()).hexdigest()
+        self.assertEqual(live_hash, copy_hash)
+
+        rows = vault_note.parse_wikilink_index(copy, self.vault)
+        self.assertGreaterEqual(len(rows), 11, "table files 01-10 + appended bullet notes parsed")
+        links = {r["link"] for r in rows}
+        self.assertIn("00-RETARD-BRAIN/01-BOSS-PROFILE-AND-LIFE", links)
+        self.assertIn("11-HERMES-ROUTER-AND-BUDGET", links)
+        self.assertIn("2026-12-17-no-admin-prompts-all-machines", links)
+        row = next(r for r in rows if r["link"] == "2026-12-17-no-admin-prompts-all-machines")
+        self.assertIn("admin", row["tags"])
+        self.assertIn("uac", row["keywords"])
+        self.assertIn("no admin/uac", row["description"].lower())
+
+        r = self.cli("search", "calcpad", "--limit", "5", "--vault-root", str(self.vault))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("04-PROJECT-CALCPAD", r.stdout)
+        self.assertIn("00-RETARD-BRAIN/00-INDEX.md", r.stdout)
+        r = self.cli("search", "admin uac installs", "--limit", "5", "--vault-root", str(self.vault))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("2026-12-17-no-admin-prompts-all-machines", r.stdout)
+        r = self.cli("search", "hermes router budget", "--limit", "5", "--vault-root", str(self.vault))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("11-HERMES-ROUTER-AND-BUDGET", r.stdout)
+        self.assertEqual(hashlib.sha256(copy.read_bytes()).hexdigest(), copy_hash,
+                         "searching must never modify the index file")
+        self.assertEqual(hashlib.sha256(real.read_bytes()).hexdigest(), live_hash,
+                         "live index must stay untouched")
+
+    # 20 --------------------------------------------------------------
+    def test_b5_representative_wikilink_fixture_and_write_isolation(self):
+        brain = self.vault / "00-RETARD-BRAIN"
+        (brain).mkdir(parents=True)
+        (brain / "04-PROJECT-CALCPAD.md").write_text("# calcpad\n", encoding="utf-8")
+        (self.vault / "03-NOTES").mkdir()
+        (self.vault / "03-NOTES" / "11-HERMES-ROUTER-AND-BUDGET.md").write_text(
+            "# router\n", encoding="utf-8")
+        fixture = (
+            "---\r\nupdated: 2026-12-13\r\ntags: [index, retard-brain]\r\n---\r\n\r\n"
+            "# Retard Brain - Master Index\r\n\r\n"
+            "| # | File | What's inside |\r\n|---|---|---|\r\n"
+            "| 04 | [[00-RETARD-BRAIN/04-PROJECT-CALCPAD]] | CalcPad spec, storage and R2 media |\r\n\r\n"
+            "- [[11-HERMES-ROUTER-AND-BUDGET]] - Hermes router and budget guard (2026-12-14)\r\n"
+            "- [[2026-12-17-no-admin-prompts-all-machines]]: no admin/UAC prompts on machines "
+            "(tags: admin, uac, installs)\r\n")
+        idx = brain / "00-INDEX.md"
+        idx.write_bytes(fixture.encode("utf-8"))
+        before = idx.read_bytes()
+
+        rows = vault_note.parse_wikilink_index(idx, self.vault)
+        self.assertEqual([r["link"] for r in rows], [
+            "00-RETARD-BRAIN/04-PROJECT-CALCPAD", "11-HERMES-ROUTER-AND-BUDGET",
+            "2026-12-17-no-admin-prompts-all-machines"])
+        self.assertEqual(rows[0]["date"], "2026-12-13")
+        self.assertEqual(rows[0]["source"], "retard-brain")
+        self.assertTrue(rows[0]["abs_path"].lower().endswith("04-project-calcpad.md"))
+        self.assertTrue(Path(rows[0]["abs_path"]).is_file())
+        self.assertTrue(Path(rows[1]["abs_path"]).is_file(), "shortest-path wikilink resolves")
+        self.assertEqual(rows[2]["tags"], ["admin", "uac", "installs"])
+        hits = vault_note.search_notes("admin uac", vault_root=self.vault)
+        self.assertEqual(hits[0][1]["link"], "2026-12-17-no-admin-prompts-all-machines")
+        hits = vault_note.search_notes("calcpad r2", vault_root=self.vault)
+        self.assertEqual(hits[0][1]["link"], "00-RETARD-BRAIN/04-PROJECT-CALCPAD")
+
+        # writing notes goes to Hermes/00-INDEX.md only; the Retard-Brain index stays byte-identical
+        res = vault_note.write_note(
+            source="hermes", type="fact", title="Isolation note", body="Body.",
+            keywords="isolation, alpha, beta, gamma, delta",
+            date="2026-12-17T12:00-08:00", vault_root=self.vault)
+        self.assertEqual(res["action"], "written")
+        self.assertEqual(idx.read_bytes(), before)
+        self.assertTrue((self.vault / "Hermes" / "00-INDEX.md").is_file())
+        with self.assertRaises(ValueError):
+            vault_note._apply_index_update(
+                {"index": idx, "hermes": self.vault / "Hermes"}, {"link": "x", "date": ""}, 10)
 
 
 if __name__ == "__main__":

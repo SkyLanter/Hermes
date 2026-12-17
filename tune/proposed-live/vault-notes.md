@@ -12,6 +12,7 @@ dispatcher and live worker are untouched.
 | Keyword index | `C:\Users\skyla\Documents\HermesVault\99-TUNE-TEST\Hermes\00-INDEX.md` | `C:\Users\skyla\Documents\HermesVault\Hermes\00-INDEX.md` |
 | Index archives | `...\99-TUNE-TEST\Hermes\00-INDEX-archive-<YYYYMM>.md` | `...\HermesVault\Hermes\00-INDEX-archive-<YYYYMM>.md` |
 | Retard index (read-only search) | `...\99-TUNE-TEST\Retard-Notes\00-INDEX.md` | `C:\Users\skyla\Documents\HermesVault\Retard-Notes\00-INDEX.md` |
+| Retard-Brain master index (read-only search) | `...\99-TUNE-TEST\00-RETARD-BRAIN\00-INDEX.md` | `C:\Users\skyla\Documents\HermesVault\00-RETARD-BRAIN\00-INDEX.md` (NEVER written) |
 | Tools | `C:\AI\shared\hermes-tuning\tools-B\vault_notes\vault_note.py`, `vault_note_from_job.py` | `C:\AI\shared\hermes-tuning\tools\vault_notes\` |
 | Skill | `C:\hermes\home\profiles\hermes-tune\skills\tuning\vault-notes\SKILL.md` | `C:\hermes\home\skills\productivity\vault-notes\` (default profile) and `C:\hermes\home\profiles\hermes-slave\skills\productivity\vault-notes\` (+ Scar/Acer copies) |
 | `DEFAULT_VAULT` in vault_note.py | `...\99-TUNE-TEST` | `C:\Users\skyla\Documents\HermesVault` |
@@ -20,6 +21,32 @@ The writer derives `Hermes\notes\`, `Hermes\00-INDEX.md`, archives and the read-
 `Retard-Notes\00-INDEX.md` from the vault root. Test copy keeps the 99-TUNE-TEST default so it
 can never write the live vault; at merge either change `DEFAULT_VAULT` in the live copy or set
 `HERMES_VAULT_NOTES_ROOT=C:\Users\skyla\Documents\HermesVault` in the worker/skill environment.
+
+## R1-B B5/B6 fixes (rework round 1, after Opus+Astra review)
+
+- **Real index format**: `collect_index_rows` now also reads `00-RETARD-BRAIN\00-INDEX.md` (the
+  real Retard master index: `| # | [[link]] | description |` table rows + `- [[link]] - description`
+  bullets, CRLF tolerant, `(tags: a, b)` parsed into keywords). Wikilink targets resolve to vault
+  files (direct path, then `00-RETARD-BRAIN/`, then shortest-path/basename lookup); search scores
+  description hits as well as keywords. This index is READ-ONLY: `write_note` only ever updates
+  `Hermes\00-INDEX.md`, and `_apply_index_update` refuses any path inside `00-RETARD-BRAIN`.
+  Tests copy the live file into %TEMP% and check its sha256 is unchanged before/after.
+- **Redaction**: no minimum length for explicitly identified secrets - any non-empty value after
+  `password/passwd/passphrase/pwd/pass/secret/token/api_key/apikey/client_secret/access_key`
+  followed by `:` or `=` (bare, quoted, `=ab`, `pwd: x`) and any value after `Bearer` (except the
+  prose phrase "Bearer token(s)") is replaced with `[REDACTED]`. Prose without an assignment
+  ("password rules", "token count") is untouched. Applies to title, body, keywords, tags, job_id,
+  filename, index row, roundup and logs.
+- **Automatic job notes use approved sanitized fields only** (`AUTO_FIELDS`: job_id, title, state,
+  self_score, loops, commits (count + up to 5 sanitized short lines), open_items (up to 3),
+  result_path). Free prose from result.md / brief.md is NOT copied automatically; the worker hook
+  stays `vault_note_from_job.py <job folder>` (default = safe). A human can opt in per run with
+  `--include-summary` / `--include-lessons`; even then the text is redacted + whitespace-collapsed
+  + truncated. All fields are sanitized (control chars stripped, length caps).
+- Verify: `python "C:\AI\shared\hermes-tuning\repo-B\tune\tools-b\vault_notes\tests\test_vault_notes.py"`
+  -> `Ran 23 tests ... OK` (includes real-index temp-copy search for CalcPad / admin uac / Hermes
+  router, real-format fixture, short-secret tests `password=ab`, `pwd: q7`, `Bearer abc`, roundup
+  and job-note cases).
 
 ## Dispatcher / worker hook (documented, NOT deployed)
 

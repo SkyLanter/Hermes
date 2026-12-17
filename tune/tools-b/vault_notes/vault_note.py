@@ -31,6 +31,7 @@ DEFAULT_VAULT = Path(os.environ.get(
 HERMES_SUBDIR = "Hermes"
 NOTES_SUBDIR = "notes"
 INDEX_NAME = "00-INDEX.md"
+RETARD_BRAIN_SUBDIR = "00-RETARD-BRAIN"  # [R1-B B5/B6] real vault index lives here (read-only)
 LOCK_NAME = "00-INDEX.lock"
 LOG_NAME = ".vault-notes.log"
 
@@ -54,11 +55,14 @@ SECRET_PATTERNS = [
     ("Slack token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
     ("AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{20,}")),
-    ("Bearer token", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]{8,}")),
+    # [R1-B B5/B6b] NO minimum value length for explicitly identified secrets: any non-empty value
+    # after password/pwd/pass/secret/token/api_key=... and any value after Bearer is redacted.
+    # Prose without an assignment ("password rules", "token count", "Bearer tokens") is untouched.
+    ("Bearer token", re.compile(r"(?i)\bBearer\s+(?!tokens?\b)[^\s'\",;]+")),
     ("assigned secret", re.compile(
         r"(?i)(?<![A-Za-z])(?:api[_\s-]?key|apikey|client[_\s-]?secret|access[_\s-]?key|"
         r"password|passwd|passphrase|pwd|pass|secret|token)\b['\"]?\s*[:=]\s*"
-        r"(?:['\"][^'\"\n]{4,}['\"]|[^\s'\",;]{4,})")),
+        r"(?:['\"][^'\"\n]+['\"]|[^\s'\",;]+)")),
 ]
 
 
@@ -150,6 +154,8 @@ def vault_paths(vault_root=None):
         "lock": hermes / LOCK_NAME,
         "log": hermes / NOTES_SUBDIR / LOG_NAME,
         "retard_index": root / "Retard-Notes" / INDEX_NAME,
+        # [R1-B B5/B6] real Retard-Brain master index - READ ONLY, never a write target
+        "retard_brain_index": root / RETARD_BRAIN_SUBDIR / INDEX_NAME,
     }
 
 
@@ -376,6 +382,8 @@ def _index_title():
 
 def _apply_index_update(paths, new_row, index_cap):
     """Read-merge-write the index + archives. Caller must hold the index lock."""
+    if RETARD_BRAIN_SUBDIR.lower() in [pp.lower() for pp in Path(paths["index"]).parts]:
+        raise ValueError("refusing to write the Retard-Brain master index (read-only file list)")
     hermes = paths["hermes"]
     archived = 0
     rows = parse_index_rows(paths["index"])
@@ -700,6 +708,107 @@ def roundup(*, source, date=None, vault_root=None, update=False,
 
 # ---------------------------------------------------------------- search / recent
 
+_WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]*))?\]\]")
+
+
+def _resolve_wikilink(root, target):
+    """Resolve an Obsidian wikilink target to a file inside the vault (best effort, read-only)."""
+    root = Path(root)
+    t = str(target or "").strip().replace("\\", "/").lstrip("/")
+    if not t:
+        return root
+    rel = t if t.lower().endswith(".md") else t + ".md"
+    for cand in (root / rel, root / RETARD_BRAIN_SUBDIR / rel):
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            pass
+    name = Path(rel).name
+    # Obsidian shortest-path links: look for the basename near the top of the vault, then anywhere
+    try:
+        top = sorted([d for d in root.iterdir() if d.is_dir() and not d.name.startswith(".")],
+                     key=lambda d: d.name)
+    except OSError:
+        top = []
+    for d in top:
+        for cand in (d / name, d / rel):
+            try:
+                if cand.is_file():
+                    return cand
+            except OSError:
+                pass
+    try:
+        hits = sorted(root.rglob(name))
+        if hits:
+            return hits[0]
+    except OSError:
+        pass
+    return root / rel
+
+
+def parse_wikilink_index(path, vault_root=None):
+    """[R1-B B5/B6] Parse the REAL Retard-Brain master index (`00-RETARD-BRAIN/00-INDEX.md`):
+    a markdown table `| # | [[link]] | description |` plus bullet lines `- [[link]] - description`
+    / `- [[link]]: description (tags: a, b)`. READ ONLY. Returns rows shaped like parse_index_rows
+    plus `description`, `tags`, `abs_path`, `file`."""
+    path = Path(path)
+    rows = []
+    if not path.is_file():
+        return rows
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return rows
+    root = Path(vault_root) if vault_root else path.parent.parent
+    m = re.search(r"^updated:\s*([0-9]{4}-[0-9]{2}-[0-9]{2})", text, re.M)
+    updated = m.group(1) if m else ""
+    seen = set()
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "[[" not in s:
+            continue
+        if s.startswith("|"):
+            cells = [c.strip() for c in s.strip("|").split("|")]
+            if len(cells) < 2 or set(cells[0]) <= set("-: "):
+                continue
+            link_cell = next((c for c in cells if "[[" in c), "")
+            wm = _WIKILINK_RE.search(link_cell)
+            if not wm:
+                continue
+            target = wm.group(1).strip()
+            desc = " ".join(c for c in cells
+                            if c is not link_cell and "[[" not in c and not re.fullmatch(r"\d+", c))
+            section = "table"
+        else:
+            wm = _WIKILINK_RE.search(s)
+            target = wm.group(1).strip()
+            desc = s[wm.end():].strip(" -\u2013\u2014:")
+            section = "list"
+        tkey = target.replace("\\", "/")
+        if tkey in seen:
+            continue
+        seen.add(tkey)
+        desc = redact_secrets(desc)[0]
+        tags = []
+        tm = re.search(r"\(tags?:\s*([^)]+)\)", desc, re.I)
+        if tm:
+            tags = [t.strip().lower() for t in re.split(r"[,;]", tm.group(1)) if t.strip()]
+        slug = re.sub(r"[^a-z0-9]+", " ", tkey.lower()).strip()
+        kws = []
+        for w in tags + slug.split():
+            if w and w not in kws:
+                kws.append(w)
+        rows.append({
+            "date": updated, "source": "retard-brain", "type": "note",
+            "keywords": ", ".join(kws[:12]),
+            "link": tkey, "file": Path(tkey).name,
+            "description": desc, "tags": tags, "section": section,
+            "abs_path": str(_resolve_wikilink(root, tkey).resolve()),
+        })
+    return rows
+
+
 def collect_index_rows(vault_root=None):
     paths = vault_paths(vault_root)
     out = []
@@ -710,6 +819,11 @@ def collect_index_rows(vault_root=None):
             r["index"] = rel
             r["abs_path"] = str((p.parent / r["link"]).resolve())
             out.append(r)
+    # [R1-B B5/B6] the real Retard-Brain master index (wikilink table + bullets), read-only
+    for r in parse_wikilink_index(paths.get("retard_brain_index"), vault_root):
+        r = dict(r)
+        r["index"] = f"{RETARD_BRAIN_SUBDIR}/{INDEX_NAME}"
+        out.append(r)
     return out
 
 
@@ -736,6 +850,8 @@ def score_row(row, query):
             s += 1
         if w in (row.get("link") or "").lower():
             s += 1
+        if w in (row.get("description") or "").lower():
+            s += 2
         if s == 0:
             all_hit = False
         score += s
@@ -789,7 +905,7 @@ def build_parser():
     w.add_argument("--index-cap", type=int, default=DEFAULT_INDEX_CAP)
     w.add_argument("--lock-timeout", type=float, default=LOCK_TIMEOUT)
 
-    s = sub.add_parser("search", help="search Hermes and Retard-Notes indexes")
+    s = sub.add_parser("search", help="search Hermes, Retard-Notes and Retard-Brain indexes")
     s.add_argument("--vault-root", default=argparse.SUPPRESS)
     s.add_argument("query")
     s.add_argument("--limit", type=int, default=5)
