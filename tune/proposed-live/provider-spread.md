@@ -1,8 +1,13 @@
-# B7b - provider spread for swarm sub-jobs (proposed live wiring + rollback)
+# B7b/B7d - provider spread for swarm sub-jobs (wired on tune-B7, live wiring plan + rollback)
 
-Status: B7b module + tests only (`tune/test-dispatcher/provider_spread.py`,
-`tune/test-dispatcher/tests/test_provider_spread.py`). Nothing live was touched. B7d does the
-integration below at merge.
+Status: B7b module + tests (`tune/test-dispatcher/provider_spread.py`,
+`tune/test-dispatcher/tests/test_provider_spread.py`). B7d wired it into the launch path on branch
+`tune-B7` (`dispatcher.py` `Router.spread_pick` + `push_pin`, `worker.py` pin block,
+`tests/test_b7d_provider_pin.py`), proved each pin through the hermes-tune TEST profile and proved a
+3-child stub swarm end to end (section 8). Nothing live was touched; section 3's router change was
+applied to the TEST profile `C:\hermes\home\profiles\hermes-tune\plugins\refusal-router\router.yaml`
+only (backup `router.yaml.bak-20261217-b7d-hosttrigger`) and must be repeated on the LIVE copy at
+merge.
 
 ## 1. What B7b provides
 
@@ -71,14 +76,16 @@ when `_trigger_match(cfg, model, base_url)` matches `trigger_models` in `router.
 `deepseek-v4.1-flash-1214` with `host: api.openkodo.ai`, and `deepseek-v4.1-flash` with **no host**
 (legacy entry). Its chain is `openkodo -> opencode_go -> commandcode`.
 
-| pin                | model/base_url seen by the middleware            | what happens today                                                        |
+| pin                | model/base_url seen by the middleware            | what happens with the host-scoped trigger (verified 2026-12-17 through hermes-tune) |
 |--------------------|--------------------------------------------------|---------------------------------------------------------------------------|
 | openkodo           | `deepseek-v4.1-flash-1214` @ `api.openkodo.ai`   | matches trigger -> router chain starts at OpenKodo -> stays OpenKodo (fails over only if OpenKodo is limited; router still enforces its per-host `max_concurrent`). OK. |
-| goat               | `deepseek/deepseek-v4.1-flash` @ commandcode      | not a trigger model -> router steps aside -> call goes straight to GOAT. OK, no change needed. |
-| opencode_go        | `deepseek-v4.1-flash` @ `opencode.ai`             | **matches the host-less legacy trigger** -> router intercepts and sends it to OpenKodo first. Pin would NOT take effect. |
+| goat               | `deepseek/deepseek-v4.1-flash` @ commandcode      | not a trigger model -> router steps aside -> call goes straight to GOAT. `refusal-router.log` shows 0 lines for the GOAT session. OK. |
+| opencode_go        | `deepseek-v4.1-flash` @ `opencode.ai`             | with the host-less legacy trigger it matched and the router intercepted it (sent to OpenKodo first). With `host: api.openkodo.ai` added: passthrough, `refusal-router.log` shows 0 lines for the OpenCode Go session. OK. |
 
-Required at merge (B7d), in `C:\hermes\home\plugins\refusal-router\router.yaml` (hot-reloads on
-save; no gateway restart, no plugin code change):
+Applied on 2026-12-17 to the TEST profile (`C:\hermes\home\profiles\hermes-tune\plugins\refusal-router\router.yaml`,
+hot-reloads on save; backup `router.yaml.bak-20261217-b7d-hosttrigger` next to it). The LIVE copy
+`C:\hermes\home\plugins\refusal-router\router.yaml` was NOT touched (sha256 unchanged); repeat this
+two-line change on it at merge:
 
 ```diff
    trigger_models:
@@ -95,36 +102,50 @@ Unpinned Hermes runs use the default profile provider (`custom:openkodo`, host `
 and still match. Rollback: delete the added `host: api.openkodo.ai` line (hot reload); calls pinned
 to OpenCode Go go back to being intercepted by the router (fail-safe: still served, just by OpenKodo
 first). Option B if the host constraint is ever unwanted: add a passthrough in the plugin for the
-pinned fallback hosts (`opencode.ai`, commandcode) - that needs a plugin change and gateway restart,
-so prefer the yaml diff.
+pinned fallback hosts (`opencode.ai`, `api.commandcode.ai`) - that needs a plugin change and gateway
+restart, so prefer the yaml diff.
 
-Endpoint note: Hermes' built-in `opencode-go` provider uses `https://opencode.ai/zen/go/v1`
-(overridable with `OPENCODE_GO_BASE_URL`); `router.yaml` calls OpenCode Go at
-`https://opencode.ai/inference/go/openai/v1`. At merge, verify which endpoint works with
-`OPENCODE_GO_API_KEY`; if the router one is the working one, set
-`OPENCODE_GO_BASE_URL=https://opencode.ai/inference/go/openai/v1` in the launch env for pinned
-OpenCode Go children (name only in docs; value is a URL, not a secret).
+Endpoint mismatch (RESOLVED 2026-12-17): Hermes' built-in `opencode-go` provider calls
+`https://opencode.ai/zen/go/v1` and that endpoint answers 200 for `deepseek-v4.1-flash` with the
+profile's `OPENCODE_GO_API_KEY` (pinned call through hermes-tune succeeded, billing host
+`opencode.ai`). The URL in `router.yaml`'s `opencode_go` entry
+(`https://opencode.ai/inference/go/openai/v1`) is the router's own config, not the Hermes CLI
+endpoint - leave it alone and do NOT set `OPENCODE_GO_BASE_URL` for pinned children. Open item for
+the router owner only: verify the router's own `opencode_go` base_url before relying on an
+OpenKodo -> OpenCode Go router failover.
+
+Pin evidence (job `work\evidence\pins\`): `usage_openkodo.json` (session `local-010e0f48...`,
+model `deepseek-v4.1-flash-1214`), `usage_opencode_go.json` (`deepseek-v4.1-flash`),
+`usage_goat.json` (`deepseek/deepseek-v4.1-flash`), plus `login_evidence.txt` with the client
+`base_url` lines from `logs/agent.log` per session (`https://api.openkodo.ai/v1`,
+`https://opencode.ai/zen/go/v1`, `https://api.commandcode.ai/provider/v1`) and the refusal-router
+line counts per session (OpenKodo 1 `PRIMARY-OK`, Go 0, GOAT 0). Wall-clock evidence copy lives
+under `work\evidence\pins\`; scratch usage files under
+`C:\hermes\home\profiles\hermes-tune\cache\scratch\usage_*.json`.
 
 ## 4. Where this plugs into the launch path (B7d)
 
-1. Dispatcher (`dispatcher.py`, swarm fan-out from B7a): when launching a swarm child, collect the
-   children currently running (as `{"id", "provider"}` with their stored pin) plus the new child id,
-   call
-   `res = provider_spread.choose(running_plus_new, provider_health(c, now), now)`.
-   - `res["hold"]` -> do not launch; hold the child with `hold_class="limit"`,
-     `reason="all providers limited"` and retry later (same class the router uses today).
-   - Else take the assignment for the new child, store `assignment["pin"]` on the job record (and
-     write it next to the brief as `provider_pin.json`), and log `res["line"]`.
-2. Worker (`worker.py`): `start_job()` reads `<jobdir>/provider_pin.json` if present and
-   `build_hermes_cmd()` inserts the pin flags right after `-p <profile>`:
-   `... -p <profile> --provider <cli_provider> -m <cli_model> -z <prompt> --usage-file usage.json`.
-   (`python worker.py --print-cmd "<brief>" --config worker.json` today prints exactly
-   `hermes.exe -p hermes-tune -z "<prompt>" --usage-file usage.json`; the pin only inserts the two
-   flags after `-p hermes-tune`.)
-   Log `PROVIDER-PIN <key> provider=<provider> model=deepseek-v4.1-flash-1214` at START. If a child
-   dies and is re-queued, recompute with `choose()` passing surviving children's fixed pins; the
-   new attempt gets its own pin. Cache the `result` in the job record (`j["provider_spread"]`) and
-   avoid re-logging identical lines when nothing changed (dispatcher logs are cheap but noisy).
+Implemented on `tune-B7` (B7d):
+
+1. Dispatcher: `Router.spread_pick(c, j, now=None)` in `dispatcher.py` imports `provider_spread`,
+   calls `provider_health(c, now)` when `provider_health_enabled`, collects the currently running
+   pinned sub-jobs as fixed providers (`{"id", "provider"}`) plus the new child, and returns
+   `(pin, spread_result)`. `Router.start_job` calls it for every sub-job (`j["swarm_parent"]`) when
+   `provider_pin_enabled` (default true):
+   - `hold` -> `j["hold_reason"] = "provider spread hold: ..."`, `j["hold_class"] = "limit"`, log
+     `PROVIDER-SPREAD HOLD <id>: ...`, job stays queued (retried next tick).
+   - else `push_pin(name, dev, key, pin)` writes `inbox/<key>.pin.json` on the target device (local
+     `os.replace`; remote `scp` + `Move-Item`) BEFORE `push_brief`; a push failure logs
+     `PIN-PUSH-FAIL <key> -> <name>` and aborts the launch (brief not pushed).
+   - on launch: `j["provider_pin"]`/`j["provider"]` are stored and `PROVIDER-PIN <id> key=<key>:
+     <provider> (--provider <cli> -m <model>)` is logged.
+2. Worker: `start_job()` moves `inbox/<key>.pin.json` to `<jobdir>/provider_pin.json` and validates
+   it (`validate_provider_pin`: Nebius refused, unknown provider refused, CLI flags must match the
+   `PROVIDER_PINS` table) BEFORE the brief is moved; a bad pin raises `ValueError` and leaves the
+   brief queued. `build_hermes_cmd()` appends `--provider <cli_provider> -m <cli_model>` when the
+   pin file is present (`read_provider_pin`); `-p <profile> -z <prompt> --usage-file <path>` and the
+   R1-B B4/B4b/B5 args (`-t/-s`, `--reasoning max`, `--max-turns`) stay intact. Never `--api-key`.
+   `PROVIDER_PINS` == `provider_spread._PINS` is asserted by `tests/test_b7d_provider_pin.py`.
 3. Parent job: the merge/reassemble step and the done.json gate stay as B7a/B7d design; provider
    spread never changes the parent's own provider (it keeps the profile default, OpenKodo first
    through the router).
@@ -132,7 +153,9 @@ OpenCode Go children (name only in docs; value is a URL, not a secret).
    flags stay untouched (e.g. B5's `--reasoning max` for hard jobs); the pin only INSERTS the two
    flags after `-p <profile>` and must never drop or reorder the others.
 
-Suggested code sketch (merge time, not applied in B7b):
+Original design sketch (kept for reference; the implemented wiring is listed above - the pin file
+is written to the worker inbox next to the brief and moved into the job folder by `start_job`, not
+written directly into `SHARED/<child>/`):
 
 ```python
 # dispatcher: before starting a swarm child
@@ -199,14 +222,22 @@ At merge, also:
 
 ## 7. Open items / assumptions for B7d
 
+- RESOLVED in B7d: `worker.py` pin hook (see section 4); router host-scope change (section 3, applied
+  to the TEST profile hermes-tune only - repeat on the live router.yaml at merge); OpenCode Go
+  endpoint (section 3: built-in endpoint works, no env override); OpenKodo spread capacity stays 1.
 - Default OpenKodo spread capacity is 1 (Boss: OpenKodo first, the rest to Go/GOAT; 3+ concurrent
   must use all 3). If Boss wants more OpenKodo slots per swarm, pass `openkodo_capacity` (or put
   `openkodo_capacity` in the health/config dict); 3+ concurrent still clamps to `n - healthy
   fallbacks`.
-- OpenCode Go endpoint differs between Hermes built-in registry and `router.yaml` (section 3);
-  confirm at merge before enabling OpenCode-pinned children.
-- `worker.py` has no pin hook yet (B7b must not edit it); B7d adds the two-line hook above.
+- Still open for the router owner: `router.yaml`'s own `opencode_go` base_url
+  (`https://opencode.ai/inference/go/openai/v1`) is not the Hermes CLI endpoint; verify it before
+  relying on an OpenKodo -> OpenCode Go router failover.
 - The router's own failover still protects a pinned child if its provider gets limited mid-run
   (OpenKodo pin can fail over via the router; GOAT/OpenCode pins bypass the router, so a mid-run
   limit surfaces as a provider error and the dispatcher's existing `limit` requeue class retries
   the child with a fresh `choose()`).
+- `tune/test-dispatcher/worker.json` (TEST copy) now carries
+  `"tools_dir": "C:\\AI\\shared\\hermes-tuning\\tools-B"` so the reconciled worker (R1-B B4/B5)
+  finds `jobtypes.py`; the live `worker.json` omits `tools_dir` and uses the live default
+  `C:\\AI\\device-router\\tools`, which must contain `jobtypes.py` + `job-types.json` at merge
+  (see `worker-reconciled.md`).

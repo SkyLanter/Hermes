@@ -65,19 +65,26 @@ Files copied/kept:
 | File | Action | Source |
 |---|---|---|
 | `C:\AI\device-router\dispatcher.py` | replace with generated LIVE file (section 4) | `tune/test-dispatcher/dispatcher.py` via `build-live-dispatcher.ps1` |
-| `C:\AI\device-router\config.json` | keep live config; only ensure `gate_since` absent or `null` (it already is absent) | live file (backup in section 2) |
+| `C:\AI\device-router\swarm.py` | NEW: plain copy (imported lazily by dispatcher.py `swarm_tick`; no paths inside) | `tune/test-dispatcher/swarm.py` |
+| `C:\AI\device-router\provider_spread.py` | NEW: plain copy (imported lazily by dispatcher.py `spread_pick`; no paths inside) | `tune/test-dispatcher/provider_spread.py` |
+| `C:\AI\device-router\config.json` | keep live config; only ensure `gate_since` absent or `null` (it already is absent); optional `provider_pin_enabled` (default true) / `swarm_enabled` (default true) | live file (backup in section 2) |
 | `C:\AI\device-router\dispatcher-state.json` | keep live state untouched; new dispatcher adds `gate_since` on first start | live file (backup in section 2) |
-| `C:\AI\device-router\worker.py` | **KEEP as-is** (do not copy tune worker.py; REWORK1 B/C owns it) | live file (backup in section 2) |
-| `C:\AI\device-router\worker.json` | **KEEP as-is** | live file (backup in section 2) |
+| `C:\AI\device-router\worker.py` | replace with generated LIVE worker (section 12: path rewrite of the REWORK1-B reconciled worker + B7d pin block) | `tune/test-dispatcher/worker.py` |
+| `C:\AI\device-router\worker.json` | add `"job_profile": "hermes-slave"` (C2/C5; keep `hermes_cmd`, `hermes_home`; omit `tools_dir` to use the live default) | live file (backup in section 2) + section 12 |
+| `C:\AI\device-router\tools\jobtypes.py`, `job-types.json` | NEW: reconciled worker's job-type classifier + trim table (live default tools dir) | `tune/tools-b/jobtypes.py`, `tune/config-b/job-types.json` |
 | `tune/test-dispatcher/config.json` | **do not copy** (test nuc-only config) | not copied |
 | tools/templates/skills | deployed separately to test locations only by deploy-test.ps1; not part of this live dispatcher merge | n/a |
 
-Source hashes of the merged tune package (R1-A + R1-C + R1-U; SHA-256, verify with
-`Get-FileHash <path> -Algorithm SHA256` before the merge; the merge is only this exact dispatcher):
-- `C:\AI\shared\hermes-tuning\repo\tune\test-dispatcher\dispatcher.py` = `d748849c8171e5a6369343935b20e509860c137f4cbf3bbd4fa3aaf685ba0663`
+Source hashes of the merged tune package (R1-A + R1-C + R1-U + R1-B + B7a/B7b/B7c/B7d; SHA-256, verify with
+`Get-FileHash <path> -Algorithm SHA256` before the merge; `tests/test_batch_r1u.py` checks the first two):
+- `C:\AI\shared\hermes-tuning\repo-B7\tune\test-dispatcher\dispatcher.py` = `c7306368f6d6df1cc5737b12d13f11dede564ad2acac457c7944bc4424c30c88`
 - `tune\test-dispatcher\config.json` = `534cfce211ae6c5f77cd26c320be7df574fe65761edbe7524129d087a3d40b31` (test config, NOT copied live)
+- `tune\test-dispatcher\worker.py` = `d08d483ffe99adbcd3f74b5b0389580a3b2130d57f801827085afc6b4cd8cbbe`
+- `tune\test-dispatcher\swarm.py` = `6ea5a5a300d08dfd078243253deb45330e00665cc96fb9485e1433c93ee22279`
+- `tune\test-dispatcher\provider_spread.py` = `1b9d2894fb762a1397fb0cfceed991db8b7358738b651555184905086827172d`
+- `tune\test-dispatcher\worker.json` = `1a4bf73b2bceffd1951f818aa98444857c41b1692bb9ad04a67310ae0d000306` (test copy with `tools_dir`; live adds `job_profile`)
 - `tune\proposed-live\build-live-dispatcher.ps1` = `ea068e693bb17a7e66eaa8e5d1e7a1f54d5d192067f99feb2630c4db4ef9d90c`
-- `tune\templates\examples\game-build-example.md` = `7483a5f862f4a0c0e7c61a3717f94cc929b103a8a74b6ba05782901c001bd73d`
+- `tune\templates\examples\game-build-example.md` = `73979893e2a1a9261eb0d2ecf0583ed0633e911c123dabba563fdef8f4f39a4e`
 
 Templates warning: including a `kind: game-build`/`writing` example that says `review: no` is harmless after A2
 (every deliverable job runs the gate), but the live merge must also carry the A3 example fix
@@ -313,3 +320,85 @@ state-preserving restore instead of restoring the backup state.
   launch guards and B7 child jobs.
 - Source hash below is refreshed by R1-U; `tests/test_batch_r1u.py` fails if the dispatcher/config hash in this
   file drifts from the files (update both together on any later change).
+
+## 12. B7d rework addition (swarm integration + provider pinning; merge-time actions)
+
+B7d integrated B7a (swarm fan-out/fan-in, `swarm.py`), B7b (provider spread, `provider_spread.py`),
+B7c (swarm-planner skill/templates) and REWORK1 B (reconciled worker) on branch `tune-B7`, wired the
+provider pin from the dispatcher launch path to the worker, and proved it end to end with a tiny
+stub swarm in a throwaway dispatcher+worker copy (evidence in the B7d job folder
+`work\evidence\swarm_stub\` and `work\evidence\pins\`). Merge additions on top of sections 1-11:
+
+- Extra live files next to `dispatcher.py` (both are imported lazily from `Path(__file__).parent` and
+  contain no path constants; plain copy, hashes in section 1):
+  ```powershell
+  Copy-Item C:\AI\shared\hermes-tuning\repo-B7\tune\test-dispatcher\swarm.py           C:\AI\device-router\swarm.py
+  Copy-Item C:\AI\shared\hermes-tuning\repo-B7\tune\test-dispatcher\provider_spread.py C:\AI\device-router\provider_spread.py
+  ```
+- `worker.py` is now replaced too (it was "KEEP as-is" in section 1 before REWORK1 B): generate the
+  LIVE copy from the merged test worker with the same path pairs and schema checks:
+  ```powershell
+  $src='C:\AI\shared\hermes-tuning\repo-B7\tune\test-dispatcher\worker.py'; $dst='C:\AI\device-router\worker.py.new'
+  $t=[IO.File]::ReadAllText($src,[Text.Encoding]::UTF8)
+  $t=$t.Replace('C:\AI\shared\jobs-tune\jobs-local','C:\AI\jobs-local').Replace('C:\AI\shared\jobs-tune','C:\AI\shared\jobs').Replace('C:\AI\shared\hermes-tuning\test-dispatcher','C:\AI\device-router')
+  if ($t -match 'jobs-tune|hermes-tuning') { Write-Output 'FAIL test path'; exit 1 }
+  [IO.File]::WriteAllText($dst,$t,(New-Object Text.UTF8Encoding($false)))
+  python -c "import ast,sys; ast.parse(open(sys.argv[1],encoding='utf-8').read()); print('SYNTAX OK')" $dst
+  python -c "t=open(r'C:\AI\device-router\worker.py.new',encoding='utf-8').read(); print(all(s in t for s in ['PROVIDER_PINS','def validate_provider_pin','def read_provider_pin','def resolve_job_profile','ALLOWED_JOB_PROFILES','_b5_assert_hard_max','_b4_tooltrim_args']), 'jobs-tune' in t)"
+  ```
+  Expect `SYNTAX OK` then `True False`. The live worker therefore needs, in the same backup dir:
+  `worker.py`, `worker.json`, the existing `tools\jobtypes.py`/`tools\job-types.json` if present, and
+  the live `router.yaml`.
+- Worker prerequisites (otherwise every job is refused before the brief is moved):
+  1. `worker.json` gains `"job_profile": "hermes-slave"` (C2/C5 allowlist = `hermes-slave`,
+     `hermes-tune`; missing/empty/`default` is refused). Keep the existing `hermes_cmd`/`hermes_home`.
+     Do NOT add `tools_dir` on the NUC (live default is `C:\AI\device-router\tools`).
+  2. `C:\AI\device-router\tools\jobtypes.py` and `job-types.json` (reconciled worker's classifier):
+     ```powershell
+     New-Item -ItemType Directory -Force -Path C:\AI\device-router\tools | Out-Null
+     Copy-Item C:\AI\shared\hermes-tuning\repo-B7\tune\tools-b\jobtypes.py      C:\AI\device-router\tools\jobtypes.py
+     Copy-Item C:\AI\shared\hermes-tuning\repo-B7\tune\config-b\job-types.json C:\AI\device-router\tools\job-types.json
+     ```
+  3. The laptops get `job_profile` via `laptop-profile\setup-laptop-slave-profile.ps1 -Apply` (C2)
+     and the same three files + worker.py.
+- Provider pinning: no config key is required (`provider_pin_enabled`, `swarm_enabled` default true;
+  `max_subjobs` 8, `swarm_min_split` 2). A swarm child is pinned by the dispatcher:
+  `PROVIDER-PIN <id> key=<key>: <provider> (--provider <cli> -m <model>)`, pin file pushed to the
+  worker inbox as `inbox/<key>.pin.json` before the brief, worker validates it (Nebius / unknown /
+  wrong flags refused -> brief stays queued) and stores `<job>/provider_pin.json`, then runs
+  `hermes -p hermes-slave --provider <cli> -m <model> -z <prompt> --usage-file usage.json ...`.
+  Rollback: set `"provider_pin_enabled": false` in live config (hot-reload) -> children launch as
+  plain profile-default jobs (OpenKodo via the router), no pin files written.
+- Refusal router (LIVE, `C:\hermes\home\plugins\refusal-router\router.yaml`; hot reload, back up
+  first): add `host: api.openkodo.ai` under the second trigger model so a Hermes launch pinned to
+  OpenCode Go (`deepseek-v4.1-flash` @ `opencode.ai`) is not intercepted (section 3 of
+  `provider-spread.md`). Verified in the TEST profile hermes-tune only; the live file was not
+  touched by B7d. Rollback: remove the added host line. Do NOT change the router's own
+  `opencode_go` base_url as part of this merge (separate open item, `provider-spread.md` section 7).
+- Backup additions (same timestamped backup dir as section 2):
+  ```powershell
+  Copy-Item C:\AI\device-router\worker.py,C:\AI\device-router\worker.json -Destination $bk
+  Copy-Item C:\AI\device-router\tools\jobtypes.py,C:\AI\device-router\tools\job-types.json $bk -ErrorAction SilentlyContinue
+  Copy-Item C:\AI\device-router\swarm.py,C:\AI\device-router\provider_spread.py $bk -ErrorAction SilentlyContinue
+  Copy-Item C:\hermes\home\plugins\refusal-router\router.yaml "$bk\refusal-router.yaml"
+  ```
+- Rollback additions: restore `worker.py`, `worker.json`, and the backed-up `router.yaml`; delete
+  `swarm.py`, `provider_spread.py` and `tools\jobtypes.py`/`tools\job-types.json` if they did not
+  exist before (they are new files, listed in `$bk` above when they did exist); keep the
+  `provider_pin_enabled: false` route as the soft rollback for pinning only.
+- Smoke / verification after deploy:
+  - `python -m unittest` on the merged test suite (all files in `tune\test-dispatcher\tests`, incl.
+    `test_swarm.py` 16, `test_provider_spread.py` 188 checks, `test_b7d_provider_pin.py` 12,
+    `test_batch_r1u.py`, `test_batch_c3.py`, `test_batch_a.py`, `test_batch_c1.py`,
+    `test_plan_lint.py`) with `HERMES_JOBTYPES_DIR` unset and `worker.json` `tools_dir` unset ->
+    uses the default tools dir; run once with `HERMES_JOBTYPES_DIR=C:\AI\shared\hermes-tuning\tools-B`
+    on the test copy as before.
+  - after start: `PROVIDER-HEALTH ... not blocking launches` in the log; a queued job log shows
+    `ROUTE <id> ... unreal=yes -> nuc|scar` for an `unreal: true` sub-job (B7a/U); when the first
+    real swarm parent fails its gate with a `swarm.json`, the log shows `SWARM <parent> ...` fan-out,
+    three `PROVIDER-PIN` lines with the 3 different providers and `SWARM ... reassemble` lines.
+  - unit-only checks for pinning: `python -m unittest discover -s tune\test-dispatcher\tests -p "test_b7d_provider_pin.py"`
+    and `python tune\test-dispatcher\worker.py --print-cmd <brief with a provider_pin.json next to it> --config worker.json`.
+- B7d proof artifacts committed on `tune-B7`: `tune/test-dispatcher/tests/test_b7d_provider_pin.py`,
+  `tune/test-dispatcher/worker.json` (`tools_dir` for the TEST copy only), docs updated in
+  `tune/proposed-live/{dispatcher-merge-plan.md,provider-spread.md}`.
