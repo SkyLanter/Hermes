@@ -219,3 +219,12 @@ refused; both are single-file links with no secret copy.
   was read, printed or stored.
 - Not run here (prohibited by the job rules): `setup-laptop-slave-profile.ps1 -Apply` on a real laptop, any
   change to the laptops' tasks/services, and any real provider API call. Those are merge-time steps owned by Retard.
+
+### Interrupted setup
+
+Setup writes JSON through a temporary file in the same directory and publishes it
+with `Move-Item -Force`. The profile marker records completion only after worker
+and credential verification. A repeat `-Apply` checks the worker selection, profile
+structure, source normalization and shared link again. For an incomplete profile
+or an older marker without completion evidence, run `-Rollback` using the matching
+backup before applying again.

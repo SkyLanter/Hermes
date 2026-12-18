@@ -395,6 +395,18 @@ print("DRYCHECK base_url=" + str(r.get("base_url")))
     $r = RunSetup @('-Apply', '-AllowRunning')
     Check 'r3_idempotent_after_restore_ok' ($r.code -eq 0 -and $r.out -match 'SLAVE-EXISTS') ("rc=" + $r.code + " " + $r.out)
 
+    # A valid link alone cannot authorize a re-apply onto a partial profile.
+    WriteText $wj $wjNoJp
+    $r = RunSetup @('-Apply', '-AllowRunning')
+    Check 'partial_worker_refused' ($r.code -eq 2 -and $r.out -match '-Rollback' -and
+        ((Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash -eq $shaNoJp)) $r.out
+    WriteText $wj $wjCopied
+    Remove-Item -LiteralPath (Join-Path $slave 'profile.yaml') -Force
+    $r = RunSetup @('-Apply', '-AllowRunning')
+    Check 'partial_profile_refused' ($r.code -eq 2 -and $r.out -match '-Rollback' -and
+        -not (Test-Path -LiteralPath (Join-Path $slave 'profile.yaml'))) $r.out
+    $shaR3 = (Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash
+
     # 9c. copied .env in an existing complete profile refused (never silently replaced/kept)
     $dstEnvR3 = Join-Path $slave '.env'
     if (Test-Reparse $dstEnvR3) { [IO.File]::Delete($dstEnvR3) } else { Remove-Item -LiteralPath $dstEnvR3 -Force }
@@ -413,6 +425,7 @@ print("DRYCHECK base_url=" + str(r.get("base_url")))
     Check 'r3_rebuild_profile_rc0' ($r.code -eq 0 -and $r.out -match 'APPLIED profile=') ("rc=" + $r.code + " " + $r.out)
     $shaR3b = (Get-FileHash -LiteralPath $wj -Algorithm SHA256).Hash
     $hardEnvHold = Join-Path $root 'hard-env-hold.txt'
+    Remove-Item -LiteralPath (Join-Path $slave '.env') -Force
     Move-Item -LiteralPath (Join-Path $hard '.env') -Destination $hardEnvHold -Force
     $r = RunSetup @('-Apply', '-AllowRunning')
     Check 'r3_both_env_absent_idempotent_refused' ($r.code -eq 2 -and $r.out -match 'SLAVE-REFUSED' -and $r.out -notmatch 'SLAVE-EXISTS' -and

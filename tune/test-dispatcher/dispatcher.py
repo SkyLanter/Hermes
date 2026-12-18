@@ -155,6 +155,9 @@ DEFAULT_CFG = {
     "nuc_first": True,
     # R1-C C4: hard overflow is Scar ONLY - the Acer is never a hard-job device (also enforced in code by
     # HARD_NEVER_DEVICES, so a config that still lists acer for hard cannot send a hard job there).
+    "scar_guard_enabled": True,
+    "scar_guard_processes": ["UnrealEditor", "UnrealEditor-Cmd", "UE4Editor", "UE5Editor",
+                             "UnrealBuildTool", "ShaderCompileWorker", "CrashReportClientEditor", "blender"],
     "overflow_order": {"hard": ["scar"], "easy": ["acer", "scar"]},
     # R1-C C1: result-copy timeout = clamp(base + bytes/transfer_min_bps, base, max); retries = extra attempts.
     "transfer_base_s": 120, "transfer_min_bps": 1048576, "transfer_max_s": 7200, "transfer_retries": 2,
@@ -306,6 +309,54 @@ def tick_p95(values):
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
 
 
+def scar_guard(c, name):
+    return name == "scar" and (c or {}).get("scar_guard_enabled", True) is not False
+
+
+def busy_reason(st):
+    for key in ("busy_app", "unreal_or_blender_running"):
+        if key in st and st[key] is not False:
+            return "Unreal or Blender running" if st[key] is True else "application probe failed"
+    return ""
+
+
+def scar_busy(c, dev, rep, publish_key=None):
+    """Fail closed on missing reports, SSH errors and incomplete process listings."""
+    reason = busy_reason(rep or {})
+    if rep is not None and not reason:
+        try:
+            names = c.get("scar_guard_processes", DEFAULT_CFG["scar_guard_processes"])
+            if not isinstance(names, list) or not names or not all(
+                    isinstance(n, str) and re.fullmatch(r"[\w.-]+", n) for n in names):
+                raise ValueError("invalid scar_guard_processes")
+            targets = ",".join("'" + n.removesuffix(".exe") + "'" for n in names)
+            # Recheck on the remote host immediately before making a staged brief visible.
+            publish = ""
+            if publish_key is not None:
+                path = "C:/AI/device-router/inbox/" + publish_key.replace("'", "''")
+                publish = f"Move-Item -LiteralPath '{path}.tmp' -Destination '{path}.md' -Force; "
+            ps = ("$ErrorActionPreference='Stop'; $names=@(" + targets + "); "
+                  "$p=@(Get-Process -ErrorAction Stop); if (!$p.Count) {exit 1}; "
+                  "if ($p | Where-Object {$names -contains $_.ProcessName}) {'busy'} else {" + publish + "'clear'}")
+            rc, out, _ = run(SSH + [dev["ssh"], _ps_command(ps)], 10)
+            if rc == 0 and out.strip() == "clear":
+                return False
+            reason = "Unreal or Blender running" if rc == 0 and out.strip() == "busy" else ""
+        except Exception:
+            reason = ""
+    log("SKIP scar: " + (reason or "application probe failed or timed out") + " (treated as busy)")
+    return True
+
+
+def guarded_report(c, name, dev):
+    rep = report(name, dev)
+    if scar_guard(c, name):
+        busy = scar_busy(c, dev, rep)
+        if rep is not None:
+            rep["busy_app"] = busy
+    return rep
+
+
 def report(name, dev):
     if dev.get("local"):
         rc, out, err = run([sys.executable, WORKER, "--report"], 30)
@@ -319,7 +370,7 @@ def report(name, dev):
         return None
 
 
-def push_brief(name, dev, key, src):
+def push_brief(name, dev, key, src, c=None):
     if dev.get("local"):
         shutil.copyfile(src, BASE / "inbox" / (key + ".tmp"))
         os.replace(BASE / "inbox" / (key + ".tmp"), BASE / "inbox" / (key + ".md"))
@@ -329,6 +380,8 @@ def push_brief(name, dev, key, src):
     if rc != 0:
         log(f"PUSH-FAIL {key} -> {name}: {err.strip()[:200]}")
         return False
+    if scar_guard(c, name):
+        return not scar_busy(c or DEFAULT_CFG, dev, {}, publish_key=key)
     rc, _, err = run(SSH + [dev["ssh"], f"Move-Item -Force C:\\AI\\device-router\\inbox\\{key}.tmp C:\\AI\\device-router\\inbox\\{key}.md"], 30)
     return rc == 0
 
@@ -837,11 +890,27 @@ UNREAL_HEADER_NO = ("no", "false", "0", "n", "off", "disabled", "disable")
 _STATE_JOBS = None   # latest loaded jobs map (D.__init__/save) for parent job-id lookups
 
 
+_UNREAL_WARNED = set()
+
+
+def _warn_unreal(jid, category, message):
+    key = (jid, category)
+    if jid and jid != "?":
+        if key in _UNREAL_WARNED:
+            return
+        _UNREAL_WARNED.add(key)
+    log(message)
+
+
 def _lookup_job_id(pid):
-    """R3-U 4: resolve a parent job id from dispatcher-state.json (fresh) or the live jobs map (if available)."""
+    """R3-U 4: resolve a parent job id from the live jobs map, falling back to dispatcher-state.json."""
     pid = str(pid or "").strip()
     if not pid:
         return None
+    if isinstance(_STATE_JOBS, dict):
+        pj = _STATE_JOBS.get(pid)
+        if isinstance(pj, dict):
+            return pj
     try:
         st = lj(STATEF, {})
         if isinstance(st, dict) and isinstance(st.get("jobs"), dict):
@@ -850,21 +919,19 @@ def _lookup_job_id(pid):
                 return pj
     except Exception:
         pass
-    if isinstance(_STATE_JOBS, dict):
-        pj = _STATE_JOBS.get(pid)
-        if isinstance(pj, dict):
-            return pj
     return None
 
 
-def _parent_is_unreal(parent):
+def _parent_is_unreal(parent, depth=0):
     """True when parent (job dict, bool flag, or job id string looked up in dispatcher state) is Unreal."""
+    if depth >= 64:
+        return False
     if parent is None:
         return False
     if isinstance(parent, bool):
         return parent
     if isinstance(parent, dict):
-        return is_unreal_job(parent)
+        return is_unreal_job(parent, _depth=depth + 1)
     if isinstance(parent, str):
         s = parent.strip()
         if not s:
@@ -875,7 +942,10 @@ def _parent_is_unreal(parent):
         if low in UNREAL_HEADER_NO:
             return False
         pj = _lookup_job_id(s)
-        return is_unreal_job(pj) if isinstance(pj, dict) else False
+        if pj is None:
+            _warn_unreal(s, "missing-parent", f"WARNING Unreal parent job {s!r} not found")
+            return False
+        return is_unreal_job(pj, _depth=depth + 1)
     return False
 
 
@@ -902,14 +972,14 @@ def _unreal_flag(v):
 
 
 UNREAL_MARKER_RES = (
-    ("unreal-kind", re.compile(r"\bunreal[-_](?:cpp|c\+\+|blueprints?|engine|editor|project|games?|levels?|cook|packaging?|build)(?!\w)", re.I)),
+    ("unreal-kind", re.compile(r"(?<![A-Za-z0-9])unreal[-_](?:cpp|c\+\+|blueprints?|engine|editor|projects?|games?|levels?|cook|packag(?:e|ing)|build)(?![A-Za-z])", re.I)),
     ("uproject", re.compile(r"(?<![\w.-])[\w.-]*\.uproject\b", re.I)),
     ("uplugin", re.compile(r"(?<![\w.-])[\w.-]*\.uplugin\b", re.I)),
     ("ue4-ue5", re.compile(r"(?<![A-Za-z0-9])UE[ -]?[45](?:\.[0-9]+)?(?![A-Za-z0-9])", re.I)),
     ("ue-editor", re.compile(r"(?<![A-Za-z0-9])UE[45](?:Editor|BuildTool|Pak)(?![A-Za-z0-9])", re.I)),
-    ("unreal-engine", re.compile(r"\bunreal[\s_-]*engine(?!\w)", re.I)),
-    ("unreal-editor", re.compile(r"\bunreal[\s_-]+editor(?!\w)", re.I)),
-    ("unreal-domain", re.compile(r"\bunreal[\s_-]+(?:project|games?|levels?)(?!\w)", re.I)),
+    ("unreal-engine", re.compile(r"(?<![A-Za-z0-9])unreal[\s_-]*engine(?![A-Za-z])", re.I)),
+    ("unreal-editor", re.compile(r"(?<![A-Za-z0-9])unreal[\s_-]+editor(?![A-Za-z])", re.I)),
+    ("unreal-domain", re.compile(r"(?<![A-Za-z0-9])unreal[\s_-]+(?:projects?|games?|levels?)(?![A-Za-z])", re.I)),
     ("unreal-4-5", re.compile(r"\bunreal\s+(?:engine\s+)?[45](?:\.[0-9]+)?\b", re.I)),
     ("unreal-cpp", re.compile(r"\bunreal\s+c\+\+", re.I)),
     ("unreal-blueprint", re.compile(r"\bunreal\s+blueprints?\b", re.I)),
@@ -945,13 +1015,13 @@ def detect_unreal(text, kind="", header=None, jid=""):
         header = parse_headers(text).get("unreal", "")
     flag, shown = _unreal_flag(header)
     if flag is None and shown:
-        log(f"WARNING detect_unreal {jid or '?'}: unrecognised unreal header value {shown!r} ignored (use yes/no)")
+        _warn_unreal(jid, "unknown", f"WARNING detect_unreal {jid or '?'}: unrecognised unreal header value {shown!r} ignored (use yes/no)")
     if flag is True:
         return True, f"header unreal: {shown}"
     ev, why = _unreal_evidence(text, kind)
     if ev:
         if flag is False:
-            log(f"WARNING detect_unreal {jid or '?'}: explicit unreal: {shown} ignored - definitive Unreal evidence "
+            _warn_unreal(jid, "contradiction", f"WARNING detect_unreal {jid or '?'}: explicit unreal: {shown} ignored - definitive Unreal evidence "
                 f"({why}); job treated as Unreal")
         return True, why
     if flag is False:
@@ -959,7 +1029,7 @@ def detect_unreal(text, kind="", header=None, jid=""):
     return False, ""
 
 
-def is_unreal_job(j, parent=None):
+def is_unreal_job(j, parent=None, *, _depth=0):
     """R1-U/R2-U public predicate, shared by the dispatcher router and B7 swarm children (one router, no duplicated
     routing). Signature: is_unreal_job(job_dict, parent=None) -> bool.
 
@@ -983,7 +1053,7 @@ def is_unreal_job(j, parent=None):
     neg = flag is False
     neg_val = shown if neg else ""
     if flag is None and shown:
-        log(f"WARNING is_unreal_job {jid}: unrecognised unreal flag value {shown!r} ignored (use yes/no)")
+        _warn_unreal(jid, "unknown", f"WARNING is_unreal_job {jid}: unrecognised unreal flag value {shown!r} ignored (use yes/no)")
     if pos:
         return True
     # a planner child dict carrying its brief text: `unreal:` and `kind:` header lines inside brief/text count
@@ -997,7 +1067,7 @@ def is_unreal_job(j, parent=None):
             if hv:
                 hflag, hshown = _unreal_flag(hv)
                 if hflag is None and hshown:
-                    log(f"WARNING is_unreal_job {jid}: unrecognised unreal header value {hshown!r} in {key} "
+                    _warn_unreal(jid, "unknown", f"WARNING is_unreal_job {jid}: unrecognised unreal header value {hshown!r} in {key} "
                         f"ignored (use yes/no)")
                 elif hflag is True:
                     pos = True
@@ -1021,18 +1091,18 @@ def is_unreal_job(j, parent=None):
     ev, why = _unreal_evidence("\n".join(texts), kind)
     if ev:
         if neg:
-            log(f"WARNING is_unreal_job {jid}: explicit unreal: {neg_val} ignored - definitive Unreal evidence "
+            _warn_unreal(jid, "contradiction", f"WARNING is_unreal_job {jid}: explicit unreal: {neg_val} ignored - definitive Unreal evidence "
                 f"({why}); job treated as Unreal")
         return True
     # U-3: child inherits unreal: true from an Unreal parent (dict, bool, or job id string in dispatcher state)
     if parent is None and isinstance(j.get("parent"), (dict, bool, str)):
         parent = j.get("parent")
-    if _parent_is_unreal(parent):
+    if _parent_is_unreal(parent, _depth):
         if neg:
-            log(f"WARNING is_unreal_job {jid}: explicit unreal: {neg_val} on child ignored - parent job is Unreal; "
+            _warn_unreal(jid, "contradiction", f"WARNING is_unreal_job {jid}: explicit unreal: {neg_val} on child ignored - parent job is Unreal; "
                 f"child treated as Unreal")
         return True
-    return False
+    return bool(j.get("unreal_pending"))
 
 
 def make_job(jid, stem, text, c, parent=None):
@@ -1063,7 +1133,7 @@ def make_job(jid, stem, text, c, parent=None):
     if not unreal and parent is not None and _parent_is_unreal(parent):
         uflag, ushown = _unreal_flag(meta.get("unreal"))
         if uflag is False:
-            log(f"WARNING make_job {jid}: explicit unreal: {ushown} ignored - parent job is Unreal; "
+            _warn_unreal(jid, "contradiction", f"WARNING make_job {jid}: explicit unreal: {ushown} ignored - parent job is Unreal; "
                 f"child treated as Unreal")
         unreal, unreal_why = True, "inherited from Unreal parent"
     return {"id": jid, "title": resolved_title, "difficulty": diff, "review": review, "notify": notify,
@@ -1907,6 +1977,8 @@ def device_check(c, j, name, st, now, cost=None):
         return False, "disabled", {}
     if not st or not st.get("online"):
         return False, "offline", {}
+    if scar_guard(c, name) and busy_reason(st):
+        return False, busy_reason(st), {}
     if st.get("worker_alive") is False:
         return False, "worker not running", {}
     av = (j.get("avoid") or {}).get(name, 0)
@@ -2049,16 +2121,17 @@ class D:
         if st.get("gate_since") != gs or n_backfill:
             self.save()  # persist gate cutover / backfilled unreal flags
 
-    def backfill_unreal(self):
-        """R3-U 5: queued jobs carried over in state from an older dispatcher (no `unreal` field) get detection
-        re-run from their brief file (SHARED/<id>/brief.md, else JOBS_LOCAL/<id>/brief.md). Returns count."""
+    def backfill_unreal(self, job=None):
+        """Classify active legacy jobs. Retry unavailable briefs before dispatch."""
         changed = 0
-        for jid, j in list(self.jobs.items()):
-            if not isinstance(j, dict) or j.get("state") != "queued":
+        items = self.jobs.items() if job is None else [(job["id"], job)]
+        for jid, j in items:
+            if not isinstance(j, dict) or j.get("state") in (
+                    "done", "failed", "cancelled", "superseded", "ready-for-qa", "review-failed"):
                 continue
             if "unreal" in j and j.get("unreal") is not None:
                 continue
-            text = ""
+            text = None
             for b in (SHARED / jid / "brief.md", JOBS_LOCAL / jid / "brief.md"):
                 try:
                     if b.is_file():
@@ -2069,12 +2142,16 @@ class D:
             meta = parse_headers(text) if text else {}
             kind = " ".join(k for k in (str(j.get("kind") or "").strip(), str(meta.get("kind") or "").strip()) if k)
             title = str(j.get("title") or "")
-            det_text = text
+            det_text = text or ""
             if title and title not in det_text:
                 det_text = det_text + "\n" + title
             on, why = detect_unreal(det_text, kind, meta.get("unreal", ""), jid=jid)
+            if text is None and not on:
+                j["unreal_pending"] = True
+                continue
+            j.pop("unreal_pending", None)
             j["unreal"] = bool(on)
-            j["unreal_marker"] = why or ("backfill: no brief file" if not text else "backfill from brief file")
+            j["unreal_marker"] = why or "backfill from brief file"
             changed += 1
             log(f"UNREAL-BACKFILL {jid}: unreal={bool(on)} ({j['unreal_marker']})")
         return changed
@@ -2293,6 +2370,8 @@ class D:
         rep = self.reports.get(name)
         if not rep:
             return False, "offline"
+        if scar_guard(c, name) and busy_reason(rep):
+            return False, busy_reason(rep)
         if not rep.get("worker_alive"):
             return False, "worker not running"
         last = float(self.last_launch.get(name, 0))
@@ -2322,6 +2401,8 @@ class D:
                   "disabled": bool(dev.get("disabled")),
                   "running": sum(1 for x in self.jobs.values() if x.get("state") == "running" and x.get("device") == name),
                   "pending_pct": 0.0, "last_launch": last}
+            if scar_guard(c, name):
+                st["busy_app"] = bool(busy_reason(rep or {}))
             pend = 0.0
             for x in self.jobs.values():
                 if x.get("state") == "running" and x.get("device") == name:
@@ -2332,11 +2413,16 @@ class D:
             states[name] = st
         return states
 
+    def _retry_unreal(self, j):
+        if j.get("unreal_pending") and self.backfill_unreal(j):
+            self.save()
+
     def route_job(self, c, j, now=None, health=None):
         """F3-4/F3-6/F3-7: routing decision for one job through the shared pure route() function."""
         now = time.time() if now is None else float(now)
         if health is None and c.get("provider_health_enabled", True):
             health = provider_health(c, now)
+        self._retry_unreal(j)
         return route(c, j, self.device_states(c, now), now, health=health)
 
     def pick(self, c, j):
@@ -2381,6 +2467,10 @@ class D:
         if not review_launch and old_counted >= cap:
             self.fail_job(c, j, f"max attempts ({cap}) reached")
             return False
+        if scar_guard(c, name) and scar_busy(c, dev, self.reports.get(name)):
+            if name in self.reports:
+                self.reports[name]["busy_app"] = True
+            return False
         old_key = j.get("key")
         attempt_total = old_attempt + 1
         new_key = f"{j['id']}__a{attempt_total}"
@@ -2396,7 +2486,7 @@ class D:
             self.mark_attempt(j, old_key, "superseded", {"reason": "replaced by new attempt", "ended": time.time()})
             j["history"].append({"t": time.time(), "event": "superseded", "key": old_key, "why": "replaced by new attempt"})
             self.jstatus(j)
-        if not push_brief(name, dev, new_key, SHARED / j["id"] / "brief.md"):
+        if not push_brief(name, dev, new_key, SHARED / j["id"] / "brief.md", c):
             self.reports.pop(name, None)
             return False
         j["attempt"] = attempt_total
@@ -2833,6 +2923,7 @@ class D:
                         j["build_wait_note"] = why
                         log(f"BUILD-WAIT {j['id']}: {why}")
                     continue
+            self._retry_unreal(j)
             res = route(c, j, self.device_states(c, now), now, health=h)
             name = res.get("device")
             if not name:
@@ -2869,7 +2960,7 @@ class D:
         for name, dev in c["devices"].items():
             if dev.get("disabled"):
                 continue
-            rep = report(name, dev)
+            rep = guarded_report(c, name, dev)
             if rep is None:
                 self.down_since.setdefault(name, time.time())
                 self.reports.pop(name, None)
@@ -2889,7 +2980,7 @@ class D:
             for lj_ in self.schedule(c):
                 nm = lj_.get("device")
                 if nm and nm in c["devices"]:
-                    rep = report(nm, c["devices"][nm])  # fresh reading right after launch
+                    rep = guarded_report(c, nm, c["devices"][nm])  # fresh reading right after launch
                     if rep:
                         self.reports[nm] = rep
         if not paused:

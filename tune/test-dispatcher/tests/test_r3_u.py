@@ -260,12 +260,12 @@ def test_r3_u3_flag_words_and_unknown_header_warning():
         LOGS.clear()
         on, why = D.detect_unreal(f"unreal: {val}\ntitle: t\nbody", "coding")
         assert on is True and not any("WARNING" in m for m in LOGS), (val, why, LOGS)
-        assert D.is_unreal_job({"id": "f", "unreal": val}) is True, val
+        assert D.is_unreal_job({"id": "f-" + val, "unreal": val}) is True, val
     for val in ("off", "OFF", "disabled", "no (plain)", "0"):
         LOGS.clear()
         on, why = D.detect_unreal(f"unreal: {val}\ntitle: t\nbody", "coding")
         assert on is False and not any("WARNING" in m for m in LOGS), (val, why, LOGS)
-        assert D.is_unreal_job({"id": "f", "unreal": val}) is False, val
+        assert D.is_unreal_job({"id": "f-" + val, "unreal": val}) is False, val
     # unknown value: WARNING prints the actual value (not None) and falls back to evidence
     for val in ("maybe", "sometimes", "UE project"):
         LOGS.clear()
@@ -273,7 +273,7 @@ def test_r3_u3_flag_words_and_unknown_header_warning():
         assert on is False, (val, why)
         assert any("WARNING" in m and val in m for m in LOGS), (val, LOGS)
         LOGS.clear()
-        assert D.is_unreal_job({"id": "f", "unreal": val}) is False
+        assert D.is_unreal_job({"id": "f-" + val, "unreal": val}) is False
         assert any("WARNING" in m and val in m for m in LOGS), (val, LOGS)
     LOGS.clear()
     on, why = D.detect_unreal("unreal: maybe\nOpen MyGame.uproject now", "coding")
@@ -375,7 +375,7 @@ def test_r3_u4_backfill_carried_over_queue_jobs():
         assert d.jobs["old2"]["unreal"] is False, d.jobs["old2"]
         assert d.jobs["old3"]["unreal"] is True and "unreal-cpp" in d.jobs["old3"]["unreal_marker"], d.jobs["old3"]
         assert d.jobs["old4"]["unreal"] is True, d.jobs["old4"]  # no brief file -> title "Unreal level work"
-        assert "unreal" not in d.jobs["run1"], "running job must not be backfilled"
+        assert d.jobs["run1"]["unreal"] is True
         assert d.jobs["new1"]["unreal"] is False and d.jobs["new1"]["unreal_marker"] == "x", "existing field kept"
         assert any("UNREAL-BACKFILL old1" in m for m in LOGS), LOGS
         st2 = json.loads(stf.read_text(encoding="utf-8"))

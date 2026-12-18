@@ -99,7 +99,13 @@ function Read-JsonFile([string]$p) {
 function Write-JsonNoBom([string]$p, $obj) {
     $json = $obj | ConvertTo-Json -Depth 12
     $enc = New-Object System.Text.UTF8Encoding($false)
-    [IO.File]::WriteAllText($p, $json + "`r`n", $enc)
+    $tmp = $p + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        [IO.File]::WriteAllText($tmp, $json + "`r`n", $enc)
+        Move-Item -LiteralPath $tmp -Destination $p -Force -ErrorAction Stop
+    } finally {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
 }
 function Test-ReparsePoint([string]$p) {
     $it = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
@@ -410,6 +416,15 @@ if ($exists -and $createdByUs -and $hasKey -and $curVal -eq $TargetProfile) {
         $why = if ($envState.kind -eq 'copy') { 'refusing to keep a copied credential file' } else { 'no shared link to the source .env' }
         Fail ("existing profile $dst has $envName kind=" + $envState.kind + " (not a link to $srcEnvPath; " + $why + ") - run -Rollback then -Apply")
     }
+    try { $existingMarker = Read-JsonFile $markerPath }
+    catch { Fail "unreadable profile marker at $dst - run -Rollback before -Apply" }
+    if ($existingMarker.complete -ne $true -or
+        -not (Test-Path -LiteralPath (Join-Path $dst 'profile.yaml') -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Join-Path $dst 'workspace') -PathType Container) -or
+        -not (Test-Path -LiteralPath (Join-Path $dst 'memories') -PathType Container) -or
+        ($existingMarker.config_cloned -and -not (Test-Path -LiteralPath (Join-Path $dst 'config.yaml') -PathType Leaf))) {
+        Fail "partial or unverified profile at $dst - run -Rollback before -Apply"
+    }
     if ($envState.kind -eq 'hardlink') { Say-HardlinkWarning }
     Say ("SLAVE-EXISTS created_by_this_script=True worker_job_profile=" + $curVal + " env_link=" + $envState.kind + " env_link_ok=True - nothing to do (idempotent)")
     Say ("VERIFY profile_dir=True profile_yaml=" + (Test-Path -LiteralPath (Join-Path $dst 'profile.yaml')) + " config_yaml=" + (Test-Path -LiteralPath (Join-Path $dst 'config.yaml')) + " env_link=" + $envState.kind + " env_link_ok=True env_copy_absent=True auth_json_absent=" + $noAuth)
@@ -419,6 +434,9 @@ if ($exists -and $createdByUs -and $hasKey -and $curVal -eq $TargetProfile) {
 $preLinkState = Get-EnvLinkState $srcEnvPath $dstEnvPath
 if ($Apply -and -not $DryRun -and $exists -and $preLinkState.dst_exists -and -not $preLinkState.ok) {
     Fail ("existing profile $dst has $envName kind=" + $preLinkState.kind + " (not a link to $srcEnvPath) - run -Rollback then -Apply")
+}
+if ($exists -and $Apply -and -not $DryRun) {
+    Fail "partial profile at $dst (worker job_profile mismatch) - run -Rollback before -Apply"
 }
 # R3-CRED: scan everything -Apply would clone (config.yaml, plugins/, hooks/) for embedded credential material.
 $secretScanFiles = @('config.yaml')
@@ -497,6 +515,8 @@ $dstExistedBefore = $exists
 New-Item -ItemType Directory -Path $dst -Force | Out-Null
 # Write a marker as soon as the profile dir exists so even a crash before/at link creation is rollback-able.
 $marker = [ordered]@{
+    complete = $false
+    config_cloned = $false
     schema = 'hermes-laptop-slave-profile/2'
     created_by = 'tune/proposed-live/laptop-profile/setup-laptop-slave-profile.ps1'
     source_profile = $SourceProfile
@@ -547,6 +567,7 @@ try {
         $sp = Join-Path $src $f
         if (Test-Path -LiteralPath $sp -PathType Leaf) {
             Copy-Item -LiteralPath $sp -Destination (Join-Path $dst $f) -Force
+            if ($f -eq 'config.yaml') { $marker.config_cloned = $true }
             $copiedFiles++
         }
     }
@@ -590,9 +611,14 @@ $check = Read-JsonFile $WorkerJson
 $ok = ($check.PSObject.Properties.Name -contains 'job_profile') -and ([string]$check.job_profile -eq $TargetProfile)
 $stFinal = Get-EnvLinkState $srcEnvPath $dstEnvPath
 $noAuth = -not (Test-Path -LiteralPath (Join-Path $dst 'auth.json'))
-Say ("APPLIED profile=" + $dst + " files=" + $copiedFiles + " dirs=" + $copiedDirs + " env_link=" + $stFinal.kind + " env_link_ok=" + $stFinal.ok + " env_copied=False worker_json_changed=" + $changed + " backup=" + $bk.dir)
-Say ("VERIFY job_profile=" + $(if ($ok) { [string]$check.job_profile } else { 'MISSING' }) + " hermes_cmd_kept=" + ($null -ne $check.hermes_cmd) + " hermes_home_kept=" + ($null -ne $check.hermes_home) + " config_yaml=" + (Test-Path -LiteralPath (Join-Path $dst 'config.yaml')) + " env_link=" + $stFinal.kind + " env_link_ok=" + $stFinal.ok + " env_copy_absent=" + (-not $stFinal.copied) + " auth_json_absent=" + $noAuth)
 if (-not $ok) { Fail "verification failed: worker.json job_profile not $TargetProfile after write" }
 if (-not $stFinal.ok -or @('symlink', 'hardlink') -notcontains $stFinal.kind) { Fail "verification failed: .env is not a link to HARD\.env (kind=$($stFinal.kind))" }
+if (-not (Test-EnvSanitizeStable $srcEnvPath)) {
+    Fail "source .env changed or became unreadable during setup - run -Rollback before -Apply"
+}
+$marker.complete = $true
+Write-JsonNoBom $markerPath $marker
+Say ("APPLIED profile=" + $dst + " files=" + $copiedFiles + " dirs=" + $copiedDirs + " env_link=" + $stFinal.kind + " env_link_ok=" + $stFinal.ok + " env_copied=False worker_json_changed=" + $changed + " backup=" + $bk.dir)
+Say ("VERIFY job_profile=" + $(if ($ok) { [string]$check.job_profile } else { 'MISSING' }) + " hermes_cmd_kept=" + ($null -ne $check.hermes_cmd) + " hermes_home_kept=" + ($null -ne $check.hermes_home) + " config_yaml=" + (Test-Path -LiteralPath (Join-Path $dst 'config.yaml')) + " env_link=" + $stFinal.kind + " env_link_ok=" + $stFinal.ok + " env_copy_absent=" + (-not $stFinal.copied) + " auth_json_absent=" + $noAuth)
 if ($env:HERMES_SLAVE_SETUP_TEST -eq '1') { Say ("STAMP=" + $stamp) }
 exit 0
