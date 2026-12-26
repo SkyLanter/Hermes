@@ -39,7 +39,7 @@ Signed-off: <reviewer name>
 
 Field rules:
 
-- `Reviewer` and `Signed-off` are the person or bot that reviewed the change. Both are required.
+- `Reviewer` and `Signed-off` are the person or bot that reviewed the change. Both are required. `Signed-off-by` is accepted as the same field.
 - `Model` is the reviewer model (for example Opus, GPT, DeepSeek). Required.
 - `Commit reviewed` is the reviewed head sha. Optional in the gate, but the ledger expects it, so fill it in.
 - `Date (PT)` is the date and time in Pacific with the letters PT, for example `2026-12-26 02:10 PT`. Required. `Time (PT)` and `Date/time (PT)` are accepted as the same field.
