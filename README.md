@@ -7,6 +7,7 @@ Private repository for the Hermes pieces Boss cares about. Everything here is re
 - `plugins/hermes-wake/`: the Hermes wake plugin (Python plugin code: __init__.py, wake_engine.py, wake_note.py, tests) plus the Rust collector under `collector/` and its docs.
 - `plugins/refusal-router/`: the DeepSeek smart router plugin (code, router.yaml, plugin.yaml, tests). router.yaml stores only environment variable names for keys (for example `api_key_env: OPENKODO_API_KEY`), never key values.
 - `plugins/cost-footer/`: the cost footer plugin (code, prices table, tests, refresh helper script) and its settings file `cost-footer.json`, which holds only the enabled flag and no keys.
+- `plugins/wise-spend/`: token-wise spending planner (Rust crate, zero external crates, tests, CLI, 16-turn before/after token estimate). Staged prebuild, not installed; see its README.
 - `orchestrator/`: orchestrator scripts (handoff.py, orchestrator.py) and the reviewer slot script (reviewer_slot_live.py).
 - `scripts/admin/`: Windows admin setup scripts (`admin-setup-hermes.ps1`, which raises Hermes scheduled tasks to Highest) and the Startup folder launchers that start Hermes, the device router and Syncthing elevated (`startup-vbs/`).
 - `review-signature/`: review signature system (ledger, commit trailer, PR comment block, re-review queue).
