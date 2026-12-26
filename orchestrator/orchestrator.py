@@ -15,6 +15,7 @@ LIVE_SHARED = Path(r"C:\AI\shared\jobs")
 OLD_RUNNERS = Path(r"C:\hermes\home\jobs")   # parallel-runner.ps1 starts jobs on NUC 1 from here
 MODEL = "deepseek-v4.1-flash-1214"
 import review_gate, review_runner  # Reviewer slot, beside this file
+import hyper_proactive  # hyper proactive round 2 (orchestrator side)
 DEFAULT_MANAGER = ["hermes", "chat", "-Q", "--provider", "custom:vercel", "-m", MODEL, "--reasoning", "max", "--reasoning", "max",
                    "--query-file", "{prompt_file}"]
 MAX_SUBAGENTS = 10
@@ -1222,6 +1223,10 @@ def due(item: Path, conf: Path) -> bool:
 def send_reports(root: Path, log):
     """Never raises: reporting must not break the orchestrator."""
     try:
+        try:
+            hyper_proactive.emit_merged_reports(root / "orchestrator", root / "orchestrator" / "prs.json", log)
+        except Exception:
+            pass
         od = root / "orchestrator"
         since = report_since(od)
         if since is None:
@@ -1398,6 +1403,7 @@ def finished_waves(briefs: list, passed: dict) -> list:
 
 def advance(root: Path, queue: Path, results_root: Path, log, ctx=None):
     """Queue the next due briefs and record finished or failed work."""
+    queued_total = 0
     for p in sorted((root / "orchestrator" / "plans").glob("*.json")):
         plan = read_json(p)
         # blocked work keeps being collected, but nothing new is queued for it
@@ -1427,7 +1433,10 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None):
         except Exception as e:  # reading signals must never stop the work itself
             log(f"SIGNALS not read for {plan.get('work_id')}: {type(e).__name__}: {e}")
 
-        router_bad = [s for s, st in states.items() if st in BAD]
+        # hyper proactive: failed pieces are relaunched at once with a fresh attempt stem
+        hyper_proactive.plan_relaunches(plan, states, log=log)
+        relaunched_from = {b["relaunch_of"] for b in plan["briefs"] if b.get("relaunch_of")}
+        router_bad = [s for s, st in states.items() if st in BAD and s not in relaunched_from]
         problems = [f"{s} is {states[s]}" for s in router_bad] + [f"{s} failed content check: {why}" for s, why in content_bad.items()]
         note = "; ".join(problems)
         new_state = "running"
@@ -1443,24 +1452,19 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None):
             if review_gate.sticky(plan):
                 note = review_gate.reason(plan)
         else:
-            open_phases = [b["phase"] for b in plan["briefs"] if not passed[b["stem"]]]
+            open_phases = [b["phase"] for b in plan["briefs"] if not passed.get(b["stem"])]
             phase = min(open_phases)
             earlier = inline_results([folders[b["stem"]] for b in plan["briefs"]
-                                      if b["phase"] < phase and folders[b["stem"]]])
-            for b in plan["briefs"]:
-                if b["phase"] != phase or b["queued"] or plan.get("hold"):
-                    continue
-                if float(b.get("not_before", 0) or 0) > time.time():  # proactive-v2: retry backoff
-                    continue
-                if ctx and ctx.get("budget") is not None:  # proactive-v2: RAM / 429 queue budget
-                    if ctx["budget"] <= 0:
-                        continue
-                    ctx["budget"] -= 1
-                target = queue / (b["stem"] + ".md")
-                if folders[b["stem"]] is None and not target.exists():  # crash-safe: never queue twice
-                    atomic_write(target, brief_text(plan, b, earlier + ([b["review_notes"]] if b.get("review_notes") else []), root))
-                    log(f"QUEUED {b['stem']}")
-                b["queued"] = True
+                                      if b["phase"] < phase and folders.get(b["stem"])])
+            slots = (ctx or {}).get("budget")  # proactive-v2: RAM / 429 queue budget (None = one per ready worker)
+            health = hyper_proactive.worker_preflight(queue.parent / "device-router-status.json")
+            n = len(hyper_proactive.dispatch_ready(
+                plan, passed, queue,
+                lambda b, target: atomic_write(target, brief_text(plan, b, earlier + ([b["review_notes"]] if b.get("review_notes") else []), root)),
+                slots=slots, health=health, log=log))
+            queued_total += n
+            if ctx and ctx.get("budget") is not None:
+                ctx["budget"] = max(0, ctx["budget"] - n)
 
         if plan.get("hold") and not review_gate.sticky(plan):  # proactive-v2: exhausted retries/review stay blocked
             new_state, note = "blocked", note or str(plan["hold"])
@@ -1473,6 +1477,7 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None):
         plan["results"] = [str(folders[s] / "result.md") for s, ok in passed.items() if ok and folders[s]]
         plan["failed_results"] = [str(folders[s] / "result.md") for s in content_bad if folders[s] and (folders[s] / "result.md").exists()]
         save_plan(root, plan)
+    return queued_total
 
 
 def write_summary(root: Path):
@@ -1535,9 +1540,10 @@ def main():
 
     def core_section(ctx):
         process_inbox(root, cmd, a.manager_timeout, log)
-        advance(root, queue, results_root, log, ctx)
+        queued = advance(root, queue, results_root, log, ctx)
         write_summary(root)
         send_reports(root, log)
+        return queued
 
     if not proactive_on(root):
         lock = acquire_lock(lock_path)
@@ -1547,8 +1553,8 @@ def main():
         try:
             # Loop so an instruction that arrives during a long manager call is not left behind.
             for _ in range(20):
-                core_section(None)
-                if not inbox_actionable(od):
+                queued = core_section(None)
+                if not queued and not inbox_actionable(od) and not hyper_proactive.watch_inbox(od / "inbox"):
                     break
         finally:
             lock.close()
@@ -1636,7 +1642,7 @@ def main():
             send_reports(root, log)
         finally:
             lock.close()
-        if not inbox_actionable(od):
+        if not inbox_actionable(od) and not hyper_proactive.watch_inbox(od / "inbox"):
             break
     return 0
 
