@@ -1,0 +1,58 @@
+# Orchestrator parallel dispatch
+
+Boss's goal: pick everything and start everything in parallel instead of queued.
+
+## What changed in orchestrator/orchestrator.py
+
+- `MAX_SUBAGENTS` is 28 (14 jobs per worker on NUC 2 and NUC 3), so one instruction can fan out to both workers. Briefs over the current worker capacity stay in the shared queue file and the router launches them as soon as a worker has room, so nothing is dropped when only one worker is free.
+- The manager prompt tells the planner to use as many non-overlapping phase 1 pieces as are useful, that phase 1 pieces all go out at once, and that a piece may carry `needs: [1-based piece numbers]` to wait only for the pieces it truly needs.
+- `validate()` keeps the optional `needs` list per piece, sorted and de-duplicated. Entries must be integers (1-based piece numbers) that name a piece in an earlier phase, whatever its position in the list; booleans, strings, floats, out-of-range numbers, same-phase or later-phase targets, `null` and non-list values raise a clear error. An omitted `needs` stays `None` so the old phase gate still applies; an explicit `needs: []` means no wait. Every dependency moves to a strictly earlier phase, so dependency cycles are impossible.
+- `dep_stems(plan, brief)` returns the stems a piece depends on: the named pieces when `needs` is present, otherwise every piece in an earlier phase (the old phase rule, kept for plans that do not use `needs`).
+- `piece_ready(plan, brief, passed)` is true as soon as every dependency has passed. Phase 1 pieces and pieces with `needs: []` are ready immediately.
+- `advance()` queues every brief whose own inputs have passed in the same tick. A ready phase 2 checker now starts the moment its named input passes instead of waiting for the whole phase 1 to drain. A brief whose earlier run folder exists is marked queued and never queued twice.
+- The inline results in a brief carry only the results of that piece's own dependencies.
+- `process_inbox(..., on_plan)` calls a hook right after a new plan is saved. `main()` advances once before any slow manager call and again after each plan is made, so ready pieces never wait behind inbox planning.
+- The proactive-v2 budget and retry backoff in `advance()` are preserved.
+
+## Safety invariants kept
+
+- No two pieces are asked to write the same file (prompt rule: no overlap, no same file).
+- A piece without `needs` keeps the old phase gate, so work that genuinely needs earlier output still waits.
+- The crash-safe guard stays: an existing brief file or job folder means the piece is never queued a second time.
+- Proactive budget and `not_before` backoff still apply before anything is queued.
+
+## Companion router change
+
+The same finished job result (W-20261226-013209-2bad3b, shared job
+20261226-013444-o-2f2f7538fa2d-p1s1) also changed device-router/dispatcher.py
+so every ready queued job launches in the same tick, choosing the least-loaded
+eligible worker, with a 92% RAM ceiling and a hard cap of 14 jobs per worker.
+That change is now in this PR as `device-router/dispatcher.py`, rebased onto
+the current live dispatcher snapshot (52582 bytes, sha256 85a9e676...) instead
+of the stale Dec 16 14:12 snapshot (48759 bytes) the staged patch used.
+
+The rebase also adds the head guard: the head NUC 1 device (device key `nuc` or
+`nuc1`, any ssh/hostname alias of those, or any device marked `head` or
+`role: head`) is refused in `can_take()` and never returned by `pick()`; the
+direct `launch()` path refuses it too. Scar and Acer stay refused in
+`can_take()`, `pick()` and direct `launch()`. The shipped `DEFAULT_CFG` now
+lists workers `nuc2` and `nuc3` only (primary `nuc2`, difficulty map on both),
+so a fresh config has eligible workers instead of only the head and forbidden
+machines. Workers (`nuc2`, `nuc3`) keep the parallel pick behaviour:
+least-loaded eligible worker, fresh RAM reading after every launch, 92%
+ceiling, 14 jobs per worker cap.
+
+## Tests
+
+    python -B -m unittest discover -s orchestrator/tests -p "test_*.py" -v
+    python device-router/tests/test_parallel_dispatch.py
+
+The orchestrator suite has 20 tests; the dispatcher suite has 24 parallel
+tests plus 11 head-guard and forbidden-device tests for NUC 1 rejection,
+Scar/Acer refusal (can_take, pick and direct launch), default config worker
+targets and worker acceptance (35 total), stdlib only.
+
+`DEFAULT_CFG` marks `nuc` as `head` and routes `balance_devices` and
+`difficulty_map` to workers `nuc2` and `nuc3`, so a missing or partial
+config.json still has eligible workers instead of only the refused head and
+forbidden Scar/Acer.
