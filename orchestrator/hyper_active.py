@@ -111,7 +111,7 @@ def route_call(provs, st, now, call, names=None):
     """Call providers in fast-first order. A 429 puts that provider on cooldown and tries the next.
 
     Returns (provider_name, result), or (None, None) when every provider is limited or cooling down.
-    Any error other than 429 is raised.
+    Any error other than 429 is raised here; hyper_tick catches it, reports ROUTE ERROR and continues.
     """
     names = list(names) if names is not None else order_providers(provs, st, now)
     for name in names:
@@ -138,7 +138,13 @@ def hyper_tick(snap, wake_st, now, queue, workers, room, start, provs, route_st,
     wake = hyper_wake(snap, wake_st, now, report)
     started = dispatch_open(queue, workers, room, start)
     order = order_providers(provs, route_st, now)
-    routed = route_call(provs, route_st, now, call, names=order) if call else None
+    routed, route_error = None, None
+    if call:
+        try:
+            routed = route_call(provs, route_st, now, call, names=order)
+        except Exception as exc:
+            route_error = type(exc).__name__
+            report("ROUTE ERROR " + route_error)
     result = workflow() if callable(workflow) else workflow
     if result is None and prs is not None and wf_ops is not None:
         state = wf_state if wf_state is not None else wake_st.setdefault("workflow", {})
@@ -148,6 +154,7 @@ def hyper_tick(snap, wake_st, now, queue, workers, room, start, provs, route_st,
         "started": started,
         "provider_order": order,
         "routed": routed,
+        "route_error": route_error,
         "workflow": result,
         "priority_merge_set": PRIORITY_MERGE_SET,
     }

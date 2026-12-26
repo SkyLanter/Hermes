@@ -30,7 +30,7 @@ FIELDS = (
     ("model", "model"),
     ("date", r"(?:date|time|date/time)\s*\(pt\)"),
     ("verdict", "verdict"),
-    ("signed_off", r"signed[- ]off(?:-by)?"),
+    ("signed_off", r"signed[- ]off(?:[- ]by)?"),
     ("commit", "commit reviewed"),
 )
 
@@ -112,6 +112,8 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
         return "not priority"
     if pr.get("state") != "OPEN" or pr.get("isDraft") or pr.get("merged"):
         return "not ready"
+    if rec.get("status") == "merged" and rec.get("sha") and rec.get("sha") == pr.get("headRefOid"):
+        return "already merged"
     if not review_passed(sig or {}, pr.get("headRefOid")):
         return "no review"
     # Boss's OK is required before anything goes live (README, docs/PR-FLOW.md section 7).
@@ -161,7 +163,8 @@ def relaunch_block_reason(plan, rec, now=None):
     rec = rec or {}
     if plan.get("state") != "blocked":
         return "not blocked"
-    if (plan.get("reviewer") or {}).get("status") == "exhausted" or "review" in str(plan.get("hold") or "").lower():
+    reviewer = plan.get("reviewer")
+    if (isinstance(reviewer, dict) and reviewer.get("status") == "exhausted") or "review" in str(plan.get("hold") or "").lower():
         return "review"
     note = str(plan.get("note") or plan.get("blocked_reason") or "")
     if STICKY.search(note) or not TRANSIENT.search(note):
@@ -183,7 +186,11 @@ def relaunch_blocked(plans, st, launch, get_plan, now=None):
         if not work_id:
             continue
         rec = relaunches.setdefault(str(work_id), {})
-        if relaunch_block_reason(plan, rec, now):
+        try:
+            reason = relaunch_block_reason(plan, rec, now)
+        except Exception:
+            continue
+        if reason:
             continue
         # Every attempt counts toward RELAUNCH_LIMIT, even one that fails or never starts.
         rec.update(count=int(rec.get("count", 0)) + 1, at=now)

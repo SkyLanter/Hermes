@@ -77,6 +77,8 @@ class WFTests(unittest.TestCase):
         F(w.review_passed(dict(sig(), commit=""), SHA))
         alt = SIG.format(sha=SHA).replace("Signed-off:", "Signed-off-by:").replace("Date (PT):", "Time (PT):")
         A(w.review_passed(w.parse_signature(alt), SHA))
+        alt2 = SIG.format(sha=SHA).replace("Signed-off:", "Signed off by:")
+        A(w.review_passed(w.parse_signature(alt2), SHA))
 
     def test_auto_review(self):
         o, st = Ops(), {}
@@ -127,6 +129,8 @@ class WFTests(unittest.TestCase):
         A(st2["merges"]["12"]["status"], "error")
         A(AM([pr(12)], {"12": sig()}, st2, Ops(), GO, now=200), [])
         A(AM([pr(12)], {"12": sig()}, st2, Ops(), GO, now=100 + w.MERGE_RETRY_COOLDOWN_S), [12])
+        # A recorded merge for the same head is never repeated, even if the snapshot lags.
+        A(AM([pr(12)], {"12": sig()}, st2, Ops(), GO, now=5000), [])
 
     def test_relaunch(self):
         o, st = Ops(), {}
@@ -148,6 +152,9 @@ class WFTests(unittest.TestCase):
         A(AB([plan()], st3, bad.relaunch, bad.get_plan, now=100 + w.RELAUNCH_COOLDOWN_S), [])
         A(AB([plan()], st3, bad.relaunch, bad.get_plan, now=100 + 2 * w.RELAUNCH_COOLDOWN_S), [])
         A(st3["relaunches"]["W-1"]["count"], 2)
+        # A malformed reviewer field never escapes the tick.
+        o4, st5 = Ops(), {}
+        A(AB([plan(reviewer="broken")], st5, o4.relaunch, o4.get_plan, now=100), ["W-1"])
 
     def test_run_tick(self):
         o, st = Ops(), {}
@@ -227,6 +234,12 @@ class HyperTests(unittest.TestCase):
         # Non-429 errors are raised, not swallowed.
         with self.assertRaises(R500):
             RC(pv, {}, 10, lambda n: (_ for _ in ()).throw(R500("boom")))
+        # hyper_tick catches a non-429 route error, reports it, and still runs the workflow.
+        msgs = []
+        r = HT({"jobs": 1}, {"sig": {"jobs": h._sig(1)}}, 10, [], [], lambda x: 0, lambda h_, i: None,
+               pv, {}, lambda n: (_ for _ in ()).throw(R500("boom")), lambda: "wf", msgs.append)
+        self.assertEqual((r["routed"], r["route_error"], r["workflow"]), (None, "R500", "wf"))
+        self.assertEqual(msgs, ["ROUTE ERROR R500"])
 
     def test_integration_tick(self):
         A = self.assertEqual
