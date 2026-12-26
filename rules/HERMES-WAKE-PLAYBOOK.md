@@ -26,3 +26,8 @@ Read in this order: the wake note (03-NOTES/HERMES-WAKE-NOTE.md) -> the change l
 - No restarts without Boss asking (except the restart he approved).
 - Never touch SOUL.md or orchestrator_brain.py.
 - Never put anything live that Boss hasn't allowed.
+
+## Self-improvement (Boss, Dec 26)
+- On a wake also scan my own workflow for gaps: repeated failures, jobs stuck the same way twice, wasted time or tokens, a rule I keep breaking.
+- When one is real, open a PR for the fix in SkyLanter/Hermes (DeepSeek review only, never merge, keep open for Boss) instead of waiting for Boss to notice.
+- Change myself the same way: rules, playbook, wake note, skills.

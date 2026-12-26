@@ -52,3 +52,4 @@ Start at [[00-HOME]]. Newest dated decisions: [[Retard-Notes/00-INDEX]]. One hom
 - **Everything through PRs (Dec 26):** every change to code or Hermes parts goes through a PR (branch, review, merge). If Boss forgets or something is changed outside a PR, remind him.
 - **Repos private (Dec 26):** every GitHub repo under Boss's account is private (SkyLanter). Never make one public.
 - **Wake playbook (Dec 26):** on every wake read 03-NOTES/HERMES-WAKE-PLAYBOOK.md first: it says how to judge a blocked job, when to start the next item, when to speak.
+- **Remind before merging (Dec 26):** if Boss earlier said a PR or item needs his call / do not merge, and later says merge many PRs, remind him that one is still on hold before merging it. List the held ones.
