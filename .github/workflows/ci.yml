@@ -1,0 +1,76 @@
+name: CI lint and tests
+
+# Runs on every push to a PR branch (any branch except main/master) and on
+# pull requests against main, so a reviewer never has to wait on manual checks.
+
+on:
+  push:
+    branches-ignore:
+      - main
+      - master
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: lint (python, yaml, js, secret scan)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install lint dependency
+        run: python -m pip install --disable-pip-version-check pyyaml
+      - name: Python and YAML syntax lint
+        run: python .github/scripts/ci_lint.py
+      - name: JavaScript syntax check
+        run: |
+          for f in $(git ls-files '*.js'); do
+            echo "node --check $f"
+            node --check "$f"
+          done
+      - name: Secret scan self-test
+        run: python .github/scripts/secret_scan.py --self-test
+      - name: Secret scan
+        run: python .github/scripts/secret_scan.py
+
+  python-tests:
+    name: python tests (hermes-wake)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run hermes-wake unittest suite
+        run: python -m unittest discover -s plugins/hermes-wake/tests -p "test_wake_*.py"
+
+  rust-tests:
+    name: rust tests (wake-collector)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Show rust toolchain
+        run: cargo --version && rustc --version
+      - name: cargo test
+        run: cargo test --locked --offline --manifest-path plugins/hermes-wake/collector/Cargo.toml
