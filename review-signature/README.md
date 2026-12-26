@@ -14,7 +14,7 @@ section 2).
 ## Files
 
 - `review_sig.py`: the whole system (core, formatters, adapter, CLI).
-- `test_review_sig.py`: 28 tests, temp ledgers only, never writes the real ledger.
+- `test_review_sig.py`: 30 tests, temp ledgers only, never writes the real ledger.
 - `spec.md`: the design spec, updated for the fixes listed below.
 
 ## Quick start

@@ -62,6 +62,8 @@ def validate(r):
         raise ValueError("commit_sha must be 40 lowercase hex: %r" % (sha,))
     if "sha12" in r and r["sha12"] != sha[:12]:
         raise ValueError("sha12 mismatch: %r" % (r["sha12"],))
+    if "schema" in r and r["schema"] != SCHEMA:
+        raise ValueError("schema mismatch: %r" % (r["schema"],))
     pr = r.get("pr_number")
     if pr is not None and (isinstance(pr, bool) or not isinstance(pr, int) or pr < 1):
         raise ValueError("pr_number must be an int >= 1 or null")
@@ -81,6 +83,9 @@ def validate(r):
         raise ValueError("reviewer_model must be one token without whitespace")
     if out["reviewer_name"] != " ".join(out["reviewer_name"].split()):
         raise ValueError("reviewer_name must use single spaces")
+    for k in ("repo", "reviewer_name", "reviewer_model"):
+        if "|" in out[k]:
+            raise ValueError("%s must not contain '|'" % k)
     out["reviewed_at"] = parse_ts(out["reviewed_at"]).isoformat(timespec="seconds")
     out.update(schema=SCHEMA, pr_number=pr, sha12=sha[:12], notes=r.get("notes"), pr_url=r.get("pr_url"),
                dedupe_key="%s|%s|%s|%s|%s" % (out["repo"], sha[:12], out["reviewer_name"], out["reviewer_model"], out["verdict"]))
@@ -103,7 +108,7 @@ def _pid_alive(pid):
         import ctypes
         h = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
         if not h:
-            return False
+            return ctypes.windll.kernel32.GetLastError() == 5
         ctypes.windll.kernel32.CloseHandle(h)
         return True
     try:
@@ -130,8 +135,6 @@ def _lock(path, timeout=2.0, stale=300.0):
     while True:
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, ("%s %d %.3f" % (socket.gethostname(), os.getpid(), time.time())).encode())
-            return fd, lock
         except FileExistsError:
             try:
                 st = os.stat(lock)
@@ -142,6 +145,17 @@ def _lock(path, timeout=2.0, stale=300.0):
             if time.time() > end:
                 raise RuntimeError("ledger lock held: " + lock)
             time.sleep(0.05)
+            continue
+        try:
+            os.write(fd, ("%s %d %.3f" % (socket.gethostname(), os.getpid(), time.time())).encode())
+        except OSError:
+            os.close(fd)
+            try:
+                os.unlink(lock)
+            except OSError:
+                pass
+            raise
+        return fd, lock
 
 
 def read_ledger(ledger_path=LEDGER_PATH):
@@ -174,7 +188,7 @@ def append_ledger(rev, ledger_path=LEDGER_PATH):
                 f.seek(-1, os.SEEK_END)
                 if f.read(1) != b"\n":
                     data = b"\n" + data
-        out = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        out = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
         try:
             os.write(out, data)
         finally:
@@ -324,10 +338,11 @@ def render_queue(ordered, now=None):
            line([n for n, _ in cols])]
     cnt = {"UNREVIEWED": 0, "FAIL": 0, "OK": 0}
     for r in ordered:
-        cnt[r["tier"]] = cnt.get(r["tier"], 0) + 1
+        tier = r.get("tier") if r.get("tier") in cnt else "UNREVIEWED"
+        cnt[tier] = cnt.get(tier, 0) + 1
         who = "-" if not r.get("reviewer_name") else "%s/%s" % (r["reviewer_name"], r["reviewer_model"])
-        out.append(line([r["rank"], r["tier"], r.get("repo") or "-",
-                         "-" if r.get("pr_number") is None else r["pr_number"], r["sha12"],
+        out.append(line([r.get("rank"), tier, r.get("repo") or "-",
+                         "-" if r.get("pr_number") is None else r["pr_number"], r.get("sha12") or "",
                          r.get("verdict") or "-", r.get("reviewed_at") or "never", who]))
     out.append("Total: %d   Unreviewed: %d   Failed: %d   Signed OK: %d" % (
         len(ordered), cnt["UNREVIEWED"], cnt["FAIL"], cnt["OK"]))

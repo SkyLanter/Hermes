@@ -16,7 +16,7 @@ Every review of a PR or code change leaves a signature that says who reviewed it
 
 ## 2. Language choice
 
-Python 3.11 or newer. Boss's Rust-by-default rule has a stated exception here because this is job and ledger tooling: it glues git trailers, `gh`/PR comments, JSONL files and the Hermes JOBS.md table, all of which are scripted in Python on these machines. The brief for this work item also pins Python. No long-lived service is added, so there is no runtime or performance reason to pick Rust. This spec records that reason as required.
+Python 3.11 or newer. Boss's Rust-by-default rule has a stated exception here because this is job and ledger tooling: it glues git trailers, `gh`/PR comments, JSONL files and the Hermes JOBS.md table, all of which are scripted in Python on these machines. No long-lived service is added, so there is no runtime or performance reason to pick Rust. This spec records that reason as required.
 
 ## 3. Review record schema
 
@@ -83,7 +83,7 @@ Literal regex: `^Reviewed-by: (?P<reviewer>.+?) (?P<model>\S+) (?P<at>\d{4}-\d{2
 
 Rules:
 - One trailer per review line, placed in the commit message trailer block (last paragraph of the message, after the subject and body).
-- `publish_review(amend_trailer=True)` adds a small empty review marker commit on the current branch whose message is `review signature: sha=<sha12>` plus the trailer line. It never rewrites the reviewed commit (so the signed sha stays in history), never runs on `master` or a detached HEAD, refuses when staged changes exist and never pushes.
+- `publish_review(amend_trailer=True)` adds a small empty review marker commit on the current branch whose message is `review signature: sha=<sha12>` plus the trailer line. It never rewrites the reviewed commit (so the signed sha stays in history), never runs on `master` or `main` or a detached HEAD, refuses when staged changes exist or the reviewed sha is not an ancestor of HEAD, and never pushes: publishing the marker commit to the PR is a separate Boss-approved push step.
 - The trailer records the reviewed commit, not the commit that adds the trailer. If the trailer must live on a different commit (a review marker commit), that commit's message carries the trailer and its own body notes the target sha. The `sha=<sha12>` field always names the reviewed commit.
 - Multiple reviewers on the same commit produce multiple `Reviewed-by:` lines, one each.
 

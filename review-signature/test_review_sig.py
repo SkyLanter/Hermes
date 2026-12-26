@@ -107,6 +107,11 @@ class RecordTests(Base):
                 rec(**kw)
         with self.assertRaises(ValueError):
             rs.validate(dict(rec(), sha12="000000000000"))
+        with self.assertRaises(ValueError):
+            rs.validate(dict(rec(), schema="review-sig/2"))
+        for kw in ({"repo": "a|b"}, {"reviewer_model": "m|n"}, {"reviewer_name": "A|B"}):
+            with self.assertRaises(ValueError, msg=str(kw)):
+                rec(**kw)
 
 
 class LedgerTests(Base):
@@ -124,6 +129,9 @@ class LedgerTests(Base):
         self.assertTrue(rs.append_ledger(other, self.led)["appended"])
         lines = Path(self.led).read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(lines), 5)
+        raw = Path(self.led).read_bytes()
+        self.assertTrue(raw.endswith(b"\n"))
+        self.assertNotIn(b"\r", raw)
         for line in lines:
             self.assertIsInstance(json.loads(line), dict)
 
@@ -339,6 +347,15 @@ class PublishTests(Base):
                                 repo_dir="r", ledger_path=self.led, run=old)
         self.assertTrue(any("ancestor" in e for e in out["errors"]))
         self.assertFalse(any("commit" in c for c in detached.calls + staged.calls + old.calls))
+
+    def test_live_writers_off_only_appends_ledger(self):
+        fake = Fake()
+        out = rs.publish_review(dict(reviewer_name="Opus", reviewer_model="m", verdict="OK", repo="r/x",
+                                     pr_number=1, commit_sha=SHA), dry_run=False, ledger_path=self.led, run=fake)
+        self.assertTrue(out["applied"])
+        self.assertTrue(out["ledger"]["appended"])
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(len(rs.read_ledger(self.led)), 1)
 
     def test_dry_run_all_flags_no_writes_no_calls(self):
         fake = Fake()
