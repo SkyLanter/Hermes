@@ -84,6 +84,33 @@ class Dec26OrchestratorRulesTests(unittest.TestCase):
         self.assertEqual(list(rules.keys()), EXPECTED_KEYS)
         self.assertIn("real test proves it", rules["test_proves_fix"]["prompt"])
 
+    def test_partial_file_overrides_defaults_and_keeps_the_rest(self):
+        orch = load_orch()
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "orchestrator-rules.json"
+            f.write_text(json.dumps({"rules": {"test_proves_fix": {"prompt": "custom line"}}}),
+                         encoding="utf-8")
+            rules = orch.load_orch_rules(f)
+        self.assertEqual(list(rules.keys()), EXPECTED_KEYS)
+        self.assertEqual(rules["test_proves_fix"]["prompt"], "custom line")
+        self.assertTrue(rules["test_proves_fix"]["require_real_test"])
+        self.assertIn("92% gate", rules["real_ram_only"]["prompt"])
+
+    def test_prompt_lists_one_line_per_enabled_rule(self):
+        orch = load_orch()
+        text = "\n".join("- " + str(r["prompt"]) for r in orch.ORCH_RULES.values()
+                          if r.get("enabled", True) and r.get("prompt"))
+        self.assertIn("real test proves it", text)
+        self.assertEqual(len(text.splitlines()), len(EXPECTED_KEYS))
+
+    def test_source_section_lists_seven_rules(self):
+        # The config must stay one to one with the Obsidian section it encodes.
+        data = json.loads(RULES_PATH.read_text(encoding="utf-8"))
+        self.assertIn("PROACTIVE-PLAYBOOK.md", data["source"])
+        self.assertIn("Dec 26, 2026", data["source"])
+        self.assertEqual(len(data["rules"]), 7)
+
 
 if __name__ == "__main__":
     unittest.main()
