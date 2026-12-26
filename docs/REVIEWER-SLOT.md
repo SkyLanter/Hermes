@@ -62,3 +62,15 @@ A file with no `reviewers` list, like the old
 `{"enabled": false, "model": "opus", "provider": "claude-cli", "cli": "..."}`, still loads and
 behaves as before: it is normalized to a one element list named after its model (here `opus`),
 with `require_all` defaulting to true. No manual migration is needed.
+
+## Rollout and wiring
+
+- `orchestrator/reviewer.json` is read by `reviewer_slot.py` in the same folder (`--config`
+  defaults to it). `orchestrator/reviewer_slot_live.py` on main is the older single-slot live copy
+  and does not read the list shape; on rollout swap `reviewer_slot.py`, `review_runner.py`,
+  `reviewer_gate.py` and `reviewer.json` together into the live orchestrator folder, with `enabled`
+  kept `false` until Boss turns it on.
+- `reviewer_gate.gate` is the caller entry and must be called only once every brief has passed,
+  including fix briefs added by `make_fix`. Wiring that call into the orchestrator's `advance()`
+  loop is a separate step; this PR ships the staged reviewer slot modules and config only and does
+  not modify the live orchestrator.

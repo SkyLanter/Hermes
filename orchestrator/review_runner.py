@@ -2,8 +2,11 @@
 """Detached review process: review_runner.py <plan.json> <settings.json> <out.json>.
 
 Writes the verdict file and, beside it, the shared prompt as <out>.prompt.md. start() also writes
-<out>.settings and <out>.plan snapshots so the detached process can read them. Command lines other
-than `hermes chat` are UNVERIFIED (spec section 5).
+<out>.settings and <out>.plan snapshots so the detached process can read them.
+Command shapes: `hermes chat` for the Hermes providers; `claude -p --model <canonical id> --tools ""
+--strict-mcp-config --no-session-persistence` for claude-cli (flags per the local claude-code CLI
+reference table; the live --help check belongs on the host that has claude.exe); and
+`codex exec --sandbox read-only -` for codex-cli.
 """
 import json, os, re, subprocess, sys, time
 from pathlib import Path
@@ -146,13 +149,17 @@ def run(plan_file, settings_file, out_file, runner=subprocess.run):
         prompt.write_text(PROMPT_HEAD + compact_material(plan, cap, blocks), encoding="utf-8", newline="\n")
         texts, votes, limit_at = [], [], None
         for rv in reviewers:
-            argv, stdin = command(rv, prompt)
-            r = runner(argv, input=stdin.encode() if stdin is not None else None, capture_output=True, timeout=1500)
-            out = r.stdout.decode("utf-8", "replace")
-            w = [l.strip() for l in out.splitlines() if l.strip()]
-            verdict = ("fix" if w[-1] == "REVIEW: FIX" else "pass") if r.returncode == 0 and w and w[-1] in (
-                "REVIEW: PASS", "REVIEW: FIX") and not (w[-1] == "REVIEW: PASS" and "REVIEW: FIX" in w) else (
-                "limit" if LIMIT_RE.search(out + r.stderr.decode("utf-8", "replace")) else "error")
+            try:
+                argv, stdin = command(rv, prompt)
+                r = runner(argv, input=stdin.encode() if stdin is not None else None, capture_output=True, timeout=1500)
+                out = r.stdout.decode("utf-8", "replace")
+                w = [l.strip() for l in out.splitlines() if l.strip()]
+                verdict = ("fix" if w[-1] == "REVIEW: FIX" else "pass") if r.returncode == 0 and w and w[-1] in (
+                    "REVIEW: PASS", "REVIEW: FIX") and not (w[-1] == "REVIEW: PASS" and "REVIEW: FIX" in w) else (
+                    "limit" if LIMIT_RE.search(out + r.stderr.decode("utf-8", "replace")) else "error")
+            except Exception as e:  # one bad reviewer never stops the others; it is recorded as not OK
+                verdict = "error"
+                out = f"reviewer call failed: {type(e).__name__}: {e}"
             verdicts[rv["name"]] = {"verdict": verdict, "text": out}
             texts.append(f"--- {rv['name']} ({verdict}) ---\n" + out.strip().replace("REVIEW: ", "said "))
             votes += [verdict == "pass"] if verdict in ("pass", "fix") else []

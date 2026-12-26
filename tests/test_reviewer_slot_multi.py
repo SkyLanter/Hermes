@@ -463,6 +463,48 @@ class Shipped(Base):
         self.assertEqual(reviewer_slot.main(["status", "--config", str(p)]), 1)
         self.assertEqual(reviewer_slot.main(["on", "--config", str(p)]), 1)
 
+    def test_one_reviewer_raising_does_not_stop_the_other(self):
+        import review_runner
+        result = self.root / "result.md"
+        result.write_text("done", encoding="utf-8")
+        (self.root / "brief.md").write_text("brief", encoding="utf-8")
+        plan = {"goal": "g", "boss_words": "b", "done_means": "d", "results": [str(result)], "opened_prs": []}
+        self.cfgfile(NEW)
+        pf, out_f = self.root / "plan.json", self.root / "out.json"
+        pf.write_text(json.dumps(plan), encoding="utf-8")
+        seen = []
+
+        def runner(argv, **kw):
+            name = "opus-5.6" if any("claude" in a for a in argv) else "codex"
+            seen.append(name)
+            if name == "opus-5.6":
+                raise FileNotFoundError("claude.exe missing")
+            return SimpleNamespace(returncode=0, stdout=b"ok\nREVIEW: PASS", stderr=b"")
+
+        body = review_runner.run(pf, self.root / "orchestrator" / "reviewer.json", out_f, runner=runner)
+        self.assertEqual(seen, ["opus-5.6", "codex"])
+        self.assertEqual(set(body["verdicts"]), {"opus-5.6", "codex"})
+        self.assertEqual(body["verdicts"]["opus-5.6"]["verdict"], "error")
+        self.assertEqual(body["verdicts"]["codex"]["verdict"], "pass")
+        self.assertEqual(body["status"], "error")
+
+    def test_gate_rejects_pass_text_with_missing_verdict(self):
+        self.cfgfile(dict(NEW, reviewers=[dict(D1), dict(R1)], enabled=True))
+        plan = self.gate_plan()
+
+        def start(root, plan, settings, out_path):
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps({"status": "ok", "approved": True,
+                "verdicts": {"opus-5.6": {"verdict": "pass"}},
+                "text": "only one reviewer\nREVIEW: PASS"}), encoding="utf-8")
+
+        outs = []
+        for _ in range(2):
+            outs.append(reviewer_gate.gate(self.root, plan, start, lambda m: None, lambda *a: None))
+        self.assertEqual(outs, ["running", "running"])
+        self.assertNotEqual(plan["reviewer"]["status"], "pass")
+        self.assertEqual(plan["reviewer"]["errors"], 1)
+
 
 class DiffBig(Base):
     def test_h_results_trimmed_but_pr_diff_always_kept(self):

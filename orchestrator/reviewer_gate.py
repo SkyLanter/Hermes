@@ -130,6 +130,13 @@ def gate(root: Path, plan: dict, start, log, make_fix, now=None) -> str:
         return "running"
     verdict = parse_verdict(v.get("text")) if v.get("status") == "ok" else "error"
     if verdict == "pass":
+        names = [rv["name"] for rv in reviewer_slot.reviewers_of(r["settings"])]
+        got = {str(k): (x or {}).get("verdict") for k, x in (v.get("verdicts") or {}).items()
+               if isinstance(v.get("verdicts"), dict)}
+        require_all = bool(r["settings"].get("require_all", True))
+        if set(got) != set(names) or (require_all and any(val != "pass" for val in got.values())):
+            verdict = "error"  # PASS text without every configured reviewer passing is never a pass
+    if verdict == "pass":
         r["status"] = "pass"
         return "done"
     if verdict == "fix":
