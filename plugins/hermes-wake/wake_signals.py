@@ -4,10 +4,25 @@ import hashlib, json, re, sys, time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 S = "hermes-wake-scan/1"; PT = timezone(timedelta(hours=-8))
+KNOWN_ST = {"running", "done", "complete", "completed", "blocked", "stuck", "failed", "fail", "queued", "pending", "error", "active", "waiting", "stopped", "canceled", "cancelled", "finished", "already-done", "passed", "pass", "ok", "draft", "working", "paused", "review", "reviewing"}
 ST = re.compile(r"\b(?:state|status)\s*[:=]\s*([a-z_][a-z_-]{0,23})", re.I)
 PG = re.compile(r"\b(\d{1,3})/(\d{1,3})\b")
 VD = re.compile(r"\bverdict\s*[:=]\s*(.+)", re.I)
 TY = {"job_state": "job_state", "job_blocked": "job_state", "job_failed": "job_state", "job_done": "job_state", "job_progress": "job_state", "job_verdict": "job_state", "results_edit": "results_edit", "results_rewrite": "results_edit", "job_board_flag": "job_board", "fleet_change": "fleet", "pr_change": "pr", "limit_change": "limits"}
+def _hdr(hdr):
+    """Parse a RESULTS-FOR-HERMES section header: 'W-id: state (done/count) title' -> (id, state, progress, title)."""
+    m = re.match(r"^([A-Za-z0-9][A-Za-z0-9_.-]{0,79})(.*)$", hdr.strip())
+    if not m: return hdr.strip()[:80] or "section", "", "", ""
+    hid, rest = m.group(1), m.group(2).strip()
+    pm = re.search(r"\((\d{1,3})/(\d{1,3})\)\s*$", rest)
+    hp = "%s/%s" % (pm.group(1), pm.group(2)) if pm else ""
+    if pm: rest = rest[:pm.start()].strip()
+    if rest.startswith(":"): rest = rest[1:].strip()
+    hst = ""
+    parts = rest.split(None, 1)
+    if parts and parts[0].lower() in KNOWN_ST:
+        hst = parts[0].lower(); rest = parts[1] if len(parts) > 1 else ""
+    return hid[:80], hst, hp, rest.strip()[:60]
 def _t(p):
     try: return Path(p).read_text(encoding="utf-8", errors="replace") if p else ""
     except OSError: return ""
@@ -21,17 +36,19 @@ def snapshot(c):
         for ln in rt.splitlines():
             if ln.startswith("## "):
                 if k is not None: bl.append((k, "\n".join(buf)))
-                k, buf = ln[3:].strip()[:80], []
+                k, buf = ln[3:].strip()[:120], []
             elif k is not None: buf.append(ln)
         if k is not None: bl.append((k, "\n".join(buf)))
-        for k, b in bl:
+        for hdr, b in bl:
+            k, hst, hpg, title = _hdr(hdr)
+            if title: s["job:%s:head" % k] = title
             st, vd, pg = ST.search(b), VD.search(b), None
             for ln in b.splitlines():
                 if re.search(r"\b(?:state|status|progress|step)\b", ln, re.I):
                     pg = PG.search(ln)
                     if pg: break
-            s["job:%s:state" % k] = st.group(1).strip().lower() if st else ""
-            s["job:%s:progress" % k] = pg.group(0) if pg else ""
+            s["job:%s:state" % k] = hst or (st.group(1).strip().lower() if st else "")
+            s["job:%s:progress" % k] = hpg or (pg.group(0) if pg else "")
             s["job:%s:verdict" % k] = re.sub(r"\s+", " ", vd.group(1).strip().lower())[:60] if vd else ""
     for ln in _t(c.get("jobs_md")).splitlines():
         if not ln.strip().startswith("|"): continue
@@ -100,7 +117,7 @@ def _s(v, n=60):
 def _stype(n):
     if re.search(r"\b(?:block|stuck)", n): return "job_blocked"
     if re.search(r"\bfail", n): return "job_failed"
-    if n in ("done", "complete", "completed"): return "job_done"
+    if n in ("done", "complete", "completed", "finished", "already-done"): return "job_done"
     return "job_state"
 def _vbroken(n): return bool(re.search(r"\b(?:fail|failed|error|rejected|blocked|block)\b", n))
 def _vfinished(n): return bool(re.match(r"^(?:pass|passed|ok|done|complete|completed|approved)\b", n))
@@ -125,8 +142,20 @@ def classify(k, old, new):
             c["text"] = "job %s progress %s to %s" % (job, _s(o), _s(n))
     elif k.startswith("job:"):
         job, f = k[4:].rsplit(":", 1); c["job"] = job
-        if old is None: c.update(type="results_edit", text="results file: section %s added" % job)
-        elif new is None: c.update(type="results_edit", broken=True, text="results file: section %s removed" % job)
+        if f == "head":
+            if old is None: c.update(type="results_edit", text="results file: section %s %s added" % (job, _s(new)))
+            elif new is None: c.update(type="results_edit", broken=True, text="results file: section %s %s removed" % (job, _s(old)))
+            else: c.update(type="results_edit", text="results file: section %s title %s to %s" % (job, _s(o), _s(n)))
+        elif old is None:
+            if f in ("state", "state_md") and n:
+                c.update(type=_stype(n), broken=_stype(n) in ("job_blocked", "job_failed"), text="results file: section %s state added: %s" % (job, _s(new)))
+            elif f == "progress" and n:
+                c.update(type="job_progress", milestone=True, text="results file: section %s progress added: %s" % (job, _s(new)))
+            elif f == "verdict" and n:
+                c.update(type="job_verdict", broken=_vbroken(n), text="results file: section %s verdict added: %s" % (job, _s(new)))
+            else:
+                c.update(type="results_edit", milestone=bool(n), text="results file: section %s added" % job)
+        elif new is None: c.update(type="results_edit", broken=True, text="results file: section %s %s removed" % (job, f))
         elif f in ("state", "state_md"):
             c["type"] = _stype(n)
             c["broken"] = c["type"] in ("job_blocked", "job_failed")
@@ -135,7 +164,10 @@ def classify(k, old, new):
             po, pn = _p(o), _p(n); c["type"] = "job_progress"
             c["milestone"] = bool(pn and pn != po)
             c["text"] = "job %s progress %s to %s" % (job, _s(o), _s(n))
-        else: c.update(type="job_verdict", broken=_vbroken(n), text="job %s verdict %s to %s" % (job, _s(o), _s(n)))
+        elif f == "verdict":
+            c.update(type="job_verdict", broken=_vbroken(n), text="job %s verdict %s to %s" % (job, _s(o), _s(n)))
+        else:
+            c.update(type="results_edit", text="job %s %s %s to %s" % (job, f, _s(o), _s(n)))
     elif k.startswith("results:"): c.update(type="results_rewrite", milestone=True, broken=(new is None), text="results file rewritten" if new is not None else "results file removed")
     elif k.startswith("board:"): c.update(type="job_board_flag", text="job board %s flags %s to %s" % (k[6:], _s(o), _s(n)))
     elif k == "fleet" or k.startswith("fleet:"):

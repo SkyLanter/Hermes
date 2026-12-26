@@ -80,8 +80,9 @@ class TestSignals(Base):
     def test_results_section_added_and_rewrite_filtered(self):
         self.edit(self.results, "Verdict: pending", "Verdict: pending\n## W-2: beta\nstate: done\n")
         r = self.scan()
-        self.assertEqual(r["signal_type"], "results_edit"); self.assertTrue(r["wake"])
+        self.assertEqual(r["signal_type"], "multiple"); self.assertTrue(r["wake"])
         self.assertIn("added", r["summary"])
+        self.assertTrue(any(x["type"] == "job_done" for x in r["signals"]))
         self.edit(self.results, "# Results", "# Results\nrewritten header note")
         r2 = self.scan()
         self.assertTrue(r2["changed"]); self.assertTrue(r2["wake"]); self.assertEqual(r2["signal_type"], "results_edit")
@@ -222,7 +223,7 @@ class TestCliAndEngine(Base):
         import wake_engine as E
         snap = E.builtin_snapshot(self.cfg)
         self.assertIn("resultwatch", snap)
-        self.assertIn("job:W-1: alpha:progress", snap["resultwatch"])
+        self.assertIn("job:W-1:progress", snap["resultwatch"])
         self.edit(self.results, "4/9", "5/9")
         snap2 = E.builtin_snapshot(self.cfg)
         self.assertNotEqual(snap["resultwatch"], snap2["resultwatch"])
@@ -275,6 +276,27 @@ class TestJobDirAndQuietBroken(Base):
         (d / "progress.md").write_text("Loops: 5/9 done.\n", encoding="utf-8")
         r = self.scan()
         self.assertTrue(r["wake"]); self.assertIn("5/9", r["summary"])
+
+    def test_results_real_orchestrator_header_format(self):
+        head = "# Results for Hermes\n\n## W-20261226-014438-6a16e1: %s\nGoal: demo\n"
+        self.results.write_text(head % "running (4/9)", encoding="utf-8")
+        WS.scan(self.cfg, now=NOON)
+        self.results.write_text(head % "done (9/9)", encoding="utf-8")
+        r = self.scan()
+        types = [x["type"] for x in r["signals"]]
+        self.assertIn("job_done", types); self.assertIn("job_progress", types)
+        self.assertEqual(r["signals"][0].get("job"), "W-20261226-014438-6a16e1")
+        self.assertTrue(r["wake"]); self.assertIn("done", r["summary"])
+
+    def test_quiet_new_real_header_running_stays_quiet(self):
+        self.results.write_text(self.results.read_text(encoding="utf-8") + "\n## W-20261226-020000-newjob: running (0/3)\nGoal: demo\n", encoding="utf-8")
+        r = WS.scan(self.cfg, now=NIGHT)
+        self.assertTrue(r["changed"]); self.assertFalse(r["wake"]); self.assertEqual(r["reason"], "quiet_hours")
+
+    def test_quiet_new_real_header_done_finishes(self):
+        self.results.write_text(self.results.read_text(encoding="utf-8") + "\n## W-20261226-020001-job2: done (3/3)\nGoal: demo\n", encoding="utf-8")
+        r = WS.scan(self.cfg, now=NIGHT)
+        self.assertTrue(r["wake"]); self.assertEqual(r["exempt"], "finished_report")
 
     def test_fleet_updated_only_is_noise(self):
         self.edit(self.fleet, "Updated: 2026-12-26 12:00 PT", "Updated: 2026-12-26 12:05 PT")
