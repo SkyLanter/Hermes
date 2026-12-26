@@ -1,0 +1,40 @@
+# cost-footer price table. USD per 1,000,000 tokens. EDIT FREELY (reloaded automatically, no restart).
+# Wins over the auto-refreshed cache (pricing-cache.json, from each provider's /v1/models pricing fields).
+# Key = model id (lowercase match), or scoped "<host>::<model>" / "<provider>::<model>" (scoped keys win).
+# Fields: in, out, cached_in (optional; defaults to in = no cache discount), short (name shown in the footer).
+# Local/loopback/private-LAN endpoints (localhost, 127.x, 192.168.x, 10.x ...) are $0 automatically.
+# Unknown models show "price ?" and are left out of today/session totals - never guessed.
+models:
+  # OpenUncensored: from https://api.openuncensored.com/v1/models (prompt 0.00000028, completion 0.000001; no cache price listed)
+  "api.openuncensored.com::deepseek-v4.1-flash-1214-uncensored": {in: 0.28, out: 1.00, short: deepseek-1214}
+  # Nebius Token Factory: from /v1/models?verbose=true (prompt 3e-7, input_cache_read 6e-9, completion 1.2e-6)
+  "api.tokenfactory.nebius.com::deepseek-ai/DeepSeek-V4.1-Flash-1017": {in: 0.30, cached_in: 0.006, out: 1.20, short: nebius-deepseek}
+  # Local Strata llama.cpp server (127.0.0.1:8080): free
+  "127.0.0.1::qwen4-35b-a3b-custom-sc117-qwen4-ud-iq4-xs": {in: 0, out: 0, short: strata-qwen4}
+
+  # refusal-router: the primary's reply is returned through Hermes's default (OpenUncensored) provider slot, so
+  # cost-footer sees base_url=api.openuncensored.com + response_model=<primary model>. These UNSCOPED keys
+  # price those calls by the model that really served them.
+  "deepseek-ai/deepseek-v4.1-flash-1017": {in: 0.30, cached_in: 0.006, out: 1.20, short: nebius-deepseek}
+
+  # refusal-router v1.3 providers (unscoped: replies come back through the OpenUncensored slot).
+  # GOAT = Command Code Provider API, DeepSeek V4.1 Flash (list price; the plan allowance is tracked separately).
+  "deepseek/deepseek-v4.1-flash": {in: 0.15, cached_in: 0.003, out: 0.60, short: GOAT deepseek-v4.1-flash}
+  # OpenCode Go (flat monthly plan; this is list-price accounting only) - served model ids vary, so list the variants.
+  "deepseek-v4.1-flash": {in: 0.15, cached_in: 0.003, out: 0.60, short: OpenCode Go deepseek-v4.1-flash}
+  "deepseek/deepseek-v4.1-flash-1214": {in: 0.15, cached_in: 0.003, out: 0.60, short: deepseek-1214}
+  # OpenKodo Pro plan since Dec 16 2026 ($37.50/5h, $75/week, $250/month; was Lite $10/5h, $15/week): served id deepseek-v4.1-flash-1214. Measured Dec 15
+  # 2026 from its usage endpoint: 326 in + 2889 out = $0.001781 (~$0.15 in / $0.60 out per 1M); cache price assumed 0.003.
+  "deepseek-v4.1-flash-1214": {in: 0.15, cached_in: 0.003, out: 0.60, short: OpenKodo deepseek-1214}
+
+# Live-price peak multipliers (Boss 2026-12-14 4:43 PM PT): calls made inside the peak windows listed in
+# refusal-router/router.yaml peak_windows_utc (UTC Mon-Fri 01:00-04:00 and 06:00-10:00 = 5-8 PM and
+# 10 PM-2 AM PT, Sun-Thu PT evenings) are priced at list price x this factor. Keys = served model ids.
+# OpenCode Go deepseek-v4.1-flash is DeepSeek V4.1 Flash 1214 (Dec 14 update); price from OpenCode /v1/models:
+# $0.15 in / $0.003 cache read / $0.60 out per 1M, x2 at peak. GOAT (deepseek/deepseek-v4.1-flash) also x2 at peak (Boss 4:47 PM PT follow-up: footer shows live price).
+peak_multipliers:
+  # GOAT (Command Code) DeepSeek V4.1 Flash: peak $0.30 / $1.20 vs off-peak $0.15 / $0.60, 01-04 & 06-10 UTC Mon-Fri
+  # (https://commandcode.ai/docs/resources/pricing-limits). Same windows as OpenCode Go.
+  "deepseek/deepseek-v4.1-flash": 2.0
+  "deepseek-v4.1-flash": 2.0
+  "deepseek/deepseek-v4.1-flash-1214": 2.0

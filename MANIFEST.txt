@@ -1,0 +1,80 @@
+# Included files manifest: sha256  bytes  path  | source
+
+a9eb36569efd4b5455cf5640cfb56078a3ad21a67069c924d0fc1cafafe90147      500  .gitignore  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (written)
+da4ec0eb917b576aea7950c24e504ddf87dcef4daf69fd673ec9518a7f0d15d6     6927  orchestrator/handoff.py  | repo-master (sibling import, not present on this host)
+c569e8cf4b24644ed2cfb45730ea8d4bccdfabf5847c167cce2c5847c94c12ae    88254  orchestrator/orchestrator.py  | repo-master (sibling import, not present on this host)
+054f10060d43b462dcd3c9efb93942a221b0581dc30636843c6870de33ec20bd    17423  orchestrator/reviewer_slot_live.py  | NUC2:C:\AI\shared\omh7-review\reviewer_slot_live.py
+20d1ff9c880cbee21cb6e2375d1824954d64c61cc406a19a189dadb81aab7956      818  playbooks/_INDEX.md  | NUC2:01-RULES/_INDEX.md
+0d00b987469f3aa24f619202a509634f59af3fcab5a768a4e92d8033fdcd34fd     4299  playbooks/AUTO-SYNC.md  | NUC2:01-RULES/AUTO-SYNC.md
+df3eda9251e475861fd4132fc047ac2b6e59e804d2259c39db39496a47b26478    31200  playbooks/HUGE-TODO-PLAYBOOK.md  | NUC2:01-RULES/HUGE-TODO-PLAYBOOK.md
+7ea990b300878616e61c955682debb43d93352f7fada6760e262bdd1e66429de     2827  playbooks/LOW-RAM-PLAYBOOK.md  | NUC2:01-RULES/LOW-RAM-PLAYBOOK.md
+69cd44c49e77b9fe6de6462772b518b31f9c46729b4b3119afd81adcc243b824     7012  playbooks/NUC4-ONBOARDING.md  | NUC2:01-RULES/NUC4-ONBOARDING.md
+05f7d92132831539524ffeec7f9b974c5024610d2da3d216f66cc384c774adfa      895  playbooks/PR-HANDLING.md  | NUC2:01-RULES/PR-HANDLING.md
+0b3f6fc4087704dc855d9cafed3649ebed03fd873afbdd636542c577894cf090   100607  playbooks/PROACTIVE-PLAYBOOK.md  | NUC2:01-RULES/PROACTIVE-PLAYBOOK.md
+0c803ef8fc01817cce5d2503e07e4dcbf4c50c6a8a6240ec04b50c72154d2cfc    13887  playbooks/WORKFLOW-MAP.md  | NUC2:01-RULES/WORKFLOW-MAP.md
+6c70bcb0b5a5500462beb78279e2c6b0c5aee78bdd4135b1d78b76c78c8fb56d    68257  plugins/cost-footer/__init__.py  | NUC2:C:\hermes\home\plugins\cost-footer
+b86c8ad9a72841ba209d28dccc2e16b35e92522d6d46717658aebb2d1070a705       18  plugins/cost-footer/cost-footer.json  | NUC2:C:/hermes/home/cost-footer.json (settings, enabled flag only)
+94336876106575ca629d63a471730e8f3cc1ca73bb1c4404d89b52b5d53eea79      641  plugins/cost-footer/plugin.yaml  | NUC2:C:\hermes\home\plugins\cost-footer
+01a2b49b2e2da78d27da74a4718ef48fc2fffb33d1bbf3a135fa6d908680e82a     3636  plugins/cost-footer/prices.yaml  | NUC2:C:\hermes\home\plugins\cost-footer
+da812cb74e763bd0851b2a7e18e0b8621bff0ef0192e24d33e3d024e00507ba6     2666  plugins/cost-footer/refresh-openkodo-usage.py  | NUC2:C:\hermes\home\plugins\cost-footer
+76fac7688854a1cb03ba857f5f685d7cbc9fa4ed63a921ba2743b7e85de6c4d0      284  plugins/cost-footer/refresh-openkodo-usage.vbs  | NUC2:C:\hermes\home\plugins\cost-footer
+547efd3ee6eece71c9164267c857befddc0ce865b91a761391aefe5ee79c1a72    11620  plugins/cost-footer/test_footer_limits.py  | NUC2:C:\hermes\home\plugins\cost-footer
+9f34180a6d4a5b1dad83b5a101562e51bb9f7e7d55c25d9d793f140db402fdc9     5153  plugins/cost-footer/test_footer_peak.py  | NUC2:C:\hermes\home\plugins\cost-footer
+c9c15950da5ac1735e82022a778e2166d406ac2cbdda372370b54dfeed8eb2ad     4574  plugins/cost-footer/test_footer_plan.py  | NUC2:C:\hermes\home\plugins\cost-footer
+dfe58ca491821159463056121541c1757234f57e4a465b2d54fc68562205b172     3400  plugins/cost-footer/test_footer_tokens.py  | NUC2:C:\hermes\home\plugins\cost-footer
+18dc54348c57d4e82f1d08c882af2a0c8708d3cbd08b2717221daf8ea14426fa     6257  plugins/hermes-wake/__init__.py  | NUC2:C:/hermes/home/plugins/hermes-wake
+eefed65f9e990e324bf23739841d9613cce6b3bce201df8cbc7c12de5d863d72     1962  plugins/hermes-wake/CHECKLIST-WATCHER.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+51c5ef9a1187ccf1dd97db70fc172fcf58953705eca1ef76db06242de3439f36      165  plugins/hermes-wake/collector/Cargo.lock  | repo-master (sibling import, not present on this host)
+f084979e75738c64d54f341b566dd38e58d713b1de7b96bbf18d7700c4ec292b      396  plugins/hermes-wake/collector/Cargo.toml  | NUC2:C:/hermes/home/plugins/hermes-wake
+dc279fa0dab57fd9d83baf9705d64a901acae4fe48abbf3347f2e045b9078995     5512  plugins/hermes-wake/collector/CHECKLIST.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+1b4d46bd029e1d5537a6317a0b086f74644fe272cbf1736ef93691c08f6d14f1     4455  plugins/hermes-wake/collector/coverage/checklist.tsv  | NUC2:C:/hermes/home/plugins/hermes-wake
+9959d88970f3732deb8c6aa73137fe983eff144b56f6ff028ee094308194eef9     1135  plugins/hermes-wake/collector/examples/config.sample.json  | NUC2:C:/hermes/home/plugins/hermes-wake
+9e935ea1f51c062a1ff8910bed61169e47e80d2534c357f486a7fffd1b6d7f57     5799  plugins/hermes-wake/collector/README.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+cceffb3ea68a2ddbf02f3ebe28342a8b4189105f42cdb7725b90318eda251481      766  plugins/hermes-wake/collector/src/bin/gen_checklist.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
+9c3bd0223d6218cb55bc68bde4635d6c8b1dad2111a20edc00560b6ebbafd38a    67398  plugins/hermes-wake/collector/src/collect.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
+f415479735a30ad828784aa3c1d6c057341cc1829cad9f400598d31a093c26cf    10772  plugins/hermes-wake/collector/src/config.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
+d2f23fceea32d9e6fc91647f301fb83b7452da3f383d9354aa5a0074053ffcb5     2926  plugins/hermes-wake/collector/src/coverage.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
+2a90b4dd4a6309534dfb0b84342f7206f24a9736f9c0826996b6de16a32314d4    13296  plugins/hermes-wake/collector/src/json.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
+e28256dcdaafc7003e982592553b381de462a8cb15c1a906054580ea8ea5ac49       97  plugins/hermes-wake/collector/src/lib.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
+75b472d82547f1d93eea85a5cb5366caaa826adf5b5acedfa338f51b249f97a6     5552  plugins/hermes-wake/collector/src/main.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
+a69f4dda6339e3b162835cb71b767ed8bece656ef612edd21bf32e3f8e8bb0ab     3865  plugins/hermes-wake/collector/src/sha256.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
+c3201e89d7247427b2b121b5223b9eb0477f3b7aa5b831366bdad5f689912a32     7097  plugins/hermes-wake/collector/src/timept.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
+b5c5a6c7c9c5a77dfd78bae9c3c295db7ad3d75c8265c047bffe0f56e4d370f9     3369  plugins/hermes-wake/collector/tests/checklist.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
+714fdcd0dc61e68225895432233a3c3549ac364740e63eab8b3c021fc2fa0457      591  plugins/hermes-wake/collector/tests/fixtures/full/config.json  | NUC2:C:/hermes/home/plugins/hermes-wake
+1f64d6f74fc45be4eb94abba9003102a62210b2ba9ed455b55d3f38e9819c670       25  plugins/hermes-wake/collector/tests/fixtures/full/hermes_home/cache/opencode-limit.txt  | NUC2:C:/hermes/home/plugins/hermes-wake
+b30be16c3a9173ba2dec5abb51a392b8cd22b408edc9d22cc0e043288a434532      312  plugins/hermes-wake/collector/tests/fixtures/full/hermes_home/cron/jobs.json  | NUC2:C:/hermes/home/plugins/hermes-wake
+880778b10aed554c48da0536ae835cda43c2413043c6b1038b64945a1a1a935b       56  plugins/hermes-wake/collector/tests/fixtures/full/hermes_home/GOALS.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+e688b87e5dabc4b2028839ff9fa146abda0a68f13a6f84563ae7e5bcf495d88c      531  plugins/hermes-wake/collector/tests/fixtures/full/hermes_home/memories/FLEET.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+61f309e40f779dace901ceae782b85e8a0ae92f9857f6a8ecf3362a8f317af69       14  plugins/hermes-wake/collector/tests/fixtures/full/orchestrator-home/inbox/handoff-1.json  | NUC2:C:/hermes/home/plugins/hermes-wake
+fd9f643b5c5cf6a5198316baa2edae96acab606bf2601387c5ce18e54fc7ed9a      117  plugins/hermes-wake/collector/tests/fixtures/full/orchestrator-home/RESULTS-FOR-HERMES.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+84d4de6f4b9b649e16f2bf654cf22db2fcc2ef7f605137f3e10b251b99523786      300  plugins/hermes-wake/collector/tests/fixtures/full/prs.json  | NUC2:C:/hermes/home/plugins/hermes-wake
+d5abcb27fcf2d4ed0b31555035d27b24be23e4962c2fd97d1da9d62092c2117e      311  plugins/hermes-wake/collector/tests/fixtures/full/router/device-router-status.json  | NUC2:C:/hermes/home/plugins/hermes-wake
+d11a24ddb02a90e1c7e0aae6d56d0486a294b6b098f5b275ecaf102e6727dad0      116  plugins/hermes-wake/collector/tests/fixtures/full/router/heartbeat.json  | NUC2:C:/hermes/home/plugins/hermes-wake
+0b85367c0708ca6b7890f5fadbeb85a314b37c571be13f82c70ba54c560d74cc       25  plugins/hermes-wake/collector/tests/fixtures/full/shared_jobs/20261225-job-a/result.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+f07b7525b98456fb6f4f54787fe132ba98ba7b99e7a41d41877b417b3fa5951d       34  plugins/hermes-wake/collector/tests/fixtures/full/shared_jobs/20261225-job-b/result.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+c11c95a49c3241c7701c06b04ad1ae981218647923a355f1d10fbdbcbe9ddbec       26  plugins/hermes-wake/collector/tests/fixtures/full/vault/00-INBOX/TO-HERMES.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+8642b670a92bff7636d35d0b2dbd0fe162b75410e9e8d3386c9f8b854964e333      273  plugins/hermes-wake/collector/tests/fixtures/full/vault/03-NOTES/HERMES-WAKE-NOTE.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+9c14389d3ab533d30d93e4542e464fcbbe9d7551fd1e2ba026c5c28b4eea6eff      553  plugins/hermes-wake/collector/tests/fixtures/full/vault/Hermes/JOBS.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+79e8a370fb9fa4b73a5b43959f7cbd6e5019b1bb44c293c06b78ce0422018c35      214  plugins/hermes-wake/collector/tests/fixtures/full/vault/Hermes/Memory/live/claude-limit-nuc1.txt  | NUC2:C:/hermes/home/plugins/hermes-wake
+40708069b87ef6eb6a28dfd26b9e258372c7fb0ae99a1cc89cd5c32e2996ccfe    21993  plugins/hermes-wake/collector/tests/integration.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
+5c62f2963b99a37345d1a45b1fcb3cf665b50537b53f1c68601ed29f3da66b29      982  plugins/hermes-wake/plugin.yaml  | NUC2:C:/hermes/home/plugins/hermes-wake
+88f49bd9d6f682d6c67c46fb50d93d16fedadea5bb7da0c81999fa7a54614d25     4832  plugins/hermes-wake/README.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+fc65fa453a55011d8323bf36ba359efaa73b7a07db31b7d24f3da4337d62140a     2852  plugins/hermes-wake/ROLLOUT-INSTALL.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+da6c402055bb463a8b1022df2fbb662dd043cd5d37750eb1c12e669352367f78     1362  plugins/hermes-wake/settings.yaml  | NUC2:C:/hermes/home/plugins/hermes-wake
+9869e46db6bd6ce5d9ca8b2a1ad9ca635ff0e7ce982a9439782dc3faba883006    30669  plugins/hermes-wake/tests/test_wake_core_seam.py  | NUC2:C:/hermes/home/plugins/hermes-wake
+f1548aba1830531ccaddc27b20ad7b5f05cb0a56c2e3e37596e8cac4948c1792    18680  plugins/hermes-wake/tests/test_wake_engine.py  | NUC2:C:/hermes/home/plugins/hermes-wake
+113a95dc0e359466742e2a60f8c925449e8a3b614f7c9d1440c3ee50feb21e54     7970  plugins/hermes-wake/tests/test_wake_integration.py  | NUC2:C:/hermes/home/plugins/hermes-wake
+ef5bff0bd47fb0dfdd4503427f46dac8488abc13e854d8c8634d8183e3cc3464    24571  plugins/hermes-wake/tests/test_wake_note.py  | NUC2:C:/hermes/home/plugins/hermes-wake
+7699685e71d627cbf8c4cfa368fb27bd57baaab43e2f2cf3c884fa908ce44518    37190  plugins/hermes-wake/wake_engine.py  | NUC2:C:/hermes/home/plugins/hermes-wake
+c8f464a39d3db57cf7b2a14567dca39f2ba87eddb10fee5568e91144e95c88e8    42928  plugins/hermes-wake/wake_note.py  | NUC2:C:/hermes/home/plugins/hermes-wake
+a3f29da26925ecfa55aaf76a8016db4fbd0af0561e860d0c2a10adf87c1445e5   107244  plugins/refusal-router/__init__.py  | NUC2:C:\hermes\home\plugins\refusal-router
+4ff6feeb4c7001b1e9b86ab66f1eb1ba1a37c91d648bfd04ffee6b4fe1ce1ecd      869  plugins/refusal-router/plugin.yaml  | NUC2:C:\hermes\home\plugins\refusal-router
+7d7acf9d9d675a1b5a9dddf43b51aa29985f4d7e783550d4c99975359574d7cb     8326  plugins/refusal-router/README.md  | NUC2:C:\hermes\home\plugins\refusal-router
+6232265badf9296ec28f1cbf8885d4a98d1463dc1a55da6773784d3fa262c4d0    12213  plugins/refusal-router/router.yaml  | NUC2:C:\hermes\home\plugins\refusal-router
+e4b9a6be4424e89188b1ca421f46c4e01b52db69250a31421eac4f806e00cafb     7148  plugins/refusal-router/test_openkodo.py  | NUC2:C:\hermes\home\plugins\refusal-router
+9811024775ca47e8a162a55777c127e887b462fe8540c021c38c09f4dd834b61    77698  plugins/refusal-router/test_router.py  | NUC2:C:\hermes\home\plugins\refusal-router
+e7116bf1c1f736c771fd2d371efc8996ec62b1a14acd49720791134fe2e5a3b4     2802  README.md  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (written)
+f55ecdacc0f0c00dd7fb2225f6caa00bf6aacb0e41a4966b8a0ebec5b9066d4c     6869  rules/rules.md  | NUC2:Hermes/Memory/rules.md
+2ee8dbfb43d387bd42f8a0fc725ff41273fa2591ece86c80340b6c831a7cacea     9972  vault/JOBS.md  | NUC2:Hermes/JOBS.md
+
+Total files: 76
