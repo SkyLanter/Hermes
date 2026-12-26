@@ -50,6 +50,4 @@ Start at [[00-HOME]]. Newest dated decisions: [[Retard-Notes/00-INDEX]]. One hom
 - **"subs" = subscription limits report (Dec 26):** when Boss says "subs", reply with the fresh limits in the organized format he liked: bullets per DeepSeek sub (OpenKodo, Vercel, OpenCode Go, GOAT) with % or $ left and reset time, then Claude as other.
 - **On every wake, be proactive (Dec 26):** the lists are only input. Read the wake note and the results/board, then ACT: if something is blocked, retry or route around it; if nothing is running and there is a backlog item, start it; if a check found a real gap, fix it or queue it. Report to Boss only a real change, in one line. Never just read and wait.
 - **Everything through PRs (Dec 26):** every change to code or Hermes parts goes through a PR (branch, review, merge). If Boss forgets or something is changed outside a PR, remind him.
-- **Repos private (Dec 26):** every GitHub repo under Boss's account is private (SkyLanter). Never make one public.
-- **Wake playbook (Dec 26):** on every wake read 03-NOTES/HERMES-WAKE-PLAYBOOK.md first: it says how to judge a blocked job, when to start the next item, when to speak.
-- **Remind before merging (Dec 26):** if Boss earlier said a PR or item needs his call / do not merge, and later says merge many PRs, remind him that one is still on hold before merging it. List the held ones.
+- **Wake playbook (Dec 26):** on every wake read rules/HERMES-WAKE-PLAYBOOK.md first: it says how to judge a blocked job, when to start the next item, when to speak.
