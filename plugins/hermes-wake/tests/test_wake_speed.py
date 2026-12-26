@@ -9,6 +9,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 import sys
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling test modules for direct runs
 
 import test_wake_engine as base  # fixture helpers (make_env, make_clean_note)
 import test_wake_integration as integ

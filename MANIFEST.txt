@@ -78,7 +78,7 @@ f1548aba1830531ccaddc27b20ad7b5f05cb0a56c2e3e37596e8cac4948c1792    18680  plugi
 2347eed3d56b041d75781bc4fdcc89d0a1843e22cd64038c400d1401b2c4ce85     8259  plugins/hermes-wake/tests/test_wake_integration.py  | NUC2:C:/hermes/home/plugins/hermes-wake
 1670c3c17b06023e3bbcdca0105e79f6a9aaac7a82969917d86042705b345856    24062  plugins/hermes-wake/tests/test_wake_note.py  | NUC2:C:/hermes/home/plugins/hermes-wake
 575789a6723f2536534ec038c08bf60cf717d3a902f9fc01ab828ba216428ff1    22020  plugins/hermes-wake/tests/test_wake_signals.py  | PR #1 squash (NUC2 job 20261226-014635-o-27f32d4a80ef-p1s1)
-455405d4a323e4105f11e92f92989dd5c2ee8f075a9b61cb106f505e3a0230c5    10826  plugins/hermes-wake/tests/test_wake_speed.py  | NUC3 job 20261226-025133-o-5fdd75094c25-p1s3r2 (PR speed/wake-turn-path)
+c3aab678c8d9547d085d788448c8dd361fcf26c82d22b2541dece824eb638520    10923  plugins/hermes-wake/tests/test_wake_speed.py  | NUC3 job 20261226-025133-o-5fdd75094c25-p1s3r2 (PR speed/wake-turn-path)
 63a5c36a1e0e80034266b852c06e24d0650f10ed63e7a090407a8fe8f4aa5745    44875  plugins/hermes-wake/wake_engine.py  | NUC2:C:/hermes/home/plugins/hermes-wake
 c8f464a39d3db57cf7b2a14567dca39f2ba87eddb10fee5568e91144e95c88e8    42928  plugins/hermes-wake/wake_note.py  | NUC2:C:/hermes/home/plugins/hermes-wake
 0ef9c2fa66b00f69103bdbc38676c1cdeb3188f74cf5d59bf2dadc05be4663a8    15000  plugins/hermes-wake/wake_signals.py  | PR #1 squash (NUC2 job 20261226-014635-o-27f32d4a80ef-p1s1)
