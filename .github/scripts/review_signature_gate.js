@@ -25,6 +25,8 @@ const FIELD_LABELS = {
   'time': 'date',
   'signed-off': 'signed_off',
   'signed off': 'signed_off',
+  'signed-off-by': 'signed_off',
+  'signed off by': 'signed_off',
   'signed-off by': 'signed_off',
   'commit reviewed': 'commit',
   'commit': 'commit',
@@ -149,6 +151,7 @@ function selfTest() {
     ['bold labels and Time (PT)', { body: ['**Reviewer:** Neon', '**Model:** Opus', '**Time (PT):** 2026-12-26 02:10 PT', '**Verdict:** PASS', '**Signed-off:** Neon'].join('\n'), headSha: sha }, true],
     ['no PT letters', { body: good.replace('2026-12-26 02:10 PT', '2026-12-26 02:10'), headSha: sha }, false],
     ['html comment ignored', { body: '<!-- Reviewer: Ghost\nSigned-off: Ghost -->\n' + good, headSha: sha }, true],
+    ['signed-off-by label', { body: good.replace('Signed-off:', 'Signed-off-by:'), headSha: sha }, true],
   ];
   let bad = 0;
   for (const [name, input, want] of cases) {
