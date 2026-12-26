@@ -167,12 +167,12 @@ class TickCacheTests(TempCase):
     def test_new_folder_is_seen_on_the_next_tick(self):
         root, _, results_root, _, stems = make_workload(self.tmp, n_plans=1, n_briefs=1, n_other=0)
         stem = stems[0]
+        existing = results_root / f"20261226-000000-{stem}"
         late = results_root / f"20261227-010101-{stem}"
         cache1 = planner_speed.TickCache()
-        index1 = cache1.results_index(results_root, [stem])
+        self.assertEqual(cache1.results_index(results_root, [stem])[stem], existing)
         late.mkdir()
-        # same tick reuses the scan (documented tradeoff: a folder made mid-tick is picked next tick)
-        self.assertEqual(index1[stem], cache1.results_index(results_root, [stem])[stem])
+        # the next tick uses a fresh TickCache and resolves the newly created folder
         self.assertEqual(planner_speed.TickCache().results_index(results_root, [stem])[stem], late)
 
     def test_settings_loader_called_once_per_tick(self):
