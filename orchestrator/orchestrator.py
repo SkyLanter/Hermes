@@ -14,7 +14,7 @@ LIVE_QUEUE = Path(r"C:\AI\shared\jobs\queue")
 LIVE_SHARED = Path(r"C:\AI\shared\jobs")
 OLD_RUNNERS = Path(r"C:\hermes\home\jobs")   # parallel-runner.ps1 starts jobs on NUC 1 from here
 MODEL = "deepseek-v4.1-flash-1214"
-import review_gate, review_runner  # Reviewer slot, beside this file
+import review_gate, review_runner, pickup
 DEFAULT_MANAGER = ["hermes", "chat", "-Q", "--provider", "custom:vercel", "-m", MODEL, "--reasoning", "max", "--reasoning", "max",
                    "--query-file", "{prompt_file}"]
 MAX_SUBAGENTS = 10
@@ -451,10 +451,12 @@ def read_json(p: Path, default=None):
 
 def save_plan(root: Path, plan: dict):
     path = root / "orchestrator" / "plans" / f"{plan['work_id']}.json"
-    old = read_json(path, {}) or {}
-    seen = max(int(old.get("occurrence") or 0), int(plan.get("occurrence") or 0))
-    plan["occurrence"] = seen + 1 if old.get("state") != plan.get("state") else seen
-    atomic_write(path, json.dumps(plan, indent=2))
+    m = pickup._TICK_CACHE.meta(path)
+    old = {} if m else (read_json(path, {}) or {})
+    old_state = m[0] if m else old.get("state")
+    seen = max(m[1] if m else int(old.get("occurrence") or 0), int(plan.get("occurrence") or 0))
+    plan["occurrence"] = seen + 1 if old_state != plan.get("state") else seen
+    pickup._TICK_CACHE.save_if_changed(path, plan)  # faster tick: skip identical writes
 
 
 def add_event(root: Path, wid: str, state: str, note: str = ""):
@@ -710,8 +712,6 @@ SOUL RULE (Boss 12/24): SOUL.md is locked. Never edit, overwrite, rewrite, appen
 
 No overthinking or looping. The completion contract appended below says what proof is required.
 """
-    if b.get("avoid_device"):  # proactive-v2: retry hint written by the brain
-        text = text.replace("difficulty: hard\n", f"difficulty: hard\navoid_device: {b['avoid_device']}\n", 1)
     return fleet_text(text, root)
 
 
@@ -1319,7 +1319,7 @@ def send_reports(root: Path, log):
 
 def process_inbox(root: Path, cmd: list, timeout: int, log):
     od = root / "orchestrator"
-    for f in sorted((od / "inbox").glob("*.json"), key=lambda p: p.stat().st_mtime):
+    for f in pickup.due_inbox(od):  # one pass, oldest due first: instant pickup
         ins = read_json(f)
         wid = str(ins.get("id") or f.stem) if isinstance(ins, dict) else f.stem
         if not isinstance(ins, dict) or ins.get("to") != "orchestrator" or not ID_RE.match(wid) or not ins.get("goal"):
@@ -1398,8 +1398,8 @@ def finished_waves(briefs: list, passed: dict) -> list:
 
 def advance(root: Path, queue: Path, results_root: Path, log, ctx=None):
     """Queue the next due briefs and record finished or failed work."""
-    for p in sorted((root / "orchestrator" / "plans").glob("*.json")):
-        plan = read_json(p)
+    for p in pickup.scan_plans(root / "orchestrator" / "plans"):
+        plan = pickup._TICK_CACHE.load(p)
         # blocked work keeps being collected, but nothing new is queued for it
         if not isinstance(plan, dict) or plan.get("state") not in ("running", "blocked") or not plan.get("briefs"):
             continue
@@ -1447,20 +1447,16 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None):
             phase = min(open_phases)
             earlier = inline_results([folders[b["stem"]] for b in plan["briefs"]
                                       if b["phase"] < phase and folders[b["stem"]]])
-            for b in plan["briefs"]:
-                if b["phase"] != phase or b["queued"] or plan.get("hold"):
-                    continue
-                if float(b.get("not_before", 0) or 0) > time.time():  # proactive-v2: retry backoff
-                    continue
-                if ctx and ctx.get("budget") is not None:  # proactive-v2: RAM / 429 queue budget
-                    if ctx["budget"] <= 0:
-                        continue
-                    ctx["budget"] -= 1
-                target = queue / (b["stem"] + ".md")
-                if folders[b["stem"]] is None and not target.exists():  # crash-safe: never queue twice
-                    atomic_write(target, brief_text(plan, b, earlier + ([b["review_notes"]] if b.get("review_notes") else []), root))
-                    log(f"QUEUED {b['stem']}")
-                b["queued"] = True
+            due = [b for b in plan["briefs"] if b["phase"] == phase and not b["queued"] and not plan.get("hold")
+                   and float(b.get("not_before", 0) or 0) <= time.time()]
+            budget = ctx.get("budget") if ctx else None
+            qnow = pickup.queue_briefs(due, budget, lambda b: queue / (b["stem"] + ".md"),
+                lambda b: folders[b["stem"]] is not None,
+                lambda b: atomic_write(queue / (b["stem"] + ".md"),
+                    brief_text(plan, b, earlier + ([b["review_notes"]] if b.get("review_notes") else []), root)),
+                lambda b: b.__setitem__("queued", True))
+            for stem in qnow: log(f"QUEUED {stem}")
+            if ctx and ctx.get("budget") is not None: ctx["budget"] = budget - len(qnow)
 
         if plan.get("hold") and not review_gate.sticky(plan):  # proactive-v2: exhausted retries/review stay blocked
             new_state, note = "blocked", note or str(plan["hold"])
