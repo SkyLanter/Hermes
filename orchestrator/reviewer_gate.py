@@ -134,8 +134,10 @@ def gate(root: Path, plan: dict, start, log, make_fix, now=None) -> str:
         got = {str(k): (x or {}).get("verdict") for k, x in (v.get("verdicts") or {}).items()
                if isinstance(v.get("verdicts"), dict)}
         require_all = bool(r["settings"].get("require_all", True))
-        if set(got) != set(names) or (require_all and any(val != "pass" for val in got.values())):
-            verdict = "error"  # PASS text without every configured reviewer passing is never a pass
+        ok = (all(val == "pass" for val in got.values()) if require_all
+              else any(val == "pass" for val in got.values()))
+        if set(got) != set(names) or not ok:
+            verdict = "error"  # PASS text without the recorded verdicts backing it is never a pass
     if verdict == "pass":
         r["status"] = "pass"
         return "done"
