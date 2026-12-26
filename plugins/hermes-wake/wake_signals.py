@@ -1,0 +1,189 @@
+"""wake_signals: snapshot + diff engine replacing resultwatch.py for hermes-wake.
+scan(cfg, now) -> JSON wake decision. CLI: wake_signals.py --config cfg.json [--state f] [--now t]"""
+import hashlib, json, re, sys, time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+S = "hermes-wake-scan/1"; PT = timezone(timedelta(hours=-8))
+FL = set("stale overdue check blocked waiting running done paused failed stuck ready review merged".split())
+ST = re.compile(r"\b(?:state|status)\s*[:=]\s*([a-z_][a-z_-]{0,23})", re.I)
+PG = re.compile(r"\b(\d{1,3})/(\d{1,3})\b")
+VD = re.compile(r"\bverdict\s*[:=]\s*(.+)", re.I)
+TY = {"job_state": "job_state", "job_blocked": "job_state", "job_failed": "job_state", "job_done": "job_state", "job_progress": "job_state", "job_verdict": "job_state", "results_edit": "results_edit", "results_rewrite": "results_edit", "job_board_flag": "job_board", "fleet_change": "fleet", "pr_change": "pr", "limit_change": "limits"}
+def _t(p):
+    try: return Path(p).read_text(encoding="utf-8", errors="replace") if p else ""
+    except OSError: return ""
+def _j(p):
+    try: return json.loads(Path(p).read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError, TypeError): return {}
+def snapshot(c):
+    s, rt, k, buf, bl = {}, _t(c.get("results")), None, [], []
+    if rt:
+        s["results:sha"] = hashlib.sha256(rt.encode("utf-8", "replace")).hexdigest()[:16]
+        for ln in rt.splitlines():
+            if ln.startswith("## "):
+                if k is not None: bl.append((k, "\n".join(buf)))
+                k, buf = ln[3:].strip()[:80], []
+            elif k is not None: buf.append(ln)
+        if k is not None: bl.append((k, "\n".join(buf)))
+        for k, b in bl:
+            st, vd, pg = ST.search(b), VD.search(b), None
+            for ln in b.splitlines():
+                if re.search(r"\b(?:state|status|progress|step)\b", ln, re.I):
+                    pg = PG.search(ln)
+                    if pg: break
+            s["job:%s:state" % k] = st.group(1).strip().lower() if st else ""
+            s["job:%s:progress" % k] = pg.group(0) if pg else ""
+            s["job:%s:verdict" % k] = re.sub(r"\s+", " ", vd.group(1).strip().lower())[:60] if vd else ""
+    for ln in _t(c.get("jobs_md")).splitlines():
+        if not ln.strip().startswith("|"): continue
+        cells = [x.strip() for x in ln.strip().strip("|").split("|")]
+        if not cells or set("".join(cells)) <= set("-: "): continue
+        b = re.sub(r"[^a-z0-9_.-]+", "-", cells[0].lower()).strip("-")[:60] or "row"
+        w = sorted({x for x in re.findall(r"[a-z_]+", " ".join(cells[1:]).lower()) if x in FL})
+        if w: s["board:" + b] = ",".join(w)
+    fl = []
+    for ln in _t(c.get("fleet_md")).splitlines():
+        t = re.sub(r"\s+", " ", ln.strip())
+        if not t or re.match(r"^(?:[-*] )?updated\b", t, re.I): continue
+        t = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?(?:\s*PT)?\b|\b\d+(?:\.\d+)?\s*%\s*RAM|\b\d+\s*jobs?\b|\b\d+\s*(?:s|sec|min|minutes?)\s*ago\b", "<v>", t, flags=re.I)
+        fl.append(t[:160])
+    if fl: s["fleet"] = "\n".join(fl)
+    w = _j(c.get("watcher_state"))
+    for pr in (w.get("prs") or w.get("open_prs") or []) if isinstance(w, dict) else []:
+        if not isinstance(pr, dict): pr = {"number": str(pr), "state": "open"}
+        b = pr.get("number", pr.get("id", ""))
+        s["pr:%s:draft" % b] = bool(pr.get("isDraft") or pr.get("draft"))
+        s["pr:%s:state" % b] = str(pr.get("state") or ("open" if pr.get("isOpen", True) else "")).lower()
+    for src, key in (("claude", "limits_claude"), ("opencode", "limits_opencode")):
+        raw = _t(c.get(key))
+        for ln in raw.splitlines():
+            m = re.match(r"^\s*([a-z0-9_]+)\s*[=:]\s*(-?\d+(?:\.\d+)?)\s*%?\s*$", ln, re.I)
+            if m: s["limit:%s:%s" % (src, m.group(1).lower())] = float(m.group(2))
+        for i, m in enumerate(re.finditer(r"(-?\d+(?:\.\d+)?)\s*%", raw)):
+            s["limit:%s:p%d" % (src, i)] = float(m.group(1))
+    jd = c.get("jobs_dir") or c.get("results_dir") or ""
+    if jd and Path(jd).is_dir():
+        for d in sorted(p for p in Path(jd).iterdir() if p.is_dir()):
+            sp = d / "status.json"
+            data = _j(str(sp)) if sp.exists() else None
+            if not isinstance(data, dict):
+                continue
+            jid = str(data.get("id") or d.name)[:80]
+            st = str(data.get("state") or data.get("status") or "").strip().lower()[:24]
+            if st: s["jobdir:%s:state" % jid] = st
+            lp = ""
+            if data.get("loops") is not None:
+                lp = "%s/%s" % (data.get("loops"), data.get("loops_total", data.get("loops")))
+            pm = d / "progress.md"
+            if pm.exists():
+                m = re.search(r"loops?\s*[:=]?\s*(\d{1,3})\s*/\s*(\d{1,3})", _t(str(pm)), re.I)
+                if m: lp = "%s/%s" % (m.group(1), m.group(2))
+            if lp: s["jobdir:%s:loops" % jid] = lp
+    return s
+def _p(x):
+    m = re.match(r"^(\d+)/(\d+)$", str(x or ""))
+    return (int(m.group(1)), int(m.group(2))) if m else None
+def _f(v):
+    try: return float(v)
+    except (TypeError, ValueError): return None
+def _s(v, n=60):
+    t = "true" if v is True else ("false" if v is False else str(v))
+    return t if len(t) <= n else t[:n - 1] + "~"
+def classify(k, old, new):
+    o, n = ("" if old is None else str(old).lower()), ("" if new is None else str(new).lower())
+    c = {"type": k.split(":", 1)[0], "path": k, "old": old, "new": new, "milestone": True, "broken": False}
+    if k.startswith("jobdir:"):
+        job, f = k[7:].rsplit(":", 1); c["job"] = job
+        if old is None: c.update(type="results_edit", text="job %s status added: %s" % (job, _s(new)))
+        elif new is None: c.update(type="results_edit", milestone=False, text="job %s status removed" % job)
+        elif f == "state":
+            c["type"] = "job_blocked" if re.search(r"\b(?:block|stuck)", n) else ("job_failed" if re.search(r"\bfail", n) else ("job_done" if n in ("done", "complete", "completed") else "job_state"))
+            c["broken"] = c["type"] in ("job_blocked", "job_failed")
+            c["text"] = "job %s state %s to %s" % (job, _s(o), _s(n))
+        else:
+            c["type"] = "job_progress"; c["milestone"] = old != new
+            c["text"] = "job %s progress %s to %s" % (job, _s(o), _s(n))
+    elif k.startswith("job:"):
+        job, f = k[4:].rsplit(":", 1); c["job"] = job
+        if old is None: c.update(type="results_edit", text="results file: section %s added" % job)
+        elif new is None: c.update(type="results_edit", text="results file: section %s removed" % job)
+        elif f == "state":
+            c["type"] = "job_blocked" if re.search(r"\b(?:block|stuck)", n) else ("job_failed" if re.search(r"\bfail", n) else ("job_done" if n in ("done", "complete", "completed") else "job_state"))
+            c["broken"] = c["type"] in ("job_blocked", "job_failed")
+            c["text"] = "job %s state %s to %s" % (job, _s(o), _s(n))
+        elif f == "progress":
+            po, pn = _p(o), _p(n); c["type"] = "job_progress"
+            c["milestone"] = bool(pn and pn != po)
+            c["text"] = "job %s progress %s to %s" % (job, _s(o), _s(n))
+        else: c.update(type="job_verdict", text="job %s verdict %s to %s" % (job, _s(o), _s(n)))
+    elif k.startswith("results:"): c.update(type="results_rewrite", milestone=False, text="results file rewritten")
+    elif k.startswith("board:"): c.update(type="job_board_flag", text="job board %s flags %s to %s" % (k[6:], _s(o), _s(n)))
+    elif k == "fleet" or k.startswith("fleet:"):
+        a, b = set(str(old or "").split("\n")), set(str(new or "").split("\n"))
+        add, rem = sorted(b - a), sorted(a - b)
+        c.update(type="fleet_change", added=add, removed=rem, broken=bool(re.search(r"\boff\b|offline|\bdown\b|broken", " ".join(rem if new is None else add).lower())),
+                 text="fleet: line %s %s" % ("added" if new is not None else "removed", _s(add[0] if add else (rem[0] if rem else ""), 90)))
+    elif k.startswith("pr:"):
+        pr, f = k[3:].rsplit(":", 1)
+        c.update(type="pr_change", text="PR #%s %s %s to %s" % (pr, f, _s(o), _s(n)))
+    elif k.startswith("limit:"):
+        on, nn = _f(old), _f(new); c["type"] = "limit_change"
+        if on is not None and nn is not None:
+            frac = on <= 1.0 and nn <= 1.0
+            c["milestone"] = abs(on - nn) >= (0.10 if frac else 10) or (not frac and nn <= 20)
+            c["broken"] = nn <= (0.05 if frac else 5)
+        else: c["milestone"] = old != new
+        c["text"] = "limit %s %s to %s" % (k[6:], _s(o), _s(n))
+    return c
+def _due(now, c):
+    if c.get("due"): return True
+    today = datetime.fromtimestamp(now, PT).strftime("%Y-%m-%d")
+    for m in re.finditer(r"\[\s\].*?due[:\s]+(\d{4}-\d{2}-\d{2})", _t(c.get("wake_note")), re.I):
+        if m.group(1) <= today: return True
+    return False
+def scan(c, now=None, save=True):
+    """One scan -> JSON wake decision; persists the snapshot to state_file."""
+    now = time.time() if now is None else float(now)
+    sf = Path(c.get("scan_state") or "wake-scan-state.json")
+    new, old = snapshot(c), _j(str(sf))
+    base = not isinstance(old, dict) or old.get("schema") != S or not isinstance(old.get("state"), dict)
+    prev = {} if base else old["state"]
+    sigs = [] if base else [classify(k, prev.get(k), new.get(k)) for k in sorted(set(prev) | set(new)) if prev.get(k) != new.get(k)]
+    ms = [x for x in sigs if x["milestone"]]
+    h = datetime.fromtimestamp(now, PT).hour
+    qs, qe = int(c.get("quiet_start_hour", 22)) % 24, int(c.get("quiet_end_hour", 7)) % 24
+    quiet = False if qs == qe else (qs <= h < qe if qs < qe else (h >= qs or h < qe))
+    exempt = None
+    if quiet and ms:
+        if any(x["broken"] for x in sigs): exempt = "broken"
+        elif _due(now, c): exempt = "due"
+    if base: reason, wake = "baseline", False
+    elif not sigs: reason, wake = "no_change", False
+    elif not ms: reason, wake = "filtered", False
+    elif quiet and not exempt: reason, wake = "quiet_hours", False
+    else: reason, wake = "changed", True
+    tops = sorted({TY.get(x["type"], "none") for x in ms})
+    dec = {"schema": S, "changed": bool(sigs), "wake": wake, "reason": reason,
+           "signal_type": "multiple" if len(tops) > 1 else (tops[0] if tops else "none"),
+           "summary": "; ".join(x.get("text", "") for x in ms)[:600] if ms else ("baseline set" if base else "no milestone change"),
+           "quiet_hours": quiet, "exempt": exempt, "signals": sigs, "state_file": str(sf),
+           "at": datetime.fromtimestamp(now, PT).strftime("%Y-%m-%d %H:%M:%S PT")}
+    if save:
+        try:
+            sf.parent.mkdir(parents=True, exist_ok=True)
+            sf.write_text(json.dumps({"schema": S, "state": new, "checked_at_pt": dec["at"], "last_reason": reason}, sort_keys=True), encoding="utf-8")
+        except OSError as e: dec["state_error"] = str(e)
+    return dec
+def main(argv=None):
+    a = list(sys.argv[1:] if argv is None else argv)
+    c, now, state = {}, None, ""
+    for i, x in enumerate(a):
+        v = a[i + 1] if i + 1 < len(a) else ""
+        if x == "--config": c.update(_j(v))
+        elif x == "--state": state = v
+        elif x == "--now" and v: now = float(v)
+    if state: c["scan_state"] = state
+    print(json.dumps(scan(c, now=now), sort_keys=True))
+    return 0
+if __name__ == "__main__":
+    sys.exit(main())

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from collections import OrderedDict
 from datetime import date, datetime, timedelta, timezone
@@ -64,6 +65,7 @@ DEFAULTS = {
     "jobs_md": "",
     "fleet_md": "",
     "results_dir": "",
+    "jobs_dir": "",
     "limits_claude": "",
     "limits_opencode": "",
     "collector_bin": "",
@@ -341,13 +343,21 @@ def _mgr_results(path):
 
 
 def _fleet(path):
+    """Fleet status snapshot. The Updated timestamp and volatile counters are ignored
+    so an auto refresh with no real change never looks like a change."""
     text = _read_text(path)
-    updated = ""
+    lines = []
     for line in text.splitlines():
-        if line.lower().startswith("- updated") or line.lower().startswith("updated"):
-            updated = line.split(":", 1)[-1].strip()
-            break
-    return {"updated": updated, "lines": len(text.splitlines()), "sha256": _sha(text, 64)}
+        low = line.strip().lower()
+        if low.startswith("updated") or low.startswith("- updated"):
+            continue
+        line = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:PT)?\b", "<t>", line)
+        line = re.sub(r"\b\d+(?:\.\d+)?\s*%\s*RAM\b", "<ram>", line, flags=re.I)
+        line = re.sub(r"\b\d+\s*(?:s|sec|min|minutes?)\s*ago\b", "<age>", line, flags=re.I)
+        line = re.sub(r"\b\d+\s*jobs?\b", "<jobs>", line, flags=re.I)
+        lines.append(re.sub(r"\s+", " ", line.strip()))
+    kept = "\n".join(lines)
+    return {"lines": len(lines), "sha256": _sha(kept, 64)}
 
 
 def _latest_results(results_dir, limit=5):
@@ -414,6 +424,11 @@ def builtin_snapshot(cfg):
         "nudges": {"inbox_dir": cfg.get("inbox_dir", ""), "results_head": _results_head(cfg.get("results"))},
         "sources": [],
     }
+    try:
+        import wake_signals as _WS
+        out["resultwatch"] = _WS.snapshot(cfg)
+    except Exception:
+        out["resultwatch"] = {"present": False}
     return out
 
 
@@ -550,6 +565,17 @@ class FileNudgeSource:
 # --------------------------------------------------------------------------- #
 # quiet hour exemptions
 # --------------------------------------------------------------------------- #
+
+_BROKEN_RE = re.compile(r"\b(?:failed|fail|blocked|block|stuck|offline|down|broken|error)\b", re.I)
+
+
+def _change_broken(change):
+    """True when a change line's new value looks broken (failed job, offline device)."""
+    text = str(change or "")
+    if "->" not in text:
+        return False
+    return bool(_BROKEN_RE.search(text.rsplit("->", 1)[1]))
+
 
 def quiet_exemptions(note, snapshot, nudge_detail="", today=None):
     """Return tags like ['quiet_exemption:finished_report', 'quiet_exemption:due_item']."""
@@ -777,9 +803,12 @@ class WakeEngine:
         # quiet hours: timer suppressed unless exempt (finished report / due item)
         if in_quiet_hours(now, self.cfg["quiet_start_hour"], self.cfg["quiet_end_hour"]):
             tags = quiet_exemptions(note, snap, today=pt_now(now).date())
+            changed, qchanges, _qh = self.filter.diff(snap)
+            if changed and any(_change_broken(c) for c in qchanges):
+                tags.append("quiet_exemption:broken")
             if not tags:
                 return self._suppressed("quiet_hours", now, snap, note_status, note)
-            changes = self.filter.diff(snap)[1] + tags
+            changes = qchanges + tags
             if note_changed:
                 changes.append("wake_note")
             return self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,

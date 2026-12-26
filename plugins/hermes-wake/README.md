@@ -77,3 +77,13 @@ From the package folder:
 ## Rollout
 
 See `ROLLOUT-INSTALL.md`. Staged only, NOT APPLIED. Rollout needs Boss's OK.
+
+## Signal snapshot + diff engine (wake_signals.py, replaces resultwatch.py)
+
+`wake_signals.scan(cfg, now=None)` -> JSON wake decision (changed, wake, reason, signal_type,
+summary, state_file) and persists the snapshot. CLI: `python wake_signals.py --config cfg.json`.
+`wake_engine.builtin_snapshot` adds the signal state under `resultwatch`. Covers job folder
+status.json and progress.md state/loop changes (`jobs_dir`), RESULTS-FOR-HERMES.md edits,
+JOBS.md flags, FLEET.md devices (the Updated line and volatile counters are noise), PR state,
+and limit changes. Quiet hours exempt broken changes (`quiet_exemption:broken`) as well as
+finished reports and due items. Tests: 20 cases in `tests/test_wake_signals.py`.
