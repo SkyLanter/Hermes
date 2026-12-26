@@ -50,7 +50,8 @@ ceiling, 14 jobs per worker cap.
 The orchestrator suite has 20 tests; the dispatcher suite has 24 parallel
 tests plus 11 head-guard and forbidden-device tests for NUC 1 rejection,
 Scar/Acer refusal (can_take, pick and direct launch), default config worker
-targets and worker acceptance (35 total), stdlib only.
+targets and worker acceptance, plus 2 retry-reconcile tests (37 total),
+stdlib only.
 
 `DEFAULT_CFG` marks `nuc` as `head` and routes `balance_devices` and
 `difficulty_map` to workers `nuc2` and `nuc3`, so a missing or partial
