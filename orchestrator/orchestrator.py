@@ -25,7 +25,9 @@ BAD = {"failed", "cancelled", "dropped", "parked", "review-failed", "needs-retar
 KINDS = ("game-design", "game-build", "game-polish", "game-packaging", "writing", "research", "coding", "review")
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 
-VERDICT_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?verdict(?:\*\*)?\s*:\s*(PASS|FAIL)\b(.*)$")
+VERDICT_RE = re.compile(
+    r"(?im)^\s*(?:#{1,6}\s*)?(?:[-*]\s*)?(?:\*\*)?verdict(?:\*\*)?\s*:?\s*(?:\*\*)?\s*(PASS|FAIL)\b(.*)$"
+)
 HEADING_FAIL_RE = re.compile(r"(?i)^#+\s+.*\b(fail|failed)\b")
 SUMMARY_FAIL_RE = re.compile(
     r"(?i)\b(check|test|verdict|gate|verification|agreement|qa|outcome|status)\s+(fail|failed)\b"
@@ -34,6 +36,40 @@ SUMMARY_FAIL_RE = re.compile(
 NON_SUMMARY_HEADING_RE = re.compile(
     r"(?i)^#+\s+(loop|loops|loop table|verification|verify|numbers ledger|number ledger|open items|open problems)\b"
 )
+# Failure-intent parsing: zero counts mean success, not failure ("FAILED 0", "failures=0", "0 failed").
+_ZERO_FAIL_COUNT_RE = re.compile(
+    r"(?i)\b(?:fail|fails|failed|failing|failure|failures)\s*[:=\-\u2013\u2014]?\s*0\b"
+    r"|\b0\s+(?:fail|fails|failed|failing|failure|failures)\b"
+    r"|\b0\s*(?:/|of)\s*\d+\s*(?:(?:checks?|tests?|pieces?|subjobs?|jobs?|items?)\s+)?(?:fail|fails|failed|failure|failures)\b"
+    r"|\b(?:zero|no)\s+(?:fail|fails|failed|failure|failures|failed\s+tests?|test\s+failures?)\b"
+)
+_PAREN_COUNTS_RE = re.compile(
+    r"(?i)\b(?:failed|fail|fails|failure|failures)\s*\(\s*((?:(?:failures?|errors?|skipped?)\s*[:=]?\s*\d+\s*,?\s*)+)\)"
+)
+_FAIL_TOKEN_RE = re.compile(r"(?i)\b(?:fail|failed)\b")
+
+
+def _strip_zero_failure_counts(line: str) -> str:
+    """Remove zero-failure count phrases so they cannot be read as a failure."""
+    def paren(m):
+        nums = re.findall(r"\d+", m.group(1))
+        return "" if nums and all(int(n) == 0 for n in nums) else m.group(0)
+    line = _PAREN_COUNTS_RE.sub(paren, line)
+    return _ZERO_FAIL_COUNT_RE.sub(" ", line)
+
+
+def _heading_reports_failure(line: str) -> bool:
+    """A heading reports failure only when a real failure word remains after zero counts are dropped."""
+    cleaned = _strip_zero_failure_counts(line)
+    return bool(_FAIL_TOKEN_RE.search(cleaned))
+
+
+def _line_reports_failure(line: str) -> bool:
+    """A body line reports failure only on explicit failure wording; zero counts and result headings pass."""
+    cleaned = _strip_zero_failure_counts(line)
+    if not cleaned.strip():
+        return False
+    return bool(SUMMARY_FAIL_RE.search(cleaned) or re.search(r"\bFAILED\b", cleaned))
 # Placement wording (v4.1). Only EXPLICIT pins count: a machine name on its own is just a mention.
 # W2 / W1 / WALL name worker machines (NUC 2, NUC 3, NUC 4, nuc-2, nuc2, worker-3 ...).
 # pre-proactive v1 recognized only 2 and 3; now any worker number except 1 (registry decides who is eligible).
@@ -636,12 +672,12 @@ def check_result_content(folder: Path, device: str = ""):
         if not line:
             continue
         if line.startswith("#"):
-            if HEADING_FAIL_RE.search(line):
+            if _heading_reports_failure(line):
                 return False, f"result.md heading reports failure: {line[:140]}"
             in_non_summary = bool(NON_SUMMARY_HEADING_RE.search(line))
             continue
         if not in_non_summary:
-            if SUMMARY_FAIL_RE.search(line) or re.search(r"\bFAILED\b", line):
+            if _line_reports_failure(line):
                 return False, f"result.md reports a failed check: {line[:140]}"
 
     bf = folder / "brief.md"
