@@ -111,15 +111,25 @@ pub fn parse_doc(text: &str) -> Result<CacheDoc, String> {
     if cached_at_pt != expect_pt {
         return Err("cache_pt_mismatch".to_string());
     }
-    let max_age_secs = v
-        .get("max_age_secs")
-        .and_then(|x| x.as_i64())
-        .unwrap_or(DEFAULT_MAX_AGE_SECS);
+    // Stored writer max age is informational only; the reader's own
+    // max_age_secs (default 30 minutes) decides freshness. Reject a present
+    // value that is not a positive integer so a malformed doc refreshes live.
+    let max_age_secs = match v.get("max_age_secs") {
+        None => DEFAULT_MAX_AGE_SECS,
+        Some(x) => match x.as_i64() {
+            Some(n) if n > 0 => n,
+            _ => return Err("cache_corrupt: bad max_age_secs".to_string()),
+        },
+    };
     let snapshot = v
         .get("snapshot")
         .filter(|s| s.as_obj().is_some())
         .cloned()
         .ok_or_else(|| "cache_corrupt: missing snapshot".to_string())?;
+    let snap_schema = snapshot.get("schema").and_then(|x| x.as_str()).unwrap_or("");
+    if snap_schema != crate::collect::SCHEMA {
+        return Err(format!("cache_snapshot_schema_mismatch: {}", snap_schema));
+    }
     Ok(CacheDoc {
         schema: schema.to_string(),
         cached_at_unix,
@@ -161,16 +171,31 @@ pub fn write_atomic(path: &str, data: &str) -> Result<(), String> {
     }
     let tmp = tmp_path(path);
     fs::write(&tmp, data.as_bytes()).map_err(|e| format!("write tmp {}: {}", tmp, e))?;
-    match fs::rename(&tmp, path) {
-        Ok(_) => Ok(()),
-        Err(_) => {
-            let _ = fs::remove_file(path);
-            fs::rename(&tmp, path).map_err(|e| {
-                let _ = fs::remove_file(&tmp);
-                format!("rename {} -> {}: {}", tmp, path, e)
-            })
+    // Retry the plain rename a couple of times (a reader or scanner can hold
+    // the target for a moment on Windows) before the remove-and-rename fallback.
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match fs::rename(&tmp, path) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
         }
     }
+    let _ = fs::remove_file(path);
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!(
+            "rename {} -> {}: {} (first error: {})",
+            tmp,
+            path,
+            e,
+            last_err.map(|x| x.to_string()).unwrap_or_default()
+        )
+    })
 }
 
 /// Write the snapshot to the shared cache file with its PT timestamp.

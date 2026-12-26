@@ -308,6 +308,51 @@ fn missing_corrupt_and_bad_schema_cache_trigger_live_refresh() {
     assert_eq!(info4.reason, "refreshed_cache_pt_mismatch");
     assert_eq!(s(&snap4, "marker"), "from-bad-pt");
 
+    // Valid cache doc whose embedded snapshot has a different schema -> live collect.
+    let mut bad_snap = mock_snap("bad-snap", now);
+    bad_snap.insert("schema", Json::str("hermes-wake-snapshot/0"));
+    fs::write(&cache, wrap_doc(&bad_snap, now, 1800).to_pretty()).unwrap();
+    let c5 = Cell::new(0);
+    let (snap5, info5) = load_or_collect(Some(&cache), now + 40, DEFAULT_MAX_AGE_SECS, |n| {
+        c5.set(c5.get() + 1);
+        mock_snap("from-bad-snap-schema", n)
+    });
+    assert_eq!(c5.get(), 1);
+    assert_eq!(info5.source, "live");
+    assert!(
+        info5.reason.contains("cache_snapshot_schema_mismatch"),
+        "{}",
+        info5.reason
+    );
+    assert_eq!(s(&snap5, "marker"), "from-bad-snap-schema");
+
+    // Present but non-positive/non-integer max_age_secs -> live collect.
+    let mut bad_age = wrap_doc(&mock_snap("bad-age", now), now, 1800);
+    bad_age.insert("max_age_secs", Json::str("soon"));
+    fs::write(&cache, bad_age.to_pretty()).unwrap();
+    let c6 = Cell::new(0);
+    let (snap6, info6) = load_or_collect(Some(&cache), now + 50, DEFAULT_MAX_AGE_SECS, |n| {
+        c6.set(c6.get() + 1);
+        mock_snap("from-bad-age", n)
+    });
+    assert_eq!(c6.get(), 1);
+    assert_eq!(info6.source, "live");
+    assert!(info6.reason.contains("cache_corrupt"), "{}", info6.reason);
+    assert_eq!(s(&snap6, "marker"), "from-bad-age");
+
+    let mut zero_age = wrap_doc(&mock_snap("zero-age", now), now, 1800);
+    zero_age.insert("max_age_secs", Json::Num(0.0));
+    fs::write(&cache, zero_age.to_pretty()).unwrap();
+    let c7 = Cell::new(0);
+    let (snap7, info7) = load_or_collect(Some(&cache), now + 60, DEFAULT_MAX_AGE_SECS, |n| {
+        c7.set(c7.get() + 1);
+        mock_snap("from-zero-age", n)
+    });
+    assert_eq!(c7.get(), 1);
+    assert_eq!(info7.source, "live");
+    assert!(info7.reason.contains("cache_corrupt"), "{}", info7.reason);
+    assert_eq!(s(&snap7, "marker"), "from-zero-age");
+
     let _ = fs::remove_dir_all(&tmp);
 }
 

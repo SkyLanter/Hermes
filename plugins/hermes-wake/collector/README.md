@@ -126,6 +126,10 @@ wake-collector --status-cache <cache.json> --summary
   is stale: the collector runs live, rewrites the cache, and reports
   `cache.source=live` with reason `refreshed_stale_age_secs=<n>` (and similar for
   missing or corrupt cache files). A stale snapshot is never served as fresh.
+- The cache is also refreshed live when the embedded snapshot schema does not
+  match the collector's snapshot schema (`hermes-wake-snapshot/1`) or the stored
+  `max_age_secs` is present but not a positive integer. The reader's own
+  `--cache-max-age` decides freshness; the stored value is informational.
 - Every served snapshot carries `cache` (source, hit, fresh, cached_at_pt,
   age_secs, max_age_secs, reason), `status_fresh` and `status_as_of_pt`, and the
   summary prints one `CACHE ...` line. `cache`, `status_fresh` and
