@@ -116,7 +116,7 @@ Rules:
 
 ### 5.3 JOBS.md activity line
 
-Produced by `review_sig_adapter.jobs_activity_line(record)` and appended by `publish_review`. One line under the activity list in the Hermes JOBS.md (vault `Hermes/JOBS.md`), matching its existing `- <date time> PT | ... | owner: ...` style:
+Produced by `review_sig.jobs_activity_line(record)` and appended by `publish_review`. One line under the activity list in the Hermes JOBS.md (vault `Hermes/JOBS.md`), matching its existing `- <date time> PT | ... | owner: ...` style:
 
 ```
 - 2026-12-26 01:20 PT | review signature: reviewer=Opus model=claude-opus-4-6 verdict=OK sha=3f9a1c0d2b7e pr=sassy-closet/shop#42 | owner: review_sig
@@ -193,12 +193,12 @@ Module `review_sig` (Python), constant `LEDGER_PATH = "C:/AI/shared/review-ledge
 - `review_sig.render_queue(ordered: list[dict], now: str | None = None) -> str`
   Implements 6.4 on the output of `rereview_order`. `now` defaults to current local time; the header time is shown in Pacific with a literal ` PT` suffix. Long values are truncated with `..` to keep columns aligned.
 - `review_sig.publish_review(result: dict, *, repo_dir: str | None = None, dry_run: bool = True, post_comment: bool = False, amend_trailer: bool = False, jobs_md: str | None = None, ledger_path: str = LEDGER_PATH, run=None) -> dict`
-  Orchestrates one review publication. Steps: (a) build and validate the record, (b) build `trailer`, `comment`, `jobs_line`, (c) when `dry_run` is True (default) write nothing anywhere and return the payloads with `"applied": false` and a read-only `duplicate` flag; when `dry_run` is False append one deduped ledger line and apply only what the caller enabled: `amend_trailer` adds the trailer on the current branch commit (refused on `master` or detached HEAD, never pushed), `post_comment` posts the PR comment through `gh pr comment` unless an identical comment body already exists, `jobs_md` appends the single JOBS.md line if absent. Optional-writer failures are collected in `"errors"`. Returns `{"record", "ledger": {"appended": bool}, "trailer", "comment", "jobs_line", "applied": bool, "duplicate": bool, "errors": [...]}`.
+  Orchestrates one review publication. Steps: (a) build and validate the record, (b) build `trailer`, `comment`, `jobs_line`, (c) when `dry_run` is True (default) write nothing anywhere and return the payloads with `"applied": false` and a read-only `duplicate` flag; when `dry_run` is False append one deduped ledger line and apply only what the caller enabled: `amend_trailer` adds the trailer on the current branch commit (refused on `master` or detached HEAD, never pushed), `post_comment` posts the PR comment through `gh pr comment` unless an identical comment body already exists, `jobs_md` appends the single JOBS.md line if absent. Optional-writer failures are collected in `"errors"`; a failed comment pre-check (`gh api ... --paginate --slurp`) skips the post instead of risking a duplicate. Returns `{"record", "ledger": {"appended": bool}, "trailer", "comment", "jobs_line", "applied": bool, "duplicate": bool, "errors": [...]}`.
 - CLI `review_sig.py add ... --ledger PATH` and `review_sig.py queue --changes FILE --ledger PATH [--now ISO]`.
 
 ## 8. Wiring (piece 4 reference, staged)
 
-- The reviewer slot flow (Opus plus DeepSeek reviewer step) calls `review_sig.record(...)` with its own reviewer name, model id, verdict, repo, PR number and the reviewed `commit_sha` right after it finishes a review, then `review_sig.append_ledger(...)`, then `review_sig_adapter.publish_review(..., dry_run=True)` to stage the three visible forms.
+- The reviewer slot flow (Opus plus DeepSeek reviewer step) calls `review_sig.record(...)` with its own reviewer name, model id, verdict, repo, PR number and the reviewed `commit_sha` right after it finishes a review, then `review_sig.append_ledger(...)`, then `review_sig.publish_review(..., dry_run=True)` to stage the three visible forms.
 - In staged mode the adapter never amends, never posts, never writes JOBS.md. Turning `dry_run` off for a live run is a separate, Boss-approved step.
 - Nothing in this spec or the staged code writes to SOUL.md or orchestrator_brain.py, restarts anything, or pushes to master.
 

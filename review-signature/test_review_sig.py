@@ -20,7 +20,7 @@ def rec(**kw):
 
 class Fake:
     def __init__(self, branch="branch", msg="subject\n", comments=None):
-        self.calls, self.branch, self.msg, self.comments = [], branch, msg, comments
+        self.calls, self.branch, self.msg, self.comments, self.fail_api = [], branch, msg, comments, False
 
     def __call__(self, argv, **kw):
         self.calls.append(list(argv))
@@ -34,7 +34,9 @@ class Fake:
                 self.newmsg = Path(argv[argv.index("-F") + 1]).read_text(encoding="utf-8")
                 self.msg = self.newmsg
         elif argv[0] == "gh" and "api" in argv:
-            out = json.dumps(self.comments or []).encode()
+            if self.fail_api:
+                return SimpleNamespace(returncode=1, stdout=b"", stderr=b"api down")
+            out = json.dumps([self.comments or []] if "--slurp" in argv else (self.comments or [])).encode()
         elif argv[:3] == ["gh", "pr", "comment"]:
             body = Path(argv[argv.index("--body-file") + 1]).read_text(encoding="utf-8")
             self.comments = list(self.comments or []) + [{"body": body}]
@@ -125,11 +127,15 @@ class LedgerTests(Base):
         self.assertEqual(rows[0]["sha12"], SHA[:12])
         self.assertEqual(rs.read_ledger(os.path.join(self.tmp.name, "none.jsonl")), [])
 
-    def test_stale_lock_broken(self):
+    def test_stale_lock_broken_and_fresh_lock_blocks(self):
         lock = self.led + ".lock"
         Path(lock).write_text("1 0")
         os.utime(lock, (0, 0))
         self.assertTrue(rs.append_ledger(rec(), self.led)["appended"])
+        Path(lock).write_text("1 now")
+        with self.assertRaises(RuntimeError):
+            rs._lock(self.led, timeout=0.1)
+        os.unlink(lock)
 
 
 class FormatTests(Base):
@@ -159,8 +165,7 @@ class FormatTests(Base):
         once = rs.append_trailer("s\n\nbody\n", line)
         self.assertEqual(rs.append_trailer(once, line), once)
         crlf = rs.append_trailer("s\r\n\r\nbody\r\n", line)
-        self.assertIn(line + "\r\n", crlf)
-        self.assertNotIn("\n\n" + line, crlf.replace("\r\n", "\n")[0:0] + "x")
+        self.assertEqual(crlf, "s\r\n\r\nbody\r\n\r\n" + line + "\r\n")
         with self.assertRaises(ValueError):
             rs.append_trailer("s", "Fixes: #1")
 
@@ -255,6 +260,15 @@ class PublishTests(Base):
         self.assertEqual(Path(jobs).read_text(encoding="utf-8").splitlines(), [out["jobs_line"]])
         self.assertEqual(sum(1 for c in fake.calls if len(c) > 1 and c[:2] == ["gh", "pr"] and "comment" in c), 1)
         self.assertEqual(sum(1 for c in fake.calls if "commit" in c), 1)
+
+    def test_comment_precheck_failure_blocks_post(self):
+        fake = Fake(branch="branch")
+        fake.fail_api = True
+        out = rs.publish_review(dict(reviewer_name="Opus", reviewer_model="m", verdict="OK", repo="r/x",
+                                     pr_number=1, commit_sha=SHA), dry_run=False, post_comment=True,
+                                ledger_path=self.led, run=fake)
+        self.assertTrue(any("pre-check" in e for e in out["errors"]))
+        self.assertFalse(any(c[:3] == ["gh", "pr", "comment"] for c in fake.calls))
 
     def test_amend_refused_on_master_and_bad_payload(self):
         fake = Fake(branch="master")

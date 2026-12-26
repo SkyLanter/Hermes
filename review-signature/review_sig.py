@@ -105,8 +105,10 @@ def _lock(path, timeout=2.0, stale=60.0):
             return fd, lock
         except FileExistsError:
             try:
-                if time.time() - os.path.getmtime(lock) > stale:
-                    os.unlink(lock)
+                st = os.stat(lock)
+                if time.time() - st.st_mtime > stale:
+                    if os.stat(lock).st_mtime_ns == st.st_mtime_ns:
+                        os.unlink(lock)
                     continue
             except OSError:
                 pass
@@ -268,7 +270,7 @@ def _fit(v, w):
 
 def render_queue(ordered, now=None):
     """Fixed-column plain-text re-review queue plus derived summary counts."""
-    cols = (("RANK", 5), ("TIER", 11), ("REPO", 24), ("PR", 5), ("SHA12", 13),
+    cols = (("RANK", 5), ("TIER", 10), ("REPO", 24), ("PR", 5), ("SHA12", 13),
             ("VERDICT", 8), ("REVIEWED_AT", 26), ("REVIEWER/MODEL", 0))
 
     def line(vals):
@@ -312,7 +314,7 @@ def _amend(repo_dir, trailer, run):
     fd, tmp = tempfile.mkstemp(suffix=".txt")
     os.close(fd)
     try:
-        Path(tmp).write_text(new, encoding="utf-8")
+        Path(tmp).write_bytes(new.encode("utf-8"))
         git("commit", "--amend", "--no-verify", "-F", tmp)
     finally:
         os.unlink(tmp)
@@ -322,18 +324,23 @@ def _amend(repo_dir, trailer, run):
 def _post_comment(rec, body, run):
     if rec["pr_number"] is None:
         raise ValueError("pr_number is required for post_comment")
-    r = run(["gh", "api", "repos/%s/issues/%d/comments" % (rec["repo"], rec["pr_number"]), "--paginate"],
+    r = run(["gh", "api", "repos/%s/issues/%d/comments" % (rec["repo"], rec["pr_number"]), "--paginate", "--slurp"],
             capture_output=True, timeout=60)
-    if r.returncode == 0:
-        try:
-            if any((c.get("body") or "").strip() == body for c in json.loads((r.stdout or b"").decode("utf-8", "replace"))):
+    if r.returncode != 0:
+        raise RuntimeError("comment pre-check failed: " + (r.stderr or b"").decode("utf-8", "replace").strip())
+    try:
+        data = json.loads((r.stdout or b"").decode("utf-8", "replace"))
+    except ValueError as e:
+        raise RuntimeError("comment pre-check unreadable: %s" % e)
+    pages = data if isinstance(data, list) and data and isinstance(data[0], list) else [data]
+    for page in pages:
+        for c in page if isinstance(page, list) else []:
+            if isinstance(c, dict) and (c.get("body") or "").strip() == body:
                 return False
-        except (ValueError, AttributeError, TypeError):
-            pass
     fd, tmp = tempfile.mkstemp(suffix=".md")
     os.close(fd)
     try:
-        Path(tmp).write_text(body, encoding="utf-8")
+        Path(tmp).write_bytes(body.encode("utf-8"))
         _run_ok(["gh", "pr", "comment", str(rec["pr_number"]), "--repo", rec["repo"], "--body-file", tmp], run)
     finally:
         os.unlink(tmp)
