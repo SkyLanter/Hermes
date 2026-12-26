@@ -28,8 +28,8 @@ The same finished job result (W-20261226-013209-2bad3b, shared job
 so every ready queued job launches in the same tick, choosing the least-loaded
 eligible worker, with a 92% RAM ceiling and a hard cap of 14 jobs per worker.
 That change is now in this PR as `device-router/dispatcher.py`, rebased onto
-the current live dispatcher snapshot (52582 bytes, sha256 85a9e676...) instead
-of the stale Dec 16 14:12 snapshot (48759 bytes) the staged patch used.
+the then-current live dispatcher snapshot instead of the stale Dec 16 14:12
+snapshot (48759 bytes) the staged patch used.
 
 The rebase also adds the head guard: the head NUC 1 device (device key `nuc` or
 `nuc1`, any ssh/hostname alias of those, or any device marked `head` or

@@ -499,15 +499,22 @@ class D:
 
     def supersede_older(self, c, new_j):
         slug = new_j.get("game") or derive_game_slug(new_j.get("title", ""), new_j.get("id", ""))
+        new_at = float(new_j.get("queued_at", 0) or 0)
         for oid, o in list(self.jobs.items()):
             if oid == new_j["id"]:
                 continue
-            if o.get("state") in ("queued", "running") and job_matches_slug(o, slug):
-                self.cancel_job(c, o, "superseded", f"superseded by retry {new_j['id']}", notify=True)
+            if o.get("state") not in ("queued", "running") or not job_matches_slug(o, slug):
+                continue
+            # Never cancel a newer retry; only supersede non-retry jobs or retries older than new_j.
+            if is_retry_job(o) and float(o.get("queued_at", 0) or 0) >= new_at:
+                continue
+            self.cancel_job(c, o, "superseded", f"superseded by retry {new_j['id']}", notify=True)
 
     def reconcile_retries(self, c):
         retries = [j for j in self.jobs.values() if j.get("state") in ("queued", "running") and is_retry_job(j)]
         for r in sorted(retries, key=lambda x: x.get("queued_at", 0)):
+            if r.get("state") not in ("queued", "running"):
+                continue  # already cancelled by an earlier pass in this snapshot
             self.supersede_older(c, r)
 
     def check_drops(self, c):

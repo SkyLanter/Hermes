@@ -567,6 +567,42 @@ class TestHeadGuardNUC1NeverTakesAJob(unittest.TestCase):
             self.assertTrue(set(disp.DEFAULT_CFG["difficulty_map"][diff]) & set(eligible))
 
 
+class TestRetryReconcile(unittest.TestCase):
+    """DeepSeek review fix: two active retries for one game must not cancel each other."""
+
+    def _env(self, jobs):
+        env = DispEnv()
+        self.addCleanup(env.restore)
+        rep = FakeReports({"nuc2": 50, "nuc3": 50})
+        d = env.install(make_cfg(DEV2), jobs, rep)
+        return env, d
+
+    def test_56_newest_retry_stays_queued_older_retry_superseded(self):
+        base = mkjob("alpha-base", queued_at=50)
+        base["game"] = "alpha"
+        older = mkjob("alpha-retry-1", queued_at=100)
+        older["game"] = "alpha"
+        newer = mkjob("alpha-retry-2", queued_at=200)
+        newer["game"] = "alpha"
+        env, d = self._env([base, older, newer])
+        d.reconcile_retries(make_cfg(DEV2))
+        self.assertEqual(newer["state"], "queued", "newest retry must stay queued")
+        self.assertEqual(older["state"], "superseded", "older retry must be superseded")
+        self.assertEqual(base["state"], "superseded", "non-retry base job must be superseded")
+
+    def test_57_supersede_older_never_cancels_a_newer_retry(self):
+        older = mkjob("beta-retry-1", queued_at=100)
+        older["game"] = "beta"
+        newer = mkjob("beta-retry-2", queued_at=300)
+        newer["game"] = "beta"
+        env, d = self._env([older, newer])
+        d.supersede_older(make_cfg(DEV2), older)
+        self.assertEqual(newer["state"], "queued")
+        d.supersede_older(make_cfg(DEV2), newer)
+        self.assertEqual(older["state"], "superseded")
+        self.assertEqual(newer["state"], "queued")
+
+
 if __name__ == "__main__":
     print("dispatcher copy:", STAGED)
     print("dispatcher.py bytes:", (STAGED / "device-router" / "dispatcher.py").stat().st_size)
