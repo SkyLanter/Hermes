@@ -94,6 +94,26 @@ class ValidateNeedsTests(unittest.TestCase):
                 {"piece": "b", "done_means": "x", "kind": "coding", "phase": 2, "needs": {"1": 1}},
             ]))
 
+    def test_needs_cannot_name_same_or_later_phase(self):
+        with self.assertRaises(ValueError):  # same phase
+            orch.validate(self.plan([
+                {"piece": "a", "done_means": "x", "kind": "coding", "phase": 1},
+                {"piece": "b", "done_means": "x", "kind": "coding", "phase": 1, "needs": [1]},
+            ]))
+        with self.assertRaises(ValueError):  # earlier index but later phase would form a cycle
+            orch.validate(self.plan([
+                {"piece": "a", "done_means": "x", "kind": "coding", "phase": 1},
+                {"piece": "b", "done_means": "x", "kind": "coding", "phase": 3},
+                {"piece": "c", "done_means": "x", "kind": "coding", "phase": 2, "needs": [2]},
+            ]))
+
+    def test_null_needs_rejected(self):
+        with self.assertRaises(ValueError):
+            orch.validate(self.plan([
+                {"piece": "a", "done_means": "x", "kind": "coding", "phase": 1},
+                {"piece": "b", "done_means": "x", "kind": "coding", "phase": 2, "needs": None},
+            ]))
+
     def test_breadth_cap_is_28_pieces(self):
         self.assertEqual(orch.MAX_SUBAGENTS, 28)
         subs = [{"piece": f"p{i}", "done_means": "x", "kind": "coding", "phase": 1} for i in range(28)]
