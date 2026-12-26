@@ -84,7 +84,7 @@ d791637a86ae374e6370a7966364de1c2f06c9cbc43cfad2f3473ac1b7fdab43    11819  desig
 6d71583ce73980330dd60052379ed96e26ad89cd750aba0b4c8b5c7ccaea37c4      598  skills/skill-router/SKILL.md  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
 64d51330dba0c04b49a5c6385070ba013ebd86a8482c761fd1790588f7757c73    22259  tests/test_lazy_skills.py  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
 bff978efbe647f849bce24ef9b5c61b05287e4b9c531a2276a53c14d94a177e6     6926  design/lazy-loaded-skills.md  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
-5e66b7beb99ee95cf00fb6da337aea032674638946ce701baa125cf78ebbe25e    10523  scripts/outcome_watch.py  | NUC2 job 20261226-024034-o-2e474e5a8904-p1s3r1 (PR #3 approve-once drift goals)
+559e548e43a895206920c57871e5a2367f39d925e5ea48b719c1aee731ff382f    11632  scripts/outcome_watch.py  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
 8ffde3828f072ed38fdd4fa10ce0860406bf273b3cce33ce89b50b4b279f361c     4166  skills/watched-outcome/SKILL.md  | NUC2 job 20261226-024034-o-2e474e5a8904-p1s3r1 (PR #3 approve-once drift goals)
 dfbe2c9299a528888115bb0a572e15f6fb2b4a4b661ebc8c67239c938bf9eb41    21714  tests/test_outcome_watch.py  | NUC2 job 20261226-024034-o-2e474e5a8904-p1s3r1 (PR #3 approve-once drift goals)
 9027e521ec6b747d0df21c5d9000d972a44bdbc622001e326c3948d32b8b6cac     9109  design/approve-once-drift-goals.md  | NUC2 job 20261226-024034-o-2e474e5a8904-p1s3r1 (PR #3 approve-once drift goals)

@@ -30,13 +30,42 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 BOUND_KEYS = ("metric", "target", "most", "keep", "folder", "budget")
 NUMBER_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
 DEFAULT_HOME = r"C:\hermes\home"
 DEFAULT_VAULT = r"C:\Users\skyla\Documents\HermesVault"
-PT = ZoneInfo("America/Los_Angeles")
+try:
+    from zoneinfo import ZoneInfo
+    PT = ZoneInfo("America/Los_Angeles")
+except Exception:  # Windows without the tzdata package: US Pacific DST rules
+    from datetime import timedelta, tzinfo
+
+    class _Pacific(tzinfo):
+        """US Pacific: UTC-8 standard, UTC-7 from 2nd Sunday of March 02:00 to 1st Sunday of November 02:00."""
+
+        @staticmethod
+        def _dst(d):
+            def nth_sunday(month, n):
+                first = datetime(d.year, month, 1)
+                off = (6 - first.weekday()) % 7
+                return first.replace(day=1 + off + 7 * (n - 1))
+            return nth_sunday(3, 2).replace(hour=2) <= d < nth_sunday(11, 1).replace(hour=2)
+
+        def utcoffset(self, dt):
+            if dt is None:
+                return None
+            return timedelta(hours=-7 if self._dst(dt.replace(tzinfo=None)) else -8)
+
+        def dst(self, dt):
+            if dt is None:
+                return None
+            return timedelta(hours=1) if self._dst(dt.replace(tzinfo=None)) else timedelta(0)
+
+        def tzname(self, dt):
+            return "PDT" if dt is not None and self._dst(dt.replace(tzinfo=None)) else "PST"
+
+    PT = _Pacific()
 
 
 def now_pt() -> str:
