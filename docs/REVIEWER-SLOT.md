@@ -76,6 +76,21 @@ A file with no `reviewers` list, like the old
 behaves as before: it is normalized to a one element list named after its model (here `opus`),
 with `require_all` defaulting to true. No manual migration is needed.
 
+## Opus 5.6 route lock (hard guard)
+
+- Opus 5.6 runs only on the Claude Code CLI subscription: provider `claude-cli`, cli
+  `C:\Users\skyla\.local\bin\claude.exe`, command
+  `claude.exe -p --model <id> --tools "" --strict-mcp-config --no-session-persistence`.
+- Every Claude model (`opus`, `opus-5.6`, `sonnet`, `haiku`, `fable`, `claude-*` ids) is refused on
+  every other provider, including `custom:openkodo`, `opencode-go`, `commandcode` and
+  `custom:vercel`. A config that puts one there fails to load with a clear message, and the
+  reviewer never calls OpenKodo or the refusal-router. Old single-entry files get the same lock.
+- If `claude.exe` is missing or fails, `review_runner.run()` writes `status: error` with a clear
+  `why` (for example "Claude CLI not found at ...; it never falls back to OpenKodo"), the gate
+  records it as a blocker signal, and no other provider is called. A Claude CLI failure is an
+  error, never a usage-limit queue.
+- DeepSeek routes (for example `custom:openkodo` with `deepseek-v4.1-flash-1214`) are unchanged.
+
 ## Rollout and wiring
 
 - `orchestrator/reviewer.json` is read by `reviewer_slot.py` in the same folder (`--config`

@@ -885,5 +885,156 @@ class DiffBig(Base):
         self.assertLessEqual(len(prompt.encode("utf-8")), 12288)
 
 
+class OpusClaudeCliOnly(Base):
+    """Opus 5.6 must run only through the Claude Code CLI subscription (claude-cli), never OpenKodo."""
+
+    def _files(self, settings):
+        plan = self.gate_plan()
+        pf, sf = self.root / "plan.json", self.root / "settings.json"
+        pf.write_text(json.dumps({k: plan[k] for k in ("work_id", "goal", "results", "opened_prs")}),
+                      encoding="utf-8")
+        sf.write_text(json.dumps(settings), encoding="utf-8")
+        return pf, sf, self.root / "out.json"
+
+    def test_opus_rejected_on_every_non_claude_provider(self):
+        import reviewer_slot
+        for prov, model in (("custom:openkodo", "opus-5.6"), ("custom:openkodo", "claude-opus-5-6"),
+                            ("opencode-go", "opus-5.6"), ("commandcode", "claude-opus-5-6"),
+                            ("custom:vercel", "opus")):
+            self.assertFalse(reviewer_slot.model_fits(model, prov), (model, prov))
+            raw = dict(NEW, reviewers=[dict(R1, provider=prov, model=model)])
+            with self.assertRaises(ValueError) as cm:
+                reviewer_slot.load(self.cfgfile(raw))
+            self.assertIn("claude-cli", str(cm.exception))
+            self.assertIn("OpenKodo", str(cm.exception))
+
+    def test_deepseek_and_codex_routes_unchanged(self):
+        import reviewer_slot
+        self.assertTrue(reviewer_slot.model_fits("deepseek-v4.1-flash-1214", "custom:openkodo"))
+        self.assertTrue(reviewer_slot.model_fits("deepseek", "opencode-go"))
+        self.assertTrue(reviewer_slot.model_fits("gpt-5-codex", "custom:openkodo"))
+        self.assertTrue(reviewer_slot.model_fits("codex", "codex-cli"))
+        self.assertTrue(reviewer_slot.model_fits("opus-5.6", "claude-cli"))
+        self.assertFalse(reviewer_slot.model_fits("codex", "custom:openkodo"))
+
+    def test_legacy_opus_on_openkodo_refused(self):
+        import reviewer_slot
+        cfg = dict(LEGACY, provider="custom:openkodo", model="opus-5.6")
+        with self.assertRaises(ValueError) as cm:
+            reviewer_slot.load(self.cfgfile(cfg))
+        self.assertIn("claude-cli", str(cm.exception))
+        with self.assertRaises(ValueError) as cm:
+            reviewer_slot.reviewers_of(cfg)
+        self.assertIn("claude-cli", str(cm.exception))
+        self.assertIn("OpenKodo", str(cm.exception))
+        self.assertIn("claude-cli", reviewer_slot.unsupported(cfg))
+        with self.assertRaises(ValueError) as cm:
+            reviewer_slot.apply_choice(dict(LEGACY), "opus-5.6", "custom:openkodo", None)
+        self.assertIn("claude-cli", str(cm.exception))
+
+    def test_say_switch_never_moves_opus_to_openkodo(self):
+        import reviewer_slot
+        shipped = reviewer_slot.load(Path(reviewer_slot.__file__).with_name("reviewer.json"))
+        for text in ("use openkodo as reviewer", "use opencode-go as reviewer",
+                     "use deepseek on opencode-go as reviewer"):
+            action, model, provider = reviewer_slot.parse(text)
+            rs = reviewer_slot.reviewers_of(reviewer_slot.apply_choice(shipped, model, provider))
+            self.assertEqual(rs[1]["name"], "opus-5.6")
+            self.assertEqual((rs[1]["provider"], rs[1]["model"], rs[1]["cli"]),
+                             ("claude-cli", "opus-5.6", reviewer_slot.CLAUDE_EXE))
+            self.assertFalse(any(r["provider"] != "claude-cli" and reviewer_slot.CLAUDE_RE.match(r["model"])
+                                 for r in rs))
+
+    def test_missing_claude_cli_fails_loudly_and_calls_no_model(self):
+        import review_runner
+        rs = [dict(D1), dict(R1, cli="C:/no/such/folder/claude.exe")]
+        pf, sf, out = self._files(dict(NEW, reviewers=rs, enabled=True))
+        calls = []
+
+        def runner(argv, **kw):
+            calls.append(list(argv))
+            return SimpleNamespace(returncode=0, stdout=b"REVIEW: PASS", stderr=b"")
+
+        body = review_runner.run(pf, sf, out, runner=runner, check_cli=True)
+        self.assertEqual(body["status"], "error")
+        self.assertIn("Claude CLI not found", body["why"])
+        self.assertIn("never falls back to OpenKodo", body["why"])
+        self.assertEqual(calls, [])  # not even the DeepSeek reviewer runs, and OpenKodo is never called
+
+    def test_real_runner_default_checks_claude_cli_before_any_call(self):
+        import review_runner
+        pf, sf, out = self._files(dict(NEW, reviewers=[dict(R1, cli="C:/no/such/folder/claude.exe")],
+                                       enabled=True))
+        body = review_runner.run(pf, sf, out)  # default = real subprocess runner; guard fires first
+        self.assertEqual(body["status"], "error")
+        self.assertIn("Claude CLI not found", body["why"])
+
+    def test_opus_on_openkodo_config_never_invokes_any_provider(self):
+        import review_runner
+        bad = dict(R1, provider="custom:openkodo", model="claude-opus-5-6", cli="hermes")
+        pf, sf, out = self._files(dict(NEW, reviewers=[dict(bad)], enabled=True))
+        calls = []
+
+        def runner(argv, **kw):
+            calls.append(list(argv))
+            return SimpleNamespace(returncode=0, stdout=b"REVIEW: PASS", stderr=b"")
+
+        body = review_runner.run(pf, sf, out, runner=runner)
+        self.assertEqual(body["status"], "error")
+        self.assertIn("claude-cli", body["why"])
+        self.assertIn("OpenKodo", body["why"])
+        self.assertEqual(calls, [])
+
+    def test_command_refuses_opus_on_openkodo(self):
+        import review_runner
+        prompt = self.root / "p.md"
+        prompt.write_text("Review this", encoding="utf-8")
+        with self.assertRaises(ValueError) as cm:
+            review_runner.command({"name": "opus-5.6", "provider": "custom:openkodo",
+                                   "model": "opus-5.6", "cli": "hermes"}, prompt)
+        self.assertIn("OpenKodo", str(cm.exception))
+        argv, stdin = review_runner.command(dict(R1), prompt)
+        self.assertEqual(argv[:4], [CLAUDE, "-p", "--model", "claude-opus-5-6"])
+
+    def test_claude_cli_failure_is_loud_error_and_no_fallback(self):
+        import review_runner
+        pf, sf, out = self._files(dict(NEW, reviewers=[dict(R1)], enabled=True))
+        calls = []
+
+        def runner(argv, **kw):
+            calls.append(list(argv))
+            return SimpleNamespace(returncode=1, stdout=b"", stderr=b"You've reached your 5-hour usage limit")
+
+        body = review_runner.run(pf, sf, out, runner=runner, check_cli=False)
+        self.assertEqual(body["status"], "error")
+        v = body["verdicts"]["opus-5.6"]
+        self.assertEqual(v["verdict"], "error")
+        self.assertIn("Claude CLI failed", v["text"])
+        self.assertIn("never fall back to OpenKodo", v["text"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], CLAUDE)
+        self.assertFalse(any("openkodo" in a.lower() for a in calls[0]))
+
+    def test_prompt_head_carries_claude_cli_route_lock(self):
+        import review_runner
+        self.assertIn("Claude Code CLI subscription", review_runner.PROMPT_HEAD)
+        self.assertIn("never falls back to OpenKodo", review_runner.PROMPT_HEAD)
+
+    def test_gate_surfaces_runner_error_as_blocker_signal(self):
+        import reviewer_gate
+        self.cfgfile(dict(NEW, reviewers=[dict(R1)], enabled=True))
+        plan = self.gate_plan("W-ERR")
+        out_path = reviewer_gate.verdict_path(self.root, plan)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps({"status": "error",
+                                        "why": "Claude CLI not found at 'C:/no/such/folder/claude.exe'"}),
+                            encoding="utf-8")
+        plan["reviewer"].update(status="running", settings=dict(NEW, reviewers=[dict(R1)], enabled=True),
+                                started_at=0)
+        res = reviewer_gate.gate(self.root, plan, lambda *a: None, lambda m: None, lambda *a: None)
+        self.assertEqual(res, "running")
+        self.assertTrue(any("Claude CLI not found" in s["text"] for s in plan.get("signals", [])))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -96,15 +96,29 @@ def claude_alias(model):
 
 
 def model_fits(model, provider):
-    """True when the model can run on the provider. Hermes providers take other ids such as
-    gpt-5-codex; a bare Claude alias or a bare codex alias is turned away."""
+    """True when the model can run on the provider. A Claude model (Opus, Sonnet, Haiku, Fable,
+    claude-* id) runs ONLY on the Claude Code CLI subscription (claude-cli), never on OpenKodo,
+    the refusal-router or any other Hermes provider. Hermes providers take other ids such as
+    gpt-5-codex; a bare codex alias is turned away off codex-cli too."""
     if not isinstance(model, str) or not ID_RE.match(model):
         return False
     if provider == "claude-cli":
         return bool(CLAUDE_RE.match(model))
+    if CLAUDE_RE.match(model):
+        return False  # never route an Opus/Claude reviewer through OpenKodo or the refusal-router
     if provider == "codex-cli":
         return bool(CODEX_RE.match(model))
-    return not re.fullmatch(r"opus|sonnet|haiku|fable|codex", model)
+    return model != "codex"
+
+
+def claude_route_error(rv):
+    """Why this reviewer may not run on its current route, or None.
+    Opus/Claude models run only on the Claude Code CLI subscription (claude-cli)."""
+    model, prov = rv.get("model"), rv.get("provider")
+    if CLAUDE_RE.match(str(model or "")) and prov != "claude-cli":
+        return (f"Opus/Claude model {model!r} is set to provider {prov!r}; it only runs on the "
+                "Claude Code CLI subscription (claude-cli) and never on OpenKodo or the refusal-router")
+    return None
 
 
 REVIEWER_KEYS = ("name", "provider", "model", "cli")
@@ -125,6 +139,9 @@ def check_reviewers(items):
             raise ValueError(f"reviewer {i} has a bad name {r['name']!r}")
         if not ID_RE.match(r["provider"]):
             raise ValueError(f"reviewer {i} has a bad provider {r['provider']!r}")
+        why = claude_route_error(r)
+        if why:
+            raise ValueError(f"reviewer {i}: {why}")
         if not model_fits(r["model"], r["provider"]):
             raise ValueError(f"reviewer {i} model {r['model']!r} cannot run on {r['provider']!r}")
         if r["name"].lower() in seen:
@@ -135,10 +152,15 @@ def check_reviewers(items):
 
 
 def reviewers_of(cfg):
-    """Reviewer list; an old single-entry file becomes one reviewer named after its model."""
+    """Reviewer list; an old single-entry file becomes one reviewer named after its model.
+    The Opus/Claude route lock applies to old-shaped files too."""
     if cfg.get("reviewers") is not None:
         return check_reviewers(cfg["reviewers"])
-    return [{"name": cfg["model"], "provider": cfg["provider"], "model": cfg["model"], "cli": cfg.get("cli")}]
+    one = {"name": cfg["model"], "provider": cfg["provider"], "model": cfg["model"], "cli": cfg.get("cli")}
+    why = claude_route_error(one)
+    if why:
+        raise ValueError(why)
+    return [one]
 
 
 def apply_choice(cfg, model=None, provider=None, cli=None):
@@ -159,6 +181,9 @@ def apply_choice(cfg, model=None, provider=None, cli=None):
         if provider and not model:
             model = prior["model"] if model_fits(prior["model"], provider) else default_model(provider)
         if model and provider and not model_fits(model, provider):
+            why = claude_route_error({"model": model, "provider": provider})
+            if why:
+                raise ValueError(why)
             if provider == "claude-cli":
                 raise ValueError("Claude CLI only runs Claude models")
             if provider == "codex-cli":
@@ -185,6 +210,9 @@ def apply_choice(cfg, model=None, provider=None, cli=None):
             provider = cfg["provider"]
     provider = provider or cfg["provider"]
     if picked and not model_fits(model, provider):
+        why = claude_route_error({"model": model, "provider": provider})
+        if why:
+            raise ValueError(why)
         if provider == "claude-cli":
             raise ValueError("Claude CLI only runs Claude models")
         if provider == "codex-cli":
@@ -206,6 +234,9 @@ def unsupported(cfg):
     prov = cfg.get("provider")
     if prov not in PROVEN:
         return f"no proven tool-free way to run {prov}"
+    why = claude_route_error(cfg)
+    if why:
+        return why
     if prov == "claude-cli":
         if os.path.normcase(os.path.normpath(str(cfg.get("cli") or ""))) != os.path.normcase(os.path.normpath(CLAUDE_EXE)):
             return "the reviewer program is not the tested Claude CLI"
@@ -354,6 +385,9 @@ def load(path):
             or cfg.get("auto_review_scope") not in SCOPES or cfg.get("when_limit_hit") not in LIMIT_MODES
             or (cfg["when_limit_hit"] == "fallback-if-boss-allowed" and not cfg.get("fallback_model"))):
         raise ValueError("bad settings")
+    why = claude_route_error(cfg)
+    if why:  # an Opus/Claude reviewer on OpenKodo or any non claude-cli provider is refused at load
+        raise ValueError(why)
     return cfg
 
 
