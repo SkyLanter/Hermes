@@ -151,6 +151,9 @@ def gate(root: Path, plan: dict, start, log, make_fix, now=None) -> str:
         r.update(status="fix", fix_rounds=r["fix_rounds"] + 1)
         make_fix(plan, str(v.get("text"))[:6000], r["fix_rounds"])
         return "running"
+    if v.get("status") == "error" and v.get("why"):
+        why = str(v["why"])[:300]
+        _signal(plan, "blocker", "review failed: " + why, "reverr:" + why[:60])
     return _error(plan, r)
 
 

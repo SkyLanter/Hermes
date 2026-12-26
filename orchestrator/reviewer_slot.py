@@ -38,8 +38,8 @@ CANT = " It can't review yet, so jobs will be held."
 BY_ALLOWED = ("boss", "cli", "hermes", "prebuild-default")
 MODEL_NAMES = {"opus": "Opus", "sonnet": "Sonnet", "haiku": "Haiku", "fable": "Fable", "codex": "Codex",
                "deepseek": "DeepSeek"}
-CLAUDE_RE = re.compile(r"^(?:(?:opus|sonnet|haiku|fable)(?:-\d+(?:[.-]\d+)*)?|claude-[a-z0-9.-]+)$")
-CLAUDE_ALIAS_RE = re.compile(r"^(opus|sonnet|haiku|fable)(?:-(\d+(?:[.-]\d+)*))?(?![a-z])")
+CLAUDE_RE = re.compile(r"^(?:(?:opus|sonnet|haiku|fable)(?:-\d+(?:[.-]\d+)*)?|claude-[a-z0-9.-]+)$", re.IGNORECASE)
+CLAUDE_ALIAS_RE = re.compile(r"^(opus|sonnet|haiku|fable)(?:-(\d+(?:[.-]\d+)*))?(?![a-z])", re.IGNORECASE)
 CODEX_RE = re.compile(r"^(?:codex|gpt-?[a-z0-9.-]*|o[34][a-z0-9.-]*)$")
 VERSIONED_RE = re.compile(r"^(?:claude[ -])?(opus|sonnet|haiku|fable)[ -]?(\d+(?:[.-]\d+)*)$")
 SCOPES = ("code-pr-tuning", "all")
@@ -87,7 +87,7 @@ def default_model(provider):
 def claude_alias(model):
     """Claude CLI model id: a bare alias stays, a versioned short name keeps its version
     as a full id (opus-4.5 -> claude-opus-4-5), other and full ids pass through unchanged."""
-    m = CLAUDE_ALIAS_RE.match(str(model or ""))
+    m = CLAUDE_ALIAS_RE.match(str(model or "").lower())
     if not m:
         return model
     if not m.group(2):
@@ -96,18 +96,53 @@ def claude_alias(model):
 
 
 def model_fits(model, provider):
-    """True when the model can run on the provider. Hermes providers take other ids such as
-    gpt-5-codex; a bare Claude alias or a bare codex alias is turned away."""
+    """True when the model can run on the provider. A Claude model (Opus, Sonnet, Haiku, Fable,
+    claude-* id) runs ONLY on the Claude Code CLI subscription (claude-cli), never on OpenKodo,
+    the refusal-router or any other Hermes provider. Hermes providers take other ids such as
+    gpt-5-codex; a bare codex alias is turned away off codex-cli too."""
     if not isinstance(model, str) or not ID_RE.match(model):
         return False
     if provider == "claude-cli":
         return bool(CLAUDE_RE.match(model))
+    if CLAUDE_RE.match(model):
+        return False  # never route an Opus/Claude reviewer through OpenKodo or the refusal-router
     if provider == "codex-cli":
         return bool(CODEX_RE.match(model))
-    return not re.fullmatch(r"opus|sonnet|haiku|fable|codex", model)
+    return model != "codex"
+
+
+def claude_route_error(rv):
+    """Why this reviewer may not run on its current route, or None.
+    Opus/Claude models run only on the Claude Code CLI subscription (claude-cli)."""
+    model, prov = rv.get("model"), rv.get("provider")
+    if CLAUDE_RE.match(str(model or "")) and prov != "claude-cli":
+        return (f"Opus/Claude model {model!r} is set to provider {prov!r}; it only runs on the "
+                "Claude Code CLI subscription (claude-cli) and never on OpenKodo or the refusal-router")
+    return None
 
 
 REVIEWER_KEYS = ("name", "provider", "model", "cli")
+OPTIONAL_REVIEWER_KEYS = ("ssh_host",)
+SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,79}$")
+# Only the host that has the signed-in Claude Code CLI subscription (the main NUC 1).
+# Scar, the Acer, other workers and any other host are refused.
+SSH_HOSTS_ALLOWED = ("nuc1", "nuc-1")
+
+
+def ssh_host_error(rv):
+    """Why ssh_host on this reviewer is bad, or None. ssh_host runs the same tested
+    Claude CLI path on another host (for example the NUC 1 machine) over OpenSSH."""
+    if "ssh_host" not in rv:
+        return None
+    host = rv.get("ssh_host")
+    if not isinstance(host, str) or not SSH_HOST_RE.match(host):
+        return f"bad ssh_host {host!r}: must be a plain SSH host or alias"
+    if host.lower() not in SSH_HOSTS_ALLOWED:
+        return (f"ssh_host {host!r} is not allowed: Opus CLI runs only on the NUC 1 host "
+                f"({', '.join(SSH_HOSTS_ALLOWED)}); the Scar, the Acer and other hosts are refused")
+    if rv.get("provider") != "claude-cli":
+        return "ssh_host only applies to provider 'claude-cli'"
+    return None
 
 
 def check_reviewers(items):
@@ -125,20 +160,36 @@ def check_reviewers(items):
             raise ValueError(f"reviewer {i} has a bad name {r['name']!r}")
         if not ID_RE.match(r["provider"]):
             raise ValueError(f"reviewer {i} has a bad provider {r['provider']!r}")
+        why = claude_route_error(r)
+        if why:
+            raise ValueError(f"reviewer {i}: {why}")
+        why = ssh_host_error(r)
+        if why:
+            raise ValueError(f"reviewer {i}: {why}")
         if not model_fits(r["model"], r["provider"]):
             raise ValueError(f"reviewer {i} model {r['model']!r} cannot run on {r['provider']!r}")
         if r["name"].lower() in seen:
             raise ValueError(f"duplicate reviewer name {r['name']!r}")
         seen.add(r["name"].lower())
-        out.append({k: r[k] for k in REVIEWER_KEYS})
+        out.append({k: r[k] for k in REVIEWER_KEYS + OPTIONAL_REVIEWER_KEYS if k in r})
     return out
 
 
 def reviewers_of(cfg):
-    """Reviewer list; an old single-entry file becomes one reviewer named after its model."""
+    """Reviewer list; an old single-entry file becomes one reviewer named after its model.
+    The Opus/Claude route lock applies to old-shaped files too."""
     if cfg.get("reviewers") is not None:
         return check_reviewers(cfg["reviewers"])
-    return [{"name": cfg["model"], "provider": cfg["provider"], "model": cfg["model"], "cli": cfg.get("cli")}]
+    one = {"name": cfg["model"], "provider": cfg["provider"], "model": cfg["model"], "cli": cfg.get("cli")}
+    if cfg.get("ssh_host") is not None:
+        one["ssh_host"] = cfg["ssh_host"]
+    why = claude_route_error(one)
+    if why:
+        raise ValueError(why)
+    why = ssh_host_error(one)
+    if why:
+        raise ValueError(why)
+    return [one]
 
 
 def apply_choice(cfg, model=None, provider=None, cli=None):
@@ -159,6 +210,9 @@ def apply_choice(cfg, model=None, provider=None, cli=None):
         if provider and not model:
             model = prior["model"] if model_fits(prior["model"], provider) else default_model(provider)
         if model and provider and not model_fits(model, provider):
+            why = claude_route_error({"model": model, "provider": provider})
+            if why:
+                raise ValueError(why)
             if provider == "claude-cli":
                 raise ValueError("Claude CLI only runs Claude models")
             if provider == "codex-cli":
@@ -171,6 +225,8 @@ def apply_choice(cfg, model=None, provider=None, cli=None):
             first["cli"] = cli
         elif provider and provider != prior["provider"]:
             first["cli"] = cli_for(provider)
+        if provider and provider != "claude-cli":
+            first.pop("ssh_host", None)
         new["reviewers"] = [check_reviewers([first])[0], *rs[1:]]
         return new
     picked = model is not None
@@ -185,6 +241,9 @@ def apply_choice(cfg, model=None, provider=None, cli=None):
             provider = cfg["provider"]
     provider = provider or cfg["provider"]
     if picked and not model_fits(model, provider):
+        why = claude_route_error({"model": model, "provider": provider})
+        if why:
+            raise ValueError(why)
         if provider == "claude-cli":
             raise ValueError("Claude CLI only runs Claude models")
         if provider == "codex-cli":
@@ -197,6 +256,8 @@ def apply_choice(cfg, model=None, provider=None, cli=None):
     if provider != cfg["provider"] or cli:
         new["cli"] = cli or cli_for(provider)
         new.pop("endpoint", None)
+    if provider != "claude-cli":
+        new.pop("ssh_host", None)
     new["model"], new["provider"] = model, provider
     return new
 
@@ -206,6 +267,12 @@ def unsupported(cfg):
     prov = cfg.get("provider")
     if prov not in PROVEN:
         return f"no proven tool-free way to run {prov}"
+    why = claude_route_error(cfg)
+    if why:
+        return why
+    why = ssh_host_error(cfg)
+    if why:
+        return why
     if prov == "claude-cli":
         if os.path.normcase(os.path.normpath(str(cfg.get("cli") or ""))) != os.path.normcase(os.path.normpath(CLAUDE_EXE)):
             return "the reviewer program is not the tested Claude CLI"
@@ -354,6 +421,12 @@ def load(path):
             or cfg.get("auto_review_scope") not in SCOPES or cfg.get("when_limit_hit") not in LIMIT_MODES
             or (cfg["when_limit_hit"] == "fallback-if-boss-allowed" and not cfg.get("fallback_model"))):
         raise ValueError("bad settings")
+    why = claude_route_error(cfg)
+    if why:  # an Opus/Claude reviewer on OpenKodo or any non claude-cli provider is refused at load
+        raise ValueError(why)
+    why = ssh_host_error(cfg)
+    if why:
+        raise ValueError(why)
     return cfg
 
 
