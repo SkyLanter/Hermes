@@ -643,6 +643,12 @@ class Shipped(Base):
         self.assertEqual(out, "running")
         self.assertEqual(calls, [])
         self.assertEqual(plan["reviewer"]["status"], "waiting-limit")
+        self.cfgfile(dict(NEW, reviewers=[dict(R1), dict(R2)], enabled=False))
+        out2 = reviewer_gate.gate(self.root, plan, lambda *a: calls.append(a), lambda m: None,
+                                  lambda *a: None, now=600.0)
+        self.assertEqual(out2, "running")
+        self.assertEqual(calls, [])
+        self.assertEqual(plan["reviewer"]["status"], "waiting-limit")
 
     def test_reset_at_bool_and_inf_use_default(self):
         self.cfgfile(dict(NEW, reviewers=[dict(D1), dict(R1)], enabled=True))

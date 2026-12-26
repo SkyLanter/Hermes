@@ -83,6 +83,8 @@ def gate(root: Path, plan: dict, start, log, make_fix, now=None) -> str:
 
     cfg = _settings(root)
     if r["status"] in ("pending", "waiting-limit"):
+        if r["status"] == "waiting-limit" and now < r.get("reset_at", 0):
+            return "running"  # always queue until the limit resets, before any config re-check
         if cfg is None:
             _signal(plan, "blocker", "review settings file is missing or unreadable, review is waiting", "revcfg")
             return "running"
@@ -96,9 +98,6 @@ def gate(root: Path, plan: dict, start, log, make_fix, now=None) -> str:
         if bad:
             _signal(plan, "blocker", "reviewer cannot run: " + bad[0], "revunsup:" + bad[0])
             return "running"
-        if r["status"] == "waiting-limit":
-            if now < r.get("reset_at", 0):
-                return "running"  # always queue until the limit resets
         r["settings"], r["started_at"], r["status"] = dict(cfg), now, "running"
         try:
             start(root, plan, cfg, verdict_path(root, plan))
