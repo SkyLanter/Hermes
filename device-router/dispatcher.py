@@ -1,0 +1,1110 @@
+r"""device-router dispatcher (NUC only). One brain, three sets of hands.
+
+Queue: drop a brief (markdown) into C:\AI\shared\jobs\queue\<name>.md  (Syncthing folder ai-projects, so a brief
+dropped on any machine reaches the NUC). Optional header lines at the very top of the brief:
+    difficulty: hard | easy      (default: hard if the brief mentions game/code/build/playwright..., else easy)
+    review: yes | no             (Hermes self-review gate, pass = self-score >= 9; default yes for hard, no for easy)
+    notify: yes | no             (Slack start/result posts in #retard-hermes; default yes)
+Routing (config.json, all values editable live):
+  * Filesystem routing by config.json devices. Scar and Acer are NEVER selected (hard-coded), whatever the config says.
+  * The head NUC 1 (device "nuc"/"nuc1", or any device marked head) is NEVER selected: it coordinates only.
+  * Every ready queued job is launched in the same tick, on the least-loaded eligible device, as long as that device's
+    RAM is under its gate (ceiling 92%) and it has fewer than max_jobs running (hard cap 14 per device).
+  * After each launch the device's RAM is read again; the next launch on it needs only that fresh reading, not a wait.
+  * If no device has room, the job stays queued; one full device never blocks a later job from another device.
+Results: C:\AI\shared\jobs\<id>\ (brief.md, status.json, result.md, output.txt, usage.json, review.md).
+Failures / lost / offline devices: re-queued up to max_retries (2). Kill switch: config.json "enabled": false
+or the file C:\AI\device-router\STOP (running jobs finish, nothing new starts).
+Model choice is NOT made here: every machine runs the same refusal-router plugin (synced), OpenKodo first.
+"""
+import ctypes, json, os, re, shutil, sqlite3, subprocess, sys, time
+from pathlib import Path
+
+BASE = Path(r"C:\AI\device-router")
+SHARED = Path(r"C:\AI\shared\jobs")
+QUEUE = SHARED / "queue"
+DROPPED = SHARED / "dropped"
+PAUSED = SHARED / "PAUSED"
+JOBS_LOCAL = Path(r"C:\AI\jobs-local")
+HERMES_HOME = Path(r"C:\hermes\home")
+CFGF = BASE / "config.json"
+STATEF = BASE / "dispatcher-state.json"
+LOG = BASE / "dispatcher.log"
+PY_REMOTE = r"C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe"
+WORKER = r"C:\AI\device-router\worker.py"
+# Hard safety ceilings. Config may make these stricter, never looser.
+RAM_GATE_MAX = 92.0        # no job is launched on a device at or above this RAM percent
+MAX_JOBS_PER_DEVICE = 14   # hard cap of concurrent jobs on one worker
+FORBIDDEN_DEVICES = {"scar", "acer"}  # never selected, even if a config enables them
+# The head NUC 1 device coordinates only and never takes a dispatched job.
+HEAD_DEVICES = {"nuc", "nuc1", "nuc-1", "nuc_1", "head"}
+for _d in (QUEUE, BASE / "inbox", DROPPED):
+    _d.mkdir(parents=True, exist_ok=True)
+
+DEFAULT_CFG = {
+    "enabled": True, "poll_s": 5, "poll_busy_s": 1, "settle_s": 20,
+    "devices": {
+        "nuc": {"local": True, "ram_gate_pct": 80, "max_jobs": None},
+        "scar": {"ssh": "scar", "ram_gate_pct": 85, "max_jobs": None},
+        "acer": {"ssh": "acer", "ram_gate_pct": 85, "max_jobs": None},
+    },
+    "primary": "nuc",
+    "difficulty_map": {"hard": ["scar", "acer"], "easy": ["acer", "scar"]},
+    "hard_keywords": ["game", "phaser", "code", "coding", "build", "playwright", "fix", "bug", "deploy", "app",
+                      "script", "refactor", "test", "website", "heavy"],
+    "max_retries": 2, "max_attempts": 2, "stall_flag_min": 45, "stall_kill_min": 90, "heartbeat_s": 60, "offline_requeue_s": 90, "job_timeout_min": 240,
+    "slack": {"enabled": True, "target": "slack:C0CQTK01328", "progress_min": 10, "status_min": 30},
+    "review": {"enabled": True, "mode": "hermes-self", "pass_score": 9, "min_loops": 5, "max_loops": 2},
+}
+
+
+def log(m):
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + m + "\n")
+    except Exception:
+        pass
+
+
+def lj(p, d):
+    try:
+        return json.loads(Path(p).read_text(encoding="utf-8"))
+    except Exception:
+        return d
+
+
+def sj(p, data):
+    p = Path(p); p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def cfg():
+    c = json.loads(json.dumps(DEFAULT_CFG))
+    u = lj(CFGF, {})
+    for k, v in u.items():
+        if isinstance(v, dict) and isinstance(c.get(k), dict):
+            for k2, v2 in v.items():
+                if isinstance(v2, dict) and isinstance(c[k].get(k2), dict):
+                    c[k][k2].update(v2)
+                else:
+                    c[k][k2] = v2
+        else:
+            c[k] = v
+    return c
+
+
+NOWIN = 0x08000000
+
+
+def run(cmd, timeout=40, inp=None):
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout, creationflags=NOWIN, input=inp)
+        return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+    except Exception as e:
+        return -1, "", repr(e)
+
+
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
+
+
+def report(name, dev):
+    if dev.get("local"):
+        rc, out, err = run([sys.executable, WORKER, "--report"], 30)
+    else:
+        rc, out, err = run(SSH + [dev["ssh"], f"& '{PY_REMOTE}' {WORKER} --report"], 40)
+    if rc != 0:
+        return None
+    try:
+        rep = json.loads(out.strip().splitlines()[-1]); rep["at"] = time.time(); return rep
+    except Exception:
+        return None
+
+
+def push_brief(name, dev, key, src):
+    if dev.get("local"):
+        shutil.copyfile(src, BASE / "inbox" / (key + ".tmp"))
+        os.replace(BASE / "inbox" / (key + ".tmp"), BASE / "inbox" / (key + ".md"))
+        return True
+    tgt = f"{dev['ssh']}:C:/AI/device-router/inbox/{key}.tmp"
+    rc, _, err = run(["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", str(src), tgt], 60)
+    if rc != 0:
+        log(f"PUSH-FAIL {key} -> {name}: {err.strip()[:200]}")
+        return False
+    rc, _, err = run(SSH + [dev["ssh"], f"Move-Item -Force C:\\AI\\device-router\\inbox\\{key}.tmp C:\\AI\\device-router\\inbox\\{key}.md"], 30)
+    return rc == 0
+
+
+def pull_results(name, dev, key, dest):
+    dest.mkdir(parents=True, exist_ok=True)
+    files = ["output.txt", "result.md", "usage.json", "err.log"]
+    if dev.get("local"):
+        for f in files:
+            s = Path(r"C:\AI\jobs-local") / key / f
+            if s.exists():
+                shutil.copyfile(s, dest / f)
+        return
+    for f in files:
+        run(["scp", "-q", "-o", "BatchMode=yes", f"{dev['ssh']}:C:/AI/jobs-local/{key}/{f}", str(dest / f)], 60)
+
+
+def slack(c, text, job=None):
+    s = c.get("slack") or {}
+    if not s.get("enabled") or (job is not None and not job.get("notify", True)):
+        return
+    rc, _, err = run(["hermes", "send", "-q", "--to", s.get("target", "slack:C0CQTK01328"), text], 60)
+    if rc != 0:
+        log(f"SLACK-FAIL rc={rc} {err.strip()[:200]}")
+
+
+def kill_pid(dev, pid):
+    """Best-effort kill of a job process tree (local taskkill or over SSH). Returns True if asked to kill."""
+    try:
+        pid = int(pid or 0)
+    except Exception:
+        return False
+    if pid <= 0:
+        return False
+    if dev.get("local"):
+        rc, _, err = run(["taskkill", "/T", "/F", "/PID", str(pid)], 30)
+    else:
+        rc, _, err = run(SSH + [dev.get("ssh", ""), f"taskkill /T /F /PID {pid}"], 30)
+    if rc != 0 and "not found" not in (err or "").lower():
+        log(f"KILL-FAIL pid={pid} dev={dev.get('ssh', 'nuc')} rc={rc} {err.strip()[:120]}")
+    return True
+
+
+def slug_tokens(s):
+    return [t for t in re.split(r"[^a-z0-9]+", str(s or "").lower()) if t]
+
+
+def job_matches_slug(j, slug):
+    toks = slug_tokens(slug)
+    if not toks:
+        return False
+    hay = set(slug_tokens(" ".join(str(x or "") for x in (j.get("id"), j.get("title"), j.get("game")))))
+    return all(t in hay for t in toks)
+
+
+def derive_game_slug(title, jid=""):
+    t = str(title or "")
+    m = re.search(r"(?:[-:\u00b7])\s*([A-Za-z0-9][A-Za-z0-9 '&!?+.-]{1,60}?)(?:\s*\(|\s*$|\s+(?:ads|retry|step|polish|pass|build)\b)", t, re.I)
+    name = m.group(1) if m else t
+    stop = {"build", "polish", "stage", "proto", "prototype", "design", "packaging", "retry", "pass", "pass1",
+            "pass2", "a", "the", "and", "for", "job", "ads", "adapter", "portal", "upload", "kit"}
+    toks = [x for x in slug_tokens(name) if x not in stop]
+    if not toks:
+        toks = [x for x in slug_tokens(jid) if x not in stop and not x.isdigit()][:3]
+    return "-".join(toks[:3])
+
+
+def is_retry_job(j):
+    s = " ".join(str(x or "") for x in (j.get("id"), j.get("title"))).lower()
+    return bool(re.search(r"(?:^|[-_ ])retry(?:\b|$)|\(retry\)", s))
+
+
+def thread_target(j):
+    """Game's Slack thread: slack:C0CQTK01328:<ts> from brief.md, job thread field, or a sibling job for the same game."""
+    try:
+        text = (SHARED / j["id"] / "brief.md").read_text(encoding="utf-8", errors="replace")
+        m = re.search(r"slack:C0CQTK01328:(\d+\.\d+)", text)
+        if m:
+            return "slack:C0CQTK01328:" + m.group(1)
+    except Exception:
+        pass
+    if j.get("thread"):
+        return j["thread"]
+    slug = j.get("game") or derive_game_slug(j.get("title", ""), j.get("id", ""))
+    try:
+        dirs = sorted([p for p in SHARED.iterdir() if p.is_dir()], key=lambda p: p.stat().st_mtime, reverse=True)[:80]
+        for p in dirs:
+            if p.name == j.get("id"):
+                continue
+            try:
+                txt = (p / "brief.md").read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+            m = re.search(r"slack:C0CQTK01328:(\d+\.\d+)", txt)
+            if not m:
+                continue
+            st = lj(p / "status.json", {})
+            st["id"] = p.name
+            if job_matches_slug(st, slug):
+                return "slack:C0CQTK01328:" + m.group(1)
+    except Exception:
+        pass
+    return None
+
+
+def notify_thread(c, text, job=None):
+    """Post in the game's Slack thread (fallback: channel target). Always records the notice on the job."""
+    s = c.get("slack") or {}
+    target = None
+    if job is not None:
+        job.setdefault("notices", []).append({"t": time.time(), "text": text})
+        target = thread_target(job)
+    if not s.get("enabled") or (job is not None and not job.get("notify", True)):
+        return
+    target = target or s.get("target", "slack:C0CQTK01328")
+    rc, _, err = run(["hermes", "send", "-q", "--to", target, text], 60)
+    if rc != 0:
+        log(f"SLACK-FAIL rc={rc} {err.strip()[:200]}")
+
+
+def write_drop_marker(slug, state="dropped", reason="", job_id=""):
+    DROPPED.mkdir(parents=True, exist_ok=True)
+    clean = "-".join(slug_tokens(slug)) or str(slug)
+    sj(DROPPED / (clean + ".json"), {"slug": clean, "state": state, "reason": reason, "job": job_id, "at": time.time()})
+    return clean
+
+
+def parse_brief(text, c):
+    meta = {}
+    for line in text.splitlines()[:12]:
+        m = re.match(r"^\s*(difficulty|review|notify|title|stage)\s*:\s*(.+?)\s*$", line, re.I)
+        if m:
+            meta[m.group(1).lower()] = m.group(2).strip()
+    diff = meta.get("difficulty", "").lower()
+    if diff not in ("hard", "easy"):
+        low = text.lower()
+        diff = "hard" if any(re.search(r"\b" + re.escape(k) + r"\b", low) for k in c["hard_keywords"]) else "easy"
+    review = meta.get("review", "yes" if diff == "hard" else "no").lower() in ("yes", "true", "1", "opus")
+    notify = meta.get("notify", "yes").lower() not in ("no", "false", "0")
+    return diff, review, notify, meta.get("title")
+
+
+def parse_stall_sec(text):
+    for line in text.splitlines()[:12]:
+        m = re.match(r"^\s*stall_sec\s*:\s*(\d+(?:\.\d+)?)\s*$", line.lstrip("\ufeff"), re.I)
+        if m:
+            try:
+                return float(m.group(1))
+            except Exception:
+                return None
+    return None
+
+
+def ensure_proto_header(text, name):
+    """Prototype briefs must carry stage: prototype; infer it from proto/prototype in the name."""
+    if "proto" not in str(name or "").lower():
+        return text
+    if re.search(r"^\s*stage\s*:", text, re.M | re.I):
+        return text
+    return "stage: prototype\n" + text
+
+
+def _newest_file(p):
+    newest = 0.0
+    try:
+        p = Path(p)
+        if not p.exists():
+            return 0.0
+        if p.is_file():
+            return p.stat().st_mtime
+        for root, dirs, files in os.walk(p):
+            dirs[:] = [x for x in dirs if x not in ("node_modules", ".git")]
+            for f in files:
+                if f == "heartbeat":
+                    continue
+                try:
+                    m = os.path.getmtime(os.path.join(root, f))
+                    if m > newest:
+                        newest = m
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return newest
+
+
+_ACT_CACHE = {}
+
+
+def job_liveness(key, job_id, hermes_home=None, use_cache=True):
+    """Newest activity across job folder, jobs-local key, hermes out key, and job session/log activity."""
+    hh = Path(hermes_home or HERMES_HOME)
+    now = time.time()
+    ck = (str(key), str(job_id), str(hh))
+    ent = _ACT_CACHE.get(ck)
+    if use_cache and ent and now - ent[0] < 10:
+        return ent[1]
+    newest = 0.0
+    newest = max(newest, _newest_file(SHARED / str(job_id)))
+    newest = max(newest, _newest_file(JOBS_LOCAL / str(key)))
+    newest = max(newest, _newest_file(hh / "jobs" / "games" / "out" / str(key)))
+    # session activity: latest last_activity_at / message timestamp for sessions whose cwd contains this job key
+    dbs = [hh / "state.db"] + sorted((hh / "profiles").glob("*/state.db")) if (hh / "profiles").exists() else [hh / "state.db"]
+    for db in dbs:
+        if not db.exists():
+            continue
+        try:
+            con = sqlite3.connect("file:" + str(db) + "?mode=ro", uri=True, timeout=1)
+            try:
+                rows = list(con.execute("SELECT id, last_activity_at FROM sessions WHERE cwd LIKE ?", ("%" + str(key) + "%",)))
+                for sid, la in rows:
+                    try:
+                        if la and float(la) > newest:
+                            newest = float(la)
+                    except Exception:
+                        pass
+                    try:
+                        r = con.execute("SELECT MAX(timestamp) FROM messages WHERE session_id=?", (sid,)).fetchone()
+                        if r and r[0]:
+                            if float(r[0]) > newest:
+                                newest = float(r[0])
+                    except Exception:
+                        pass
+            finally:
+                con.close()
+        except Exception:
+            pass
+    _ACT_CACHE[ck] = (now, newest)
+    return newest
+
+
+def _stage_of(text):
+    for line in text.splitlines()[:12]:
+        m = re.match(r"^\s*stage\s*:\s*(.+?)\s*$", line.lstrip("\ufeff"), re.I)
+        if m:
+            return m.group(1).strip().lower()
+    return ""
+
+
+class D:
+    def __init__(self):
+        st = lj(STATEF, {})
+        self.jobs = st.get("jobs", {})          # id -> job dict
+        self.last_launch = st.get("last_launch", {})
+        self.reports = {}
+        self.down_since = {}
+        self.last_status_post = 0
+        for j in self.jobs.values():
+            if "counted_attempts" not in j:
+                # Crash/timeout attempts only; review fix loops do not count toward max_attempts.
+                j["counted_attempts"] = 0 if int(j.get("review_loops", 0) or 0) > 0 else int(j.get("attempt", 0) or 0)
+
+    def normalize_proto_briefs(self):
+        """Add stage: prototype to queued prototype briefs (name contains proto/prototype) that lack it."""
+        for f in list(QUEUE.glob("*.md")):
+            if "proto" not in f.stem.lower():
+                continue
+            try:
+                txt = f.read_text(encoding="utf-8", errors="replace")
+                nt = ensure_proto_header(txt, f.stem)
+                if nt != txt:
+                    f.write_text(nt, encoding="utf-8")
+                    log(f"PROTO-HEADER added stage: prototype to queued brief {f.name}")
+            except Exception:
+                pass
+        for j in self.jobs.values():
+            if j.get("state") != "queued":
+                continue
+            if "proto" not in (str(j.get("id", "")) + " " + str(j.get("title", ""))).lower():
+                continue
+            b = SHARED / j["id"] / "brief.md"
+            if not b.exists():
+                continue
+            try:
+                txt = b.read_text(encoding="utf-8", errors="replace")
+                nt = ensure_proto_header(txt, j.get("title", "") + " " + j.get("id", ""))
+                if nt != txt:
+                    b.write_text(nt, encoding="utf-8")
+                    j["stage"] = "prototype"
+                    log(f"PROTO-HEADER added stage: prototype to queued job {j['id']}")
+            except Exception:
+                pass
+
+    def save(self):
+        sj(STATEF, {"jobs": self.jobs, "last_launch": self.last_launch})
+
+    def jstatus(self, j):
+        sj(SHARED / j["id"] / "status.json", {k: v for k, v in j.items() if k != "brief_path"})
+
+    # ---- guards: heartbeat/stall, retry supersede, max attempts, dropped/parked ------------------------------------
+    def live_pid(self, j):
+        """PID of a currently running attempt only (report first, local state file fallback)."""
+        rep = self.reports.get(j.get("device"))
+        if rep:
+            js = (rep.get("jobs") or {}).get(j.get("key"))
+            if js and js.get("state") == "running" and js.get("pid"):
+                return js.get("pid")
+        key = j.get("key")
+        if key and j.get("device") == "nuc":
+            s = lj(BASE / "state" / f"{key}.json", {})
+            if s.get("state") == "running" and s.get("pid"):
+                return s.get("pid")
+        return None
+
+    def mark_attempt(self, j, key, state, extra=None):
+        if not key:
+            return
+        for a in j.setdefault("attempts", []):
+            if a.get("key") == key:
+                a["state"] = state
+                if extra:
+                    a.update(extra)
+                return a
+        a = {"key": key, "attempt": j.get("attempt"), "state": state, "device": j.get("device")}
+        if extra:
+            a.update(extra)
+        j["attempts"].append(a)
+        return a
+
+    def fail_job(self, c, j, why):
+        j["state"] = "failed"
+        j["reason"] = why
+        j["ended"] = time.time()
+        j["history"].append({"t": time.time(), "event": "failed", "why": why, "device": j.get("device")})
+        log(f"FAILED {j['id']} ({why})")
+        notify_thread(c, f"[device-router] FAILED {j['title']}: {why}", j)
+        self.jstatus(j)
+
+    def cancel_job(self, c, j, new_state, reason, notify=True):
+        """Cancel a queued or running job: kill its process first, mark state in status.json + history."""
+        if j.get("state") not in ("queued", "running"):
+            return False
+        prev = j.get("state")
+        key = j.get("key")
+        if prev == "running" and key:
+            try:
+                pid = self.live_pid(j)
+                if pid:
+                    kill_pid(c.get("devices", {}).get(j.get("device"), {}), pid)
+            except Exception as e:
+                log(f"KILL-ERR {j['id']}: {e!r}")
+            self.mark_attempt(j, key, new_state, {"reason": reason, "ended": time.time()})
+        j["state"] = new_state
+        j["reason"] = reason
+        j["ended"] = time.time()
+        j["history"].append({"t": time.time(), "event": new_state, "reason": reason, "device": j.get("device"), "key": key})
+        log(f"{new_state.upper()} {j['id']} ({reason})")
+        if notify:
+            notify_thread(c, f"[device-router] {new_state.upper()} {j['title']}: {reason}", j)
+        self.jstatus(j)
+        return True
+
+    def cancel_game(self, c, slug, reason, exclude_id=None, notify=True):
+        n = 0
+        for j in list(self.jobs.values()):
+            if exclude_id and j.get("id") == exclude_id:
+                continue
+            if j.get("state") in ("queued", "running") and job_matches_slug(j, slug):
+                if self.cancel_job(c, j, "cancelled", f"concept dropped/parked: {reason}", notify=notify):
+                    n += 1
+        return n
+
+    def supersede_older(self, c, new_j):
+        slug = new_j.get("game") or derive_game_slug(new_j.get("title", ""), new_j.get("id", ""))
+        for oid, o in list(self.jobs.items()):
+            if oid == new_j["id"]:
+                continue
+            if o.get("state") in ("queued", "running") and job_matches_slug(o, slug):
+                self.cancel_job(c, o, "superseded", f"superseded by retry {new_j['id']}", notify=True)
+
+    def reconcile_retries(self, c):
+        retries = [j for j in self.jobs.values() if j.get("state") in ("queued", "running") and is_retry_job(j)]
+        for r in sorted(retries, key=lambda x: x.get("queued_at", 0)):
+            self.supersede_older(c, r)
+
+    def check_drops(self, c):
+        if not DROPPED.exists():
+            return
+        for f in sorted(DROPPED.glob("*.json")):
+            m = lj(f, {})
+            slug = m.get("slug") or f.stem
+            state = m.get("state", "dropped")
+            if not slug:
+                continue
+            for j in list(self.jobs.values()):
+                if j.get("state") in ("queued", "running") and job_matches_slug(j, slug):
+                    self.cancel_job(c, j, "cancelled", f"concept {state}: {m.get('reason', '')}".strip(), notify=True)
+
+    def enforce_attempt_cap(self, c):
+        cap = int(c.get("max_attempts", 2))
+        for j in list(self.jobs.values()):
+            if j.get("state") == "queued" and not j.get("review_loop_pending"):
+                counted = int(j.get("counted_attempts", 0))
+                if counted >= cap:
+                    self.fail_job(c, j, f"max attempts ({cap}) reached")
+
+    # ---- intake -------------------------------------------------------------------------------------------
+    def pause_job(self, c, j, why="hustle paused"):
+        """Paused mid-run: keep the current attempt and checkpoint, never requeue or mark failed."""
+        now = time.time()
+        j["state"] = "paused"
+        j["paused_at"] = now
+        j["paused_reason"] = why
+        j["ended"] = now
+        j["review_loop_pending"] = False
+        self.mark_attempt(j, j.get("key"), "paused", {"ended": now, "reason": why})
+        j.setdefault("history", []).append({"t": now, "event": "paused", "device": j.get("device"),
+                                            "key": j.get("key"), "why": why})
+        log(f"PAUSED {j['id']} on {str(j.get('device')).upper()} key={j.get('key')} ({why})")
+        notify_thread(c, f"[device-router] PAUSED {j.get('title')} on {str(j.get('device')).upper()} ({why}) - queue frozen", j)
+        self.jstatus(j)
+
+    def intake(self, c):
+        if PAUSED.exists():
+            return  # Boss pause: leave queue files untouched, start nothing
+        for f in sorted(QUEUE.glob("*.md"), key=lambda x: x.stat().st_mtime):
+            if time.time() - f.stat().st_mtime < 3:
+                continue  # still being written / synced
+            jid = time.strftime("%Y%m%d-%H%M%S-") + re.sub(r"[^A-Za-z0-9_-]", "-", f.stem)[:40]
+            d = SHARED / jid
+            d.mkdir(parents=True, exist_ok=True)
+            text = f.read_text(encoding="utf-8", errors="replace")
+            text = ensure_proto_header(text, f.stem)
+            (d / "brief.md").write_text(text, encoding="utf-8")
+            f.unlink()
+            diff, review, notify, title = parse_brief(text, c)
+            if "proto" in (jid + " " + str(title or f.stem)).lower():
+                btxt = (d / "brief.md").read_text(encoding="utf-8", errors="replace")
+                ntxt = ensure_proto_header(btxt, title or f.stem)
+                ntxt = ensure_proto_header(ntxt, jid)
+                if ntxt != btxt:
+                    (d / "brief.md").write_text(ntxt, encoding="utf-8")
+                    text = ntxt
+                stage = "prototype" if "proto" in (jid + " " + str(title or f.stem)).lower() else _stage_of(text)
+            else:
+                stage = _stage_of(text)
+            j = {"id": jid, "title": title or f.stem, "difficulty": diff, "review": review, "notify": notify,
+                 "state": "queued", "attempt": 0, "counted_attempts": 0, "retries": 0, "review_loops": 0, "stage": stage, "queued_at": time.time(),
+                 "game": derive_game_slug(title or f.stem, jid), "history": [], "attempts": []}
+            stall_sec = parse_stall_sec(text)
+            if stall_sec:
+                j["stall_sec"] = stall_sec  # test hook only; production jobs use config stall_min (20 min)
+            m = re.search(r"slack:C0CQTK01328:(\d+\.\d+)", text)
+            if m:
+                j["thread"] = "slack:C0CQTK01328:" + m.group(1)
+            self.jobs[jid] = j
+            self.jstatus(j)
+            log(f"QUEUED {jid} difficulty={diff} review={review} game={j['game']}")
+            if is_retry_job(j):
+                self.supersede_older(c, j)
+
+    # ---- device eligibility ----------------------------------------------------------------------------------
+    def is_head(self, name, dev=None):
+        """True for the head NUC 1 device (or any device marked head): coordinates only, never takes a job."""
+        dev = dev or {}
+        names = {str(name or "").strip().lower(), str(dev.get("ssh") or "").strip().lower(),
+                 str(dev.get("hostname") or "").strip().lower()}
+        if names & HEAD_DEVICES:
+            return True
+        if dev.get("head") is True or str(dev.get("role") or "").strip().lower() == "head":
+            return True
+        return any(n.startswith("nuc1") or n.startswith("nuc-1") or n.startswith("nuc_1") for n in names)
+
+    def can_take(self, c, name):
+        dev = c["devices"].get(name)
+        if str(name).lower() in FORBIDDEN_DEVICES or str((dev or {}).get("ssh", "")).lower() in FORBIDDEN_DEVICES:
+            return False, "forbidden device"
+        if self.is_head(name, dev):
+            return False, "head device (NUC 1 never takes jobs)"
+        if not dev or dev.get("disabled"):
+            return False, "disabled"
+        rep = self.reports.get(name)
+        if not rep:
+            return False, "offline"
+        if not rep.get("worker_alive"):
+            return False, "worker not running"
+        last = float(self.last_launch.get(name, 0))
+        if float(rep.get("at", 0)) <= last:
+            return None, "settling"  # need a RAM reading taken AFTER the last launch on this device
+        gate = min(float(dev.get("ram_gate_pct", RAM_GATE_MAX)), RAM_GATE_MAX)
+        if rep["ram"] >= gate:
+            return False, f"RAM {rep['ram']}% >= {gate}%"
+        mj = dev.get("max_jobs")
+        mj = MAX_JOBS_PER_DEVICE if mj is None else min(int(mj), MAX_JOBS_PER_DEVICE)
+        running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
+        if running >= mj:
+            return False, f"max_jobs {mj}"
+        return True, "ok"
+
+    def pick(self, c, j):
+        """-> device name, or None (wait). Eligible device with the fewest running jobs; a device that
+        needs a fresh reading is skipped, not treated as the end of the queue. The head NUC 1 is never picked."""
+        order = []
+        for n in [c.get("primary")] + list(c.get("balance_devices") or []) + list(c.get("difficulty_map", {}).get(j["difficulty"], [])):
+            if n and n not in order:
+                order.append(n)
+        best = None
+        for pos, name in enumerate(order):
+            ok, why = self.can_take(c, name)
+            if not ok:
+                continue
+            running = sum(1 for x in self.jobs.values() if x["state"] == "running" and x.get("device") == name)
+            key = (running, pos)
+            if best is None or key < best[0]:
+                best = (key, name)
+        return best[1] if best else None
+
+    # ---- launch / collect ---------------------------------------------------------------------------------
+    def launch(self, c, j, name):
+        dev = c["devices"][name]
+        if self.is_head(name, dev):
+            log(f"LAUNCH-REFUSED head device {name} for {j.get('id')}")
+            return False
+        if j.get("state") == "dropped" or (SHARED / j["id"] / "DROPPED.md").exists():
+            j["state"] = "dropped"
+            self.jstatus(j)
+            return False
+        review_launch = bool(j.get("review_loop_pending"))
+        cap = int(c.get("max_attempts", 2))
+        old_attempt = int(j.get("attempt", 0))
+        old_counted = int(j.get("counted_attempts", 0))
+        old_review_flag = bool(j.get("review_loop_pending"))
+        if not review_launch and old_counted >= cap:
+            self.fail_job(c, j, f"max attempts ({cap}) reached")
+            return False
+        old_key = j.get("key")
+        attempt_total = old_attempt + 1
+        new_key = f"{j['id']}__a{attempt_total}"
+        if old_key and j.get("state") != "running" and old_key != new_key:
+            # Retry replaces: kill any still-live previous attempt and mark it superseded in status.json.
+            try:
+                old_j = dict(j); old_j["key"] = old_key
+                pid = self.live_pid(old_j)
+                if pid:
+                    kill_pid(c.get("devices", {}).get(j.get("device"), {}), pid)
+            except Exception as e:
+                log(f"SUPERSEDE-KILL-ERR {j['id']}: {e!r}")
+            self.mark_attempt(j, old_key, "superseded", {"reason": "replaced by new attempt", "ended": time.time()})
+            j["history"].append({"t": time.time(), "event": "superseded", "key": old_key, "why": "replaced by new attempt"})
+            self.jstatus(j)
+        if not push_brief(name, dev, new_key, SHARED / j["id"] / "brief.md"):
+            self.reports.pop(name, None)
+            return False
+        j["attempt"] = attempt_total
+        if review_launch:
+            j["review_loop_pending"] = False
+        else:
+            j["counted_attempts"] = old_counted + 1
+        key = new_key
+        j.update({"state": "running", "device": name, "key": key, "started": time.time(), "last_progress": time.time()})
+        j.pop("stalled", None)
+        j.pop("stall_flagged", None)
+        j.pop("stall_flag_act", None)
+        self.mark_attempt(j, key, "running", {"attempt": j["attempt"], "device": name, "started": time.time()})
+        j["history"].append({"t": time.time(), "event": "start", "device": name, "key": key,
+                             "ram": (self.reports.get(name) or {}).get("ram"),
+                             "counted_attempt": j.get("counted_attempts"), "review_loop": review_launch})
+        self.last_launch[name] = time.time()
+        self.jstatus(j); self.save()
+        log(f"START {j['id']} on {name} (key {key}, difficulty {j['difficulty']}, RAM {(self.reports.get(name) or {}).get('ram')}%, "
+            f"counted_attempt={j.get('counted_attempts')}, review_loop={review_launch})")
+        slack(c, f"[device-router] START {j['title']} on {name.upper()} ({j['difficulty']}, attempt {j.get('counted_attempts')})", j)
+        return True
+
+    def requeue(self, c, j, why):
+        if PAUSED.exists():
+            self.pause_job(c, j, why)
+            return
+        if j.get("state") == "dropped" or (SHARED / j["id"] / "DROPPED.md").exists():
+            j["state"] = "dropped"
+            j["reason"] = why
+            j["ended"] = time.time()
+            self.jstatus(j)
+            return
+        j["retries"] = int(j.get("retries", 0)) + 1
+        j["history"].append({"t": time.time(), "event": "requeue", "why": why, "device": j.get("device")})
+        cap = int(c.get("max_attempts", 2))
+        counted = int(j.get("counted_attempts", 0))
+        if counted >= cap:
+            j["state"] = "failed"
+            j["reason"] = why
+            j["ended"] = time.time()
+            j["history"].append({"t": time.time(), "event": "failed", "why": why, "device": j.get("device")})
+            log(f"FAILED {j['id']} ({why}), max attempts ({cap}) reached")
+            notify_thread(c, f"[device-router] FAILED {j['title']} on {str(j.get('device')).upper()}: {why} (max {cap} attempts reached)", j)
+        else:
+            j["state"] = "queued"
+            j["review_loop_pending"] = False
+            log(f"REQUEUE {j['id']} ({why}) retry {j['retries']} counted_attempts={counted}/{cap}")
+        self.jstatus(j)
+
+    def collect(self, c):
+        for j in list(self.jobs.values()):
+            if j["state"] != "running":
+                continue
+            name = j["device"]; dev = c["devices"].get(name, {})
+            rep = self.reports.get(name)
+            if rep is None:
+                if PAUSED.exists():
+                    continue
+                since = self.down_since.get(name, time.time())
+                if time.time() - since > c["offline_requeue_s"]:
+                    self.requeue(c, j, f"{name} offline")
+                continue
+            js = rep["jobs"].get(j["key"])
+            if js is None:
+                if PAUSED.exists():
+                    continue
+                if j["key"] in rep.get("pending", []):
+                    continue
+                if time.time() - j["started"] > 120:
+                    self.requeue(c, j, "job vanished on worker")
+                continue
+            st = js.get("state")
+            if st == "running":
+                if PAUSED.exists():
+                    continue  # paused: let the job reach its checkpoint; no stall/timeout kill
+                now = time.time()
+                act = float(js.get("last_activity") or 0)
+                if dev.get("local"):
+                    try:
+                        act = max(act, job_liveness(j["key"], j["id"], HERMES_HOME))
+                    except Exception:
+                        pass
+                last_cw = float(js.get("last_child_write") or 0)
+                if last_cw > 0:
+                    act = max(act, last_cw)
+                writer_recent = bool(js.get("child_writing")) or (last_cw > 0 and now - last_cw < 120)
+                if writer_recent:
+                    act = max(act, now)  # live child process writing files: never flag/kill as stalled
+                act = max(act, float(j.get("started") or 0))
+                idle = max(0.0, now - act)
+                test_stall = j.get("stall_sec")
+                if test_stall:
+                    flag_s = float(test_stall)
+                    kill_s = float(j.get("stall_kill_sec") or (flag_s * 2))
+                else:
+                    flag_s = float(c.get("stall_flag_min", 45)) * 60
+                    kill_s = float(c.get("stall_kill_min", 90)) * 60
+                # 45 min: flag only, keep running. 90 min: kill + requeue, unless a child is writing files.
+                if idle > flag_s:
+                    if not j.get("stall_flagged") or j.get("stall_flag_act") != act:
+                        j["stall_flagged"] = True
+                        j["stall_flag_act"] = act
+                        j["history"].append({"t": now, "event": "stall-flag", "device": name, "key": j["key"],
+                                             "idle_s": int(idle), "threshold_s": int(flag_s)})
+                        log(f"STALL-FLAG {j['id']} on {name} key={j['key']} idle={int(idle)}s > {int(flag_s)}s (still running, kill at {int(kill_s)}s)")
+                        notify_thread(c, f"[device-router] STALL-FLAG {j['title']} on {name.upper()}: no activity for "
+                                          f"{max(1, int(round(idle / 60)))} min - still running, will kill after "
+                                          f"{max(1, int(round(kill_s / 60)))} min", j)
+                        self.jstatus(j)
+                elif j.get("stall_flagged"):
+                    j.pop("stall_flagged", None)
+                    j.pop("stall_flag_act", None)
+                if idle > kill_s:
+                    if writer_recent:
+                        log(f"STALL-KILL-SKIP {j['id']} on {name} key={j['key']} pid={js.get('pid')}: live child process writing files")
+                        continue
+                    pid = js.get("pid")
+                    kill_pid(dev, pid)
+                    j["state"] = "stalled"
+                    j["stalled"] = True
+                    j["stall_count"] = int(j.get("stall_count", 0)) + 1
+                    j["stalled_at"] = now
+                    j["history"].append({"t": now, "event": "stalled", "device": name, "key": j["key"], "pid": pid,
+                                         "why": f"no activity in job/jobs-local/out/session for {int(idle)}s (kill threshold {int(kill_s)}s)"})
+                    self.mark_attempt(j, j["key"], "stalled", {"reason": f"no activity for {int(idle)}s",
+                                                               "ended": now})
+                    log(f"STALLED {j['id']} on {name} pid={pid} key={j['key']} idle={int(idle)}s > {int(kill_s)}s - killing and requeuing")
+                    notify_thread(c, f"[device-router] STALLED {j['title']} on {name.upper()}: no activity for "
+                                      f"{max(1, int(round(idle / 60)))} min - killed, requeueing", j)
+                    self.jstatus(j)
+                    self.requeue(c, j, f"stalled (no activity for {max(1, int(round(idle / 60)))} min)")
+                    continue
+                if now - j["started"] > c["job_timeout_min"] * 60:
+                    kill_pid(dev, js.get("pid"))
+                    self.requeue(c, j, "timeout")
+                elif now - j.get("last_progress", 0) > c["slack"].get("progress_min", 10) * 60:
+                    j["last_progress"] = now
+                    mins = int((now - j["started"]) / 60)
+                    slack(c, f"[device-router] still running {j['title']} on {name.upper()} ({mins} min)", j)
+                continue
+            dest = SHARED / j["id"]
+            pull_results(name, dev, j["key"], dest)
+            out = (dest / "output.txt").read_text(encoding="utf-8", errors="replace").strip() if (dest / "output.txt").exists() else ""
+            if PAUSED.exists():
+                self.pause_job(c, j, f"hustle paused; worker state={st} exit={js.get('exit')}")
+                continue
+            if st == "done" and out:
+                j.update({"ended": time.time(), "exit": js.get("exit")})
+                j["history"].append({"t": time.time(), "event": "done", "device": name})
+                self.mark_attempt(j, j["key"], "done", {"ended": time.time()})
+                j["state"] = "needs-review" if j["review"] else "done"
+                log(f"DONE {j['id']} on {name} in {int(j['ended'] - j['started'])}s -> {j['state']}")
+                slack(c, f"[device-router] DONE {j['title']} on {name.upper()} in {int((j['ended'] - j['started']) / 60)} min"
+                         + (" - waiting for Hermes self-review" if j["review"] else "") + f"\nResult: C:\\AI\\shared\\jobs\\{j['id']}", j)
+                self.jstatus(j)
+            else:
+                self.mark_attempt(j, j["key"], "failed", {"exit": js.get("exit"), "ended": time.time()})
+                self.requeue(c, j, f"{st} exit={js.get('exit')}" + ("" if out else " (no output)"))
+
+    # ---- Opus review gate ---------------------------------------------------------------------------------
+    @staticmethod
+    def is_prototype(j, d):
+        st = str(j.get("stage", "")).lower()
+        if not st:
+            try:
+                for line in (d / "brief.md").read_text(encoding="utf-8", errors="replace").splitlines()[:12]:
+                    m = re.match(r"^\s*stage\s*:\s*(\S+)", line, re.I)
+                    if m:
+                        st = m.group(1).lower()
+                        break
+            except Exception:
+                pass
+        if st.startswith("prototype") or st in ("1", "stage-1", "stage1"):
+            return True
+        hay = " ".join(str(x or "") for x in (j.get("id"), j.get("title"), j.get("name"), getattr(d, "name", ""))).lower()
+        return "proto" in hay
+
+    @staticmethod
+    def external_review(d):
+        """Box Opus reviewer (until Claude Code is logged in on the NUC) drops review-external.md with a SCORE line."""
+        p = d / "review-external.md"
+        if not p.exists():
+            return None
+        try:
+            txt = p.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            return None
+        return txt if re.search(r"SCORE:\s*\d+", txt) else None
+
+    def drop_job(self, c, j, d, kind, reason, notice=None):
+        """Write DROPPED.md in the job folder, mark status dropped, cancel siblings, never requeue."""
+        d = Path(d)
+        try:
+            (d / "DROPPED.md").write_text(
+                f"# DROPPED\n\n- job: {j['id']}\n- title: {j.get('title', '')}\n- kind: {kind}\n"
+                f"- reason: {reason}\n- at: {time.strftime('%Y-%m-%d %H:%M:%S')}\n", encoding="utf-8")
+        except Exception as e:
+            log(f"DROP-MD-ERR {j['id']}: {e!r}")
+        slug = j.get("game") or derive_game_slug(j.get("title", ""), j.get("id", ""))
+        try:
+            write_drop_marker(slug, kind, reason, j["id"])
+            n_cancelled = self.cancel_game(c, slug, reason, exclude_id=j["id"], notify=False)
+            if n_cancelled:
+                log(f"{kind.upper()} {slug}: cancelled {n_cancelled} queued/running job(s)")
+        except Exception as e:
+            log(f"DROP-CANCEL-ERR {slug}: {e!r}")
+        j["state"] = "dropped"
+        j["reason"] = reason
+        j["ended"] = time.time()
+        j["history"].append({"t": time.time(), "event": "dropped", "kind": kind, "reason": reason, "job": j["id"]})
+        log(f"DROPPED {j['id']} kind={kind} ({reason})")
+        notify_thread(c, notice or f"[device-router] DROPPED {j.get('title')}: {reason}", j)
+        self.jstatus(j)
+        self.save()
+
+    def apply_review(self, c, rc_cfg, j, d, reviewer, out):
+        score = int(re.findall(r"SCORE:\s*(\d+)", out)[-1])
+        (d / "review.md").write_text(f"Reviewer: {reviewer}\n\n{out}", encoding="utf-8")
+        j["history"].append({"t": time.time(), "event": "review", "reviewer": reviewer, "score": score})
+        j["review_score"] = score
+        j.pop("review_note", None)
+        proto = self.is_prototype(j, d)
+        pass_score = 7 if proto else int(rc_cfg.get("pass_score", 8))
+        max_loops = 0 if proto else int(rc_cfg.get("max_loops", 2))
+        if score >= pass_score:
+            j["state"] = "ready-for-qa"
+            slack(c, f"[device-router] REVIEW PASS {j['title']}: {reviewer} {score}/10 - ready for Retard QA", j)
+            log(f"REVIEW {j['id']} by {reviewer}: {score}/10 -> ready-for-qa" + (" (prototype gate 7)" if proto else ""))
+            self.jstatus(j)
+            return
+        if proto:
+            reason = f"{reviewer} {score}/10 (needs 7)"
+            self.drop_job(c, j, d, "dropped", reason,
+                          f"[device-router] PROTOTYPE DROPPED {j['title']}: {reviewer} {score}/10 (needs 7) - concept dropped, no fix loop")
+            return
+        if int(j.get("review_loops", 0)) < max_loops:
+            j["review_loops"] = int(j.get("review_loops", 0)) + 1
+            j["review_loop_pending"] = True
+            b = d / "brief.md"
+            b.write_text(b.read_text(encoding="utf-8") + f"\n\n## Review loop {j['review_loops']} ({reviewer} scored {score}/10). "
+                         "Fix everything in these notes, then rewrite result.md:\n\n" + out, encoding="utf-8")
+            j["state"] = "queued"
+            slack(c, f"[device-router] REVIEW {score}/10 {j['title']} - sent back to Hermes with {reviewer} notes (loop {j['review_loops']})", j)
+            log(f"REVIEW {j['id']} by {reviewer}: {score}/10 -> queued (fix loop {j['review_loops']}, not counted toward max_attempts)")
+            self.jstatus(j)
+            return
+        reason = f"{reviewer} {score}/10 after {j['review_loops']} fix loops"
+        self.drop_job(c, j, d, "parked", reason,
+                      f"[device-router] REVIEW FAIL {j['title']}: {score}/10 after {j['review_loops']} fix loops - parked, needs Retard")
+
+    def self_review(self, d):
+        """Hermes self-review (Boss Dec 16 2026: Hermes reviews its own work on DeepSeek 1214; no Opus).
+        Reads the self-score Hermes writes in result.md (or status.json 'self_score'). Returns (score, loops, note)."""
+        score, loops, note = None, None, ""
+        try:
+            sj_ = d / "status.json"
+            if sj_.exists():
+                data = json.loads(sj_.read_text(encoding="utf-8", errors="replace"))
+                v = data.get("self_score")
+                if isinstance(v, (int, float)):
+                    score = float(v)
+                lv = data.get("self_loops", data.get("loops"))
+                if isinstance(lv, (int, float)):
+                    loops = int(lv)
+        except Exception:
+            pass
+        txt = ""
+        try:
+            txt = (d / "result.md").read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+        if txt:
+            pats = [
+                r"(?im)^\s*(?:final\s+)?self[- _]?score\s*[:=]\s*\**\s*(\d+(?:\.\d+)?)\s*/\s*10",
+                r"(?i)self[- _]?score\s*(?:of|is|:|=)?\s*\**\s*(\d+(?:\.\d+)?)\s*/\s*10",
+                r"(?i)\**\s*(\d+(?:\.\d+)?)\s*/\s*10\**\s*self[- _]?score",
+            ]
+            if score is None:
+                for pat in pats:
+                    ms = re.findall(pat, txt)
+                    if ms:
+                        score = float(ms[-1])
+                        break
+            if loops is None:
+                lm = re.findall(r"(?i)(\d+)\s+(?:logged\s+)?(?:self[- _]?review\s+)?loops", txt)
+                if lm:
+                    loops = max(int(x) for x in lm)
+        if score is None:
+            note = "no self-score found in result.md or status.json"
+        return score, loops, note
+
+    def review(self, c):
+        """Self-review gate: no Opus / Claude / box reviewer is called. Pass needs self-score >= pass_score (9)."""
+        rc_cfg = c.get("review") or {}
+        if not rc_cfg.get("enabled"):
+            return
+        pass_score = float(rc_cfg.get("pass_score", 9))
+        min_loops = int(rc_cfg.get("min_loops", 5))
+        max_loops = int(rc_cfg.get("max_loops", 2))
+        for j in [x for x in self.jobs.values() if x["state"] == "needs-review"]:
+            d = SHARED / j["id"]
+            score, loops, note = self.self_review(d)
+            if score is None:
+                msg = "waiting for Hermes self-score in result.md (Opus review removed)"
+                if j.get("review_note") != msg:
+                    j["review_note"] = msg
+                    log(f"SELF-REVIEW {j['id']}: {note}; left in needs-review")
+                    self.jstatus(j)
+                continue
+            loops_ok = loops is None or loops >= min_loops
+            (d / "review.md").write_text(
+                f"Reviewer: hermes-self (DeepSeek self-score)\n\nSelf-score: {score:g}/10\nLoops: {loops if loops is not None else 'not stated'}\n"
+                f"Pass rule: self-score >= {pass_score:g} and at least {min_loops} loops.\n", encoding="utf-8")
+            j["history"].append({"t": time.time(), "event": "review", "reviewer": "hermes-self", "score": score, "loops": loops})
+            j["review_score"] = score
+            j.pop("review_note", None)
+            if score >= pass_score and loops_ok:
+                j["state"] = "ready-for-qa"
+                slack(c, f"[device-router] SELF-REVIEW PASS {j['title']}: Hermes self-score {score:g}/10 - ready for Retard QA", j)
+                log(f"SELF-REVIEW {j['id']}: {score:g}/10 loops={loops} -> ready-for-qa")
+                self.jstatus(j)
+                continue
+            why = f"self-score {score:g}/10" + ("" if loops_ok else f", only {loops} loops (<{min_loops})")
+            if int(j.get("review_loops", 0)) < max_loops:
+                j["review_loops"] = int(j.get("review_loops", 0)) + 1
+                j["review_loop_pending"] = True
+                b = d / "brief.md"
+                b.write_text(b.read_text(encoding="utf-8", errors="replace") + f"\n\n## Self-review loop {j['review_loops']} ({why}; needs >= {pass_score:g}/10 after >= {min_loops} loops). "
+                             "Re-test the real game (Playwright, 5 viewports, ads, console), fix what you find, and rewrite result.md with the new self-score and loop count.\n", encoding="utf-8")
+                j["state"] = "queued"
+                slack(c, f"[device-router] SELF-REVIEW {why} {j['title']} - sent back to Hermes (loop {j['review_loops']})", j)
+                log(f"SELF-REVIEW {j['id']}: {why} -> queued (fix loop {j['review_loops']})")
+                self.jstatus(j)
+                continue
+            self.drop_job(c, j, d, "parked", f"{why} after {j['review_loops']} fix loops",
+                          f"[device-router] SELF-REVIEW FAIL {j['title']}: {why} after {j['review_loops']} fix loops - parked, needs Retard")
+
+    # ---- main loop ----------------------------------------------------------------------------------------
+    def tick(self):
+        c = cfg()
+        for name, dev in c["devices"].items():
+            if dev.get("disabled"):
+                continue
+            rep = report(name, dev)
+            if rep is None:
+                self.down_since.setdefault(name, time.time())
+                self.reports.pop(name, None)
+            else:
+                self.down_since.pop(name, None)
+                self.reports[name] = rep
+        paused = PAUSED.exists()
+        if not paused:
+            self.reconcile_retries(c)
+            self.normalize_proto_briefs()
+            self.intake(c)
+            self.check_drops(c)
+        self.collect(c)
+        active = c.get("enabled", True) and not (BASE / "STOP").exists() and not paused
+        if active:
+            self.enforce_attempt_cap(c)
+            for j in sorted([x for x in self.jobs.values() if x["state"] == "queued"], key=lambda x: x["queued_at"]):
+                name = self.pick(c, j)
+                if not name:
+                    continue  # no room for this one right now; later jobs may still fit on another device
+                if self.launch(c, j, name):
+                    rep = report(name, c["devices"][name])  # fresh reading right after launch
+                    if rep:
+                        self.reports[name] = rep
+                    else:
+                        self.reports.pop(name, None)
+        if not paused:
+            try:
+                self.review(c)
+            except Exception as e:
+                log(f"REVIEW-ERR {e!r}")
+        # dashboard
+        lines = {n: (f"{r['ram']}% RAM, {sum(1 for j in self.jobs.values() if j['state']=='running' and j.get('device')==n)} jobs"
+                     if (r := self.reports.get(n)) else "offline") for n in c["devices"]}
+        q = sum(1 for j in self.jobs.values() if j["state"] == "queued")
+        sj(SHARED / "device-router-status.json", {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "enabled": active,
+                                                  "devices": lines, "queued": q})
+        busy = q or any(j["state"] == "running" for j in self.jobs.values())
+        smin = c["slack"].get("status_min", 30)
+        if busy and smin and time.time() - self.last_status_post > smin * 60:
+            self.last_status_post = time.time()
+            slack(c, "[device-router] " + " | ".join(f"{n.upper()}: {v}" for n, v in lines.items()) + f" | queued: {q}")
+        # forget finished jobs after 3 days
+        for jid, j in list(self.jobs.items()):
+            if j["state"] in ("done", "failed", "cancelled", "superseded", "ready-for-qa", "review-failed") and time.time() - j.get("ended", j["queued_at"]) > 3 * 86400:
+                self.jobs.pop(jid)
+        self.save()
+        return c
+
+
+def main():
+    lock = BASE / "dispatcher.pid"
+    old = lj(lock, {})
+    if old.get("pid") and old.get("pid") != os.getpid():
+        h = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(old["pid"]))
+        if h:
+            code = ctypes.c_ulong(); ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code)); ctypes.windll.kernel32.CloseHandle(h)
+            if code.value == 259:
+                return
+    sj(lock, {"pid": os.getpid()})
+    d = D()
+    log("dispatcher started pid=%d" % os.getpid())
+    while True:
+        try:
+            c = d.tick()
+        except Exception as e:
+            log(f"TICK-ERR {e!r}")
+            c = DEFAULT_CFG
+        busy = any(j["state"] == "queued" for j in d.jobs.values()) or any(QUEUE.glob("*.md"))
+        time.sleep(c.get("poll_busy_s", 1) if busy else c.get("poll_s", 5))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--drop":
+        # Retard/Boss call: python dispatcher.py --drop <game-slug> [--parked] [--reason "..."]
+        slug = sys.argv[2] if len(sys.argv) > 2 else ""
+        state = "parked" if "--parked" in sys.argv else "dropped"
+        reason = ""
+        if "--reason" in sys.argv:
+            try:
+                reason = sys.argv[sys.argv.index("--reason") + 1]
+            except Exception:
+                reason = ""
+        if not slug:
+            print("usage: dispatcher.py --drop <slug> [--parked] [--reason TEXT]")
+            sys.exit(2)
+        clean = write_drop_marker(slug, state, reason or "Retard call", "")
+        print(json.dumps({"dropped_marker": str(DROPPED / (clean + ".json")), "slug": clean, "state": state, "reason": reason}, indent=1))
+    else:
+        main()

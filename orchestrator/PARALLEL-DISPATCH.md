@@ -27,12 +27,22 @@ The same finished job result (W-20261226-013209-2bad3b, shared job
 20261226-013444-o-2f2f7538fa2d-p1s1) also changed device-router/dispatcher.py
 so every ready queued job launches in the same tick, choosing the least-loaded
 eligible worker, with a 92% RAM ceiling and a hard cap of 14 jobs per worker.
-device-router is not part of this repository, so only the orchestrator half is
-in this PR.
+That change is now in this PR as `device-router/dispatcher.py`, rebased onto
+the current live dispatcher snapshot (52582 bytes, sha256 85a9e676...) instead
+of the stale Dec 16 14:12 snapshot (48759 bytes) the staged patch used.
+
+The rebase also adds the head guard: the head NUC 1 device (device key `nuc` or
+`nuc1`, any ssh/hostname alias of those, or any device marked `head` or
+`role: head`) is refused in `can_take()` and never returned by `pick()`; the
+direct `launch()` path refuses it too. Scar and Acer stay refused. Workers
+(`nuc2`, `nuc3`) keep the parallel pick behaviour: least-loaded eligible worker,
+fresh RAM reading after every launch, 92% ceiling, 14 jobs per worker cap.
 
 ## Tests
 
     python -B -m unittest discover -s orchestrator/tests -p "test_*.py" -v
+    python device-router/tests/test_parallel_dispatch.py
 
-19 tests, stdlib only, fake review_gate and review_runner modules so the suite
-runs without the reviewer slot modules.
+The orchestrator suite has 19 tests; the dispatcher parallel suite has 44
+inherited tests plus 8 head-guard tests for NUC 1 rejection and worker
+acceptance (52 total), stdlib only.

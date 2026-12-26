@@ -1,0 +1,529 @@
+#!/usr/bin/env python3
+"""Parallel-dispatch and head-guard tests for device-router/dispatcher.py (PR #6).
+
+Run from the repo root:
+    python device-router/tests/test_parallel_dispatch.py
+Or override the copy under test:
+    STAGED_DIR=<dir with device-router/dispatcher.py> python device-router/tests/test_parallel_dispatch.py
+
+Stdlib unittest only. Covers:
+  A/C. all ready jobs launch in one tick, least-loaded worker balancing, 92% RAM ceiling, 14 job cap
+  D.   no double dispatch of the same job
+  E.   Scar and Acer are never chosen
+  F.   short poll, no settle wait, fresh RAM reading after each launch
+  G.   the head NUC 1 device is never taken by can_take, pick or launch; workers still are
+"""
+import copy
+import importlib.util
+import inspect
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CANDIDATES = [
+    os.environ.get("STAGED_DIR", ""),
+    str(HERE.parents[1]) if len(HERE.parents) > 1 else "",
+    str(HERE / "work" / "staging"),
+    r"C:\AI\shared\jobs\20261226-013444-o-2f2f7538fa2d-p1s1\staging",
+]
+
+
+def find_staged():
+    for c in CANDIDATES:
+        if c and (Path(c) / "device-router" / "dispatcher.py").exists():
+            return Path(c)
+    raise RuntimeError("dispatcher copy not found; checked: %r" % (CANDIDATES,))
+
+
+STAGED = find_staged()
+
+
+def load_mod(name, path):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+disp = load_mod("staged_dispatcher", STAGED / "device-router" / "dispatcher.py")
+
+
+# ======================================================================================
+# Dispatcher helpers
+# ======================================================================================
+class FakeReports:
+    """Scripted worker --report. Each device gets a RAM value or a list (last value repeats)."""
+
+    def __init__(self, rams, at_offset=1.0):
+        self.rams = dict(rams)
+        self.at_offset = at_offset
+        self.calls = []
+
+    def __call__(self, name, dev):
+        self.calls.append(name)
+        v = self.rams.get(name, 50)
+        if isinstance(v, list):
+            ram = v.pop(0) if len(v) > 1 else v[0]
+        else:
+            ram = v
+        return {"at": time.time() + self.at_offset, "ram": ram, "worker_alive": True,
+                "jobs": {}, "pending": [], "hostname": name}
+
+
+def make_cfg(devices, **kw):
+    c = copy.deepcopy(disp.DEFAULT_CFG)
+    c["devices"] = devices
+    names = list(devices)
+    c["primary"] = names[0]
+    c["balance_devices"] = names
+    c["difficulty_map"] = {"hard": names, "easy": names}
+    c["slack"] = dict(c["slack"], enabled=False)
+    c["review"] = dict(c["review"], enabled=False)
+    c.update(kw)
+    return c
+
+
+def mkjob(jid, diff="hard", queued_at=None):
+    return {"id": jid, "title": jid, "difficulty": diff, "review": False, "notify": False,
+            "state": "queued", "attempt": 0, "counted_attempts": 0, "retries": 0, "review_loops": 0,
+            "stage": "game", "queued_at": queued_at if queued_at is not None else time.time(),
+            "game": jid, "history": [], "attempts": []}
+
+
+DEV2 = {"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None},
+        "nuc3": {"local": True, "ram_gate_pct": 92, "max_jobs": None}}
+
+
+class DispEnv:
+    def __init__(self, tmp=None):
+        self.tmp = Path(tmp or tempfile.mkdtemp(prefix="pd_disp_"))
+        for sub in ("queue", "dropped", "shared", "base"):
+            (self.tmp / sub).mkdir(parents=True, exist_ok=True)
+        self.pushes = []          # (device, key)
+        self.slacks = []
+        self.orig = {}
+        self.d = None
+
+    def patch(self, name, value):
+        if name not in self.orig:
+            self.orig[name] = getattr(disp, name)
+        setattr(disp, name, value)
+
+    def install(self, cfg, jobs, reports):
+        self.patch("BASE", self.tmp / "base")
+        self.patch("SHARED", self.tmp / "shared")
+        self.patch("QUEUE", self.tmp / "queue")
+        self.patch("DROPPED", self.tmp / "dropped")
+        self.patch("STATEF", self.tmp / "base" / "dispatcher-state.json")
+        self.patch("LOG", self.tmp / "base" / "dispatcher.log")
+        self.patch("cfg", lambda: copy.deepcopy(cfg))
+        self.patch("report", reports)
+        self.patch("slack", lambda c, text, job=None: self.slacks.append(text))
+
+        def fake_push(name, dev, key, src):
+            self.pushes.append((name, key))
+            return True
+
+        self.patch("push_brief", fake_push)
+        d = disp.D.__new__(disp.D)
+        d.jobs = {j["id"]: j for j in jobs}
+        d.last_launch = {}
+        d.reports = {}
+        d.down_since = {}
+        d.last_status_post = 0
+        d.review = lambda c: None
+        self.d = d
+        return d
+
+    def running(self, device=None):
+        return [j for j in self.d.jobs.values() if j["state"] == "running"
+                and (device is None or j.get("device") == device)]
+
+    def queued(self, device=None):
+        return [j for j in self.d.jobs.values() if j["state"] == "queued"]
+
+    def restore(self):
+        for k, v in self.orig.items():
+            setattr(disp, k, v)
+        self.orig.clear()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+class TestDispatcherParallel(unittest.TestCase):
+    def make(self, cfg, jobs, rams, at_offset=1.0):
+        env = DispEnv()
+        self.addCleanup(env.restore)
+        rep = FakeReports(rams, at_offset=at_offset)
+        d = env.install(cfg, jobs, rep)
+        return env, d, rep
+
+    # ---- A/C. same-tick dispatch, concurrency per worker ----
+    def test_21_all_ready_jobs_launch_in_one_tick(self):
+        cfg = make_cfg(DEV2)
+        jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(6)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
+        d.tick()
+        self.assertEqual(len(env.running()), 6, "all six ready jobs must launch in the same tick")
+        self.assertEqual(len(env.pushes), 6)
+        self.assertEqual(len(env.queued()), 0)
+
+    def test_22_pick_balances_jobs_across_both_workers(self):
+        cfg = make_cfg(DEV2)
+        jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(4)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
+        d.tick()
+        self.assertEqual(len(env.running("nuc2")), 2)
+        self.assertEqual(len(env.running("nuc3")), 2)
+
+    def test_23_several_jobs_run_concurrently_on_one_worker_with_fresh_readings(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}})
+        jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(5)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50})
+        d.tick()
+        self.assertEqual(len(env.running("nuc2")), 5, "one worker takes several jobs in one tick when RAM allows")
+        self.assertGreaterEqual(rep.calls.count("nuc2"), 6, "RAM re-read after every launch (1 top + 5)")
+        self.assertLess(time.time() - min(j["started"] for j in env.running()), 5)
+
+    def test_24_ram_gate_92_is_a_hard_ceiling_even_if_config_is_higher(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 99, "max_jobs": None},
+                        "nuc3": {"local": True, "ram_gate_pct": 92, "max_jobs": None}})
+        jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(3)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 95})
+        d.tick()
+        self.assertEqual(len(env.running("nuc2")), 0, "95% RAM must be refused despite config gate 99")
+        self.assertEqual(len(env.running("nuc3")), 0)
+        self.assertEqual(len(env.queued()), 3)
+        ok, why = d.can_take(cfg, "nuc2")
+        self.assertFalse(ok)
+        self.assertIn("92", why)
+
+    def test_25_ram_at_exactly_92_or_above_never_launches_and_91_9_does(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}})
+        env, d, _ = self.make(cfg, [], {"nuc2": 50})
+        d.reports["nuc2"] = {"at": time.time() + 5, "ram": 92.0, "worker_alive": True, "jobs": {}, "pending": []}
+        ok, _why = d.can_take(cfg, "nuc2")
+        self.assertFalse(ok)
+        d.reports["nuc2"]["ram"] = 92.1
+        self.assertFalse(d.can_take(cfg, "nuc2")[0])
+        d.reports["nuc2"]["ram"] = 91.9
+        self.assertTrue(d.can_take(cfg, "nuc2")[0])
+
+    def test_26_lower_config_gate_still_applies(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 80, "max_jobs": None}})
+        env, d, _ = self.make(cfg, [mkjob("j1")], {"nuc2": 85})
+        self.assertFalse(d.can_take(cfg, "nuc2")[0])
+        d.tick()
+        self.assertEqual(len(env.running()), 0)
+        self.assertEqual(len(env.queued()), 1)
+
+    def test_27_ram_spike_read_after_a_launch_stops_further_launches_in_same_tick(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}})
+        jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(4)]
+        # top-of-tick reading 50%, then after the first launch the worker reads 93% (ceilings holds)
+        env, d, rep = self.make(cfg, jobs, {"nuc2": [50, 93, 93, 93, 93]})
+        d.tick()
+        self.assertEqual(len(env.running("nuc2")), 1, "must stop launching once the fresh reading is at 93%")
+        self.assertEqual(len(env.queued()), 3)
+
+    def test_28_job_cap_14_per_worker_hard_ceiling(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": 99}})
+        jobs = [mkjob("j%02d" % i, queued_at=1000 + i) for i in range(18)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50})
+        d.tick()
+        self.assertEqual(len(env.running("nuc2")), 14, "15th job must be refused even with config max_jobs 99")
+        self.assertEqual(len(env.queued()), 4)
+        ok, why = d.can_take(cfg, "nuc2")
+        self.assertFalse(ok)
+        self.assertIn("max_jobs 14", why)
+
+    def test_29_job_cap_null_config_still_caps_at_14(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}})
+        jobs = [mkjob("j%02d" % i, queued_at=1000 + i) for i in range(16)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50})
+        d.tick()
+        self.assertEqual(len(env.running("nuc2")), 14)
+        self.assertEqual(len(env.queued()), 2)
+
+    def test_30_lower_config_job_cap_is_respected(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": 3}})
+        jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(6)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50})
+        d.tick()
+        self.assertEqual(len(env.running("nuc2")), 3)
+        self.assertEqual(len(env.queued()), 3)
+
+    # ---- E. Scar and Acer never chosen ----
+    def test_31_scar_and_acer_refused_by_can_take_even_when_healthy(self):
+        cfg = make_cfg({"scar": {"ssh": "scar", "ram_gate_pct": 85, "max_jobs": None},
+                        "acer": {"ssh": "acer", "ram_gate_pct": 85, "max_jobs": None},
+                        "nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}})
+        env, d, _ = self.make(cfg, [], {"scar": 10, "acer": 10, "nuc2": 50})
+        for name in ("scar", "acer"):
+            d.reports[name] = {"at": time.time() + 5, "ram": 10, "worker_alive": True, "jobs": {}, "pending": []}
+            ok, why = d.can_take(cfg, name)
+            self.assertFalse(ok)
+            self.assertEqual(why, "forbidden device")
+        d.reports["nuc2"] = {"at": time.time() + 5, "ram": 50, "worker_alive": True, "jobs": {}, "pending": []}
+        self.assertTrue(d.can_take(cfg, "nuc2")[0])
+
+    def test_32_scar_or_acer_refused_by_ssh_alias_under_another_key(self):
+        cfg = make_cfg({"laptop_x": {"ssh": "scar", "ram_gate_pct": 85, "max_jobs": None},
+                        "laptop_y": {"ssh": "acer", "ram_gate_pct": 85, "max_jobs": None},
+                        "nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}})
+        env, d, _ = self.make(cfg, [], {"nuc2": 50})
+        for name in ("laptop_x", "laptop_y"):
+            d.reports[name] = {"at": time.time() + 5, "ram": 10, "worker_alive": True, "jobs": {}, "pending": []}
+            ok, why = d.can_take(cfg, name)
+            self.assertFalse(ok)
+            self.assertEqual(why, "forbidden device")
+
+    def test_33_pick_never_returns_scar_or_acer_even_if_config_lists_them_first(self):
+        cfg = make_cfg({"scar": {"ssh": "scar", "ram_gate_pct": 85, "max_jobs": None},
+                        "acer": {"ssh": "acer", "ram_gate_pct": 85, "max_jobs": None}})
+        cfg["primary"] = "scar"
+        cfg["balance_devices"] = ["scar", "acer"]
+        cfg["difficulty_map"] = {"hard": ["scar", "acer"], "easy": ["acer", "scar"]}
+        env, d, _ = self.make(cfg, [mkjob("j1"), mkjob("j2", "easy", queued_at=1001)], {"scar": 10, "acer": 10})
+        d.reports["scar"] = {"at": time.time() + 5, "ram": 10, "worker_alive": True, "jobs": {}, "pending": []}
+        d.reports["acer"] = {"at": time.time() + 5, "ram": 10, "worker_alive": True, "jobs": {}, "pending": []}
+        j = d.jobs["j1"]
+        self.assertIsNone(d.pick(cfg, j))
+        d.tick()
+        self.assertEqual(env.pushes, [], "tick must launch nothing on Scar or Acer")
+        self.assertEqual(len(env.running()), 0)
+
+    def test_34_pick_skips_forbidden_and_uses_nuc2_when_difficulty_map_lists_scar(self):
+        cfg = make_cfg({"scar": {"ssh": "scar", "ram_gate_pct": 85, "max_jobs": None},
+                        "nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}})
+        cfg["primary"] = "scar"
+        cfg["balance_devices"] = ["scar"]
+        cfg["difficulty_map"] = {"hard": ["scar", "nuc2"], "easy": ["nuc2"]}
+        env, d, _ = self.make(cfg, [mkjob("j1")], {"scar": 10, "nuc2": 50})
+        d.reports["scar"] = {"at": time.time() + 5, "ram": 10, "worker_alive": True, "jobs": {}, "pending": []}
+        d.reports["nuc2"] = {"at": time.time() + 5, "ram": 50, "worker_alive": True, "jobs": {}, "pending": []}
+        self.assertEqual(d.pick(cfg, d.jobs["j1"]), "nuc2")
+        d.tick()
+        self.assertEqual([p[0] for p in env.pushes], ["nuc2"])
+
+    # ---- F. tick no longer idles while a ready piece is waiting ----
+    def test_35_poll_defaults_shortened(self):
+        self.assertEqual(disp.DEFAULT_CFG["poll_s"], 5)
+        self.assertEqual(disp.DEFAULT_CFG["poll_busy_s"], 1)
+        self.assertLess(disp.DEFAULT_CFG["poll_busy_s"], disp.DEFAULT_CFG["poll_s"])
+
+    def test_36_main_loop_uses_short_busy_sleep(self):
+        src = inspect.getsource(disp.main)
+        self.assertIn('c.get("poll_busy_s", 1) if busy else c.get("poll_s", 5)', src)
+
+    def test_37_ready_job_launches_on_the_very_first_tick_no_wait(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}})
+        env, d, rep = self.make(cfg, [mkjob("j1")], {"nuc2": 50})
+        t0 = time.time()
+        d.tick()
+        self.assertEqual(len(env.running()), 1)
+        self.assertLess(time.time() - t0, 2.0, "no settle sleep before the first launch")
+        self.assertEqual(d.jobs["j1"]["device"], "nuc2")
+
+    def test_38_back_to_back_ticks_launch_next_job_without_20s_settle_wait(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}}, settle_s=20)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50})
+        t0 = time.time()
+        d.tick()
+        self.assertEqual(len(env.running("nuc2")), 1)
+        d.jobs["j2"] = mkjob("j2", queued_at=1001)  # next piece arrives right after the launch
+        d.tick()
+        self.assertEqual(len(env.running("nuc2")), 2, "fresh RAM reading replaces the old settle_s wait")
+        self.assertLess(time.time() - t0, 2.0, "both ticks finished far below settle_s (20 s)")
+        self.assertEqual(len(env.pushes), 2)
+        self.assertLess(d.last_launch["nuc2"] - t0, 2.0)
+
+    def test_39_stale_ram_reading_still_blocks_until_fresh(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None},
+                        "nuc3": {"local": True, "ram_gate_pct": 92, "max_jobs": None}})
+        env, d, _ = self.make(cfg, [mkjob("j1")], {"nuc2": 50, "nuc3": 50}, at_offset=-1000)
+        d.last_launch["nuc2"] = time.time()
+        d.last_launch["nuc3"] = time.time()
+        d.tick()
+        self.assertEqual(len(env.running()), 0, "a reading older than the last launch is never trusted")
+        self.assertEqual(len(env.queued()), 1)
+
+    def test_40_pick_skips_settling_device_and_uses_the_other(self):
+        cfg = make_cfg(DEV2)
+        env, d, _ = self.make(cfg, [mkjob("j1")], {"nuc2": 50, "nuc3": 50})
+        d.last_launch["nuc2"] = time.time() + 10  # nuc2 needs a fresh reading
+        d.reports["nuc2"] = {"at": time.time(), "ram": 50, "worker_alive": True, "jobs": {}, "pending": []}
+        d.reports["nuc3"] = {"at": time.time() + 5, "ram": 50, "worker_alive": True, "jobs": {}, "pending": []}
+        self.assertEqual(d.can_take(cfg, "nuc2"), (None, "settling"))
+        self.assertEqual(d.pick(cfg, d.jobs["j1"]), "nuc3")
+
+    def test_41_tick_continues_past_an_unplaceable_job(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None},
+                        "nuc3": {"local": True, "ram_gate_pct": 92, "max_jobs": None}})
+        cfg["primary"] = "nuc2"
+        cfg["balance_devices"] = []
+        cfg["difficulty_map"] = {"hard": ["nuc2"], "easy": ["nuc3"]}
+        jobs = [mkjob("hard_job", "hard", queued_at=1000), mkjob("easy_job", "easy", queued_at=1001)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 50})
+        d.tick()
+        self.assertEqual(len(env.running()), 1, "one full device must not block a later placeable job")
+        self.assertEqual(d.jobs["easy_job"]["state"], "running")
+        self.assertEqual(d.jobs["easy_job"]["device"], "nuc3")
+        self.assertEqual(d.jobs["hard_job"]["state"], "queued")
+
+    # ---- D. dispatcher side of no double dispatch ----
+    def test_42_same_job_is_never_launched_twice(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}})
+        env, d, rep = self.make(cfg, [mkjob("j1")], {"nuc2": 50})
+        d.tick()
+        d.tick()
+        d.tick()
+        self.assertEqual(len(env.pushes), 1, "a running job leaves the queued pool at once")
+        self.assertEqual(d.jobs["j1"]["attempt"], 1)
+
+    def test_43_two_queued_briefs_with_distinct_stems_get_distinct_ids_and_both_launch(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}})
+        env, d, rep = self.make(cfg, [], {"nuc2": 50})
+        q = env.tmp / "queue"
+        for stem in ("o-aaaa-p1s1", "o-aaaa-p1s2"):
+            p = q / (stem + ".md")
+            p.write_text("title: %s\nkind: coding\ndifficulty: hard\n" % stem, encoding="utf-8")
+            old = time.time() - 10
+            os.utime(p, (old, old))
+        before = len(d.jobs)
+        d.tick()
+        self.assertEqual(before, 0)
+        self.assertEqual(len(d.jobs), 2, "two different queued briefs become two jobs")
+        self.assertEqual(len({j["id"] for j in d.jobs.values()}), 2)
+        self.assertEqual(len(env.running()), 2)
+        self.assertEqual(len(env.pushes), 2)
+
+
+    def test_44_two_workers_take_14_each_in_one_tick_and_rest_wait(self):
+        cfg = make_cfg(DEV2)
+        jobs = [mkjob("j%02d" % i, queued_at=1000 + i) for i in range(30)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
+        d.tick()
+        self.assertEqual(len(env.running("nuc2")), 14)
+        self.assertEqual(len(env.running("nuc3")), 14)
+        self.assertEqual(len(env.running()), 28, "both workers run 14 pieces concurrently in the same tick")
+        self.assertEqual(len(env.queued()), 2)
+        self.assertEqual(len(env.pushes), 28)
+
+
+# ======================================================================================
+# Head guard: the head NUC 1 device can never take a job (NUC1 rejected in can_take and pick)
+# ======================================================================================
+class TestHeadGuardNUC1NeverTakesAJob(unittest.TestCase):
+    def make(self, devices, jobs=None, rams=None):
+        cfg = make_cfg(devices)
+        env = DispEnv()
+        self.addCleanup(env.restore)
+        rep = FakeReports(rams or {n: 50 for n in devices})
+        d = env.install(cfg, jobs or [], rep)
+        d.reports = {n: {"at": time.time() + 5, "ram": (rams or {}).get(n, 50), "worker_alive": True,
+                         "jobs": {}, "pending": [], "hostname": n} for n in devices}
+        return env, d, cfg, rep
+
+    def test_45_head_nuc_refused_by_can_take_even_when_idle_and_healthy(self):
+        devices = {"nuc": {"local": True, "ram_gate_pct": 80, "max_jobs": None},
+                   "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None}}
+        env, d, cfg, _ = self.make(devices, rams={"nuc": 5, "nuc2": 50})
+        ok, why = d.can_take(cfg, "nuc")
+        self.assertFalse(ok, "head NUC 1 must never be eligible to take a job")
+        self.assertEqual(why, "head device (NUC 1 never takes jobs)")
+        self.assertTrue(d.can_take(cfg, "nuc2")[0], "a genuine worker device is still eligible")
+
+    def test_46_head_aliases_and_head_marked_devices_refused(self):
+        devices = {"nuc1": {"ssh": "nuc1", "ram_gate_pct": 92, "max_jobs": None},
+                   "NUC1": {"ssh": "NUC1", "ram_gate_pct": 92, "max_jobs": None},
+                   "nuc-1": {"ssh": "nuc-1", "ram_gate_pct": 92, "max_jobs": None},
+                   "head": {"ram_gate_pct": 92, "max_jobs": None},
+                   "mainbox": {"ssh": "mainbox", "role": "head", "ram_gate_pct": 92, "max_jobs": None},
+                   "whole": {"ssh": "whole", "head": True, "ram_gate_pct": 92, "max_jobs": None},
+                   "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None},
+                   "nuc3": {"ssh": "nuc3", "ram_gate_pct": 92, "max_jobs": None}}
+        env, d, cfg, _ = self.make(devices)
+        for name in ("nuc1", "NUC1", "nuc-1", "head", "mainbox", "whole"):
+            ok, why = d.can_take(cfg, name)
+            self.assertFalse(ok, "%s is the head and must be refused" % name)
+            self.assertIn("head", why.lower())
+        for name in ("nuc2", "nuc3"):
+            self.assertTrue(d.can_take(cfg, name)[0], "%s is a worker and must stay eligible" % name)
+
+    def test_47_pick_never_returns_head_even_when_head_is_least_loaded(self):
+        devices = {"nuc": {"local": True, "ram_gate_pct": 80, "max_jobs": None},
+                   "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None},
+                   "nuc3": {"ssh": "nuc3", "ram_gate_pct": 92, "max_jobs": None}}
+        running2 = mkjob("r2"); running2.update({"state": "running", "device": "nuc2"})
+        running3 = mkjob("r3"); running3.update({"state": "running", "device": "nuc3"})
+        j = mkjob("j1")
+        env, d, cfg, _ = self.make(devices, jobs=[running2, running3, j], rams={"nuc": 5, "nuc2": 50, "nuc3": 50})
+        self.assertEqual(d.pick(cfg, j), "nuc2", "must pick the least-loaded worker, never the idle head")
+
+    def test_48_pick_returns_none_when_only_head_has_room(self):
+        devices = {"nuc": {"local": True, "ram_gate_pct": 80, "max_jobs": None},
+                   "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": 1},
+                   "nuc3": {"ssh": "nuc3", "ram_gate_pct": 92, "max_jobs": 1}}
+        runs = []
+        for i, dev in enumerate(("nuc2", "nuc3")):
+            r = mkjob("full%d" % i); r.update({"state": "running", "device": dev}); runs.append(r)
+        j = mkjob("j1")
+        env, d, cfg, _ = self.make(devices, jobs=runs + [j], rams={"nuc": 5, "nuc2": 50, "nuc3": 50})
+        self.assertIsNone(d.pick(cfg, j), "when both workers are full the job waits; it is never sent to NUC 1")
+
+    def test_49_pick_skips_head_listed_as_primary_and_uses_worker(self):
+        devices = {"nuc": {"local": True, "ram_gate_pct": 80, "max_jobs": None},
+                   "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None}}
+        cfg = make_cfg(devices)
+        cfg["primary"] = "nuc"
+        cfg["balance_devices"] = ["nuc", "nuc2"]
+        cfg["difficulty_map"] = {"hard": ["nuc", "nuc2"], "easy": ["nuc", "nuc2"]}
+        env = DispEnv(); self.addCleanup(env.restore)
+        rep = FakeReports({"nuc": 5, "nuc2": 50})
+        j = mkjob("j1")
+        d = env.install(cfg, [j], rep)
+        d.reports = {"nuc": {"at": time.time() + 5, "ram": 5, "worker_alive": True, "jobs": {}, "pending": []},
+                     "nuc2": {"at": time.time() + 5, "ram": 50, "worker_alive": True, "jobs": {}, "pending": []}}
+        self.assertEqual(d.pick(cfg, j), "nuc2")
+        d.tick()
+        self.assertEqual([p[0] for p in env.pushes], ["nuc2"])
+        self.assertIsNone(d.jobs["j1"].get("device") if d.jobs["j1"]["state"] == "queued" else None)
+        self.assertEqual(len(env.running("nuc")), 0)
+
+    def test_50_tick_never_launches_anything_on_head_device(self):
+        devices = {"nuc": {"local": True, "ram_gate_pct": 80, "max_jobs": None},
+                   "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None}}
+        jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(3)]
+        env, d, cfg, rep = self.make(devices, jobs=jobs, rams={"nuc": 5, "nuc2": 50})
+        d.tick()
+        self.assertEqual(len(env.running("nuc")), 0, "the head device must never run a dispatched job")
+        self.assertEqual(len(env.running("nuc2")), 3)
+        self.assertTrue(all(p[0] == "nuc2" for p in env.pushes))
+
+    def test_51_direct_launch_on_head_is_refused(self):
+        devices = {"nuc": {"local": True, "ram_gate_pct": 80, "max_jobs": None},
+                   "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None}}
+        j = mkjob("j1")
+        env, d, cfg, rep = self.make(devices, jobs=[j], rams={"nuc": 5, "nuc2": 50})
+        self.assertFalse(d.launch(cfg, j, "nuc"))
+        self.assertEqual(j["state"], "queued")
+        self.assertEqual(env.pushes, [])
+
+    def test_52_worker_named_nuc2_or_nuc3_is_not_mistaken_for_head(self):
+        for name in ("nuc2", "nuc3", "nuc20"):
+            devices = {name: {"ssh": name, "ram_gate_pct": 92, "max_jobs": None}}
+            env, d, cfg, _ = self.make(devices)
+            self.assertTrue(d.can_take(cfg, name)[0], "%s is a worker, not the head" % name)
+
+
+if __name__ == "__main__":
+    print("dispatcher copy:", STAGED)
+    print("dispatcher.py bytes:", (STAGED / "device-router" / "dispatcher.py").stat().st_size)
+    unittest.main(verbosity=2)
