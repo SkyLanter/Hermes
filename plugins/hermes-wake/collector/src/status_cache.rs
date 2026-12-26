@@ -14,6 +14,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::json::Json;
 use crate::timept as tp;
@@ -137,7 +138,20 @@ pub fn read_cache(path: &Path) -> Result<CacheDoc, String> {
     }
 }
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn tmp_path(path: &str) -> String {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}.tmp-{}-{}-{}", path, std::process::id(), seq, nanos)
+}
+
 /// Write text atomically (tmp file then rename, with a Windows replace fallback).
+/// The tmp name includes pid, a counter and nanos so concurrent writers in one
+/// process never collide on the same tmp file.
 pub fn write_atomic(path: &str, data: &str) -> Result<(), String> {
     let p = Path::new(path);
     if let Some(parent) = p.parent() {
@@ -145,7 +159,7 @@ pub fn write_atomic(path: &str, data: &str) -> Result<(), String> {
             let _ = fs::create_dir_all(parent);
         }
     }
-    let tmp = format!("{}.tmp-{}", path, std::process::id());
+    let tmp = tmp_path(path);
     fs::write(&tmp, data.as_bytes()).map_err(|e| format!("write tmp {}: {}", tmp, e))?;
     match fs::rename(&tmp, path) {
         Ok(_) => Ok(()),
