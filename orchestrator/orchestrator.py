@@ -1508,7 +1508,9 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
             log(f"SIGNALS not read for {plan.get('work_id')}: {type(e).__name__}: {e}")
 
         # hyper proactive: failed pieces are relaunched at once with a fresh attempt stem
-        hyper_proactive.plan_relaunches(plan, states, log=log)
+        # (never relaunch a plan that is on hold or has a sticky reviewer block)
+        if not plan.get("hold") and not review_gate.sticky(plan):
+            hyper_proactive.plan_relaunches(plan, states, log=log)
         relaunched_from = {b["relaunch_of"] for b in plan["briefs"] if b.get("relaunch_of")}
         router_bad = [s for s, st in states.items() if st in BAD and s not in relaunched_from]
         problems = [f"{s} is {states[s]}" for s in router_bad] + [f"{s} failed content check: {why}" for s, why in content_bad.items()]

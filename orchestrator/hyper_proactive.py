@@ -225,6 +225,8 @@ def emit_merged_reports(od: Path, prs_path: Path, log=None) -> list:
     """Queue one report for every newly merged PR listed in od/prs.json. Never raises."""
     try:
         prs = read_json(prs_path, [])
+        if isinstance(prs, dict):  # collector prs snapshot shape: {"items": [...]}
+            prs = prs.get("items") or []
         if not isinstance(prs, list):
             return []
         Path(od).mkdir(parents=True, exist_ok=True)

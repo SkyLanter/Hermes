@@ -49,9 +49,15 @@ class HyperProactive:
    if ok: self.handled.add(key)
    actions.append({"kind": kind, "target": target, "ok": ok})
   parts = []
-  for kind, verb in (("fix", "fixed"), ("relaunch", "relaunched"), ("start_next_todo", "started next todo")):
-   got = [a["target"] + ("" if a["ok"] else " (failed)") for a in actions if a["kind"] == kind]
-   if got: parts.append(verb + " " + ", ".join(got))
+  if self.act is None:
+   # no action executor wired: the wake turn acts, so say what is needed, never claim it was done
+   for kind, verb in (("fix", "fix"), ("relaunch", "relaunch"), ("start_next_todo", "start next todo")):
+    got = [a["target"] for a in actions if a["kind"] == kind]
+    if got: parts.append("needs " + verb + " " + ", ".join(got))
+  else:
+   for kind, verb in (("fix", "fixed"), ("relaunch", "relaunched"), ("start_next_todo", "started next todo")):
+    got = [a["target"] + ("" if a["ok"] else " (failed)") for a in actions if a["kind"] == kind]
+    if got: parts.append(verb + " " + ", ".join(got))
   clock = datetime.fromtimestamp(float(now), self.tz).strftime("%H:%M:%S PT")
   line = txt("Hyper: " + "; ".join(parts) + " (" + clock + ")")[:REPORT_MAX] if actions else ""
   reported = bool(line) if self.report is None else False

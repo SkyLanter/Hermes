@@ -31,6 +31,13 @@ class HyperTest(unittest.TestCase):
         v = HP.watch(SNAP({"nuc2": "offline"}, {"W-7": "blocked"}))
         self.assertEqual(v, {"gateways": [{"name": "nuc2", "ok": False}], "queue": [{"id": "W-7", "state": "blocked"}], "prs": ["#25"], "queued": 0})
 
+    def test_no_executor_says_needs_and_never_claims_it_was_done(self):
+        w = HP.HyperProactive(None, None, clock=lambda: T0)
+        out = w.tick(SNAP({"nuc2": "offline"}))
+        self.assertEqual(out["actions"], [{"kind": "fix", "target": "nuc2", "ok": True}])
+        self.assertTrue(out["report"].startswith("Hyper: needs fix nuc2 ("))
+        self.assertNotIn("fixed", out["report"])
+
     def test_always_reports_one_short_line(self):
         self.assertEqual(HP.HYPER_INTERVAL_SECONDS, 120)
         w, _, sent = mk()
