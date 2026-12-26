@@ -38,7 +38,7 @@ def snapshot(c):
         cells = [x.strip() for x in ln.strip().strip("|").split("|")]
         if not cells or set("".join(cells)) <= set("-: "): continue
         b = re.sub(r"[^a-z0-9_.-]+", "-", cells[0].lower()).strip("-")[:60] or "row"
-        row = re.sub(r"\s+", " ", " | ".join(cells[1:]).lower()).strip()[:300]
+        row = re.sub(r"\s+", " ", " | ".join(cells[1:]).lower()).strip()
         if row: s["board:" + b] = row
     fl = []
     for ln in _t(c.get("fleet_md")).splitlines():

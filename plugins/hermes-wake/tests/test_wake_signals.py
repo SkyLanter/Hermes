@@ -220,6 +220,19 @@ class TestJobDirAndQuietBroken(Base):
         self.assertIn("jobdir:W-nostatus:progress_md", paths)
         self.assertTrue(r["wake"]); self.assertIn("5/9", r["summary"])
 
+    def test_engine_timer_uses_wake_signals_scan(self):
+        import wake_engine as E
+        import wake_note as WN
+        state = Path(self.t.name) / "eng-timer.json"
+        calls = []
+        eng = E.WakeEngine(lambda p, m: calls.append(m) or True, cfg=self.cfg, note_module=WN, state_path=state)
+        eng.prime(NOON)
+        self.edit(self.results, "state: running", "state: blocked")
+        res = eng.poll(NOON + 300)
+        self.assertTrue(res.get("fired")); self.assertTrue(res.get("injected"))
+        self.assertTrue(any("blocked" in str(c) for c in res.get("changes", [])))
+        self.assertTrue(calls and all(m.get("hidden") is True for m in calls))
+
     def test_engine_quiet_broken_job_fires_hidden(self):
         d = self._jobdir()
         import wake_engine as E

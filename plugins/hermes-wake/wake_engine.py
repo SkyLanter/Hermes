@@ -756,6 +756,20 @@ class WakeEngine:
             return {"schema": "hermes-wake-snapshot/1", "error": f"snapshot failed: {exc}",
                     "sources": []}
 
+    def _scan(self, now):
+        """Run wake_signals.scan for this tick (persists its own state beside engine state)."""
+        try:
+            import wake_signals as _WS
+        except Exception:
+            return None
+        cfg = dict(self.cfg)
+        if self.state_path and not cfg.get("scan_state"):
+            cfg["scan_state"] = str(self.state_path.with_name(self.state_path.stem + "-scan.json"))
+        try:
+            return _WS.scan(cfg, now=float(now))
+        except Exception:
+            return None
+
     def _ensure_fields(self, snap):
         """Guarantee every watcher field key exists (missing sources are not fatal)."""
         out = dict(snap or {})
@@ -775,6 +789,7 @@ class WakeEngine:
         self.last_note_hash = self.notes.note_hash(note)
         snap = self._ensure_fields(self._collect_snapshot())
         self.filter.set_baseline(snap)
+        self._scan(now)
         self.last_timer_check = now
         self.baseline_done = True
         self._save_state()
@@ -824,22 +839,41 @@ class WakeEngine:
         note_hash = self.notes.note_hash(note)
         note_changed = bool(self.last_note_hash) and note_hash != self.last_note_hash
 
-        # quiet hours: timer suppressed unless exempt (finished report / due item)
+        # wake_signals decision for this tick (persists its own snapshot state)
+        dec = self._scan(now)
+        scan_wake = bool(dec and dec.get("wake"))
+        scan_exempt = (dec or {}).get("exempt") if scan_wake else None
+        scan_summary = str((dec or {}).get("summary") or "")
+
+        # quiet hours: timer suppressed unless exempt (finished report / due item / broken)
         if in_quiet_hours(now, self.cfg["quiet_start_hour"], self.cfg["quiet_end_hour"]):
             tags = quiet_exemptions(note, snap, today=pt_now(now).date())
-            changed, qchanges, _qh = self.filter.diff(snap)
-            if changed and (any(_change_broken(c) for c in qchanges)
-                            or _resultwatch_broken(self.filter.baseline, snap)):
+            _changed, qchanges, _qh = self.filter.diff(snap)
+            other = [c for c in qchanges if not str(c).startswith("resultwatch")]
+            broken = (scan_exempt == "broken" or any(_change_broken(c) for c in qchanges)
+                      or _resultwatch_broken(self.filter.baseline, snap))
+            if broken and "quiet_exemption:broken" not in tags:
                 tags.append("quiet_exemption:broken")
+            if scan_exempt == "finished_report" and "quiet_exemption:finished_report" not in tags:
+                tags.append("quiet_exemption:finished_report")
+            if scan_exempt == "due" and "quiet_exemption:due_item" not in tags:
+                tags.append("quiet_exemption:due_item")
             if not tags:
                 return self._suppressed("quiet_hours", now, snap, note_status, note)
-            changes = qchanges + tags
+            changes = other + ([scan_summary] if scan_wake and scan_summary else []) + tags
             if note_changed:
                 changes.append("wake_note")
             return self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
                               note=note, note_status=note_status, nudge_detail=",".join(tags))
 
         changed, changes, _h = self.filter.diff(snap)
+        if dec is not None:
+            # Wake on any real change: wake_signals milestones plus non-resultwatch fields.
+            other = [c for c in changes if not str(c).startswith("resultwatch")]
+            if scan_wake:
+                other.append(scan_summary or "resultwatch change")
+            changes = other
+            changed = bool(changes)
         if note_changed:
             changes.append("wake_note")
             changed = True
