@@ -452,9 +452,11 @@ class TestHeadGuardNUC1NeverTakesAJob(unittest.TestCase):
                    "NUC 1": {"ssh": "NUC 1", "ram_gate_pct": 92, "max_jobs": None},
                    "spaced": {"ssh": "nuc 1", "ram_gate_pct": 92, "max_jobs": None},
                    "fqdn": {"ssh": "nuc1.lan", "ram_gate_pct": 92, "max_jobs": None},
+                   "byhost": {"ssh": "byhost", "hostname": "NUC1.lan", "ram_gate_pct": 92, "max_jobs": None},
+                   "byrole": {"ssh": "byrole", "role": "head coordinator", "ram_gate_pct": 92, "max_jobs": None},
                    "strflag": {"ssh": "strflag", "head": "true", "ram_gate_pct": 92, "max_jobs": None}}
         env, d, cfg, _ = self.make(devices)
-        for name in ("nuc1", "NUC1", "nuc-1", "head", "mainbox", "whole", "NUC 1", "spaced", "fqdn", "strflag"):
+        for name in ("nuc1", "NUC1", "nuc-1", "head", "mainbox", "whole", "NUC 1", "spaced", "fqdn", "byhost", "byrole", "strflag"):
             ok, why = d.can_take(cfg, name)
             self.assertFalse(ok, "%s is the head and must be refused" % name)
             self.assertIn("head", why.lower())
