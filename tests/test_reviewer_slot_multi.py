@@ -1003,7 +1003,7 @@ class OpusClaudeCliOnly(Base):
 
         def runner(argv, **kw):
             calls.append(list(argv))
-            return SimpleNamespace(returncode=1, stdout=b"", stderr=b"You've reached your 5-hour usage limit")
+            return SimpleNamespace(returncode=1, stdout=b"", stderr=b"process crashed before answering")
 
         body = review_runner.run(pf, sf, out, runner=runner, check_cli=False)
         self.assertEqual(body["status"], "error")
@@ -1011,6 +1011,24 @@ class OpusClaudeCliOnly(Base):
         self.assertEqual(v["verdict"], "error")
         self.assertIn("Claude CLI failed", v["text"])
         self.assertIn("never fall back to OpenKodo", v["text"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], CLAUDE)
+        self.assertFalse(any("openkodo" in a.lower() for a in calls[0]))
+
+    def test_claude_cli_usage_limit_queues_and_never_falls_back(self):
+        import review_runner
+        pf, sf, out = self._files(dict(NEW, reviewers=[dict(R1)], enabled=True))
+        calls = []
+
+        def runner(argv, **kw):
+            calls.append(list(argv))
+            return SimpleNamespace(returncode=1, stdout=b"",
+                                   stderr=b"You've reached your 5-hour usage limit")
+
+        body = review_runner.run(pf, sf, out, runner=runner, check_cli=False)
+        self.assertEqual(body["status"], "limit")
+        self.assertIn("reset_at", body)
+        self.assertEqual(body["verdicts"]["opus-5.6"]["verdict"], "limit")
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][0], CLAUDE)
         self.assertFalse(any("openkodo" in a.lower() for a in calls[0]))

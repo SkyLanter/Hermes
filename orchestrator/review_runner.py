@@ -224,8 +224,9 @@ def run(plan_file, settings_file, out_file, runner=subprocess.run, check_cli=Non
                     "REVIEW: PASS", "REVIEW: FIX") and not (w[-1] == "REVIEW: PASS" and "REVIEW: FIX" in w) else (
                     "limit" if LIMIT_RE.search(out + r.stderr.decode("utf-8", "replace")) else "error"))
                 if (rv["provider"] == "claude-cli" or reviewer_slot.CLAUDE_RE.match(str(rv["model"]))) and (
-                        r.returncode != 0 or verdict == "error"):
-                    verdict = "error"  # a Claude CLI failure is loud, never a limit fallback to OpenKodo
+                        verdict == "error"):
+                    verdict = "error"  # a Claude CLI real failure is loud, never a fallback to OpenKodo
+                    # A usage-limit answer stays verdict "limit" so the gate queues until reset.
                     err = r.stderr.decode("utf-8", "replace").strip()[:400]
                     out = (f"Claude CLI failed for {rv['name']} (exit {r.returncode}): {err or out.strip()[:400]}. "
                            "Opus reviews run only on the Claude CLI subscription and never fall back to OpenKodo.")

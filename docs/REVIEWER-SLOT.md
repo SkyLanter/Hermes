@@ -87,10 +87,11 @@ with `require_all` defaulting to true. No manual migration is needed.
   every other provider, including `custom:openkodo`, `opencode-go`, `commandcode` and
   `custom:vercel`. A config that puts one there fails to load with a clear message, and the
   reviewer never calls OpenKodo or the refusal-router. Old single-entry files get the same lock.
-- If `claude.exe` is missing or fails, `review_runner.run()` writes `status: error` with a clear
-  `why` (for example "Claude CLI not found at ...; it never falls back to OpenKodo"), the gate
-  records it as a blocker signal, and no other provider is called. A Claude CLI failure is an
-  error, never a usage-limit queue.
+- If `claude.exe` is missing or fails with a real error, `review_runner.run()` writes
+  `status: error` with a clear `why` (for example "Claude CLI not found at ...; it never falls
+  back to OpenKodo"), the gate records it as a blocker signal, and no other provider is called.
+  A Claude CLI usage-limit answer keeps verdict `limit`; the gate queues until the limit resets
+  (the shipped `when_limit_hit: queue-until-reset`) and still calls no other provider.
 - DeepSeek routes (for example `custom:openkodo` with `deepseek-v4.1-flash-1214`) are unchanged.
 
 ## Running Opus 5.6 from a worker that has no claude.exe
