@@ -99,3 +99,34 @@ machine and no network.
 - Small CLI for a manual check: `python orchestrator/handover_mode.py contract <job folder>`
   gates a result, `command "<cmd>"` judges a Done-when command, `review --writer A
   --reviewer B` prints the review signature line.
+
+## 6. Numbers ledger
+
+| Number | Value | Source |
+| --- | --- | --- |
+| Contract lines required in result.md | 5 (Goal, Constraints, Done when, Evidence, Known facts) plus Check run and Check result | `CONTRACT_LABELS`, `GATE_LABELS` |
+| Brief marker | `DONE WHEN CONTRACT:` | `CONTRACT_MARKER` |
+| Acknowledgement line | `Slaves will be on it.` | `ONE_ACK` |
+| Print-only programs refused | 10 (`echo`, `printf`, `cat`, `true`, `false`, `:`, `yes`, `pwd`, `ls`, `dir`) | `PRINT_ONLY` |
+| Accepted Check result prefixes | 2 (`FAIL before, PASS after`; `PASS before, kept PASS after`) | `CHECK_RESULT_OK_RE` |
+| Exit code of the CLI | 0 ok, 1 gate refused, 2 usage | `_cli` |
+| Repo checks in this suite | 38 | `tests/test_handover_mode.py` |
+
+## 7. Review response (PR #3 body review at f0c4d11)
+
+| Sev | Finding | Status |
+| --- | --- | --- |
+| P1 | The gate is text only: a result with the labels and the Check result line passes with no proof the command ran, and an unrelated destructive command was accepted | Open. Not fixed in this writing job. Fix list for the next code pass: (1) deny interactive or destructive programs and `git push`; (2) require the result's Done when command to equal the brief's; (3) record a proof line (command output hash or exit proof) the gate can check |
+| P1 | `check_command` accepts `rm` and `git push` | Open, same fix list |
+| P3 | `orchestrator.py` hard imports `handover_mode`; deploy both files together | Documented in section 5 deploy note |
+| P3 | Contract-labelled lines skipped in the generic failed-check scan | Documented in section 1 (a contract may say the test fails today) |
+
+## 8. Acceptance criteria
+
+- [x] Contract lines, marker, refusal rules and the gate are implemented as specced and covered by 38
+      repo checks.
+- [x] A brief without the marker keeps old behavior.
+- [x] One fixed acknowledgement line on new handoffs only.
+- [x] Deploy note names all three files.
+- [ ] P1 gate-strength and command-allowlist fixes (section 7) before any live rollout.
+- [x] Staged only; PR #3 open, draft, not merged; no live file changed; `SOUL.md` untouched.

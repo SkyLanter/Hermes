@@ -105,3 +105,36 @@ token (26,661 / 4 = 6,665; the full pre-patch index was 26,857 / 4 = 6,714 token
 3. Verify read only: skills_list count unchanged, skill_view on 5 random names works, the built
    prompt index shows 2 rows, one worker job runs normally.
 4. Repeat per host; add `check --catalog` to the skill sync step later.
+
+## 7. Numbers ledger
+
+| Number | Value | Source |
+| --- | --- | --- |
+| Visible skills kept in the index | 2 (`skill-router`, `skill-index-hygiene`) | `VISIBLE` in `scripts/lazy_skills.py` |
+| Hidden-key line added | `fallback_for_tools: [skill_view]` under `metadata.hermes` | `KEY_LINE` |
+| Manifest schema | `lazy-skills-manifest/2` | `MANIFEST_SCHEMA` |
+| Exit codes | 0 ok, 1 check or conflict failure, 2 usage or unsafe invocation | module docstring |
+| Live SKILL.md count on NUC2 (read only) | 317, 0 changed | section 3 QA JSON |
+| Temp-copy apply | 318 files, 316 changed, 2 visible, 144 added_metadata_block, 108 added_hermes_line, 64 added_hermes_block | section 3 |
+| Catalog size | 57,803 bytes | section 3 |
+| NUC3 index chars before/after | 26,857 -> 196 (99.3 percent saved, 26,661 chars, 6,665 tokens at 4 chars/token) | section 3 |
+| Repo tests | 22 | `tests/test_lazy_skills.py` |
+| Token assumption | 4 chars per token | section 3, stated assumption |
+
+## 8. Review response (PR #3 body review at f0c4d11)
+
+| Sev | Finding | Status |
+| --- | --- | --- |
+| P2 | `lazy_skills.py` manifest entry without `path` raises an uncaught KeyError (exit 1) instead of the documented exit 2 refusal, for apply and rollback | Open. Fix list: validate each entry has a non-empty `path` and return the usage refusal (exit 2) before any edit |
+| P3 | Catalog skips `skill-router` but not `skill-index-hygiene` | Open, minor; visible allowlist is 2 by design, catalog exclusion list is 1 |
+| P3 | `under_roots` uses `abspath` instead of `realpath`, so a symlink could resolve outside the roots | Open. Fix list: resolve both sides with `realpath` before the containment check |
+| P3 | Python not Rust | Answer in section 2 language note (no Rust runtime on hosts, pairs with Python host tooling, no third-party packages) |
+
+## 9. Acceptance criteria
+
+- [x] The tool implements apply, rollback, catalog and check with exit codes 0, 1 and 2 as specced.
+- [x] No existing SKILL.md is edited by the branch diff; the tool edits only when run.
+- [x] Measured savings recorded from the NUC3 and NUC2 runs (numbers ledger section 7).
+- [x] 22 repo tests pass; rollback restores every file byte exact.
+- [ ] P2 and the two P3 fixes above before any live rollout.
+- [x] Staged only, PR #3 draft and held, not merged, `SOUL.md` untouched.

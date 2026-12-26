@@ -142,3 +142,59 @@ job result.md. Covered checks:
 
 No live file, cron job, vault note, queue row, config or skill was modified. No machine was restarted. No
 branch other than `todo/omh-big-steals` was touched. PR #3 is not merged.
+
+## Numbers ledger
+
+| Number | Value | Source (`scripts/outcome_watch.py` unless noted) |
+| --- | --- | --- |
+| Terms bound to one approval | 6 (`metric`, `target`, `most`, `keep`, `folder`, `budget`) | `BOUND_KEYS` |
+| Fingerprint length | first 16 hex chars of sha256 over sorted compact JSON of the bound terms | `fingerprint()` |
+| Out-of-range looks to open a fix row | 2 consecutive | `run` loop; tested |
+| Fix rows per watch | 1 while `fix_ref` is set | tested |
+| Metric timeout | 600 s default (`timeout_s`) | `measure()` |
+| Exit codes | 0 ok (missing registry is a silent no-op), 1 registry unreadable, 2 usage | docstring, `main` |
+| Registry path | `C:\Users\skyla\Documents\HermesVault\06-SYSTEM\watched-outcomes.json` | `paths()` |
+| Queue path | `C:\Users\skyla\Documents\HermesVault\Hermes\BOSS-QUEUE.md` | `paths()` |
+| Daily note folder | `C:\Users\skyla\Documents\HermesVault\01-DAILY` | `paths()` |
+| Log path | `C:\hermes\home\cache\scratch\outcome-watch.log` | `paths()` |
+| Rollout cron schedule | every 30 min, `no_agent=True`, `deliver=local` | section Rollout |
+| Repo tests | 26 | `tests/test_outcome_watch.py` |
+| DST fallback | US Pacific, UTC-8 standard, UTC-7 from 2nd Sunday of March 02:00 to 1st Sunday of November 02:00 | `_Pacific._dst` |
+
+## Risks and rollback
+
+- Windows without the `tzdata` package: fixed in f0c4d11 with the `_Pacific` fallback. A P3 note
+  stands: the boundary test uses naive local times, so the one hour around the 02:00 switch can be
+  off by an hour.
+- `shlex.split` runs in POSIX mode on Windows, so a backslash path inside `metric` is mangled (review
+  P2). The skill tells goal authors to use forward slashes. Fix list: split with
+  `posix=(os.name != "nt")` or accept an argv list.
+- A concurrent second run has no lock (review P3). Only one 30 min local cron job is ever created, and
+  the registry is rewritten atomically (tmp then `os.replace`), so the loss window is one run.
+- `fix_ref` is never cleared after recovery by design: one fix row per watch. Logged on each later
+  in-range look; clearing it would be a separate decision for the orchestrator.
+- Queue rows are append only; a missing registry is a silent no-op; bad registry returns 1.
+- Rollback: set the entry `approved` false or delete it from the registry; remove the one cron job if
+  it was created. No code path starts a worker, prints to chat or touches `SOUL.md`.
+
+## Review response (PR #3 body review at f0c4d11)
+
+| Sev | Finding | Status |
+| --- | --- | --- |
+| P2 | POSIX `shlex.split` mangles Windows backslash paths in `metric` | Open; forward-slash rule in the skill, fix list above |
+| P3 | `fix_ref` never cleared after recovery | Documented, deliberate (one row per watch) |
+| P3 | Unescaped newlines in the queue row | Open, low: goal text with a newline would split the row; strip or reject newlines in `goal` |
+| P3 | No lock between runs | Open, low: single cron job; atomic rewrite; add a lock file if a second runner is ever added |
+| P3 | DST fallback boundary uses naive local time | Open, low; boundary note above |
+| - | `tzdata` missing on Windows | Fixed in f0c4d11; test suite runs 26 OK |
+
+## Acceptance criteria
+
+- [x] Approve-once fingerprint binds all 6 terms; editing any one breaks the yes until Boss says yes again.
+- [x] No model call, no chat output, no worker start; silent log line per entry per look.
+- [x] Two consecutive out-of-range looks open exactly one fix row and one daily line; a failing or
+      non-numeric check resets the streak.
+- [x] Queue append preserves existing rows byte for byte.
+- [x] 26 repo tests pass on Windows without `tzdata`.
+- [x] Staged only, no live change; PR #3 open, draft, held, not merged; `SOUL.md` untouched.
+- [ ] P2 Windows path split and the queue newline guard before any live rollout.
