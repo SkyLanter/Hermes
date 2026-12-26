@@ -87,12 +87,15 @@ class WFTests(unittest.TestCase):
         A(AR([pr(12)], st, o.review, now=200), [])
         A(AR([pr(12, sha=NEW)], st, o.review, now=200), [12])
         A(o.calls, [("review", 12, SHA), ("review", 12, NEW)])
-        # A review stuck in running is retried after the running timeout.
+        # A review stuck in running is retried after the running timeout, capped at max attempts.
         o2, st_r = Ops(), {}
+        T = w.REVIEW_RUNNING_TIMEOUT_S + 1
         A(AR([pr(20)], st_r, o2.review, now=100), [20])
         A(AR([pr(20)], st_r, o2.review, now=200), [])
-        A(AR([pr(20)], st_r, o2.review, now=100 + w.REVIEW_RUNNING_TIMEOUT_S + 1), [20])
-        A(len(o2.calls), 2)
+        A(AR([pr(20)], st_r, o2.review, now=100 + T), [20])
+        A(AR([pr(20)], st_r, o2.review, now=100 + 2 * T), [20])
+        A(AR([pr(20)], st_r, o2.review, now=999999), [])
+        A(len(o2.calls), 3)
         st2 = {}
         A(AR([pr(12)], st2, lambda n, s: 1 / 0, now=100), [])
         A(AR([pr(12)], st2, lambda n, s: None, now=200), [])
@@ -137,6 +140,12 @@ class WFTests(unittest.TestCase):
         A(AM([pr(12)], {"12": sig()}, st2, Ops(), GO, now=100 + w.MERGE_RETRY_COOLDOWN_S), [12])
         # A recorded merge for the same head is never repeated, even if the snapshot lags.
         A(AM([pr(12)], {"12": sig()}, st2, Ops(), GO, now=5000), [])
+        # Persistent merge failures stop after MERGE_MAX_ATTEMPTS.
+        st6, badm = {}, Ops(m=False)
+        for i in range(w.MERGE_MAX_ATTEMPTS):
+            A(AM([pr(12)], {"12": sig()}, st6, badm, GO, now=100 + i * (w.MERGE_RETRY_COOLDOWN_S + 1)), [])
+        A(st6["merges"]["12"]["attempts"], w.MERGE_MAX_ATTEMPTS)
+        A(AM([pr(12)], {"12": sig()}, st6, Ops(), GO, now=99999), [])
 
     def test_relaunch(self):
         o, st = Ops(), {}
@@ -161,6 +170,12 @@ class WFTests(unittest.TestCase):
         # A malformed reviewer field never escapes the tick.
         o4, st5 = Ops(), {}
         A(AB([plan(reviewer="broken")], st5, o4.relaunch, o4.get_plan, now=100), ["W-1"])
+        # Restricted hosts are never relaunched.
+        for p in (plan(host="NUC 1"), plan(device="scar"), plan(target="acer")):
+            o5 = Ops()
+            A(AB([p], {}, o5.relaunch, o5.get_plan, now=100), [])
+            A(o5.calls, [])
+        A(AB([None, "junk"], {}, o4.relaunch, o4.get_plan, now=100), [])
 
     def test_run_tick(self):
         o, st = Ops(), {}
@@ -209,6 +224,10 @@ class HyperTests(unittest.TestCase):
         A(DO(q3, [{"host": "NUC 1"}, {"host": "main-nuc"}, {"host": "scar"}, {"host": "Acer"},
                   {"host": "nuc3"}], lambda x: 5, lambda host, i: None), [("nuc3", "X")])
         A(q3, [])
+        # A room() that raises is skipped, and an item is never lost.
+        q4 = [{"id": "Y"}]
+        A(DO(q4, [{"host": "nuc2"}], lambda x: 1 / 0, lambda host, i: None), [])
+        A(q4, [{"id": "Y"}])
         q2 = [{"id": "A"}, {"id": "B"}]
         A(DO(q2, [{"host": "nuc2"}], lambda x: 0, lambda host, i: None), [])
         A(len(q2), 2)
@@ -272,3 +291,23 @@ class HyperTests(unittest.TestCase):
                lambda host, i: None, [{"name": "fast", "latency_ms": 10}], {}, lambda n: "ok",
                prs=[pr(20)], plans=[plan()], sigs={"20": sig()}, wf_ops=o, checks_for=GO)
         self.assertEqual(r["workflow"], {"reviewed": [20], "merged": [20], "relaunched": ["W-1"]})
+
+    def test_tick_survives_bad_state_and_workflow_error(self):
+        msgs = []
+        r = HT({"jobs": 1}, {"sig": {"jobs": h._sig(1)}, "workflow": {
+                   "reviews": {"20": {"sha": SHA, "status": "running", "at": None, "attempts": "x"}}}},
+               10, [], [], lambda x: 1 / 0, lambda host, i: None,
+               [{"name": "fast", "latency_ms": 10}], {}, lambda n: "ok",
+               prs=[None, pr(20)], plans=[None], sigs={"20": sig()}, wf_ops=Ops(),
+               checks_for=None, workflow=lambda: 1 / 0, report=msgs.append)
+        self.assertEqual(r["workflow"], {"error": "ZeroDivisionError"})
+        self.assertEqual(r["workflow_error"], "ZeroDivisionError")
+        self.assertEqual(msgs, ["WORKFLOW ERROR ZeroDivisionError"])
+        self.assertEqual(r["routed"], ("fast", "ok"))
+        # Malformed PR/plan entries and null timestamps do not raise with the default workflow.
+        r2 = HT({"jobs": 1}, {"sig": {"jobs": h._sig(1)}, "workflow": {
+                    "reviews": {"20": {"sha": SHA, "status": "running", "at": None, "attempts": "x"}}}},
+                10, [], [{"host": "nuc2"}], lambda x: 0, lambda host, i: None,
+                [], {}, None, prs=[None, pr(20)], plans=[None, plan(host="nuc2")], sigs={"20": sig()},
+                wf_ops=Ops())
+        self.assertNotIn("workflow_error", {k: r2[k] for k in ("workflow_error",) if r2[k]})

@@ -20,11 +20,7 @@ PRIORITY_MERGE_SET = wf.PRIORITY_MERGE_SET
 WAKE_DEDUPE_S = 86400
 ROUTE_429_COOLDOWN_S = 60
 VOLATILE_KEYS = frozenset({"ts", "time", "updated", "checked_at", "at"})
-RESTRICTED_HOSTS = frozenset({"nuc1", "mainnuc", "main", "scar", "acer"})
-
-
-def _host_key(host):
-    return "".join(ch for ch in str(host or "").lower() if ch.isalnum())
+RESTRICTED_HOSTS = wf.RESTRICTED_HOSTS
 
 
 def _norm(obj):
@@ -85,10 +81,15 @@ def dispatch_open(queue, workers, room, start):
     """
     started = []
     for worker in workers:
+        if not isinstance(worker, dict):
+            continue
         host = worker.get("host") or worker.get("name")
-        if _host_key(host) in RESTRICTED_HOSTS:
+        if wf.is_restricted_host(host):
             continue  # NUC 1, the Scar and the Acer never get dispatched work
-        left = int(room(worker))
+        try:
+            left = int(room(worker))
+        except Exception:
+            continue
         while left > 0 and queue:
             item = queue[0]
             try:
@@ -152,16 +153,23 @@ def hyper_tick(snap, wake_st, now, queue, workers, room, start, provs, route_st,
         except Exception as exc:
             route_error = type(exc).__name__
             report("ROUTE ERROR " + route_error)
-    result = workflow() if callable(workflow) else workflow
-    if result is None and prs is not None and wf_ops is not None:
-        state = wf_state if wf_state is not None else wake_st.setdefault("workflow", {})
-        result = wf.run_tick(prs, plans or [], sigs or {}, state, wf_ops, checks_for, now)
+    workflow_error = None
+    try:
+        result = workflow() if callable(workflow) else workflow
+        if result is None and prs is not None and wf_ops is not None:
+            state = wf_state if wf_state is not None else wake_st.setdefault("workflow", {})
+            result = wf.run_tick(prs, plans or [], sigs or {}, state, wf_ops, checks_for, now)
+    except Exception as exc:
+        workflow_error = type(exc).__name__
+        result = {"error": workflow_error}
+        report("WORKFLOW ERROR " + workflow_error)
     return {
         "wake": wake,
         "started": started,
         "provider_order": order,
         "routed": routed,
         "route_error": route_error,
+        "workflow_error": workflow_error,
         "workflow": result,
         "priority_merge_set": PRIORITY_MERGE_SET,
     }

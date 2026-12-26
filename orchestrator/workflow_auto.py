@@ -10,6 +10,7 @@ Every action is guarded and no helper raises out of a tick. State is plain JSON-
 import re
 import time
 
+# Boss's priority merge set (#6, #12, #13, #15, #17, #18, #20). PR 20 is included on Boss's list.
 PRIORITY_MERGE_SET = (6, 12, 13, 15, 17, 18, 20)
 PRIORITY_PRS = frozenset(PRIORITY_MERGE_SET)
 RELAUNCH_LIMIT = 2
@@ -18,6 +19,30 @@ MERGE_RETRY_COOLDOWN_S = 900
 REVIEW_RUNNING_TIMEOUT_S = 1800
 REVIEW_RETRY_COOLDOWN_S = 300
 REVIEW_MAX_ATTEMPTS = 3
+MERGE_MAX_ATTEMPTS = 3
+RESTRICTED_HOSTS = frozenset({"nuc1", "mainnuc", "main", "scar", "acer"})
+
+
+def host_key(host):
+    return "".join(ch for ch in str(host or "").lower() if ch.isalnum())
+
+
+def is_restricted_host(host):
+    return host_key(host) in RESTRICTED_HOSTS
+
+
+def _num(value, default=0.0):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 PLACEHOLDERS = ("<", "tbd", "todo", "n/a", "yyyy-mm-dd")
 STICKY = re.compile(
@@ -85,25 +110,28 @@ def auto_review(prs, st, go, now=None):
     reviews = st.setdefault("reviews", {})
     queued = []
     for pr in prs:
+        if not isinstance(pr, dict):
+            continue
         number = pr.get("number")
         sha = pr.get("headRefOid") or ""
         rec = reviews.get(str(number)) or {}
+        if not isinstance(rec, dict):
+            rec = {}
         if number not in PRIORITY_PRS:
             continue
         if pr.get("state") != "OPEN" or pr.get("isDraft") or not sha:
             continue
         same = rec.get("sha") == sha
-        attempts = int(rec.get("attempts", 0)) if same else 0
+        attempts = _int(rec.get("attempts"), 0) if same else 0
         if same:
             if rec.get("status") in ("done", "pass", "fix"):
                 continue
-            if rec.get("status") == "running" and now - float(rec.get("at", now)) < REVIEW_RUNNING_TIMEOUT_S:
+            if attempts >= REVIEW_MAX_ATTEMPTS:
                 continue
-            if rec.get("status") == "error":
-                if attempts >= REVIEW_MAX_ATTEMPTS:
-                    continue
-                if now - float(rec.get("at", now)) < REVIEW_RETRY_COOLDOWN_S:
-                    continue
+            if rec.get("status") == "running" and now - _num(rec.get("at"), now) < REVIEW_RUNNING_TIMEOUT_S:
+                continue
+            if rec.get("status") == "error" and now - _num(rec.get("at"), now) < REVIEW_RETRY_COOLDOWN_S:
+                continue
         attempts += 1
         try:
             go(number, sha)
@@ -132,9 +160,11 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
         return "no boss ok"
     if checks is None or not checks or any(c.get("conclusion") != "SUCCESS" for c in checks):
         return "checks red"
-    if (rec.get("sha") == pr.get("headRefOid") and rec.get("status") == "error"
-            and now - float(rec.get("at", 0)) < MERGE_RETRY_COOLDOWN_S):
-        return "merge cooldown"
+    if rec.get("sha") == pr.get("headRefOid") and rec.get("status") == "error":
+        if _int(rec.get("attempts"), 0) >= MERGE_MAX_ATTEMPTS:
+            return "merge limit"
+        if now - _num(rec.get("at"), 0) < MERGE_RETRY_COOLDOWN_S:
+            return "merge cooldown"
     return None
 
 
@@ -144,9 +174,13 @@ def auto_merge(prs, sigs, st, gh, checks_for=None, now=None):
     merges = st.setdefault("merges", {})
     merged = []
     for pr in prs:
+        if not isinstance(pr, dict):
+            continue
         number = pr.get("number")
         sha = pr.get("headRefOid") or ""
         rec = merges.setdefault(str(number), {})
+        if not isinstance(rec, dict):
+            rec = merges[str(number)] = {}
         checks = None
         if checks_for:
             try:
@@ -155,15 +189,17 @@ def auto_merge(prs, sigs, st, gh, checks_for=None, now=None):
                 checks = None  # a failed checks fetch blocks the merge, never raises
         if merge_block_reason(pr, rec, (sigs or {}).get(str(number)), checks, now):
             continue
+        attempts = _int(rec.get("attempts"), 0) + 1 if rec.get("sha") == sha else 1
+        rec.update(sha=sha, attempts=attempts)
         try:
             gh.merge(number, sha)
             after = gh.get_pr(number) or {}
             if after.get("state") != "MERGED" and not after.get("merged"):
                 raise RuntimeError("merge not confirmed")
-            rec.update(sha=sha, status="merged", at=now)
+            rec.update(status="merged", at=now)
             merged.append(number)
         except Exception:
-            rec.update(sha=sha, status="error", at=now)
+            rec.update(status="error", at=now)
     return merged
 
 
@@ -176,12 +212,14 @@ def relaunch_block_reason(plan, rec, now=None):
     reviewer = plan.get("reviewer")
     if (isinstance(reviewer, dict) and reviewer.get("status") == "exhausted") or "review" in str(plan.get("hold") or "").lower():
         return "review"
+    if any(is_restricted_host(plan.get(k)) for k in ("host", "device", "target", "worker", "machine")):
+        return "restricted host"
     note = str(plan.get("note") or plan.get("blocked_reason") or "")
     if STICKY.search(note) or not TRANSIENT.search(note):
         return "not transient"
-    if int(rec.get("count", 0)) >= RELAUNCH_LIMIT:
+    if _int(rec.get("count"), 0) >= RELAUNCH_LIMIT:
         return "limit"
-    if rec.get("at") and now - float(rec["at"]) < RELAUNCH_COOLDOWN_S:
+    if rec.get("at") and now - _num(rec["at"], 0) < RELAUNCH_COOLDOWN_S:
         return "cooldown"
     return None
 
@@ -192,6 +230,8 @@ def relaunch_blocked(plans, st, launch, get_plan, now=None):
     relaunches = st.setdefault("relaunches", {})
     launched = []
     for plan in plans:
+        if not isinstance(plan, dict):
+            continue
         work_id = plan.get("work_id") or plan.get("id")
         if not work_id:
             continue
@@ -203,7 +243,7 @@ def relaunch_blocked(plans, st, launch, get_plan, now=None):
         if reason:
             continue
         # Every attempt counts toward RELAUNCH_LIMIT, even one that fails or never starts.
-        rec.update(count=int(rec.get("count", 0)) + 1, at=now)
+        rec.update(count=_int(rec.get("count"), 0) + 1, at=now)
         try:
             launch(work_id, plan)
             if (get_plan(work_id) or {}).get("state") != "running":
