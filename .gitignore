@@ -1,0 +1,44 @@
+# Secrets and credentials
+.env
+.env.*
+auth.json
+hosts.yml
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+*credentials*
+*cookie*
+*Cookie*
+Cookies
+Login Data
+Token
+
+# Private vault notes
+Hermes/Life/
+01-DAILY/
+00-INBOX/
+20-AGENT-MAIL/
+
+# Runtime state and caches
+*.log
+*.log.*
+__pycache__/
+*.pyc
+.pytest_cache/
+node_modules/
+target/
+*.bak
+*.bak-*
+*.sync-conflict-*
+served-by.json
+limit-alerts.json
+route-notes.json
+rotate-state.txt
+usage.json
+usage-*.json
+pricing-cache.json
+slots-openkodo/
+*.tmp
+.DS_Store
+Thumbs.db
