@@ -100,7 +100,11 @@ with `require_all` defaulting to true. No manual migration is needed.
 
 The signed-in Claude Code CLI is only on the host with the Claude subscription (NUC 1). A
 worker (NUC 2 or NUC 3) runs the same Opus 5.6 reviewer by adding an optional `ssh_host` to the
-`claude-cli` entry, set to an SSH host or alias that worker can reach with key auth:
+`claude-cli` entry, set to an SSH host or alias that worker can reach with key auth. This is
+the reviewer step the orchestrator goal names (Opus 5.6 via Claude CLI on NUC 1): one read-only
+review command piped on stdin over SSH, not a dispatched job placed on NUC 1, and the workers
+still take no dispatched jobs there. Auth is SSH key only (`BatchMode=yes`, no password
+prompt); no key, password or other secret is stored in the repo or in reviewer.json:
 
 ```json
 {"name": "opus-5.6", "provider": "claude-cli", "model": "opus-5.6", "cli": "C:\\Users\\skyla\\.local\\bin\\claude.exe", "ssh_host": "nuc1"}

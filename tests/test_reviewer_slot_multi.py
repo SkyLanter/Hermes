@@ -597,6 +597,40 @@ class Shipped(Base):
         self.assertEqual((a, b), ("running", "running"))
         self.assertNotEqual(plan2["reviewer"]["status"], "pass")
 
+    def test_gate_error_with_why_records_blocker_and_limit_does_not(self):
+        self.cfgfile(dict(NEW, reviewers=[dict(D1), dict(R1)], enabled=True))
+        plan = self.gate_plan()
+
+        def start_err(root, plan, settings, out_path):
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps({"status": "error",
+                "why": "ValueError: Claude CLI not found at 'C:/x/claude.exe'",
+                "verdicts": {"deepseek-1214": {"verdict": "pass"}, "opus-5.6": {"verdict": "error"}}}),
+                encoding="utf-8")
+
+        a = reviewer_gate.gate(self.root, plan, start_err, lambda m: None, lambda *a: None, now=100.0)
+        b = reviewer_gate.gate(self.root, plan, start_err, lambda m: None, lambda *a: None, now=101.0)
+        self.assertEqual((a, b), ("running", "running"))
+        block = [s for s in plan.get("signals", []) if s["kind"] == "blocker"]
+        self.assertEqual(len(block), 1)
+        self.assertIn("review failed:", block[0]["text"])
+        self.assertIn("Claude CLI not found", block[0]["text"])
+        self.assertTrue(block[0]["id"].startswith("reverr:"))
+
+        plan2 = self.gate_plan()
+
+        def start_limit(root, plan, settings, out_path):
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps({"status": "limit", "reset_at": 9000.0,
+                "verdicts": {"deepseek-1214": {"verdict": "limit"}, "opus-5.6": {"verdict": "limit"}}}),
+                encoding="utf-8")
+
+        c = reviewer_gate.gate(self.root, plan2, start_limit, lambda m: None, lambda *a: None, now=100.0)
+        d = reviewer_gate.gate(self.root, plan2, start_limit, lambda m: None, lambda *a: None, now=101.0)
+        self.assertEqual((c, d), ("running", "running"))
+        self.assertEqual(plan2["reviewer"]["status"], "waiting-limit")
+        self.assertEqual([s for s in plan2.get("signals", []) if s["kind"] == "blocker"], [])
+
     def test_huge_diff_over_material_cap_still_reviewed(self):
         import review_runner
         brief = self.root / "brief.md"
