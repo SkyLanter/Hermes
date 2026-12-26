@@ -27,9 +27,11 @@ def inbox_backoff_seconds(tries):
 class TickCache:
     """Per-tick cache: each file is read and each directory scanned at most once per tick.
 
-    Reads are keyed by (mtime_ns, size), so a file changed or written during the tick is
-    re-read and a deleted file reads as the default. stats counts scans, reads and hits so
-    tests can prove the batching.
+    Reads are keyed by (mtime_ns, size): a file whose mtime or size changed (and any file
+    replaced by atomic_write, which changes mtime_ns) is re-read, and a deleted file reads as
+    the default. A same-size rewrite within one filesystem timestamp quantum could still be
+    served from the cache; a tick is short, and known writes call forget() to evict. stats
+    counts scans, reads and hits so tests can prove the batching.
     """
 
     def __init__(self):
@@ -49,6 +51,15 @@ class TickCache:
             return (st.st_mtime_ns, st.st_size)
         except OSError:
             return None
+
+    def forget(self, path):
+        """Drop every cached entry for one path (call after a known write)."""
+        slot = str(Path(path))
+        removed = False
+        for table in (self._json, self._text, self._settings, self._entries):
+            if table.pop(slot, None) is not None:
+                removed = True
+        return removed
 
     def read_json(self, path, default=None):
         path = Path(path)

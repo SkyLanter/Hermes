@@ -455,13 +455,15 @@ def read_json(p: Path, default=None, cache=None):
         return default
 
 
-def save_plan(root: Path, plan: dict, old=None):
+def save_plan(root: Path, plan: dict, old=None, cache=None):
     path = root / "orchestrator" / "plans" / f"{plan['work_id']}.json"
     if old is None:
-        old = read_json(path, {}) or {}
+        old = read_json(path, {}, cache=cache) or {}
     seen = max(int(old.get("occurrence") or 0), int(plan.get("occurrence") or 0))
     plan["occurrence"] = seen + 1 if old.get("state") != plan.get("state") else seen
     atomic_write(path, json.dumps(plan, indent=2))
+    if cache is not None:
+        cache.forget(path)  # known write: never serve the pre-save copy from this tick's cache
 
 
 def add_event(root: Path, wid: str, state: str, note: str = ""):

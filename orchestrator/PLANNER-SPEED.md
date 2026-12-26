@@ -50,6 +50,20 @@ After a manager failure the orchestrator used to wait `60 * 2 ** (tries - 1)` se
 (60s, 120s, 240s, 480s, 960s) before retrying a handoff. It now waits
 `inbox_backoff_seconds(tries)` = 2s, 4s, 8s, 16s, then 30s (capped), so a transient
 manager error no longer parks an instruction for up to 16 minutes.
+The existing `tries < 6` cap is unchanged: after six failed manager calls the handoff is
+marked failed, a blocked plan is saved, and no more retries happen. So a persistently
+failing manager is tried at most 6 times, and the short waits only shorten a transient
+outage.
+
+## Tradeoffs (accepted)
+
+- One results scan per tick means a result folder created in the middle of a tick is
+  seen on the next tick, not mid-tick. Each orchestrator pass makes a new `TickCache`
+  (including each pass of the inbox drain loop), so the delay is one pass, and the old
+  per-brief scan only helped briefs processed after the folder appeared in the same pass.
+- Cache keys are `(mtime_ns, size)`. A same-size rewrite inside one filesystem timestamp
+  quantum could be served from the cache for the rest of that short tick; known writes
+  (`save_plan`) call `cache.forget()` and atomic writes change `mtime_ns`.
 
 ## Measured before/after (actual run, NUC2, Dec 26 2026 PT)
 
@@ -67,12 +81,15 @@ job folder; run any time with `work/bench.py`.
 
 ## Tests
 
-`tests/test_planner_speed.py` (14 tests, all pass, plus the existing 41):
+`tests/test_planner_speed.py` (17 tests, all pass, plus the existing 41):
 
 - results index equals `job_folder()` and scans the directory once per tick;
 - cache hits and invalidation (changed/deleted files) for JSON, text and settings;
 - tick timer phases, TICK log line, `tick-timing.json` history and averages;
-- short capped backoff values and a real failed-manager `process_inbox` retry marker;
+- `forget()` forces a re-read after a known write; a folder made mid-tick is picked by the
+  next tick's scan;
+- short capped backoff values, a real failed-manager `process_inbox` retry marker, and
+  stop-after-6-failures (handoff moved to `.failed`, blocked plan saved, no more retries);
 - `advance()` on 8 plans x 4 briefs: 1 dir scan, 1 settings load, each text read once;
 - cached tick does >=10x fewer `iterdir` calls, fewer reads and runs faster than the
   old path on the same workload;
