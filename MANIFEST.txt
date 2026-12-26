@@ -6,10 +6,15 @@ a221ead76eba7f6e0383d364141498790e513e69833100d0d89427b3ebb21ff8      368  .gith
 6c4f539dd456627c9813ff07de00fbac1291ad2523281a0c96fe44133592875d    10094  .github/scripts/review_signature_gate.js  | origin/main 88c105c
 1072ad1e22e7e2afd31db20f387d8653a72f0fc54398615d5660b03e621e0dc1      854  .github/workflows/review-signature.yml  | origin/main 88c105c
 a9eb36569efd4b5455cf5640cfb56078a3ad21a67069c924d0fc1cafafe90147      500  .gitignore  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (written)
-8b0f7dc7c1310c03a42c96d7e22b0dd754ccb5009c69d23adc20565b425ae3c8     3001  README.md  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (updated: scripts/admin)
+4469262a1a901080456562c8ee5def69e4d90821618ca6f06fadd25ec0049063     3109  README.md  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (updated: scripts/admin, review-signature)
 3844749f8c1c4b45ff7a1f30f339aa7e3e92897fa4af7caeddd0542e131bb06d     3943  docs/PR-FLOW.md  | origin/main dffcd6c (NUC2 job 20261226-014239-o-b52384cae200-p2s2)
+2b5934e62813341e182d432e37a3acf377d2b32354dbd925e806b4312f890388     4475  docs/REVIEWER-SLOT.md  | PR #2 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s2)
 5fa4eb8c7f842502a42050d71990e92ec0bb884032a559bf306280301186ff27     6764  orchestrator/handoff.py  | repo-master (sibling import, not present on this host)
 9425b7a81541e3f112c7ce48bb1a96ffade37864454a4686a33fae42f8b063b1    86609  orchestrator/orchestrator.py  | repo-master (sibling import, not present on this host)
+25c5031089cab01422e692097b53bd6424a075cd7f437de5bf9af33439ba8761    10960  orchestrator/review_runner.py  | PR #2 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s2)
+4c5f12398308d873fc04980172b9844b98b30a4e13fbe65f7e0a0c5947f4611d      547  orchestrator/reviewer.json  | PR #2 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s2)
+9d15a008cbebc95fb31110b8bc94f48d8447b07f8449d4799769cffc7197755c     7077  orchestrator/reviewer_gate.py  | PR #2 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s2)
+130f41cd5f3d4fc961784a031b4dc222a5d92e2ef7a8dad8893fc6cbe0f02a4f    26109  orchestrator/reviewer_slot.py  | PR #2 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s2)
 054f10060d43b462dcd3c9efb93942a221b0581dc30636843c6870de33ec20bd    17423  orchestrator/reviewer_slot_live.py  | NUC2:C:\AI\shared\omh7-review\reviewer_slot_live.py
 0d00b987469f3aa24f619202a509634f59af3fcab5a768a4e92d8033fdcd34fd     4299  playbooks/AUTO-SYNC.md  | NUC2:01-RULES/AUTO-SYNC.md
 df3eda9251e475861fd4132fc047ac2b6e59e804d2259c39db39496a47b26478    31200  playbooks/HUGE-TODO-PLAYBOOK.md  | NUC2:01-RULES/HUGE-TODO-PLAYBOOK.md
@@ -30,7 +35,7 @@ c6fb6fe5ccb3868bc49229c9a5884ea3fd253cbeb532c1aa8b29b3dc1f061190     5075  plugi
 97db26fcc199cf7892108a8c0a0c3807dca97087c549e105862523953ee06ae8     4494  plugins/cost-footer/test_footer_plan.py  | NUC2:C:\hermes\home\plugins\cost-footer
 396625391f0a87cd18da6308db57afa9157b62c3619ba9b03c0adc62d098a016     3349  plugins/cost-footer/test_footer_tokens.py  | NUC2:C:\hermes\home\plugins\cost-footer
 eefed65f9e990e324bf23739841d9613cce6b3bce201df8cbc7c12de5d863d72     1962  plugins/hermes-wake/CHECKLIST-WATCHER.md  | NUC2:C:/hermes/home/plugins/hermes-wake
-88f49bd9d6f682d6c67c46fb50d93d16fedadea5bb7da0c81999fa7a54614d25     4832  plugins/hermes-wake/README.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+eb99a21422cab069f87b94249ecd4a42df640ed7ccc974bc04f79cdb897471a3     5549  plugins/hermes-wake/README.md  | NUC2:C:/hermes/home/plugins/hermes-wake
 fc65fa453a55011d8323bf36ba359efaa73b7a07db31b7d24f3da4337d62140a     2852  plugins/hermes-wake/ROLLOUT-INSTALL.md  | NUC2:C:/hermes/home/plugins/hermes-wake
 18dc54348c57d4e82f1d08c882af2a0c8708d3cbd08b2717221daf8ea14426fa     6257  plugins/hermes-wake/__init__.py  | NUC2:C:/hermes/home/plugins/hermes-wake
 dc279fa0dab57fd9d83baf9705d64a901acae4fe48abbf3347f2e045b9078995     5512  plugins/hermes-wake/collector/CHECKLIST.md  | NUC2:C:/hermes/home/plugins/hermes-wake
@@ -72,19 +77,27 @@ da6c402055bb463a8b1022df2fbb662dd043cd5d37750eb1c12e669352367f78     1362  plugi
 f1548aba1830531ccaddc27b20ad7b5f05cb0a56c2e3e37596e8cac4948c1792    18680  plugins/hermes-wake/tests/test_wake_engine.py  | NUC2:C:/hermes/home/plugins/hermes-wake
 113a95dc0e359466742e2a60f8c925449e8a3b614f7c9d1440c3ee50feb21e54     7970  plugins/hermes-wake/tests/test_wake_integration.py  | NUC2:C:/hermes/home/plugins/hermes-wake
 1670c3c17b06023e3bbcdca0105e79f6a9aaac7a82969917d86042705b345856    24062  plugins/hermes-wake/tests/test_wake_note.py  | NUC2:C:/hermes/home/plugins/hermes-wake
-7699685e71d627cbf8c4cfa368fb27bd57baaab43e2f2cf3c884fa908ce44518    37190  plugins/hermes-wake/wake_engine.py  | NUC2:C:/hermes/home/plugins/hermes-wake
+575789a6723f2536534ec038c08bf60cf717d3a902f9fc01ab828ba216428ff1    22020  plugins/hermes-wake/tests/test_wake_signals.py  | PR #1 squash (NUC2 job 20261226-014635-o-27f32d4a80ef-p1s1)
+d56a308bffed87bc587b3c0c4db627d88ae46e3b02da3af8d56dfcec23b71344    42031  plugins/hermes-wake/wake_engine.py  | NUC2:C:/hermes/home/plugins/hermes-wake
 c8f464a39d3db57cf7b2a14567dca39f2ba87eddb10fee5568e91144e95c88e8    42928  plugins/hermes-wake/wake_note.py  | NUC2:C:/hermes/home/plugins/hermes-wake
+0ef9c2fa66b00f69103bdbc38676c1cdeb3188f74cf5d59bf2dadc05be4663a8    15000  plugins/hermes-wake/wake_signals.py  | PR #1 squash (NUC2 job 20261226-014635-o-27f32d4a80ef-p1s1)
 7d7acf9d9d675a1b5a9dddf43b51aa29985f4d7e783550d4c99975359574d7cb     8326  plugins/refusal-router/README.md  | NUC2:C:\hermes\home\plugins\refusal-router
 00ad1ae898d759fa77a11e925edb19fa4d5e7ffcc709fac6709edf5e23f2aa3e   104939  plugins/refusal-router/__init__.py  | NUC2:C:\hermes\home\plugins\refusal-router
 43c88368b6c9bc5a4a5290da93aa45e2bc7fcf6fb5cea98d7e69f7deea467a8c      856  plugins/refusal-router/plugin.yaml  | NUC2:C:\hermes\home\plugins\refusal-router
 166a1ece6c3aede0bc7de5cf974440c5d3d77fbf636ad39ee80225fdafce72b2    12026  plugins/refusal-router/router.yaml  | NUC2:C:\hermes\home\plugins\refusal-router
 e4b9a6be4424e89188b1ca421f46c4e01b52db69250a31421eac4f806e00cafb     7148  plugins/refusal-router/test_openkodo.py  | NUC2:C:\hermes\home\plugins\refusal-router
 f902016e7417ca457420b9059f66ec8ce65e19f992f6518b60d652728424c5ac    76636  plugins/refusal-router/test_router.py  | NUC2:C:\hermes\home\plugins\refusal-router
+41977fda00fd99f4ddd9d8aaaeb58d26322a772fdf994aa7ee09e58a3f9a6ca9     6415  review-signature/README.md  | PR #4 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s4)
+833a4e551c90f8f69615a9fb46107f35707286bfda621696cffbb44d83da1d52     1401  review-signature/integration-notes.md  | PR #4 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s4)
+c5049fd502aa737be231c586deedd8deed134ad282fadc144e21b524096586bb    22253  review-signature/review_sig.py  | PR #4 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s4)
+cb92b0d040e1c6532ce0c120d2d432f90439715c3d2f79b007427a86e14fd37a    20355  review-signature/spec.md  | PR #4 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s4)
+7295e5832ad281640c3c65f0b26ee34cbcb820b379ad26e2516e2977f5113d2e    20934  review-signature/test_review_sig.py  | PR #4 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s4)
 a6d80e84846642e9c3eca54fbbbff15708ea0b960eaa73e81d41db73d77464fb     7143  rules/rules.md  | NUC3:Hermes/Memory/rules.md (Dec 26, reminder rule added)
 5675cacc31d4fdddadf731475858688323176543850760365a700bc5901b55ea      446  scripts/admin/admin-setup-hermes.ps1  | NUC3 live C:/AI/admin-setup-hermes.ps1 (Dec 25 admin fix)
 563c06f2e154b40fcdc1729fa984066bd1b34fbf7bcd59d97f7575724712150e      322  scripts/admin/startup-vbs/AI-device-router-worker.vbs  | NUC3 live Startup folder (Dec 25 elevated launcher)
 80e0a43a398d09151250f1be2089dde339dd76d3621ec98d169ee18c75f8b552      344  scripts/admin/startup-vbs/Hermes_web_autostart.vbs  | NUC3 live Startup folder (Dec 25 elevated launcher)
 1cce1b6c6bd08f3f1e7a34e8a19ad6fa1c87837ba09c64956c2dcda1b3d21ef8      349  scripts/admin/startup-vbs/Syncthing.vbs  | NUC3 live Startup folder (Dec 25 elevated launcher)
+3b1c2a2b85a7523e3292438c269739f3eb0d8ef8cce842bfcd6b64bfc4560319    44507  tests/test_reviewer_slot_multi.py  | PR #2 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s2)
 bc96e523f7f56227aebbac3ff9e7d45bcc2d28f4640eb74f57d1ecef2d0e9cff     9912  vault/JOBS.md  | NUC2:Hermes/JOBS.md
 
-Total files: 86
+Total files: 99
