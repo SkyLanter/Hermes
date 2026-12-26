@@ -20,6 +20,11 @@ PRIORITY_MERGE_SET = wf.PRIORITY_MERGE_SET
 WAKE_DEDUPE_S = 86400
 ROUTE_429_COOLDOWN_S = 60
 VOLATILE_KEYS = frozenset({"ts", "time", "updated", "checked_at", "at"})
+RESTRICTED_HOSTS = frozenset({"nuc1", "mainnuc", "main", "scar", "acer"})
+
+
+def _host_key(host):
+    return "".join(ch for ch in str(host or "").lower() if ch.isalnum())
 
 
 def _norm(obj):
@@ -81,6 +86,8 @@ def dispatch_open(queue, workers, room, start):
     started = []
     for worker in workers:
         host = worker.get("host") or worker.get("name")
+        if _host_key(host) in RESTRICTED_HOSTS:
+            continue  # NUC 1, the Scar and the Acer never get dispatched work
         left = int(room(worker))
         while left > 0 and queue:
             item = queue[0]

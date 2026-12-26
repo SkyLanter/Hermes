@@ -16,6 +16,8 @@ RELAUNCH_LIMIT = 2
 RELAUNCH_COOLDOWN_S = 300
 MERGE_RETRY_COOLDOWN_S = 900
 REVIEW_RUNNING_TIMEOUT_S = 1800
+REVIEW_RETRY_COOLDOWN_S = 300
+REVIEW_MAX_ATTEMPTS = 3
 
 PLACEHOLDERS = ("<", "tbd", "todo", "n/a", "yyyy-mm-dd")
 STICKY = re.compile(
@@ -90,17 +92,25 @@ def auto_review(prs, st, go, now=None):
             continue
         if pr.get("state") != "OPEN" or pr.get("isDraft") or not sha:
             continue
-        if rec.get("sha") == sha:
+        same = rec.get("sha") == sha
+        attempts = int(rec.get("attempts", 0)) if same else 0
+        if same:
             if rec.get("status") in ("done", "pass", "fix"):
                 continue
             if rec.get("status") == "running" and now - float(rec.get("at", now)) < REVIEW_RUNNING_TIMEOUT_S:
                 continue
+            if rec.get("status") == "error":
+                if attempts >= REVIEW_MAX_ATTEMPTS:
+                    continue
+                if now - float(rec.get("at", now)) < REVIEW_RETRY_COOLDOWN_S:
+                    continue
+        attempts += 1
         try:
             go(number, sha)
-            reviews[str(number)] = {"sha": sha, "status": "running", "at": now}
+            reviews[str(number)] = {"sha": sha, "status": "running", "at": now, "attempts": attempts}
             queued.append(number)
         except Exception:
-            reviews[str(number)] = {"sha": sha, "status": "error", "at": now}
+            reviews[str(number)] = {"sha": sha, "status": "error", "at": now, "attempts": attempts}
     return queued
 
 

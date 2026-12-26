@@ -94,8 +94,14 @@ class WFTests(unittest.TestCase):
         A(AR([pr(20)], st_r, o2.review, now=100 + w.REVIEW_RUNNING_TIMEOUT_S + 1), [20])
         A(len(o2.calls), 2)
         st2 = {}
-        A(AR([pr(12)], st2, lambda n, s: 1 / 0), [])
-        A(AR([pr(12)], st2, lambda n, s: None), [12])
+        A(AR([pr(12)], st2, lambda n, s: 1 / 0, now=100), [])
+        A(AR([pr(12)], st2, lambda n, s: None, now=200), [])
+        A(AR([pr(12)], st2, lambda n, s: None, now=100 + w.REVIEW_RETRY_COOLDOWN_S + 1), [12])
+        st4 = {}
+        for now in (100, 100 + w.REVIEW_RETRY_COOLDOWN_S + 1, 100 + 2 * (w.REVIEW_RETRY_COOLDOWN_S + 1)):
+            A(AR([pr(12)], st4, lambda n, s: 1 / 0, now=now), [])
+        A(AR([pr(12)], st4, lambda n, s: None, now=9999), [])
+        A(st4["reviews"]["12"]["attempts"], w.REVIEW_MAX_ATTEMPTS)
 
     def test_merge(self):
         o, st = Ops(), {}
@@ -198,6 +204,11 @@ class HyperTests(unittest.TestCase):
              lambda x: 1 if x["host"] == "nuc2" else 2, lambda host, i: None),
           [("nuc2", "A"), ("nuc3", "B"), ("nuc3", "C")])
         A(q, [])
+        # Restricted hosts never get work, even when listed as workers with room.
+        q3 = [{"id": "X"}]
+        A(DO(q3, [{"host": "NUC 1"}, {"host": "main-nuc"}, {"host": "scar"}, {"host": "Acer"},
+                  {"host": "nuc3"}], lambda x: 5, lambda host, i: None), [("nuc3", "X")])
+        A(q3, [])
         q2 = [{"id": "A"}, {"id": "B"}]
         A(DO(q2, [{"host": "nuc2"}], lambda x: 0, lambda host, i: None), [])
         A(len(q2), 2)
