@@ -83,5 +83,5 @@ d791637a86ae374e6370a7966364de1c2f06c9cbc43cfad2f3473ac1b7fdab43    11819  desig
 02091ef7dcff7a6c89c55f39d35e9848c6d4063367a6656e2d970601f080b4eb    15326  scripts/lazy_skills.py  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
 6d71583ce73980330dd60052379ed96e26ad89cd750aba0b4c8b5c7ccaea37c4      598  skills/skill-router/SKILL.md  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
 64d51330dba0c04b49a5c6385070ba013ebd86a8482c761fd1790588f7757c73    22259  tests/test_lazy_skills.py  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
-836f147ad3428d2089cd58a6386ad9b0dbcf5aeae9ce74a44162b6f627cda898     6896  design/lazy-loaded-skills.md  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
+bff978efbe647f849bce24ef9b5c61b05287e4b9c531a2276a53c14d94a177e6     6926  design/lazy-loaded-skills.md  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
 Total files: 85

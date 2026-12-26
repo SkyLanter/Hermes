@@ -56,7 +56,8 @@ and a per-OS artifact step for no gain in a text-rewrite tool. No third-party pa
 
 From `work/qa/live_tree_qa.json` in the job folder, live tree C:/hermes/home/skills:
 
-- 317 SKILL.md files live, 0 changed by the job (aggregate sha256 656ee25b... before and after).
+- 317 SKILL.md files live, 0 changed by the job (live tree aggregate sha256 equal before and
+  after in qa/live_tree_qa.json).
 - Temp copy with skill-router added: 318 files. apply changed 316, visible 2, skipped 0,
   actions: 144 added_metadata_block, 108 added_hermes_line, 64 added_hermes_block.
 - catalog: 57,803 byte catalog written with full descriptions.
