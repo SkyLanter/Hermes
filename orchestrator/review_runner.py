@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Detached review process: review_runner.py <plan.json> <settings.json> <out.json>.
 
-Writes only the verdict file. Command lines other than `hermes chat` are UNVERIFIED (spec section 5).
+Writes the verdict file and, beside it, the shared prompt as <out>.prompt.md. start() also writes
+<out>.settings and <out>.plan snapshots so the detached process can read them. Command lines other
+than `hermes chat` are UNVERIFIED (spec section 5).
 """
 import json, os, re, subprocess, sys, time
 from pathlib import Path

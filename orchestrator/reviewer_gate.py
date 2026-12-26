@@ -66,6 +66,10 @@ def _signal(plan, kind, text, ident):
 def gate(root: Path, plan: dict, start, log, make_fix, now=None) -> str:
     """Called once all pieces passed. Returns 'done', 'running' or 'blocked'.
 
+    Precondition: call only when every brief in plan['briefs'] has passed, including the fix briefs
+    added by make_fix. While reviewer status is 'fix' and those fix pieces are still running, do not
+    call gate; calling early would start the next review round on the old results. advance() enforces
+    this by calling gate only inside its all-passed branch.
     start(root, plan, settings, out_path) launches a detached review; make_fix(plan, notes, round) appends fix briefs.
     """
     now = time.time() if now is None else now
@@ -90,7 +94,7 @@ def gate(root: Path, plan: dict, start, log, make_fix, now=None) -> str:
             return "done"
         bad = [why for why in (reviewer_slot.unsupported(rv) for rv in reviewer_slot.reviewers_of(cfg)) if why]
         if bad:
-            _signal(plan, "blocker", "reviewer cannot run: " + bad[0], "revunsup")
+            _signal(plan, "blocker", "reviewer cannot run: " + bad[0], "revunsup:" + bad[0])
             return "running"
         if r["status"] == "waiting-limit":
             same = (reviewer_slot.reviewers_of(cfg) == reviewer_slot.reviewers_of(r["settings"])

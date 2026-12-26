@@ -302,6 +302,7 @@ class Shipped(Base):
                 self.assertEqual(plan["reviewer"]["status"], "fix")
         self.assertEqual(outs, ["running", "running", "running", "done"])
         self.assertEqual(plan["reviewer"]["status"], "pass")
+        self.assertEqual(len(order), 2 + 2)  # fix tick started no extra review
         self.assertEqual(order, ["deepseek-1214", "opus-5.6", "deepseek-1214", "opus-5.6"])
         self.assertEqual(logs, [("fix", 1)])
         self.assertEqual(len(prompts), 4)
@@ -362,6 +363,37 @@ class Shipped(Base):
                                  runner=lambda *a, **k: SimpleNamespace(returncode=0, stdout=b"", stderr=b""))
         self.assertEqual(body["status"], "error")
         self.assertIn("reviewer cannot run", body["why"])
+
+    def test_require_all_false_one_pass_one_error_still_approves(self):
+        import review_runner
+        self.cfgfile(dict(NEW, reviewers=[dict(D1), dict(R1)], require_all=False, loop_on_no=False, enabled=True))
+        plan = self.gate_plan()
+        outs = []
+        def start(root, plan, settings, out_path):
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            pf, sf = self.root / "plan.json", self.root / "settings.json"
+            pf.write_text(json.dumps(plan), encoding="utf-8")
+            sf.write_text(json.dumps(settings), encoding="utf-8")
+            def runner(argv, **kw):
+                if "custom:openkodo" in argv:
+                    return SimpleNamespace(returncode=0, stdout=b"good\nREVIEW: PASS", stderr=b"")
+                return SimpleNamespace(returncode=1, stdout=b"", stderr=b"crashed")
+            body = review_runner.run(pf, sf, out_path, runner=runner)
+            self.assertEqual(body["status"], "ok")
+            self.assertIs(body["approved"], True)
+            self.assertEqual(body["verdicts"]["opus-5.6"]["verdict"], "error")
+        for _ in range(2):
+            outs.append(reviewer_gate.gate(self.root, plan, start, lambda m: None, lambda *a: None))
+        self.assertEqual(outs, ["running", "done"])
+        self.assertEqual(plan["reviewer"]["status"], "pass")
+
+    def test_unsupported_signal_id_names_reason(self):
+        self.cfgfile(dict(NEW, reviewers=[{"name": "x", "provider": "weird", "model": "m", "cli": "c"}], enabled=True))
+        plan = self.gate_plan()
+        out = reviewer_gate.gate(self.root, plan, lambda *a: None, lambda m: None, lambda *a: None)
+        self.assertEqual(out, "running")
+        ids = [s["id"] for s in plan.get("signals", []) if s["kind"] == "blocker"]
+        self.assertTrue(any(i.startswith("revunsup:") for i in ids), ids)
 
 
 class DiffBig(Base):
