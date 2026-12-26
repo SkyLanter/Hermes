@@ -587,13 +587,26 @@ class D:
     def is_head(self, name, dev=None):
         """True for the head NUC 1 device (or any device marked head): coordinates only, never takes a job."""
         dev = dev or {}
-        names = {str(name or "").strip().lower(), str(dev.get("ssh") or "").strip().lower(),
-                 str(dev.get("hostname") or "").strip().lower()}
-        if names & HEAD_DEVICES:
+
+        def alias(n):
+            n = str(n or "").strip().lower()
+            if not n:
+                return False
+            if n in HEAD_DEVICES:
+                return True
+            compact = re.sub(r"[\s_]+", "-", n)
+            if compact in HEAD_DEVICES:  # "nuc 1", "nuc_1" -> nuc-1
+                return True
+            # nuc1, nuc-1, nuc1.lan, nuc-1-pc; never nuc10 or nuc-10 (workers)
+            return bool(re.match(r"^nuc-?1($|[.-])", compact))
+
+        if any(alias(n) for n in (name, dev.get("ssh"), dev.get("hostname"))):
             return True
-        if dev.get("head") is True or str(dev.get("role") or "").strip().lower() == "head":
+        head_flag = dev.get("head")
+        if head_flag is True or str(head_flag).strip().lower() in ("true", "yes", "1", "head"):
             return True
-        return any(n.startswith("nuc1") or n.startswith("nuc-1") or n.startswith("nuc_1") for n in names)
+        role = str(dev.get("role") or "").strip().lower()
+        return role == "head" or role.startswith("head ")
 
     def can_take(self, c, name):
         dev = c["devices"].get(name)

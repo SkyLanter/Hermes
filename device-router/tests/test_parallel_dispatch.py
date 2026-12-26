@@ -448,9 +448,13 @@ class TestHeadGuardNUC1NeverTakesAJob(unittest.TestCase):
                    "mainbox": {"ssh": "mainbox", "role": "head", "ram_gate_pct": 92, "max_jobs": None},
                    "whole": {"ssh": "whole", "head": True, "ram_gate_pct": 92, "max_jobs": None},
                    "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None},
-                   "nuc3": {"ssh": "nuc3", "ram_gate_pct": 92, "max_jobs": None}}
+                   "nuc3": {"ssh": "nuc3", "ram_gate_pct": 92, "max_jobs": None},
+                   "NUC 1": {"ssh": "NUC 1", "ram_gate_pct": 92, "max_jobs": None},
+                   "spaced": {"ssh": "nuc 1", "ram_gate_pct": 92, "max_jobs": None},
+                   "fqdn": {"ssh": "nuc1.lan", "ram_gate_pct": 92, "max_jobs": None},
+                   "strflag": {"ssh": "strflag", "head": "true", "ram_gate_pct": 92, "max_jobs": None}}
         env, d, cfg, _ = self.make(devices)
-        for name in ("nuc1", "NUC1", "nuc-1", "head", "mainbox", "whole"):
+        for name in ("nuc1", "NUC1", "nuc-1", "head", "mainbox", "whole", "NUC 1", "spaced", "fqdn", "strflag"):
             ok, why = d.can_take(cfg, name)
             self.assertFalse(ok, "%s is the head and must be refused" % name)
             self.assertIn("head", why.lower())
@@ -517,7 +521,7 @@ class TestHeadGuardNUC1NeverTakesAJob(unittest.TestCase):
         self.assertEqual(env.pushes, [])
 
     def test_52_worker_named_nuc2_or_nuc3_is_not_mistaken_for_head(self):
-        for name in ("nuc2", "nuc3", "nuc20"):
+        for name in ("nuc2", "nuc3", "nuc20", "nuc10", "nuc-10"):
             devices = {name: {"ssh": name, "ram_gate_pct": 92, "max_jobs": None}}
             env, d, cfg, _ = self.make(devices)
             self.assertTrue(d.can_take(cfg, name)[0], "%s is a worker, not the head" % name)

@@ -43,6 +43,6 @@ fresh RAM reading after every launch, 92% ceiling, 14 jobs per worker cap.
     python -B -m unittest discover -s orchestrator/tests -p "test_*.py" -v
     python device-router/tests/test_parallel_dispatch.py
 
-The orchestrator suite has 19 tests; the dispatcher parallel suite has 44
-inherited tests plus 8 head-guard tests for NUC 1 rejection and worker
-acceptance (52 total), stdlib only.
+The orchestrator suite has 19 tests; the dispatcher suite has 24 parallel
+tests plus 8 head-guard tests for NUC 1 rejection and worker acceptance
+(32 total), stdlib only.
