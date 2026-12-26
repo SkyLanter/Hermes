@@ -1,0 +1,856 @@
+"""hermes-wake engine (host-agnostic, standard library only).
+
+Phase 2 integration of the staged wake plugin pieces:
+- core wake loop (5 minute timer + instant nudges),
+- smart filter (speaks only on real state change; volatile keys ignored),
+- quiet hours 22:00-07:00 with finished-report and due-item exemptions,
+- double-wake guard (one wake per window, duplicate event ids dropped forever,
+  a distinct new nudge still fires inside the same window),
+- wake note adapter (uses the strict hermes-wake/1 note module),
+- snapshot adapter (full watcher field set; collector binary or builtin fallback),
+- prompt builder and the ONLY delivery path: sink(prompt, meta) with meta["hidden"] True.
+
+The engine is host-agnostic: no machine paths, hostnames or user names live here.
+Paths and hosts come from the caller's config. The engine has NO chat API and never
+posts a visible line: only the hidden wake sink is called, and only with hidden meta.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from collections import OrderedDict
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+PLUGIN_ID = "hermes-wake"
+WAKE_PREFIX = "[WAKE "
+SILENT = "[SILENT]"
+PACIFIC = timezone(timedelta(hours=-8))
+PT_LABEL = "PT"
+
+# Keys that tick for noise reasons and must never count as a real change.
+VOLATILE_KEYS = frozenset({
+    "fetched_at", "checked_at", "updated_at", "now", "at", "timestamp", "ts",
+    "polled_at", "age_s", "collected_at_pt", "collected_at_unix", "last_wake",
+    "read_at_pt", "today_pt", "heartbeat_at", "status_at", "age_source",
+})
+
+# Watcher fields the snapshot must carry (checked by tests and CHECKLIST.md).
+WATCHER_FIELDS = (
+    "prs", "to", "devices", "router", "router_freshness", "cron", "job_board",
+    "goals", "manager_results", "fleet_refresh", "wake_note", "latest_results",
+    "limits", "nudges", "sources",
+)
+
+DEFAULTS = {
+    "interval_seconds": 300,
+    "nudge_poll_seconds": 2.0,
+    "quiet_start_hour": 22,
+    "quiet_end_hour": 7,
+    "note_tz_offset": -8,
+    "max_note_chars": 6000,
+    "max_results_chars": 3000,
+    "session_key": "",
+    "wake_note": "",
+    "results": "",
+    "inbox_dir": "",
+    "watcher_state": "",
+    "to_hermes": "",
+    "goals": "",
+    "device_status": "",
+    "router_heartbeat": "",
+    "cron_jobs": "",
+    "jobs_md": "",
+    "fleet_md": "",
+    "results_dir": "",
+    "limits_claude": "",
+    "limits_opencode": "",
+    "collector_bin": "",
+    "collector_config": "",
+    "collector_timeout_s": 15,
+}
+
+
+# --------------------------------------------------------------------------- #
+# time and small helpers
+# --------------------------------------------------------------------------- #
+
+def _tz(offset_hours=-8):
+    return timezone(timedelta(hours=float(offset_hours)))
+
+
+def pt_now(ts):
+    return datetime.fromtimestamp(ts, PACIFIC)
+
+
+def fmt_pt(ts):
+    return pt_now(ts).strftime("%Y-%m-%d %H:%M:%S " + PT_LABEL)
+
+
+def in_quiet_hours(when, start_hour=22, end_hour=7):
+    """True inside the night quiet window [start_hour, 24) U [0, end_hour)."""
+    if isinstance(when, (int, float)):
+        hour = pt_now(when).hour
+    elif isinstance(when, datetime):
+        hour = when.hour
+    else:
+        hour = int(str(when).split(":")[0])
+    start = int(start_hour) % 24
+    end = int(end_hour) % 24
+    if start == end:
+        return False
+    if start < end:
+        return start <= hour < end
+    return hour >= start or hour < end
+
+
+def _read_text(path, limit=None):
+    if not path:
+        return ""
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return text[-limit:] if limit and len(text) > limit else text
+
+
+def _read_json(path):
+    if not path:
+        return {}
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _size(path):
+    if not path:
+        return -1
+    try:
+        return Path(path).stat().st_size
+    except OSError:
+        return -1
+
+
+def _sha(text, n=16):
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:n]
+
+
+def normalize(obj):
+    """Drop volatile keys recursively so noise never trips the smart filter."""
+    if isinstance(obj, dict):
+        out = {}
+        for key in sorted(obj):
+            if str(key) in VOLATILE_KEYS:
+                continue
+            out[key] = normalize(obj[key])
+        return out
+    if isinstance(obj, list):
+        return [normalize(x) for x in obj]
+    return obj
+
+
+def stable_hash(snapshot):
+    return hashlib.sha256(
+        json.dumps(normalize(snapshot), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _short(value, n=90):
+    text = json.dumps(value, sort_keys=True) if not isinstance(value, str) else value
+    return text if len(text) <= n else text[: n - 1] + "~"
+
+
+def diff_snapshots(old, new, prefix=""):
+    """List of 'path: old -> new' strings for real changes only."""
+    old_n = normalize(old) if isinstance(old, dict) else {}
+    new_n = normalize(new) if isinstance(new, dict) else {}
+    out = []
+
+    def walk(a, b, path):
+        if isinstance(a, dict) and isinstance(b, dict):
+            for key in sorted(set(a) | set(b)):
+                sub = f"{path}.{key}" if path else str(key)
+                if key not in a:
+                    out.append(f"{sub}: (absent) -> {_short(b[key])}")
+                elif key not in b:
+                    out.append(f"{sub}: {_short(a[key])} -> (absent)")
+                else:
+                    walk(a[key], b[key], sub)
+            return
+        if a != b:
+            out.append(f"{path}: {_short(a)} -> {_short(b)}")
+
+    walk(old_n, new_n, prefix)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# smart filter
+# --------------------------------------------------------------------------- #
+
+class SmartFilter:
+    """Keeps a normalized baseline and reports only real changes."""
+
+    def __init__(self, baseline=None):
+        self.baseline = normalize(baseline) if isinstance(baseline, dict) else None
+        self.baseline_hash = stable_hash(self.baseline) if self.baseline is not None else ""
+
+    def set_baseline(self, snapshot):
+        self.baseline = normalize(snapshot)
+        self.baseline_hash = stable_hash(self.baseline)
+        return self.baseline_hash
+
+    def diff(self, snapshot):
+        """Return (changed, changes, hash). First look (no baseline) is not a change."""
+        norm = normalize(snapshot)
+        h = stable_hash(norm)
+        if self.baseline is None:
+            self.set_baseline(norm)
+            return False, [], h
+        changes = diff_snapshots(self.baseline, norm)
+        return bool(changes), changes, h
+
+    def commit(self, snapshot=None):
+        if snapshot is not None:
+            self.set_baseline(snapshot)
+        return self.baseline_hash
+
+    def export_state(self):
+        return {"baseline": self.baseline, "baseline_hash": self.baseline_hash}
+
+    def import_state(self, state):
+        if isinstance(state, dict) and isinstance(state.get("baseline"), dict):
+            self.baseline = state["baseline"]
+            self.baseline_hash = state.get("baseline_hash") or stable_hash(self.baseline)
+
+
+# --------------------------------------------------------------------------- #
+# double-wake guard
+# --------------------------------------------------------------------------- #
+
+class WakeGuard:
+    """One wake per window; duplicate event ids dropped; distinct nudges still fire."""
+
+    MAX_SEEN = 512
+
+    def __init__(self, window_seconds=300, clock=time.time):
+        self.window_seconds = float(window_seconds)
+        self.clock = clock
+        self.last_wake_at = None
+        self.seen_events = OrderedDict()
+
+    def nudge_check(self, event_id):
+        """(allowed, reason). Same event id is dropped forever; a new id is allowed."""
+        if not event_id:
+            return False, "empty_event"
+        if event_id in self.seen_events:
+            return False, "duplicate_event"
+        self.seen_events[event_id] = True
+        while len(self.seen_events) > self.MAX_SEEN:
+            self.seen_events.popitem(last=False)
+        return True, "new_event"
+
+    def timer_block(self, now):
+        if self.last_wake_at is not None and (now - self.last_wake_at) < self.window_seconds:
+            return "already_woke_this_window"
+        return None
+
+    def record_wake(self, now):
+        self.last_wake_at = float(now)
+
+    def export_state(self):
+        return {"last_wake_at": self.last_wake_at, "seen_events": list(self.seen_events.keys())}
+
+    def import_state(self, state):
+        if not isinstance(state, dict):
+            return
+        self.last_wake_at = state.get("last_wake_at")
+        for event_id in state.get("seen_events") or []:
+            self.seen_events[event_id] = True
+        while len(self.seen_events) > self.MAX_SEEN:
+            self.seen_events.popitem(last=False)
+
+
+# --------------------------------------------------------------------------- #
+# snapshot provider (builtin fallback; collector binary overrides it)
+# --------------------------------------------------------------------------- #
+
+def _devices(cfg):
+    data = _read_json(cfg.get("device_status"))
+    out = {}
+    raw = data.get("devices") if isinstance(data, dict) else None
+    for name, desc in sorted((raw or {}).items()):
+        text = str(desc).lower()
+        out[str(name)] = "off" if ("offline" in text or text.startswith("off")) else "on"
+    return out
+
+
+def _results_head(path):
+    for line in _read_text(path).splitlines():
+        if line.startswith("## "):
+            return line.strip()[:120]
+    return ""
+
+
+def _cron_list(path):
+    data = _read_json(path)
+    items = data.get("jobs") if isinstance(data, dict) else data
+    out = []
+    for job in items if isinstance(items, list) else []:
+        if not isinstance(job, dict):
+            continue
+        out.append({
+            "id": job.get("id", ""), "name": job.get("name", ""),
+            "schedule": job.get("schedule", ""), "enabled": bool(job.get("enabled", True)),
+            "paused": bool(job.get("paused", False)), "deliver": job.get("deliver", ""),
+            "last_status": job.get("last_status", ""),
+        })
+    return sorted(out, key=lambda x: str(x["id"]))
+
+
+def _job_board(path):
+    text = _read_text(path)
+    rows = [ln for ln in text.splitlines() if ln.strip().startswith("|")]
+    data_rows = [ln for ln in rows if not set(ln.replace("|", "").strip()) <= set("-: ")]
+    flags = []
+    for ln in data_rows:
+        low = ln.lower()
+        for token, flag in (("stale", "stale"), ("overdue", "overdue"),
+                            ("check", "check_due"), ("blocked", "blocked_without_next_step")):
+            if token in low:
+                flags.append(f"{flag}")
+    return {
+        "bytes": len(text.encode("utf-8")), "rows": max(0, len(data_rows) - 1),
+        "sha256": _sha(text, 64), "flags": sorted(set(flags)),
+    }
+
+
+def _items(text):
+    return [ln.strip() for ln in text.splitlines() if ln.strip().startswith(("#", "-", "*"))]
+
+
+def _mgr_results(path):
+    entries = []
+    for line in _read_text(path).splitlines():
+        if line.startswith("## "):
+            entries.append({"title": line[3:].strip()})
+    return entries[-10:]
+
+
+def _fleet(path):
+    text = _read_text(path)
+    updated = ""
+    for line in text.splitlines():
+        if line.lower().startswith("- updated") or line.lower().startswith("updated"):
+            updated = line.split(":", 1)[-1].strip()
+            break
+    return {"updated": updated, "lines": len(text.splitlines()), "sha256": _sha(text, 64)}
+
+
+def _latest_results(results_dir, limit=5):
+    out = []
+    base = Path(results_dir) if results_dir else None
+    if not base or not base.exists():
+        return out
+    dirs = sorted((p for p in base.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True)[:limit]
+    for d in dirs:
+        rf = d / "result.md"
+        if not rf.exists():
+            continue
+        verdict = ""
+        for line in _read_text(str(rf), 4000).splitlines():
+            if line.strip().lower().startswith("verdict:"):
+                verdict = line.strip()[:120]
+                break
+        out.append({"job": d.name, "verdict": verdict})
+    return out
+
+
+def _claude_limit(path):
+    text = _read_text(path)
+    for line in text.splitlines():
+        if "5h" in line.lower() or "5 hour" in line.lower():
+            return {"text": line.strip()[:120]}
+    return {"text": text.strip()[:120]} if text.strip() else {"text": ""}
+
+
+def builtin_snapshot(cfg):
+    """Fallback snapshot with the full watcher field set. Never raises on missing files."""
+    watch = _read_json(cfg.get("watcher_state"))
+    prs = watch.get("prs") or watch.get("open_prs") or []
+    prs_norm = []
+    for pr in prs if isinstance(prs, list) else []:
+        if isinstance(pr, dict):
+            prs_norm.append(f"#{pr.get('number')}{'d' if pr.get('isDraft') or pr.get('draft') else ''}")
+        else:
+            prs_norm.append(str(pr))
+    status = _read_json(cfg.get("device_status"))
+    router = {
+        "queued": status.get("queued", 0) if isinstance(status, dict) else 0,
+        "waiting_long": status.get("waiting_long", 0) if isinstance(status, dict) else 0,
+        "router_running": bool(status.get("running", False)) if isinstance(status, dict) else False,
+    }
+    hb = _read_json(cfg.get("router_heartbeat"))
+    router_freshness = {"heartbeat_at": hb.get("at", "") if isinstance(hb, dict) else ""}
+    out = {
+        "schema": "hermes-wake-snapshot/1",
+        "prs": {"count": len(prs_norm), "items": sorted(prs_norm)},
+        "to": {"bytes": _size(cfg.get("to_hermes")), "sha256": _sha(_read_text(cfg.get("to_hermes")), 64)},
+        "devices": {"count": len(_devices(cfg)), "devices": _devices(cfg)},
+        "router": router,
+        "router_freshness": router_freshness,
+        "cron": {"items": _cron_list(cfg.get("cron_jobs"))},
+        "job_board": _job_board(cfg.get("jobs_md")),
+        "goals": {"bytes": _size(cfg.get("goals")), "items": _items(_read_text(cfg.get("goals")))},
+        "manager_results": _mgr_results(cfg.get("results")),
+        "fleet_refresh": _fleet(cfg.get("fleet_md")),
+        "wake_note": {"present": bool(cfg.get("wake_note") and Path(cfg["wake_note"]).exists())},
+        "latest_results": _latest_results(cfg.get("results_dir")),
+        "limits": {"claude": _claude_limit(cfg.get("limits_claude")),
+                   "opencode": _claude_limit(cfg.get("limits_opencode"))},
+        "nudges": {"inbox_dir": cfg.get("inbox_dir", ""), "results_head": _results_head(cfg.get("results"))},
+        "sources": [],
+    }
+    return out
+
+
+def collector_snapshot(cfg, runner=None):
+    """Run the staged collector binary when configured. Returns None when unavailable."""
+    binary = cfg.get("collector_bin")
+    if not binary or not Path(binary).exists():
+        return None
+    import subprocess
+    args = [str(binary), "--out", "-"]
+    if cfg.get("collector_config"):
+        args += ["--config", str(cfg["collector_config"])]
+    run = runner or subprocess.run
+    try:
+        proc = run(args, capture_output=True, text=True, timeout=float(cfg.get("collector_timeout_s", 15)))
+    except Exception:
+        return None
+    if getattr(proc, "returncode", 1) != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+# --------------------------------------------------------------------------- #
+# wake note adapter (uses wake_note module; never crashes on missing/corrupt)
+# --------------------------------------------------------------------------- #
+
+class WakeNoteAdapter:
+    def __init__(self, module, path, tz_offset=-8):
+        self.module = module
+        self.path = path
+        self.tz = _tz(tz_offset)
+
+    def _now_dt(self, ts):
+        return datetime.fromtimestamp(ts, self.tz).replace(microsecond=0)
+
+    def read(self, ts):
+        """Return (note, status, raw_status, warnings). Never raises."""
+        if not self.path or self.module is None:
+            return None, "absent", "absent", []
+        try:
+            res = self.module.load_note(self.path, now=self._now_dt(ts), tz=self.tz, recover=True)
+            raw = getattr(res, "status", "ok")
+            status = {"ok": "ok", "rebuilt_missing": "missing", "rebuilt_corrupt": "corrupt"}.get(raw, raw)
+            return res.note, status, raw, list(getattr(res, "warnings", []) or [])
+        except Exception as exc:
+            return None, "error", "error", [f"note read failed: {exc}"]
+
+    def note_hash(self, note):
+        if note is None or self.module is None:
+            return ""
+        try:
+            return self.module.note_hash(note)
+        except Exception:
+            return ""
+
+    def record_wake(self, note, ts, reason, changes, next_step=""):
+        """Append the wake block to Last Session Notes and write atomically."""
+        if note is None or self.module is None or not self.path:
+            return False, "no_note"
+        try:
+            self.module.append_wake_note(
+                note, self._now_dt(ts), tz_label=PT_LABEL,
+                did=[f"wake {reason}"], open_items=list(changes)[:5], next_step=next_step,
+            )
+            res = self.module.save_note(self.path, note, now=self._now_dt(ts), tz=self.tz)
+            return bool(getattr(res, "ok", False)), getattr(res, "reason", "") or "ok"
+        except Exception as exc:
+            return False, f"write_failed: {exc}"
+
+
+# --------------------------------------------------------------------------- #
+# file nudge source (orchestrator handoff inbox + RESULTS-FOR-HERMES.md)
+# --------------------------------------------------------------------------- #
+
+class FileNudgeSource:
+    def __init__(self, inbox_dir="", results_path=""):
+        self.inbox_dir = inbox_dir
+        self.results_path = results_path
+        self.inbox_seen = set()
+        self.results_seen = set()
+        self.primed = False
+
+    def _inbox_names(self):
+        if not self.inbox_dir:
+            return []
+        try:
+            return sorted(p.name for p in Path(self.inbox_dir).iterdir() if p.is_file())
+        except OSError:
+            return []
+
+    def _headings(self):
+        return [ln[3:].strip() for ln in _read_text(self.results_path).splitlines() if ln.startswith("## ")]
+
+    def prime(self):
+        self.inbox_seen = set(self._inbox_names())
+        self.results_seen = set(self._headings())
+        self.primed = True
+
+    def poll(self):
+        """New files or new '## ' result headings become events; unchanged rescan is silent."""
+        if not self.primed:
+            self.prime()
+            return []
+        events = []
+        names = self._inbox_names()
+        for name in names:
+            if name not in self.inbox_seen:
+                events.append({"id": f"handoff:{name}", "detail": name, "kind": "handoff"})
+        self.inbox_seen = set(names)
+        for heading in self._headings():
+            if heading and heading not in self.results_seen:
+                events.append({"id": f"result:{heading[:80]}", "detail": heading[:120], "kind": "result"})
+        self.results_seen = set(self._headings())
+        return events
+
+
+# --------------------------------------------------------------------------- #
+# quiet hour exemptions
+# --------------------------------------------------------------------------- #
+
+def quiet_exemptions(note, snapshot, nudge_detail="", today=None):
+    """Return tags like ['quiet_exemption:finished_report', 'quiet_exemption:due_item']."""
+    tags = []
+    today = today or date.today()
+    snap = snapshot if isinstance(snapshot, dict) else {}
+    exempt = snap.get("quiet_exempt") or snap.get("exemptions") or {}
+    if isinstance(exempt, dict):
+        if exempt.get("finished_report"):
+            tags.append("quiet_exemption:finished_report")
+        if exempt.get("due_item"):
+            tags.append("quiet_exemption:due_item")
+    blob = str(nudge_detail or "").lower()
+    if "finished report" in blob and "quiet_exemption:finished_report" not in tags:
+        tags.append("quiet_exemption:finished_report")
+    if "due item" in blob and "quiet_exemption:due_item" not in tags:
+        tags.append("quiet_exemption:due_item")
+    if note is not None:
+        bg = getattr(note, "background", []) or []
+        if any("finished report" in str(getattr(b, "text", "")).lower() for b in bg):
+            if "quiet_exemption:finished_report" not in tags:
+                tags.append("quiet_exemption:finished_report")
+        for sn in getattr(note, "session_notes", []) or []:
+            text = " ".join(str(x) for x in getattr(sn, "body", []))
+            if "finished report" in text.lower():
+                if "quiet_exemption:finished_report" not in tags:
+                    tags.append("quiet_exemption:finished_report")
+        for todo in getattr(note, "todos", []) or []:
+            due = str(getattr(todo, "due", "none"))
+            status = str(getattr(todo, "status", "open"))
+            if status != "done" and due not in ("", "none"):
+                try:
+                    if date.fromisoformat(due) <= today:
+                        if "quiet_exemption:due_item" not in tags:
+                            tags.append("quiet_exemption:due_item")
+                except ValueError:
+                    pass
+    return tags
+
+
+# --------------------------------------------------------------------------- #
+# engine
+# --------------------------------------------------------------------------- #
+
+class WakeEngine:
+    """One wake cycle. sink(prompt, meta) is the ONLY output path, hidden meta only."""
+
+    def __init__(self, sink, cfg=None, clock=time.time, note_module=None,
+                 snapshot_provider=None, state_path=None, runner=None):
+        self.cfg = dict(DEFAULTS, **(cfg or {}))
+        self.sink = sink
+        self.clock = clock
+        self.note_module = note_module
+        self.snapshot_provider = snapshot_provider
+        self.runner = runner
+        self.state_path = Path(state_path) if state_path else None
+        self.interval = float(self.cfg["interval_seconds"])
+        self.tz = _tz(self.cfg.get("note_tz_offset", -8))
+        self.filter = SmartFilter()
+        self.guard = WakeGuard(window_seconds=self.interval, clock=clock)
+        self.nudges = FileNudgeSource(self.cfg.get("inbox_dir", ""), self.cfg.get("results", ""))
+        self.notes = WakeNoteAdapter(note_module, self.cfg.get("wake_note", ""),
+                                     self.cfg.get("note_tz_offset", -8))
+        self.pending = []
+        self.last_timer_check = None
+        self.last_note_hash = ""
+        self.baseline_done = False
+        self.sink_calls = 0
+        self.chat_calls = []  # stays empty: the engine has no chat path
+        self.history = []
+        self._load_state()
+
+    # ---- state ---- #
+    def _load_state(self):
+        if not self.state_path:
+            return
+        st = _read_json(str(self.state_path))
+        if not isinstance(st, dict) or not st:
+            return
+        self.filter.import_state(st.get("filter") or {})
+        self.guard.import_state(st.get("guard") or {})
+        self.last_note_hash = st.get("last_note_hash") or ""
+        self.baseline_done = bool(st.get("baseline_done"))
+        if isinstance(st.get("nudges"), dict):
+            self.nudges.inbox_seen = set(st["nudges"].get("inbox_seen") or [])
+            self.nudges.results_seen = set(st["nudges"].get("results_seen") or [])
+            self.nudges.primed = bool(st["nudges"].get("primed"))
+        if st.get("last_timer_check") is not None:
+            self.last_timer_check = st["last_timer_check"]
+
+    def _save_state(self):
+        if not self.state_path:
+            return
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "filter": self.filter.export_state(),
+                "guard": self.guard.export_state(),
+                "last_note_hash": self.last_note_hash,
+                "baseline_done": self.baseline_done,
+                "last_timer_check": self.last_timer_check,
+                "nudges": {
+                    "inbox_seen": sorted(self.nudges.inbox_seen),
+                    "results_seen": sorted(self.nudges.results_seen),
+                    "primed": self.nudges.primed,
+                },
+                "sink_calls": self.sink_calls,
+            }
+            self.state_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        except OSError:
+            pass
+
+    # ---- inputs ---- #
+    def nudge(self, event_id, detail=""):
+        """Queue a direct nudge (e.g. Boss message). Deduped by event id."""
+        if not event_id:
+            return False
+        for ev in self.pending:
+            if ev["id"] == event_id:
+                return False
+        self.pending.append({"id": str(event_id), "detail": str(detail or ""), "kind": "direct"})
+        return True
+
+    def _collect_snapshot(self):
+        cfg = self.cfg
+        if self.snapshot_provider is not None:
+            try:
+                snap = self.snapshot_provider(cfg)
+                if isinstance(snap, dict):
+                    return snap
+            except Exception:
+                pass
+        snap = collector_snapshot(cfg, runner=self.runner)
+        if isinstance(snap, dict):
+            return snap
+        try:
+            return builtin_snapshot(cfg)
+        except Exception as exc:
+            return {"schema": "hermes-wake-snapshot/1", "error": f"snapshot failed: {exc}",
+                    "sources": []}
+
+    def _ensure_fields(self, snap):
+        """Guarantee every watcher field key exists (missing sources are not fatal)."""
+        out = dict(snap or {})
+        for key in WATCHER_FIELDS:
+            out.setdefault(key, {"present": False} if key not in ("sources",) else [])
+        return out
+
+    # ---- baseline ---- #
+    def prime(self, now=None):
+        """First look: establish baselines without waking or posting anything."""
+        now = self.clock() if now is None else float(now)
+        self.nudges.prime()
+        note, status, raw, _warn = self.notes.read(now)
+        self.last_note_hash = self.notes.note_hash(note)
+        snap = self._ensure_fields(self._collect_snapshot())
+        self.filter.set_baseline(snap)
+        self.last_timer_check = now
+        self.baseline_done = True
+        self._save_state()
+        return {"fired": False, "reason": "prime", "suppressed": "baseline",
+                "note_status": status, "at": fmt_pt(now), "sink_calls": self.sink_calls}
+
+    # ---- poll ---- #
+    def poll(self, now=None):
+        """Poll nudges and the timer. Returns a result dict, or None when idle."""
+        now = self.clock() if now is None else float(now)
+        if not self.baseline_done:
+            return self.prime(now)
+
+        # 1) nudges (direct + file) fire at once, subject only to duplicate drop.
+        events = self.nudges.poll() + self.pending
+        self.pending = []
+        duplicate_result = None
+        for ev in events:
+            allowed, why = self.guard.nudge_check(ev["id"])
+            if not allowed:
+                duplicate_result = {"fired": False, "reason": f"nudge:{ev['id']}",
+                                    "suppressed": why, "changes": [], "at": fmt_pt(now),
+                                    "injected": False, "hidden": True,
+                                    "sink_calls": self.sink_calls}
+                self.history.append(dict(duplicate_result))
+                continue
+            return self._fire(f"nudge:{ev['id']}", now, is_timer=False,
+                              nudge_detail=ev.get("detail", ""), event_id=ev["id"])
+        if duplicate_result is not None:
+            self._save_state()
+            return duplicate_result
+
+        # 2) timer path every interval_seconds.
+        if self.last_timer_check is None:
+            self.last_timer_check = now
+        if (now - self.last_timer_check) < self.interval:
+            return None
+        self.last_timer_check = now
+
+        snap = self._ensure_fields(self._collect_snapshot())
+        note, note_status, _raw, _warn = self.notes.read(now)
+        note_hash = self.notes.note_hash(note)
+        note_changed = bool(self.last_note_hash) and note_hash != self.last_note_hash
+
+        # quiet hours: timer suppressed unless exempt (finished report / due item)
+        if in_quiet_hours(now, self.cfg["quiet_start_hour"], self.cfg["quiet_end_hour"]):
+            tags = quiet_exemptions(note, snap, today=pt_now(now).date())
+            if not tags:
+                return self._suppressed("quiet_hours", now, snap, note_status)
+            changes = self.filter.diff(snap)[1] + tags
+            if note_changed:
+                changes.append("wake_note")
+            return self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
+                              note=note, note_status=note_status, nudge_detail=",".join(tags))
+
+        changed, changes, _h = self.filter.diff(snap)
+        if note_changed:
+            changes.append("wake_note")
+            changed = True
+        if not changed:
+            return self._suppressed("no_change", now, snap, note_status)
+
+        return self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
+                          note=note, note_status=note_status)
+
+    def _suppressed(self, why, now, snap, note_status):
+        self.filter.commit(snap)
+        res = {"fired": False, "reason": "timer", "suppressed": why, "changes": [],
+               "at": fmt_pt(now), "note_status": note_status, "injected": False,
+               "hidden": True, "sink_calls": self.sink_calls}
+        self.history.append(dict(res))
+        self._save_state()
+        return res
+
+    # ---- one wake ---- #
+    def _fire(self, reason, now, is_timer, snapshot=None, changes=None,
+              note=None, note_status="", nudge_detail="", event_id=""):
+        block = self.guard.timer_block(now) if is_timer else None
+        if block:
+            return {"fired": False, "reason": reason, "suppressed": block, "changes": [],
+                    "at": fmt_pt(now), "injected": False, "hidden": True,
+                    "sink_calls": self.sink_calls}
+        if snapshot is None:
+            snapshot = self._ensure_fields(self._collect_snapshot())
+        if note is None:
+            note, note_status, _raw, _warn = self.notes.read(now)
+        if changes is None:
+            _ch, snap_changes, _h = self.filter.diff(snapshot)
+            changes = list(snap_changes)
+            if is_timer and not changes:
+                changes = [f"nudge:{nudge_detail or event_id or 'direct'}"]
+            elif not is_timer:
+                changes = [f"nudge:{nudge_detail or event_id or 'direct'}"] + changes
+            note_hash = self.notes.note_hash(note)
+            if bool(self.last_note_hash) and note_hash != self.last_note_hash:
+                changes.append("wake_note")
+
+        changes = list(changes) or [f"nudge:{event_id or 'direct'}"]
+        results = _read_text(self.cfg.get("results"), int(self.cfg["max_results_chars"]))
+        prompt = self._build_prompt(reason, now, note, note_status, snapshot, changes, results)
+        meta = {"hidden": True, "reason": reason, "changes": list(changes),
+                "at": datetime.fromtimestamp(now, self.tz).isoformat(timespec="seconds")}
+        ok = False
+        if meta.get("hidden") is True:
+            try:
+                ok = bool(self.sink(prompt, meta))
+                self.sink_calls += 1
+            except Exception:
+                ok = False
+        # write the wake note back (safe, schema-valid append)
+        note_write, write_reason = self.notes.record_wake(note, now, reason, changes)
+        # refresh baselines so our own write is not seen as a change next tick
+        self.filter.commit(snapshot)
+        self.guard.record_wake(now)
+        self.last_note_hash = self.notes.note_hash(note)
+        res = {"fired": True, "reason": reason, "suppressed": None, "changes": changes,
+               "at": fmt_pt(now), "note_status": note_status, "injected": ok,
+               "hidden": True, "note_written": note_write, "sink_calls": self.sink_calls}
+        self.history.append(dict(res))
+        self._save_state()
+        return res
+
+    # ---- prompt ---- #
+    def _note_text(self, note, note_status):
+        if note is None:
+            return f"(no wake note available: status={note_status or 'missing'})"
+        try:
+            body = self.note_module.render_sections(note)
+        except Exception:
+            body = str(note)
+        limit = int(self.cfg["max_note_chars"])
+        return body[-limit:] if len(body) > limit else body
+
+    def _build_prompt(self, reason, now, note, note_status, snapshot, changes, results):
+        change_text = "\n".join("- " + str(c) for c in changes) if changes else "NO CHANGE since the last wake."
+        note_text = self._note_text(note, note_status)
+        snap_text = json.dumps(snapshot, sort_keys=True)[:6000]
+        return (
+            f"{WAKE_PREFIX}hidden {reason} {fmt_pt(now)}]\n"
+            "You are waking inside your main chat session. This wake is hidden: no user or system "
+            "line was posted and nobody is waiting on you.\n\n"
+            f"1) YOUR WAKE NOTE ({self.cfg.get('wake_note') or 'not configured'}):\n{note_text}\n\n"
+            "2) WATCHER SNAPSHOT (15-min watcher fields plus wake fields):\n"
+            f"{snap_text}\n\n"
+            "3) WHAT CHANGED:\n"
+            f"{change_text}\n\n"
+            f"4) LATEST JOB RESULTS ({self.cfg.get('results') or 'not configured'}):\n{results or '(none)'}\n\n"
+            "Do now: scan the above (read files only if you need more), then keep the Priority Todos, "
+            "Task Details, Background Info and Last Session Notes sections of the wake note up to date "
+            "(keep Boss's priorities and all task details).\n"
+            "Then speak in your own words to the user ONLY if something changed or a todo is due. "
+            f"If nothing is worth telling, reply exactly {SILENT} and nothing else.\n"
+        )
+
+
+__all__ = [
+    "DEFAULTS", "WATCHER_FIELDS", "VOLATILE_KEYS", "PLUGIN_ID", "WAKE_PREFIX", "SILENT",
+    "SmartFilter", "WakeGuard", "WakeNoteAdapter", "FileNudgeSource", "WakeEngine",
+    "in_quiet_hours", "quiet_exemptions", "normalize", "stable_hash", "diff_snapshots",
+    "builtin_snapshot", "collector_snapshot",
+]

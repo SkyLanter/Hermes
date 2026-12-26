@@ -1,0 +1,19 @@
+{
+  "hermes_home": "hermes_home",
+  "vault": "vault",
+  "device_status": "router/device-router-status.json",
+  "router_heartbeat": "router/heartbeat.json",
+  "orchestrator_results": "orchestrator-home/RESULTS-FOR-HERMES.md",
+  "orchestrator_inbox": "orchestrator-home/inbox",
+  "results_dir": "shared_jobs",
+  "pr_json_file": "prs.json",
+  "pr_repos": ["acme/app"],
+  "latest_results_max": 5,
+  "router_fresh_secs": 600,
+  "router_aging_secs": 1800,
+  "fleet_fresh_secs": 3600,
+  "fleet_aging_secs": 21600,
+  "limits_fresh_secs": 600,
+  "limits_aging_secs": 3600,
+  "allow_network": false
+}

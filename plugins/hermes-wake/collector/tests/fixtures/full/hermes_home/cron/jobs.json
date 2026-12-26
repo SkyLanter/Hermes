@@ -1,0 +1,4 @@
+{"jobs": [
+  {"id": "bbb8c5b9cc47", "name": "proactive-watch-15m", "schedule": "15m", "enabled": true, "deliver": "local", "monitor": "proactive_state.py", "last_status": "ok"},
+  {"id": "aaa0001", "name": "paused-job", "schedule": "0 6 * * *", "enabled": false, "deliver": "origin", "last_status": "paused"}
+]}

@@ -1,0 +1,13 @@
+name: refusal-router
+version: "2.0.0"
+manifest_version: 2
+description: >-
+  Smart router v2.0. Chain: [openkodo, opencode_go, commandcode] rotated round-robin per call via a shared
+  cross-process counter so OpenKodo, OpenCode Go and GOAT all share the load (OpenKodo 28 total split by machine: nuc 13 · scar 9 · acer 6; Pro plan $37.50/5h · $75/week · $250/month).
+  If the chosen provider is limited or full the call moves to the next provider in rotation order; when all are
+  limited it waits 2 minutes and retries; it never calls Nebius. Refusals/errors/timeouts send the rest of the turn
+  to OpenUncensored directly (never down the chain). Limits persist per provider with their reset times and the
+  router pings Retard once per limit transition; writes plan-window usage for the cost-footer.
+author: Retard
+kind: standalone
+provides_hooks: []

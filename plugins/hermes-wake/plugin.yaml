@@ -1,0 +1,19 @@
+name: hermes-wake
+version: "0.2.1"
+manifest_version: 2
+description: >-
+  Hidden 24/7 wake for the main chat. Every 5 minutes, and at once on a nudge (new Boss message,
+  new orchestrator handoff in inbox, new RESULTS-FOR-HERMES.md entry), reads the Obsidian wake
+  note (schema hermes-wake/1), the full watcher snapshot (PRs, TO file, devices, router freshness,
+  cron, JOBS board, GOALS, manager results, fleet, wake note, latest results, limits, nudges),
+  and the latest job results, writes the wake note back, then sends ONE hidden wake turn through
+  ctx.inject_message(hidden=True): no visible system or user line in the chat. Smart filter:
+  speaks only on real change, never on volatile timestamps. Quiet hours 22:00-07:00 suppress
+  timer wakes unless a finished report or a due item exempts them. Staged only, NOT live yet.
+author: Hermes prebuild (worker)
+kind: standalone
+provides_hooks:
+  - pre_llm_call
+  - pre_gateway_dispatch
+  - on_session_start
+  - on_session_end

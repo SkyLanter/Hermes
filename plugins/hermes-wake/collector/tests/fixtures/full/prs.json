@@ -1,0 +1,4 @@
+[
+  {"number": 42, "title": "Fix wake loop", "isDraft": false, "state": "OPEN", "mergeStateStatus": "CLEAN", "url": "https://example.invalid/pr/42"},
+  {"number": 17, "title": "Draft wake note", "isDraft": true, "state": "OPEN", "mergeStateStatus": "DRAFT", "url": "https://example.invalid/pr/17"}
+]

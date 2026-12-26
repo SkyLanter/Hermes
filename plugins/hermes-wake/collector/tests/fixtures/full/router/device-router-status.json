@@ -1,0 +1,14 @@
+{
+ "at": "2026-12-25 20:00:00",
+ "enabled": true,
+ "devices": {
+  "nuc3": "64.7% RAM, 2 jobs",
+  "nuc2": "66.8% RAM, 3 jobs",
+  "scar": "not used for dispatch (Dec 22 rule)",
+  "nuc": "offline"
+ },
+ "queued": 1,
+ "queued_jobs": [{"id": "W-2", "title": "queued"}],
+ "waiting_long": 0,
+ "scar_busy_flag": false
+}

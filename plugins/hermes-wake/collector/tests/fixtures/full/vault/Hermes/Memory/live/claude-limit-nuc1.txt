@@ -1,0 +1,8 @@
+nuc1_claude_limit_v1
+read_at_pt=2026-12-25T20:00:00-08:00
+source=live
+five_hour_used=12.5
+five_hour_resets_at_pt=2026-12-25T22:50:00-08:00
+seven_day_used=25.4
+seven_day_resets_at_pt=2026-12-27T04:00:00-08:00
+note=

@@ -1,0 +1,23 @@
+[package]
+name = "wake-collector"
+version = "0.1.0"
+edition = "2021"
+description = "Host-agnostic snapshot collector for the Hermes wake plugin (staged prebuild)"
+license = "MIT"
+
+[lib]
+name = "wake_collector"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wake-collector"
+path = "src/main.rs"
+
+[[bin]]
+name = "gen-checklist"
+path = "src/bin/gen_checklist.rs"
+
+[dependencies]
+
+[profile.test]
+opt-level = 0
