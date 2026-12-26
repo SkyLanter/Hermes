@@ -1,41 +1,142 @@
-import hashlib,json
-import workflow_auto as wf
-PRIORITY_MERGE_SET=wf.PRIORITY_MERGE_SET
-WAKE_DEDUPE_S,ROUTE_429_COOLDOWN_S=86400,60
-VOL=frozenset({"ts","time","updated","checked_at","at"})
-def _norm(o):
- if isinstance(o,dict):return {k:_norm(v) for k,v in sorted(o.items()) if k not in VOL}
- return [_norm(v) for v in o] if isinstance(o,list) else o
-def hyper_wake(snap,st,now,report=lambda m:0):
- seen,sigs,out=st.setdefault("seen",{}),st.setdefault("sig",{}),[]
- for k,t in list(seen.items()):
-  if now-float(t)>=WAKE_DEDUPE_S:del seen[k]
- for k,v in _norm(snap).items():
-  s=hashlib.sha256(json.dumps(v,sort_keys=True,default=str).encode()).hexdigest()[:16];old=sigs.get(k)
-  if old==s:continue
-  sigs[k]=s;tag=k+":"+s
-  if old is not None and tag not in seen:seen[tag]=now;out.append(k);report("CHANGE "+k)
- return out
-def dispatch_open(queue,workers,room,start):
- out=[]
- for w in workers:
-  host,left=w.get("host") or w.get("name"),int(room(w))
-  while left>0 and queue:
-   it=queue.pop(0);start(host,it);out.append((host,it.get("id") or it.get("stem")));left-=1
- return out
-def order_providers(provs,st,now):
- cool=st.setdefault("cooldown",{})
- ok=[p for p in provs if not p.get("limited") and float(cool.get(p["name"],0))<=now]
- return [p["name"] for p in sorted(ok,key=lambda p:(float(p.get("latency_ms",1e9)),p["name"]))]
-def route_call(provs,st,now,call):
- names=order_providers(provs,st,now)
- for n in names:
-  try:return n,call(n)
-  except Exception as e:
-   if (getattr(e,"status",None) or getattr(e,"status_code",None))==429:st.setdefault("cooldown",{})[n]=now+ROUTE_429_COOLDOWN_S;continue
-   raise
- return None,None
-def hyper_tick(snap,wake_st,now,queue,workers,room,start,provs,route_st,call,workflow=None,report=lambda m:0):
- wake=hyper_wake(snap,wake_st,now,report);started=dispatch_open(queue,workers,room,start)
- order=order_providers(provs,route_st,now);routed=route_call(provs,route_st,now,call) if call else None
- return {"wake":wake,"started":started,"provider_order":order,"routed":routed,"workflow":workflow() if callable(workflow) else workflow,"priority_merge_set":PRIORITY_MERGE_SET}
+"""Hyper active main chat + orchestrator helpers (PR #20).
+
+Four behaviors, all composed by hyper_tick so a host loop calls one function per cycle:
+- hyper_wake: report a real change in the host snapshot at once, dedupe for 24h, silent when unchanged.
+- dispatch_open: start queued work on any worker with room, no avoid lock, one item at a time.
+- order_providers / route_call: fastest healthy provider first, fast failover on 429 with a short cooldown.
+- workflow automation: workflow_auto.run_tick (auto review, safe priority merge, blocked relaunch).
+
+All functions are pure over the state dicts passed in; no threads, no live writes, no network.
+"""
+import hashlib
+import json
+
+try:
+    from . import workflow_auto as wf
+except ImportError:  # imported flat, the way orchestrator.py loads its siblings
+    import workflow_auto as wf
+
+PRIORITY_MERGE_SET = wf.PRIORITY_MERGE_SET
+WAKE_DEDUPE_S = 86400
+ROUTE_429_COOLDOWN_S = 60
+VOLATILE_KEYS = frozenset({"ts", "time", "updated", "checked_at", "at"})
+
+
+def _norm(obj):
+    """Strip volatile keys at any depth and sort dict keys so a hash is stable."""
+    if isinstance(obj, dict):
+        return {k: _norm(v) for k, v in sorted(obj.items()) if k not in VOLATILE_KEYS}
+    if isinstance(obj, list):
+        return [_norm(v) for v in obj]
+    return obj
+
+
+def _sig(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+
+
+def hyper_wake(snap, st, now, report=lambda msg: None):
+    """Return the keys whose value really changed since the last call.
+
+    The first call records a baseline and reports nothing. After that, a new key, a removed key
+    or a changed value reports the key once; the same key+value pair is silent for 24h.
+    """
+    seen = st.setdefault("seen", {})
+    sigs = st.setdefault("sig", {})
+    for tag, at in list(seen.items()):
+        if now - float(at) >= WAKE_DEDUPE_S:
+            del seen[tag]
+
+    snap = _norm(snap)
+    new_sigs = {k: _sig(v) for k, v in snap.items()}
+    # A fresh state records a baseline; an older state that already has sigs/seen is live.
+    baseline = not st.get("initialized") and not st.get("sig") and not st.get("seen")
+    changed = []
+    for key in sorted(set(sigs) | set(new_sigs)):
+        old, new = sigs.get(key), new_sigs.get(key)
+        if old == new:
+            continue
+        if new is None:
+            del sigs[key]
+        else:
+            sigs[key] = new
+        if baseline:
+            continue
+        tag = key + ":" + str(new)
+        if tag in seen:
+            continue
+        seen[tag] = now
+        changed.append(key)
+        report("CHANGE " + key)
+    st["initialized"] = True
+    return changed
+
+
+def dispatch_open(queue, workers, room, start):
+    """Start queued items while workers have room. Ignore any avoid mark.
+
+    If start() raises, the item goes back to the front of the queue and that worker is skipped
+    for this cycle so no item is lost.
+    """
+    started = []
+    for worker in workers:
+        host = worker.get("host") or worker.get("name")
+        left = int(room(worker))
+        while left > 0 and queue:
+            item = queue[0]
+            try:
+                start(host, item)
+            except Exception:
+                break
+            queue.pop(0)
+            started.append((host, item.get("id") or item.get("stem")))
+            left -= 1
+    return started
+
+
+def order_providers(provs, st, now):
+    """Healthy provider names, fastest first. Limited providers and active 429 cooldowns are skipped."""
+    cooldown = st.setdefault("cooldown", {})
+    healthy = [p for p in provs
+               if not p.get("limited") and float(cooldown.get(p["name"], 0)) <= now]
+    healthy.sort(key=lambda p: (float(p.get("latency_ms", 1e9)), p["name"]))
+    return [p["name"] for p in healthy]
+
+
+def _is_429(exc):
+    return (getattr(exc, "status", None) or getattr(exc, "status_code", None)) == 429
+
+
+def route_call(provs, st, now, call, names=None):
+    """Call providers in fast-first order. A 429 puts that provider on cooldown and tries the next.
+
+    Returns (provider_name, result), or (None, None) when every provider is limited or cooling down.
+    Any error other than 429 is raised.
+    """
+    names = list(names) if names is not None else order_providers(provs, st, now)
+    for name in names:
+        try:
+            return name, call(name)
+        except Exception as exc:
+            if _is_429(exc):
+                st.setdefault("cooldown", {})[name] = now + ROUTE_429_COOLDOWN_S
+                continue
+            raise
+    return None, None
+
+
+def hyper_tick(snap, wake_st, now, queue, workers, room, start, provs, route_st, call,
+               workflow=None, report=lambda msg: None):
+    """One hyper-active cycle: wake check, instant dispatch, fast routing, workflow tick."""
+    wake = hyper_wake(snap, wake_st, now, report)
+    started = dispatch_open(queue, workers, room, start)
+    order = order_providers(provs, route_st, now)
+    routed = route_call(provs, route_st, now, call, names=order) if call else None
+    return {
+        "wake": wake,
+        "started": started,
+        "provider_order": order,
+        "routed": routed,
+        "workflow": workflow() if callable(workflow) else workflow,
+        "priority_merge_set": PRIORITY_MERGE_SET,
+    }

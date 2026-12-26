@@ -1,71 +1,185 @@
-import re,time
-def _nw(n):return time.time() if n is None else n
-PRIORITY_MERGE_SET=(6,12,13,15,17,18,20)
-PRIORITY_PRS=frozenset(PRIORITY_MERGE_SET)
-RELAUNCH_LIMIT,RELAUNCH_COOLDOWN_S,MERGE_RETRY_COOLDOWN_S=2,300,900
-PH=("<","tbd","todo","n/a","yyyy-mm-dd")
-STICKY=re.compile(r"(?i)exhausted|dropped|cancel|soul\.md|merge conflict|review (still failing|could not run|said no)")
-TRANSIENT=re.compile(r"(?i)timed? ?out|worker (failed|lost|unreachable)|no result|failed|error|killed|empty result|unreachable")
-FIELDS=(("reviewer","reviewer"),("model","model"),("date",r"(?:date|time|date/time)\s*\(pt\)"),("verdict","verdict"),("signed_off",r"signed[- ]off(?:-by)?"),("commit","commit reviewed"))
-def _ok(v):
- x=str(v or "").strip();return bool(x) and not any(p in x.lower() for p in PH)
-def parse_signature(t):
- o={}
- for ln in str(t or "").splitlines():
-  for k,rx in FIELDS:
-   m=re.match(rf"(?i)^{rx}\s*:\s*(.+)$",ln.replace("**","").strip())
-   if m and _ok(m.group(1)):o[k]=m.group(1).strip()
- return o
-def review_passed(s,sha):
- return isinstance(s,dict) and bool(sha) and all(_ok(s.get(k)) for k,_ in FIELDS) and str(s.get("verdict","")).strip().upper()=="PASS" and str(s.get("commit","")).strip().lower()==str(sha).lower()
-def auto_review(prs,st,go):
- rev,q=st.setdefault("reviews",{}),[]
- for p in prs:
-  n,sha,r=p.get("number"),p.get("headRefOid") or "",rev.get(str(p.get("number"))) or {}
-  if p.get("state")!="OPEN" or p.get("isDraft") or not sha or (r.get("sha")==sha and r.get("status") in ("running","done","pass","fix")):continue
-  try:go(n,sha);rev[str(n)]={"sha":sha,"status":"running"};q.append(n)
-  except Exception as e:rev[str(n)]={"sha":sha,"status":"error"}
- return q
-def merge_block_reason(p,rec,s,checks=None,now=None):
- now=_nw(now);rec=rec or {}
- if p.get("number") not in PRIORITY_PRS:return "not priority"
- if p.get("state")!="OPEN" or p.get("isDraft") or p.get("merged"):return "not ready"
- if not review_passed(s or {},p.get("headRefOid")):return "no review"
- if checks is not None and (not checks or any(c.get("conclusion")!="SUCCESS" for c in checks)):return "checks red"
- if rec.get("sha")==p.get("headRefOid") and rec.get("status")=="error" and now-float(rec.get("at",0))<MERGE_RETRY_COOLDOWN_S:return "merge cooldown"
- return None
-def auto_merge(prs,sigs,st,gh,checks_for=None,now=None):
- now=_nw(now);mm,out=st.setdefault("merges",{}),[]
- for p in prs:
-  n,sha=p.get("number"),p.get("headRefOid") or "";rec=mm.setdefault(str(n),{})
-  if merge_block_reason(p,rec,(sigs or {}).get(str(n)),checks_for(n,sha) if checks_for else None,now):continue
-  try:
-   gh.merge(n,sha);b=gh.get_pr(n) or {}
-   if b.get("state")!="MERGED" and not b.get("merged"):raise RuntimeError("x")
-   rec.update(sha=sha,status="merged",at=now);out.append(n)
-  except Exception as e:rec.update(sha=sha,status="error",at=now)
- return out
-def relaunch_block_reason(p,rec,now=None):
- now=_nw(now);rec=rec or {}
- if p.get("state")!="blocked":return "not blocked"
- if (p.get("reviewer") or {}).get("status")=="exhausted" or "review" in str(p.get("hold") or "").lower():return "review"
- s=str(p.get("note") or p.get("blocked_reason") or "")
- if STICKY.search(s) or not TRANSIENT.search(s):return "not transient"
- if int(rec.get("count",0))>=RELAUNCH_LIMIT:return "limit"
- if rec.get("at") and now-float(rec["at"])<RELAUNCH_COOLDOWN_S:return "cooldown"
- return None
-def relaunch_blocked(plans,st,launch,get_plan,now=None):
- now=_nw(now);rel,out=st.setdefault("relaunches",{}),[]
- for p in plans:
-  wid=p.get("work_id") or p.get("id")
-  if not wid:continue
-  rec=rel.setdefault(str(wid),{})
-  if relaunch_block_reason(p,rec,now):continue
-  try:
-   launch(wid,p)
-   if (get_plan(wid) or {}).get("state")!="running":raise RuntimeError("x")
-   rec.update(count=int(rec.get("count",0))+1,at=now);out.append(wid)
-  except Exception as e:rec.update(at=now,last_error=type(e).__name__)
- return out
-def run_tick(prs,plans,sigs,st,ops,checks_for=None,now=None):
- return {"reviewed":auto_review(prs,st,ops.review),"merged":auto_merge(prs,sigs,st,ops,checks_for,now),"relaunched":relaunch_blocked(plans,st,ops.relaunch,ops.get_plan,now)}
+"""Workflow automation for the orchestrator (PR #20).
+
+Three safe, opt-in helpers:
+- auto_review: start a review for open, non-draft priority-ready PRs.
+- auto_merge: squash-merge only priority PRs with a matching review signature and green checks.
+- relaunch_blocked: relaunch work plans blocked by transient worker failures only.
+
+Every action is guarded and no helper raises out of a tick. State is plain JSON-able dicts.
+"""
+import re
+import time
+
+PRIORITY_MERGE_SET = (6, 12, 13, 15, 17, 18, 20)
+PRIORITY_PRS = frozenset(PRIORITY_MERGE_SET)
+RELAUNCH_LIMIT = 2
+RELAUNCH_COOLDOWN_S = 300
+MERGE_RETRY_COOLDOWN_S = 900
+
+PLACEHOLDERS = ("<", "tbd", "todo", "n/a", "yyyy-mm-dd")
+STICKY = re.compile(r"(?i)exhausted|dropped|cancel|soul\.md|merge conflict|review (still failing|could not run|said no)")
+TRANSIENT = re.compile(r"(?i)timed? ?out|worker (failed|lost|unreachable)|no result|failed|error|killed|empty result|unreachable")
+FIELDS = (
+    ("reviewer", "reviewer"),
+    ("model", "model"),
+    ("date", r"(?:date|time|date/time)\s*\(pt\)"),
+    ("verdict", "verdict"),
+    ("signed_off", r"signed[- ]off(?:-by)?"),
+    ("commit", "commit reviewed"),
+)
+
+
+def _nw(n):
+    return time.time() if n is None else n
+
+
+def _ok(value):
+    text = str(value or "").strip()
+    if not text:
+        return False
+    low = text.lower()
+    if low in ("tbd", "todo", "n/a", "na", "none", "yyyy-mm-dd"):
+        return False
+    if low.startswith("<") and low.endswith(">"):
+        return False
+    return not any(p in low for p in PLACEHOLDERS if p != "<")
+
+
+def parse_signature(text):
+    """Read the review signature fields from a PR body or comment. Missing/placeholder fields are dropped."""
+    out = {}
+    for line in str(text or "").splitlines():
+        clean = line.replace("**", "").strip()
+        for key, rx in FIELDS:
+            m = re.match(rf"(?i)^{rx}\s*:\s*(.+)$", clean)
+            if m and _ok(m.group(1)):
+                out[key] = m.group(1).strip()
+    return out
+
+
+def review_passed(sig, sha):
+    """True only when every signature field is filled, the verdict is PASS and it names this head sha."""
+    if not isinstance(sig, dict) or not sha:
+        return False
+    if not all(_ok(sig.get(k)) for k, _ in FIELDS):
+        return False
+    if str(sig.get("verdict", "")).strip().upper() != "PASS":
+        return False
+    return str(sig.get("commit", "")).strip().lower() == str(sha).lower()
+
+
+def auto_review(prs, st, go):
+    """Start a review for each open, non-draft PR whose head changed since the last review."""
+    reviews = st.setdefault("reviews", {})
+    queued = []
+    for pr in prs:
+        number = pr.get("number")
+        sha = pr.get("headRefOid") or ""
+        rec = reviews.get(str(number)) or {}
+        if pr.get("state") != "OPEN" or pr.get("isDraft") or not sha:
+            continue
+        if rec.get("sha") == sha and rec.get("status") in ("running", "done", "pass", "fix"):
+            continue
+        try:
+            go(number, sha)
+            reviews[str(number)] = {"sha": sha, "status": "running"}
+            queued.append(number)
+        except Exception:
+            reviews[str(number)] = {"sha": sha, "status": "error"}
+    return queued
+
+
+def merge_block_reason(pr, rec, sig, checks=None, now=None):
+    """Why this PR must not be auto-merged right now, or None when it is safe to merge."""
+    now = _nw(now)
+    rec = rec or {}
+    if pr.get("number") not in PRIORITY_PRS:
+        return "not priority"
+    if pr.get("state") != "OPEN" or pr.get("isDraft") or pr.get("merged"):
+        return "not ready"
+    if not review_passed(sig or {}, pr.get("headRefOid")):
+        return "no review"
+    # Boss's OK is required before anything goes live (README, docs/PR-FLOW.md section 7).
+    # The orchestrator sets boss_ok only after Boss himself approves this PR.
+    if pr.get("boss_ok") is not True:
+        return "no boss ok"
+    if checks is None or not checks or any(c.get("conclusion") != "SUCCESS" for c in checks):
+        return "checks red"
+    if (rec.get("sha") == pr.get("headRefOid") and rec.get("status") == "error"
+            and now - float(rec.get("at", 0)) < MERGE_RETRY_COOLDOWN_S):
+        return "merge cooldown"
+    return None
+
+
+def auto_merge(prs, sigs, st, gh, checks_for=None, now=None):
+    """Squash-merge priority PRs that pass review, checks and cooldown, then confirm MERGED."""
+    now = _nw(now)
+    merges = st.setdefault("merges", {})
+    merged = []
+    for pr in prs:
+        number = pr.get("number")
+        sha = pr.get("headRefOid") or ""
+        rec = merges.setdefault(str(number), {})
+        checks = checks_for(number, sha) if checks_for else None
+        if merge_block_reason(pr, rec, (sigs or {}).get(str(number)), checks, now):
+            continue
+        try:
+            gh.merge(number, sha)
+            after = gh.get_pr(number) or {}
+            if after.get("state") != "MERGED" and not after.get("merged"):
+                raise RuntimeError("merge not confirmed")
+            rec.update(sha=sha, status="merged", at=now)
+            merged.append(number)
+        except Exception:
+            rec.update(sha=sha, status="error", at=now)
+    return merged
+
+
+def relaunch_block_reason(plan, rec, now=None):
+    """Why this blocked plan must not be relaunched, or None when it is safe to relaunch."""
+    now = _nw(now)
+    rec = rec or {}
+    if plan.get("state") != "blocked":
+        return "not blocked"
+    if (plan.get("reviewer") or {}).get("status") == "exhausted" or "review" in str(plan.get("hold") or "").lower():
+        return "review"
+    note = str(plan.get("note") or plan.get("blocked_reason") or "")
+    if STICKY.search(note) or not TRANSIENT.search(note):
+        return "not transient"
+    if int(rec.get("count", 0)) >= RELAUNCH_LIMIT:
+        return "limit"
+    if rec.get("at") and now - float(rec["at"]) < RELAUNCH_COOLDOWN_S:
+        return "cooldown"
+    return None
+
+
+def relaunch_blocked(plans, st, launch, get_plan, now=None):
+    """Relaunch blocked plans whose failure is transient, capped and rate limited."""
+    now = _nw(now)
+    relaunches = st.setdefault("relaunches", {})
+    launched = []
+    for plan in plans:
+        work_id = plan.get("work_id") or plan.get("id")
+        if not work_id:
+            continue
+        rec = relaunches.setdefault(str(work_id), {})
+        if relaunch_block_reason(plan, rec, now):
+            continue
+        try:
+            launch(work_id, plan)
+            if (get_plan(work_id) or {}).get("state") != "running":
+                raise RuntimeError("relaunch not confirmed")
+            rec.update(count=int(rec.get("count", 0)) + 1, at=now)
+            launched.append(work_id)
+        except Exception as exc:
+            rec.update(at=now, last_error=type(exc).__name__)
+    return launched
+
+
+def run_tick(prs, plans, sigs, st, ops, checks_for=None, now=None):
+    """Run one workflow automation tick: review, then safe merge, then relaunch."""
+    return {
+        "reviewed": auto_review(prs, st, ops.review),
+        "merged": auto_merge(prs, sigs, st, ops, checks_for, now),
+        "relaunched": relaunch_blocked(plans, st, ops.relaunch, ops.get_plan, now),
+    }
