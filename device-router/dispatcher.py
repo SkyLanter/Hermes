@@ -18,7 +18,9 @@ Routing (config.json, all values editable live):
   * Pending entries from a worker report expire after pending_ttl_s so a stale pending name cannot hold a job.
   * If no device has room, the job stays queued; one full device never blocks a later job from another device.
 Results: C:\AI\shared\jobs\<id>\ (brief.md, status.json, result.md, output.txt, usage.json, review.md).
-Failures / lost / offline devices: re-queued up to max_retries (2). Kill switch: config.json "enabled": false
+Failures / lost / offline devices: re-queued up to max_retries (2). A dead dispatch (worker ended failed,
+exit 1, no output: gateway down signature) fails fast to state "needs-fix" on the first attempt, never
+retried. Kill switch: config.json "enabled": false
 or the file C:\AI\device-router\STOP (running jobs finish, nothing new starts).
 Model choice is NOT made here: every machine runs the same refusal-router plugin (synced), OpenKodo first.
 """
@@ -265,6 +267,29 @@ def notify_thread(c, text, job=None):
     rc, _, err = run(["hermes", "send", "-q", "--to", target, text], 60)
     if rc != 0:
         log(f"SLACK-FAIL rc={rc} {err.strip()[:200]}")
+
+
+# ---- fail-fast for dead dispatches (gateway down signature) ----------------------------
+NEEDS_FIX_STATE = "needs-fix"
+NEEDS_FIX_EXIT = 1
+
+
+def _exit_code(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def is_dead_dispatch(state, exit_code, output):
+    """Gateway-down signature: the worker attempt ended failed with exit 1 and wrote no output.
+
+    A worker whose Hermes gateway is down dies like this on its first action. Retrying it once
+    more on another device burns a second dead attempt (about 5 minutes each), so the job is
+    marked needs-fix on the first dead attempt instead of being requeued.
+    """
+    return (str(state or "").lower() == "failed" and _exit_code(exit_code) == NEEDS_FIX_EXIT
+            and not str(output or "").strip())
 
 
 def write_drop_marker(slug, state="dropped", reason="", job_id=""):
@@ -550,6 +575,26 @@ class D:
             a.update(extra)
         j["attempts"].append(a)
         return a
+
+    def mark_needs_fix(self, c, j, state, exit_code, why=None):
+        """Fail fast on a dead dispatch: state needs-fix on the first dead attempt, no retry."""
+        now = time.time()
+        code = _exit_code(exit_code)
+        reason = ("dead dispatch: worker ended %s exit %s with no output (gateway down signature); "
+                  "marked needs-fix, not retried" % (state or "failed", exit_code))
+        if why:
+            reason += "; " + str(why)
+        j["state"] = NEEDS_FIX_STATE
+        j["reason"] = reason
+        j["needs_fix"] = {"reason": reason, "exit": code, "device": j.get("device"), "at": now}
+        j["ended"] = now
+        j["history"].append({"t": now, "event": NEEDS_FIX_STATE, "why": reason, "key": j.get("key"),
+                             "device": j.get("device")})
+        self.mark_attempt(j, j.get("key"), NEEDS_FIX_STATE, {"exit": code, "ended": now, "reason": reason})
+        log(f"NEEDS-FIX {j['id']} on {str(j.get('device')).upper()} key={j.get('key')}: {reason}")
+        notify_thread(c, f"[device-router] NEEDS-FIX {j.get('title')} on {str(j.get('device')).upper()}: "
+                         f"dead dispatch (exit {exit_code}, no output, gateway down signature); not retrying", j)
+        self.jstatus(j)
 
     def fail_job(self, c, j, why):
         j["state"] = "failed"
@@ -961,6 +1006,10 @@ class D:
                 slack(c, f"[device-router] DONE {j['title']} on {name.upper()} in {int((j['ended'] - j['started']) / 60)} min"
                          + (" - waiting for Hermes self-review" if j["review"] else "") + f"\nResult: C:\\AI\\shared\\jobs\\{j['id']}", j)
                 self.jstatus(j)
+            elif is_dead_dispatch(st, js.get("exit"), out):
+                # Fail fast: the gateway-down signature gets state needs-fix on the first dead attempt.
+                # The old path requeued this and burned a second ~5 minute dead attempt before failing.
+                self.mark_needs_fix(c, j, st, js.get("exit"))
             else:
                 self.mark_attempt(j, j["key"], "failed", {"exit": js.get("exit"), "ended": time.time()})
                 self.requeue(c, j, f"{st} exit={js.get('exit')}" + ("" if out else " (no output)"))
@@ -1246,7 +1295,7 @@ class D:
             slack(c, "[device-router] " + " | ".join(f"{n.upper()}: {v}" for n, v in lines.items()) + f" | queued: {q}")
         # forget finished jobs after 3 days
         for jid, j in list(self.jobs.items()):
-            if j["state"] in ("done", "failed", "cancelled", "superseded", "ready-for-qa", "review-failed") and time.time() - j.get("ended", j["queued_at"]) > 3 * 86400:
+            if j["state"] in ("done", "failed", "cancelled", "superseded", "ready-for-qa", "review-failed", NEEDS_FIX_STATE) and time.time() - j.get("ended", j["queued_at"]) > 3 * 86400:
                 self.jobs.pop(jid)
         self.save()
         return c

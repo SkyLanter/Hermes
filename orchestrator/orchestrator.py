@@ -24,7 +24,7 @@ MAX_SUBAGENTS = 28  # 14 jobs per worker x 2 workers (NUC 2 + NUC 3); excess bri
 MANAGER_TRIES = 3
 RESULT_CAP = 6000
 GOOD = {"ready-for-qa", "done"}
-BAD = {"failed", "cancelled", "dropped", "parked", "review-failed", "needs-retard", "superseded"}
+BAD = {"failed", "cancelled", "dropped", "parked", "review-failed", "needs-retard", "needs-fix", "superseded"}
 KINDS = ("game-design", "game-build", "game-polish", "game-packaging", "writing", "research", "coding", "review")
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 
@@ -1093,7 +1093,7 @@ def collect_signals(plan: dict, folders: dict, states: dict, log=None, cache=Non
 # What Boss reads for a piece the router ended. The raw note stays in the plan, events and log only.
 BAD_PHRASES = {"failed": "failed", "cancelled": "was cancelled", "dropped": "was dropped", "parked": "was parked",
                "review-failed": "did not pass review", "needs-retard": "needs another attempt",
-               "superseded": "was replaced"}
+               "needs-fix": "needs a fix", "superseded": "was replaced"}
 
 
 def block_reason(plan: dict):
