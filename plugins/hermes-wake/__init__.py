@@ -110,6 +110,12 @@ def register(ctx):
     # collector binary (network gh call, up to collector_timeout_s) and scan the
     # results folder. Hooks register first; the wake loop primes on its first poll
     # (poll() calls prime() while baseline_done is false) in the background thread.
+    # The cheap nudge baseline (inbox listing and RESULTS headings) is still captured
+    # here, so a handoff that arrives during the background prime is not absorbed.
+    try:
+        engine.prime_nudges()
+    except Exception:
+        pass
 
     def pre_llm_call(user_message=None, platform=None, **_kw):
         try:

@@ -756,6 +756,7 @@ class WakeEngine:
         self.last_timer_check = None
         self.last_note_hash = ""
         self.baseline_done = False
+        self._nudges_preprimed = False
         self.sink_calls = 0
         self.chat_calls = []  # stays empty: the engine has no chat path
         self.history = []
@@ -867,10 +868,21 @@ class WakeEngine:
         return out
 
     # ---- baseline ---- #
+    def prime_nudges(self):
+        """Cheap nudge baseline only: inbox listing and RESULTS headings, no note, collector or snapshot.
+
+        The plugin calls this from register() so a handoff or new RESULTS heading that arrives
+        while the slow prime runs in the background thread is still detected on a later poll.
+        """
+        self.nudges.prime()
+        self._nudges_preprimed = True
+
     def prime(self, now=None):
         """First look: establish baselines without waking or posting anything."""
         now = self.clock() if now is None else float(now)
-        self.nudges.prime()
+        if not self._nudges_preprimed:
+            self.nudges.prime()
+        self._nudges_preprimed = False
         note, status, raw, _warn = self.notes.read(now)
         rst = self.had_state and self.baseline_done and self.cfg.get("restart_announce", True)
         if rst:  # after a restart

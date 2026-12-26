@@ -68,7 +68,9 @@ shared jobs folder (1069 folders); medians, best of 3 runs, `bench_turn_path.py`
 
 - Startup: `register()` no longer blocks on the baseline. `prime()` (wake note, collector
   subprocess with its network `gh` call, snapshot) now runs on the first pass of the wake loop
-  thread, after the hooks are registered. Ready time 38.9 ms to 1.0 ms (builtin), 863.8 ms to
+  thread, after the hooks are registered. The cheap nudge baseline (inbox listing and RESULTS
+  headings) is still captured in `register()` through `prime_nudges()`, so a handoff that
+  arrives while the background prime runs still fires on a later poll. Ready time 38.9 ms to 1.0 ms (builtin), 863.8 ms to
   1.7 ms (collector configured, where the collector takes about 0.9 s).
 - Snapshot: each shared file is read once (device status fed both devices and router, RESULTS
   fed manager_results and results_head), and latest result lookups use one scandir pass plus

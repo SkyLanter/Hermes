@@ -81,7 +81,8 @@ def timeit(fn, n):
 
 def main():
     out = sys.argv[1]
-    collector = Path(sys.argv[2]) if len(sys.argv) > 2 else Path("")
+    arg2 = sys.argv[2].strip() if len(sys.argv) > 2 and sys.argv[2] else ""
+    collector = Path(arg2) if arg2 and arg2 != "-" else None
     tmp = Path(tempfile.mkdtemp(prefix="wake-bench-"))
     try:
         base = tmp / "fix"; cfg = build_fixture(base)
@@ -132,9 +133,9 @@ def main():
             return {"ready_ms_median": round(median(ready_l), 2), "baseline_ready_ms_median": round(median(base_l), 2),
                     "baseline_ready_ms_max": round(max(base_l), 2), "n": len(ready_l)}
         res["register_builtin"] = reg_times(cfg)
-        if collector.exists():
+        if collector is not None and collector.is_file():
             res["register_with_collector"] = reg_times(dict(cfg, collector_bin=str(collector)))
-        if collector.exists():
+        if collector is not None and collector.is_file():
             ccfg = dict(cfg, collector_bin=str(collector))
             res["collector_snapshot"] = timeit(lambda: E.collector_snapshot(ccfg), 7)
         # correctness digests

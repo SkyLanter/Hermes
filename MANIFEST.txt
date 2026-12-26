@@ -34,10 +34,10 @@ c6fb6fe5ccb3868bc49229c9a5884ea3fd253cbeb532c1aa8b29b3dc1f061190     5075  plugi
 97db26fcc199cf7892108a8c0a0c3807dca97087c549e105862523953ee06ae8     4494  plugins/cost-footer/test_footer_plan.py  | NUC2:C:\hermes\home\plugins\cost-footer
 396625391f0a87cd18da6308db57afa9157b62c3619ba9b03c0adc62d098a016     3349  plugins/cost-footer/test_footer_tokens.py  | NUC2:C:\hermes\home\plugins\cost-footer
 eefed65f9e990e324bf23739841d9613cce6b3bce201df8cbc7c12de5d863d72     1962  plugins/hermes-wake/CHECKLIST-WATCHER.md  | NUC2:C:/hermes/home/plugins/hermes-wake
-324c23972212e9217d46dfd4e205534625d148679580273361a594fb54a3b32f     6955  plugins/hermes-wake/README.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+d45fafb582d04b28c21a3e8cfcc798000f82c4c465f4e515bd8f4172d0cc4b1a     7168  plugins/hermes-wake/README.md  | NUC2:C:/hermes/home/plugins/hermes-wake
 fc65fa453a55011d8323bf36ba359efaa73b7a07db31b7d24f3da4337d62140a     2852  plugins/hermes-wake/ROLLOUT-INSTALL.md  | NUC2:C:/hermes/home/plugins/hermes-wake
-e15a475ce8e21a712fb5115008b6b633219b588afdcfcbf08861f6c57b17dfaf     6597  plugins/hermes-wake/__init__.py  | NUC2:C:/hermes/home/plugins/hermes-wake
-5791a059ab2bf2570c6bfa300cf515c1164fd378c75e5fc164939fa3e07fd5b1     9344  plugins/hermes-wake/bench_turn_path.py  | NUC3 job 20261226-025133-o-5fdd75094c25-p1s3r2 (PR speed/wake-turn-path)
+7b56c6da16421ac086fcdd0fe182a50b92d5cc1c1c55d88103a114a60c1e8c12     6840  plugins/hermes-wake/__init__.py  | NUC2:C:/hermes/home/plugins/hermes-wake
+799769cc6ed3758e6a9187381beee2aefa2b969209a4c42c767bacae8a2387b3     9466  plugins/hermes-wake/bench_turn_path.py  | NUC3 job 20261226-025133-o-5fdd75094c25-p1s3r2 (PR speed/wake-turn-path)
 dc279fa0dab57fd9d83baf9705d64a901acae4fe48abbf3347f2e045b9078995     5512  plugins/hermes-wake/collector/CHECKLIST.md  | NUC2:C:/hermes/home/plugins/hermes-wake
 2f6c89d49ec42070c0d5459760693c07431653281179015116b5228cae57f1f3      158  plugins/hermes-wake/collector/Cargo.lock  | repo-master (sibling import, not present on this host)
 f084979e75738c64d54f341b566dd38e58d713b1de7b96bbf18d7700c4ec292b      396  plugins/hermes-wake/collector/Cargo.toml  | NUC2:C:/hermes/home/plugins/hermes-wake
@@ -78,8 +78,8 @@ f1548aba1830531ccaddc27b20ad7b5f05cb0a56c2e3e37596e8cac4948c1792    18680  plugi
 2347eed3d56b041d75781bc4fdcc89d0a1843e22cd64038c400d1401b2c4ce85     8259  plugins/hermes-wake/tests/test_wake_integration.py  | NUC2:C:/hermes/home/plugins/hermes-wake
 1670c3c17b06023e3bbcdca0105e79f6a9aaac7a82969917d86042705b345856    24062  plugins/hermes-wake/tests/test_wake_note.py  | NUC2:C:/hermes/home/plugins/hermes-wake
 575789a6723f2536534ec038c08bf60cf717d3a902f9fc01ab828ba216428ff1    22020  plugins/hermes-wake/tests/test_wake_signals.py  | PR #1 squash (NUC2 job 20261226-014635-o-27f32d4a80ef-p1s1)
-90e21f9e05885a4da4973e628de8135800380cf19bc2ac15713b51aceea547b7    11099  plugins/hermes-wake/tests/test_wake_speed.py  | NUC3 job 20261226-025133-o-5fdd75094c25-p1s3r2 (PR speed/wake-turn-path)
-63a5c36a1e0e80034266b852c06e24d0650f10ed63e7a090407a8fe8f4aa5745    44875  plugins/hermes-wake/wake_engine.py  | NUC2:C:/hermes/home/plugins/hermes-wake
+b721312c9d1cba6b0493eab4ebf06c52ef89b49fdf1f188b7fe20afeb589073c    12454  plugins/hermes-wake/tests/test_wake_speed.py  | NUC3 job 20261226-025133-o-5fdd75094c25-p1s3r2 (PR speed/wake-turn-path)
+b1cecd6a31412caeca5f87d486cc3eea1be1f9c0a4ac2369f9becb74ed63702b    45399  plugins/hermes-wake/wake_engine.py  | NUC2:C:/hermes/home/plugins/hermes-wake
 c8f464a39d3db57cf7b2a14567dca39f2ba87eddb10fee5568e91144e95c88e8    42928  plugins/hermes-wake/wake_note.py  | NUC2:C:/hermes/home/plugins/hermes-wake
 0ef9c2fa66b00f69103bdbc38676c1cdeb3188f74cf5d59bf2dadc05be4663a8    15000  plugins/hermes-wake/wake_signals.py  | PR #1 squash (NUC2 job 20261226-014635-o-27f32d4a80ef-p1s1)
 7d7acf9d9d675a1b5a9dddf43b51aa29985f4d7e783550d4c99975359574d7cb     8326  plugins/refusal-router/README.md  | NUC2:C:\hermes\home\plugins\refusal-router

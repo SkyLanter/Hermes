@@ -132,6 +132,33 @@ class StartupSpeedTest(SpeedFixture):
                 res["stop"].set()
                 res["thread"].join(timeout=3)
 
+    def test_handoff_during_background_prime_is_not_lost(self):
+        """Register captures the nudge baseline at once, so a handoff that lands while the
+        slow prime runs in the background thread is still detected after the baseline completes."""
+        W = integ.load_plugin()
+        ctx = integ.FakeCtx(str(self.dir / "state"), self.cfg)
+        orig = E.WakeEngine.prime
+
+        def slow_prime(engine_self, now=None):
+            (Path(self.cfg["inbox_dir"]) / "handoff-late.json").write_text("{}", encoding="utf-8")
+            time.sleep(0.2)
+            return orig(engine_self, now)
+
+        with mock.patch.object(E.WakeEngine, "prime", slow_prime):
+            res = W.register(ctx)
+            eng = res["engine"]
+            try:
+                self.assertTrue(eng.nudges.primed, "nudge baseline must be captured in register")
+                deadline = time.time() + 5.0
+                while not eng.baseline_done and time.time() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(eng.baseline_done, "background prime never finished")
+            finally:
+                res["stop"].set()
+                res["thread"].join(timeout=3)
+        self.assertNotIn("handoff-late.json", eng.nudges.inbox_seen)
+        self.assertEqual([e["id"] for e in eng.nudges.poll()], ["handoff:handoff-late.json"])
+
 
 class ReadCostTest(SpeedFixture):
     def test_nudge_poll_caches_results_and_inbox(self):
