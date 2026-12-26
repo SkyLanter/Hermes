@@ -34,6 +34,7 @@ SILENT = E.SILENT
 # Host defaults for the NUC 1 main chat; overridable through ctx.get_config / settings.yaml.
 DEFAULTS = dict(E.DEFAULTS, **{
     "wake_note": "C:/Users/skyla/Documents/HermesVault/03-NOTES/HERMES-WAKE-NOTE.md",
+    "orch_report": "C:/Users/skyla/Documents/HermesVault/03-NOTES/HERMES-ORCH-REPORT.md",
     "watcher_state": "C:/hermes/home/cache/scratch/mold-polish/WATCH-STATE.json",
     "to_hermes": "C:/hermes/home/cache/scratch/mold-polish/TO-HERMES.md",
     "goals": "C:/hermes/home/GOALS.md",

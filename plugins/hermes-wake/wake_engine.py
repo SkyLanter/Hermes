@@ -54,6 +54,7 @@ DEFAULTS = {
     "max_results_chars": 3000,
     "session_key": "",
     "wake_note": "",
+    "orch_report": "C:/Users/skyla/Documents/HermesVault/03-NOTES/HERMES-ORCH-REPORT.md",
     "results": "",
     "inbox_dir": "",
     "watcher_state": "",
