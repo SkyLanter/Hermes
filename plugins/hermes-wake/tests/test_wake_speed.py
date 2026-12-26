@@ -54,7 +54,7 @@ def old_builtin_snapshot(cfg):
     }
     hb = E._read_json(cfg.get("router_heartbeat"))
     router_freshness = {"heartbeat_at": hb.get("at", "") if isinstance(hb, dict) else ""}
-    return {
+    out = {
         "schema": "hermes-wake-snapshot/1",
         "prs": {"count": len(prs_norm), "items": sorted(prs_norm)},
         "to": {"bytes": E._size(cfg.get("to_hermes")), "sha256": E._sha(E._read_text(cfg.get("to_hermes")), 64)},
@@ -72,8 +72,14 @@ def old_builtin_snapshot(cfg):
                    "opencode": E._claude_limit(cfg.get("limits_opencode"))},
         "nudges": {"inbox_dir": cfg.get("inbox_dir", ""), "results_head": E._results_head(cfg.get("results"))},
         "sources": [],
-        "_oracle": True,
     }
+    try:
+        import wake_signals as _WS
+        out["resultwatch"] = _WS.snapshot(cfg)
+    except Exception:
+        out["resultwatch"] = {"present": False}
+    out["_oracle"] = True
+    return out
 
 
 class SpeedFixture(unittest.TestCase):
