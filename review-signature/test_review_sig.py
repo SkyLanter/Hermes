@@ -332,7 +332,7 @@ class PublishTests(Base):
         staged.staged = True
         out = rs.publish_review(payload, dry_run=False, amend_trailer=True, repo_dir="r",
                                 ledger_path=self.led, run=staged)
-        self.assertTrue(any("staged" in e for e in out["errors"]))
+        self.assertTrue(any("staged changes present" in e for e in out["errors"]))
         old = Fake(branch="br")
         old.not_ancestor = True
         out = rs.publish_review(dict(payload, commit_sha=SHA2), dry_run=False, amend_trailer=True,
@@ -359,7 +359,7 @@ class PublishTests(Base):
         self.assertTrue(any("master" in e for e in out["errors"]))
         self.assertFalse(any("commit" in c for c in fake.calls))
         with self.assertRaises(ValueError):
-            rs.publish_review(dict(payload={"x": 1}), ledger_path=self.led)
+            rs.publish_review({"x": 1}, ledger_path=self.led)
 
     def test_cli_add_requires_ledger(self):
         with self.assertRaises(SystemExit):

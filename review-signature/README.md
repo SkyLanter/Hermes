@@ -77,8 +77,8 @@ amend_trailer=False, jobs_md=None, ledger_path=LEDGER_PATH, run=None)`:
 - Ledger append is one binary write under the lock and repairs a missing final newline
   instead of gluing the new record onto the last line. `--ledger` is required on the CLI
   `add` command so a bare command can never write the live ledger. All free text in the PR
-  comment and the trailer fields is mention and HTML neutralized; bad `changes` entries are
-  skipped by the queue; the CLI reports bad input without a traceback.
+  comment is mention and HTML neutralized; trailer fields reject newlines; bad `changes` entries
+  are skipped by the queue; the CLI reports bad input without a traceback.
 
 ## Environment
 

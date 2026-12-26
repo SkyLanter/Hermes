@@ -353,14 +353,16 @@ def _amend(repo_dir, rec, trailer, run):
         return _run_ok(["git", "-C", repo_dir, *a], run)
 
     branch = git("rev-parse", "--abbrev-ref", "HEAD").strip()
-    if branch in ("", "HEAD", "master"):
+    if branch in ("", "HEAD", "master", "main"):
         raise ValueError("refuse to add a review trailer on %r" % branch)
     head = git("rev-parse", "HEAD").strip()
     msg = git("log", "-1", "--format=%B")
     if trailer in msg.splitlines():
         return False
     git("merge-base", "--is-ancestor", rec["commit_sha"], "HEAD")
-    git("diff", "--cached", "--quiet")
+    chk = run(["git", "-C", repo_dir, "diff", "--cached", "--quiet"], capture_output=True, timeout=60)
+    if chk.returncode != 0:
+        raise ValueError("staged changes present; commit or stash them first")
     body = "review signature: sha=%s\n\n%s\n" % (rec["sha12"], trailer)
     if head == rec["commit_sha"]:
         body = "review signature for the reviewed commit\n\n%s\n" % trailer
