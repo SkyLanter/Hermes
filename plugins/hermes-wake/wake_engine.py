@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from collections import OrderedDict
 from datetime import date, datetime, timedelta, timezone
@@ -64,6 +65,7 @@ DEFAULTS = {
     "jobs_md": "",
     "fleet_md": "",
     "results_dir": "",
+    "jobs_dir": "",
     "limits_claude": "",
     "limits_opencode": "",
     "collector_bin": "",
@@ -341,13 +343,23 @@ def _mgr_results(path):
 
 
 def _fleet(path):
+    """Fleet status snapshot. The Updated timestamp and volatile counters are ignored
+    so an auto refresh with no real change never looks like a change."""
     text = _read_text(path)
-    updated = ""
+    lines = []
     for line in text.splitlines():
-        if line.lower().startswith("- updated") or line.lower().startswith("updated"):
-            updated = line.split(":", 1)[-1].strip()
-            break
-    return {"updated": updated, "lines": len(text.splitlines()), "sha256": _sha(text, 64)}
+        low = line.strip().lower()
+        if low.startswith("updated") or low.startswith("- updated"):
+            continue
+        line = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", "<d>", line)
+        line = re.sub(r"\bqueued\s+\d+\b", "queued <n>", line, flags=re.I)
+        line = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:PT)?\b", "<t>", line)
+        line = re.sub(r"\b\d+(?:\.\d+)?\s*%\s*RAM\b", "<ram>", line, flags=re.I)
+        line = re.sub(r"\b\d+\s*(?:s|sec|min|minutes?)\s*ago\b", "<age>", line, flags=re.I)
+        line = re.sub(r"\b\d+\s*jobs?\b", "<jobs>", line, flags=re.I)
+        lines.append(re.sub(r"\s+", " ", line.strip()))
+    kept = "\n".join(lines)
+    return {"lines": len(lines), "sha256": _sha(kept, 64)}
 
 
 def _latest_results(results_dir, limit=5):
@@ -414,6 +426,11 @@ def builtin_snapshot(cfg):
         "nudges": {"inbox_dir": cfg.get("inbox_dir", ""), "results_head": _results_head(cfg.get("results"))},
         "sources": [],
     }
+    try:
+        import wake_signals as _WS
+        out["resultwatch"] = _WS.snapshot(cfg)
+    except Exception:
+        out["resultwatch"] = {"present": False}
     return out
 
 
@@ -550,6 +567,50 @@ class FileNudgeSource:
 # --------------------------------------------------------------------------- #
 # quiet hour exemptions
 # --------------------------------------------------------------------------- #
+
+_BROKEN_RE = re.compile(r"\b(?:failed|fail|blocked|block|stuck|offline|off|down|broken|error)\b", re.I)
+
+
+def _change_broken(change):
+    """True when a change line's new value looks broken (failed job, offline device)."""
+    text = str(change or "")
+    if "->" not in text:
+        return False
+    new = text.rsplit("->", 1)[1]
+    if "(absent)" in new and ("jobdir:" in text or "fleet" in text):
+        return True
+    return bool(_BROKEN_RE.search(new))
+
+
+_RAW_TEXT_PREFIXES = ("resultwatch.", "manager_results", "nudges.results_head")
+
+
+def _raw_text_line(change):
+    """Diff line that carries raw report or result text instead of a status field."""
+    path = str(change or "").split(":", 1)[0]
+    return path.startswith(_RAW_TEXT_PREFIXES)
+
+
+def _resultwatch_broken(old_snapshot, new_snapshot):
+    """Use wake_signals.classify flags for broken job/device/limit changes."""
+    try:
+        import wake_signals as _WS
+    except Exception:
+        return False
+    old = (old_snapshot or {}).get("resultwatch") if isinstance(old_snapshot, dict) else None
+    new = (new_snapshot or {}).get("resultwatch") if isinstance(new_snapshot, dict) else None
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return False
+    for key in sorted(set(old) | set(new)):
+        if old.get(key) == new.get(key):
+            continue
+        try:
+            if _WS.classify(key, old.get(key), new.get(key)).get("broken"):
+                return True
+        except Exception:
+            pass
+    return False
+
 
 def quiet_exemptions(note, snapshot, nudge_detail="", today=None):
     """Return tags like ['quiet_exemption:finished_report', 'quiet_exemption:due_item']."""
@@ -706,6 +767,20 @@ class WakeEngine:
             return {"schema": "hermes-wake-snapshot/1", "error": f"snapshot failed: {exc}",
                     "sources": []}
 
+    def _scan(self, now):
+        """Run wake_signals.scan for this tick (persists its own state beside engine state)."""
+        try:
+            import wake_signals as _WS
+        except Exception:
+            return None
+        cfg = dict(self.cfg)
+        if self.state_path and not cfg.get("scan_state"):
+            cfg["scan_state"] = str(self.state_path.with_name(self.state_path.stem + "-scan.json"))
+        try:
+            return _WS.scan(cfg, now=float(now))
+        except Exception:
+            return None
+
     def _ensure_fields(self, snap):
         """Guarantee every watcher field key exists (missing sources are not fatal)."""
         out = dict(snap or {})
@@ -725,6 +800,7 @@ class WakeEngine:
         self.last_note_hash = self.notes.note_hash(note)
         snap = self._ensure_fields(self._collect_snapshot())
         self.filter.set_baseline(snap)
+        self._scan(now)
         self.last_timer_check = now
         self.baseline_done = True
         self._save_state()
@@ -768,24 +844,53 @@ class WakeEngine:
         if (now - self.last_timer_check) < self.interval:
             return None
         self.last_timer_check = now
+        block = self.guard.timer_block(now)
+        if block:
+            # Keep filter and scan state uncommitted so the change fires once the guard frees up.
+            return {"fired": False, "reason": "timer", "suppressed": block, "changes": [],
+                    "at": fmt_pt(now), "injected": False, "hidden": True, "sink_calls": self.sink_calls}
 
         snap = self._ensure_fields(self._collect_snapshot())
         note, note_status, _raw, _warn = self.notes.read(now)
         note_hash = self.notes.note_hash(note)
         note_changed = bool(self.last_note_hash) and note_hash != self.last_note_hash
 
-        # quiet hours: timer suppressed unless exempt (finished report / due item)
+        # wake_signals decision for this tick (persists its own snapshot state)
+        dec = self._scan(now)
+        scan_wake = bool(dec and dec.get("wake"))
+        scan_exempt = (dec or {}).get("exempt") if scan_wake else None
+        scan_summary = str((dec or {}).get("summary") or "")
+
+        # quiet hours: timer suppressed unless exempt (finished report / due item / broken)
         if in_quiet_hours(now, self.cfg["quiet_start_hour"], self.cfg["quiet_end_hour"]):
             tags = quiet_exemptions(note, snap, today=pt_now(now).date())
+            _changed, qchanges, _qh = self.filter.diff(snap)
+            other = [c for c in qchanges if not str(c).startswith("resultwatch")]
+            broken = (scan_exempt == "broken"
+                      or any(_change_broken(c) for c in qchanges if not _raw_text_line(c))
+                      or _resultwatch_broken(self.filter.baseline, snap))
+            if broken and "quiet_exemption:broken" not in tags:
+                tags.append("quiet_exemption:broken")
+            if scan_exempt == "finished_report" and "quiet_exemption:finished_report" not in tags:
+                tags.append("quiet_exemption:finished_report")
+            if scan_exempt == "due" and "quiet_exemption:due_item" not in tags:
+                tags.append("quiet_exemption:due_item")
             if not tags:
                 return self._suppressed("quiet_hours", now, snap, note_status, note)
-            changes = self.filter.diff(snap)[1] + tags
+            changes = other + ([scan_summary] if scan_wake and scan_summary else []) + tags
             if note_changed:
                 changes.append("wake_note")
             return self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
                               note=note, note_status=note_status, nudge_detail=",".join(tags))
 
         changed, changes, _h = self.filter.diff(snap)
+        if dec is not None:
+            # Wake on any real change: wake_signals milestones plus non-resultwatch fields.
+            other = [c for c in changes if not str(c).startswith("resultwatch")]
+            if scan_wake:
+                other.append(scan_summary or "resultwatch change")
+            changes = other
+            changed = bool(changes)
         if note_changed:
             changes.append("wake_note")
             changed = True
@@ -850,6 +955,8 @@ class WakeEngine:
             note, now, reason, changes, checked=self._checked(snapshot), spoke=ok)
         # refresh baselines so our own write is not seen as a change next tick
         self.filter.commit(snapshot)
+        if not is_timer:
+            self._scan(now)  # a nudge wake also consumes the scan milestones it delivered
         self.guard.record_wake(now)
         self.last_note_hash = self.notes.note_hash(note)
         res = {"fired": True, "reason": reason, "suppressed": None, "changes": changes,
