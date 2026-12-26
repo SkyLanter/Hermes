@@ -15,7 +15,10 @@ add a build step and a second state format for one pure-text helper.
 2. **24 hour alert dedupe.** `ReportGate.send_alert(key, message)` sends an alert at most
    once per 24 hours for the same key, and also suppresses the same words under a
    different key inside 24 hours. After 24 hours the alert is allowed again. Windows
-   older than 24 hours are pruned from the state file.
+   older than 24 hours are pruned from the state file. Callers that deliver later (the
+   wake triage layer) ask first with the read-only `check_alert(key, message)` and mark
+   the send with `record_alert(key, message)` when it is really delivered, so the 24h
+   window starts at delivery and this gate stays the one owner of dedupe state.
 3. **Promises become job board rows.** `find_promises(text)` finds promise lines in a
    report: bullets under a `## Promises` heading, lines with a marker (`Promise:`,
    `Follow up:`, `Next step:`, `Will do:`), and sentences that commit with `will ...`.

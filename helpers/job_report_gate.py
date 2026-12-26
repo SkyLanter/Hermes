@@ -415,8 +415,12 @@ class ReportGate:
         decision = self.send_job_report(summary.job_id, summary.status, summary.message, now=now)
         return summary, decision
 
-    def send_alert(self, alert_key: str, message: str, now: datetime | None = None) -> Decision:
-        """Send an alert unless the same key or the same words went out in the last 24h."""
+    def check_alert(self, alert_key: str, message: str, now: datetime | None = None) -> Decision:
+        """Read-only: would this alert go out now? Same rules as send_alert, no state change.
+
+        Other layers that own their own delivery (for example the wake triage layer)
+        call this to ask, then call record_alert when the alert is really delivered.
+        """
         now = now_pt(now)
         key = _one_line(str(alert_key or "")).lower()
         plain = clean_plain(message)
@@ -444,11 +448,29 @@ class ReportGate:
         if hlast is not None and now - hlast < window:
             return Decision(send=False, reason="same words inside 24h", key=key,
                             next_allowed=iso(hlast + window))
+        return Decision(send=True, reason="first alert", message=plain, key=key)
+
+    def record_alert(self, alert_key: str, message: str, now: datetime | None = None) -> Decision:
+        """Record an alert as sent right now, so the same key and words stay quiet for 24h."""
+        now = now_pt(now)
+        key = _one_line(str(alert_key or "")).lower()
+        plain = clean_plain(message)
+        if not key:
+            raise ValueError("alert key is required")
+        if not plain:
+            raise ValueError("message is empty after cleaning")
         self.state["alerts"][key] = iso(now)
-        self.state["alert_hashes"][digest] = iso(now)
+        self.state["alert_hashes"][_message_hash(plain)] = iso(now)
         self._prune(now)
         self._save()
         return Decision(send=True, reason="first alert", message=plain, key=key)
+
+    def send_alert(self, alert_key: str, message: str, now: datetime | None = None) -> Decision:
+        """Send an alert unless the same key or the same words went out in the last 24h."""
+        decision = self.check_alert(alert_key, message, now=now)
+        if not decision.send:
+            return decision
+        return self.record_alert(alert_key, decision.message, now=now)
 
 
 # ---------------------------------------------------------------------------

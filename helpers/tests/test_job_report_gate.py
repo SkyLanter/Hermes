@@ -249,6 +249,42 @@ class AlertDedupeTest(unittest.TestCase):
         d = gate.ReportGate(self.state).send_alert("k1", "disk is low", now=T0 + timedelta(hours=1))
         self.assertFalse(d.send)
 
+    def test_check_alert_is_read_only_and_record_alert_marks_sent(self):
+        g = gate.ReportGate(self.state)
+        first = g.check_alert("wake:k1", "wake message", now=T0)
+        self.assertTrue(first.send)
+        self.assertFalse(self.state.exists())
+        # asking twice changes nothing, still allowed
+        self.assertTrue(g.check_alert("wake:k1", "wake message", now=T0 + timedelta(hours=1)).send)
+        self.assertFalse(self.state.exists())
+        rec = g.record_alert("wake:k1", "wake message", now=T0 + timedelta(hours=2))
+        self.assertTrue(rec.send)
+        self.assertTrue(self.state.exists())
+        # recorded at delivery time (T0+2h): 23h59m from then is suppressed, 24h01m is allowed
+        later = T0 + timedelta(hours=25, minutes=59)
+        self.assertFalse(g.check_alert("wake:k1", "wake message", now=later).send)
+        after = T0 + timedelta(hours=26, minutes=1)
+        self.assertTrue(g.check_alert("wake:k1", "wake message", now=after).send)
+
+    def test_check_alert_rejects_empty_key_or_message(self):
+        g = gate.ReportGate(self.state)
+        with self.assertRaises(ValueError):
+            g.check_alert("", "hello", now=T0)
+        with self.assertRaises(ValueError):
+            g.check_alert("k", "   ", now=T0)
+        with self.assertRaises(ValueError):
+            g.record_alert("", "hello", now=T0)
+        with self.assertRaises(ValueError):
+            g.record_alert("k", "   ", now=T0)
+
+    def test_record_alert_does_not_apply_dedupe_itself(self):
+        # record_alert is the mark-sent step; the caller decides and may stamp a later time
+        g = gate.ReportGate(self.state)
+        g.record_alert("wake:k2", "second", now=T0)
+        raw = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertIn("wake:k2", raw["alerts"])
+        self.assertFalse(g.check_alert("wake:k2", "second", now=T0 + timedelta(hours=1)).send)
+
     def test_state_prunes_old_alerts(self):
         g = gate.ReportGate(self.state)
         g.send_alert("old-key", "old thing", now=T0)
