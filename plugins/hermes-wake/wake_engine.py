@@ -955,6 +955,8 @@ class WakeEngine:
             note, now, reason, changes, checked=self._checked(snapshot), spoke=ok)
         # refresh baselines so our own write is not seen as a change next tick
         self.filter.commit(snapshot)
+        if not is_timer:
+            self._scan(now)  # a nudge wake also consumes the scan milestones it delivered
         self.guard.record_wake(now)
         self.last_note_hash = self.notes.note_hash(note)
         res = {"fired": True, "reason": reason, "suppressed": None, "changes": changes,

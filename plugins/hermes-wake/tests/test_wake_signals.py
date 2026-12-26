@@ -365,6 +365,20 @@ class TestJobDirAndQuietBroken(Base):
         self.assertFalse(res.get("fired")); self.assertEqual(res.get("suppressed"), "quiet_hours")
         self.assertEqual(calls, [])
 
+    def test_engine_nudge_wake_does_not_double_wake_timer(self):
+        import wake_engine as E
+        import wake_note as WN
+        state = Path(self.t.name) / "engine-double.json"
+        calls = []
+        eng = E.WakeEngine(lambda p, m: calls.append(m) or True, cfg=self.cfg, note_module=WN, state_path=state)
+        eng.prime(NOON)
+        self.edit(self.results, "4/9", "5/9")
+        eng.nudge("boss_message:d", "hi")
+        self.assertTrue(eng.poll(NOON + 1).get("fired"))
+        res = eng.poll(NOON + 301)
+        self.assertFalse(res.get("fired")); self.assertEqual(res.get("suppressed"), "no_change")
+        self.assertEqual(len(calls), 1)
+
     def test_raw_text_diff_lines_are_not_broken(self):
         import wake_engine as E
         for c in ("resultwatch.job:W-1:head: (absent) -> retry failed tests",
