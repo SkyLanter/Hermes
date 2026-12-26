@@ -89,7 +89,7 @@ def gate(root: Path, plan: dict, start, log, make_fix, now=None) -> str:
         if not cfg["enabled"]:
             r["status"] = "skipped-off"
             return "done"
-        if r["round"] == 1 and not in_scope(plan):
+        if r["round"] == 1 and cfg.get("auto_review_scope", "code-pr-tuning") != "all" and not in_scope(plan):
             r["status"] = "skipped-scope"
             return "done"
         bad = [why for why in (reviewer_slot.unsupported(rv) for rv in reviewer_slot.reviewers_of(cfg)) if why]
@@ -128,14 +128,18 @@ def gate(root: Path, plan: dict, start, log, make_fix, now=None) -> str:
         r["verdicts"] = {str(k): (x.get("verdict") if isinstance(x, dict) else None)
                          for k, x in v["verdicts"].items()}
     if v.get("status") == "limit":
-        r.update(status="waiting-limit", reset_at=float(v.get("reset_at") or now + 5 * 3600), errors=r["errors"] + 1)
+        try:
+            reset_at = float(v.get("reset_at") or now + 5 * 3600)
+        except (TypeError, ValueError):
+            reset_at = now + 5 * 3600
+        r.update(status="waiting-limit", reset_at=reset_at, errors=r["errors"] + 1)
         _signal(plan, "plan_change", "review is waiting for the usage limit to reset", f"revlimit{r['round']}")
         return "running"
     verdict = parse_verdict(v.get("text")) if v.get("status") == "ok" else "error"
     if verdict == "pass":
         names = [rv["name"] for rv in reviewer_slot.reviewers_of(r["settings"])]
-        got = {str(k): (x.get("verdict") if isinstance(x, dict) else None)
-               for k, x in (v.get("verdicts") or {}).items() if isinstance(v.get("verdicts"), dict)}
+        vd = v.get("verdicts") if isinstance(v.get("verdicts"), dict) else {}
+        got = {str(k): (x.get("verdict") if isinstance(x, dict) else None) for k, x in vd.items()}
         require_all = bool(r["settings"].get("require_all", True))
         ok = (all(val == "pass" for val in got.values()) if require_all
               else any(val == "pass" for val in got.values()))

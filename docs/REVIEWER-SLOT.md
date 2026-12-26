@@ -87,3 +87,6 @@ with `require_all` defaulting to true. No manual migration is needed.
   including fix briefs added by `make_fix`. Wiring that call into the orchestrator's `advance()`
   loop is a separate step; this PR ships the staged reviewer slot modules and config only and does
   not modify the live orchestrator.
+- `auto_review_scope` `"code-pr-tuning"` skips small research or writing plans with no PR and no
+  tuning words; `"all"` reviews every plan. `when_limit_hit` is validated and stored by the loader;
+  the gate always queues until the limit resets, and a fallback model is not acted on in this PR.

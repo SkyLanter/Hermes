@@ -457,11 +457,60 @@ class Shipped(Base):
         self.assertEqual(plan["reviewer"]["verdicts"], {"deepseek-1214": "limit", "opus-5.6": "error"})
 
     def test_cli_bad_settings_file_exits_1(self):
+        import io
+        from contextlib import redirect_stdout
         import reviewer_slot
         bad = dict(NEW, reviewers=[{k: v for k, v in R1.items() if k != "cli"}])
         p = self.cfgfile(bad)
-        self.assertEqual(reviewer_slot.main(["status", "--config", str(p)]), 1)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = reviewer_slot.main(["status", "--config", str(p)])
+        self.assertEqual(rc, 1)
+        self.assertIn("field 'cli'", buf.getvalue())
         self.assertEqual(reviewer_slot.main(["on", "--config", str(p)]), 1)
+
+    def test_gate_bad_verdicts_container_and_bad_reset_at(self):
+        self.cfgfile(dict(NEW, reviewers=[dict(D1), dict(R1)], enabled=True))
+        plan = self.gate_plan()
+
+        def start(root, plan, settings, out_path):
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps({"status": "ok", "text": "x\nREVIEW: PASS",
+                "verdicts": ["deepseek-1214", "opus-5.6"]}), encoding="utf-8")
+
+        a = reviewer_gate.gate(self.root, plan, start, lambda m: None, lambda *a: None, now=100.0)
+        b = reviewer_gate.gate(self.root, plan, start, lambda m: None, lambda *a: None, now=101.0)
+        self.assertEqual((a, b), ("running", "running"))
+        self.assertEqual(plan["reviewer"]["errors"], 1)
+        self.assertNotEqual(plan["reviewer"]["status"], "pass")
+
+        plan2 = self.gate_plan()
+
+        def start2(root, plan, settings, out_path):
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps({"status": "limit", "reset_at": "soon",
+                "verdicts": {"deepseek-1214": {"verdict": "limit"}, "opus-5.6": {"verdict": "limit"}}}),
+                encoding="utf-8")
+
+        a = reviewer_gate.gate(self.root, plan2, start2, lambda m: None, lambda *a: None, now=100.0)
+        b = reviewer_gate.gate(self.root, plan2, start2, lambda m: None, lambda *a: None, now=101.0)
+        self.assertEqual((a, b), ("running", "running"))
+        self.assertEqual(plan2["reviewer"]["status"], "waiting-limit")
+        self.assertGreater(plan2["reviewer"]["reset_at"], 101.0 + 4 * 3600)
+
+    def test_auto_review_scope_all_reviews_small_research(self):
+        self.cfgfile(dict(NEW, reviewers=[dict(D1), dict(R1)], enabled=True, auto_review_scope="all"))
+        piece = self.root / "piece"
+        piece.mkdir(exist_ok=True)
+        (piece / "brief.md").write_text("brief", encoding="utf-8")
+        (piece / "result.md").write_text("done", encoding="utf-8")
+        plan = {"work_id": "W-2", "goal": "x", "briefs": [{"kind": "research"}], "results": [str(piece / "result.md")],
+                "opened_prs": [], "reviewer": {"status": "pending", "round": 1, "fix_rounds": 0, "errors": 0}}
+        calls = []
+        out = reviewer_gate.gate(self.root, plan, lambda *a: calls.append(a), lambda m: None, lambda *a: None)
+        self.assertEqual(out, "running")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(plan["reviewer"]["status"], "running")
 
     def test_one_reviewer_raising_does_not_stop_the_other(self):
         import review_runner

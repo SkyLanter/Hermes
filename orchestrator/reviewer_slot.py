@@ -535,7 +535,7 @@ def main(argv=None):
         return 0
     except ValueError as e:
         bad_file = isinstance(e, (SettingsError, json.JSONDecodeError)) or str(e) == "bad settings"
-        why = "settings file unreadable" if bad_file else str(e)
+        why = "settings file unreadable" if isinstance(e, json.JSONDecodeError) or str(e) == "bad settings" else str(e)
         if a.cmd == "say":
             log_say(path, text, "failed: " + why)
         print(f"Reviewer: {why}, nothing changed.")
