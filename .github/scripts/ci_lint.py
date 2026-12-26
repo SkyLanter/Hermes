@@ -42,6 +42,8 @@ def lint_python(rel: str, path: Path, errors: list[str]) -> None:
         errors.append(f"python syntax: {rel}:{exc.lineno}: {exc.msg}")
     except UnicodeDecodeError as exc:
         errors.append(f"python encoding: {rel}: {exc}")
+    except ValueError as exc:
+        errors.append(f"python source: {rel}: {exc}")
 
 
 def lint_yaml(rel: str, path: Path, errors: list[str]) -> None:

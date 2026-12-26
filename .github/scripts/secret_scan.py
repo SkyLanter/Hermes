@@ -31,7 +31,7 @@ RULES: list[tuple[str, re.Pattern[str]]] = [
         "secret_assignment",
         re.compile(
             r"(?i)\b(?:password|passwd|secret(?:_key)?|access_token|refresh_token|api[_-]?key)\b"
-            r"\s*[:=]\s*[\"']?[A-Za-z0-9_\-./+]{16,}"
+            r"\s*[:=]\s*[\"']?([A-Za-z0-9_\-./+]{16,})"
         ),
     ),
 ]
@@ -67,7 +67,7 @@ def scan_text(rel: str, text: str) -> list[str]:
             m = rx.search(line)
             if not m:
                 continue
-            if name == ASSIGNMENT_RULE and any(mk in m.group(0).lower() for mk in PLACEHOLDER_MARKERS):
+            if name == ASSIGNMENT_RULE and any(mk in m.group(1).lower() for mk in PLACEHOLDER_MARKERS):
                 continue
             hits.append(f"{rel}:{lineno}: {name}")
     return hits
