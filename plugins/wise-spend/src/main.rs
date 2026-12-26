@@ -158,7 +158,7 @@ fn run_plan(args: &[String]) -> i32 {
         },
         None => StatusCache::new(),
     };
-    let mut decision = match plan_turn(&question, now, &reads, &mut cache, &signals, ttl) {
+    let decision = match plan_turn(&question, now, &reads, &mut cache, &signals, ttl) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("{}", e);
@@ -177,7 +177,6 @@ fn run_plan(args: &[String]) -> i32 {
         }
     }
     println!("{}", decision.to_json().to_pretty());
-    let _ = &mut decision;
     0
 }
 

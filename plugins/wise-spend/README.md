@@ -142,5 +142,13 @@ scenario, and the CLI binary via `CARGO_BIN_EXE_wise-spend`).
   are deferred, not guessed.
 - The token estimate is a model (context re-sent per call), not a live meter.
   Swap in real usage numbers from the cost footer when a live run exists.
+- The cache key is the normalized question wording only, not the target.
+  Two status questions with identical wording about different targets inside
+  the TTL would share one entry. A later version can key on target plus
+  question.
+- In the estimate, a cache hit charges the embedded value once in the
+  answering turn and does not grow the stored context afterwards, while a
+  baseline read does grow it. That is slightly generous to the wise policy in
+  later turns; the per-turn figures in the table are the per-turn truth.
 - Not wired into Hermes yet: no plugin hook, no config change, no install on
   any machine. That wiring is the next PR, after Boss reviews this one.
