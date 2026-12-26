@@ -522,6 +522,30 @@ class TestHeadGuardNUC1NeverTakesAJob(unittest.TestCase):
         self.assertEqual(j["state"], "queued")
         self.assertEqual(env.pushes, [])
 
+    def test_54_default_cfg_routing_targets_only_workers(self):
+        c = disp.DEFAULT_CFG
+        d = disp.D.__new__(disp.D)
+        refs = [c["primary"]] + list(c.get("balance_devices") or []) + [n for v in c["difficulty_map"].values() for n in v]
+        for n in refs:
+            dev = c["devices"].get(n, {})
+            self.assertNotIn(str(n).lower(), disp.FORBIDDEN_DEVICES)
+            self.assertNotIn(str(dev.get("ssh", "")).lower(), disp.FORBIDDEN_DEVICES)
+            self.assertFalse(d.is_head(n, dev), "%s must not be a head" % n)
+        for n in ("nuc2", "nuc3"):
+            self.assertIn(n, c["devices"])
+            self.assertFalse(d.is_head(n, c["devices"][n]))
+
+    def test_55_direct_launch_on_forbidden_device_is_refused(self):
+        devices = {"scar": {"ssh": "scar", "ram_gate_pct": 50, "max_jobs": None},
+                   "acer": {"ssh": "acer", "ram_gate_pct": 50, "max_jobs": None},
+                   "nuc3": {"ssh": "nuc3", "ram_gate_pct": 92, "max_jobs": None}}
+        for name in ("scar", "acer"):
+            j = mkjob("j_" + name)
+            env, d, cfg, rep = self.make(devices, jobs=[j], rams={name: 5, "nuc3": 50})
+            self.assertFalse(d.launch(cfg, j, name))
+            self.assertEqual(j["state"], "queued")
+            self.assertEqual(env.pushes, [])
+
     def test_52_worker_named_nuc2_or_nuc3_is_not_mistaken_for_head(self):
         for name in ("nuc2", "nuc3", "nuc20", "nuc10", "nuc-10"):
             devices = {name: {"ssh": name, "ram_gate_pct": 92, "max_jobs": None}}

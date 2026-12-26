@@ -34,19 +34,25 @@ of the stale Dec 16 14:12 snapshot (48759 bytes) the staged patch used.
 The rebase also adds the head guard: the head NUC 1 device (device key `nuc` or
 `nuc1`, any ssh/hostname alias of those, or any device marked `head` or
 `role: head`) is refused in `can_take()` and never returned by `pick()`; the
-direct `launch()` path refuses it too. Scar and Acer stay refused. Workers
-(`nuc2`, `nuc3`) keep the parallel pick behaviour: least-loaded eligible worker,
-fresh RAM reading after every launch, 92% ceiling, 14 jobs per worker cap.
+direct `launch()` path refuses it too. Scar and Acer stay refused in
+`can_take()`, `pick()` and direct `launch()`. The shipped `DEFAULT_CFG` now
+lists workers `nuc2` and `nuc3` only (primary `nuc2`, difficulty map on both),
+so a fresh config has eligible workers instead of only the head and forbidden
+machines. Workers (`nuc2`, `nuc3`) keep the parallel pick behaviour:
+least-loaded eligible worker, fresh RAM reading after every launch, 92%
+ceiling, 14 jobs per worker cap.
 
 ## Tests
 
     python -B -m unittest discover -s orchestrator/tests -p "test_*.py" -v
     python device-router/tests/test_parallel_dispatch.py
 
-The orchestrator suite has 19 tests; the dispatcher suite has 24 parallel
-tests, 8 head-guard tests for NUC 1 rejection and worker acceptance, and 1
-default-config test (33 total), stdlib only.
+The orchestrator suite has 20 tests; the dispatcher suite has 24 parallel
+tests plus 11 head-guard and forbidden-device tests for NUC 1 rejection,
+Scar/Acer refusal (can_take, pick and direct launch), default config worker
+targets and worker acceptance (35 total), stdlib only.
 
-`DEFAULT_CFG` now lists the two workers `nuc2` and `nuc3` (and marks `nuc` as
-`head`), so a missing or partial config.json still routes to a real worker
-instead of only to the refused head and forbidden Scar/Acer.
+`DEFAULT_CFG` marks `nuc` as `head` and routes `balance_devices` and
+`difficulty_map` to workers `nuc2` and `nuc3`, so a missing or partial
+config.json still has eligible workers instead of only the refused head and
+forbidden Scar/Acer.

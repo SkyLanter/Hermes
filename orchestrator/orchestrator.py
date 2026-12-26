@@ -520,7 +520,9 @@ def validate(plan):
             for n in raw_needs:
                 if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= len(subs):
                     raise ValueError("needs must be 1-based piece numbers in this plan")
-                if not isinstance(subs[n - 1], dict) or subs[n - 1].get("phase", 1) >= phase:
+                dep = subs[n - 1]
+                dep_phase = dep.get("phase", 1) if isinstance(dep, dict) else None
+                if isinstance(dep_phase, bool) or not isinstance(dep_phase, int) or dep_phase not in (1, 2, 3) or dep_phase >= phase:
                     raise ValueError("needs may only name pieces in an earlier phase")
                 needs.append(n)
             needs = sorted(set(needs))

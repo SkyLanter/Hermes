@@ -50,7 +50,7 @@ DEFAULT_CFG = {
         "scar": {"ssh": "scar", "ram_gate_pct": 85, "max_jobs": None},
         "acer": {"ssh": "acer", "ram_gate_pct": 85, "max_jobs": None},
     },
-    "primary": "nuc",
+    "primary": "nuc2",
     "balance_devices": ["nuc2", "nuc3"],
     "difficulty_map": {"hard": ["nuc2", "nuc3"], "easy": ["nuc2", "nuc3"]},
     "hard_keywords": ["game", "phaser", "code", "coding", "build", "playwright", "fix", "bug", "deploy", "app",
@@ -658,6 +658,9 @@ class D:
     # ---- launch / collect ---------------------------------------------------------------------------------
     def launch(self, c, j, name):
         dev = c["devices"][name]
+        if str(name).lower() in FORBIDDEN_DEVICES or str((dev or {}).get("ssh", "")).lower() in FORBIDDEN_DEVICES:
+            log(f"LAUNCH-REFUSED forbidden device {name} for {j.get('id')}")
+            return False
         if self.is_head(name, dev):
             log(f"LAUNCH-REFUSED head device {name} for {j.get('id')}")
             return False

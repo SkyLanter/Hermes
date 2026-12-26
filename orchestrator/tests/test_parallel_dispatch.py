@@ -125,6 +125,16 @@ class ValidateNeedsTests(unittest.TestCase):
         self.assertFalse(orch.piece_ready(plan, plan["briefs"][0], {"s1": False, "s2": False}))
         self.assertTrue(orch.piece_ready(plan, plan["briefs"][0], {"s1": False, "s2": True}))
 
+    def test_needs_to_invalid_phase_piece_raises_value_error(self):
+        for bad_phase in (None, "1", 0, True):
+            with self.subTest(bad_phase=bad_phase):
+                with self.assertRaises(ValueError) as cm:
+                    orch.validate({"subagents": [
+                        {"piece": "a", "done_means": "x", "kind": "coding", "phase": 2, "needs": [2]},
+                        {"piece": "b", "done_means": "x", "kind": "coding", "phase": bad_phase},
+                    ]})
+                self.assertIn("earlier phase", str(cm.exception))
+
     def test_breadth_cap_is_28_pieces(self):
         self.assertEqual(orch.MAX_SUBAGENTS, 28)
         subs = [{"piece": f"p{i}", "done_means": "x", "kind": "coding", "phase": 1} for i in range(28)]
