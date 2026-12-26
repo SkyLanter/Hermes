@@ -131,6 +131,9 @@ wake-collector --status-cache <cache.json> --summary
   summary prints one `CACHE ...` line. `cache`, `status_fresh` and
   `status_as_of_pt` are volatile keys, so `--compare` and `stable_hash` do not
   move on cache annotation alone.
+- The snapshot's own age buckets (router heartbeat, FLEET updated) are as of
+  `cached_at_pt`. Readers that need a stricter live check refresh themselves or
+  lower `--cache-max-age`.
 - Library entry point: `status_cache::load_or_collect(cache_path, now, max_age, collect_live)`.
 - Tests: `tests/status_cache.rs` (cache hit under 30 min with no live collect,
   live refresh at and after 30 min, stale never fresh, missing/corrupt/future
