@@ -490,8 +490,12 @@ def find_promises(text: str) -> list[Promise]:
         m = PROMISE_PREFIX_RE.match(line)
         if m:
             line = m.group(1).strip()
-        elif not section and not PROMISE_WILL_RE.search(line):
-            return
+        elif not section:
+            if not PROMISE_WILL_RE.search(line):
+                return
+            # A long paragraph with one "will" promise gets trimmed to that sentence.
+            parts = re.split(r"(?<=[.!?])\s+", line)
+            line = next((p for p in parts if PROMISE_WILL_RE.search(p)), line)
         text_out = clean_plain(line)
         if len(text_out) < 8:
             return

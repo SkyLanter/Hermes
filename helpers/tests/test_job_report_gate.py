@@ -302,6 +302,11 @@ class PromiseTest(unittest.TestCase):
             "I will check the watcher output tomorrow.",
         ])
 
+    def test_will_sentence_is_cut_out_of_a_paragraph(self):
+        text = "The sky is blue today. I will check the watcher output tomorrow. Not a promise here.\n"
+        ps = gate.find_promises(text)
+        self.assertEqual([p.text for p in ps], ["I will check the watcher output tomorrow."])
+
     def test_section_dedupe_and_empty_markers(self):
         text = (
             "## Promises\n"
