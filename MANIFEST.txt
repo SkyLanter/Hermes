@@ -1,7 +1,7 @@
 # Included files manifest: sha256  bytes  path  | source (sha256 over the committed LF-normalized file bytes)
 d60f352d0db1404c70afb4bb8b2ca3fd1c610572aa40720e8a0b7baa7885418c       19  .gitattributes  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (written)
 a9eb36569efd4b5455cf5640cfb56078a3ad21a67069c924d0fc1cafafe90147      500  .gitignore  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (written)
-3daa305085da14b7f1b8fc7ca90afbf4258bc46085ed6d8dbbfb7d9eb926e470     4607  README.md  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s2r1 (PR #3 handover mode)
+6d68164e5fd1a5bc10e631a7391ae560964c6c7ffea9b99f74b0721d96e42b75     4618  README.md  | NUC2 job 20261226-024034-o-2e474e5a8904-p1s3r1 (PR #3 approve-once drift goals)
 bb1539e5731e6410d7e102cc5ed855a5d8e9f1ac9638a9ef4669f1809047e98f     6779  orchestrator/handoff.py  | repo-master (sibling import, not present on this host)
 f5435a7e0405b23b2402e2035906a144dd4f6ef6a63dcd9c7a4bc6189b029026    87286  orchestrator/orchestrator.py  | repo-master (sibling import, not present on this host)
 054f10060d43b462dcd3c9efb93942a221b0581dc30636843c6870de33ec20bd    17423  orchestrator/reviewer_slot_live.py  | NUC2:C:\AI\shared\omh7-review\reviewer_slot_live.py
