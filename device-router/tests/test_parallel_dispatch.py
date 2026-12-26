@@ -137,6 +137,9 @@ class DispEnv:
         d.reports = {}
         d.down_since = {}
         d.last_status_post = 0
+        d.avoided = {}
+        d.pending_since = {}
+        d.device_failures = {}
         d.review = lambda c: None
         self.d = d
         return d
@@ -214,13 +217,13 @@ class TestDispatcherParallel(unittest.TestCase):
         d.reports["nuc2"]["ram"] = 91.9
         self.assertTrue(d.can_take(cfg, "nuc2")[0])
 
-    def test_26_lower_config_gate_still_applies(self):
+    def test_26_lower_config_gate_is_ignored_only_the_92_gate_applies(self):
         cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 80, "max_jobs": None}})
         env, d, _ = self.make(cfg, [mkjob("j1")], {"nuc2": 85})
-        self.assertFalse(d.can_take(cfg, "nuc2")[0])
         d.tick()
-        self.assertEqual(len(env.running()), 0)
-        self.assertEqual(len(env.queued()), 1)
+        self.assertEqual(len(env.running()), 1, "only the 92% gate decides room; a lower config gate is ignored")
+        self.assertEqual(len(env.queued()), 0)
+        self.assertTrue(d.can_take(cfg, "nuc2")[0])
 
     def test_27_ram_spike_read_after_a_launch_stops_further_launches_in_same_tick(self):
         cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}})
@@ -415,6 +418,108 @@ class TestDispatcherParallel(unittest.TestCase):
         self.assertEqual(len(env.running()), 28, "both workers run 14 pieces concurrently in the same tick")
         self.assertEqual(len(env.queued()), 2)
         self.assertEqual(len(env.pushes), 28)
+
+
+    # ---- H. worker utilization: live RAM, 92% gate only, no reserve, stale marks/pending ----
+    def test_45_default_worker_gates_are_all_92_and_no_reserve_constant(self):
+        for n in ("nuc2", "nuc3"):
+            self.assertEqual(disp.DEFAULT_CFG["devices"][n]["ram_gate_pct"], 92)
+        self.assertEqual(disp.RAM_GATE_MAX, 92.0)
+        self.assertFalse(hasattr(disp, "RAM_RESERVE_GB"))
+        self.assertFalse(hasattr(disp, "RAM_RESERVE_MB"))
+
+    def test_46_no_ram_reserve_math_blocks_a_worker_under_the_gate(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None, "ram_reserve_gb": 2}})
+        env, d, rep = self.make(cfg, [mkjob("j1")], {"nuc2": 91.5})
+        d.reports = {"nuc2": {"at": time.time() + 5, "ram": 91.5, "worker_alive": True, "jobs": {}, "pending": [],
+                               "mem_free_gb": 1.9, "ram_total_gb": 24.0}}
+        d.dispatch_ready(cfg)
+        self.assertEqual(len(env.running()), 1, "1.9 GB free at 91.5% RAM still launches (no 2GB reserve)")
+
+    def test_47_pending_names_are_not_projected_into_ram(self):
+        cfg = make_cfg(DEV2)
+        env, d, _ = self.make(cfg, [mkjob("j1")], {"nuc2": 60, "nuc3": 60})
+        d.reports = {"nuc2": {"at": time.time() + 5, "ram": 60, "worker_alive": True, "jobs": {},
+                               "pending": ["x1", "x2", "x3", "x4", "x5"]}}
+        d.dispatch_ready(cfg)
+        self.assertEqual(len(env.running()), 1)
+        self.assertEqual(d.jobs["j1"]["device"], "nuc2")
+
+    def test_48_stale_avoid_mark_expires_and_is_cleared(self):
+        cfg = make_cfg(DEV2)
+        env, d, _ = self.make(cfg, [mkjob("j1")], {"nuc2": 50, "nuc3": 60})
+        d.avoided = {"nuc2": time.time() - 1, "nuc3": time.time() + 300}
+        d.prune_avoided()
+        self.assertNotIn("nuc2", d.avoided)
+        self.assertIn("nuc3", d.avoided)
+        self.assertFalse(d.is_avoided("nuc2"))
+        d.avoided = {"nuc2": time.time() - 5}
+        d.tick()
+        self.assertEqual(d.jobs["j1"]["device"], "nuc2", "expired avoid mark must not divert a job")
+
+    def test_49_soft_avoid_mark_falls_back_and_clears_on_launch(self):
+        cfg = make_cfg(DEV2)
+        env, d, _ = self.make(cfg, [mkjob("j1")], {"nuc2": 50, "nuc3": 95})
+        d.mark_avoid("nuc2", 300, "test")
+        d.tick()
+        self.assertEqual(d.jobs["j1"]["device"], "nuc2", "avoided worker still used when it is the only one with room")
+        self.assertNotIn("nuc2", d.avoided, "a successful launch clears the soft avoid mark")
+
+    def test_50_single_failure_does_not_avoid_a_worker(self):
+        cfg = make_cfg(DEV2)
+        j = mkjob("j1")
+        j.update({"state": "running", "device": "nuc2", "key": "j1__a1", "attempt": 1,
+                  "counted_attempts": 1, "started": time.time()})
+        env, d, _ = self.make(cfg, [j], {"nuc2": 50, "nuc3": 50})
+        d.requeue(cfg, j, "exit=1")
+        self.assertEqual(j["state"], "queued")
+        self.assertNotIn("nuc2", d.avoided)
+        self.assertFalse(d.is_avoided("nuc2"))
+        d.tick()
+        self.assertEqual(len(env.running()), 1, "one failure must not stop the worker taking the retry")
+
+    def test_51_repeated_failures_only_then_soft_avoid(self):
+        cfg = make_cfg(DEV2)
+        env, d, _ = self.make(cfg, [], {"nuc2": 50, "nuc3": 50})
+        d.note_device_failure(cfg, "nuc2", "exit=1")
+        self.assertNotIn("nuc2", d.avoided)
+        d.note_device_failure(cfg, "nuc2", "exit=1")
+        self.assertNotIn("nuc2", d.avoided)
+        d.note_device_failure(cfg, "nuc2", "exit=1")
+        self.assertTrue(d.is_avoided("nuc2"))
+
+    def test_52_stale_pending_entry_expires_and_job_is_requeued(self):
+        cfg = make_cfg(DEV2, pending_ttl_s=5)
+        j = mkjob("j1")
+        j.update({"state": "running", "device": "nuc2", "key": "j1__a1", "attempt": 1,
+                  "counted_attempts": 1, "started": time.time() - 600})
+        env, d, _ = self.make(cfg, [j], {"nuc2": 50, "nuc3": 50})
+        d.pending_since = {("nuc2", "j1__a1"): time.time() - 60}
+        d.reports = {"nuc2": {"at": time.time() + 5, "ram": 50, "worker_alive": True, "jobs": {}, "pending": ["j1__a1"]},
+                     "nuc3": {"at": time.time() + 5, "ram": 50, "worker_alive": True, "jobs": {}, "pending": []}}
+        d.collect(cfg)
+        self.assertEqual(j["state"], "queued", "stale pending entry must not hold a job forever")
+        self.assertIn("stale pending", j["history"][-1].get("why", ""))
+
+    def test_53_dispatch_wait_rechecks_live_ram_and_launches_as_room_opens(self):
+        cfg = make_cfg(DEV2, dispatch_wait_s=0.01, dispatch_wait_max_s=1.0)
+        env, d, rep = self.make(cfg, [mkjob("j1")],
+                                {"nuc2": [95, 50, 50, 50, 50], "nuc3": [95, 95, 95, 95, 95]})
+        t0 = time.monotonic()
+        d.tick()
+        self.assertEqual(len(env.running()), 1, "wait loop must launch once live RAM drops under 92%")
+        self.assertEqual(d.jobs["j1"]["device"], "nuc2")
+        self.assertLess(time.monotonic() - t0, 2.0)
+
+    def test_54_both_workers_stay_busy_and_nothing_sits_queued_with_room(self):
+        cfg = make_cfg(DEV2)
+        jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(8)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 60})
+        d.tick()
+        self.assertEqual(len(env.running("nuc2")), 4)
+        self.assertEqual(len(env.running("nuc3")), 4)
+        self.assertEqual(len(env.queued()), 0)
+        self.assertEqual(len(env.running()), 8)
 
 
 # ======================================================================================

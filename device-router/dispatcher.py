@@ -8,9 +8,14 @@ dropped on any machine reaches the NUC). Optional header lines at the very top o
 Routing (config.json, all values editable live):
   * Filesystem routing by config.json devices. Scar and Acer are NEVER selected (hard-coded), whatever the config says.
   * The head NUC 1 (device "nuc"/"nuc1", or any device marked head) is NEVER selected: it coordinates only.
-  * Every ready queued job is launched in the same tick, on the least-loaded eligible device, as long as that device's
-    RAM is under its gate (ceiling 92%) and it has fewer than max_jobs running (hard cap 14 per device).
-  * After each launch the device's RAM is read again; the next launch on it needs only that fresh reading, not a wait.
+  * Worker utilization: every ready queued job is launched to the least-loaded eligible device whose LIVE RAM
+    reading is under the single 92% gate and which has fewer than max_jobs running (hard cap 14). There is no
+    RAM reserve and no projected/pending RAM added to the reading: room is judged on the real reading only.
+  * Pieces are dispatched one at a time; after each launch that device's RAM is read again. When no device has
+    room, a short bounded wait loop re-reads memory so the next piece leaves the moment room opens.
+  * Soft avoid marks (avoid_device header or repeated failures) only reorder workers and expire (8 min); an
+    expired or stale mark is cleared and never holds a job. A single failure never avoids a worker.
+  * Pending entries from a worker report expire after pending_ttl_s so a stale pending name cannot hold a job.
   * If no device has room, the job stays queued; one full device never blocks a later job from another device.
 Results: C:\AI\shared\jobs\<id>\ (brief.md, status.json, result.md, output.txt, usage.json, review.md).
 Failures / lost / offline devices: re-queued up to max_retries (2). Kill switch: config.json "enabled": false
@@ -33,8 +38,13 @@ LOG = BASE / "dispatcher.log"
 PY_REMOTE = r"C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe"
 WORKER = r"C:\AI\device-router\worker.py"
 # Hard safety ceilings. Config may make these stricter, never looser.
-RAM_GATE_MAX = 92.0        # no job is launched on a device at or above this RAM percent
+RAM_GATE_MAX = 92.0        # the ONLY RAM gate: no job is launched at or above this live RAM percent
 MAX_JOBS_PER_DEVICE = 14   # hard cap of concurrent jobs on one worker
+AVOID_MARK_S = 480.0       # soft avoid mark: 8 minutes, never blocks all routing
+AVOID_AFTER_FAILURES = 3   # only repeated failures add a soft avoid mark; one failure never does
+DISPATCH_WAIT_S = 0.25     # short wait between live RAM re-checks when all workers are full
+DISPATCH_WAIT_MAX_S = 5.0  # cap on the wait loop per tick
+PENDING_TTL_S = 300.0      # a pending name older than this in worker reports is stale and ignored
 FORBIDDEN_DEVICES = {"scar", "acer"}  # never selected, even if a config enables them
 # The head NUC 1 device coordinates only and never takes a dispatched job.
 HEAD_DEVICES = {"nuc", "nuc1", "nuc-1", "nuc_1", "head"}
@@ -43,12 +53,14 @@ for _d in (QUEUE, BASE / "inbox", DROPPED):
 
 DEFAULT_CFG = {
     "enabled": True, "poll_s": 5, "poll_busy_s": 1, "settle_s": 20,
+    "dispatch_wait_s": DISPATCH_WAIT_S, "dispatch_wait_max_s": DISPATCH_WAIT_MAX_S,
+    "avoid_mark_s": AVOID_MARK_S, "avoid_after_failures": AVOID_AFTER_FAILURES, "pending_ttl_s": PENDING_TTL_S,
     "devices": {
-        "nuc": {"local": True, "ram_gate_pct": 80, "max_jobs": None, "head": True},
-        "nuc2": {"ssh": "nuc2", "ram_gate_pct": 90, "max_jobs": None},
-        "nuc3": {"ssh": "nuc3", "ram_gate_pct": 90, "max_jobs": None},
-        "scar": {"ssh": "scar", "ram_gate_pct": 85, "max_jobs": None},
-        "acer": {"ssh": "acer", "ram_gate_pct": 85, "max_jobs": None},
+        "nuc": {"local": True, "ram_gate_pct": 92, "max_jobs": None, "head": True},
+        "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None},
+        "nuc3": {"ssh": "nuc3", "ram_gate_pct": 92, "max_jobs": None},
+        "scar": {"ssh": "scar", "ram_gate_pct": 92, "max_jobs": None},
+        "acer": {"ssh": "acer", "ram_gate_pct": 92, "max_jobs": None},
     },
     "primary": "nuc2",
     "balance_devices": ["nuc2", "nuc3"],
@@ -382,6 +394,10 @@ class D:
         self.reports = {}
         self.down_since = {}
         self.last_status_post = 0
+        self.avoided = st.get("avoided", {})
+        self.pending_since = {}
+        self.device_failures = {}
+        self.prune_avoided()
         for j in self.jobs.values():
             if "counted_attempts" not in j:
                 # Crash/timeout attempts only; review fix loops do not count toward max_attempts.
@@ -419,7 +435,88 @@ class D:
                 pass
 
     def save(self):
-        sj(STATEF, {"jobs": self.jobs, "last_launch": self.last_launch})
+        sj(STATEF, {"jobs": self.jobs, "last_launch": self.last_launch, "avoided": self.avoided_map()})
+
+    # ---- soft avoid marks (8 min): prefer another worker, fall back when nothing else has room ----
+    def avoided_map(self):
+        m = getattr(self, "avoided", None)
+        if not isinstance(m, dict):
+            m = {}
+            self.avoided = m
+        return m
+
+    def prune_avoided(self, now=None):
+        """Drop every expired/stale avoid mark so an old mark can never hold a worker."""
+        m = self.avoided_map()
+        cur = time.time() if now is None else now
+        stale = []
+        for k, until in list(m.items()):
+            try:
+                if float(until) <= cur:
+                    stale.append(k)
+            except Exception:
+                stale.append(k)
+        for k in stale:
+            m.pop(k, None)
+            log(f"AVOID-CLEAR {k} (expired)")
+        return stale
+
+    def mark_avoid(self, name, seconds=None, why=""):
+        """Add a soft avoid mark on a worker for `seconds` (default 8 minutes). Never blocks all routing."""
+        if not name:
+            return None
+        s = AVOID_MARK_S if seconds is None else float(seconds)
+        until = time.time() + max(0.0, s)
+        if until <= time.time():
+            self.avoided_map().pop(str(name).lower(), None)
+            return None
+        self.avoided_map()[str(name).lower()] = until
+        log(f"AVOID {name} for {int(max(0.0, s))}s ({why or 'mark'}) until {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(until))}")
+        return until
+
+    def clear_avoid(self, name):
+        if self.avoided_map().pop(str(name).lower(), None) is not None:
+            log(f"AVOID-CLEAR {name}")
+
+    def is_avoided(self, name, now=None):
+        """True only while the soft avoid mark on this worker has not expired."""
+        m = self.avoided_map()
+        key = str(name).lower()
+        try:
+            until = float(m.get(key) or 0)
+        except Exception:
+            until = 0.0
+        if until <= 0:
+            m.pop(key, None)
+            return False
+        cur = time.time() if now is None else now
+        if cur >= until:
+            m.pop(key, None)
+            return False
+        return True
+
+    def note_device_failure(self, c, name, why=""):
+        """Count consecutive job failures per worker. One failure never avoids a worker; repeated ones get
+        a short soft avoid mark that still falls back to that worker when it is the only one with room."""
+        if not name:
+            return 0
+        if not isinstance(getattr(self, "device_failures", None), dict):
+            self.device_failures = {}
+        n = int(self.device_failures.get(str(name).lower(), 0)) + 1
+        self.device_failures[str(name).lower()] = n
+        limit = int(c.get("avoid_after_failures", AVOID_AFTER_FAILURES))
+        if limit > 0 and n >= limit:
+            self.mark_avoid(name, c.get("avoid_mark_s", AVOID_MARK_S), f"{n} consecutive failures ({why})".strip())
+            self.device_failures[str(name).lower()] = 0
+        return n
+
+    def note_device_ok(self, name):
+        """A successful launch or completion clears the failure streak and any soft avoid mark."""
+        if name:
+            if not isinstance(getattr(self, "device_failures", None), dict):
+                self.device_failures = {}
+            self.device_failures[str(name).lower()] = 0
+            self.clear_avoid(name)
 
     def jstatus(self, j):
         sj(SHARED / j["id"] / "status.json", {k: v for k, v in j.items() if k != "brief_path"})
@@ -627,7 +724,9 @@ class D:
         last = float(self.last_launch.get(name, 0))
         if float(rep.get("at", 0)) <= last:
             return None, "settling"  # need a RAM reading taken AFTER the last launch on this device
-        gate = min(float(dev.get("ram_gate_pct", RAM_GATE_MAX)), RAM_GATE_MAX)
+        # The single 92% gate from the real live RAM reading only. Per-device config gates and any
+        # reserve/projection math are ignored so no worker is idled by a stale safety margin.
+        gate = RAM_GATE_MAX
         if rep["ram"] >= gate:
             return False, f"RAM {rep['ram']}% >= {gate}%"
         mj = dev.get("max_jobs")
@@ -650,7 +749,8 @@ class D:
             if not ok:
                 continue
             running = sum(1 for x in self.jobs.values() if x["state"] == "running" and x.get("device") == name)
-            key = (running, pos)
+            # Soft avoid: a marked worker sorts after every unmarked worker that has room (fallback only).
+            key = (1 if self.is_avoided(name) else 0, running, pos)
             if best is None or key < best[0]:
                 best = (key, name)
         return best[1] if best else None
@@ -709,6 +809,7 @@ class D:
                              "ram": (self.reports.get(name) or {}).get("ram"),
                              "counted_attempt": j.get("counted_attempts"), "review_loop": review_launch})
         self.last_launch[name] = time.time()
+        self.note_device_ok(name)
         self.jstatus(j); self.save()
         log(f"START {j['id']} on {name} (key {key}, difficulty {j['difficulty']}, RAM {(self.reports.get(name) or {}).get('ram')}%, "
             f"counted_attempt={j.get('counted_attempts')}, review_loop={review_launch})")
@@ -739,6 +840,7 @@ class D:
         else:
             j["state"] = "queued"
             j["review_loop_pending"] = False
+            self.note_device_failure(c, j.get("device"), why)
             log(f"REQUEUE {j['id']} ({why}) retry {j['retries']} counted_attempts={counted}/{cap}")
         self.jstatus(j)
 
@@ -760,7 +862,18 @@ class D:
                 if PAUSED.exists():
                     continue
                 if j["key"] in rep.get("pending", []):
+                    # Pending names expire: a stale pending entry must never hold a job forever.
+                    if not isinstance(getattr(self, "pending_since", None), dict):
+                        self.pending_since = {}
+                    pkey = (name, j["key"])
+                    seen = self.pending_since.setdefault(pkey, time.time())
+                    if time.time() - seen <= float(c.get("pending_ttl_s", PENDING_TTL_S)):
+                        continue
+                    self.pending_since.pop(pkey, None)
+                    self.requeue(c, j, "stale pending on worker")
                     continue
+                if isinstance(getattr(self, "pending_since", None), dict):
+                    self.pending_since.pop((name, j["key"]), None)
                 if time.time() - j["started"] > 120:
                     self.requeue(c, j, "job vanished on worker")
                 continue
@@ -1031,8 +1144,7 @@ class D:
                           f"[device-router] SELF-REVIEW FAIL {j['title']}: {why} after {j['review_loops']} fix loops - parked, needs Retard")
 
     # ---- main loop ----------------------------------------------------------------------------------------
-    def tick(self):
-        c = cfg()
+    def refresh_reports(self, c):
         for name, dev in c["devices"].items():
             if dev.get("disabled"):
                 continue
@@ -1043,6 +1155,68 @@ class D:
             else:
                 self.down_since.pop(name, None)
                 self.reports[name] = rep
+
+    def has_live_worker(self, c):
+        """True when a worker that may take a job is alive AND under its max_jobs cap, so waiting for
+        RAM to free makes sense. A cap-full worker cannot open room during a short wait."""
+        for name, rep in self.reports.items():
+            if not (rep or {}).get("worker_alive"):
+                continue
+            dev = c.get("devices", {}).get(name) or {}
+            if str(name).lower() in FORBIDDEN_DEVICES or self.is_head(name, dev) or dev.get("disabled"):
+                continue
+            mj = dev.get("max_jobs")
+            mj = MAX_JOBS_PER_DEVICE if mj is None else min(int(mj), MAX_JOBS_PER_DEVICE)
+            running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
+            if running >= mj:
+                continue
+            return True
+        return False
+
+    def dispatch_ready(self, c):
+        """Dispatch queued pieces to whichever worker has room, using the live RAM reading and the 92% gate.
+
+        Never adds pending/projected RAM and never subtracts a reserve. After each launch the worker's RAM is
+        read again before the next piece. When no worker has room, a short bounded wait re-reads memory so the
+        next piece leaves the moment room opens instead of sitting queued. Soft avoid marks only reorder workers.
+        """
+        wait_s = max(0.0, float(c.get("dispatch_wait_s", DISPATCH_WAIT_S)))
+        wait_max = max(0.0, float(c.get("dispatch_wait_max_s", DISPATCH_WAIT_MAX_S)))
+        deadline = time.monotonic() + wait_max
+        launches = 0
+        while True:
+            self.prune_avoided()
+            queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
+                            key=lambda x: x.get("queued_at", 0))
+            if not queued:
+                return launches
+            placed = False
+            for j in queued:
+                name = self.pick(c, j)
+                if not name:
+                    continue
+                if self.launch(c, j, name):
+                    launches += 1
+                    placed = True
+                    rep = report(name, c["devices"].get(name, {}))  # fresh reading right after the launch
+                    if rep:
+                        self.reports[name] = rep
+                    else:
+                        self.reports.pop(name, None)
+                    break  # one piece at a time; next pass re-checks live RAM before sending another
+            if placed:
+                continue
+            if time.monotonic() >= deadline:
+                return launches
+            if wait_s <= 0 or not self.has_live_worker(c):
+                return launches
+            time.sleep(wait_s)
+            self.refresh_reports(c)
+
+    def tick(self):
+        c = cfg()
+        self.prune_avoided()
+        self.refresh_reports(c)
         paused = PAUSED.exists()
         if not paused:
             self.reconcile_retries(c)
@@ -1053,16 +1227,7 @@ class D:
         active = c.get("enabled", True) and not (BASE / "STOP").exists() and not paused
         if active:
             self.enforce_attempt_cap(c)
-            for j in sorted([x for x in self.jobs.values() if x["state"] == "queued"], key=lambda x: x["queued_at"]):
-                name = self.pick(c, j)
-                if not name:
-                    continue  # no room for this one right now; later jobs may still fit on another device
-                if self.launch(c, j, name):
-                    rep = report(name, c["devices"][name])  # fresh reading right after launch
-                    if rep:
-                        self.reports[name] = rep
-                    else:
-                        self.reports.pop(name, None)
+            self.dispatch_ready(c)
         if not paused:
             try:
                 self.review(c)
