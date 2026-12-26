@@ -310,6 +310,69 @@ class LazySkillsTests(unittest.TestCase):
         self.assertEqual(other.read_text(encoding="utf-8"), "x\n")
 
 
+    def test_18_reapply_after_rollback_and_external_edit_records_fresh_baseline(self):
+        # apply, rollback, a sync rewrites one file, apply again: rollback must restore the
+        # edited bytes, not the stale first-apply backup.
+        self.apply()
+        rc, out, _ = run("rollback", "--manifest", self.manifest)
+        self.assertEqual(rc, 0, out)
+        target = self.root / "alpha/plain/SKILL.md"
+        edited = PLAIN.replace("Plain skill without metadata.", "Edited by a sync.")
+        write(target, edited)
+        edited_sha = sha(target)
+        rep = self.apply()
+        self.assertEqual(rep["changed"], 3)
+        rc, out, _ = run("rollback", "--manifest", self.manifest)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(out), {"restored": 3, "conflicts": []})
+        self.assertEqual(sha(target), edited_sha)
+        self.assertEqual(target.read_text(encoding="utf-8"), edited)
+
+    def test_19_bom_is_preserved(self):
+        f = self.root / "delta/bom/SKILL.md"
+        raw = ("\ufeff---\nname: bom\ndescription: x.\n---\n\n# B\n").encode("utf-8")
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(raw)
+        rep = self.apply()
+        self.assertEqual(rep["changed"], 4)
+        after = f.read_bytes()
+        self.assertTrue(after.startswith(b"\xef\xbb\xbf"), "BOM lost")
+        self.assertIn(KEYLINE.encode("utf-8"), after)
+        rc, out, _ = run("rollback", "--manifest", self.manifest)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(f.read_bytes(), raw)
+
+    def test_20_usage_errors_and_rollback_dry_run(self):
+        rc, out, _ = run()
+        self.assertEqual(rc, 2)
+        rc, out, _ = run("frobnicate")
+        self.assertEqual(rc, 2)
+        self.apply()
+        before = self.tree_hashes()
+        rc, out, _ = run("rollback", "--manifest", self.manifest, "--dry-run")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(out), {"restored": 3, "conflicts": []})
+        self.assertEqual(before, self.tree_hashes())
+        rc, out, _ = run("rollback", "--manifest", self.tmp / "nope.json")
+        self.assertEqual(rc, 2, out)
+
+    def test_21_multiple_roots(self):
+        other_root = self.tmp / "more"
+        write(other_root / "extra/one/SKILL.md", "---\nname: one\ndescription: x.\n---\n\n# 1\n")
+        before = sha(other_root / "extra/one/SKILL.md")
+        rc, out, err = run("apply", "--root", self.root, "--root", other_root,
+                           "--manifest", self.manifest)
+        self.assertEqual(rc, 0, out + err)
+        rep = json.loads(out)
+        self.assertEqual((rep["changed"], rep["visible"]), (4, 2))
+        man = json.loads(self.manifest.read_text("utf-8"))
+        self.assertEqual(set(man["roots"]), {str(self.root.resolve()), str(other_root.resolve())})
+        rc, out, _ = run("rollback", "--manifest", self.manifest)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(out)["restored"], 4)
+        self.assertEqual(sha(other_root / "extra/one/SKILL.md"), before)
+
+
 @unittest.skipUnless(LIVE.exists(), "live skills tree not present on this host")
 class RealTreeStagedCopyTests(unittest.TestCase):
     def test_17_real_tree_end_to_end_on_staged_copy(self):

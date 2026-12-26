@@ -192,13 +192,22 @@ def cmd_apply(a):
             rep["changed"] += 1
             if a["dry_run"]:
                 continue
+            cur_bytes = p.read_bytes()
+            cur_sha = sha(cur_bytes)
             e = known.get(str(p).lower())
-            if e is None or (bdir and not Path(e.get("backup", "")).exists()):
-                e = {"path": str(p), "action": act, "sha_before": sha(p.read_bytes())}
+            reusable = (e is not None and e.get("sha_before") == cur_sha
+                        and (bdir is None or Path(e.get("backup", "")).exists()))
+            if not reusable:
+                # first sight of this file, or the file changed since the last apply
+                # (for example a sync rewrote it): record a fresh sha_before and backup
+                # so rollback restores the bytes as they were just before this apply.
+                if e is not None:
+                    man["entries"].remove(e)
+                e = {"path": str(p), "action": act, "sha_before": cur_sha}
                 if bdir:
                     bdir.mkdir(parents=True, exist_ok=True)
-                    bp = bdir / (sha(str(p).encode())[:12] + ".bak")
-                    bp.write_bytes(p.read_bytes())
+                    bp = bdir / (sha(f"{cur_sha}:{p}".encode())[:12] + ".bak")
+                    bp.write_bytes(cur_bytes)
                     e["backup"] = str(bp)
                 man["entries"].append(e)
                 known[str(p).lower()] = e
