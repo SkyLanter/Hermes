@@ -566,7 +566,7 @@ class FileNudgeSource:
 # quiet hour exemptions
 # --------------------------------------------------------------------------- #
 
-_BROKEN_RE = re.compile(r"\b(?:failed|fail|blocked|block|stuck|offline|down|broken|error)\b", re.I)
+_BROKEN_RE = re.compile(r"\b(?:failed|fail|blocked|block|stuck|offline|off|down|broken|error)\b", re.I)
 
 
 def _change_broken(change):
@@ -574,7 +574,31 @@ def _change_broken(change):
     text = str(change or "")
     if "->" not in text:
         return False
-    return bool(_BROKEN_RE.search(text.rsplit("->", 1)[1]))
+    new = text.rsplit("->", 1)[1]
+    if "(absent)" in new and ("jobdir:" in text or "fleet" in text):
+        return True
+    return bool(_BROKEN_RE.search(new))
+
+
+def _resultwatch_broken(old_snapshot, new_snapshot):
+    """Use wake_signals.classify flags for broken job/device/limit changes."""
+    try:
+        import wake_signals as _WS
+    except Exception:
+        return False
+    old = (old_snapshot or {}).get("resultwatch") if isinstance(old_snapshot, dict) else None
+    new = (new_snapshot or {}).get("resultwatch") if isinstance(new_snapshot, dict) else None
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return False
+    for key in sorted(set(old) | set(new)):
+        if old.get(key) == new.get(key):
+            continue
+        try:
+            if _WS.classify(key, old.get(key), new.get(key)).get("broken"):
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def quiet_exemptions(note, snapshot, nudge_detail="", today=None):
@@ -804,7 +828,8 @@ class WakeEngine:
         if in_quiet_hours(now, self.cfg["quiet_start_hour"], self.cfg["quiet_end_hour"]):
             tags = quiet_exemptions(note, snap, today=pt_now(now).date())
             changed, qchanges, _qh = self.filter.diff(snap)
-            if changed and any(_change_broken(c) for c in qchanges):
+            if changed and (any(_change_broken(c) for c in qchanges)
+                            or _resultwatch_broken(self.filter.baseline, snap)):
                 tags.append("quiet_exemption:broken")
             if not tags:
                 return self._suppressed("quiet_hours", now, snap, note_status, note)

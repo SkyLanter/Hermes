@@ -216,8 +216,8 @@ class TestJobDirAndQuietBroken(Base):
         (d / "progress.md").write_text("State: blocked\nLoops: 5/9 done.\n", encoding="utf-8")
         r = self.scan()
         paths = [x["path"] for x in r["signals"]]
-        self.assertIn("jobdir:W-nostatus:state", paths)
-        self.assertIn("jobdir:W-nostatus:loops", paths)
+        self.assertIn("jobdir:W-nostatus:state_md", paths)
+        self.assertIn("jobdir:W-nostatus:progress_md", paths)
         self.assertTrue(r["wake"]); self.assertIn("5/9", r["summary"])
 
     def test_engine_quiet_broken_job_fires_hidden(self):

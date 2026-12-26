@@ -4,7 +4,6 @@ import hashlib, json, re, sys, time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 S = "hermes-wake-scan/1"; PT = timezone(timedelta(hours=-8))
-FL = set("stale overdue check blocked waiting running done paused failed stuck ready review merged".split())
 ST = re.compile(r"\b(?:state|status)\s*[:=]\s*([a-z_][a-z_-]{0,23})", re.I)
 PG = re.compile(r"\b(\d{1,3})/(\d{1,3})\b")
 VD = re.compile(r"\bverdict\s*[:=]\s*(.+)", re.I)
@@ -39,14 +38,14 @@ def snapshot(c):
         cells = [x.strip() for x in ln.strip().strip("|").split("|")]
         if not cells or set("".join(cells)) <= set("-: "): continue
         b = re.sub(r"[^a-z0-9_.-]+", "-", cells[0].lower()).strip("-")[:60] or "row"
-        w = sorted({x for x in re.findall(r"[a-z_]+", " ".join(cells[1:]).lower()) if x in FL})
-        if w: s["board:" + b] = ",".join(w)
+        row = re.sub(r"\s+", " ", " | ".join(cells[1:]).lower()).strip()[:300]
+        if row: s["board:" + b] = row
     fl = []
     for ln in _t(c.get("fleet_md")).splitlines():
         t = re.sub(r"\s+", " ", ln.strip())
         if not t or re.match(r"^(?:[-*] )?updated\b", t, re.I): continue
         t = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?(?:\s*PT)?\b|\b\d+(?:\.\d+)?\s*%\s*RAM|\b\d+\s*jobs?\b|\b\d+\s*(?:s|sec|min|minutes?)\s*ago\b", "<v>", t, flags=re.I)
-        fl.append(t[:160])
+        fl.append(t)
     if fl: s["fleet"] = "\n".join(fl)
     w = _j(c.get("watcher_state"))
     for pr in (w.get("prs") or w.get("open_prs") or []) if isinstance(w, dict) else []:
@@ -73,17 +72,17 @@ def snapshot(c):
                 continue
             jid = str(data.get("id") or d.name)[:80]
             st = str(data.get("state") or data.get("status") or "").strip().lower()[:24]
-            if not st and pmtext:
-                m = re.search(r"\b(?:state|status)\s*[:=]\s*([a-z_][a-z_-]{0,23})", pmtext, re.I)
-                if m: st = m.group(1).lower()
             if st: s["jobdir:%s:state" % jid] = st
+            if pmtext:
+                m = re.search(r"\b(?:state|status)\s*[:=]\s*([a-z_][a-z_-]{0,23})", pmtext, re.I)
+                if m: s["jobdir:%s:state_md" % jid] = m.group(1).lower()
             lp = ""
             if data.get("loops") is not None:
                 lp = "%s/%s" % (data.get("loops"), data.get("loops_total", data.get("loops")))
+                s["jobdir:%s:loops" % jid] = lp
             if pmtext:
                 m = re.search(r"loops?\s*[:=]?\s*(\d{1,3})\s*/\s*(\d{1,3})", pmtext, re.I)
-                if m: lp = "%s/%s" % (m.group(1), m.group(2))
-            if lp: s["jobdir:%s:loops" % jid] = lp
+                if m: s["jobdir:%s:progress_md" % jid] = "%s/%s" % (m.group(1), m.group(2))
     return s
 def _p(x):
     m = re.match(r"^(\d+)/(\d+)$", str(x or ""))
@@ -101,7 +100,7 @@ def classify(k, old, new):
         job, f = k[7:].rsplit(":", 1); c["job"] = job
         if old is None: c.update(type="results_edit", text="job %s status added: %s" % (job, _s(new)))
         elif new is None: c.update(type="results_edit", milestone=True, broken=True, text="job %s status removed" % job)
-        elif f == "state":
+        elif f in ("state", "state_md"):
             c["type"] = "job_blocked" if re.search(r"\b(?:block|stuck)", n) else ("job_failed" if re.search(r"\bfail", n) else ("job_done" if n in ("done", "complete", "completed") else "job_state"))
             c["broken"] = c["type"] in ("job_blocked", "job_failed")
             c["text"] = "job %s state %s to %s" % (job, _s(o), _s(n))
@@ -112,7 +111,7 @@ def classify(k, old, new):
         job, f = k[4:].rsplit(":", 1); c["job"] = job
         if old is None: c.update(type="results_edit", text="results file: section %s added" % job)
         elif new is None: c.update(type="results_edit", text="results file: section %s removed" % job)
-        elif f == "state":
+        elif f in ("state", "state_md"):
             c["type"] = "job_blocked" if re.search(r"\b(?:block|stuck)", n) else ("job_failed" if re.search(r"\bfail", n) else ("job_done" if n in ("done", "complete", "completed") else "job_state"))
             c["broken"] = c["type"] in ("job_blocked", "job_failed")
             c["text"] = "job %s state %s to %s" % (job, _s(o), _s(n))
