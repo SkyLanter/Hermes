@@ -159,6 +159,56 @@ class StartupSpeedTest(SpeedFixture):
         self.assertNotIn("handoff-late.json", eng.nudges.inbox_seen)
         self.assertEqual([e["id"] for e in eng.nudges.poll()], ["handoff:handoff-late.json"])
 
+    def test_prime_does_not_reprime_nudges_after_register_baseline(self):
+        """prime() in the background thread must keep the nudge baseline captured in register()."""
+        W = integ.load_plugin()
+        ctx = integ.FakeCtx(str(self.dir / "state"), self.cfg)
+        orig = E.WakeEngine.prime
+
+        def slow_prime(engine_self, now=None):
+            time.sleep(0.2)
+            return orig(engine_self, now)
+
+        with mock.patch.object(E.WakeEngine, "prime", slow_prime):
+            res = W.register(ctx)
+            eng = res["engine"]
+            try:
+                self.assertTrue(eng.nudges.primed, "nudge baseline must be captured in register")
+                with mock.patch.object(eng.nudges, "prime", wraps=eng.nudges.prime) as spy:
+                    (self.inbox / "handoff-mid.json").write_text("{}", encoding="utf-8")
+                    deadline = time.time() + 5.0
+                    while not eng.baseline_done and time.time() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(eng.baseline_done, "background prime never finished")
+                    self.assertEqual(spy.call_count, 0, "prime() re-primed the nudge baseline")
+            finally:
+                res["stop"].set()
+                res["thread"].join(timeout=3)
+        self.assertEqual([e["id"] for e in eng.nudges.poll()], ["handoff:handoff-mid.json"])
+
+    def test_prime_nudges_failure_is_reported_not_silent(self):
+        """A prime_nudges() failure is recorded on the engine and prime() reports the fallback."""
+        W = integ.load_plugin()
+        ctx = integ.FakeCtx(str(self.dir / "state"), self.cfg)
+        with mock.patch.object(E.WakeEngine, "prime_nudges", side_effect=RuntimeError("boom")):
+            res = W.register(ctx)
+            eng = res["engine"]
+            try:
+                self.assertEqual(eng.nudge_prime_error, "RuntimeError: boom")
+                deadline = time.time() + 5.0
+                while not eng.baseline_done and time.time() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(eng.baseline_done, "background prime never finished")
+            finally:
+                res["stop"].set()
+                res["thread"].join(timeout=3)
+        e2 = E.WakeEngine(lambda p, m: True, cfg=self.cfg, note_module=base.WN,
+                          state_path=str(self.dir / "s2.json"))
+        e2.nudge_prime_error = "RuntimeError: boom"
+        out = e2.prime()
+        self.assertTrue(out.get("nudge_prime_fallback"), "prime() fallback must not be silent")
+        self.assertEqual(out.get("nudge_prime_error"), "RuntimeError: boom")
+
 
 class ReadCostTest(SpeedFixture):
     def test_nudge_poll_caches_results_and_inbox(self):

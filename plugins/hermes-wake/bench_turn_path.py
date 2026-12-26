@@ -2,6 +2,7 @@
 Usage: python bench_turn_path.py <out_json> [collector.exe] [package_dir]
 Builds a realistic fixture (large RESULTS file, many job dirs) and times:
   startup_prime   : WakeEngine.prime() with builtin snapshot
+  prime_nudges    : WakeEngine.prime_nudges() (inbox listing + RESULTS headings, runs in register)
   register        : plugin register(ctx) wall time (includes prime)
   builtin_snapshot: one full builtin_snapshot(cfg)
   nudge_poll      : one FileNudgeSource.poll()
@@ -12,14 +13,24 @@ Also writes snapshot digest + poll events to compare before/after.
 import json, os, sys, tempfile, time, shutil, hashlib
 from pathlib import Path
 from statistics import median
-
-PKG = Path(sys.argv[3]).resolve() if len(sys.argv) > 3 else Path(__file__).resolve().parent
-sys.path.insert(0, str(PKG))
-import wake_engine as E
-import wake_note as WN
 from datetime import datetime, timedelta, timezone
 
 PACIFIC = timezone(timedelta(hours=-8))
+PKG = None  # set by _setup() from main(); nothing runs at import time
+E = None
+WN = None
+
+
+def _setup(pkg_arg=None):
+    """Resolve the package dir and import the wake modules only when a run starts."""
+    global PKG, E, WN
+    PKG = Path(pkg_arg).resolve() if pkg_arg else Path(__file__).resolve().parent
+    if str(PKG) not in sys.path:
+        sys.path.insert(0, str(PKG))
+    import wake_engine as _E
+    import wake_note as _WN
+    E, WN = _E, _WN
+    return PKG
 
 def make_results(path, headings=150):
     parts = ["# RESULTS-FOR-HERMES\n\n"]
@@ -80,6 +91,7 @@ def timeit(fn, n):
 
 def main():
     out = sys.argv[1]
+    _setup(sys.argv[3] if len(sys.argv) > 3 else None)
     arg2 = sys.argv[2].strip() if len(sys.argv) > 2 and sys.argv[2] else ""
     collector = Path(arg2) if arg2 and arg2 != "-" else None
     tmp = Path(tempfile.mkdtemp(prefix="wake-bench-"))
@@ -104,6 +116,11 @@ def main():
             e = E.WakeEngine(sink, cfg=cfg, note_module=WN, state_path=str(st))
             e.prime()
         res["startup_prime"] = timeit(do_prime, 7)
+
+        def do_prime_nudges():
+            e = E.WakeEngine(sink, cfg=cfg, note_module=WN, state_path=None)
+            e.prime_nudges()
+        res["prime_nudges"] = timeit(do_prime_nudges, 15)
         # full plugin register (includes prime + hooks + thread start)
         import importlib.util
         spec = importlib.util.spec_from_file_location("hermes_wake_bench", PKG / "__init__.py")

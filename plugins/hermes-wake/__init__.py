@@ -114,8 +114,9 @@ def register(ctx):
     # here, so a handoff that arrives during the background prime is not absorbed.
     try:
         engine.prime_nudges()
-    except Exception:
-        pass
+    except Exception as exc:
+        # Never swallow silently: prime() will re-prime the nudge source and report the fallback.
+        engine.nudge_prime_error = f"{type(exc).__name__}: {exc}"
 
     def pre_llm_call(user_message=None, platform=None, **_kw):
         try:

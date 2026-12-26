@@ -759,6 +759,7 @@ class WakeEngine:
         self.last_note_hash = ""
         self.baseline_done = False
         self._nudges_preprimed = False
+        self.nudge_prime_error = ""
         self.sink_calls = 0
         self.chat_calls = []  # stays empty: the engine has no chat path
         self.history = []
@@ -877,13 +878,16 @@ class WakeEngine:
         while the slow prime runs in the background thread is still detected on a later poll.
         """
         self.nudges.prime()
-        self._nudges_preprimed = True
+        self._nudges_preprimed = bool(self.nudges.primed)
 
     def prime(self, now=None):
         """First look: establish baselines without waking or posting anything."""
         now = self.clock() if now is None else float(now)
-        if not self._nudges_preprimed:
+        fallback_nudge_prime = False
+        if not (self._nudges_preprimed or self.nudges.primed):
+            # prime_nudges() did not run or failed in register(): prime here and report it.
             self.nudges.prime()
+            fallback_nudge_prime = True
         self._nudges_preprimed = False
         note, status, raw, _warn = self.notes.read(now)
         rst = self.had_state and self.baseline_done and self.cfg.get("restart_announce", True)
@@ -896,8 +900,13 @@ class WakeEngine:
         self.last_timer_check = now
         self.baseline_done = True
         self._save_state()
-        return {"fired": False, "reason": "prime", "suppressed": "baseline", "restarted": rst,
-                "note_status": status, "at": fmt_pt(now), "sink_calls": self.sink_calls}
+        out = {"fired": False, "reason": "prime", "suppressed": "baseline", "restarted": rst,
+               "note_status": status, "at": fmt_pt(now), "sink_calls": self.sink_calls}
+        if fallback_nudge_prime:
+            out["nudge_prime_fallback"] = True
+            if self.nudge_prime_error:
+                out["nudge_prime_error"] = self.nudge_prime_error
+        return out
 
     # ---- poll ---- #
     def poll(self, now=None):

@@ -69,9 +69,16 @@ shared jobs folder (1069 folders); medians, best of 3 runs, `bench_turn_path.py`
 - Startup: `register()` no longer blocks on the baseline. `prime()` (wake note, collector
   subprocess with its network `gh` call, snapshot) now runs on the first pass of the wake loop
   thread, after the hooks are registered. The cheap nudge baseline (inbox listing and RESULTS
-  headings) is still captured in `register()` through `prime_nudges()`, so a handoff that
-  arrives while the background prime runs still fires on a later poll. Ready time 38.9 ms to 1.0 ms (builtin), 863.8 ms to
-  1.7 ms (collector configured, where the collector takes about 0.9 s).
+  headings) is still captured synchronously in `register()` through `prime_nudges()`, so a
+  handoff that arrives while the background prime runs still fires on a later poll. On a quiet
+  host ready time went 38.9 ms to 1.0 ms (builtin) and 863.8 ms to 1.7 ms (collector
+  configured, where the collector takes about 0.9 s). `register()` still does the two small
+  I/O reads in `prime_nudges()` (inbox directory scan and RESULTS headings scan); that is not
+  free: 14.3 ms median on the bench fixture (min 1.5 ms), measured on a loaded host.
+- If `prime_nudges()` raises in `register()`, the error is stored on the engine
+  (`nudge_prime_error`) and `prime()` re-primes the nudge source and returns
+  `nudge_prime_fallback: true` plus the error, so that fallback is never silent (tested in
+  `tests/test_wake_speed.py`).
 - Snapshot: each shared file is read once (device status fed both devices and router, RESULTS
   fed manager_results and results_head), and latest result lookups use one scandir pass plus
   tail-only result.md reads. builtin_snapshot 34.1 ms to 7.7 ms, latest results 29.0 ms to
@@ -79,8 +86,11 @@ shared jobs folder (1069 folders); medians, best of 3 runs, `bench_turn_path.py`
 - Nudge poll (every 2 s in the main chat process): RESULTS headings are cached on
   (mtime_ns, size) and read once when the file changes. 3.11 ms to 0.50 ms per poll.
 - A thread pool over independent reads was tried and rejected: 11.3 ms vs 7.7 ms sequential.
-- `tests/test_wake_speed.py` covers startup, read counts, tail-read parity with `_read_text`,
-  latest-results parity and full snapshot parity against the pre-change reference.
+- `tests/test_wake_speed.py` covers startup, the nudge baseline surviving the background
+  prime, the visible `prime_nudges()` failure fallback, read counts, tail-read parity with
+  `_read_text`, latest-results parity and full snapshot parity against the pre-change reference.
+- `bench_turn_path.py` has no import-time side effects (argv parsing and package imports run
+  only from `main()`), so importing it never runs the benchmark or touches the fixture.
 
 ## Tests
 
