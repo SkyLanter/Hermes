@@ -293,6 +293,27 @@ class TestJobDirAndQuietBroken(Base):
         r = WS.scan(self.cfg, now=NIGHT)
         self.assertTrue(r["changed"]); self.assertFalse(r["wake"]); self.assertEqual(r["reason"], "quiet_hours")
 
+    def test_quiet_new_titled_running_section_stays_quiet(self):
+        self.results.write_text(self.results.read_text(encoding="utf-8") + "\n## W-20261226-020002-job3: running (0/3) fix flaky test\n", encoding="utf-8")
+        r = WS.scan(self.cfg, now=NIGHT)
+        self.assertTrue(r["changed"]); self.assertFalse(r["wake"]); self.assertEqual(r["reason"], "quiet_hours")
+
+    def test_quiet_section_title_edit_stays_quiet(self):
+        self.edit(self.results, "## W-1: alpha", "## W-1: beta")
+        r = WS.scan(self.cfg, now=NIGHT)
+        self.assertTrue(r["changed"]); self.assertFalse(r["wake"]); self.assertEqual(r["reason"], "quiet_hours")
+
+    def test_results_header_progress_with_title(self):
+        h = "# Results for Hermes\n\n## W-20261226-014438-6a16e1: running (%s) fix flaky test\nGoal: demo\n"
+        self.results.write_text(h % "4/9", encoding="utf-8")
+        WS.scan(self.cfg, now=NOON)
+        self.results.write_text(h % "5/9", encoding="utf-8")
+        r = self.scan()
+        types = [x["type"] for x in r["signals"]]
+        self.assertIn("job_progress", types)
+        self.assertEqual(r["signals"][0].get("job"), "W-20261226-014438-6a16e1")
+        self.assertIn("5/9", r["summary"])
+
     def test_quiet_new_real_header_done_finishes(self):
         self.results.write_text(self.results.read_text(encoding="utf-8") + "\n## W-20261226-020001-job2: done (3/3)\nGoal: demo\n", encoding="utf-8")
         r = WS.scan(self.cfg, now=NIGHT)

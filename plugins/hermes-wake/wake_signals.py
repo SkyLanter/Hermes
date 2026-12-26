@@ -14,9 +14,9 @@ def _hdr(hdr):
     m = re.match(r"^([A-Za-z0-9][A-Za-z0-9_.-]{0,79})(.*)$", hdr.strip())
     if not m: return hdr.strip()[:80] or "section", "", "", ""
     hid, rest = m.group(1), m.group(2).strip()
-    pm = re.search(r"\((\d{1,3})/(\d{1,3})\)\s*$", rest)
+    pm = re.search(r"\((\d{1,3})/(\d{1,3})\)", rest)
     hp = "%s/%s" % (pm.group(1), pm.group(2)) if pm else ""
-    if pm: rest = rest[:pm.start()].strip()
+    if pm: rest = (rest[:pm.start()] + " " + rest[pm.end():]).strip()
     if rest.startswith(":"): rest = rest[1:].strip()
     hst = ""
     parts = rest.split(None, 1)
@@ -190,7 +190,7 @@ def classify(k, old, new):
 def _finished(x):
     """True for a signal that means a job report is finished (quiet-hours exemption)."""
     t = x.get("type")
-    if t in ("job_done", "results_edit"): return True
+    if t == "job_done": return True
     if t == "job_verdict": return _vfinished(str(x.get("new") or "").lower())
     return False
 def _due(now, c):
