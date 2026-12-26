@@ -44,12 +44,15 @@ for _d in (QUEUE, BASE / "inbox", DROPPED):
 DEFAULT_CFG = {
     "enabled": True, "poll_s": 5, "poll_busy_s": 1, "settle_s": 20,
     "devices": {
-        "nuc": {"local": True, "ram_gate_pct": 80, "max_jobs": None},
+        "nuc": {"local": True, "ram_gate_pct": 80, "max_jobs": None, "head": True},
+        "nuc2": {"ssh": "nuc2", "ram_gate_pct": 90, "max_jobs": None},
+        "nuc3": {"ssh": "nuc3", "ram_gate_pct": 90, "max_jobs": None},
         "scar": {"ssh": "scar", "ram_gate_pct": 85, "max_jobs": None},
         "acer": {"ssh": "acer", "ram_gate_pct": 85, "max_jobs": None},
     },
     "primary": "nuc",
-    "difficulty_map": {"hard": ["scar", "acer"], "easy": ["acer", "scar"]},
+    "balance_devices": ["nuc2", "nuc3"],
+    "difficulty_map": {"hard": ["nuc2", "nuc3"], "easy": ["nuc2", "nuc3"]},
     "hard_keywords": ["game", "phaser", "code", "coding", "build", "playwright", "fix", "bug", "deploy", "app",
                       "script", "refactor", "test", "website", "heavy"],
     "max_retries": 2, "max_attempts": 2, "stall_flag_min": 45, "stall_kill_min": 90, "heartbeat_s": 60, "offline_requeue_s": 90, "job_timeout_min": 240,

@@ -44,5 +44,9 @@ fresh RAM reading after every launch, 92% ceiling, 14 jobs per worker cap.
     python device-router/tests/test_parallel_dispatch.py
 
 The orchestrator suite has 19 tests; the dispatcher suite has 24 parallel
-tests plus 8 head-guard tests for NUC 1 rejection and worker acceptance
-(32 total), stdlib only.
+tests, 8 head-guard tests for NUC 1 rejection and worker acceptance, and 1
+default-config test (33 total), stdlib only.
+
+`DEFAULT_CFG` now lists the two workers `nuc2` and `nuc3` (and marks `nuc` as
+`head`), so a missing or partial config.json still routes to a real worker
+instead of only to the refused head and forbidden Scar/Acer.

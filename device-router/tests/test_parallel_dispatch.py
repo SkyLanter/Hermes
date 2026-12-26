@@ -528,6 +528,20 @@ class TestHeadGuardNUC1NeverTakesAJob(unittest.TestCase):
             env, d, cfg, _ = self.make(devices)
             self.assertTrue(d.can_take(cfg, name)[0], "%s is a worker, not the head" % name)
 
+    def test_53_default_config_has_routable_workers_and_never_head_or_forbidden(self):
+        # Regression: with only the old defaults (nuc head, scar, acer) and the head guard,
+        # a missing config.json left every queued job waiting forever.
+        devices = copy.deepcopy(disp.DEFAULT_CFG["devices"])
+        env, d, cfg, _ = self.make(devices, rams={n: 50 for n in devices})
+        eligible = [n for n in devices if d.can_take(cfg, n)[0]]
+        self.assertTrue(eligible, "default config must offer at least one eligible worker")
+        self.assertNotIn("nuc", eligible)
+        self.assertNotIn("scar", eligible)
+        self.assertNotIn("acer", eligible)
+        self.assertIn(d.pick(cfg, mkjob("j1")), ("nuc2", "nuc3"))
+        for diff in ("hard", "easy"):
+            self.assertTrue(set(disp.DEFAULT_CFG["difficulty_map"][diff]) & set(eligible))
+
 
 if __name__ == "__main__":
     print("dispatcher copy:", STAGED)
