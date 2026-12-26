@@ -211,7 +211,7 @@ class AdvanceParallelTests(unittest.TestCase):
         self.log = log
         # check_result_content reads result.md; keep the real check off in this unit test.
         self._orig_check = orch.check_result_content
-        orch.check_result_content = lambda folder, device="": (True, "")
+        orch.check_result_content = lambda folder, device="", cache=None: (True, "")
 
     def tearDown(self):
         orch.check_result_content = self._orig_check
