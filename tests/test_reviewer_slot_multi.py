@@ -597,6 +597,40 @@ class Shipped(Base):
         self.assertEqual((a, b), ("running", "running"))
         self.assertNotEqual(plan2["reviewer"]["status"], "pass")
 
+    def test_gate_error_with_why_records_blocker_and_limit_does_not(self):
+        self.cfgfile(dict(NEW, reviewers=[dict(D1), dict(R1)], enabled=True))
+        plan = self.gate_plan()
+
+        def start_err(root, plan, settings, out_path):
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps({"status": "error",
+                "why": "ValueError: Claude CLI not found at 'C:/x/claude.exe'",
+                "verdicts": {"deepseek-1214": {"verdict": "pass"}, "opus-5.6": {"verdict": "error"}}}),
+                encoding="utf-8")
+
+        a = reviewer_gate.gate(self.root, plan, start_err, lambda m: None, lambda *a: None, now=100.0)
+        b = reviewer_gate.gate(self.root, plan, start_err, lambda m: None, lambda *a: None, now=101.0)
+        self.assertEqual((a, b), ("running", "running"))
+        block = [s for s in plan.get("signals", []) if s["kind"] == "blocker"]
+        self.assertEqual(len(block), 1)
+        self.assertIn("review failed:", block[0]["text"])
+        self.assertIn("Claude CLI not found", block[0]["text"])
+        self.assertTrue(block[0]["id"].startswith("reverr:"))
+
+        plan2 = self.gate_plan()
+
+        def start_limit(root, plan, settings, out_path):
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps({"status": "limit", "reset_at": 9000.0,
+                "verdicts": {"deepseek-1214": {"verdict": "limit"}, "opus-5.6": {"verdict": "limit"}}}),
+                encoding="utf-8")
+
+        c = reviewer_gate.gate(self.root, plan2, start_limit, lambda m: None, lambda *a: None, now=100.0)
+        d = reviewer_gate.gate(self.root, plan2, start_limit, lambda m: None, lambda *a: None, now=101.0)
+        self.assertEqual((c, d), ("running", "running"))
+        self.assertEqual(plan2["reviewer"]["status"], "waiting-limit")
+        self.assertEqual([s for s in plan2.get("signals", []) if s["kind"] == "blocker"], [])
+
     def test_huge_diff_over_material_cap_still_reviewed(self):
         import review_runner
         brief = self.root / "brief.md"
@@ -883,6 +917,304 @@ class DiffBig(Base):
         body_cap = 12288 - len(review_runner.PROMPT_HEAD.encode("utf-8"))
         self.assertGreaterEqual(len(diff_part), body_cap // 2 - 8)
         self.assertLessEqual(len(prompt.encode("utf-8")), 12288)
+
+
+class OpusClaudeCliOnly(Base):
+    """Opus 5.6 must run only through the Claude Code CLI subscription (claude-cli), never OpenKodo."""
+
+    def _files(self, settings):
+        plan = self.gate_plan()
+        pf, sf = self.root / "plan.json", self.root / "settings.json"
+        pf.write_text(json.dumps({k: plan[k] for k in ("work_id", "goal", "results", "opened_prs")}),
+                      encoding="utf-8")
+        sf.write_text(json.dumps(settings), encoding="utf-8")
+        return pf, sf, self.root / "out.json"
+
+    def test_opus_rejected_on_every_non_claude_provider(self):
+        import reviewer_slot
+        for prov, model in (("custom:openkodo", "opus-5.6"), ("custom:openkodo", "claude-opus-5-6"),
+                            ("opencode-go", "opus-5.6"), ("commandcode", "claude-opus-5-6"),
+                            ("custom:vercel", "opus")):
+            self.assertFalse(reviewer_slot.model_fits(model, prov), (model, prov))
+            raw = dict(NEW, reviewers=[dict(R1, provider=prov, model=model)])
+            with self.assertRaises(ValueError) as cm:
+                reviewer_slot.load(self.cfgfile(raw))
+            self.assertIn("claude-cli", str(cm.exception))
+            self.assertIn("OpenKodo", str(cm.exception))
+
+    def test_deepseek_and_codex_routes_unchanged(self):
+        import reviewer_slot
+        self.assertTrue(reviewer_slot.model_fits("deepseek-v4.1-flash-1214", "custom:openkodo"))
+        self.assertTrue(reviewer_slot.model_fits("deepseek", "opencode-go"))
+        self.assertTrue(reviewer_slot.model_fits("gpt-5-codex", "custom:openkodo"))
+        self.assertTrue(reviewer_slot.model_fits("codex", "codex-cli"))
+        self.assertTrue(reviewer_slot.model_fits("opus-5.6", "claude-cli"))
+        self.assertFalse(reviewer_slot.model_fits("codex", "custom:openkodo"))
+
+    def test_legacy_opus_on_openkodo_refused(self):
+        import reviewer_slot
+        cfg = dict(LEGACY, provider="custom:openkodo", model="opus-5.6")
+        with self.assertRaises(ValueError) as cm:
+            reviewer_slot.load(self.cfgfile(cfg))
+        self.assertIn("claude-cli", str(cm.exception))
+        with self.assertRaises(ValueError) as cm:
+            reviewer_slot.reviewers_of(cfg)
+        self.assertIn("claude-cli", str(cm.exception))
+        self.assertIn("OpenKodo", str(cm.exception))
+        self.assertIn("claude-cli", reviewer_slot.unsupported(cfg))
+        with self.assertRaises(ValueError) as cm:
+            reviewer_slot.apply_choice(dict(LEGACY), "opus-5.6", "custom:openkodo", None)
+        self.assertIn("claude-cli", str(cm.exception))
+
+    def test_say_switch_never_moves_opus_to_openkodo(self):
+        import reviewer_slot
+        shipped = reviewer_slot.load(Path(reviewer_slot.__file__).with_name("reviewer.json"))
+        for text in ("use openkodo as reviewer", "use opencode-go as reviewer",
+                     "use deepseek on opencode-go as reviewer"):
+            action, model, provider = reviewer_slot.parse(text)
+            rs = reviewer_slot.reviewers_of(reviewer_slot.apply_choice(shipped, model, provider))
+            self.assertEqual(rs[1]["name"], "opus-5.6")
+            self.assertEqual((rs[1]["provider"], rs[1]["model"], rs[1]["cli"]),
+                             ("claude-cli", "opus-5.6", reviewer_slot.CLAUDE_EXE))
+            self.assertFalse(any(r["provider"] != "claude-cli" and reviewer_slot.CLAUDE_RE.match(r["model"])
+                                 for r in rs))
+
+    def test_missing_claude_cli_fails_loudly_and_calls_no_model(self):
+        import review_runner
+        rs = [dict(D1), dict(R1, cli="C:/no/such/folder/claude.exe")]
+        pf, sf, out = self._files(dict(NEW, reviewers=rs, enabled=True))
+        calls = []
+
+        def runner(argv, **kw):
+            calls.append(list(argv))
+            return SimpleNamespace(returncode=0, stdout=b"REVIEW: PASS", stderr=b"")
+
+        body = review_runner.run(pf, sf, out, runner=runner, check_cli=True)
+        self.assertEqual(body["status"], "error")
+        self.assertIn("Claude CLI not found", body["why"])
+        self.assertIn("never falls back to OpenKodo", body["why"])
+        self.assertEqual(calls, [])  # not even the DeepSeek reviewer runs, and OpenKodo is never called
+
+    def test_real_runner_default_checks_claude_cli_before_any_call(self):
+        import review_runner
+        pf, sf, out = self._files(dict(NEW, reviewers=[dict(R1, cli="C:/no/such/folder/claude.exe")],
+                                       enabled=True))
+        body = review_runner.run(pf, sf, out)  # default = real subprocess runner; guard fires first
+        self.assertEqual(body["status"], "error")
+        self.assertIn("Claude CLI not found", body["why"])
+
+    def test_opus_on_openkodo_config_never_invokes_any_provider(self):
+        import review_runner
+        bad = dict(R1, provider="custom:openkodo", model="claude-opus-5-6", cli="hermes")
+        pf, sf, out = self._files(dict(NEW, reviewers=[dict(bad)], enabled=True))
+        calls = []
+
+        def runner(argv, **kw):
+            calls.append(list(argv))
+            return SimpleNamespace(returncode=0, stdout=b"REVIEW: PASS", stderr=b"")
+
+        body = review_runner.run(pf, sf, out, runner=runner)
+        self.assertEqual(body["status"], "error")
+        self.assertIn("claude-cli", body["why"])
+        self.assertIn("OpenKodo", body["why"])
+        self.assertEqual(calls, [])
+
+    def test_command_refuses_opus_on_openkodo(self):
+        import review_runner
+        prompt = self.root / "p.md"
+        prompt.write_text("Review this", encoding="utf-8")
+        with self.assertRaises(ValueError) as cm:
+            review_runner.command({"name": "opus-5.6", "provider": "custom:openkodo",
+                                   "model": "opus-5.6", "cli": "hermes"}, prompt)
+        self.assertIn("OpenKodo", str(cm.exception))
+        argv, stdin = review_runner.command(dict(R1), prompt)
+        self.assertEqual(argv[:4], [CLAUDE, "-p", "--model", "claude-opus-5-6"])
+
+    def test_claude_cli_failure_is_loud_error_and_no_fallback(self):
+        import review_runner
+        pf, sf, out = self._files(dict(NEW, reviewers=[dict(R1)], enabled=True))
+        calls = []
+
+        def runner(argv, **kw):
+            calls.append(list(argv))
+            return SimpleNamespace(returncode=1, stdout=b"", stderr=b"process crashed before answering")
+
+        body = review_runner.run(pf, sf, out, runner=runner, check_cli=False)
+        self.assertEqual(body["status"], "error")
+        v = body["verdicts"]["opus-5.6"]
+        self.assertEqual(v["verdict"], "error")
+        self.assertIn("Claude CLI failed", v["text"])
+        self.assertIn("never fall back to OpenKodo", v["text"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], CLAUDE)
+        self.assertFalse(any("openkodo" in a.lower() for a in calls[0]))
+
+    def test_claude_cli_usage_limit_queues_and_never_falls_back(self):
+        import review_runner
+        pf, sf, out = self._files(dict(NEW, reviewers=[dict(R1)], enabled=True))
+        calls = []
+
+        def runner(argv, **kw):
+            calls.append(list(argv))
+            return SimpleNamespace(returncode=1, stdout=b"",
+                                   stderr=b"You've reached your 5-hour usage limit")
+
+        body = review_runner.run(pf, sf, out, runner=runner, check_cli=False)
+        self.assertEqual(body["status"], "limit")
+        self.assertIn("reset_at", body)
+        self.assertEqual(body["verdicts"]["opus-5.6"]["verdict"], "limit")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], CLAUDE)
+        self.assertFalse(any("openkodo" in a.lower() for a in calls[0]))
+
+    def test_prompt_head_carries_claude_cli_route_lock(self):
+        import review_runner
+        self.assertIn("Claude Code CLI subscription", review_runner.PROMPT_HEAD)
+        self.assertIn("never falls back to OpenKodo", review_runner.PROMPT_HEAD)
+
+    def test_gate_surfaces_runner_error_as_blocker_signal(self):
+        import reviewer_gate
+        self.cfgfile(dict(NEW, reviewers=[dict(R1)], enabled=True))
+        plan = self.gate_plan("W-ERR")
+        out_path = reviewer_gate.verdict_path(self.root, plan)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps({"status": "error",
+                                        "why": "Claude CLI not found at 'C:/no/such/folder/claude.exe'"}),
+                            encoding="utf-8")
+        plan["reviewer"].update(status="running", settings=dict(NEW, reviewers=[dict(R1)], enabled=True),
+                                started_at=0)
+        res = reviewer_gate.gate(self.root, plan, lambda *a: None, lambda m: None, lambda *a: None)
+        self.assertEqual(res, "running")
+        self.assertTrue(any("Claude CLI not found" in s["text"] for s in plan.get("signals", [])))
+
+
+class OpusFromWorkerWithoutCli(Base):
+    """A worker with no claude.exe locally reaches the NUC 1 Claude CLI over SSH (ssh_host)."""
+
+    SSH_R = {"name": "opus-5.6", "provider": "claude-cli", "model": "opus-5.6",
+             "cli": r"C:\Users\skyla\.local\bin\claude.exe", "ssh_host": "nuc1"}
+    REMOTE = (r'"C:\Users\skyla\.local\bin\claude.exe" -p --model claude-opus-5-6 '
+              r'--tools "" --strict-mcp-config --no-session-persistence')
+
+    def _files(self, settings):
+        plan = self.gate_plan()
+        pf, sf = self.root / "plan.json", self.root / "settings.json"
+        pf.write_text(json.dumps({k: plan[k] for k in ("work_id", "goal", "results", "opened_prs")}),
+                      encoding="utf-8")
+        sf.write_text(json.dumps(settings), encoding="utf-8")
+        return pf, sf, self.root / "out.json"
+
+    def test_config_keeps_ssh_host_and_rejects_bad_use(self):
+        import reviewer_slot
+        cfg = reviewer_slot.load(self.cfgfile(dict(NEW, reviewers=[dict(self.SSH_R)])))
+        rs = reviewer_slot.reviewers_of(cfg)
+        self.assertEqual(rs[0]["ssh_host"], "nuc1")
+        self.assertEqual(rs[0]["cli"], self.SSH_R["cli"])
+        self.assertIsNone(reviewer_slot.unsupported(rs[0]))
+        bad_priv = dict(self.SSH_R, provider="custom:openkodo", model="deepseek-v4.1-flash-1214", cli="hermes")
+        with self.assertRaises(ValueError) as cm:
+            reviewer_slot.load(self.cfgfile(dict(NEW, reviewers=[bad_priv])))
+        self.assertIn("ssh_host", str(cm.exception))
+        bad_host = dict(self.SSH_R, ssh_host="nuc1 two words")
+        with self.assertRaises(ValueError) as cm:
+            reviewer_slot.load(self.cfgfile(dict(NEW, reviewers=[bad_host])))
+        self.assertIn("ssh_host", str(cm.exception))
+        # switching the reviewer away from claude-cli never leaves a stale ssh_host behind
+        moved = reviewer_slot.apply_choice(cfg, "deepseek-v4.1-flash-1214", "custom:openkodo", "hermes")
+        self.assertNotIn("ssh_host", moved["reviewers"][0])
+
+    def test_ssh_host_allow_list_refuses_other_hosts(self):
+        import reviewer_slot
+        for host in ("scar", "acer", "nuc2", "nuc3", "192.168.1.50", "example.com"):
+            bad = dict(self.SSH_R, ssh_host=host)
+            for cfg in (dict(NEW, reviewers=[bad]), dict(LEGACY, **bad)):
+                with self.assertRaises(ValueError) as cm:
+                    reviewer_slot.load(self.cfgfile(cfg))
+                self.assertIn("ssh_host", str(cm.exception))
+            self.assertIn("not allowed", reviewer_slot.ssh_host_error(bad))
+        self.assertIsNone(reviewer_slot.ssh_host_error(dict(self.SSH_R, ssh_host="NUC1")))
+        self.assertIsNone(reviewer_slot.ssh_host_error(dict(self.SSH_R, ssh_host="nuc-1")))
+
+    def test_claude_alias_canonical_for_any_case(self):
+        import review_runner, reviewer_slot
+        self.assertEqual(reviewer_slot.claude_alias("Opus-5.6"), "claude-opus-5-6")
+        self.assertEqual(reviewer_slot.claude_alias("OPUS-4.5"), "claude-opus-4-5")
+        self.assertEqual(reviewer_slot.claude_alias("claude-opus-5-6"), "claude-opus-5-6")
+        prompt = self.root / "p.md"
+        prompt.write_text("Review this", encoding="utf-8")
+        argv, _ = review_runner.command(dict(R1, model="Opus-5.6"), prompt)
+        self.assertEqual(argv[1:4], ["-p", "--model", "claude-opus-5-6"])
+
+    def test_claude_lock_case_insensitive_and_every_provider(self):
+        import reviewer_slot
+        for model in ("Opus-5.6", "OPUS", "CLAUDE-OPUS-5-6", "Sonnet", "claude-sonnet-4-5-20250929"):
+            for prov in ("custom:openkodo", "opencode-go", "commandcode", "custom:vercel",
+                         "hermes", "custom:newco", "openrouter"):
+                self.assertFalse(reviewer_slot.model_fits(model, prov), (model, prov))
+                self.assertIn("claude-cli", reviewer_slot.claude_route_error({"model": model, "provider": prov}))
+                with self.assertRaises(ValueError):
+                    reviewer_slot.reviewers_of({"model": model, "provider": prov, "cli": "hermes"})
+        self.assertTrue(reviewer_slot.model_fits("claude-opus-5-6", "claude-cli"))
+        self.assertTrue(reviewer_slot.model_fits("opus-5.6", "claude-cli"))
+
+    def test_ssh_command_exact_and_prompt_on_stdin(self):
+        import review_runner
+        prompt = self.root / "p.md"
+        prompt.write_text("Review this diff", encoding="utf-8")
+        argv, stdin = review_runner.command(dict(self.SSH_R), prompt)
+        self.assertEqual(argv, ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+                                "nuc1", self.REMOTE])
+        self.assertEqual(stdin, "Review this diff")
+        local_argv, local_stdin = review_runner.command(dict(R1), prompt)
+        self.assertEqual(local_argv[0], CLAUDE)
+        self.assertEqual(local_argv[1:4], ["-p", "--model", "claude-opus-5-6"])
+        self.assertEqual(local_stdin, "Review this diff")
+
+    def test_worker_without_local_claude_runs_opus_over_ssh(self):
+        import review_runner
+        pf, sf, out = self._files(dict(NEW, reviewers=[dict(self.SSH_R)], enabled=True))
+        calls = []
+
+        def runner(argv, **kw):
+            calls.append((list(argv), kw.get("input")))
+            return SimpleNamespace(returncode=0, stdout=b"looks good\nREVIEW: PASS", stderr=b"")
+
+        body = review_runner.run(pf, sf, out, runner=runner, check_cli=True,
+                                 exists=lambda p: False, which=lambda name: "C:/Windows/System32/OpenSSH/ssh.exe")
+        self.assertEqual(body["status"], "ok")
+        self.assertIs(body["approved"], True)
+        self.assertEqual(body["verdicts"]["opus-5.6"]["verdict"], "pass")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+                                       "nuc1", self.REMOTE])
+        self.assertIsNotNone(calls[0][1])
+        self.assertIn(b"You are the Reviewer.", calls[0][1])
+        self.assertFalse(any("openkodo" in a.lower() for a in calls[0][0]))
+
+    def test_worker_without_ssh_fails_loudly_and_calls_no_model(self):
+        import review_runner
+        pf, sf, out = self._files(dict(NEW, reviewers=[dict(self.SSH_R)], enabled=True))
+        calls = []
+
+        def runner(argv, **kw):
+            calls.append(list(argv))
+            return SimpleNamespace(returncode=0, stdout=b"REVIEW: PASS", stderr=b"")
+
+        body = review_runner.run(pf, sf, out, runner=runner, check_cli=True,
+                                 exists=lambda p: False, which=lambda name: None)
+        self.assertEqual(body["status"], "error")
+        self.assertIn("SSH client not found", body["why"])
+        self.assertIn("nuc1", body["why"])
+        self.assertIn("never falls back to OpenKodo", body["why"])
+        self.assertEqual(calls, [])
+
+    def test_claude_cli_error_checks_local_file_only_without_ssh_host(self):
+        import review_runner
+        self.assertIsNone(review_runner.claude_cli_error(
+            dict(self.SSH_R), exists=lambda p: False, which=lambda name: "ssh"))
+        why = review_runner.claude_cli_error(dict(R1), exists=lambda p: False, which=lambda name: "ssh")
+        self.assertIn("Claude CLI not found", why)
+        self.assertIn("never falls back to OpenKodo", why)
 
 
 if __name__ == "__main__":

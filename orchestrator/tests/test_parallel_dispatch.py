@@ -36,6 +36,9 @@ def _install_stubs():
 
 def _load():
     _install_stubs()
+    # orchestrator.py imports its sibling module planner_speed, so its own folder must be importable.
+    if str(SRC.parent) not in sys.path:
+        sys.path.insert(0, str(SRC.parent))
     spec = importlib.util.spec_from_file_location("orchestrator_under_test", SRC)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -208,7 +211,7 @@ class AdvanceParallelTests(unittest.TestCase):
         self.log = log
         # check_result_content reads result.md; keep the real check off in this unit test.
         self._orig_check = orch.check_result_content
-        orch.check_result_content = lambda folder, device="": (True, "")
+        orch.check_result_content = lambda folder, device="", cache=None: (True, "")
 
     def tearDown(self):
         orch.check_result_content = self._orig_check

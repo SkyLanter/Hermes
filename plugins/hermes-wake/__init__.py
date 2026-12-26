@@ -107,10 +107,17 @@ def register(ctx):
     state_path = str(Path(state_dir) / "wake-state.json") if state_dir else None
     engine = E.WakeEngine(sink, cfg=cfg, note_module=WN, state_path=state_path)
     engine.config = cfg
+    # Startup must not wait on the baseline: prime() can read the wake note, run the
+    # collector binary (network gh call, up to collector_timeout_s) and scan the
+    # results folder. Hooks register first; the wake loop primes on its first poll
+    # (poll() calls prime() while baseline_done is false) in the background thread.
+    # The cheap nudge baseline (inbox listing and RESULTS headings) is still captured
+    # here, so a handoff that arrives during the background prime is not absorbed.
     try:
-        engine.prime()
-    except Exception:
-        pass
+        engine.prime_nudges()
+    except Exception as exc:
+        # Never swallow silently: prime() will re-prime the nudge source and report the fallback.
+        engine.nudge_prime_error = f"{type(exc).__name__}: {exc}"
 
     def pre_llm_call(user_message=None, platform=None, **_kw):
         try:
@@ -149,7 +156,7 @@ def register(ctx):
     def loop():
         while not stop.is_set():
             try:
-                engine.poll()
+                engine.poll()  # first pass primes the baseline; later passes poll nudges and the timer
             except Exception:
                 pass
             stop.wait(float(cfg.get("nudge_poll_seconds", 2.0)))
