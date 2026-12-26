@@ -61,9 +61,11 @@ try:
     # T0 files and placeholder removal
     check("T0a_files_present", all(p.exists() for p in (HANDOFF, ORCH, SKILL, DESIGN, DIFF)),
           str([p.name for p in (HANDOFF, ORCH, SKILL, DESIGN, DIFF) if not p.exists()]))
-    todos = sorted(str(p.relative_to(ROOT)) for p in ROOT.rglob("*.todo*")) + \
-        sorted(str(p.relative_to(ROOT)) for p in (ROOT / ".todo").glob("*")) if (ROOT / ".todo").exists() else []
-    check("T0b_no_todo_placeholder", not (ROOT / ".todo").exists(), str(todos))
+    ls = subprocess.run(["git", "-C", str(ROOT), "ls-files"], capture_output=True, text=True)
+    tracked = [ln for ln in ls.stdout.splitlines() if ".todo" in ln]
+    on_disk = [str(p.relative_to(ROOT)) for p in ROOT.rglob("*") if ".todo" in p.name and ".git" not in p.parts]
+    check("T0b_no_todo_placeholder_in_branch_tree", ls.returncode == 0 and not tracked and not on_disk,
+          f"tracked={tracked} disk={on_disk}")
     size = DIFF.stat().st_size
     dt = DIFF.read_text(encoding="utf-8", errors="replace")
     headers = sorted(ln[4:] for ln in dt.splitlines() if ln.startswith("--- a/"))

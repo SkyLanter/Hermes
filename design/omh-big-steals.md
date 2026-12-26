@@ -44,7 +44,7 @@ Plus one reviewer rule update in `skills/code-review-loop/SKILL.md` (the third f
 
 - `design/omh7-steals-r4.diff`: the reviewed staged diff (original artifact 11984 bytes with CRLF, 3 files,
   sha256 `fccf3010a3b3aca4696ad56919f8b036101940381f31a1367f70dcc2fdd44367`; committed here LF-normalized
-  to 11819 bytes per `.gitattributes`, same patch bytes), kept with its original live-machine paths
+  to 11819 bytes per `.gitattributes`, same patch content), kept with its original live-machine paths
   (`AI/orchestrator/handoff.py`, `AI/orchestrator/orchestrator.py`,
   `hermes/home/skills/code-review-loop/SKILL.md`). This is the patch to apply on the live machines when
   Boss allows it.
@@ -52,6 +52,14 @@ Plus one reviewer rule update in `skills/code-review-loop/SKILL.md` (the third f
   repo did not carry skills yet.
 - `tests/test_omh7_steals.py`: repo-side tests for the handoff behavior and the skill rules. They run
   against the files in this repo and need no live machine.
+
+## The .todo placeholder
+
+The placeholder `.todo/omh-big-steals.md` existed only on the first PR #3 branch head (3c10874), which was
+built on the older main 6901323. Current `main` (4b86d5c, clean import) never had a `.todo` path, so this
+branch is rebuilt on current main and its tree contains no `.todo` file at all. The diff against `main`
+therefore shows no deletion: there is nothing to delete on main. `tests/test_omh7_steals.py` T0b reads the
+git index (`git ls-files`) of the branch tree and fails if any tracked path contains `.todo`.
 
 ## Already in main
 
