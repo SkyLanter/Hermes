@@ -548,5 +548,39 @@ class DiffBig(Base):
         self.assertNotIn("[goal cut at 12KB]", prompt)
 
 
+    def test_near_cap_head_keeps_small_diff_intact(self):
+        import review_runner
+        brief = self.root / "brief.md"
+        result = self.root / "result.md"
+        brief.write_text("brief", encoding="utf-8")
+        result.write_text("done", encoding="utf-8")
+        plan = {"goal": "G" * 11800, "boss_words": "b", "done_means": "d", "results": [str(result)],
+                "opened_prs": [{"repo": "x/y", "num": 10}]}
+        small = b"diff --git a/small b/small\n+hello world\n"
+        self.cfgfile(NEW)
+        pf, out_f = self.root / "plan.json", self.root / "out.json"
+        pf.write_text(json.dumps(plan), encoding="utf-8")
+        prompts = []
+        real_run = review_runner.subprocess.run
+
+        def fake_gh(argv, **kw):
+            return SimpleNamespace(returncode=0, stdout=small, stderr=b"")
+
+        def fake_reviewer(argv, **kw):
+            prompts.append(kw.get("input") or b"")
+            return SimpleNamespace(returncode=0, stdout=b"ok\nREVIEW: PASS", stderr=b"")
+
+        review_runner.subprocess.run = fake_gh
+        try:
+            review_runner.run(pf, self.root / "orchestrator" / "reviewer.json", out_f, runner=fake_reviewer)
+        finally:
+            review_runner.subprocess.run = real_run
+        prompt = prompts[0].decode("utf-8", "replace")
+        self.assertIn("--- PR x/y#10 diff ---", prompt)
+        self.assertIn("+hello world", prompt)
+        self.assertNotIn("[compact diff cut at 12KB]", prompt)
+        self.assertLessEqual(len(prompt.encode("utf-8")), 12288)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

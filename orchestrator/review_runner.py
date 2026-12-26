@@ -100,10 +100,12 @@ def compact_material(plan: dict, cap=COMPACT_CAP, blocks=None) -> str:
     diff_marker = "\n[compact diff cut at 12KB]\n"
     res_marker = "\n[results cut at 12KB]\n"
     sep = 2
-    diff_min = len(diff_marker.encode("utf-8")) + 1 if diffs else 0
+    diff_bytes = len(diffs.encode("utf-8")) if diffs else 0
+    # The PR diff keeps at least its full size when small, or half the cap when large.
+    diff_reserve = min(diff_bytes, max(cap // 2, len(diff_marker.encode("utf-8")) + 64)) if diffs else 0
     res_reserve = (min(len(results.encode("utf-8")), len(res_marker.encode("utf-8")) + cap // 6)
                    if results else 0)
-    head_room = max(0, cap - res_reserve - diff_min - 3 * sep)
+    head_room = max(0, cap - diff_reserve - res_reserve - 3 * sep)
     head_c = _cut(head, head_room, "\n[goal cut at 12KB]\n") if head else ""
     res_room = min(len(results.encode("utf-8")), res_reserve) if results else 0
     res_c = _cut(results, res_room, res_marker) if results and res_room > 0 else ""
