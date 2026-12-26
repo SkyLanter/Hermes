@@ -14,7 +14,8 @@ SIG = ("Reviewer: r1\nModel: opus\nCommit reviewed: {sha}\nDate (PT): 2026-12-26
 
 
 def pr(n=12, sha=SHA, **k):
-    d = {"number": n, "state": "OPEN", "isDraft": False, "headRefOid": sha, "boss_ok": True}
+    d = {"number": n, "state": "OPEN", "isDraft": False, "headRefOid": sha,
+         "boss_ok": True, "boss_ok_sha": sha}
     d.update(k)
     return d
 
@@ -80,10 +81,16 @@ class WFTests(unittest.TestCase):
     def test_auto_review(self):
         o, st = Ops(), {}
         A = self.assertEqual
-        A(AR([pr(12), pr(13, isDraft=True), pr(14, state="CLOSED")], st, o.review), [12])
-        A(AR([pr(12)], st, o.review), [])
-        A(AR([pr(12, sha=NEW)], st, o.review), [12])
+        A(AR([pr(12), pr(13, isDraft=True), pr(14, state="CLOSED"), pr(16)], st, o.review, now=100), [12])
+        A(AR([pr(12)], st, o.review, now=200), [])
+        A(AR([pr(12, sha=NEW)], st, o.review, now=200), [12])
         A(o.calls, [("review", 12, SHA), ("review", 12, NEW)])
+        # A review stuck in running is retried after the running timeout.
+        o2, st_r = Ops(), {}
+        A(AR([pr(20)], st_r, o2.review, now=100), [20])
+        A(AR([pr(20)], st_r, o2.review, now=200), [])
+        A(AR([pr(20)], st_r, o2.review, now=100 + w.REVIEW_RUNNING_TIMEOUT_S + 1), [20])
+        A(len(o2.calls), 2)
         st2 = {}
         A(AR([pr(12)], st2, lambda n, s: 1 / 0), [])
         A(AR([pr(12)], st2, lambda n, s: None), [12])
@@ -99,10 +106,21 @@ class WFTests(unittest.TestCase):
             o2 = Ops()
             A(AM([p], {"99" if p["number"] == 99 else "12": s}, {}, o2, g, now=100), [])
             A(o2.calls, [])
-        # No checks data means no merge (safe default).
+        # No checks data, or a checks fetch that raises, means no merge (safe default).
         o3 = Ops()
         A(AM([pr(12)], {"12": sig()}, {}, o3, None, now=100), [])
         A(o3.calls, [])
+        o4 = Ops()
+
+        def boom_checks(n, s):
+            raise RuntimeError("gh api down")
+
+        A(AM([pr(12)], {"12": sig()}, {}, o4, boom_checks, now=100), [])
+        A(o4.calls, [])
+        # Boss's OK must name the exact head sha.
+        o5 = Ops()
+        A(AM([pr(12, boss_ok_sha="c" * 40)], {"12": sig()}, {}, o5, GO, now=100), [])
+        A(o5.calls, [])
         A(w.PRIORITY_MERGE_SET, (6, 12, 13, 15, 17, 18, 20))
         b, st2 = Ops(m=False), {}
         A(AM([pr(12)], {"12": sig()}, st2, b, GO, now=100), [])
@@ -116,15 +134,20 @@ class WFTests(unittest.TestCase):
         A(AB([plan()], st, o.relaunch, o.get_plan, now=100), ["W-1"])
         A(AB([plan()], st, o.relaunch, o.get_plan, now=100 + w.RELAUNCH_COOLDOWN_S), ["W-1"])
         A(AB([plan()], st, o.relaunch, o.get_plan, now=5000), [])
-        for p in [plan(note="review could not run"), plan(reviewer={"status": "exhausted"}, note="worker failed"),
+        for p in [plan(note="review could not run"), plan(note="review failed"), plan(note="build error"),
+                  plan(reviewer={"status": "exhausted"}, note="worker failed"),
                   plan(note="plan was dropped"), plan(note="mystery"), plan(state="running")]:
             o2 = Ops()
             A(AB([p], {}, o2.relaunch, o2.get_plan, now=100), [])
             A(o2.calls, [])
+        # Failed confirmations count toward the limit; no endless retry every cooldown.
         bad = Ops(r=False)
         st3 = {}
         A(AB([plan()], st3, bad.relaunch, bad.get_plan, now=100), [])
         A(st3["relaunches"]["W-1"]["last_error"], "RuntimeError")
+        A(AB([plan()], st3, bad.relaunch, bad.get_plan, now=100 + w.RELAUNCH_COOLDOWN_S), [])
+        A(AB([plan()], st3, bad.relaunch, bad.get_plan, now=100 + 2 * w.RELAUNCH_COOLDOWN_S), [])
+        A(st3["relaunches"]["W-1"]["count"], 2)
 
     def test_run_tick(self):
         o, st = Ops(), {}
@@ -218,3 +241,10 @@ class HyperTests(unittest.TestCase):
         A(r["routed"], ("fast", "ok"))
         A(r["workflow"], {"reviewed": [20], "merged": [20], "relaunched": ["W-1"]})
         A(r["priority_merge_set"], (6, 12, 13, 15, 17, 18, 20))
+
+    def test_integration_tick_runs_workflow_by_default(self):
+        o = Ops()
+        r = HT({"jobs": 2}, {"sig": {"jobs": "x"}}, 100, [{"id": "A"}], [{"host": "nuc2"}], lambda x: 1,
+               lambda host, i: None, [{"name": "fast", "latency_ms": 10}], {}, lambda n: "ok",
+               prs=[pr(20)], plans=[plan()], sigs={"20": sig()}, wf_ops=o, checks_for=GO)
+        self.assertEqual(r["workflow"], {"reviewed": [20], "merged": [20], "relaunched": ["W-1"]})

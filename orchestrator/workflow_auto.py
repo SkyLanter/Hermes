@@ -15,10 +15,16 @@ PRIORITY_PRS = frozenset(PRIORITY_MERGE_SET)
 RELAUNCH_LIMIT = 2
 RELAUNCH_COOLDOWN_S = 300
 MERGE_RETRY_COOLDOWN_S = 900
+REVIEW_RUNNING_TIMEOUT_S = 1800
 
 PLACEHOLDERS = ("<", "tbd", "todo", "n/a", "yyyy-mm-dd")
-STICKY = re.compile(r"(?i)exhausted|dropped|cancel|soul\.md|merge conflict|review (still failing|could not run|said no)")
-TRANSIENT = re.compile(r"(?i)timed? ?out|worker (failed|lost|unreachable)|no result|failed|error|killed|empty result|unreachable")
+STICKY = re.compile(
+    r"(?i)exhausted|dropped|cancel|soul\.md|merge conflict|"
+    r"review (failed|error|still failing|could not run|said no|rejected)|"
+    r"build (failed|error)|tests? (failed|error)|syntax error|compil(e|ation) (failed|error)")
+TRANSIENT = re.compile(
+    r"(?i)timed? ?out|worker (failed|lost|unreachable|disconnect\w*)|no result|killed|"
+    r"empty result|unreachable|connection (reset|refused)|network error")
 FIELDS = (
     ("reviewer", "reviewer"),
     ("model", "model"),
@@ -68,24 +74,33 @@ def review_passed(sig, sha):
     return str(sig.get("commit", "")).strip().lower() == str(sha).lower()
 
 
-def auto_review(prs, st, go):
-    """Start a review for each open, non-draft PR whose head changed since the last review."""
+def auto_review(prs, st, go, now=None):
+    """Start a review for each open, non-draft priority PR whose head changed since the last review.
+
+    A review stuck in "running" for longer than REVIEW_RUNNING_TIMEOUT_S may be queued again.
+    """
+    now = _nw(now)
     reviews = st.setdefault("reviews", {})
     queued = []
     for pr in prs:
         number = pr.get("number")
         sha = pr.get("headRefOid") or ""
         rec = reviews.get(str(number)) or {}
+        if number not in PRIORITY_PRS:
+            continue
         if pr.get("state") != "OPEN" or pr.get("isDraft") or not sha:
             continue
-        if rec.get("sha") == sha and rec.get("status") in ("running", "done", "pass", "fix"):
-            continue
+        if rec.get("sha") == sha:
+            if rec.get("status") in ("done", "pass", "fix"):
+                continue
+            if rec.get("status") == "running" and now - float(rec.get("at", now)) < REVIEW_RUNNING_TIMEOUT_S:
+                continue
         try:
             go(number, sha)
-            reviews[str(number)] = {"sha": sha, "status": "running"}
+            reviews[str(number)] = {"sha": sha, "status": "running", "at": now}
             queued.append(number)
         except Exception:
-            reviews[str(number)] = {"sha": sha, "status": "error"}
+            reviews[str(number)] = {"sha": sha, "status": "error", "at": now}
     return queued
 
 
@@ -100,8 +115,8 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
     if not review_passed(sig or {}, pr.get("headRefOid")):
         return "no review"
     # Boss's OK is required before anything goes live (README, docs/PR-FLOW.md section 7).
-    # The orchestrator sets boss_ok only after Boss himself approves this PR.
-    if pr.get("boss_ok") is not True:
+    # The approval names the exact head sha Boss approved, so new commits need a fresh OK.
+    if pr.get("boss_ok") is not True or str(pr.get("boss_ok_sha") or "").lower() != str(pr.get("headRefOid") or "").lower():
         return "no boss ok"
     if checks is None or not checks or any(c.get("conclusion") != "SUCCESS" for c in checks):
         return "checks red"
@@ -120,7 +135,12 @@ def auto_merge(prs, sigs, st, gh, checks_for=None, now=None):
         number = pr.get("number")
         sha = pr.get("headRefOid") or ""
         rec = merges.setdefault(str(number), {})
-        checks = checks_for(number, sha) if checks_for else None
+        checks = None
+        if checks_for:
+            try:
+                checks = checks_for(number, sha)
+            except Exception:
+                checks = None  # a failed checks fetch blocks the merge, never raises
         if merge_block_reason(pr, rec, (sigs or {}).get(str(number)), checks, now):
             continue
         try:
@@ -165,21 +185,22 @@ def relaunch_blocked(plans, st, launch, get_plan, now=None):
         rec = relaunches.setdefault(str(work_id), {})
         if relaunch_block_reason(plan, rec, now):
             continue
+        # Every attempt counts toward RELAUNCH_LIMIT, even one that fails or never starts.
+        rec.update(count=int(rec.get("count", 0)) + 1, at=now)
         try:
             launch(work_id, plan)
             if (get_plan(work_id) or {}).get("state") != "running":
                 raise RuntimeError("relaunch not confirmed")
-            rec.update(count=int(rec.get("count", 0)) + 1, at=now)
             launched.append(work_id)
         except Exception as exc:
-            rec.update(at=now, last_error=type(exc).__name__)
+            rec["last_error"] = type(exc).__name__
     return launched
 
 
 def run_tick(prs, plans, sigs, st, ops, checks_for=None, now=None):
     """Run one workflow automation tick: review, then safe merge, then relaunch."""
     return {
-        "reviewed": auto_review(prs, st, ops.review),
+        "reviewed": auto_review(prs, st, ops.review, now),
         "merged": auto_merge(prs, sigs, st, ops, checks_for, now),
         "relaunched": relaunch_blocked(plans, st, ops.relaunch, ops.get_plan, now),
     }

@@ -126,17 +126,28 @@ def route_call(provs, st, now, call, names=None):
 
 
 def hyper_tick(snap, wake_st, now, queue, workers, room, start, provs, route_st, call,
-               workflow=None, report=lambda msg: None):
-    """One hyper-active cycle: wake check, instant dispatch, fast routing, workflow tick."""
+               workflow=None, report=lambda msg: None, prs=None, plans=None, sigs=None,
+               wf_ops=None, checks_for=None, wf_state=None):
+    """One hyper-active cycle: wake check, instant dispatch, fast routing, workflow tick.
+
+    Workflow automation runs every tick without an external lambda when prs and wf_ops are
+    given (workflow_auto.run_tick: auto review, safe merge, blocked relaunch). A callable
+    `workflow` still overrides it for tests or a custom host. Workflow state lives under
+    wake_st["workflow"] unless wf_state is passed.
+    """
     wake = hyper_wake(snap, wake_st, now, report)
     started = dispatch_open(queue, workers, room, start)
     order = order_providers(provs, route_st, now)
     routed = route_call(provs, route_st, now, call, names=order) if call else None
+    result = workflow() if callable(workflow) else workflow
+    if result is None and prs is not None and wf_ops is not None:
+        state = wf_state if wf_state is not None else wake_st.setdefault("workflow", {})
+        result = wf.run_tick(prs, plans or [], sigs or {}, state, wf_ops, checks_for, now)
     return {
         "wake": wake,
         "started": started,
         "provider_order": order,
         "routed": routed,
-        "workflow": workflow() if callable(workflow) else workflow,
+        "workflow": result,
         "priority_merge_set": PRIORITY_MERGE_SET,
     }
