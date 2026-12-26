@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Reviewer gate (reviewer-slot-spec.md sections 1-3 and 6). Never waits for a model; never passes by default."""
-import json, re, time
+import json, math, re, time
 from pathlib import Path
 
 import reviewer_slot
@@ -97,11 +97,8 @@ def gate(root: Path, plan: dict, start, log, make_fix, now=None) -> str:
             _signal(plan, "blocker", "reviewer cannot run: " + bad[0], "revunsup:" + bad[0])
             return "running"
         if r["status"] == "waiting-limit":
-            same = (reviewer_slot.reviewers_of(cfg) == reviewer_slot.reviewers_of(r["settings"])
-                    and cfg.get("require_all", True) == r["settings"].get("require_all", True)
-                    and cfg.get("loop_on_no", cfg.get("require_all", True)) == r["settings"].get("loop_on_no", r["settings"].get("require_all", True)))
-            if same and now < r.get("reset_at", 0):
-                return "running"
+            if now < r.get("reset_at", 0):
+                return "running"  # always queue until the limit resets
         r["settings"], r["started_at"], r["status"] = dict(cfg), now, "running"
         try:
             start(root, plan, cfg, verdict_path(root, plan))
@@ -128,10 +125,9 @@ def gate(root: Path, plan: dict, start, log, make_fix, now=None) -> str:
         r["verdicts"] = {str(k): (x.get("verdict") if isinstance(x, dict) else None)
                          for k, x in v["verdicts"].items()}
     if v.get("status") == "limit":
-        try:
-            reset_at = float(v.get("reset_at") or now + 5 * 3600)
-        except (TypeError, ValueError):
-            reset_at = now + 5 * 3600
+        raw = v.get("reset_at")
+        reset_at = float(raw) if (isinstance(raw, (int, float)) and not isinstance(raw, bool)
+                                  and math.isfinite(raw) and raw > 0) else now + 5 * 3600
         r.update(status="waiting-limit", reset_at=reset_at, errors=r["errors"] + 1)
         _signal(plan, "plan_change", "review is waiting for the usage limit to reset", f"revlimit{r['round']}")
         return "running"

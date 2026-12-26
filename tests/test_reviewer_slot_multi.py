@@ -597,6 +597,69 @@ class Shipped(Base):
         self.assertEqual((a, b), ("running", "running"))
         self.assertNotEqual(plan2["reviewer"]["status"], "pass")
 
+    def test_huge_diff_over_material_cap_still_reviewed(self):
+        import review_runner
+        brief = self.root / "brief.md"
+        result = self.root / "result.md"
+        brief.write_text("b", encoding="utf-8")
+        result.write_text("done", encoding="utf-8")
+        plan = {"goal": "g", "boss_words": "b", "done_means": "d", "results": [str(result)],
+                "opened_prs": [{"repo": "x/y", "num": 13}]}
+        big = b"diff --git a/x b/x\n" + b"".join(f"+line {i} wwwwwwwwwwwwwwwwwwww\n".encode() for i in range(7000))
+        self.assertGreater(len(big), 200_000)
+        self.cfgfile(NEW)
+        pf, out_f = self.root / "plan.json", self.root / "out.json"
+        pf.write_text(json.dumps(plan), encoding="utf-8")
+        prompts = []
+        real_run = review_runner.subprocess.run
+
+        def fake_gh(argv, **kw):
+            return SimpleNamespace(returncode=0, stdout=big, stderr=b"")
+
+        def fake_reviewer(argv, **kw):
+            prompts.append(kw.get("input") or b"")
+            return SimpleNamespace(returncode=0, stdout=b"ok\nREVIEW: PASS", stderr=b"")
+
+        review_runner.subprocess.run = fake_gh
+        try:
+            body = review_runner.run(pf, self.root / "orchestrator" / "reviewer.json", out_f, runner=fake_reviewer)
+        finally:
+            review_runner.subprocess.run = real_run
+        self.assertEqual(body["status"], "ok")
+        self.assertEqual(len(prompts), 2)
+        prompt = prompts[0].decode("utf-8", "replace")
+        self.assertIn("[compact diff cut at 12KB]", prompt)
+        self.assertLessEqual(len(prompt.encode("utf-8")), 12288)
+
+    def test_waiting_limit_queues_even_if_config_changes(self):
+        self.cfgfile(dict(NEW, reviewers=[dict(R1), dict(R2)], enabled=True))
+        plan = self.gate_plan()
+        plan["reviewer"] = {"status": "waiting-limit", "round": 1, "fix_rounds": 0, "errors": 1,
+                           "reset_at": 2000.0, "started_at": 100.0,
+                           "settings": dict(NEW, reviewers=[dict(D1), dict(R1)])}
+        calls = []
+        out = reviewer_gate.gate(self.root, plan, lambda *a: calls.append(a), lambda m: None,
+                                 lambda *a: None, now=500.0)
+        self.assertEqual(out, "running")
+        self.assertEqual(calls, [])
+        self.assertEqual(plan["reviewer"]["status"], "waiting-limit")
+
+    def test_reset_at_bool_and_inf_use_default(self):
+        self.cfgfile(dict(NEW, reviewers=[dict(D1), dict(R1)], enabled=True))
+        for bad in (True, "inf", None):
+            plan = self.gate_plan()
+
+            def start(root, plan, settings, out_path, bad=bad):
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(json.dumps({"status": "limit", "reset_at": bad,
+                    "verdicts": {"deepseek-1214": {"verdict": "limit"}, "opus-5.6": {"verdict": "limit"}}}),
+                    encoding="utf-8")
+
+            reviewer_gate.gate(self.root, plan, start, lambda m: None, lambda *a: None, now=100.0)
+            reviewer_gate.gate(self.root, plan, start, lambda m: None, lambda *a: None, now=101.0)
+            self.assertEqual(plan["reviewer"]["status"], "waiting-limit")
+            self.assertAlmostEqual(plan["reviewer"]["reset_at"], 101.0 + 5 * 3600, delta=5.0)
+
 
 class DiffBig(Base):
     def test_h_results_trimmed_but_pr_diff_always_kept(self):

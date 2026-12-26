@@ -79,18 +79,21 @@ def _blocks(plan: dict):
 
 
 def checked_blocks(plan: dict):
-    """Blocks after the missing/too-large guard: never review a part."""
+    """Blocks after the missing guard: never review a job with no result. Oversized material is
+    allowed here because compact_material trims it to the 12KB prompt."""
     head, results, diffs = _blocks(plan)
-    text = "\n\n".join(x for x in (head, results, diffs) if x)
-    if not plan.get("results") or len(text) > MATERIAL_CAP:
-        raise ValueError("review material missing or too large")
+    if not plan.get("results"):
+        raise ValueError("review material missing")
     return head, results, diffs
 
 
 def material(plan: dict) -> str:
     """Everything the reviewer judges. Raises if any of it is missing or too large: never review a part."""
     head, results, diffs = checked_blocks(plan)
-    return "\n\n".join(x for x in (head, results, diffs) if x)
+    text = "\n\n".join(x for x in (head, results, diffs) if x)
+    if len(text) > MATERIAL_CAP:
+        raise ValueError("review material too large")
+    return text
 
 
 def compact_material(plan: dict, cap=COMPACT_CAP, blocks=None) -> str:
