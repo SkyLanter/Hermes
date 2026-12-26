@@ -411,7 +411,7 @@ def _latest_results(results_dir, limit=5):
         return out
     for name in heapq.nlargest(int(limit), names):
         rf = os.path.join(results_dir, name, "result.md")
-        if not os.path.isfile(rf):
+        if not os.path.exists(rf):
             continue
         verdict = ""
         for line in _read_tail(rf, 4000).splitlines():

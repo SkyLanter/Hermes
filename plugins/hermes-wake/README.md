@@ -87,7 +87,7 @@ shared jobs folder (1069 folders); medians, best of 3 runs, `bench_turn_path.py`
 From the package folder:
     python -m unittest discover -s tests -p "test_wake_*.py" -v
     cd collector && cargo test --offline
-    python bench_turn_path.py out.json [collector.exe]
+    python bench_turn_path.py out.json [collector.exe] [package_dir]
 
 ## Coverage proof
 

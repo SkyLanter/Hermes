@@ -102,6 +102,12 @@ class PluginBase(unittest.TestCase):
             deadline = time.time() + 5.0
             while not res["engine"].baseline_done and time.time() < deadline:
                 time.sleep(0.01)
+            if not res["engine"].baseline_done:
+                res["stop"].set()
+                try:
+                    res["thread"].join(timeout=3)
+                finally:
+                    raise AssertionError("register() baseline did not finish within 5 s")
         res["stop"].set()
         try:
             res["thread"].join(timeout=3)
