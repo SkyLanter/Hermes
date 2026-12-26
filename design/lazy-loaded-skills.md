@@ -41,7 +41,7 @@ zero loss of skill access.
     directory) exit 2 with a JSON error.
 - `skills/skill-router/SKILL.md`: the one new visible entry. Tells the model to read
   `references/catalog-index.md` or call skills_list, then load by exact bare leaf name.
-- `tests/test_lazy_skills.py`: 21 stdlib unittest cases run against temp trees, plus a real-tree
+- `tests/test_lazy_skills.py`: 22 stdlib unittest cases run against temp trees, plus a real-tree
   end-to-end test that runs only when a live skills tree exists on the host and always on a
   temp copy.
 
@@ -84,8 +84,8 @@ token (26,661 / 4 = 6,665; the full pre-patch index was 26,857 / 4 = 6,714 token
 6. Re-apply after a rollback and an external edit (for example a sync rewriting a SKILL.md)
    now records a fresh sha_before and backup for that file, so a later rollback restores the
    bytes from just before the last apply instead of a stale first-apply backup. Test 18.
-7. Tests 19 to 21 cover BOM preservation, usage errors and rollback --dry-run, and multiple
-   roots in one manifest.
+7. Tests 19 to 21 cover BOM preservation, usage errors and rollback --dry-run, multiple roots in one
+   manifest, and a corrupt manifest refused with exit 2.
 
 ## 5. Risks and rollback
 

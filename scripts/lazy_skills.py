@@ -165,8 +165,17 @@ def cmd_apply(a):
         print(json.dumps({"error": "apply needs --manifest FILE (or --dry-run); refusing to edit files with no backup and no rollback path"}))
         return 2
     mp = Path(a["manifest"]) if a["manifest"] else None
-    man = (json.loads(mp.read_text("utf-8")) if mp and mp.exists()
-           else {"schema": MANIFEST_SCHEMA, "roots": [], "entries": []})
+    if mp and mp.exists():
+        try:
+            man = json.loads(mp.read_text("utf-8"))
+        except ValueError as exc:
+            print(json.dumps({"error": "manifest is not valid JSON", "detail": str(exc)}))
+            return 2
+        if not isinstance(man, dict) or not isinstance(man.get("entries", []), list):
+            print(json.dumps({"error": "manifest has an unexpected shape"}))
+            return 2
+    else:
+        man = {"schema": MANIFEST_SCHEMA, "roots": [], "entries": []}
     old_roots = [str(x) for x in man.get("roots", [])]
     man["roots"] = sorted(set(old_roots) | {str(r) for r in roots})
     man["schema"] = MANIFEST_SCHEMA
@@ -225,7 +234,14 @@ def cmd_rollback(a):
     if not mp.is_file():
         print(json.dumps({"error": "manifest not found", "manifest": str(mp)}))
         return 2
-    man = json.loads(mp.read_text("utf-8"))
+    try:
+        man = json.loads(mp.read_text("utf-8"))
+    except ValueError as exc:
+        print(json.dumps({"error": "manifest is not valid JSON", "detail": str(exc)}))
+        return 2
+    if not isinstance(man, dict) or not isinstance(man.get("entries", []), list):
+        print(json.dumps({"error": "manifest has an unexpected shape"}))
+        return 2
     roots = man.get("roots") or []
     ok, bad = 0, []
     for e in man.get("entries", []):

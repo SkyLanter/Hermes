@@ -80,8 +80,8 @@ bc96e523f7f56227aebbac3ff9e7d45bcc2d28f4640eb74f57d1ecef2d0e9cff     9912  vault
 d791637a86ae374e6370a7966364de1c2f06c9cbc43cfad2f3473ac1b7fdab43    11819  design/omh7-steals-r4.diff  | NUC3 job 20261226-014635-o-27f32d4a80ef-p1s3 (PR #3 big steals design)
 6bf165e6e2856cc43f80567d22288bc9f4788ee22c5e2c69763b7708c8191beb     4902  skills/code-review-loop/SKILL.md  | NUC3 job 20261226-014635-o-27f32d4a80ef-p1s3 (PR #3 big steals design)
 a2842f885c8656ee8723eeadf1a27b44eb04f8dc45bcbee42f2c1fa6fb54e87f    12196  tests/test_omh7_steals.py  | NUC3 job 20261226-014635-o-27f32d4a80ef-p1s3 (PR #3 big steals design)
-cbe018aedbf482d0a8220de42d96e01d7f1faa28d7d605c429cd023266e19e9e    14645  scripts/lazy_skills.py  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
+02091ef7dcff7a6c89c55f39d35e9848c6d4063367a6656e2d970601f080b4eb    15326  scripts/lazy_skills.py  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
 6d71583ce73980330dd60052379ed96e26ad89cd750aba0b4c8b5c7ccaea37c4      598  skills/skill-router/SKILL.md  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
-6a8d698e70e23b639ec26c9d5ff42d97f31cbcba18bea2bdb1179b956b845603    21531  tests/test_lazy_skills.py  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
-6aa89dadd00c043e0613ee710daadfb6e0f05909bab126cfe0ce1844954428bb     6856  design/lazy-loaded-skills.md  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
+64d51330dba0c04b49a5c6385070ba013ebd86a8482c761fd1790588f7757c73    22259  tests/test_lazy_skills.py  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
+2e13141946364be614f04e67cbfd33b9eeb691e6ee92e5acbf04b2965584a1de     6896  design/lazy-loaded-skills.md  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
 Total files: 85

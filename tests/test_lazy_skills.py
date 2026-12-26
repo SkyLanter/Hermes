@@ -356,7 +356,21 @@ class LazySkillsTests(unittest.TestCase):
         rc, out, _ = run("rollback", "--manifest", self.tmp / "nope.json")
         self.assertEqual(rc, 2, out)
 
-    def test_21_multiple_roots(self):
+    def test_21_corrupt_manifest_is_a_usage_error(self):
+        self.manifest.write_text("{not json", encoding="utf-8")
+        before = self.tree_hashes()
+        rc, out, _ = run("apply", "--root", self.root, "--manifest", self.manifest)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("not valid JSON", json.loads(out)["error"])
+        self.assertEqual(self.tree_hashes(), before)
+        rc, out, _ = run("rollback", "--manifest", self.manifest)
+        self.assertEqual(rc, 2, out)
+        self.assertEqual(self.tree_hashes(), before)
+        self.manifest.write_text(json.dumps([1, 2]), encoding="utf-8")
+        rc, out, _ = run("rollback", "--manifest", self.manifest)
+        self.assertEqual(rc, 2, out)
+
+    def test_22_multiple_roots(self):
         other_root = self.tmp / "more"
         write(other_root / "extra/one/SKILL.md", "---\nname: one\ndescription: x.\n---\n\n# 1\n")
         before = sha(other_root / "extra/one/SKILL.md")
