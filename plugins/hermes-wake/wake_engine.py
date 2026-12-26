@@ -351,6 +351,8 @@ def _fleet(path):
         low = line.strip().lower()
         if low.startswith("updated") or low.startswith("- updated"):
             continue
+        line = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", "<d>", line)
+        line = re.sub(r"\bqueued\s+\d+\b", "queued <n>", line, flags=re.I)
         line = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:PT)?\b", "<t>", line)
         line = re.sub(r"\b\d+(?:\.\d+)?\s*%\s*RAM\b", "<ram>", line, flags=re.I)
         line = re.sub(r"\b\d+\s*(?:s|sec|min|minutes?)\s*ago\b", "<age>", line, flags=re.I)

@@ -44,6 +44,8 @@ def snapshot(c):
     for ln in _t(c.get("fleet_md")).splitlines():
         t = re.sub(r"\s+", " ", ln.strip())
         if not t or re.match(r"^(?:[-*] )?updated\b", t, re.I): continue
+        t = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", "<d>", t)
+        t = re.sub(r"\bqueued\s+\d+\b", "queued <n>", t, flags=re.I)
         t = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?(?:\s*PT)?\b|\b\d+(?:\.\d+)?\s*%\s*RAM|\b\d+\s*jobs?\b|\b\d+\s*(?:s|sec|min|minutes?)\s*ago\b", "<v>", t, flags=re.I)
         fl.append(t)
     if fl: s["fleet"] = "\n".join(fl)
@@ -135,10 +137,16 @@ def classify(k, old, new):
         if on is not None and nn is not None:
             frac = on <= 1.0 and nn <= 1.0
             c["milestone"] = on != nn
-            c["broken"] = nn <= (0.05 if frac else 5)
+            c["broken"] = nn >= (0.95 if frac else 95)
         else: c["milestone"] = old != new
         c["text"] = "limit %s %s to %s" % (k[6:], _s(o), _s(n))
     return c
+def _finished(x):
+    """True for a signal that means a job report is finished (quiet-hours exemption)."""
+    t = x.get("type")
+    if t in ("job_done", "results_edit"): return True
+    if t == "job_verdict": return bool(re.search(r"\b(?:pass|passed|ok|done|complete|completed|approved)\b", str(x.get("new") or "").lower()))
+    return False
 def _due(now, c):
     if c.get("due"): return True
     today = datetime.fromtimestamp(now, PT).strftime("%Y-%m-%d")
@@ -160,7 +168,7 @@ def scan(c, now=None, save=True):
     exempt = None
     if quiet and ms:
         if any(x["broken"] for x in sigs): exempt = "broken"
-        elif any(x["type"] in ("job_done", "results_edit") and x.get("milestone") for x in ms): exempt = "finished_report"
+        elif any((_finished(x) or (x["type"] == "results_rewrite" and all(y["type"] == "results_rewrite" for y in ms))) and x.get("milestone") for x in ms): exempt = "finished_report"
         elif _due(now, c): exempt = "due"
     if base: reason, wake = "baseline", False
     elif not sigs: reason, wake = "no_change", False

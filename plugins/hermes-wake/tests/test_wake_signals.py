@@ -107,6 +107,33 @@ class TestSignals(Base):
         self.assertEqual(r["signal_type"], "pr"); self.assertTrue(r["wake"])
         self.assertIn("PR #5", r["summary"])
 
+    def test_limit_reset_is_not_broken_and_full_is_broken(self):
+        self.edit(self.lim, "five_hour_used=0.20", "five_hour_used=0.96")
+        r = self.scan()
+        self.assertTrue(r["signals"][0]["broken"])
+        self.edit(self.lim, "five_hour_used=0.96", "five_hour_used=0.55")
+        r2 = self.scan()
+        self.assertFalse(r2["signals"][0]["broken"])
+        self.edit(self.lim, "five_hour_used=0.55", "five_hour_used=0.0")
+        r3 = self.scan()
+        self.assertTrue(r3["changed"]); self.assertTrue(r3["wake"])
+        self.assertFalse(r3["signals"][0]["broken"])
+
+    def test_limit_percent_full_is_broken(self):
+        self.lim.write_text("Claude 5h used 50.0%\n", encoding="utf-8")
+        WS.scan(self.cfg, now=NOON)
+        self.lim.write_text("Claude 5h used 97.0%\n", encoding="utf-8")
+        r = self.scan()
+        self.assertTrue(r["wake"]); self.assertTrue(any(x["broken"] for x in r["signals"]))
+
+    def test_fleet_router_date_and_queue_are_noise(self):
+        t = self.fleet.read_text(encoding="utf-8")
+        self.fleet.write_text(t + "* Router status at 2026-12-24 23:11:41: queued 0\n", encoding="utf-8")
+        WS.scan(self.cfg, now=NOON)
+        self.edit(self.fleet, "2026-12-24 23:11:41: queued 0", "2026-12-25 00:26:41: queued 3")
+        r = self.scan()
+        self.assertFalse(r["changed"]); self.assertEqual(r["reason"], "no_change")
+
     def test_limits_any_change_detected(self):
         self.edit(self.lim, "five_hour_used=0.20", "five_hour_used=0.21")
         r = self.scan()
@@ -142,6 +169,20 @@ class TestQuietHours(Base):
     def test_quiet_finished_report_exempt(self):
         self.edit(self.results, "Verdict: pending", "Verdict: pending\n## W-2: beta\nstate: done\n")
         r = WS.scan(self.cfg, now=NIGHT)
+        self.assertTrue(r["wake"]); self.assertEqual(r["exempt"], "finished_report")
+
+    def test_quiet_verdict_pass_exempt(self):
+        self.edit(self.results, "Verdict: pending", "Verdict: pass")
+        r = WS.scan(self.cfg, now=NIGHT)
+        self.assertEqual(r["signals"][0]["type"], "job_verdict")
+        self.assertTrue(r["wake"]); self.assertEqual(r["exempt"], "finished_report")
+
+    def test_quiet_results_rewrite_exempt(self):
+        Path(self.state).unlink()
+        WS.scan(self.cfg, now=NOON)
+        self.edit(self.results, "# Results", "# Results rewritten")
+        r = WS.scan(self.cfg, now=NIGHT)
+        self.assertEqual(r["signals"][0]["type"], "results_rewrite")
         self.assertTrue(r["wake"]); self.assertEqual(r["exempt"], "finished_report")
 
     def test_quiet_due_exempt(self):
