@@ -65,8 +65,9 @@ Every reviewer receives the same prompt, and that prompt stays under 12 KB (1228
 - When it is over, the goal head is cut first (marked `[goal cut at 12KB]`) to leave room.
 - Result notes keep a section: full when they fit in the room left, otherwise trimmed and marked
   `[results cut at 12KB]`.
-- The PR diff always stays. A small diff is kept whole; a large one keeps at least half the 12 KB
-  and is cut with `[compact diff cut at 12KB]` if it is still over.
+- The PR diff always stays. A small diff is kept whole; a large one keeps at least half the
+  prompt body budget (about 6 KB) and is cut with `[compact diff cut at 12KB]` if it is still
+  over.
 
 ## Old single entry files still work
 

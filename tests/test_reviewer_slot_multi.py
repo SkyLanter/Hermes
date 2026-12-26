@@ -522,6 +522,32 @@ class Shipped(Base):
         self.assertNotEqual(plan["reviewer"]["status"], "pass")
         self.assertEqual(plan["reviewer"]["errors"], 1)
 
+    def test_gate_handles_non_object_verdict_file_and_bad_entry(self):
+        self.cfgfile(dict(NEW, reviewers=[dict(D1), dict(R1)], enabled=True))
+        plan = self.gate_plan()
+
+        def start(root, plan, settings, out_path):
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(["not", "an", "object"]), encoding="utf-8")
+
+        out1 = reviewer_gate.gate(self.root, plan, start, lambda m: None, lambda *a: None, now=100.0)
+        out2 = reviewer_gate.gate(self.root, plan, start, lambda m: None, lambda *a: None, now=101.0)
+        self.assertEqual((out1, out2), ("running", "running"))
+        self.assertEqual(plan["reviewer"]["errors"], 1)
+
+        plan2 = self.gate_plan()
+
+        def start2(root, plan, settings, out_path):
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps({"status": "ok", "approved": True,
+                "verdicts": {"deepseek-1214": "pass", "opus-5.6": {"verdict": "pass"}},
+                "text": "bad entry\nREVIEW: PASS"}), encoding="utf-8")
+
+        a = reviewer_gate.gate(self.root, plan2, start2, lambda m: None, lambda *a: None, now=100.0)
+        b = reviewer_gate.gate(self.root, plan2, start2, lambda m: None, lambda *a: None, now=101.0)
+        self.assertEqual((a, b), ("running", "running"))
+        self.assertNotEqual(plan2["reviewer"]["status"], "pass")
+
 
 class DiffBig(Base):
     def test_h_results_trimmed_but_pr_diff_always_kept(self):
@@ -702,6 +728,42 @@ class DiffBig(Base):
         self.assertIn("result line 0200", prompt)
         self.assertIn("--- PR x/y#11 diff ---", prompt)
         self.assertGreater(len(prompt.encode("utf-8")), 10000)
+        self.assertLessEqual(len(prompt.encode("utf-8")), 12288)
+
+
+    def test_large_diff_keeps_half_of_body_budget(self):
+        import review_runner
+        brief = self.root / "brief.md"
+        result = self.root / "result.md"
+        brief.write_text("b", encoding="utf-8")
+        result.write_text("done", encoding="utf-8")
+        plan = {"goal": "g", "boss_words": "b", "done_means": "d", "results": [str(result)],
+                "opened_prs": [{"repo": "x/y", "num": 12}]}
+        big = b"diff --git a/x b/x\n" + b"".join(f"+line {i} qqqqqqqqqqqqqqqqqq\n".encode() for i in range(2000))
+        self.cfgfile(NEW)
+        pf, out_f = self.root / "plan.json", self.root / "out.json"
+        pf.write_text(json.dumps(plan), encoding="utf-8")
+        prompts = []
+        real_run = review_runner.subprocess.run
+
+        def fake_gh(argv, **kw):
+            return SimpleNamespace(returncode=0, stdout=big, stderr=b"")
+
+        def fake_reviewer(argv, **kw):
+            prompts.append(kw.get("input") or b"")
+            return SimpleNamespace(returncode=0, stdout=b"ok\nREVIEW: PASS", stderr=b"")
+
+        review_runner.subprocess.run = fake_gh
+        try:
+            review_runner.run(pf, self.root / "orchestrator" / "reviewer.json", out_f, runner=fake_reviewer)
+        finally:
+            review_runner.subprocess.run = real_run
+        prompt = prompts[0].decode("utf-8", "replace")
+        idx = prompt.find("--- PR ")
+        self.assertGreaterEqual(idx, 0)
+        diff_part = prompt[idx:].encode("utf-8")
+        body_cap = 12288 - len(review_runner.PROMPT_HEAD.encode("utf-8"))
+        self.assertGreaterEqual(len(diff_part), body_cap // 2 - 8)
         self.assertLessEqual(len(prompt.encode("utf-8")), 12288)
 
 

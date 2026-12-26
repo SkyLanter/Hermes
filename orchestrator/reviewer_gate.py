@@ -122,8 +122,11 @@ def gate(root: Path, plan: dict, start, log, make_fix, now=None) -> str:
         if now - r.get("started_at", now) > wait_s:
             return _error(plan, r)
         return "running"
+    if not isinstance(v, dict):
+        return _error(plan, r)
     if isinstance(v.get("verdicts"), dict):
-        r["verdicts"] = {str(k): x.get("verdict") for k, x in v["verdicts"].items()}
+        r["verdicts"] = {str(k): (x.get("verdict") if isinstance(x, dict) else None)
+                         for k, x in v["verdicts"].items()}
     if v.get("status") == "limit":
         r.update(status="waiting-limit", reset_at=float(v.get("reset_at") or now + 5 * 3600), errors=r["errors"] + 1)
         _signal(plan, "plan_change", "review is waiting for the usage limit to reset", f"revlimit{r['round']}")
@@ -131,8 +134,8 @@ def gate(root: Path, plan: dict, start, log, make_fix, now=None) -> str:
     verdict = parse_verdict(v.get("text")) if v.get("status") == "ok" else "error"
     if verdict == "pass":
         names = [rv["name"] for rv in reviewer_slot.reviewers_of(r["settings"])]
-        got = {str(k): (x or {}).get("verdict") for k, x in (v.get("verdicts") or {}).items()
-               if isinstance(v.get("verdicts"), dict)}
+        got = {str(k): (x.get("verdict") if isinstance(x, dict) else None)
+               for k, x in (v.get("verdicts") or {}).items() if isinstance(v.get("verdicts"), dict)}
         require_all = bool(r["settings"].get("require_all", True))
         ok = (all(val == "pass" for val in got.values()) if require_all
               else any(val == "pass" for val in got.values()))
