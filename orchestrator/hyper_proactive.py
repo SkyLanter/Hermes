@@ -124,11 +124,16 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
         if log:
             log(f"PREFLIGHT not ok: {why}; dispatch held")
         return []
-    room_limit = int(slots) if slots is not None else max(1, len(workers))
+    briefs = plan.get("briefs") or []
+    if slots is not None:
+        room_limit = int(slots)
+    elif workers:
+        room_limit = max(1, len(workers))
+    else:
+        room_limit = len(briefs) + 1  # no router slot info (no status file): budget-limited only
     if room_limit <= 0:
         return []
     now = time.time() if now is None else now
-    briefs = plan.get("briefs") or []
     open_phases = [b["phase"] for b in briefs if not passed.get(b["stem"])]
     if not open_phases:
         return []

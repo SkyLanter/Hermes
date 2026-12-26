@@ -1536,7 +1536,9 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
                 earlier = inline_results([_folders[s] for s in deps if _passed.get(s) and _folders.get(s)], cache=_cache)
                 atomic_write(target, brief_text(_plan, b, earlier + ([b["review_notes"]] if b.get("review_notes") else []), root))
             slots = (ctx or {}).get("budget")  # proactive-v2: RAM / 429 queue budget (None = one per ready worker)
-            health = hyper_proactive.worker_preflight(queue.parent / "device-router-status.json")
+            status_path = queue.parent / "device-router-status.json"
+            health = (hyper_proactive.worker_preflight(status_path) if status_path.exists()
+                      else {"ok": True, "workers": [], "why": "no router status file; no slot limit"})
             n = len(hyper_proactive.dispatch_ready(
                 plan, passed, queue, _write_brief, slots=slots, health=health,
                 ready=lambda b: piece_ready(plan, b, passed), log=log))

@@ -37,9 +37,15 @@ def _load_orchestrator():
         r.launch = lambda od, pl, folders: None
         sys.modules["review_runner"] = r
         added.append("review_runner")
+    was_orchestrator = sys.modules.pop("orchestrator", None)
     import orchestrator
     for name in added:
         sys.modules.pop(name, None)
+    # leave other test modules free to import orchestrator again with their own stubs
+    if was_orchestrator is None:
+        sys.modules.pop("orchestrator", None)
+    else:
+        sys.modules["orchestrator"] = was_orchestrator
     return orchestrator
 
 
