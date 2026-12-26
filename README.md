@@ -15,7 +15,10 @@ Private repository for the Hermes pieces Boss cares about. Everything here is re
 - `playbooks/`: the Obsidian vault 01-RULES playbooks (workflow map, proactive playbook, PR handling, and others).
 - `design/`: staged design notes and patch artifacts (for example `design/omh-big-steals.md`, the OMH 7.0.0 big steals design, with its reviewed patch `design/omh7-steals-r4.diff`).
 - `skills/code-review-loop/SKILL.md`: the updated reviewer skill rules (same-packet same-SHA review, P0 to P3 severity, re-review ratchet).
-- `tests/`: repo-side tests for staged items (for example `tests/test_omh7_steals.py`).
+- `scripts/lazy_skills.py`: the lazy-loaded skills tool (stdlib Python: apply, rollback, catalog, check). Adds `fallback_for_tools: [skill_view]` to hide skills from the prompt index while skill_view and skills_list still work.
+- `skills/skill-router/SKILL.md`: the visible router skill that points the model at the generated skill catalog and skills_list.
+- `design/lazy-loaded-skills.md`: the lazy-loaded skills design, measured numbers and rollout notes.
+- `tests/`: repo-side tests for staged items (for example `tests/test_omh7_steals.py`, `tests/test_lazy_skills.py`).
 - `MANIFEST.txt`: included files with sha256, size and source.
 - `.gitignore`: patterns kept out of git.
 

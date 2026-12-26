@@ -2,7 +2,7 @@
 
 d60f352d0db1404c70afb4bb8b2ca3fd1c610572aa40720e8a0b7baa7885418c       19  .gitattributes  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (written)
 a9eb36569efd4b5455cf5640cfb56078a3ad21a67069c924d0fc1cafafe90147      500  .gitignore  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (written)
-32b4d9984c4d0b8106292281807d5f987ca5ccf4eedb787f502f8a59902e9235     3177  README.md  | NUC3 job 20261226-014635-o-27f32d4a80ef-p1s3 (PR #3 big steals design)
+8a0a9bf548cee14f276e09b46ece5e2ad34985bdae1df60f93aba6b0fe57e247     3664  README.md  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
 5fa4eb8c7f842502a42050d71990e92ec0bb884032a559bf306280301186ff27     6764  orchestrator/handoff.py  | repo-master (sibling import, not present on this host)
 9425b7a81541e3f112c7ce48bb1a96ffade37864454a4686a33fae42f8b063b1    86609  orchestrator/orchestrator.py  | repo-master (sibling import, not present on this host)
 054f10060d43b462dcd3c9efb93942a221b0581dc30636843c6870de33ec20bd    17423  orchestrator/reviewer_slot_live.py  | NUC2:C:\AI\shared\omh7-review\reviewer_slot_live.py
@@ -81,4 +81,8 @@ bc96e523f7f56227aebbac3ff9e7d45bcc2d28f4640eb74f57d1ecef2d0e9cff     9912  vault
 d791637a86ae374e6370a7966364de1c2f06c9cbc43cfad2f3473ac1b7fdab43    11819  design/omh7-steals-r4.diff  | NUC3 job 20261226-014635-o-27f32d4a80ef-p1s3 (PR #3 big steals design)
 6bf165e6e2856cc43f80567d22288bc9f4788ee22c5e2c69763b7708c8191beb     4902  skills/code-review-loop/SKILL.md  | NUC3 job 20261226-014635-o-27f32d4a80ef-p1s3 (PR #3 big steals design)
 a2842f885c8656ee8723eeadf1a27b44eb04f8dc45bcbee42f2c1fa6fb54e87f    12196  tests/test_omh7_steals.py  | NUC3 job 20261226-014635-o-27f32d4a80ef-p1s3 (PR #3 big steals design)
-Total files: 81
+6631897076bf9f81efe48cc13ae1e3ea481b171f97d1a6538d6a12f6685430b6    14133  scripts/lazy_skills.py  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
+6d71583ce73980330dd60052379ed96e26ad89cd750aba0b4c8b5c7ccaea37c4      598  skills/skill-router/SKILL.md  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
+18ed9460f294ea52790e3a949b435b463935aae2234ff7a53420a79739362d6c    18472  tests/test_lazy_skills.py  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
+60cafb7c3bcc8c7f387a3e32dd9cd329cea36787caffb5a2138d27c802d35eef     6464  design/lazy-loaded-skills.md  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
+Total files: 85
