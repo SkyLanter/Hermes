@@ -663,7 +663,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "report":
         gate = ReportGate(args.state)
-        summary, decision = gate.report_job_dir(args.job_dir, now=now)
+        try:
+            summary, decision = gate.report_job_dir(args.job_dir, now=now)
+        except ValueError as exc:
+            print(json.dumps({"error": str(exc)}, sort_keys=True))
+            return 2
         print(json.dumps({
             "job_id": summary.job_id, "status": summary.status, "goal": summary.goal,
             "plain_ok": is_plain(summary.message), "decision": decision.to_dict(),
@@ -671,7 +675,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "alert":
         gate = ReportGate(args.state)
-        decision = gate.send_alert(args.key, args.message, now=now)
+        try:
+            decision = gate.send_alert(args.key, args.message, now=now)
+        except ValueError as exc:
+            print(json.dumps({"error": str(exc)}, sort_keys=True))
+            return 2
         print(json.dumps({"plain_ok": is_plain(decision.message) if decision.message else True,
                           "decision": decision.to_dict()}, sort_keys=True))
         return 0

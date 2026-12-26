@@ -519,6 +519,14 @@ class CliTest(unittest.TestCase):
         self.assertTrue(out1["decision"]["send"])
         self.assertFalse(out2["decision"]["send"])
 
+    def test_bad_alert_args_exit_2_with_json_error(self):
+        state = self.root / "state.json"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = gate.main(["alert", "--key", " ", "--message", "hello", "--state", str(state)])
+        self.assertEqual(rc, 2)
+        self.assertIn("error", json.loads(buf.getvalue()))
+
     def test_promises_cli_adds_rows(self):
         res = write(self.root / "result.md", finished_result("- build the nightly check\n"))
         board = self.root / "JOBS.md"
