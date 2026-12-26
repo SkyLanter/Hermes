@@ -359,7 +359,7 @@ class AdvanceTests(TempCase):
         self.assertLessEqual(new_counts["iter"] * 10, old_counts["iter"])
         self.assertLess(new_counts["read"], old_counts["read"])
         # loose wall-clock sanity bound only (shared CI is noisy); the measured before/after
-        # numbers are in the PR report and bench-results.json
+        # numbers are in orchestrator/PLANNER-SPEED.md
         self.assertLess(new_time, old_time * 3.0 + 0.05)
         self.assertEqual(cache.stats["dir_scans"], 1)
 
