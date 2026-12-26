@@ -106,6 +106,43 @@ NUC 2 at run time: PRs (gh, 0 open on SkyLanter/slime-mold), device-router statu
 router heartbeat, JOBS.md (7 rows, 9 flags), FLEET.md (stale 21h bucket), 860 job
 results (newest 5 listed), Claude limit file (5h 8.8% used).
 
+## Shared status cache (bot, RAM and schedule reads)
+
+Repeated status readers can share one cached snapshot instead of re-reading every
+source (devices and RAM, bots, cron schedule, FLEET.md):
+
+```
+wake-collector --status-cache <cache.json> --summary
+```
+
+- Cache file schema `hermes-status-cache/1` stores `cached_at_unix`, `cached_at_pt`
+  (for example `2026-12-25 20:05:00 PT`) and the full snapshot.
+- First run (no cache file) collects live and writes the file.
+- Any run under the max age (default 1800 s = 30 minutes, override with
+  `--cache-max-age <secs>`) serves the cached snapshot with
+  `cache.source=cache`, `cache.hit=true`, `cache.fresh=true` and does not run the
+  source collectors.
+- At 30 minutes or older (age >= max age), or with a future timestamp, the cache
+  is stale: the collector runs live, rewrites the cache, and reports
+  `cache.source=live` with reason `refreshed_stale_age_secs=<n>` (and similar for
+  missing or corrupt cache files). A stale snapshot is never served as fresh.
+- The cache is also refreshed live when the embedded snapshot schema does not
+  match the collector's snapshot schema (`hermes-wake-snapshot/1`) or the stored
+  `max_age_secs` is present but not a positive integer. The reader's own
+  `--cache-max-age` decides freshness; the stored value is informational.
+- Every served snapshot carries `cache` (source, hit, fresh, cached_at_pt,
+  age_secs, max_age_secs, reason), `status_fresh` and `status_as_of_pt`, and the
+  summary prints one `CACHE ...` line. `cache`, `status_fresh` and
+  `status_as_of_pt` are volatile keys, so `--compare` and `stable_hash` do not
+  move on cache annotation alone.
+- The snapshot's own age buckets (router heartbeat, FLEET updated) are as of
+  `cached_at_pt`. Readers that need a stricter live check refresh themselves or
+  lower `--cache-max-age`.
+- Library entry point: `status_cache::load_or_collect(cache_path, now, max_age, collect_live)`.
+- Tests: `tests/status_cache.rs` (cache hit under 30 min with no live collect,
+  live refresh at and after 30 min, stale never fresh, missing/corrupt/future
+  timestamp refresh, PT timestamp winter and summer, CLI end to end).
+
 ## Files
 
 - `Cargo.toml`
@@ -113,7 +150,8 @@ results (newest 5 listed), Claude limit file (5h 8.8% used).
 - `src/json.rs` minimal JSON (adapted from the earlier proactive-sentinel, MIT)
 - `src/sha256.rs`, `src/timept.rs` (PT/DST rules), `src/config.rs`
 - `src/collect.rs` all collectors, canonical hash, changed_fields, summary
+- `src/status_cache.rs` shared status cache (PT timestamp, 30 minute refresh)
 - `src/coverage.rs`, `src/bin/gen_checklist.rs`
 - `coverage/checklist.tsv`, `CHECKLIST.md`
-- `tests/integration.rs`, `tests/checklist.rs`, `tests/fixtures/full/...`
+- `tests/integration.rs`, `tests/checklist.rs`, `tests/status_cache.rs`, `tests/fixtures/full/...`
 - `examples/config.sample.json`, `run-output/`

@@ -1,43 +1,29 @@
 use std::fs;
-use std::path::Path;
 use wake_collector::collect;
 use wake_collector::config::Config;
 use wake_collector::json::Json;
+use wake_collector::status_cache;
 
 fn usage() {
     println!("wake-collector - host-agnostic snapshot collector for the Hermes wake plugin (read-only)");
     println!();
     println!("Usage: wake-collector [--config <config.json>] [--out <snapshot.json>] [--summary]");
     println!("                      [--compare <previous.json>] [--now <unix>] [--quiet] [--help]");
+    println!("                      [--status-cache <cache.json>] [--cache-max-age <secs>]");
     println!();
-    println!("  --config   JSON config overriding paths (see examples/config.sample.json)");
-    println!("  --out      write the snapshot JSON atomically to this path");
-    println!("  --summary  print one-line-per-field summary instead of JSON on stdout");
-    println!("  --compare  diff against a previous snapshot: UNCHANGED or CHANGED fields=a,b");
-    println!("  --now      unix seconds override for reproducible runs/tests");
-    println!("  --quiet    print nothing on stdout");
+    println!("  --config         JSON config overriding paths (see examples/config.sample.json)");
+    println!("  --out            write the snapshot JSON atomically to this path");
+    println!("  --summary        print one-line-per-field summary instead of JSON on stdout");
+    println!("  --compare        diff against a previous snapshot: UNCHANGED or CHANGED fields=a,b");
+    println!("  --now            unix seconds override for reproducible runs/tests");
+    println!("  --quiet          print nothing on stdout");
+    println!("  --status-cache   shared snapshot cache file: serve it when under max age,");
+    println!("                   otherwise collect live and rewrite it with its PT timestamp");
+    println!("  --cache-max-age  cache max age in seconds (default 1800 = 30 minutes)");
 }
 
 fn write_atomic(path: &str, data: &str) -> Result<(), String> {
-    let p = Path::new(path);
-    if let Some(parent) = p.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
-        }
-    }
-    let tmp = format!("{}.tmp-{}", path, std::process::id());
-    fs::write(&tmp, data.as_bytes()).map_err(|e| format!("write tmp {}: {}", tmp, e))?;
-    match fs::rename(&tmp, path) {
-        Ok(_) => Ok(()),
-        Err(_) => {
-            // Windows fallback: replace existing target explicitly.
-            let _ = fs::remove_file(path);
-            fs::rename(&tmp, path).map_err(|e| {
-                let _ = fs::remove_file(&tmp);
-                format!("rename {} -> {}: {}", tmp, path, e)
-            })
-        }
-    }
+    status_cache::write_atomic(path, data)
 }
 
 fn main() {
@@ -48,6 +34,8 @@ fn main() {
     let mut quiet = false;
     let mut compare_path: Option<String> = None;
     let mut now_override: Option<i64> = None;
+    let mut status_cache_path: Option<String> = None;
+    let mut cache_max_age: i64 = status_cache::DEFAULT_MAX_AGE_SECS;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -97,6 +85,30 @@ fn main() {
                     std::process::exit(2);
                 }
             }
+            "--status-cache" => {
+                i += 1;
+                if i < args.len() {
+                    status_cache_path = Some(args[i].clone());
+                } else {
+                    eprintln!("--status-cache needs a path");
+                    std::process::exit(2);
+                }
+            }
+            "--cache-max-age" => {
+                i += 1;
+                if i < args.len() {
+                    match args[i].parse::<i64>() {
+                        Ok(n) if n > 0 => cache_max_age = n,
+                        _ => {
+                            eprintln!("--cache-max-age needs positive seconds");
+                            std::process::exit(2);
+                        }
+                    }
+                } else {
+                    eprintln!("--cache-max-age needs positive seconds");
+                    std::process::exit(2);
+                }
+            }
             "--summary" => summary = true,
             "--quiet" => quiet = true,
             other => {
@@ -118,7 +130,13 @@ fn main() {
         None => Config::defaults(),
     };
     let now = now_override.unwrap_or_else(collect::now_unix);
-    let snap = collect::collect(&cfg, now);
+    let cache_path = status_cache_path.as_ref().map(std::path::PathBuf::from);
+    let (snap, _cache_info) = status_cache::load_or_collect(
+        cache_path.as_deref(),
+        now,
+        cache_max_age,
+        |n| collect::collect(&cfg, n),
+    );
 
     if let Some(op) = &compare_path {
         match fs::read_to_string(op) {
