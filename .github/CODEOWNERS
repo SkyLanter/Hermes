@@ -1,0 +1,17 @@
+# Default owners for everything in this repo.
+* @SkyLanter
+
+# PR flow, templates and review-signature gate.
+/.github/ @SkyLanter
+
+# Repo flow docs.
+/docs/ @SkyLanter
+
+# Rule and playbook files copied from the vault.
+/playbooks/ @SkyLanter
+/rules/ @SkyLanter
+/vault/ @SkyLanter
+
+# Plugin, collector and orchestrator code.
+/plugins/ @SkyLanter
+/orchestrator/ @SkyLanter
