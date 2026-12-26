@@ -860,6 +860,8 @@ class WakeEngine:
         scan_wake = bool(dec and dec.get("wake"))
         scan_exempt = (dec or {}).get("exempt") if scan_wake else None
         scan_summary = str((dec or {}).get("summary") or "")
+        hres = self._hyper_tick(snap, note, now)  # 2-minute hyper wake: act first, then report
+        hyper_line = str((hres or {}).get("report") or "")
 
         # quiet hours: timer suppressed unless exempt (finished report / due item / broken)
         if in_quiet_hours(now, self.cfg["quiet_start_hour"], self.cfg["quiet_end_hour"]):
@@ -875,9 +877,11 @@ class WakeEngine:
                 tags.append("quiet_exemption:finished_report")
             if scan_exempt == "due" and "quiet_exemption:due_item" not in tags:
                 tags.append("quiet_exemption:due_item")
+            if hyper_line and "quiet_exemption:hyper_action" not in tags:
+                tags.append("quiet_exemption:hyper_action")
             if not tags:
                 return self._suppressed("quiet_hours", now, snap, note_status, note)
-            changes = other + ([scan_summary] if scan_wake and scan_summary else []) + tags
+            changes = other + ([scan_summary] if scan_wake and scan_summary else []) + ([hyper_line] if hyper_line else []) + tags
             if note_changed:
                 changes.append("wake_note")
             return self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
@@ -893,6 +897,9 @@ class WakeEngine:
             changed = bool(changes)
         if note_changed:
             changes.append("wake_note")
+            changed = True
+        if hyper_line:
+            changes.append(hyper_line)
             changed = True
         if not changed:
             return self._suppressed("no_change", now, snap, note_status, note)
@@ -914,6 +921,16 @@ class WakeEngine:
 
     def _checked(self, snap):
         return sum(k in (snap or {}) for k in WATCHER_FIELDS) or len(snap or {})
+
+    def _hyper_tick(self, snap, note, now):
+        try:
+            import hyper_proactive as HP
+            if not hasattr(self, "hyper"):
+                self.hyper = HP.HyperProactive(self.cfg.get("hyper_act"), self.cfg.get("hyper_report"), clock=self.clock,
+                                               tz_offset=self.cfg.get("note_tz_offset", -8)) if self.cfg.get("hyper_proactive") else None
+            return self.hyper.tick(snap, note, now=now) if self.hyper else None
+        except Exception:
+            return None
 
     # ---- one wake ---- #
     def _fire(self, reason, now, is_timer, snapshot=None, changes=None,
@@ -979,6 +996,9 @@ class WakeEngine:
 
     def _build_prompt(self, reason, now, note, note_status, snapshot, changes, results):
         change_text = "\n".join("- " + str(c) for c in changes) if changes else "NO CHANGE since the last wake."
+        hype = next((str(c) for c in changes if str(c).startswith("Hyper: ")), "")
+        if hype:
+            change_text += f"\nHYPER REPORT LINE (post this one short line to Boss after acting): {hype}"
         note_text = self._note_text(note, note_status)
         snap_text = json.dumps(snapshot, sort_keys=True)[:6000]
         return (
