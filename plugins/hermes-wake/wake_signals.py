@@ -64,7 +64,9 @@ def snapshot(c):
             s["limit:%s:p%d" % (src, i)] = float(m.group(1))
     jd = c.get("jobs_dir") or c.get("results_dir") or ""
     if jd and Path(jd).is_dir():
-        for d in sorted(p for p in Path(jd).iterdir() if p.is_dir()):
+        try: dirs = sorted(p for p in Path(jd).iterdir() if p.is_dir())
+        except OSError: dirs = []
+        for d in dirs:
             sp = d / "status.json"
             data = _j(str(sp)) if sp.exists() else None
             if not isinstance(data, dict): data = {}
@@ -95,15 +97,27 @@ def _f(v):
 def _s(v, n=60):
     t = "true" if v is True else ("false" if v is False else str(v))
     return t if len(t) <= n else t[:n - 1] + "~"
+def _stype(n):
+    if re.search(r"\b(?:block|stuck)", n): return "job_blocked"
+    if re.search(r"\bfail", n): return "job_failed"
+    if n in ("done", "complete", "completed"): return "job_done"
+    return "job_state"
+def _vbroken(n): return bool(re.search(r"\b(?:fail|failed|error|rejected|blocked|block)\b", n))
+def _vfinished(n): return bool(re.match(r"^(?:pass|passed|ok|done|complete|completed|approved)\b", n))
 def classify(k, old, new):
     o, n = ("" if old is None else str(old).lower()), ("" if new is None else str(new).lower())
     c = {"type": k.split(":", 1)[0], "path": k, "old": old, "new": new, "milestone": True, "broken": False}
     if k.startswith("jobdir:"):
         job, f = k[7:].rsplit(":", 1); c["job"] = job
-        if old is None: c.update(type="results_edit", text="job %s status added: %s" % (job, _s(new)))
+        if old is None:
+            if f in ("state", "state_md") and n:
+                c["type"] = _stype(n); c["broken"] = c["type"] in ("job_blocked", "job_failed")
+                c["text"] = "job %s state added: %s" % (job, _s(new))
+            else:
+                c.update(type="job_progress", text="job %s status added: %s" % (job, _s(new)))
         elif new is None: c.update(type="results_edit", milestone=True, broken=True, text="job %s status removed" % job)
         elif f in ("state", "state_md"):
-            c["type"] = "job_blocked" if re.search(r"\b(?:block|stuck)", n) else ("job_failed" if re.search(r"\bfail", n) else ("job_done" if n in ("done", "complete", "completed") else "job_state"))
+            c["type"] = _stype(n)
             c["broken"] = c["type"] in ("job_blocked", "job_failed")
             c["text"] = "job %s state %s to %s" % (job, _s(o), _s(n))
         else:
@@ -112,17 +126,17 @@ def classify(k, old, new):
     elif k.startswith("job:"):
         job, f = k[4:].rsplit(":", 1); c["job"] = job
         if old is None: c.update(type="results_edit", text="results file: section %s added" % job)
-        elif new is None: c.update(type="results_edit", text="results file: section %s removed" % job)
+        elif new is None: c.update(type="results_edit", broken=True, text="results file: section %s removed" % job)
         elif f in ("state", "state_md"):
-            c["type"] = "job_blocked" if re.search(r"\b(?:block|stuck)", n) else ("job_failed" if re.search(r"\bfail", n) else ("job_done" if n in ("done", "complete", "completed") else "job_state"))
+            c["type"] = _stype(n)
             c["broken"] = c["type"] in ("job_blocked", "job_failed")
             c["text"] = "job %s state %s to %s" % (job, _s(o), _s(n))
         elif f == "progress":
             po, pn = _p(o), _p(n); c["type"] = "job_progress"
             c["milestone"] = bool(pn and pn != po)
             c["text"] = "job %s progress %s to %s" % (job, _s(o), _s(n))
-        else: c.update(type="job_verdict", text="job %s verdict %s to %s" % (job, _s(o), _s(n)))
-    elif k.startswith("results:"): c.update(type="results_rewrite", milestone=True, text="results file rewritten")
+        else: c.update(type="job_verdict", broken=_vbroken(n), text="job %s verdict %s to %s" % (job, _s(o), _s(n)))
+    elif k.startswith("results:"): c.update(type="results_rewrite", milestone=True, broken=(new is None), text="results file rewritten" if new is not None else "results file removed")
     elif k.startswith("board:"): c.update(type="job_board_flag", text="job board %s flags %s to %s" % (k[6:], _s(o), _s(n)))
     elif k == "fleet" or k.startswith("fleet:"):
         a, b = set(str(old or "").split("\n")), set(str(new or "").split("\n"))
@@ -145,7 +159,7 @@ def _finished(x):
     """True for a signal that means a job report is finished (quiet-hours exemption)."""
     t = x.get("type")
     if t in ("job_done", "results_edit"): return True
-    if t == "job_verdict": return bool(re.search(r"\b(?:pass|passed|ok|done|complete|completed|approved)\b", str(x.get("new") or "").lower()))
+    if t == "job_verdict": return _vfinished(str(x.get("new") or "").lower())
     return False
 def _due(now, c):
     if c.get("due"): return True

@@ -185,6 +185,20 @@ class TestQuietHours(Base):
         self.assertEqual(r["signals"][0]["type"], "results_rewrite")
         self.assertTrue(r["wake"]); self.assertEqual(r["exempt"], "finished_report")
 
+    def test_quiet_verdict_fail_is_broken(self):
+        self.edit(self.results, "Verdict: pending", "Verdict: fail, 2 checks not ok")
+        r = WS.scan(self.cfg, now=NIGHT)
+        s = [x for x in r["signals"] if x["type"] == "job_verdict"][0]
+        self.assertTrue(s["broken"]); self.assertTrue(r["wake"]); self.assertEqual(r["exempt"], "broken")
+
+    def test_results_section_removed_is_broken(self):
+        self.edit(self.results, "Verdict: pending", "Verdict: pending\n## W-2: beta\nstate: done\n")
+        self.scan()
+        t = self.results.read_text(encoding="utf-8")
+        self.results.write_text(t.split("## W-2")[0], encoding="utf-8")
+        r = self.scan()
+        self.assertTrue(any(x["type"] == "results_edit" and x["broken"] for x in r["signals"]))
+
     def test_quiet_due_exempt(self):
         d = datetime.fromtimestamp(NIGHT, PT).strftime("%Y-%m-%d")
         self.note.write_text("- [ ] send report, due: %s\n" % d, encoding="utf-8")
@@ -214,6 +228,26 @@ class TestCliAndEngine(Base):
         self.assertNotEqual(snap["resultwatch"], snap2["resultwatch"])
 
 class TestJobDirAndQuietBroken(Base):
+    def test_new_jobdir_running_is_not_finished_at_night(self):
+        jd = Path(self.t.name) / "jobs3"
+        d = jd / "W-new"
+        d.mkdir(parents=True)
+        (d / "status.json").write_text(json.dumps({"id": "W-new", "state": "running"}), encoding="utf-8")
+        self.cfg["jobs_dir"] = str(jd)
+        r = WS.scan(self.cfg, now=NIGHT)
+        self.assertTrue(r["changed"]); self.assertFalse(r["wake"]); self.assertEqual(r["reason"], "quiet_hours")
+        self.assertEqual(r["signals"][0]["type"], "job_state")
+
+    def test_new_jobdir_done_finishes_at_night(self):
+        jd = Path(self.t.name) / "jobs4"
+        d = jd / "W-done"
+        d.mkdir(parents=True)
+        (d / "status.json").write_text(json.dumps({"id": "W-done", "state": "done"}), encoding="utf-8")
+        self.cfg["jobs_dir"] = str(jd)
+        r = WS.scan(self.cfg, now=NIGHT)
+        self.assertEqual(r["signals"][0]["type"], "job_done")
+        self.assertTrue(r["wake"]); self.assertEqual(r["exempt"], "finished_report")
+
     def _jobdir(self):
         jd = Path(self.t.name) / "jobs"
         d = jd / "W-20261226-000001-demo"
