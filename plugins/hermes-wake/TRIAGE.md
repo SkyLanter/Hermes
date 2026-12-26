@@ -29,14 +29,22 @@ below a milestone, router queue jitter, unknown kinds unless `force=True`.
 - dedupe_24h: a signature (category + key + target) that was delivered in a wake
   within the last 24 hours is suppressed, unless the severity goes up (escalation)
   or `force=True`. The window is stamped when the wake is delivered, so a buffered
-  or dropped event never poisons it, and repeats do not extend the window.
+  or dropped event never poisons it, and repeats do not extend the window. The
+  dedupe rule and its memory are owned by the job report gate
+  (`helpers/job_report_gate.py`, `ReportGate.check_alert` and `record_alert`).
+  This layer keeps no dedupe store: `GateDedupe` only asks the gate before
+  buffering and tells it when a wake is delivered. The gate state file is
+  `report-gate-state.json` beside the triage state file. When the gate module is
+  not present on the branch, dedupe is off and every other behavior still runs.
 - quiet hours (default 22:00-07:00 PT): non-urgent events are held and delivered
   as one coalesced wake at the first poll after quiet hours end. An urgent failure
   still wakes during quiet hours when `quiet_allow_urgent` is on (default); set it
   off to hold everything until morning.
-- state: buffer, dedupe memory and stats persist to a JSON file (atomic replace)
-  and survive a restart. `wrap_engine` defaults it next to the engine state file
-  (`wake-triage-state.json`).
+- state: buffer and stats persist to a JSON file (atomic replace) and survive a
+  restart. `wrap_engine` defaults it next to the engine state file
+  (`wake-triage-state.json`). Dedupe memory lives only in the gate state file, so
+  it also survives a restart and is shared with the other gate callers (job
+  reports and alerts).
 
 ## Attach it
 
@@ -54,8 +62,9 @@ instance only. It never changes the module and never touches another instance.
 
 `coalesce_seconds` 90, `dedupe_seconds` 86400, `quiet_start_hour` 22,
 `quiet_end_hour` 7, `quiet_allow_urgent` True, `urgent_severity` 3,
-`deadline_urgent_seconds` 3600, `max_buffer` 64, `max_seen` 1024,
+`deadline_urgent_seconds` 3600, `max_buffer` 64,
 `low_quota_percent` 10.0, `note_tz_offset` -8, optional `state_path`.
+`dedupe_seconds` is passed to the gate as hours (24 by default).
 
 ## Tests
 
@@ -63,7 +72,7 @@ From `plugins/hermes-wake`:
 
     python -m unittest discover -s tests -p "test_wake_triage.py" -v
 
-`tests/test_wake_triage.py` holds 40 cases: 500 trivia events over 500 polls with
+`tests/test_wake_triage.py` holds 43 cases: 500 trivia events over 500 polls with
 zero wakes, progress jitter, single transition wakes after the coalesce window,
 six changes coalesced into one wake, urgent failure flushing the buffer as one
 wake, 24h dedupe plus escalation and post-window re-wake, quiet hours held and
@@ -71,7 +80,9 @@ released at 07:00 as one wake, urgent override on and off, state persistence
 across restart, the change-line adapter, and end-to-end runs through the real
 `WakeEngine` (noise silent, failure wakes hidden, coalesced wake, quiet hours,
 dedupe, quiet exemption, nudge respects quiet hours, and a full buffer cap keeping
-  the highest severity events).
+  the highest severity events). The dedupe cases use the real job report gate
+and skip when `helpers/job_report_gate.py` is not on the branch yet; the
+ownership cases (no local dedupe store, delegation to the gate) always run.
 
 Python is used because Hermes plugins load through Python `register(ctx)` and
 this layer runs inside the Python `wake_engine`; standard library only.
