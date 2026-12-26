@@ -351,6 +351,46 @@ class TestJobDirAndQuietBroken(Base):
         self.assertTrue(any("blocked" in str(c) for c in res.get("changes", [])))
         self.assertTrue(calls and all(m.get("hidden") is True for m in calls))
 
+    def test_engine_quiet_raw_title_with_failed_word_stays_quiet(self):
+        import wake_engine as E
+        import wake_note as WN
+        state = Path(self.t.name) / "engine-rawtitle.json"
+        calls = []
+        snap = {"manager_results": [{"title": "W-1: alpha"}], "latest_results": []}
+        eng = E.WakeEngine(lambda p, m: calls.append(m) or True, cfg=self.cfg, note_module=WN,
+                           snapshot_provider=lambda c: dict(snap), state_path=state)
+        eng.prime(NOON)
+        snap["manager_results"] = [{"title": "W-1: alpha"}, {"title": "W-2: retry failed tests"}]
+        res = eng.poll(NIGHT)
+        self.assertFalse(res.get("fired")); self.assertEqual(res.get("suppressed"), "quiet_hours")
+        self.assertEqual(calls, [])
+
+    def test_raw_text_diff_lines_are_not_broken(self):
+        import wake_engine as E
+        for c in ("resultwatch.job:W-1:head: (absent) -> retry failed tests",
+                  "manager_results: [] -> [title: failed]",
+                  "nudges.results_head: a -> failed"):
+            self.assertTrue(E._raw_text_line(c))
+        self.assertFalse(E._raw_text_line("devices.devices.nuc2: on -> offline"))
+        self.assertTrue(E._change_broken("devices.devices.nuc2: on -> offline"))
+
+    def test_engine_timer_blocked_by_guard_keeps_change(self):
+        import wake_engine as E
+        import wake_note as WN
+        state = Path(self.t.name) / "engine-guard.json"
+        calls = []
+        eng = E.WakeEngine(lambda p, m: calls.append(m) or True, cfg=self.cfg, note_module=WN, state_path=state)
+        eng.prime(NOON)
+        eng.nudge("boss_message:g", "hi")
+        self.assertTrue(eng.poll(NOON + 1).get("fired"))
+        self.assertEqual(len(calls), 1)
+        self.edit(self.results, "4/9", "5/9")
+        res = eng.poll(NOON + 300)
+        self.assertFalse(res.get("fired")); self.assertEqual(res.get("suppressed"), "already_woke_this_window")
+        res2 = eng.poll(NOON + 601)
+        self.assertTrue(res2.get("fired")); self.assertEqual(res2.get("reason"), "timer")
+        self.assertEqual(len(calls), 2)
+
     def test_engine_quiet_broken_job_fires_hidden(self):
         d = self._jobdir()
         import wake_engine as E

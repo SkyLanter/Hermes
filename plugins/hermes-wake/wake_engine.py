@@ -582,6 +582,15 @@ def _change_broken(change):
     return bool(_BROKEN_RE.search(new))
 
 
+_RAW_TEXT_PREFIXES = ("resultwatch.", "manager_results", "nudges.results_head")
+
+
+def _raw_text_line(change):
+    """Diff line that carries raw report or result text instead of a status field."""
+    path = str(change or "").split(":", 1)[0]
+    return path.startswith(_RAW_TEXT_PREFIXES)
+
+
 def _resultwatch_broken(old_snapshot, new_snapshot):
     """Use wake_signals.classify flags for broken job/device/limit changes."""
     try:
@@ -835,6 +844,11 @@ class WakeEngine:
         if (now - self.last_timer_check) < self.interval:
             return None
         self.last_timer_check = now
+        block = self.guard.timer_block(now)
+        if block:
+            # Keep filter and scan state uncommitted so the change fires once the guard frees up.
+            return {"fired": False, "reason": "timer", "suppressed": block, "changes": [],
+                    "at": fmt_pt(now), "injected": False, "hidden": True, "sink_calls": self.sink_calls}
 
         snap = self._ensure_fields(self._collect_snapshot())
         note, note_status, _raw, _warn = self.notes.read(now)
@@ -852,7 +866,8 @@ class WakeEngine:
             tags = quiet_exemptions(note, snap, today=pt_now(now).date())
             _changed, qchanges, _qh = self.filter.diff(snap)
             other = [c for c in qchanges if not str(c).startswith("resultwatch")]
-            broken = (scan_exempt == "broken" or any(_change_broken(c) for c in qchanges)
+            broken = (scan_exempt == "broken"
+                      or any(_change_broken(c) for c in qchanges if not _raw_text_line(c))
                       or _resultwatch_broken(self.filter.baseline, snap))
             if broken and "quiet_exemption:broken" not in tags:
                 tags.append("quiet_exemption:broken")
