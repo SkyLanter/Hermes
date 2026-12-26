@@ -106,8 +106,54 @@ DEFAULT_CFG = {
                       "script", "refactor", "test", "website", "heavy"],
     "max_retries": 2, "max_attempts": 2, "stall_flag_min": 45, "stall_kill_min": 90, "heartbeat_s": 60, "offline_requeue_s": 90, "job_timeout_min": 240,
     "slack": {"enabled": True, "target": "slack:C0CQTK01328", "progress_min": 10, "status_min": 30},
-    "review": {"enabled": True, "mode": "hermes-self", "pass_score": 9, "min_loops": 5, "max_loops": 2},
+    "review": {"enabled": True, "mode": "hermes-self", "pass_score": 9, "min_loops": 5, "max_loops": 5},
 }
+
+
+def norm_dev_token(s):
+    """Lowercase device token with spaces/underscores folded to dashes ('NUC 1' -> 'nuc-1')."""
+    return re.sub(r"[\s_]+", "-", str(s or "").strip().lower())
+
+
+def is_forbidden_alias(*names):
+    """True when any name/ssh/hostname token names Scar or Acer (exact, FQDN or suffix, any case)."""
+    for n in names:
+        t = norm_dev_token(n)
+        if not t:
+            continue
+        for base in FORBIDDEN_DEVICES:
+            if t == base or t.startswith(base + "-") or t.startswith(base + "."):
+                return True
+    return False
+
+
+def _clamp_num(v, lo, hi, default):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return default
+    if f != f:  # NaN
+        return default
+    return max(lo, min(hi, f))
+
+
+def sanitize_cfg(c):
+    """Make config values safe: hard ceilings can only be tightened, never loosened, and the review
+    loop window (max_loops >= min_loops) always holds. Bad numbers fall back to the safe default."""
+    for dev in (c.get("devices") or {}).values():
+        if not isinstance(dev, dict):
+            continue
+        dev["ram_gate_pct"] = _clamp_num(dev.get("ram_gate_pct", RAM_GATE_MAX), 0.0, RAM_GATE_MAX, RAM_GATE_MAX)
+        mj = dev.get("max_jobs")
+        if mj is not None:
+            dev["max_jobs"] = int(_clamp_num(mj, 1, MAX_JOBS_PER_DEVICE, MAX_JOBS_PER_DEVICE))
+    rv = c.get("review")
+    if isinstance(rv, dict):
+        min_loops = int(_clamp_num(rv.get("min_loops", 5), 1, 10, 5))
+        max_loops = int(_clamp_num(rv.get("max_loops", min_loops), 1, 10, min_loops))
+        rv["min_loops"] = min_loops
+        rv["max_loops"] = max(min_loops, max_loops)
+    return c
 
 
 def log(m):
@@ -144,7 +190,7 @@ def cfg():
                     c[k][k2] = v2
         else:
             c[k] = v
-    return c
+    return sanitize_cfg(c)
 
 
 NOWIN = 0x08000000
@@ -161,11 +207,17 @@ def run(cmd, timeout=40, inp=None):
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
 
 
-def report(name, dev):
+def remote_report_args(dev):
+    """Command for a remote worker report. Remote ssh lands in cmd.exe on Windows, so the
+    PowerShell call operator is wrapped in an explicit powershell -NoProfile -Command."""
     if dev.get("local"):
-        rc, out, err = run([sys.executable, WORKER, "--report"], 30)
-    else:
-        rc, out, err = run(SSH + [dev["ssh"], f"& '{PY_REMOTE}' {WORKER} --report"], 40)
+        return [sys.executable, WORKER, "--report"]
+    ps = f"& '{PY_REMOTE}' '{WORKER}' --report"
+    return SSH + [dev["ssh"], f'powershell -NoProfile -Command "{ps}"']
+
+
+def report(name, dev):
+    rc, out, err = run(remote_report_args(dev), 30 if dev.get("local") else 40)
     if rc != 0:
         return None
     try:
@@ -184,7 +236,8 @@ def push_brief(name, dev, key, src):
     if rc != 0:
         log(f"PUSH-FAIL {key} -> {name}: {err.strip()[:200]}")
         return False
-    rc, _, err = run(SSH + [dev["ssh"], f"Move-Item -Force C:\\AI\\device-router\\inbox\\{key}.tmp C:\\AI\\device-router\\inbox\\{key}.md"], 30)
+    ps = f"Move-Item -Force 'C:/AI/device-router/inbox/{key}.tmp' 'C:/AI/device-router/inbox/{key}.md'"
+    rc, _, err = run(SSH + [dev["ssh"], f'powershell -NoProfile -Command "{ps}"'], 30)
     return rc == 0
 
 
@@ -916,6 +969,8 @@ class D:
             return False, "forbidden device"
         if self.is_head(name, dev):
             return False, "head device (NUC 1 never takes jobs)"
+        if dev and dev.get("local"):
+            return False, "local device (runs on the head NUC 1)"
         if not dev or dev.get("disabled"):
             return False, "disabled"
         rep = self.reports.get(name)
@@ -998,6 +1053,9 @@ class D:
             return None
         if self.is_head(name, dev):
             log(f"LAUNCH-REFUSED head device {name} for {j.get('id')}")
+            return None
+        if (dev or {}).get("local"):
+            log(f"LAUNCH-REFUSED local device {name} for {j.get('id')} (runs on the head NUC 1)")
             return None
         if j.get("state") == "dropped" or (SHARED / j["id"] / "DROPPED.md").exists():
             j["state"] = "dropped"
@@ -1539,7 +1597,9 @@ class D:
         else:
             names = list(names)
         # Filter BOTH branches: an explicitly passed name can never reach report() either.
-        names = [n for n in names if not is_forbidden(n, c["devices"].get(n))]
+        names = [n for n in names if not is_forbidden(n, c["devices"].get(n))
+                 and not self.is_head(n, c["devices"].get(n))
+                 and not (c["devices"].get(n) or {}).get("local")]
 
         def _one(name):
             return name, report(name, c["devices"].get(name, {}))

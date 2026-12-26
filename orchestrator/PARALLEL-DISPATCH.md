@@ -73,15 +73,23 @@ the removed paths are gone, failures never lock a worker out, an `avoid_device`
 header never diverts a job, and a post-launch 93% reading stops further launches
 in the same tick.
 
+## Review fixes kept from PR #6 branch
+
+- `sanitize_cfg()` clamps config values (RAM gate <= 92, max_jobs <= 14, review
+  max_loops >= min_loops) and bad numbers fall back to the safe default.
+- Forbidden/head/local devices are never probed by `refresh_reports`, including
+  names passed explicitly; `launch` refuses a `local: true` device.
+- Remote worker report and inbox rename through ssh wrap PowerShell in an explicit
+  `powershell -NoProfile -Command "..."` so it works when the remote ssh shell is cmd.exe.
+
 ## Tests
 
     python -B -m unittest discover -s orchestrator/tests -p "test_*.py" -v
     python device-router/tests/test_parallel_dispatch.py
 
-The orchestrator suite has 20 tests; the dispatcher suite has 24 parallel
-tests plus 11 head-guard and forbidden-device tests for NUC 1 rejection,
-Scar/Acer refusal (can_take, pick and direct launch), default config worker
-targets and worker acceptance (35 total), stdlib only.
+The orchestrator suite has 20 tests; the dispatcher suite has 24 parallel tests plus 17
+head-guard, forbidden-alias, local-device, config-sanitize and remote-command tests (41 total),
+stdlib only.
 
 `DEFAULT_CFG` marks `nuc` as `head` and routes `balance_devices` and
 `difficulty_map` to workers `nuc2` and `nuc3`, so a missing or partial

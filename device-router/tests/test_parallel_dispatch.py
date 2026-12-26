@@ -79,7 +79,17 @@ class FakeReports:
 
 def make_cfg(devices, **kw):
     c = copy.deepcopy(disp.DEFAULT_CFG)
-    c["devices"] = devices
+    norm = {}
+    for name, dev in devices.items():
+        dev = copy.deepcopy(dev)
+        # Test fixtures model NUC 2 / NUC 3 workers as local; production workers use ssh. Local
+        # devices are refused by the dispatcher (they would run on the head NUC 1), so give the
+        # two worker names an ssh target here.
+        if dev.get("local") and name in ("nuc2", "nuc3"):
+            dev.pop("local", None)
+            dev.setdefault("ssh", name)
+        norm[name] = dev
+    c["devices"] = norm
     names = list(devices)
     c["primary"] = names[0]
     c["balance_devices"] = names
@@ -1050,6 +1060,36 @@ class TestSelectionAudit(unittest.TestCase):
         self.assertNotIn("machineC", rep.calls)
         self.assertEqual(rep.calls, ["machineB", "machineB"])
         self.assertEqual([n for n, _ in got2], ["machineB"])
+
+class TestConfigSanitize(unittest.TestCase):
+    def test_59_hard_ceilings_clamped_and_review_window_valid(self):
+        c = copy.deepcopy(disp.DEFAULT_CFG)
+        c["devices"] = {"nuc2": {"ssh": "nuc2", "ram_gate_pct": 99, "max_jobs": 99},
+                        "nuc3": {"ssh": "nuc3", "ram_gate_pct": "abc", "max_jobs": "x"},
+                        "nuc4": {"ssh": "nuc4", "ram_gate_pct": -5, "max_jobs": -3}}
+        c["review"] = {"min_loops": 5, "max_loops": 2}
+        out = disp.sanitize_cfg(c)
+        self.assertEqual(out["devices"]["nuc2"]["ram_gate_pct"], disp.RAM_GATE_MAX)
+        self.assertEqual(out["devices"]["nuc2"]["max_jobs"], disp.MAX_JOBS_PER_DEVICE)
+        self.assertEqual(out["devices"]["nuc3"]["ram_gate_pct"], disp.RAM_GATE_MAX)
+        self.assertEqual(out["devices"]["nuc3"]["max_jobs"], disp.MAX_JOBS_PER_DEVICE)
+        self.assertEqual(out["devices"]["nuc4"]["ram_gate_pct"], 0.0)
+        self.assertEqual(out["devices"]["nuc4"]["max_jobs"], 1)
+        self.assertEqual(out["review"]["min_loops"], 5)
+        self.assertEqual(out["review"]["max_loops"], 5)
+
+    def test_60_default_review_config_can_pass_five_loops(self):
+        rv = disp.DEFAULT_CFG["review"]
+        self.assertEqual(rv["min_loops"], 5)
+        self.assertGreaterEqual(rv["max_loops"], rv["min_loops"])
+
+    def test_61_remote_report_wraps_powershell_explicitly(self):
+        args = disp.remote_report_args({"ssh": "nuc2"})
+        self.assertEqual(args[-2], "nuc2")
+        self.assertTrue(args[-1].startswith('powershell -NoProfile -Command "'))
+        self.assertIn("--report", args[-1])
+        self.assertEqual(disp.remote_report_args({"local": True}),
+                         [sys.executable, disp.WORKER, "--report"])
 
 
 if __name__ == "__main__":
