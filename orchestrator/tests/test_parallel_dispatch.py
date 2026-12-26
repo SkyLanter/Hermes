@@ -36,6 +36,9 @@ def _install_stubs():
 
 def _load():
     _install_stubs()
+    # orchestrator.py imports its sibling module planner_speed, so its own folder must be importable.
+    if str(SRC.parent) not in sys.path:
+        sys.path.insert(0, str(SRC.parent))
     spec = importlib.util.spec_from_file_location("orchestrator_under_test", SRC)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
