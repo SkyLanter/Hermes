@@ -72,16 +72,16 @@ folders, 5 runs each, timing `advance()` only:
 
 | variant | mean ms | median ms | iterdir calls | read_text calls |
 |---|---|---|---|---|
-| old (origin/main) | 2399.2 | 2411.6 | 100 | 920 |
-| new (this branch) | 196.8 | 196.1 | 1 | 320 |
+| old (origin/main) | 2389.2 | 2377.1 | 100 | 920 |
+| new (this branch) | 208.0 | 204.1 | 1 | 320 |
 
-About 12.2x faster on the advance phase; directory scans drop from 100 to 1 per tick
-and file reads from 920 to 320. Raw numbers: `work/bench-results.json` in the PR #18
+About 11.5x faster on the advance phase; directory scans drop from 100 to 1 per tick
+and file reads from 920 to 320. Raw numbers: `planner-bench-results.json` in the PR #18
 job folder; run any time with `work/bench.py`.
 
 ## Tests
 
-`tests/test_planner_speed.py` (17 tests, all pass, plus the existing 41):
+`tests/test_planner_speed.py` (17 tests, all pass; full suite is 58 tests, all pass):
 
 - results index equals `job_folder()` and scans the directory once per tick;
 - cache hits and invalidation (changed/deleted files) for JSON, text and settings;
