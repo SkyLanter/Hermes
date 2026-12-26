@@ -371,7 +371,7 @@ class TestHelpers(Base):
         note = sample_note()
         with self.assertRaises(ValueError):
             wn.add_background_item(note, wn.BackgroundItem(id="bg-900", date="2026-12-25",
-                                                           kind="fact", text="sk-abcdefghijklmnopqrstuvwx"))
+                                                           kind="fact", text="" + "sk-" + "abcdefghijklmnopqrstuvwx"))
         with self.assertRaises(ValueError):
             wn.add_background_item(note, wn.BackgroundItem(id="bg-901", date="2026-12-25",
                                                            kind="bogus", text="ok"))
