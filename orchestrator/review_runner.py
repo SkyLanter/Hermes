@@ -90,15 +90,36 @@ def material(plan: dict) -> str:
 
 
 def compact_material(plan: dict, cap=COMPACT_CAP, blocks=None) -> str:
-    """Prompt body at most cap bytes: head, results, then the PR diff. Results are trimmed first and
-    the PR diff is always kept (cut with a marker) so reviewers always see the diff under review."""
+    """Prompt body at most cap bytes: head, results, then the PR diff. When the full text fits it is
+    returned untouched. Otherwise results keep a reserved section (trimmed with a marker if long) and
+    the PR diff always stays, cut with a marker if over."""
     head, results, diffs = blocks if blocks is not None else _blocks(plan)
-    head_c = _cut(head, max(0, min(cap // 4, cap - 64)), "\n[goal cut at 12KB]\n")
+    joined = "\n\n".join(x for x in (head, results, diffs) if x)
+    if len(joined.encode("utf-8")) <= cap:
+        return joined
+    diff_marker = "\n[compact diff cut at 12KB]\n"
+    res_marker = "\n[results cut at 12KB]\n"
+    sep = 2
+    diff_min = len(diff_marker.encode("utf-8")) + 1 if diffs else 0
+    res_reserve = (min(len(results.encode("utf-8")), len(res_marker.encode("utf-8")) + cap // 6)
+                   if results else 0)
+    head_room = max(0, cap - res_reserve - diff_min - 3 * sep)
+    head_c = _cut(head, head_room, "\n[goal cut at 12KB]\n") if head else ""
+    res_room = min(len(results.encode("utf-8")), res_reserve) if results else 0
+    res_c = _cut(results, res_room, res_marker) if results and res_room > 0 else ""
     used = len(head_c.encode("utf-8"))
-    diff_c = _cut(diffs, cap - used - (2 if diffs else 0)) if diffs else ""
-    used += len(diff_c.encode("utf-8")) + (2 if diff_c else 0)
-    res_c = _cut(results, cap - used - (2 if results else 0), "\n[results cut at 12KB]\n") if results else ""
-    return "\n\n".join(x for x in (head_c, res_c, diff_c) if x)
+    if head_c and (res_c or diffs):
+        used += sep
+    if res_c:
+        used += len(res_c.encode("utf-8"))
+        if diffs:
+            used += sep
+    diff_room = max(0, cap - used)
+    diff_c = _cut(diffs, diff_room) if diffs and diff_room > 0 else ""
+    out = "\n\n".join(x for x in (head_c, res_c, diff_c) if x)
+    if len(out.encode("utf-8")) > cap:
+        out = _cut(out, cap)
+    return out
 
 
 def run(plan_file, settings_file, out_file, runner=subprocess.run):

@@ -156,6 +156,8 @@ def apply_choice(cfg, model=None, provider=None, cli=None):
                 provider = "custom:openkodo"
             else:
                 provider = prior["provider"]
+        if provider and not model:
+            model = prior["model"] if model_fits(prior["model"], provider) else default_model(provider)
         if model and provider and not model_fits(model, provider):
             if provider == "claude-cli":
                 raise ValueError("Claude CLI only runs Claude models")

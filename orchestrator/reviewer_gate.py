@@ -135,7 +135,7 @@ def gate(root: Path, plan: dict, start, log, make_fix, now=None) -> str:
     if verdict == "fix":
         if not r["settings"].get("loop_on_no", r["settings"].get("require_all", True)):
             return _exhaust(plan, "review said no and loop on no is off")
-        if r["fix_rounds"] >= min(MAX_FIX_ROUNDS, int(r["settings"].get("max_fix_rounds", MAX_FIX_ROUNDS))):
+        if r["fix_rounds"] >= int(r["settings"].get("max_fix_rounds", MAX_FIX_ROUNDS)):
             return _exhaust(plan, f"review still failing after {r['fix_rounds']} fix rounds")
         r.update(status="fix", fix_rounds=r["fix_rounds"] + 1)
         make_fix(plan, str(v.get("text"))[:6000], r["fix_rounds"])

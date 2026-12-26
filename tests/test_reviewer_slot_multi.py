@@ -395,6 +395,45 @@ class Shipped(Base):
         ids = [s["id"] for s in plan.get("signals", []) if s["kind"] == "blocker"]
         self.assertTrue(any(i.startswith("revunsup:") for i in ids), ids)
 
+    def test_max_fix_rounds_five_is_honored(self):
+        import review_runner
+        self.cfgfile(dict(NEW, reviewers=[dict(D1), dict(R1)], max_fix_rounds=5, enabled=True))
+        plan = self.gate_plan()
+        starts = {"n": 0}
+
+        def start(root, plan, settings, out_path):
+            starts["n"] += 1
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            pf, sf = self.root / "plan.json", self.root / "settings.json"
+            pf.write_text(json.dumps(plan), encoding="utf-8")
+            sf.write_text(json.dumps(settings), encoding="utf-8")
+
+            def runner(argv, **kw):
+                return SimpleNamespace(returncode=0, stdout=b"bad\nREVIEW: FIX", stderr=b"")
+
+            review_runner.run(pf, sf, out_path, runner=runner)
+
+        out = "running"
+        for _ in range(30):
+            out = reviewer_gate.gate(self.root, plan, start, lambda m: None, lambda *a: None)
+            if out == "blocked":
+                break
+        self.assertEqual(out, "blocked")
+        self.assertEqual(plan["reviewer"]["fix_rounds"], 5)
+        self.assertEqual(starts["n"], 6)
+
+    def test_provider_only_switch_on_shipped_list(self):
+        import reviewer_slot
+        _path, cfg = self.shipped_cfg()
+        c = reviewer_slot.apply_choice(cfg, None, "claude-cli", None)
+        first = c["reviewers"][0]
+        self.assertEqual((first["provider"], first["model"], first["cli"]),
+                         ("claude-cli", "opus", reviewer_slot.CLAUDE_EXE))
+        x = reviewer_slot.apply_choice(cfg, None, "codex-cli", None)
+        first = x["reviewers"][0]
+        self.assertEqual((first["provider"], first["model"], first["cli"]), ("codex-cli", "codex", "codex"))
+        self.assertEqual(x["reviewers"][1]["name"], "opus-5.6")
+
 
 class DiffBig(Base):
     def test_h_results_trimmed_but_pr_diff_always_kept(self):
@@ -430,6 +469,83 @@ class DiffBig(Base):
         self.assertIn("--- PR x/y#7 diff ---", prompt)
         self.assertIn("+line 0 yyyyyyyyyyyyyyyyyy", prompt)
         self.assertLessEqual(len(prompt.encode("utf-8")), 12288)
+
+
+    def test_results_kept_and_marked_with_huge_diff(self):
+        import review_runner
+        brief = self.root / "brief.md"
+        result = self.root / "result.md"
+        brief.write_text("brief", encoding="utf-8")
+        result.write_text("short result", encoding="utf-8")
+        plan = {"goal": "g", "boss_words": "b", "done_means": "d", "results": [str(result)],
+                "opened_prs": [{"repo": "x/y", "num": 8}]}
+        big = (b"diff --git a/x b/x\n" + b"".join(f"+line {i} zzzzzzzzzzzzzzzzzz\n".encode() for i in range(2000)))
+        self.cfgfile(NEW)
+        pf, out_f = self.root / "plan.json", self.root / "out.json"
+        pf.write_text(json.dumps(plan), encoding="utf-8")
+        prompts = []
+        real_run = review_runner.subprocess.run
+
+        def fake_gh(argv, **kw):
+            return SimpleNamespace(returncode=0, stdout=big, stderr=b"")
+
+        def fake_reviewer(argv, **kw):
+            prompts.append(kw.get("input") or b"")
+            return SimpleNamespace(returncode=0, stdout=b"ok\nREVIEW: PASS", stderr=b"")
+
+        review_runner.subprocess.run = fake_gh
+        try:
+            review_runner.run(pf, self.root / "orchestrator" / "reviewer.json", out_f, runner=fake_reviewer)
+        finally:
+            review_runner.subprocess.run = real_run
+        prompt = prompts[0].decode("utf-8", "replace")
+        self.assertIn("short result", prompt)
+        self.assertIn("--- PR x/y#8 diff ---", prompt)
+        self.assertIn("[compact diff cut at 12KB]", prompt)
+        self.assertLessEqual(len(prompt.encode("utf-8")), 12288)
+
+        result.write_text("r" * 25000, encoding="utf-8")
+        prompts.clear()
+        review_runner.subprocess.run = fake_gh
+        try:
+            review_runner.run(pf, self.root / "orchestrator" / "reviewer.json", out_f, runner=fake_reviewer)
+        finally:
+            review_runner.subprocess.run = real_run
+        prompt = prompts[0].decode("utf-8", "replace")
+        self.assertIn("[results cut at 12KB]", prompt)
+        self.assertIn("--- PR x/y#8 diff ---", prompt)
+        self.assertLessEqual(len(prompt.encode("utf-8")), 12288)
+
+    def test_big_head_not_cut_when_it_fits(self):
+        import review_runner
+        brief = self.root / "brief.md"
+        result = self.root / "result.md"
+        brief.write_text("brief", encoding="utf-8")
+        result.write_text("done", encoding="utf-8")
+        goal_text = "G" * 3000
+        plan = {"goal": goal_text, "boss_words": "b", "done_means": "d", "results": [str(result)],
+                "opened_prs": [{"repo": "x/y", "num": 9}]}
+        self.cfgfile(NEW)
+        pf, out_f = self.root / "plan.json", self.root / "out.json"
+        pf.write_text(json.dumps(plan), encoding="utf-8")
+        prompts = []
+        real_run = review_runner.subprocess.run
+
+        def fake_gh(argv, **kw):
+            return SimpleNamespace(returncode=0, stdout=b"diff --git a/x b/x\n+small\n", stderr=b"")
+
+        def fake_reviewer(argv, **kw):
+            prompts.append(kw.get("input") or b"")
+            return SimpleNamespace(returncode=0, stdout=b"ok\nREVIEW: PASS", stderr=b"")
+
+        review_runner.subprocess.run = fake_gh
+        try:
+            review_runner.run(pf, self.root / "orchestrator" / "reviewer.json", out_f, runner=fake_reviewer)
+        finally:
+            review_runner.subprocess.run = real_run
+        prompt = prompts[0].decode("utf-8", "replace")
+        self.assertIn(goal_text, prompt)
+        self.assertNotIn("[goal cut at 12KB]", prompt)
 
 
 if __name__ == "__main__":
