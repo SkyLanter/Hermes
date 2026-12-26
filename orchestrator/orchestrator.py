@@ -1431,70 +1431,118 @@ def send_reports(root: Path, log, cache=None):
 # ---- end report sender ----
 
 
+CLAIM_STALE_S = 1800  # a claim older than this is from a crashed run and may be reclaimed
+
+
+def claim_inbox_file(f: Path):
+    """Atomic per-handoff claim (O_CREAT|O_EXCL). Returns the claim path, or None if another run holds it.
+
+    The OS byte lock still serialises ticks; this claim is the second, per-file guard so two
+    overlapping triggers (for example a duplicate watch event) can never plan one handoff twice.
+    """
+    mark = f.with_name(f.name + ".claim")
+    for _ in range(2):
+        try:
+            fd = os.open(str(mark), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, f"{os.getpid()} {time.time()}".encode("ascii"))
+            finally:
+                os.close(fd)
+            return mark
+        except FileExistsError:
+            try:
+                if time.time() - mark.stat().st_mtime > CLAIM_STALE_S:
+                    mark.unlink(missing_ok=True)  # crashed holder: reclaim
+                    continue
+            except OSError:
+                continue
+            return None
+        except OSError:
+            return None
+    return None
+
+
+def _safe_mtime(p: Path) -> float:
+    try:
+        return p.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None):
     od = root / "orchestrator"
-    for f in sorted((od / "inbox").glob("*.json"), key=lambda p: p.stat().st_mtime):
-        ins = read_json(f)
-        wid = str(ins.get("id") or f.stem) if isinstance(ins, dict) else f.stem
-        if not isinstance(ins, dict) or ins.get("to") != "orchestrator" or not ID_RE.match(wid) or not ins.get("goal"):
-            log(f"REJECT {f.name}")
-            os.replace(f, od / "processed" / (f.name + ".rejected"))
-            add_event(root, f.stem, "rejected", "instruction file was not valid")
-            try:
-                since = report_since(od)
-                d = ins if isinstance(ins, dict) else {}
-                rejected = od / "processed" / (f.name + ".rejected")
-                if since is not None and (d.get("report_to_main") or rejected.stat().st_mtime >= since):
-                    queue_report(od, f.stem, "rejected", _clean_name(d.get("label"), d.get("goal"), f.stem))
-            except Exception as e:
-                log(f"REPORT not queued for {f.name}: {type(e).__name__}: {e}")
+    for f in sorted((od / "inbox").glob("*.json"), key=lambda p: (_safe_mtime(p), p.name)):
+        if not f.exists():  # another run already moved it
             continue
-        if not (od / "plans" / f"{wid}.json").exists():
-            mark = od / "inbox" / (f.name + ".retry")  # proactive-v2: keep a handoff through a manager outage
-            wait = read_json(mark, {}) or {}
-            if proactive_on(root) and time.time() < float(wait.get("next_at", 0)):
+        claim = claim_inbox_file(f)
+        if claim is None:  # another run owns this handoff; never plan or dispatch it twice
+            continue
+        try:
+            if not f.exists():
                 continue
-            try:
-                dec = ask_manager(root, ins, recent_work(root), cmd, timeout)
-            except Exception as e:  # one bad instruction must not block the rest
-                log(f"MANAGER-FAIL {wid}: {e}")
-                tries = int(wait.get("tries", 0)) + 1
-                if proactive_on(root) and tries < 6:
-                    delay = planner_speed.inbox_backoff_seconds(tries)  # short capped wait, no long backoff
-                    atomic_write(mark, json.dumps({"tries": tries, "next_at": time.time() + delay}))
-                    continue
-                mark.unlink(missing_ok=True)
-                os.replace(f, od / "processed" / (f.name + ".failed"))
-                save_plan(root, {"work_id": wid, "goal": ins.get("goal"), "fingerprint": ins.get("fingerprint"),
-                                 "idem_key": ins.get("idem_key") or "",
-                                 "decided_at": now_s(), "label": ins.get("label"), "report_to_main": ins.get("report_to_main"),
-                                 "state": "blocked", "note": f"manager could not plan it: {e}"[:300],
-                                 "count": 0, "briefs": []})
-                add_event(root, wid, "blocked", f"manager could not plan it: {e}")
-                continue
-            plan = {"work_id": wid, "goal": ins.get("goal"), "context": ins.get("context"),
-                    "boss_words": ins.get("boss_words"), "done_means": ins.get("done_means"),
-                    "fingerprint": ins.get("fingerprint"), "idem_key": ins.get("idem_key") or "",
-                    "priority": ins.get("priority"),
-                    "decided_at": now_s(), "model": MODEL,
-                    "label": ins.get("label"), "report_to_main": ins.get("report_to_main"),
-                    "milestone_kind": ins.get("milestone_kind"),
-                    "milestone_note": ins.get("milestone_note"),
-                    "reason": dec["reason"], "count": len(dec["subagents"]),
-                    "state": "already-done" if dec["already_done"] else "running",
-                    "briefs": [{**s, "stem": stem_for(wid, s["phase"], i), "queued": False}
-                               for i, s in enumerate(dec["subagents"], 1)]}
-            save_plan(root, plan)  # plan first, so a crash never re-decides or renames briefs
-            add_event(root, wid, plan["state"], f"{plan['count']} subagents: {dec['reason']}")
-            log(f"PLANNED {wid}: {plan['count']}")
-            if on_plan is not None:  # dispatch this new plan's ready pieces now, before the next inbox item
+            ins = read_json(f)
+            wid = str(ins.get("id") or f.stem) if isinstance(ins, dict) else f.stem
+            if not isinstance(ins, dict) or ins.get("to") != "orchestrator" or not ID_RE.match(wid) or not ins.get("goal"):
+                log(f"REJECT {f.name}")
+                os.replace(f, od / "processed" / (f.name + ".rejected"))
+                add_event(root, f.stem, "rejected", "instruction file was not valid")
                 try:
-                    on_plan()
+                    since = report_since(od)
+                    d = ins if isinstance(ins, dict) else {}
+                    rejected = od / "processed" / (f.name + ".rejected")
+                    if since is not None and (d.get("report_to_main") or rejected.stat().st_mtime >= since):
+                        queue_report(od, f.stem, "rejected", _clean_name(d.get("label"), d.get("goal"), f.stem))
                 except Exception as e:
-                    log(f"ADVANCE after plan {wid} failed: {type(e).__name__}: {e}")
-        (od / "inbox" / (f.name + ".retry")).unlink(missing_ok=True)
-        os.replace(f, od / "processed" / f.name)
-        os.utime(od / "processed" / f.name)  # processed_at
+                    log(f"REPORT not queued for {f.name}: {type(e).__name__}: {e}")
+                continue
+            if not (od / "plans" / f"{wid}.json").exists():
+                mark = od / "inbox" / (f.name + ".retry")  # proactive-v2: keep a handoff through a manager outage
+                wait = read_json(mark, {}) or {}
+                if proactive_on(root) and time.time() < float(wait.get("next_at", 0)):
+                    continue
+                try:
+                    dec = ask_manager(root, ins, recent_work(root), cmd, timeout)
+                except Exception as e:  # one bad instruction must not block the rest
+                    log(f"MANAGER-FAIL {wid}: {e}")
+                    tries = int(wait.get("tries", 0)) + 1
+                    if proactive_on(root) and tries < 6:
+                        delay = planner_speed.inbox_backoff_seconds(tries)  # short capped wait, no long backoff
+                        atomic_write(mark, json.dumps({"tries": tries, "next_at": time.time() + delay}))
+                        continue
+                    mark.unlink(missing_ok=True)
+                    os.replace(f, od / "processed" / (f.name + ".failed"))
+                    save_plan(root, {"work_id": wid, "goal": ins.get("goal"), "fingerprint": ins.get("fingerprint"),
+                                     "idem_key": ins.get("idem_key") or "",
+                                     "decided_at": now_s(), "label": ins.get("label"), "report_to_main": ins.get("report_to_main"),
+                                     "state": "blocked", "note": f"manager could not plan it: {e}"[:300],
+                                     "count": 0, "briefs": []})
+                    add_event(root, wid, "blocked", f"manager could not plan it: {e}")
+                    continue
+                plan = {"work_id": wid, "goal": ins.get("goal"), "context": ins.get("context"),
+                        "boss_words": ins.get("boss_words"), "done_means": ins.get("done_means"),
+                        "fingerprint": ins.get("fingerprint"), "idem_key": ins.get("idem_key") or "",
+                        "priority": ins.get("priority"),
+                        "decided_at": now_s(), "model": MODEL,
+                        "label": ins.get("label"), "report_to_main": ins.get("report_to_main"),
+                        "milestone_kind": ins.get("milestone_kind"),
+                        "milestone_note": ins.get("milestone_note"),
+                        "reason": dec["reason"], "count": len(dec["subagents"]),
+                        "state": "already-done" if dec["already_done"] else "running",
+                        "briefs": [{**s, "stem": stem_for(wid, s["phase"], i), "queued": False}
+                                   for i, s in enumerate(dec["subagents"], 1)]}
+                save_plan(root, plan)  # plan first, so a crash never re-decides or renames briefs
+                add_event(root, wid, plan["state"], f"{plan['count']} subagents: {dec['reason']}")
+                log(f"PLANNED {wid}: {plan['count']}")
+                if on_plan is not None:  # dispatch this new plan's ready pieces now, before the next inbox item
+                    try:
+                        on_plan()
+                    except Exception as e:
+                        log(f"ADVANCE after plan {wid} failed: {type(e).__name__}: {e}")
+            (od / "inbox" / (f.name + ".retry")).unlink(missing_ok=True)
+            os.replace(f, od / "processed" / f.name)
+            os.utime(od / "processed" / f.name)  # processed_at
+        finally:
+            claim.unlink(missing_ok=True)
 
 
 def inbox_actionable(od: Path, cache=None) -> bool:
@@ -1654,6 +1702,64 @@ def write_summary(root: Path, cache=None):
         atomic_write(out, text)
 
 
+def resolve_queue(root: Path, live_queue: bool, log):
+    """(queue, results_root) for this root, or None when the live/test safety check refuses."""
+    if live_queue:
+        if not (root / "ALLOW-LIVE-QUEUE").exists():
+            log("REFUSED live queue: ALLOW-LIVE-QUEUE marker missing")
+            return None
+        return LIVE_QUEUE, LIVE_SHARED
+    if (root / "ALLOW-LIVE-QUEUE").exists():
+        log("REFUSED: root is switched live, run with --live-queue")
+        return None
+    if any(x in (root, *root.parents) for x in (LIVE_SHARED.resolve(), OLD_RUNNERS.resolve())):
+        log("REFUSED: test root is inside a live job tree")
+        return None
+    return root / "test-queue", root / "test-results"
+
+
+def tick_once(root: Path, *, live_queue: bool = False, manager_cmd=None, manager_timeout: int = 300, log=None):
+    """One in-process orchestrator tick (non-proactive path). Returns an exit code.
+
+    Used by the fast inbox watcher so a 1-2 s pickup does not pay a fresh Python
+    interpreter start on every tick.
+    """
+    root = Path(root).resolve()
+    od = root / "orchestrator"
+    for d in (od / "inbox", od / "processed", od / "plans"):
+        d.mkdir(parents=True, exist_ok=True)
+    if log is None:
+        def log(msg):
+            with (od / "orchestrator.log").open("a", encoding="utf-8") as fh:
+                fh.write(f"{now_s()} {msg}\n")
+    qr = resolve_queue(root, live_queue, log)
+    if qr is None:
+        return 2
+    queue, results_root = qr
+    queue.mkdir(parents=True, exist_ok=True)
+    if isinstance(manager_cmd, list):
+        cmd = manager_cmd
+    elif manager_cmd:
+        cmd = json.loads(manager_cmd)
+    else:
+        cmd = DEFAULT_MANAGER
+    lock = acquire_lock(od / "orchestrator.lock")
+    if lock is None:
+        log("another orchestrator run holds the lock; exiting (only ONE orchestrator)")
+        return 0
+    try:
+        for _ in range(20):
+            process_inbox(root, cmd, manager_timeout, log)
+            advance(root, queue, results_root, log, None)
+            write_summary(root)
+            send_reports(root, log)
+            if not inbox_actionable(od):
+                break
+    finally:
+        lock.close()
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", required=True)
@@ -1661,6 +1767,14 @@ def main():
     ap.add_argument("--manager-cmd", default="", help="JSON list; {prompt_file} is replaced")
     ap.add_argument("--manager-timeout", type=int, default=300)
     ap.add_argument("--vault", default="", help="Obsidian vault to pull queued work from (read only)")
+    ap.add_argument("--watch", action="store_true",
+                    help="fast inbox watch + reconciliation sweep (default tick 1 s) instead of one tick")
+    ap.add_argument("--tick-interval", type=float, default=None,
+                    help="watch mode: reconciliation sweep seconds (default 1.0)")
+    ap.add_argument("--watch-poll", type=float, default=None,
+                    help="watch mode: filesystem poll seconds (default 0.2)")
+    ap.add_argument("--sweep-interval", type=float, default=None,
+                    help="watch mode: full inbox sweep seconds (default = tick interval)")
     a = ap.parse_args()
     root = Path(a.root).resolve()
     od = root / "orchestrator"
@@ -1686,6 +1800,17 @@ def main():
             log("REFUSED: test root is inside a live job tree")
             return 2
     queue.mkdir(parents=True, exist_ok=True)
+    if a.watch:
+        # Fast path: sub-second inbox watch plus a reconciliation sweep every tick interval (~1 s).
+        if proactive_on(root):
+            log("REFUSED watch mode: ALLOW-PROACTIVE is on; the proactive brain needs its own tick loop")
+            return 2
+        import inbox_tick
+        return inbox_tick.run_watch(root, tick_interval=a.tick_interval, watch_poll=a.watch_poll,
+                                    sweep_interval=a.sweep_interval,
+                                    manager_cmd=a.manager_cmd or None,
+                                    manager_timeout=a.manager_timeout,
+                                    live_queue=a.live_queue)
     cmd = json.loads(a.manager_cmd) if a.manager_cmd else DEFAULT_MANAGER
 
     lock_path = od / "orchestrator.lock"
