@@ -583,6 +583,8 @@ class FileNudgeSource:
     file costs one stat and a changed one is read once instead of twice. The inbox
     listing is a light scandir and is not cached: Windows updates directory mtimes
     lazily, and a new handoff must fire on the next poll, not a second late.
+    Cache caveat: a same-length rewrite that lands in the same filesystem timestamp
+    tick can share (mtime_ns, size) and be missed; inbox is never cached for that reason.
     """
 
     def __init__(self, inbox_dir="", results_path=""):
@@ -610,13 +612,13 @@ class FileNudgeSource:
             st = os.stat(self.results_path)
             sig = (st.st_mtime_ns, st.st_size)
         except OSError:
-            self._head_sig, self._head_cache = None, []
+            self._head_sig, self._head_cache = None, ()
             return []
         if sig == self._head_sig and self._head_cache is not None:
-            return self._head_cache
+            return list(self._head_cache)
         heads = _headings_of(_read_text(self.results_path))
-        self._head_sig, self._head_cache = sig, heads
-        return heads
+        self._head_sig, self._head_cache = sig, tuple(heads)
+        return list(heads)
 
     def prime(self):
         self.inbox_seen = set(self._inbox_names())

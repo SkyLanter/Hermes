@@ -109,3 +109,9 @@ status.json and progress.md state/loop changes (`jobs_dir`), RESULTS-FOR-HERMES.
 JOBS.md flags, FLEET.md devices (the Updated line and volatile counters are noise), PR state,
 and limit changes. Quiet hours exempt broken changes (`quiet_exemption:broken`) as well as
 finished reports and due items. Tests: 42 cases in `tests/test_wake_signals.py`.
+
+## Nudge poll cache caveat
+
+The RESULTS headings cache in `FileNudgeSource` keys on `(mtime_ns, size)`. A same-length
+rewrite that lands inside one filesystem timestamp tick could be missed; the inbox scan is
+deliberately not cached so a new handoff always fires on the next poll.

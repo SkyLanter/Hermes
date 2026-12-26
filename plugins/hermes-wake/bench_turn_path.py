@@ -1,4 +1,3 @@
-
 """Benchmark for the hermes-wake main chat turn path (startup, snapshot, results lookup, nudge poll).
 Usage: python bench_turn_path.py <out_json> [collector.exe] [package_dir]
 Builds a realistic fixture (large RESULTS file, many job dirs) and times:
