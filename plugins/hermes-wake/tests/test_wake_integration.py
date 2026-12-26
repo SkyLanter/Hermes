@@ -95,8 +95,13 @@ class PluginBase(unittest.TestCase):
     def tearDown(self):
         self.tmpd.cleanup()
 
-    def start(self):
+    def start(self, wait_baseline=True):
+        """register() primes in the background thread now: wait for the baseline first."""
         res = self.W.register(self.ctx)
+        if wait_baseline:
+            deadline = time.time() + 5.0
+            while not res["engine"].baseline_done and time.time() < deadline:
+                time.sleep(0.01)
         res["stop"].set()
         try:
             res["thread"].join(timeout=3)

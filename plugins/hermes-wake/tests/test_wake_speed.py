@@ -1,0 +1,265 @@
+"""Speed tests for the main chat turn path: startup prime, snapshot reads, nudge poll, results lookup."""
+from __future__ import annotations
+
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+import sys
+sys.path.insert(0, str(ROOT))
+
+import test_wake_engine as base  # fixture helpers (make_env, make_clean_note)
+import test_wake_integration as integ
+import wake_engine as E
+
+
+def old_latest_results(results_dir, limit=5):
+    """Reference: the pre-change _latest_results body, kept here as the parity oracle."""
+    out = []
+    b = Path(results_dir) if results_dir else None
+    if not b or not b.exists():
+        return out
+    dirs = sorted((p for p in b.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True)[:limit]
+    for d in dirs:
+        rf = d / "result.md"
+        if not rf.exists():
+            continue
+        verdict = ""
+        for line in E._read_text(str(rf), 4000).splitlines():
+            if line.strip().lower().startswith("verdict:"):
+                verdict = line.strip()[:120]
+                break
+        out.append({"job": d.name, "verdict": verdict})
+    return out
+
+
+def old_builtin_snapshot(cfg):
+    """Reference: the pre-change builtin_snapshot body, kept here as the parity oracle."""
+    watch = E._read_json(cfg.get("watcher_state"))
+    prs = watch.get("prs") or watch.get("open_prs") or []
+    prs_norm = []
+    for pr in prs if isinstance(prs, list) else []:
+        if isinstance(pr, dict):
+            prs_norm.append(f"#{pr.get('number')}{'d' if pr.get('isDraft') or pr.get('draft') else ''}")
+        else:
+            prs_norm.append(str(pr))
+    status = E._read_json(cfg.get("device_status"))
+    router = {
+        "queued": status.get("queued", 0) if isinstance(status, dict) else 0,
+        "waiting_long": status.get("waiting_long", 0) if isinstance(status, dict) else 0,
+        "router_running": bool(status.get("running", False)) if isinstance(status, dict) else False,
+    }
+    hb = E._read_json(cfg.get("router_heartbeat"))
+    router_freshness = {"heartbeat_at": hb.get("at", "") if isinstance(hb, dict) else ""}
+    return {
+        "schema": "hermes-wake-snapshot/1",
+        "prs": {"count": len(prs_norm), "items": sorted(prs_norm)},
+        "to": {"bytes": E._size(cfg.get("to_hermes")), "sha256": E._sha(E._read_text(cfg.get("to_hermes")), 64)},
+        "devices": {"count": len(E._devices(cfg)), "devices": E._devices(cfg)},
+        "router": router,
+        "router_freshness": router_freshness,
+        "cron": {"items": E._cron_list(cfg.get("cron_jobs"))},
+        "job_board": E._job_board(cfg.get("jobs_md")),
+        "goals": {"bytes": E._size(cfg.get("goals")), "items": E._items(E._read_text(cfg.get("goals")))},
+        "manager_results": E._mgr_results(cfg.get("results")),
+        "fleet_refresh": E._fleet(cfg.get("fleet_md")),
+        "wake_note": {"present": bool(cfg.get("wake_note") and Path(cfg["wake_note"]).exists())},
+        "latest_results": old_latest_results(cfg.get("results_dir")),
+        "limits": {"claude": E._claude_limit(cfg.get("limits_claude")),
+                   "opencode": E._claude_limit(cfg.get("limits_opencode"))},
+        "nudges": {"inbox_dir": cfg.get("inbox_dir", ""), "results_head": E._results_head(cfg.get("results"))},
+        "sources": [],
+        "_oracle": True,
+    }
+
+
+class SpeedFixture(unittest.TestCase):
+    def setUp(self):
+        self.tmpd = base.tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmpd.name)
+        self.cfg, self.note_path = base.make_env(self.dir)
+        self.results = Path(self.cfg["results"])
+        self.inbox = Path(self.cfg["inbox_dir"])
+        # a few job folders in results_dir for the latest-results lookup
+        self.jobs = Path(self.cfg["results_dir"]) / "jobs"
+        self.jobs.mkdir()
+        for i in range(8):
+            d = self.jobs / f"20261225-{i:06d}-job-{i}"
+            d.mkdir()
+            if i % 3:
+                (d / "result.md").write_text(("- did: work\n" * 60) + "Verdict: PASS\n", encoding="utf-8")
+        (self.jobs / "20261225-000099-afile").write_text("not a dir", encoding="utf-8")
+        self.cfg["results_dir"] = str(self.jobs)
+
+    def tearDown(self):
+        self.tmpd.cleanup()
+
+
+class StartupSpeedTest(SpeedFixture):
+    def test_register_returns_before_slow_prime(self):
+        """Startup must not block on prime: hooks register at once, baseline lands in the background."""
+        W = integ.load_plugin()
+        ctx = integ.FakeCtx(str(self.dir / "state"), self.cfg)
+        orig = E.WakeEngine.prime
+
+        def slow_prime(engine_self, now=None):
+            time.sleep(0.8)
+            return orig(engine_self, now)
+
+        with mock.patch.object(E.WakeEngine, "prime", slow_prime):
+            t0 = time.perf_counter()
+            res = W.register(ctx)
+            elapsed = time.perf_counter() - t0
+            try:
+                self.assertLess(elapsed, 0.35, f"register blocked {elapsed:.2f}s on prime")
+                for hook in ("pre_llm_call", "pre_gateway_dispatch", "on_session_start", "on_session_end"):
+                    self.assertIn(hook, ctx.hooks, f"hook {hook} not registered at startup")
+                self.assertFalse(res["engine"].baseline_done, "baseline should still be pending")
+                deadline = time.time() + 5.0
+                while not res["engine"].baseline_done and time.time() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(res["engine"].baseline_done, "background prime never finished")
+            finally:
+                res["stop"].set()
+                res["thread"].join(timeout=3)
+
+
+class ReadCostTest(SpeedFixture):
+    def test_nudge_poll_caches_results_and_inbox(self):
+        src = E.FileNudgeSource(str(self.inbox), str(self.results))
+        calls = []
+        orig = E._read_text
+
+        def counting(path, limit=None):
+            calls.append(str(path))
+            return orig(path, limit)
+
+        E._read_text = counting
+        try:
+            src.prime()
+            self.assertEqual(calls.count(str(self.results)), 1, "prime reads RESULTS once")
+            self.assertEqual(src.poll(), [])
+            self.assertEqual(src.poll(), [])
+            self.assertEqual(calls.count(str(self.results)), 1, "unchanged poll must not re-read RESULTS")
+            with open(self.results, "a", encoding="utf-8") as fh:
+                fh.write("## W-9 done\n")
+            events = src.poll()
+            self.assertEqual([e["id"] for e in events], ["result:W-9 done"])
+            self.assertEqual(calls.count(str(self.results)), 2, "one read per changed poll, not two")
+            self.assertEqual(src.poll(), [])
+            self.assertEqual(calls.count(str(self.results)), 2)
+        finally:
+            E._read_text = orig
+
+    def test_inbox_detects_add_and_remove(self):
+        src = E.FileNudgeSource(str(self.inbox), str(self.results))
+        src.prime()
+        self.assertEqual(src.poll(), [])
+        extra = self.inbox / "handoff-7.json"
+        extra.write_text("{}", encoding="utf-8")
+        events = src.poll()
+        self.assertEqual([e["id"] for e in events], ["handoff:handoff-7.json"])
+        self.assertEqual(src.poll(), [])
+        extra.unlink()
+        self.assertEqual(src.poll(), [])
+        extra.write_text("{}", encoding="utf-8")
+        self.assertEqual([e["id"] for e in src.poll()], ["handoff:handoff-7.json"])
+
+    def test_read_tail_matches_read_text(self):
+        cases = {
+            "ascii": ("line of text\n" * 3000),
+            "multi": ("\u4e2d\u6587\u884c \U0001f600 emoji\n" * 2500),
+            "small": "tiny file\n",
+        }
+        for name, text in cases.items():
+            p = self.dir / f"{name}.md"
+            p.write_text(text, encoding="utf-8")
+            self.assertEqual(E._read_tail(str(p), 4000), E._read_text(str(p), 4000), name)
+            self.assertEqual(E._read_tail(str(p), 17), E._read_text(str(p), 17), name)
+        self.assertEqual(E._read_tail(str(self.dir / "missing.md"), 4000), "")
+        p = self.dir / "ascii.md"
+        self.assertEqual(E._read_tail(str(p), 0), E._read_text(str(p)))
+
+    def test_read_tail_does_not_load_the_whole_file(self):
+        p = self.dir / "big.md"
+        p.write_text("x" * 500000 + "\nVerdict: PASS\n", encoding="utf-8")
+        reads = []
+        real_open = open
+
+        class Spy:
+            def __init__(self, fh):
+                self._fh = fh
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return self._fh.__exit__(*a)
+
+            def read(self, n=-1):
+                data = self._fh.read(n)
+                reads.append(len(data))
+                return data
+
+            def __getattr__(self, item):
+                return getattr(self._fh, item)
+
+        def spy_open(path, *a, **kw):
+            fh = real_open(path, *a, **kw)
+            return Spy(fh) if str(path) == str(p) else fh
+
+        import builtins
+        with mock.patch.object(builtins, "open", spy_open):
+            out = E._read_tail(str(p), 4000)
+        self.assertIn("Verdict: PASS", out)
+        self.assertEqual(sum(reads), 4000 * 4, "tail read must stay inside the limit*4 byte window")
+
+    def test_latest_results_matches_reference(self):
+        new = E._latest_results(str(self.jobs))
+        old = old_latest_results(str(self.jobs))
+        self.assertEqual(new, old)
+        self.assertEqual(len(new), 3)  # top 5 names by sort, 3 of them have a result.md
+        self.assertEqual(E._latest_results(str(self.dir / "nope")), [])
+
+    def test_builtin_snapshot_matches_reference(self):
+        new = E.builtin_snapshot(self.cfg)
+        old = old_builtin_snapshot(self.cfg)
+        old.pop("_oracle", None)
+        self.assertEqual(new, old)
+        for field in E.WATCHER_FIELDS:
+            self.assertIn(field, new)
+
+    def test_builtin_snapshot_reads_shared_files_once(self):
+        calls = []
+        orig = E._read_text
+
+        def counting(path, limit=None):
+            calls.append(str(path))
+            return orig(path, limit)
+
+        E._read_text = counting
+        try:
+            E.builtin_snapshot(self.cfg)
+        finally:
+            E._read_text = orig
+        self.assertEqual(calls.count(str(self.results)), 1, "RESULTS file read once per snapshot")
+        j = E._read_json
+        jcalls = []
+        ojson = E._read_json
+
+        def counting_json(path):
+            jcalls.append(str(path))
+            return ojson(path)
+
+        E._read_json = counting_json
+        try:
+            E.builtin_snapshot(self.cfg)
+        finally:
+            E._read_json = ojson
+        self.assertEqual(jcalls.count(str(self.cfg["device_status"])), 1, "device status read once")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -61,11 +61,31 @@ no vault note was created, no cron was touched. Staged on NUC3.
 4. Note write-back self-trigger: the engine refreshes the note hash baseline after its own
    `(wake)` append so the next tick stays no_change (tested).
 
+## Main chat turn path speed (PR speed/wake-turn-path, staged only)
+
+Measured on NUC3 with a 1000-folder results fixture, a 96 KB RESULTS-FOR-HERMES.md and the real
+shared jobs folder (1069 folders); medians, best of 3 runs, `bench_turn_path.py`.
+
+- Startup: `register()` no longer blocks on the baseline. `prime()` (wake note, collector
+  subprocess with its network `gh` call, snapshot) now runs on the first pass of the wake loop
+  thread, after the hooks are registered. Ready time 38.9 ms to 1.0 ms (builtin), 863.8 ms to
+  1.7 ms (collector configured, where the collector takes about 0.9 s).
+- Snapshot: each shared file is read once (device status fed both devices and router, RESULTS
+  fed manager_results and results_head), and latest result lookups use one scandir pass plus
+  tail-only result.md reads. builtin_snapshot 34.1 ms to 7.7 ms, latest results 29.0 ms to
+  4.8 ms, prime 39.9 ms to 12.7 ms.
+- Nudge poll (every 2 s in the main chat process): RESULTS headings are cached on
+  (mtime_ns, size) and read once when the file changes. 3.11 ms to 0.50 ms per poll.
+- A thread pool over independent reads was tried and rejected: 11.3 ms vs 7.7 ms sequential.
+- `tests/test_wake_speed.py` covers startup, read counts, tail-read parity with `_read_text`,
+  latest-results parity and full snapshot parity against the pre-change reference.
+
 ## Tests
 
 From the package folder:
     python -m unittest discover -s tests -p "test_wake_*.py" -v
     cd collector && cargo test --offline
+    python bench_turn_path.py out.json [collector.exe]
 
 ## Coverage proof
 
