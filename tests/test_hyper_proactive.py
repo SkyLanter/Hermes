@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""Tests for hyper proactive round 2, orchestrator side (PR #25).
+
+Covers fast pickup, dispatch-as-room-opens (never pile briefs), auto-relaunch of
+failed pieces, worker preflight before dispatch, and one report line per merged PR.
+
+Run: python -m unittest discover -s tests -v
+"""
+import json, os, sys, tempfile, threading, time, types, unittest
+from pathlib import Path
+
+SRC = Path(os.environ.get("ORCH_SRC_DIR", str(Path(__file__).resolve().parents[1] / "orchestrator")))
+sys.path.insert(0, str(SRC))
+import hyper_proactive as hp
+
+
+def _load_orchestrator():
+    """orchestrator.py imports the live review_gate module, which is not in this repo copy.
+    Stub it only while importing, then restore sys.modules so other tests get the real ones."""
+    added = []
+    if "review_gate" not in sys.modules:
+        g = types.ModuleType("review_gate")
+        g.load_settings = lambda p: {}
+        g.collect = lambda *a, **k: None
+        g.sticky = lambda plan: False
+        g.reason = lambda plan: ""
+        g.tick = lambda plan, cfg, slot_busy=False, refuse=None, start_review=None: "done"
+        g.filter_reports = lambda plan, reports, cfg, name: reports
+        g.result_tag = lambda plan, cfg: "result"
+        g.status_line = lambda plan: ""
+        sys.modules["review_gate"] = g
+        added.append("review_gate")
+    if "review_runner" not in sys.modules:
+        r = types.ModuleType("review_runner")
+        r.busy = lambda d: False
+        r.unsupported = lambda rv: ""
+        r.launch = lambda od, pl, folders: None
+        sys.modules["review_runner"] = r
+        added.append("review_runner")
+    import orchestrator
+    for name in added:
+        sys.modules.pop(name, None)
+    return orchestrator
+
+
+orc = _load_orchestrator()
+
+
+class FakeClock:
+    def __init__(self):
+        self.t = 0.0
+        self.on_sleep = None
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+        if self.on_sleep:
+            self.on_sleep(self.t)
+
+
+def write_status(path, devices, enabled=True):
+    path.write_text(json.dumps({"at": "2026-12-26 15:00:00", "enabled": enabled, "devices": devices}), encoding="utf-8")
+
+
+class FastPickupTest(unittest.TestCase):
+    def test_fast_pickup_takes_a_new_handoff_within_two_seconds(self):
+        with tempfile.TemporaryDirectory() as td:
+            od = Path(td)
+            inbox = od / "inbox"
+            inbox.mkdir()
+            (inbox / "first.json").write_text("{}", encoding="utf-8")
+            clock, seen = FakeClock(), []
+
+            def drain():
+                for f in list(inbox.glob("*.json")):
+                    seen.append(round(clock(), 1))
+                    f.unlink()
+
+            def arrive(t):
+                if t >= 0.5 and not (inbox / "second.json").exists() and len(seen) == 1:
+                    (inbox / "second.json").write_text("{}", encoding="utf-8")
+
+            clock.on_sleep = arrive
+            passes = hp.fast_pickup(od, drain, wait_s=hp.FAST_PICKUP_S, poll_s=0.2, clock=clock, sleep=clock.sleep)
+            self.assertEqual(passes, 2)
+            self.assertEqual(seen[0], 0.0)
+            self.assertLessEqual(seen[1] - 0.5, 0.2)  # taken on the next poll, not after the whole window
+            self.assertLessEqual(seen[1], hp.FAST_PICKUP_S)
+            self.assertEqual(list(inbox.glob("*.json")), [])
+
+    def test_watch_inbox_real_time_arrival(self):
+        with tempfile.TemporaryDirectory() as td:
+            inbox = Path(td) / "inbox"
+            inbox.mkdir()
+            threading.Timer(0.15, lambda: (inbox / "late.json").write_text("{}", encoding="utf-8")).start()
+            t0 = time.monotonic()
+            self.assertTrue(hp.watch_inbox(inbox, wait_s=1.5, poll_s=0.05))
+            self.assertLess(time.monotonic() - t0, 1.0)
+            (inbox / "late.json").unlink()
+            self.assertFalse(hp.watch_inbox(inbox, wait_s=0.0, poll_s=0.05))
+
+    def test_retry_marked_handoff_is_not_picked_early(self):
+        with tempfile.TemporaryDirectory() as td:
+            inbox = Path(td)
+            (inbox / "a.json").write_text("{}", encoding="utf-8")
+            (inbox / "a.json.retry").write_text(json.dumps({"next_at": time.time() + 60}), encoding="utf-8")
+            self.assertFalse(hp.inbox_ready(inbox))
+
+
+class PreflightTest(unittest.TestCase):
+    def test_fresh_status_with_ready_worker(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "device-router-status.json"
+            write_status(p, {"nuc": "66.3% RAM, 0 jobs, head only", "scar": "not used for dispatch (Dec 22 rule)",
+                             "nuc2": "76.3% RAM, 8 jobs", "nuc3": "74.5% RAM, 23 jobs"})
+            now = p.stat().st_mtime + 1
+            r = hp.worker_preflight(p, now=now)
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(sorted(r["workers"]), ["nuc2", "nuc3"])
+
+    def test_stale_missing_offline_and_disabled_status_block(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "device-router-status.json"
+            self.assertFalse(hp.worker_preflight(p)["ok"])
+            write_status(p, {"nuc2": "76.3% RAM, 8 jobs"})
+            self.assertFalse(hp.worker_preflight(p, now=p.stat().st_mtime + hp.HEALTH_MAX_AGE_S + 5)["ok"])
+            write_status(p, {"nuc2": "offline", "scar": "not used for dispatch", "nuc": "66% RAM, 0 jobs"})
+            self.assertFalse(hp.worker_preflight(p)["ok"])
+            write_status(p, {"nuc2": "76.3% RAM, 8 jobs"}, enabled=False)
+            self.assertFalse(hp.worker_preflight(p)["ok"])
+
+    def test_preflight_is_fast(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "device-router-status.json"
+            write_status(p, {"nuc2": "76.3% RAM, 8 jobs"})
+            t0 = time.monotonic()
+            for _ in range(20):
+                hp.worker_preflight(p)
+            self.assertLess(time.monotonic() - t0, 1.0)
+
+
+class DispatchTest(unittest.TestCase):
+    def _plan(self, n=3):
+        return {"work_id": "W-1", "goal": "test goal", "state": "running", "briefs": [
+            {"stem": f"o-x-p1s{i}", "phase": 1, "kind": "coding", "piece": f"piece {i}", "queued": False}
+            for i in range(1, n + 1)]}
+
+    def test_dispatch_one_at_a_time_as_room_opens(self):
+        with tempfile.TemporaryDirectory() as td:
+            q = Path(td)
+            plan, passed = self._plan(), {}
+            health = {"ok": True, "workers": ["nuc2"], "why": "ok"}
+
+            def writer(b, target):
+                target.write_text("brief " + b["stem"], encoding="utf-8")
+
+            q1 = hp.dispatch_ready(plan, passed, q, writer, slots=1, health=health)
+            self.assertEqual(q1, ["o-x-p1s1"])
+            self.assertEqual(len(list(q.glob("*.md"))), 1)
+            self.assertEqual(hp.dispatch_ready(plan, passed, q, writer, slots=1, health=health), [])
+            passed["o-x-p1s1"] = True  # a slot opens
+            q2 = hp.dispatch_ready(plan, passed, q, writer, slots=1, health=health)
+            self.assertEqual(q2, ["o-x-p1s2"])
+            self.assertEqual(len(list(q.glob("*.md"))), 2)
+            passed["o-x-p1s2"] = True
+            self.assertEqual(hp.dispatch_ready(plan, passed, q, writer, slots=1, health=health), ["o-x-p1s3"])
+            self.assertEqual(len(list(q.glob("*.md"))), 3)
+
+    def test_later_phase_waits_and_not_before_backoff_is_respected(self):
+        with tempfile.TemporaryDirectory() as td:
+            q = Path(td)
+            plan = self._plan(0)
+            plan["briefs"] = [
+                {"stem": "a", "phase": 1, "kind": "coding", "piece": "p1", "queued": False, "not_before": time.time() + 60},
+                {"stem": "b", "phase": 1, "kind": "coding", "piece": "p2", "queued": False},
+                {"stem": "c", "phase": 2, "kind": "coding", "piece": "p3", "queued": False}]
+            health = {"ok": True, "workers": ["nuc2"], "why": "ok"}
+            out = hp.dispatch_ready(plan, {}, q, lambda b, t: t.write_text("x"), slots=5, health=health)
+            self.assertEqual(out, ["b"])
+            hp.dispatch_ready(plan, {"b": True}, q, lambda b, t: t.write_text("x"), slots=5, health=health)
+            self.assertFalse((q / "c.md").exists())  # phase 2 never jumps ahead of an open phase 1 piece
+            self.assertEqual(hp.dispatch_ready(plan, {"b": True, "a": True}, q, lambda b, t: t.write_text("x"),
+                                               slots=5, health=health), ["c"])
+
+    def test_no_dispatch_when_preflight_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            q = Path(td)
+            plan = self._plan(2)
+            out = hp.dispatch_ready(plan, {}, q, lambda b, t: t.write_text("x"), slots=5,
+                                    health={"ok": False, "workers": [], "why": "router status stale 300s"})
+            self.assertEqual(out, [])
+            self.assertEqual(list(q.glob("*.md")), [])
+            self.assertFalse(any(b["queued"] for b in plan["briefs"]))
+
+    def test_orchestrator_advance_queues_only_room_and_blocks_on_stale_health(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "orchestrator" / "plans").mkdir(parents=True)
+            queue, results = root / "test-queue", root / "test-results"
+            queue.mkdir()
+            results.mkdir()
+            write_status(root / "device-router-status.json", {"nuc2": "70% RAM, 2 jobs"})
+            plan = self._plan(2)
+            plan["briefs"] = [{"stem": b["stem"], "phase": 1, "kind": "coding", "piece": b["piece"],
+                               "done_means": "proof", "queued": False} for b in plan["briefs"]]
+            (root / "orchestrator" / "plans" / "W-1.json").write_text(json.dumps(plan), encoding="utf-8")
+            logs = []
+            self.assertEqual(orc.advance(root, queue, results, logs.append, {"budget": 1}), 1)
+            self.assertEqual(sorted(p.stem for p in queue.glob("*.md")), ["o-x-p1s1"])
+            # first piece finishes -> room opens -> next brief queued at once
+            d = results / ("20261226-job-o-x-p1s1")
+            d.mkdir()
+            (d / "status.json").write_text(json.dumps({"state": "done", "device": "nuc2"}), encoding="utf-8")
+            (d / "result.md").write_text("Verdict: PASS\n", encoding="utf-8")
+            self.assertEqual(orc.advance(root, queue, results, logs.append, {"budget": 1}), 1)
+            self.assertEqual(sorted(p.stem for p in queue.glob("*.md")), ["o-x-p1s1", "o-x-p1s2"])
+            # stale router status holds all dispatch
+            plan2 = self._plan(1)
+            plan2["work_id"] = "W-2"
+            plan2["briefs"][0]["stem"] = "o-y-p1s1"
+            plan2["briefs"][0]["done_means"] = "proof"
+            (root / "orchestrator" / "plans" / "W-2.json").write_text(json.dumps(plan2), encoding="utf-8")
+            st = root / "device-router-status.json"
+            os.utime(st, (time.time() - 3600, time.time() - 3600))
+            self.assertEqual(orc.advance(root, queue, results, logs.append, {"budget": 5}), 0)
+            self.assertFalse((queue / "o-y-p1s1.md").exists())
+            self.assertTrue(any("PREFLIGHT not ok" in line for line in logs))
+
+
+class RelaunchTest(unittest.TestCase):
+    def test_failed_piece_relaunches_with_fresh_stem_then_gives_up(self):
+        plan = {"work_id": "W-3", "goal": "test goal", "state": "running", "briefs": [
+            {"stem": "o-z-p1s1", "phase": 1, "kind": "coding", "piece": "p", "queued": True}]}
+        b = plan["briefs"][0]
+        self.assertEqual(hp.plan_relaunches(plan, {"o-z-p1s1": "failed"}, max_relaunches=3), {})
+        self.assertEqual((b["stem"], b["relaunches"], b["queued"]), ("o-z-p1s1-r1", 1, False))
+        self.assertEqual(b["relaunch_of"], "o-z-p1s1")
+        self.assertIn("failed", b["review_notes"])
+        hp.plan_relaunches(plan, {"o-z-p1s1-r1": "cancelled"}, max_relaunches=3)
+        self.assertEqual((b["stem"], b["relaunches"]), ("o-z-p1s1-r2", 2))
+        hp.plan_relaunches(plan, {"o-z-p1s1-r2": "dropped"}, max_relaunches=3)
+        self.assertEqual((b["stem"], b["relaunches"]), ("o-z-p1s1-r3", 3))
+        stuck = hp.plan_relaunches(plan, {"o-z-p1s1-r3": "failed"}, max_relaunches=3)
+        self.assertEqual(stuck, {"o-z-p1s1-r3": "failed"})
+        self.assertTrue(b["relaunch_exhausted"])
+
+    def test_orchestrator_advance_auto_relaunches_failed_piece(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "orchestrator" / "plans").mkdir(parents=True)
+            queue, results = root / "test-queue", root / "test-results"
+            queue.mkdir()
+            results.mkdir()
+            write_status(root / "device-router-status.json", {"nuc2": "70% RAM, 2 jobs"})
+            plan = {"work_id": "W-4", "goal": "test goal", "state": "running", "briefs": [
+                {"stem": "o-f-p1s1", "phase": 1, "kind": "coding", "piece": "p", "done_means": "d", "queued": True}]}
+            (root / "orchestrator" / "plans" / "W-4.json").write_text(json.dumps(plan), encoding="utf-8")
+            d = results / "20261226-job-o-f-p1s1"
+            d.mkdir()
+            (d / "status.json").write_text(json.dumps({"state": "failed", "device": "nuc2"}), encoding="utf-8")
+            logs = []
+            self.assertEqual(orc.advance(root, queue, results, logs.append, {"budget": 1}), 1)
+            saved = json.loads((root / "orchestrator" / "plans" / "W-4.json").read_text(encoding="utf-8"))
+            b = saved["briefs"][0]
+            self.assertEqual(saved["state"], "running")
+            self.assertEqual((b["stem"], b["relaunches"], b["queued"]), ("o-f-p1s1-r1", 1, True))
+            self.assertTrue((queue / "o-f-p1s1-r1.md").exists())
+            self.assertTrue(any("RELAUNCH" in line for line in logs))
+
+
+    def test_orchestrator_blocks_after_three_relaunches(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "orchestrator" / "plans").mkdir(parents=True)
+            queue, results = root / "test-queue", root / "test-results"
+            queue.mkdir()
+            results.mkdir()
+            write_status(root / "device-router-status.json", {"nuc2": "70% RAM, 2 jobs"})
+            plan = {"work_id": "W-5", "goal": "g", "state": "running", "briefs": [
+                {"stem": "o-e-p1s1-r3", "phase": 1, "kind": "coding", "piece": "p", "done_means": "d",
+                 "queued": True, "base_stem": "o-e-p1s1", "relaunches": 3}]}
+            (root / "orchestrator" / "plans" / "W-5.json").write_text(json.dumps(plan), encoding="utf-8")
+            d = results / "20261226-job-o-e-p1s1-r3"
+            d.mkdir()
+            (d / "status.json").write_text(json.dumps({"state": "failed", "device": "nuc2"}), encoding="utf-8")
+            self.assertEqual(orc.advance(root, queue, results, lambda m: None, {"budget": 2}), 0)
+            saved = json.loads((root / "orchestrator" / "plans" / "W-5.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["state"], "blocked")
+            self.assertTrue(saved["briefs"][0]["relaunch_exhausted"])
+            self.assertEqual(list(queue.glob("*.md")), [])
+
+
+class MainFlowTest(unittest.TestCase):
+    def test_main_wakes_for_late_inbox_and_dispatches_one_piece(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            od = root / "orchestrator"
+            od.mkdir(parents=True)
+            mgr = Path(td) / "mgr.py"
+            mgr.write_text('import json\nprint(json.dumps({"already_done": False, "reason": "two pieces", "subagents": ['
+                           '{"piece": "a", "kind": "coding", "phase": 1, "done_means": "d"},'
+                           '{"piece": "b", "kind": "coding", "phase": 1, "done_means": "d"}]}))\n', encoding="utf-8")
+            write_status(root / "device-router-status.json", {"nuc2": "70% RAM, 1 jobs"})
+            stub = Path(td) / "stub"
+            stub.mkdir()
+            # live NUC 1 has orchestrator/review_gate.py; this repo copy does not, so main gets a stub beside it
+            (stub / "review_gate.py").write_text(
+                "def load_settings(p): return {}\n"
+                "def collect(*a, **k): return None\n"
+                "def sticky(plan): return False\n"
+                "def reason(plan): return ''\n"
+                "def tick(plan, cfg, slot_busy=False, refuse=None, start_review=None): return 'done'\n"
+                "def filter_reports(plan, reports, cfg, name): return reports\n"
+                "def result_tag(plan, cfg): return 'result'\n"
+                "def status_line(plan): return ''\n", encoding="utf-8")
+
+            def arrive():
+                time.sleep(0.3)  # lands while main is in its 2 s fast-pickup watch
+                (od / "inbox").mkdir(parents=True, exist_ok=True)
+                (od / "inbox" / "W-9.json").write_text(json.dumps(
+                    {"id": "W-9", "to": "orchestrator", "goal": "do things", "label": "test"}), encoding="utf-8")
+
+            threading.Timer(0.0, arrive).start()
+            t0 = time.monotonic()
+            r = subprocess.run([sys.executable, str(SRC / "orchestrator.py"), "--root", str(root),
+                                "--manager-cmd", json.dumps([sys.executable, str(mgr)])],
+                               capture_output=True, timeout=30, cwd=str(Path(td)),
+                               env={**os.environ, "PYTHONPATH": str(stub) + os.pathsep + str(SRC)})
+            took = time.monotonic() - t0
+            self.assertEqual(r.returncode, 0, r.stderr[-500:])
+            self.assertLess(took, 8.0)
+            self.assertTrue((od / "plans" / "W-9.json").exists())
+            self.assertEqual([q.stem for q in (root / "test-queue").glob("*.md")],
+                             [b["stem"] for b in json.loads((od / "plans" / "W-9.json").read_text(encoding="utf-8"))["briefs"]][:1])
+            self.assertEqual(len(list((root / "test-queue").glob("*.md"))), 1)  # one slot, one piece; no pile
+
+
+class MergedPrReportTest(unittest.TestCase):
+    def test_one_line_per_merged_pr_reported_once(self):
+        prs = [{"number": 42, "title": "Fix wake loop", "state": "OPEN", "url": "https://github.com/x/y/pull/42"},
+               {"number": 42, "title": "Fix wake loop", "state": "MERGED", "url": "https://github.com/x/y/pull/42"},
+               {"number": 17, "title": "Draft wake note", "state": "OPEN"},
+               {"number": 25, "title": "Hyper  proactive  round 2", "mergedAt": "2026-12-26T15:00:00Z",
+                "url": "https://github.com/x/y/pull/25"}]
+        with tempfile.TemporaryDirectory() as td:
+            seen = Path(td) / "seen1.json"
+            lines = hp.merged_pr_lines(prs, seen)
+            self.assertEqual(lines, ["PR #42 merged: Fix wake loop (https://github.com/x/y/pull/42)",
+                                     "PR #25 merged: Hyper proactive round 2 (https://github.com/x/y/pull/25)"])
+            self.assertEqual(hp.merged_pr_lines(prs, seen), [])
+            od = Path(td) / "orchestrator"
+            (Path(td) / "prs.json").write_text(json.dumps(prs), encoding="utf-8")
+            logs = []
+            self.assertEqual(len(hp.emit_merged_reports(od, Path(td) / "prs.json", logs.append)), 2)
+            reports = sorted(json.loads(p.read_text(encoding="utf-8"))["label"] for p in (od / "reports").glob("*.json"))
+            self.assertEqual(len(reports), 2)
+            self.assertTrue(all(r.startswith("PR #") and " merged: " in r for r in reports))
+            self.assertEqual(hp.emit_merged_reports(od, Path(td) / "prs.json", logs.append), [])
+            self.assertEqual(len(list((od / "reports").glob("*.json"))), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
