@@ -160,6 +160,10 @@ try:
     r = orch.check_result_content(d6)
     check("T5f_real_failure_still_refused", r[0] is False and "failed check" in r[1], r)
 
+    chain_brief_bad = GOOD_RESULT.replace("`pytest tests/test_handover_mode.py`", "`pytest tests/test_handover_mode.py && echo ok`")
+    r = orch.check_result_content(job("j7", contract_brief, chain_brief_bad))
+    check("T5g_gate_refuses_chain_in_done_when", r[0] is False and "one plain command" in r[1], r)
+
     # T6 review line
     check("T6a_independent_line", hm.review_line("DeepSeek writer", "Opus reviewer", True)
           == "Written by DeepSeek writer, reviewed by Opus reviewer \u00b7 independent")
@@ -168,6 +172,21 @@ try:
           == "Written by DeepSeek writer, reviewed by DeepSeek reviewer \u00b7 not independent")
     check("T6c_flagged_unclean_not_independent",
           hm.review_line("A", "B", False) == "Written by A, reviewed by B \u00b7 not independent")
+
+    # T6d CLI for manual checks
+    cli_job = job("cli_job", contract_brief, GOOD_RESULT)
+    c1 = subprocess.run([sys.executable, str(HM), "contract", str(cli_job)], capture_output=True, text=True)
+    c2 = subprocess.run([sys.executable, str(HM), "contract", str(job("cli_bad", contract_brief, "Verdict: PASS\n"))],
+                        capture_output=True, text=True)
+    c3 = subprocess.run([sys.executable, str(HM), "command", "echo ok"], capture_output=True, text=True)
+    c4 = subprocess.run([sys.executable, str(HM), "command", "python tests/test_handover_mode.py"], capture_output=True, text=True)
+    c5 = subprocess.run([sys.executable, str(HM), "review", "--writer", "W", "--reviewer", "R",
+                         "--writer-maker", "deepseek", "--reviewer-maker", "deepseek"], capture_output=True, text=True)
+    check("T6d_cli_contract_and_command", c1.returncode == 0 and '"ok": true' in c1.stdout
+          and c2.returncode == 1 and '"ok": false' in c2.stdout
+          and c3.returncode == 1 and c4.returncode == 0, f"{c1.stdout} {c2.stdout} {c3.stdout} {c4.stdout}")
+    check("T6e_cli_review_line", c5.returncode == 0
+          and c5.stdout.strip() == "Written by W, reviewed by R \u00b7 not independent", c5.stdout + c5.stderr)
 
     # T7 handoff acknowledgement line is the one fixed line
     root = SCRATCH / "handoff_root"

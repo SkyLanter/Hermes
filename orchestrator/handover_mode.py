@@ -164,3 +164,41 @@ def review_line(writer: str, reviewer: str, independent: bool = True,
         indep = False
     tail = "independent" if indep else "not independent"
     return f"Written by {writer}, reviewed by {reviewer} \u00b7 {tail}"
+
+
+def _cli(argv):
+    import argparse
+    import json as _json
+    ap = argparse.ArgumentParser(prog="handover_mode", description="Handover mode helper: contract gate, command check, review line.")
+    sub = ap.add_subparsers(dest="action", required=True)
+    c = sub.add_parser("contract", help="gate a job folder's result.md against its brief.md")
+    c.add_argument("folder")
+    k = sub.add_parser("command", help="judge one Done-when command")
+    k.add_argument("cmd")
+    r = sub.add_parser("review", help="print the one-line review signature")
+    r.add_argument("--writer", required=True)
+    r.add_argument("--reviewer", required=True)
+    r.add_argument("--not-independent", action="store_true")
+    r.add_argument("--writer-maker", default="")
+    r.add_argument("--reviewer-maker", default="")
+    a = ap.parse_args(argv)
+    if a.action == "contract":
+        from pathlib import Path
+        d = Path(a.folder)
+        bf, rf = d / "brief.md", d / "result.md"
+        btxt = bf.read_text(encoding="utf-8", errors="replace") if bf.exists() else ""
+        rtxt = rf.read_text(encoding="utf-8", errors="replace") if rf.exists() else ""
+        ok, why = enforce_contract(rtxt, btxt)
+        print(_json.dumps({"ok": ok, "reason": why}))
+        return 0 if ok else 1
+    if a.action == "command":
+        ok, why = check_command(a.cmd)
+        print(_json.dumps({"ok": ok, "reason": why}))
+        return 0 if ok else 1
+    print(review_line(a.writer, a.reviewer, not a.not_independent, a.writer_maker, a.reviewer_maker))
+    return 0
+
+
+if __name__ == "__main__":
+    import sys as _sys
+    _sys.exit(_cli(_sys.argv[1:]))

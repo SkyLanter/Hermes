@@ -93,3 +93,9 @@ machine and no network.
   `DONE WHEN CONTRACT:` exact or the gate will fall back to old behavior.
 - Report note kept as open: `DONE WHEN CONTRACT` enforcement applies to future briefs only;
   running jobs with old briefs are not re-gated.
+- Deploy note for the day Boss says go live: copy BOTH `orchestrator/handover_mode.py` and
+  `orchestrator/orchestrator.py` beside each other in `C:/AI/orchestrator` (the orchestrator
+  imports handover_mode from its own folder), and copy `orchestrator/handoff.py`.
+- Small CLI for a manual check: `python orchestrator/handover_mode.py contract <job folder>`
+  gates a result, `command "<cmd>"` judges a Done-when command, `review --writer A
+  --reviewer B` prints the review signature line.
