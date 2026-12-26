@@ -58,7 +58,7 @@ class TestSignals(Base):
     def test_job_state_running_to_blocked(self):
         self.edit(self.results, "state: running", "state: blocked")
         r = self.scan()
-        self.assertTrue(r["changed"]); self.assertTrue(r["wake"]); self.assertEqual(r["signal_type"], "job_state")
+        self.assertTrue(r["changed"]); self.assertTrue(r["wake"]); self.assertEqual(r["signal_type"], "multiple")
         self.assertEqual(r["signals"][0]["type"], "job_blocked"); self.assertTrue(r["signals"][0]["broken"])
         self.assertIn("blocked", r["summary"])
 
@@ -84,7 +84,7 @@ class TestSignals(Base):
         self.assertIn("added", r["summary"])
         self.edit(self.results, "# Results", "# Results\nrewritten header note")
         r2 = self.scan()
-        self.assertTrue(r2["changed"]); self.assertEqual(r2["reason"], "filtered"); self.assertFalse(r2["wake"])
+        self.assertTrue(r2["changed"]); self.assertTrue(r2["wake"]); self.assertEqual(r2["signal_type"], "results_edit")
 
     def test_job_board_flags(self):
         self.edit(self.jobs, "| running | go |", "| blocked | none |")
@@ -107,10 +107,10 @@ class TestSignals(Base):
         self.assertEqual(r["signal_type"], "pr"); self.assertTrue(r["wake"])
         self.assertIn("PR #5", r["summary"])
 
-    def test_limits_change_and_small_change_filtered(self):
+    def test_limits_any_change_detected(self):
         self.edit(self.lim, "five_hour_used=0.20", "five_hour_used=0.21")
         r = self.scan()
-        self.assertTrue(r["changed"]); self.assertFalse(r["wake"]); self.assertEqual(r["reason"], "filtered")
+        self.assertTrue(r["changed"]); self.assertTrue(r["wake"]); self.assertEqual(r["signal_type"], "limits")
         self.edit(self.lim, "five_hour_used=0.21", "five_hour_used=0.55")
         r2 = self.scan()
         self.assertEqual(r2["signal_type"], "limits"); self.assertTrue(r2["wake"])
@@ -138,6 +138,11 @@ class TestQuietHours(Base):
         self.edit(self.results, "state: running", "state: failed")
         r = WS.scan(self.cfg, now=NIGHT)
         self.assertTrue(r["wake"]); self.assertEqual(r["exempt"], "broken")
+
+    def test_quiet_finished_report_exempt(self):
+        self.edit(self.results, "Verdict: pending", "Verdict: pending\n## W-2: beta\nstate: done\n")
+        r = WS.scan(self.cfg, now=NIGHT)
+        self.assertTrue(r["wake"]); self.assertEqual(r["exempt"], "finished_report")
 
     def test_quiet_due_exempt(self):
         d = datetime.fromtimestamp(NIGHT, PT).strftime("%Y-%m-%d")
@@ -200,6 +205,20 @@ class TestJobDirAndQuietBroken(Base):
         self.edit(self.fleet, "Updated: 2026-12-26 12:00 PT", "Updated: 2026-12-26 12:05 PT")
         r = self.scan()
         self.assertFalse(r["changed"]); self.assertEqual(r["reason"], "no_change")
+
+    def test_progress_md_without_status_json(self):
+        jd = Path(self.t.name) / "jobs2"
+        d = jd / "W-nostatus"
+        d.mkdir(parents=True)
+        (d / "progress.md").write_text("State: running\nLoops: 4/9 done.\n", encoding="utf-8")
+        self.cfg["jobs_dir"] = str(jd)
+        WS.scan(self.cfg, now=NOON)
+        (d / "progress.md").write_text("State: blocked\nLoops: 5/9 done.\n", encoding="utf-8")
+        r = self.scan()
+        paths = [x["path"] for x in r["signals"]]
+        self.assertIn("jobdir:W-nostatus:state", paths)
+        self.assertIn("jobdir:W-nostatus:loops", paths)
+        self.assertTrue(r["wake"]); self.assertIn("5/9", r["summary"])
 
     def test_engine_quiet_broken_job_fires_hidden(self):
         d = self._jobdir()

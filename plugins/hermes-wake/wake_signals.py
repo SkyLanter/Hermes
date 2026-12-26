@@ -66,17 +66,22 @@ def snapshot(c):
         for d in sorted(p for p in Path(jd).iterdir() if p.is_dir()):
             sp = d / "status.json"
             data = _j(str(sp)) if sp.exists() else None
-            if not isinstance(data, dict):
+            if not isinstance(data, dict): data = {}
+            pm = d / "progress.md"
+            pmtext = _t(str(pm)) if pm.exists() else ""
+            if not data and not pmtext:
                 continue
             jid = str(data.get("id") or d.name)[:80]
             st = str(data.get("state") or data.get("status") or "").strip().lower()[:24]
+            if not st and pmtext:
+                m = re.search(r"\b(?:state|status)\s*[:=]\s*([a-z_][a-z_-]{0,23})", pmtext, re.I)
+                if m: st = m.group(1).lower()
             if st: s["jobdir:%s:state" % jid] = st
             lp = ""
             if data.get("loops") is not None:
                 lp = "%s/%s" % (data.get("loops"), data.get("loops_total", data.get("loops")))
-            pm = d / "progress.md"
-            if pm.exists():
-                m = re.search(r"loops?\s*[:=]?\s*(\d{1,3})\s*/\s*(\d{1,3})", _t(str(pm)), re.I)
+            if pmtext:
+                m = re.search(r"loops?\s*[:=]?\s*(\d{1,3})\s*/\s*(\d{1,3})", pmtext, re.I)
                 if m: lp = "%s/%s" % (m.group(1), m.group(2))
             if lp: s["jobdir:%s:loops" % jid] = lp
     return s
@@ -95,7 +100,7 @@ def classify(k, old, new):
     if k.startswith("jobdir:"):
         job, f = k[7:].rsplit(":", 1); c["job"] = job
         if old is None: c.update(type="results_edit", text="job %s status added: %s" % (job, _s(new)))
-        elif new is None: c.update(type="results_edit", milestone=False, text="job %s status removed" % job)
+        elif new is None: c.update(type="results_edit", milestone=True, broken=True, text="job %s status removed" % job)
         elif f == "state":
             c["type"] = "job_blocked" if re.search(r"\b(?:block|stuck)", n) else ("job_failed" if re.search(r"\bfail", n) else ("job_done" if n in ("done", "complete", "completed") else "job_state"))
             c["broken"] = c["type"] in ("job_blocked", "job_failed")
@@ -116,7 +121,7 @@ def classify(k, old, new):
             c["milestone"] = bool(pn and pn != po)
             c["text"] = "job %s progress %s to %s" % (job, _s(o), _s(n))
         else: c.update(type="job_verdict", text="job %s verdict %s to %s" % (job, _s(o), _s(n)))
-    elif k.startswith("results:"): c.update(type="results_rewrite", milestone=False, text="results file rewritten")
+    elif k.startswith("results:"): c.update(type="results_rewrite", milestone=True, text="results file rewritten")
     elif k.startswith("board:"): c.update(type="job_board_flag", text="job board %s flags %s to %s" % (k[6:], _s(o), _s(n)))
     elif k == "fleet" or k.startswith("fleet:"):
         a, b = set(str(old or "").split("\n")), set(str(new or "").split("\n"))
@@ -130,7 +135,7 @@ def classify(k, old, new):
         on, nn = _f(old), _f(new); c["type"] = "limit_change"
         if on is not None and nn is not None:
             frac = on <= 1.0 and nn <= 1.0
-            c["milestone"] = abs(on - nn) >= (0.10 if frac else 10) or (not frac and nn <= 20)
+            c["milestone"] = on != nn
             c["broken"] = nn <= (0.05 if frac else 5)
         else: c["milestone"] = old != new
         c["text"] = "limit %s %s to %s" % (k[6:], _s(o), _s(n))
@@ -156,6 +161,7 @@ def scan(c, now=None, save=True):
     exempt = None
     if quiet and ms:
         if any(x["broken"] for x in sigs): exempt = "broken"
+        elif any(x["type"] in ("job_done", "results_edit") and x.get("milestone") for x in ms): exempt = "finished_report"
         elif _due(now, c): exempt = "due"
     if base: reason, wake = "baseline", False
     elif not sigs: reason, wake = "no_change", False
