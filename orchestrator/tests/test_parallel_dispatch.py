@@ -56,7 +56,24 @@ class ValidateNeedsTests(unittest.TestCase):
             {"piece": "c", "done_means": "x", "kind": "coding", "phase": 2, "needs": [2, 1, 2]},
         ]))
         self.assertEqual(out["subagents"][2]["needs"], [1, 2])
-        self.assertEqual(out["subagents"][0]["needs"], [])
+        self.assertIsNone(out["subagents"][0]["needs"])  # omitted stays absent: old phase gate applies
+
+    def test_explicit_empty_needs_is_no_wait(self):
+        out = orch.validate(self.plan([
+            {"piece": "a", "done_means": "x", "kind": "coding", "phase": 1},
+            {"piece": "b", "done_means": "x", "kind": "coding", "phase": 2, "needs": []},
+        ]))
+        self.assertEqual(out["subagents"][1]["needs"], [])
+
+    def test_omitted_needs_on_phase2_is_kept_as_none(self):
+        out = orch.validate(self.plan([
+            {"piece": "a", "done_means": "x", "kind": "coding", "phase": 1},
+            {"piece": "b", "done_means": "x", "kind": "coding", "phase": 2},
+        ]))
+        self.assertIsNone(out["subagents"][1]["needs"])
+        self.assertFalse(orch.piece_ready({"briefs": [
+            {**out["subagents"][0], "stem": "a"}, {**out["subagents"][1], "stem": "b"}]},
+            {**out["subagents"][1], "stem": "b"}, {"a": False, "b": False}))
 
     def test_needs_may_only_name_earlier_pieces(self):
         bad = [
@@ -204,6 +221,41 @@ class AdvanceParallelTests(unittest.TestCase):
         self.assertEqual(self.queued(), [])
         saved = json.loads((self.root / "orchestrator" / "plans" / "w3.json").read_text(encoding="utf-8"))
         self.assertTrue(saved["briefs"][1]["queued"])
+
+
+class ValidatedPlanFlowTests(unittest.TestCase):
+    """validate() -> save_plan() -> advance(): needs must survive and the fallback must gate phase 2."""
+    setUp = AdvanceParallelTests.setUp
+    tearDown = AdvanceParallelTests.tearDown
+    save = AdvanceParallelTests.save
+    queued = AdvanceParallelTests.queued
+
+    def test_validated_phase2_without_needs_waits_for_phase1(self):
+        validated = orch.validate({"reason": "r", "subagents": [
+            {"piece": "one", "done_means": "x", "kind": "coding", "phase": 1},
+            {"piece": "two", "done_means": "x", "kind": "coding", "phase": 1},
+            {"piece": "check", "done_means": "x", "kind": "coding", "phase": 2},
+            {"piece": "late", "done_means": "x", "kind": "coding", "phase": 2, "needs": [1]},
+        ]})
+        plan = {"work_id": "w4", "goal": "g", "state": "running",
+                "briefs": [{**s, "stem": f"stem{i}", "queued": False}
+                           for i, s in enumerate(validated["subagents"], 1)]}
+        self.save(plan)
+        # only the phase 1 pieces and the needs=[]-style piece? 'late' needs [1] and phase 1 is not passed yet
+        orch.advance(self.root, self.queue, self.results, self.log)
+        self.assertEqual(self.queued(), ["stem1.md", "stem2.md"])
+        # brief 3 (phase 2, no needs) must NOT be queued; brief 4 waits for piece 1
+        # now piece 1 passes while piece 2 is still running
+        _write_result(self.results / "20261226-job-stem1")
+        (self.results / "20261226-job-stem2").mkdir()
+        (self.results / "20261226-job-stem2" / "status.json").write_text(
+            json.dumps({"state": "running", "device": "nuc3"}), encoding="utf-8")
+        orch.advance(self.root, self.queue, self.results, self.log)
+        self.assertEqual(self.queued(), ["stem1.md", "stem2.md", "stem4.md"])
+        # piece 2 passes too: the phase 2 piece without needs is queued now
+        _write_result(self.results / "20261226-job-stem2")
+        orch.advance(self.root, self.queue, self.results, self.log)
+        self.assertIn("stem3.md", self.queued())
 
 
 class ProcessInboxHookTests(unittest.TestCase):

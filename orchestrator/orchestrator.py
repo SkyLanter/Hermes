@@ -17,7 +17,7 @@ MODEL = "deepseek-v4.1-flash-1214"
 import review_gate, review_runner  # Reviewer slot, beside this file
 DEFAULT_MANAGER = ["hermes", "chat", "-Q", "--provider", "custom:vercel", "-m", MODEL, "--reasoning", "max", "--reasoning", "max",
                    "--query-file", "{prompt_file}"]
-MAX_SUBAGENTS = 28  # 14 jobs per worker x 2 workers (NUC 2 + NUC 3); ready pieces go out in parallel
+MAX_SUBAGENTS = 28  # 14 jobs per worker x 2 workers (NUC 2 + NUC 3); excess briefs wait in the queue until a worker has room
 MANAGER_TRIES = 3
 RESULT_CAP = 6000
 GOOD = {"ready-for-qa", "done"}
@@ -512,15 +512,16 @@ def validate(plan):
         if phase not in (1, 2, 3):
             raise ValueError("phase must be 1, 2 or 3")
         raw_needs = s.get("needs")
-        needs = []
+        needs = None  # absent stays absent so phase 2/3 keeps waiting for every earlier phase
         if raw_needs is not None:
             if not isinstance(raw_needs, list):
                 raise ValueError("needs must be a list of earlier piece numbers")
+            needs = []
             for n in raw_needs:
                 if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n < idx:
                     raise ValueError("needs may only name earlier pieces (lower 1-based piece numbers)")
                 needs.append(n)
-        needs = sorted(set(needs))
+            needs = sorted(set(needs))
         kind = s.get("kind") if s.get("kind") in KINDS else "coding"
         done_means = " ".join(str(s.get("done_means", "")).split())
         combined = f"{piece}\n{done_means}"

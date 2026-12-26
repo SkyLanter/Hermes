@@ -4,9 +4,9 @@ Boss's goal: pick everything and start everything in parallel instead of queued.
 
 ## What changed in orchestrator/orchestrator.py
 
-- `MAX_SUBAGENTS` is 28 (14 jobs per worker on NUC 2 and NUC 3), so one instruction can fan out to both workers.
+- `MAX_SUBAGENTS` is 28 (14 jobs per worker on NUC 2 and NUC 3), so one instruction can fan out to both workers. Briefs over the current worker capacity stay in the shared queue file and the router launches them as soon as a worker has room, so nothing is dropped when only one worker is free.
 - The manager prompt tells the planner to use as many non-overlapping phase 1 pieces as are useful, that phase 1 pieces all go out at once, and that a piece may carry `needs: [1-based piece numbers]` to wait only for the pieces it truly needs.
-- `validate()` keeps the optional `needs` list per piece, sorted and de-duplicated. Entries must be integers that name an earlier piece (1-based). Booleans, strings, floats, out-of-range numbers and non-list values raise a clear error.
+- `validate()` keeps the optional `needs` list per piece, sorted and de-duplicated. Entries must be integers that name an earlier piece (1-based). Booleans, strings, floats, out-of-range numbers and non-list values raise a clear error. An omitted `needs` stays `None` so the old phase gate still applies; an explicit `needs: []` means no wait.
 - `dep_stems(plan, brief)` returns the stems a piece depends on: the named pieces when `needs` is present, otherwise every piece in an earlier phase (the old phase rule, kept for plans that do not use `needs`).
 - `piece_ready(plan, brief, passed)` is true as soon as every dependency has passed. Phase 1 pieces and pieces with `needs: []` are ready immediately.
 - `advance()` queues every brief whose own inputs have passed in the same tick. A ready phase 2 checker now starts the moment its named input passes instead of waiting for the whole phase 1 to drain. A brief whose earlier run folder exists is marked queued and never queued twice.
@@ -34,5 +34,5 @@ in this PR.
 
     python -B -m unittest discover -s orchestrator/tests -p "test_*.py" -v
 
-13 tests, stdlib only, fake review_gate and review_runner modules so the suite
+16 tests, stdlib only, fake review_gate and review_runner modules so the suite
 runs without the reviewer slot modules.
