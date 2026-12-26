@@ -118,7 +118,8 @@ Exact invocations:
   `ssh -o BatchMode=yes -o ConnectTimeout=15 nuc1 "C:\Users\skyla\.local\bin\claude.exe" -p --model claude-opus-5-6 --tools "" --strict-mcp-config --no-session-persistence < prompt.md`
 
 - The runner builds that ssh argv itself; the prompt is always piped on stdin, never passed as
-  an argument. `model` `opus-5.6` becomes the canonical CLI id `claude-opus-5-6`.
+  an argument.  `model` `opus-5.6` becomes the canonical CLI id `claude-opus-5-6`; the alias match ignores case, so
+  `Opus-5.6` gives the same canonical id.
 - With `ssh_host` set, no local claude.exe is required; the runner only needs `ssh`. Without
   it, the local claude.exe check is unchanged. If `ssh` or `claude.exe` is missing, the run
   writes `status: error` with a clear `why` and never calls another provider.

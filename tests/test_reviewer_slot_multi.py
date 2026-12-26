@@ -1101,6 +1101,16 @@ class OpusFromWorkerWithoutCli(Base):
         self.assertIsNone(reviewer_slot.ssh_host_error(dict(self.SSH_R, ssh_host="NUC1")))
         self.assertIsNone(reviewer_slot.ssh_host_error(dict(self.SSH_R, ssh_host="nuc-1")))
 
+    def test_claude_alias_canonical_for_any_case(self):
+        import review_runner, reviewer_slot
+        self.assertEqual(reviewer_slot.claude_alias("Opus-5.6"), "claude-opus-5-6")
+        self.assertEqual(reviewer_slot.claude_alias("OPUS-4.5"), "claude-opus-4-5")
+        self.assertEqual(reviewer_slot.claude_alias("claude-opus-5-6"), "claude-opus-5-6")
+        prompt = self.root / "p.md"
+        prompt.write_text("Review this", encoding="utf-8")
+        argv, _ = review_runner.command(dict(R1, model="Opus-5.6"), prompt)
+        self.assertEqual(argv[1:4], ["-p", "--model", "claude-opus-5-6"])
+
     def test_claude_lock_case_insensitive_and_every_provider(self):
         import reviewer_slot
         for model in ("Opus-5.6", "OPUS", "CLAUDE-OPUS-5-6", "Sonnet", "claude-sonnet-4-5-20250929"):

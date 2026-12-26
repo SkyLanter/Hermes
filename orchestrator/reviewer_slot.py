@@ -39,7 +39,7 @@ BY_ALLOWED = ("boss", "cli", "hermes", "prebuild-default")
 MODEL_NAMES = {"opus": "Opus", "sonnet": "Sonnet", "haiku": "Haiku", "fable": "Fable", "codex": "Codex",
                "deepseek": "DeepSeek"}
 CLAUDE_RE = re.compile(r"^(?:(?:opus|sonnet|haiku|fable)(?:-\d+(?:[.-]\d+)*)?|claude-[a-z0-9.-]+)$", re.IGNORECASE)
-CLAUDE_ALIAS_RE = re.compile(r"^(opus|sonnet|haiku|fable)(?:-(\d+(?:[.-]\d+)*))?(?![a-z])")
+CLAUDE_ALIAS_RE = re.compile(r"^(opus|sonnet|haiku|fable)(?:-(\d+(?:[.-]\d+)*))?(?![a-z])", re.IGNORECASE)
 CODEX_RE = re.compile(r"^(?:codex|gpt-?[a-z0-9.-]*|o[34][a-z0-9.-]*)$")
 VERSIONED_RE = re.compile(r"^(?:claude[ -])?(opus|sonnet|haiku|fable)[ -]?(\d+(?:[.-]\d+)*)$")
 SCOPES = ("code-pr-tuning", "all")
@@ -87,7 +87,7 @@ def default_model(provider):
 def claude_alias(model):
     """Claude CLI model id: a bare alias stays, a versioned short name keeps its version
     as a full id (opus-4.5 -> claude-opus-4-5), other and full ids pass through unchanged."""
-    m = CLAUDE_ALIAS_RE.match(str(model or ""))
+    m = CLAUDE_ALIAS_RE.match(str(model or "").lower())
     if not m:
         return model
     if not m.group(2):
