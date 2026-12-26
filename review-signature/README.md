@@ -1,0 +1,87 @@
+# review-signature
+
+Review signature system: every review of a PR or code change leaves a signature that records
+what was reviewed (repo, PR, commit sha), by whom (reviewer name and model), the verdict
+(OK or FAIL) and when (ISO 8601 time with UTC offset). Signatures are visible with the change
+as a git commit trailer and a PR comment, one line in the Hermes JOBS.md activity list, and
+one shared JSONL ledger. A sorted queue shows Boss what to re-review first: never-reviewed
+changes first, then the oldest signed-off first.
+
+Language: Python, a deliberate exception to Boss's Rust default. This is git, gh, JSONL and
+JOBS.md glue with no service or performance need (same reason recorded in `spec.md` section 2).
+
+## Files
+
+- `review_sig.py`: the whole system (core, formatters, adapter, CLI).
+- `test_review_sig.py`: 19 tests, temp ledgers only, never writes the real ledger.
+- `spec.md`: the design spec, updated for the fixes listed below.
+
+## Quick start
+
+    python review_sig.py add --reviewer-name Opus --reviewer-model claude-opus-5-6 \
+        --verdict OK --repo SkyLanter/Hermes --pr-number 4 \
+        --commit-sha <40-hex> --ledger C:/AI/shared/review-ledger.jsonl
+    python review_sig.py queue --changes changes.json --ledger C:/AI/shared/review-ledger.jsonl
+
+Python API:
+
+    import review_sig as rs
+    rec = rs.record("Opus", "claude-opus-5-6", "OK", "SkyLanter/Hermes", 4, "<40-hex>",
+                    reviewed_at="2026-12-26T01:20:13-08:00", source="NUC3")
+    rs.append_ledger(rec)                       # deduped, locked, one JSON line
+    rs.trailer_line(rec)                        # Reviewed-by: ... sha=<sha12> verdict=OK
+    rs.pr_comment_block(rec)                    # deterministic markdown block
+    rs.jobs_activity_line(rec)                  # - <PT time> PT | review signature: ... | owner: review_sig
+    rs.rereview_order(changes)                  # UNREVIEWED, then FAIL, then OK (oldest first)
+    rs.render_queue(rows)                       # plain-text fixed-column queue
+
+Recording a finished review (the reviewer flow calls this once per reviewer):
+
+    rs.publish_review({
+        "reviewer_name": "Opus", "reviewer_model": "claude-opus-5-6", "verdict": "OK",
+        "repo": "SkyLanter/Hermes", "pr_number": 4, "commit_sha": "<40-hex>",
+    }, dry_run=True)
+
+`publish_review(result, *, repo_dir=None, dry_run=True, post_comment=False,
+amend_trailer=False, jobs_md=None, ledger_path=LEDGER_PATH, run=None)`:
+
+- `dry_run=True` is the default and writes nothing anywhere (not even the ledger). It still
+  returns the record, `trailer`, `comment`, `jobs_line` and a `duplicate` flag.
+- `dry_run=False` appends one deduped ledger line and applies only what is enabled:
+  `post_comment` posts the PR comment with `gh` (skipped when an identical comment exists),
+  `amend_trailer` adds the trailer to the current branch commit (refused on `master` or a
+  detached HEAD, never pushes), `jobs_md` appends the JOBS.md line when absent (idempotent).
+  Errors land in `"errors"`, never raised for the optional writers.
+
+## Rules baked in
+
+- Ledger: `C:/AI/shared/review-ledger.jsonl`, append-only JSONL, one line per review, locked
+  append (stale lock older than 60 s is broken). Malformed lines are skipped on read.
+- Dedupe key: `repo|sha12|reviewer_name|verdict`. Same review twice is a no-op; a new verdict,
+  reviewer, repo or sha appends a new line.
+- `reviewed_at` must carry a UTC offset; shapes with no seconds, fractional seconds or a space
+  separator are normalized to `YYYY-MM-DDTHH:MM:SS+HH:MM` so the trailer always matches
+  `^Reviewed-by: (?P<reviewer>.+?) (?P<model>\S+) (?P<at>...\d{2}:\d{2}:\d{2}(?:[+-]\d{2}:\d{2}|Z)) sha=(?P<sha12>[0-9a-f]{12}) verdict=(OK|FAIL)$`.
+- `reviewer_model` is one token (no spaces); `reviewer_name` uses single spaces. `notes` and
+  `pr_url` are strings or null.
+- Pacific times use the US post-2007 DST rule (no tzdata dependency).
+- Re-review order: tier UNREVIEWED (no record for this sha, including stale: same PR reviewed
+  at an older sha) by `committed_at` ascending, then FAIL oldest `reviewed_at` first, then OK
+  oldest first. Times compare as real instants across offsets.
+
+## Fixes over the first staged copy (work item W-20261226-011606-d82c80)
+
+- `publish_review` defaults `dry_run=True` and writes nothing unless asked; the old adapter
+  wrote the live ledger by default.
+- `dry_run=False` now implements the visible writers (PR comment, trailer, JOBS.md) that were
+  missing.
+- `stale` is only set when the current sha has no review; a PR reviewed at an older sha then
+  reviewed again is OK and not stale.
+- Timestamps are normalized; whitespace models, non-string notes and cross-repo dedupe
+  collisions are rejected or fixed.
+- One formatter set (the duplicate `review_signature.py` with its placeholder line is gone).
+- Three modules and three test files consolidated into `review_sig.py` and `test_review_sig.py`.
+
+## Tests
+
+    PYTHONDONTWRITEBYTECODE=1 python -B test_review_sig.py
