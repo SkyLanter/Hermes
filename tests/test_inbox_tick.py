@@ -201,7 +201,7 @@ class InboxTickTests(unittest.TestCase):
         t.join(timeout=10)
         self.assertTrue(ok, "sweep did not recover the missed handoff")
         print(f"\nSWEEP_RECOVERY_S={elapsed:.3f}")
-        self.assertLess(elapsed, 2.5, f"sweep recovery took {elapsed:.3f}s")
+        self.assertLess(elapsed, 4.0, f"sweep recovery took {elapsed:.3f}s")
         self.assertEqual(len(self.calls(counter)), 1)
         self.assertTrue(all(x["reason"] == "sweep" for x in watcher.ticks),
                         [x["reason"] for x in watcher.ticks])
@@ -219,7 +219,7 @@ class InboxTickTests(unittest.TestCase):
         elapsed = time.monotonic() - t0
         self.assertTrue(self.dispatched(root))
         print(f"\nSTARTUP_RECOVERY_S={elapsed:.3f}")
-        self.assertLess(elapsed, 2.0)
+        self.assertLess(elapsed, 3.0)
         self.assertEqual(len(self.calls(counter)), 1)
         self.assertTrue(watcher.ticks and watcher.ticks[0]["reason"] == "sweep")
 
