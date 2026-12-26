@@ -13,14 +13,14 @@ JOBS.md glue with no service or performance need (same reason recorded in `spec.
 ## Files
 
 - `review_sig.py`: the whole system (core, formatters, adapter, CLI).
-- `test_review_sig.py`: 20 tests, temp ledgers only, never writes the real ledger.
+- `test_review_sig.py`: 24 tests, temp ledgers only, never writes the real ledger.
 - `spec.md`: the design spec, updated for the fixes listed below.
 
 ## Quick start
 
     python review_sig.py add --reviewer-name Opus --reviewer-model claude-opus-5-6 \
         --verdict OK --repo SkyLanter/Hermes --pr-number 4 \
-        --commit-sha <40-hex> --ledger C:/AI/shared/review-ledger.jsonl
+        --commit-sha <40-hex> --ledger <ledger path>   # --ledger is required, never defaulted live
     python review_sig.py queue --changes changes.json --ledger C:/AI/shared/review-ledger.jsonl
 
 Python API:
@@ -48,9 +48,11 @@ amend_trailer=False, jobs_md=None, ledger_path=LEDGER_PATH, run=None)`:
 - `dry_run=True` is the default and writes nothing anywhere (not even the ledger). It still
   returns the record, `trailer`, `comment`, `jobs_line` and a `duplicate` flag.
 - `dry_run=False` appends one deduped ledger line and applies only what is enabled:
-  `post_comment` posts the PR comment with `gh` (skipped when an identical comment exists),
-  `amend_trailer` adds the trailer to the current branch commit (refused on `master` or a
-  detached HEAD, never pushes), `jobs_md` appends the JOBS.md line when absent (idempotent).
+  `post_comment` posts the PR comment with `gh` (pre-checked with `gh api ... --paginate
+  --slurp`; skipped when an identical comment exists, and skipped with an error if the
+  pre-check fails), `amend_trailer` adds a small review marker commit carrying the trailer
+  (never rewrites the reviewed commit, refused on `master` or a detached HEAD, never pushes),
+  `jobs_md` appends the JOBS.md line when absent (idempotent, keeps the file's CRLF or LF).
   Errors land in `"errors"`, never raised for the optional writers.
 
 ## Rules baked in
@@ -67,7 +69,12 @@ amend_trailer=False, jobs_md=None, ledger_path=LEDGER_PATH, run=None)`:
 - Pacific times use the US post-2007 DST rule (no tzdata dependency).
 - Re-review order: tier UNREVIEWED (no record for this sha, including stale: same PR reviewed
   at an older sha) by `committed_at` ascending, then FAIL oldest `reviewed_at` first, then OK
-  oldest first. Times compare as real instants across offsets.
+  oldest first. Times compare as real instants across offsets. A change is FAIL if any
+  matching record at that sha is FAIL (both reviewers must say OK for OK); equal timestamps
+  pick the last ledger line; a change without a repo never matches a record.
+- Ledger append is one binary write under the lock and repairs a missing final newline
+  instead of gluing the new record onto the last line. `--ledger` is required on the CLI
+  `add` command so a bare command can never write the live ledger.
 
 ## Fixes over the first staged copy (work item W-20261226-011606-d82c80)
 
@@ -81,6 +88,10 @@ amend_trailer=False, jobs_md=None, ledger_path=LEDGER_PATH, run=None)`:
   collisions are rejected or fixed.
 - One formatter set (the duplicate `review_signature.py` with its placeholder line is gone).
 - Three modules and three test files consolidated into `review_sig.py` and `test_review_sig.py`.
+- Live-writer review round 2: `amend_trailer` adds a marker commit instead of rewriting the
+  reviewed commit; append repairs a missing newline; equal timestamps and mixed reviewer
+  verdicts sort safely; published notes escape mentions and HTML; the comment pre-check uses
+  `--slurp` and fails closed; temp files are written as UTF-8 bytes.
 
 ## Tests
 

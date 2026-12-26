@@ -28,6 +28,8 @@ def parse_ts(s):
     dt = datetime.fromisoformat(t[:-1] + "+00:00" if t[-1:] in "Zz" else t)
     if dt.tzinfo is None:
         raise ValueError("reviewed_at needs a UTC offset: %r" % (s,))
+    if dt.utcoffset().total_seconds() % 60:
+        raise ValueError("reviewed_at offset must be whole minutes: %r" % (s,))
     return dt
 
 
@@ -106,10 +108,8 @@ def _lock(path, timeout=2.0, stale=60.0):
         except FileExistsError:
             try:
                 st = os.stat(lock)
-                if time.time() - st.st_mtime > stale:
-                    if os.stat(lock).st_mtime_ns == st.st_mtime_ns:
-                        os.unlink(lock)
-                    continue
+                if time.time() - st.st_mtime > stale and os.stat(lock).st_mtime_ns == st.st_mtime_ns:
+                    os.unlink(lock)
             except OSError:
                 pass
             if time.time() > end:
@@ -132,7 +132,7 @@ def read_ledger(ledger_path=LEDGER_PATH):
 
 
 def append_ledger(rev, ledger_path=LEDGER_PATH):
-    """Locked single-line JSONL append honoring dedupe_key."""
+    """Locked single binary append honoring dedupe_key; repairs a missing final newline."""
     rev = validate(rev)
     p = str(ledger_path)
     os.makedirs(os.path.dirname(os.path.abspath(p)), exist_ok=True)
@@ -141,8 +141,17 @@ def append_ledger(rev, ledger_path=LEDGER_PATH):
         for row in read_ledger(p):
             if row["dedupe_key"] == rev["dedupe_key"]:
                 return {"appended": False, "record": row}
-        with open(p, "a", encoding="utf-8", newline="\n") as f:
-            f.write(json.dumps(rev, separators=(",", ":")) + "\n")
+        data = (json.dumps(rev, separators=(",", ":")) + "\n").encode("utf-8")
+        if os.path.exists(p) and os.path.getsize(p) > 0:
+            with open(p, "rb") as f:
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    data = b"\n" + data
+        out = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            os.write(out, data)
+        finally:
+            os.close(out)
         return {"appended": True, "record": rev}
     finally:
         os.close(fd)
@@ -160,7 +169,7 @@ def trailer_line(rev):
 
 def append_trailer(msg, line):
     """Append a Reviewed-by trailer to the final trailer block or a new block."""
-    if not isinstance(line, str) or not _TRAILER.match(line):
+    if not isinstance(line, str) or not _TRAILER.fullmatch(line):
         raise ValueError("not a reviewed-by trailer line: %r" % (line,))
     nl = "\r\n" if "\r\n" in msg else "\n"
     keep = msg[len(msg.rstrip("\r\n")):] if msg else ""
@@ -193,7 +202,8 @@ def pr_comment_block(rev):
     if rev["pr_number"] is not None:
         out.append("- PR: #%d" % rev["pr_number"])
     if rev.get("notes"):
-        out.append("- Notes: %s" % rev["notes"])
+        note = rev["notes"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("@", "@\u200b")
+        out.append("- Notes: %s" % note)
     return "\n".join(out)
 
 
@@ -222,29 +232,32 @@ def rereview_order(changes, records=None):
                 rows.append(validate(x))
             except (ValueError, TypeError):
                 pass
-    now, out = datetime.now(timezone.utc), []
+    rows = [(parse_ts(r["reviewed_at"]), i, r) for i, r in enumerate(rows)]
+    now, out, src = datetime.now(timezone.utc), [], {}
     for c in changes:
         repo, sha12, prn = c.get("repo"), _sha12(c), c.get("pr_number")
-        match = [r for r in rows if r["sha12"] == sha12 and (repo is None or r["repo"] == repo)]
-        latest = max(match, key=lambda r: parse_ts(r["reviewed_at"])) if match else None
-        stale = bool(prn is not None and latest is None and
-                     any(r["repo"] == repo and r["pr_number"] == prn for r in rows))
+        match = [(ts, i, r) for ts, i, r in rows if r["sha12"] == sha12 and repo is not None and r["repo"] == repo]
+        stale = bool(prn is not None and not match and repo is not None and
+                     any(r["repo"] == repo and r["pr_number"] == prn for _, _, r in rows))
         row = {"rank": 0, "tier": "UNREVIEWED", "repo": repo, "pr_number": prn, "sha12": sha12,
                "title": c.get("title", ""), "status": c.get("status"), "reviewer_name": None,
                "reviewer_model": None, "verdict": None, "reviewed_at": None, "age_days": None,
                "stale": stale}
-        if latest is not None:
+        if match:
+            show = max((m for m in match if m[2]["verdict"] == "FAIL"), key=lambda m: (m[0], m[1]),
+                       default=None) or max(match, key=lambda m: (m[0], m[1]))
+            latest = show[2]
             for k in ("reviewer_name", "reviewer_model", "verdict", "reviewed_at"):
                 row[k] = latest[k]
-            row["tier"] = latest["verdict"]
+            row["tier"] = "FAIL" if any(r["verdict"] == "FAIL" for _, _, r in match) else "OK"
             row["age_days"] = max(0, int((now - parse_ts(latest["reviewed_at"])).total_seconds() // 86400))
         out.append(row)
+        src[id(row)] = c
 
     def key(row):
         if row["tier"] == "UNREVIEWED":
-            c = next((x for x in changes if _sha12(x) == row["sha12"] and x.get("repo") == row["repo"]), {})
             try:
-                ca = parse_ts(c.get("committed_at")).timestamp()
+                ca = parse_ts(src[id(row)].get("committed_at")).timestamp()
             except (ValueError, TypeError, AttributeError):
                 ca = float("inf")
             return (0, 0, ca, row["sha12"], row["repo"] or "")
@@ -297,7 +310,11 @@ def _run_ok(argv, run, **kw):
     return (r.stdout or b"").decode("utf-8", "replace")
 
 
-def _amend(repo_dir, trailer, run):
+def _amend(repo_dir, rec, trailer, run):
+    """Add the trailer as a review marker commit on the current branch.
+
+    Never rewrites the reviewed commit and never runs on master or detached HEAD.
+    """
     if not repo_dir:
         raise ValueError("repo_dir is required for amend_trailer")
 
@@ -306,16 +323,20 @@ def _amend(repo_dir, trailer, run):
 
     branch = git("rev-parse", "--abbrev-ref", "HEAD").strip()
     if branch in ("", "HEAD", "master"):
-        raise ValueError("refuse to amend on %r" % branch)
+        raise ValueError("refuse to add a review trailer on %r" % branch)
+    head = git("rev-parse", "HEAD").strip()
     msg = git("log", "-1", "--format=%B")
-    new = append_trailer(msg, trailer)
-    if new == msg or new == msg.rstrip("\n"):
+    if trailer in msg.splitlines():
         return False
+    git("diff", "--cached", "--quiet")
+    body = "review signature: sha=%s\n\n%s\n" % (rec["sha12"], trailer)
+    if head == rec["commit_sha"]:
+        body = "review signature for the reviewed commit\n\n%s\n" % trailer
     fd, tmp = tempfile.mkstemp(suffix=".txt")
     os.close(fd)
     try:
-        Path(tmp).write_bytes(new.encode("utf-8"))
-        git("commit", "--amend", "--no-verify", "-F", tmp)
+        Path(tmp).write_bytes(body.encode("utf-8"))
+        git("commit", "--allow-empty", "--no-verify", "-F", tmp)
     finally:
         os.unlink(tmp)
     return True
@@ -349,14 +370,15 @@ def _post_comment(rec, body, run):
 
 def _append_jobs_line(path, line):
     p = Path(path)
-    text = p.read_text(encoding="utf-8-sig") if p.exists() else ""
+    text = p.read_text(encoding="utf-8-sig", errors="replace") if p.exists() else ""
     if line in text.splitlines():
         return False
+    nl = "\r\n" if "\r\n" in text else "\n"
     p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p, "a", encoding="utf-8", newline="\n") as f:
-        if text and not text.endswith("\n"):
-            f.write("\n")
-        f.write(line + "\n")
+    with open(p, "a", encoding="utf-8", newline="") as f:
+        if text and not text.endswith(("\n", "\r")):
+            f.write(nl)
+        f.write(line + nl)
     return True
 
 
@@ -392,7 +414,7 @@ def publish_review(result, *, repo_dir=None, dry_run=True, post_comment=False,
     did = bool(led["appended"])
     if amend_trailer:
         try:
-            did = _amend(repo_dir, out["trailer"], run) or did
+            did = _amend(repo_dir, rec, out["trailer"], run) or did
         except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as e:
             out["errors"].append("amend_trailer: %s" % e)
     if post_comment:
@@ -403,7 +425,7 @@ def publish_review(result, *, repo_dir=None, dry_run=True, post_comment=False,
     if jobs_md:
         try:
             did = _append_jobs_line(jobs_md, out["jobs_line"]) or did
-        except OSError as e:
+        except (OSError, ValueError) as e:
             out["errors"].append("jobs_md: %s" % e)
     out["applied"] = did
     return out
@@ -418,7 +440,7 @@ def main(argv=None):
     a.add_argument("--pr-number", type=int)
     for opt in ("--reviewed-at", "--source", "--notes", "--pr-url"):
         a.add_argument(opt)
-    a.add_argument("--ledger", default=LEDGER_PATH)
+    a.add_argument("--ledger", required=True, help="ledger path (the live path is never a default)")
     q = sub.add_parser("queue", help="print the re-review queue")
     q.add_argument("--changes", help="JSON file: list of change objects")
     q.add_argument("--now")

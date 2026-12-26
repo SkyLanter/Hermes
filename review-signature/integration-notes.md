@@ -21,5 +21,5 @@ if verdict in ("pass", "fix"):
 gives one ledger line, one trailer, one PR comment block and one JOBS.md line per reviewer.
 `publish_review` defaults to `dry_run=True`, so the call above is safe until a Boss-approved
 live run flips `dry_run=False`; then enable only the writers that run is allowed to touch
-(`post_comment=True`, `amend_trailer=True` with `repo_dir=`, `jobs_md=`), and read
+(`post_comment=True`, `amend_trailer=True` with `repo_dir=` to add a review marker commit, `jobs_md=`), and read
 `body["errors"]` for failures. Repository, PR number and sha come from the review plan JSON.

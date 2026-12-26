@@ -19,15 +19,18 @@ def rec(**kw):
 
 
 class Fake:
-    def __init__(self, branch="branch", msg="subject\n", comments=None):
+    def __init__(self, branch="branch", msg="subject\n", comments=None, head=SHA):
         self.calls, self.branch, self.msg, self.comments, self.fail_api = [], branch, msg, comments, False
+        self.head = head
 
     def __call__(self, argv, **kw):
         self.calls.append(list(argv))
         out = b""
         if argv[0] == "git":
-            if "rev-parse" in argv:
+            if "--abbrev-ref" in argv:
                 out = (self.branch + "\n").encode()
+            elif "rev-parse" in argv:
+                out = (self.head + "\n").encode()
             elif "log" in argv:
                 out = self.msg.encode()
             elif "commit" in argv:
@@ -53,7 +56,8 @@ class Base(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         after = hashlib.sha256(Path(REAL).read_bytes()).hexdigest() if os.path.exists(REAL) else None
-        assert after == cls.real_before, "real ledger changed during tests"
+        if after != cls.real_before:
+            raise AssertionError("real ledger changed during tests")
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -118,6 +122,11 @@ class LedgerTests(Base):
         for line in lines:
             self.assertIsInstance(json.loads(line), dict)
 
+    def test_append_repairs_missing_final_newline(self):
+        Path(self.led).write_text(json.dumps(rec(), separators=(",", ":")), encoding="utf-8")
+        self.assertTrue(rs.append_ledger(rec(verdict="FAIL"), self.led)["appended"])
+        self.assertEqual(len(rs.read_ledger(self.led)), 2)
+
     def test_malformed_and_bom(self):
         text = "\ufeff" + json.dumps(rec(), separators=(",", ":")) + "\nnot json\n\n[]\n" + json.dumps(
             {"schema": "review-sig/1"}) + "\n"
@@ -156,6 +165,9 @@ class FormatTests(Base):
             self.assertIn(s, c)
         self.assertNotIn("<one-line", c)
         self.assertNotIn("Summary:", c)
+        esc = rs.pr_comment_block(rec(notes="@org/team <b>"))
+        self.assertNotIn("@org/team", esc)
+        self.assertNotIn("<b>", esc)
 
     def test_append_trailer(self):
         line = rs.trailer_line(rec())
@@ -168,6 +180,8 @@ class FormatTests(Base):
         self.assertEqual(crlf, "s\r\n\r\nbody\r\n\r\n" + line + "\r\n")
         with self.assertRaises(ValueError):
             rs.append_trailer("s", "Fixes: #1")
+        with self.assertRaises(ValueError):
+            rs.append_trailer("s", line + "\n")
 
     def test_jobs_line_and_pt(self):
         j = rs.jobs_activity_line(rec())
@@ -196,6 +210,19 @@ class QueueTests(Base):
         self.assertTrue(out[0]["stale"])          # current sha never reviewed; PR 9 reviewed at older sha
         self.assertFalse(out[1]["stale"])
         self.assertEqual(out[2]["reviewed_at"], "2026-12-22T10:00:00-08:00")
+
+    def test_equal_timestamps_last_row_wins(self):
+        rows = [rec(verdict="OK", reviewed_at=TS), rec(verdict="FAIL", reviewed_at=TS)]
+        out = rs.rereview_order([{"repo": "SkyLanter/Hermes", "sha12": SHA[:12], "pr_number": 4}], rows)
+        self.assertEqual((out[0]["tier"], out[0]["verdict"]), ("FAIL", "FAIL"))
+
+    def test_any_fail_blocks_ok_tier(self):
+        a = rec(reviewer_name="Opus", verdict="OK")
+        b = rec(reviewer_name="DeepSeek", verdict="FAIL")
+        out = rs.rereview_order([{"repo": "SkyLanter/Hermes", "sha12": SHA[:12], "pr_number": 4}], [a, b])
+        self.assertEqual(out[0]["tier"], "FAIL")
+        out2 = rs.rereview_order([{"sha12": SHA[:12], "pr_number": 4}], [a])
+        self.assertEqual(out2[0]["tier"], "UNREVIEWED")
 
     def test_current_sha_reviewed_is_not_stale(self):
         rows = [rec(reviewed_at="2026-12-20T10:00:00-08:00", commit_sha=SHA2),
@@ -239,6 +266,9 @@ class PublishTests(Base):
         rs.append_ledger(r, self.led)
         dup = rs.publish_review({k: r[k] for k in rs.REQ + ("pr_number",)}, ledger_path=self.led)
         self.assertTrue(dup["duplicate"])
+        fake = Fake()
+        rs.publish_review({k: r[k] for k in rs.REQ + ("pr_number",)}, ledger_path=self.led, run=fake)
+        self.assertEqual(fake.calls, [])
 
     def test_live_publish_all_writers(self):
         fake = Fake(branch="pr-4-review-signatures", msg="subject\n\nbody\n")
@@ -251,6 +281,9 @@ class PublishTests(Base):
         self.assertEqual(out["errors"], [])
         self.assertEqual(len(rs.read_ledger(self.led)), 1)
         self.assertIn(out["trailer"], fake.newmsg)
+        self.assertIn("review signature for the reviewed commit", fake.newmsg)
+        commits = [c for c in fake.calls if "commit" in c]
+        self.assertTrue(commits and all("--amend" not in c and "--allow-empty" in c for c in commits))
         self.assertTrue(any("comment" in c for c in fake.calls))
         self.assertEqual(Path(jobs).read_text(encoding="utf-8").strip(), out["jobs_line"])
         again = rs.publish_review(payload, dry_run=False, post_comment=True, amend_trailer=True,
@@ -279,6 +312,11 @@ class PublishTests(Base):
         self.assertFalse(any("commit" in c for c in fake.calls))
         with self.assertRaises(ValueError):
             rs.publish_review(dict(payload={"x": 1}), ledger_path=self.led)
+
+    def test_cli_add_requires_ledger(self):
+        with self.assertRaises(SystemExit):
+            rs.main(["add", "--reviewer-name", "Opus", "--reviewer-model", "m", "--verdict", "OK",
+                     "--repo", "r/x", "--commit-sha", SHA])
 
     def test_cli_add_and_queue(self):
         ch = os.path.join(self.tmp.name, "changes.json")

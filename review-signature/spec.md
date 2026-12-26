@@ -59,7 +59,7 @@ Example record:
 - Path: `C:/AI/shared/review-ledger.jsonl` (exact, fixed constant `LEDGER_PATH` in `review_sig`). One shared file for all devices and all repos.
 - Format: append-only JSONL. One JSON object per line, one line per review record matching section 3, UTF-8, `\n` line endings, no blank lines, no trailing commas, no wrapping array.
 - Append only: records are never edited or deleted. A correction is a new record line (for example a new review with verdict `FAIL` or `OK` at the same sha). Readers take the last line per dedupe key and the last `reviewed_at` per `(sha12, reviewer_name)` as current.
-- Concurrency: append using a single write of one line ending in `\n` opened in append binary mode; on Windows a lock file `C:/AI/shared/review-ledger.jsonl.lock` created with `O_CREAT|O_EXCL` guards concurrent writers, released after write. If the lock is held, retry briefly then fail loudly rather than write an unlocked line.
+- Concurrency: append using one binary `os.write` of one line ending in `\n`; if the existing file does not end in a newline a leading `\n` is added first so the new record never glues onto the last line. A lock file `C:/AI/shared/review-ledger.jsonl.lock` created with `O_CREAT|O_EXCL` guards concurrent writers, released after write; a lock older than 60 s is broken, and a held lock retries briefly then fails loudly.
 - Creation: if the ledger file does not exist, the first append creates it. Never pre-seed it with fake rows.
 
 ### 4.2 Dedupe key
@@ -83,7 +83,7 @@ Literal regex: `^Reviewed-by: (?P<reviewer>.+?) (?P<model>\S+) (?P<at>\d{4}-\d{2
 
 Rules:
 - One trailer per review line, placed in the commit message trailer block (last paragraph of the message, after the subject and body).
-- Appended to the HEAD commit message with `git commit --amend --no-verify --no-edit` style message rewrite done in the adapter only, on a branch, never on master and never forced to a remote; in staged mode nothing is amended.
+- `publish_review(amend_trailer=True)` adds a small empty review marker commit on the current branch whose message is `review signature: sha=<sha12>` plus the trailer line. It never rewrites the reviewed commit (so the signed sha stays in history), never runs on `master` or a detached HEAD, refuses when staged changes exist and never pushes.
 - The trailer records the reviewed commit, not the commit that adds the trailer. If the trailer must live on a different commit (a review marker commit), that commit's message carries the trailer and its own body notes the target sha. The `sha=<sha12>` field always names the reviewed commit.
 - Multiple reviewers on the same commit produce multiple `Reviewed-by:` lines, one each.
 
@@ -150,7 +150,7 @@ Each output row carries: `rank` (1-based), `tier` (`UNREVIEWED` | `FAIL` | `OK`)
 
 ### 6.4 Plain-text output layout from `render_queue`
 
-Monospace fixed columns, one header line, one dashes-free rule line, one row per change, then a 3-line summary. Example:
+Monospace fixed columns, one header line, one column header line, one row per change, then a one-line summary. Example:
 
 ```
 Re-review queue (oldest signature first, unreviewed first)  as of 2026-12-26T01:25:00-08:00 PT
@@ -193,8 +193,8 @@ Module `review_sig` (Python), constant `LEDGER_PATH = "C:/AI/shared/review-ledge
 - `review_sig.render_queue(ordered: list[dict], now: str | None = None) -> str`
   Implements 6.4 on the output of `rereview_order`. `now` defaults to current local time; the header time is shown in Pacific with a literal ` PT` suffix. Long values are truncated with `..` to keep columns aligned.
 - `review_sig.publish_review(result: dict, *, repo_dir: str | None = None, dry_run: bool = True, post_comment: bool = False, amend_trailer: bool = False, jobs_md: str | None = None, ledger_path: str = LEDGER_PATH, run=None) -> dict`
-  Orchestrates one review publication. Steps: (a) build and validate the record, (b) build `trailer`, `comment`, `jobs_line`, (c) when `dry_run` is True (default) write nothing anywhere and return the payloads with `"applied": false` and a read-only `duplicate` flag; when `dry_run` is False append one deduped ledger line and apply only what the caller enabled: `amend_trailer` adds the trailer on the current branch commit (refused on `master` or detached HEAD, never pushed), `post_comment` posts the PR comment through `gh pr comment` unless an identical comment body already exists, `jobs_md` appends the single JOBS.md line if absent. Optional-writer failures are collected in `"errors"`; a failed comment pre-check (`gh api ... --paginate --slurp`) skips the post instead of risking a duplicate. Returns `{"record", "ledger": {"appended": bool}, "trailer", "comment", "jobs_line", "applied": bool, "duplicate": bool, "errors": [...]}`.
-- CLI `review_sig.py add ... --ledger PATH` and `review_sig.py queue --changes FILE --ledger PATH [--now ISO]`.
+  Orchestrates one review publication. Steps: (a) build and validate the record, (b) build `trailer`, `comment`, `jobs_line`, (c) when `dry_run` is True (default) write nothing anywhere and return the payloads with `"applied": false` and a read-only `duplicate` flag; when `dry_run` is False append one deduped ledger line and apply only what the caller enabled: `amend_trailer` adds a review marker commit carrying the trailer (never rewrites the reviewed commit; refused on `master`, detached HEAD or with staged changes; never pushes), `post_comment` posts the PR comment through `gh pr comment` unless an identical comment body already exists (pre-checked with `gh api ... --paginate --slurp`; a failed pre-check skips the post), `jobs_md` appends the single JOBS.md line if absent. Notes are published with `@`, `<` and `>` neutralized. Optional-writer failures are collected in `"errors"`, never raised. Returns `{"record", "ledger": {"appended": bool}, "trailer", "comment", "jobs_line", "applied": bool, "duplicate": bool, "errors": [...]}`.
+- CLI `review_sig.py add ... --ledger PATH` (`--ledger` required, the live ledger is never a default) and `review_sig.py queue --changes FILE --ledger PATH [--now ISO]`.
 
 ## 8. Wiring (piece 4 reference, staged)
 
@@ -211,7 +211,8 @@ Module `review_sig` (Python), constant `LEDGER_PATH = "C:/AI/shared/review-ledge
 5. `pr_comment_block()` contains reviewer, model, verdict, sha12, full sha, time with offset, source.
 6. `rereview_order()` places UNREVIEWED first (including stale-sha changes), then FAIL oldest `reviewed_at` first, then OK oldest `reviewed_at` first; ties break deterministically.
 7. `render_queue()` output matches the column layout and the summary counts equal the row counts.
-8. `publish_review(dry_run=True)` writes no files and makes no git or gh calls; returns the three payloads and `"applied": false`. `dry_run=False` covers the comment, trailer and JOBS.md writers with a fake runner, including duplicate suppression and the master refusal.
+8. `publish_review(dry_run=True)` writes no files and makes no git or gh calls (asserted with a fake runner that records zero calls); returns the three payloads and `"applied": false`. `dry_run=False` covers the comment, marker-commit trailer and JOBS.md writers with a fake runner, including duplicate suppression, the failed comment pre-check and the master refusal.
+9. Ledger append repairs a missing final newline; equal timestamps pick the last line; any FAIL at the current sha keeps the change in the FAIL tier; `append_trailer` rejects a line with a trailing newline; notes mentions in the PR comment are neutralized; the CLI `add` without `--ledger` exits.
 
 ## 10. Out of scope and safety
 
