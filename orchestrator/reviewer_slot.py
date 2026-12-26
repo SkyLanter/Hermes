@@ -116,10 +116,19 @@ def check_reviewers(items):
         raise ValueError("bad reviewers: must be a non-empty list")
     out, seen = [], set()
     for i, r in enumerate(items):
-        if (not isinstance(r, dict) or any(not isinstance(r.get(k), str) or not r[k].strip() for k in REVIEWER_KEYS)
-                or not ID_RE.match(r["name"].lower()) or not ID_RE.match(r["provider"])
-                or not model_fits(r["model"], r["provider"]) or r["name"].lower() in seen):
-            raise ValueError(f"bad reviewer entry {i}: {r!r}"[:120])
+        if not isinstance(r, dict):
+            raise ValueError(f"bad reviewer entry {i}: not an object")
+        for k in REVIEWER_KEYS:
+            if not isinstance(r.get(k), str) or not r[k].strip():
+                raise ValueError(f"reviewer {i} missing field '{k}'")
+        if not ID_RE.match(r["name"].lower()):
+            raise ValueError(f"reviewer {i} has a bad name {r['name']!r}")
+        if not ID_RE.match(r["provider"]):
+            raise ValueError(f"reviewer {i} has a bad provider {r['provider']!r}")
+        if not model_fits(r["model"], r["provider"]):
+            raise ValueError(f"reviewer {i} model {r['model']!r} cannot run on {r['provider']!r}")
+        if r["name"].lower() in seen:
+            raise ValueError(f"duplicate reviewer name {r['name']!r}")
         seen.add(r["name"].lower())
         out.append({k: r[k] for k in REVIEWER_KEYS})
     return out
@@ -319,6 +328,9 @@ def load(path):
         cfg = json.loads(path.read_text(encoding="utf-8-sig"))
     except UnicodeDecodeError:
         raise ValueError("bad settings")
+    if isinstance(cfg, dict):
+        # Older files and the short docs examples may omit these; fill them from DEFAULT.
+        cfg = {**{k: DEFAULT[k] for k in ("max_fix_rounds", "auto_review_scope", "when_limit_hit")}, **cfg}
     rounds = cfg.get("max_fix_rounds") if isinstance(cfg, dict) else None
     if isinstance(cfg, dict) and "reviewers" in cfg:
         if "require_all" in cfg and not isinstance(cfg["require_all"], bool):

@@ -329,6 +329,40 @@ class Shipped(Base):
         self.assertEqual(rc, 0)
         self.assertIs(reviewer_slot.load(p)["enabled"], False)
 
+    def test_short_configs_load_with_defaults(self):
+        import reviewer_slot
+        short = {"enabled": False, "reviewers": [dict(D1), dict(R1)]}
+        cfg = reviewer_slot.load(self.cfgfile(short))
+        self.assertEqual((cfg["max_fix_rounds"], cfg["auto_review_scope"], cfg["when_limit_hit"]),
+                         (3, "code-pr-tuning", "queue-until-reset"))
+        old = {"enabled": False, "model": "opus", "provider": "claude-cli", "cli": CLAUDE}
+        cfg = reviewer_slot.load(self.cfgfile(old, "old.json"))
+        self.assertEqual(cfg["max_fix_rounds"], 3)
+
+    def test_error_messages_name_the_field_and_duplicate(self):
+        import reviewer_slot
+        with self.assertRaises(ValueError) as cm:
+            reviewer_slot.load(self.cfgfile(dict(NEW, reviewers=[{k: v for k, v in R1.items() if k != "cli"}])))
+        self.assertIn("field 'cli'", str(cm.exception))
+        with self.assertRaises(ValueError) as cm:
+            reviewer_slot.load(self.cfgfile(dict(NEW, reviewers=[dict(R1), dict(R1)])))
+        self.assertIn("duplicate", str(cm.exception).lower())
+
+    def test_unsupported_runner_message_is_kept(self):
+        import review_runner
+        result = self.root / "result.md"
+        result.write_text("done", encoding="utf-8")
+        (self.root / "brief.md").write_text("brief", encoding="utf-8")
+        plan = {"goal": "g", "boss_words": "b", "done_means": "d", "results": [str(result)], "opened_prs": []}
+        bad = {"enabled": True, "reviewers": [{"name": "x", "provider": "weird", "model": "m", "cli": "c"}]}
+        pf, sf = self.root / "p.json", self.root / "s.json"
+        pf.write_text(json.dumps(plan), encoding="utf-8")
+        sf.write_text(json.dumps(bad), encoding="utf-8")
+        body = review_runner.run(pf, sf, self.root / "o.json",
+                                 runner=lambda *a, **k: SimpleNamespace(returncode=0, stdout=b"", stderr=b""))
+        self.assertEqual(body["status"], "error")
+        self.assertIn("reviewer cannot run", body["why"])
+
 
 class DiffBig(Base):
     def test_h_results_trimmed_but_pr_diff_always_kept(self):

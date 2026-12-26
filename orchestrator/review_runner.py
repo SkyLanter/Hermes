@@ -72,19 +72,25 @@ def _blocks(plan: dict):
     return head, "\n\n".join(results), "\n\n".join(diffs)
 
 
-def material(plan: dict) -> str:
-    """Everything the reviewer judges. Raises if any of it is missing or too large: never review a part."""
+def checked_blocks(plan: dict):
+    """Blocks after the missing/too-large guard: never review a part."""
     head, results, diffs = _blocks(plan)
     text = "\n\n".join(x for x in (head, results, diffs) if x)
     if not plan.get("results") or len(text) > MATERIAL_CAP:
         raise ValueError("review material missing or too large")
-    return text
+    return head, results, diffs
 
 
-def compact_material(plan: dict, cap=COMPACT_CAP) -> str:
+def material(plan: dict) -> str:
+    """Everything the reviewer judges. Raises if any of it is missing or too large: never review a part."""
+    head, results, diffs = checked_blocks(plan)
+    return "\n\n".join(x for x in (head, results, diffs) if x)
+
+
+def compact_material(plan: dict, cap=COMPACT_CAP, blocks=None) -> str:
     """Prompt body at most cap bytes: head, results, then the PR diff. Results are trimmed first and
     the PR diff is always kept (cut with a marker) so reviewers always see the diff under review."""
-    head, results, diffs = _blocks(plan)
+    head, results, diffs = blocks if blocks is not None else _blocks(plan)
     head_c = _cut(head, max(0, min(cap // 4, cap - 64)), "\n[goal cut at 12KB]\n")
     used = len(head_c.encode("utf-8"))
     diff_c = _cut(diffs, cap - used - (2 if diffs else 0)) if diffs else ""
@@ -108,9 +114,10 @@ def run(plan_file, settings_file, out_file, runner=subprocess.run):
             why = reviewer_slot.unsupported(rv)
             if why:
                 raise ValueError("reviewer cannot run: " + why)
+        blocks = checked_blocks(plan)
         prompt = out_file.with_suffix(".prompt.md")
         cap = COMPACT_CAP - len(PROMPT_HEAD.encode("utf-8"))
-        prompt.write_text(PROMPT_HEAD + compact_material(plan, cap), encoding="utf-8", newline="\n")
+        prompt.write_text(PROMPT_HEAD + compact_material(plan, cap, blocks), encoding="utf-8", newline="\n")
         texts, votes, limit_at = [], [], None
         for rv in reviewers:
             argv, stdin = command(rv, prompt)
@@ -135,7 +142,7 @@ def run(plan_file, settings_file, out_file, runner=subprocess.run):
             if body["status"] == "ok":
                 body["text"] = "\n\n".join(texts) + "\n" + ("REVIEW: PASS" if approved else "REVIEW: FIX")
     except Exception as e:
-        body = {"status": "error", "why": type(e).__name__, "verdicts": verdicts}
+        body = {"status": "error", "why": f"{type(e).__name__}: {e}", "verdicts": verdicts}
     tmp = out_file.with_name(out_file.name + ".tmp")
     tmp.write_text(json.dumps(body), encoding="utf-8")
     os.replace(tmp, out_file)

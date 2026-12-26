@@ -8,6 +8,7 @@ import reviewer_slot
 MAX_FIX_ROUNDS = 3
 MAX_ERRORS = 2
 RUN_TIMEOUT_S = 30 * 60
+RUN_TIMEOUT_PER_REVIEWER_S = 1500
 PASSED = ("pass", "skipped-off", "skipped-scope")
 TUNING_RE = re.compile(r"(?i)\b(tuning|tune|config|rules?|playbook)\b")
 
@@ -109,7 +110,12 @@ def gate(root: Path, plan: dict, start, log, make_fix, now=None) -> str:
     try:
         v = json.loads(verdict_path(root, plan).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        if now - r.get("started_at", now) > RUN_TIMEOUT_S:
+        try:
+            count = len(reviewer_slot.reviewers_of(r.get("settings") or {}))
+        except (KeyError, ValueError, TypeError):
+            count = 1
+        wait_s = max(RUN_TIMEOUT_S, RUN_TIMEOUT_PER_REVIEWER_S * count + 300)
+        if now - r.get("started_at", now) > wait_s:
             return _error(plan, r)
         return "running"
     if v.get("status") == "limit":
