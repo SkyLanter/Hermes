@@ -16,14 +16,18 @@ fn t0() -> i64 {
 }
 
 fn temp_root(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("wake-status-cache-{}-{}", tag, std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("wake-status-cache-{}-{}", tag, std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
 }
 
 fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("full")
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("full")
 }
 
 fn mock_snap(marker: &str, now: i64) -> Json {
@@ -98,7 +102,11 @@ fn cache_hit_under_30_minutes_skips_live_collect() {
         hit_calls.set(hit_calls.get() + 1);
         mock_snap("live-2", n)
     });
-    assert_eq!(hit_calls.get(), 0, "cache hit under 30 min must not collect live");
+    assert_eq!(
+        hit_calls.get(),
+        0,
+        "cache hit under 30 min must not collect live"
+    );
     assert_eq!(info2.source, "cache");
     assert!(info2.hit);
     assert!(info2.fresh);
@@ -181,10 +189,15 @@ fn live_refresh_at_and_after_30_minutes() {
 
     // 31 minutes after the last refresh: stale again, v3 collected live.
     let fourth = Cell::new(0);
-    let (snap4, info4) = load_or_collect(Some(&cache), now + 1800 + 31 * 60, DEFAULT_MAX_AGE_SECS, |n| {
-        fourth.set(fourth.get() + 1);
-        mock_snap("v4", n)
-    });
+    let (snap4, info4) = load_or_collect(
+        Some(&cache),
+        now + 1800 + 31 * 60,
+        DEFAULT_MAX_AGE_SECS,
+        |n| {
+            fourth.set(fourth.get() + 1);
+            mock_snap("v4", n)
+        },
+    );
     assert_eq!(fourth.get(), 1);
     assert_eq!(info4.source, "live");
     assert_eq!(info4.reason, "refreshed_stale_age_secs=1860");
@@ -229,7 +242,7 @@ fn stale_cache_is_never_served_as_fresh() {
     assert!(b(&snap, "cache.fresh"));
     assert_eq!(s(&snap, "status_as_of_pt"), "2026-12-25 20:05:00 PT");
     // The stale payload never appears anywhere in the served snapshot.
-    assert!(!format!("{}", snap.to_compact()).contains("old-data"));
+    assert!(!snap.to_compact().to_string().contains("old-data"));
 
     // Annotating a stale info object must keep fresh=false, never upgrade it.
     let stale_info = CacheInfo {
@@ -268,7 +281,15 @@ fn missing_corrupt_and_bad_schema_cache_trigger_live_refresh() {
     assert_eq!(info1.reason, "refreshed_cache_missing");
     assert_eq!(s(&snap1, "marker"), "from-missing");
     assert!(cache.exists());
-    assert_eq!(s(&parse_doc(&fs::read_to_string(&cache).unwrap()).unwrap().snapshot, "marker"), "from-missing");
+    assert_eq!(
+        s(
+            &parse_doc(&fs::read_to_string(&cache).unwrap())
+                .unwrap()
+                .snapshot,
+            "marker"
+        ),
+        "from-missing"
+    );
 
     // Corrupt JSON -> live collect, cache overwritten.
     fs::write(&cache, b"{ not json").unwrap();
@@ -279,11 +300,19 @@ fn missing_corrupt_and_bad_schema_cache_trigger_live_refresh() {
     });
     assert_eq!(c2.get(), 1);
     assert_eq!(info2.source, "live");
-    assert!(info2.reason.starts_with("refreshed_cache_corrupt"), "{}", info2.reason);
+    assert!(
+        info2.reason.starts_with("refreshed_cache_corrupt"),
+        "{}",
+        info2.reason
+    );
     assert_eq!(s(&snap2, "marker"), "from-corrupt");
 
     // Wrong schema -> live collect.
-    fs::write(&cache, b"{\"schema\":\"other/1\",\"cached_at_unix\":1,\"cached_at_pt\":\"x\",\"snapshot\":{}}").unwrap();
+    fs::write(
+        &cache,
+        b"{\"schema\":\"other/1\",\"cached_at_unix\":1,\"cached_at_pt\":\"x\",\"snapshot\":{}}",
+    )
+    .unwrap();
     let c3 = Cell::new(0);
     let (snap3, info3) = load_or_collect(Some(&cache), now + 20, DEFAULT_MAX_AGE_SECS, |n| {
         c3.set(c3.get() + 1);
@@ -291,7 +320,11 @@ fn missing_corrupt_and_bad_schema_cache_trigger_live_refresh() {
     });
     assert_eq!(c3.get(), 1);
     assert_eq!(info3.source, "live");
-    assert!(info3.reason.contains("cache_schema_mismatch"), "{}", info3.reason);
+    assert!(
+        info3.reason.contains("cache_schema_mismatch"),
+        "{}",
+        info3.reason
+    );
     assert_eq!(s(&snap3, "marker"), "from-schema");
 
     // PT timestamp that does not match the stored unix time -> live collect.
@@ -361,7 +394,13 @@ fn future_timestamp_is_treated_as_stale() {
     let tmp = temp_root("future");
     let cache = tmp.join("cache.json");
     let now = t0();
-    write_cache(&cache, &mock_snap("future-data", now + 600), now + 600, 1800).unwrap();
+    write_cache(
+        &cache,
+        &mock_snap("future-data", now + 600),
+        now + 600,
+        1800,
+    )
+    .unwrap();
 
     let (fresh, age, reason) = evaluate(now + 600, now, 1800);
     assert!(!fresh);
@@ -394,7 +433,10 @@ fn cache_document_carries_the_pt_timestamp() {
     let wdoc = parse_doc(&fs::read_to_string(&winter_path).unwrap()).unwrap();
     assert_eq!(wdoc.cached_at_pt, "2026-12-26 02:00:00 PT");
     assert_eq!(wdoc.max_age_secs, 1800);
-    assert_eq!(s(&wdoc.snapshot, "collected_at_pt"), "2026-12-26 02:00:00 PT");
+    assert_eq!(
+        s(&wdoc.snapshot, "collected_at_pt"),
+        "2026-12-26 02:00:00 PT"
+    );
 
     let summer_path = tmp.join("summer.json");
     write_cache(&summer_path, &mock_snap("s", summer), summer, 1800).unwrap();
@@ -429,8 +471,15 @@ fn cli_status_cache_hits_under_30_min_and_refreshes_after() {
 
     // Run 1: no cache yet -> live collect, writes the cache with PT timestamp.
     let (ok, stdout, stderr) = run_cli(&[
-        "--config", &cfg_s, "--now", &t.to_string(), "--status-cache", &cache_s,
-        "--out", &out1.to_string_lossy(), "--summary",
+        "--config",
+        &cfg_s,
+        "--now",
+        &t.to_string(),
+        "--status-cache",
+        &cache_s,
+        "--out",
+        &out1.to_string_lossy(),
+        "--summary",
     ]);
     assert!(ok, "run1 stderr: {}", stderr);
     assert!(stdout.contains("CACHE source=live hit=false fresh=true age_secs=0 max_age_secs=1800 cached_at=\"2026-12-25 20:05:00 PT\" reason=refreshed_cache_missing"), "run1 stdout:\n{}", stdout);
@@ -446,35 +495,68 @@ fn cli_status_cache_hits_under_30_min_and_refreshes_after() {
     // Run 2: 10 minutes later -> cache hit, snapshot is the cached one, no live collect.
     let t2 = t + 600;
     let (ok, stdout, stderr) = run_cli(&[
-        "--config", &cfg_s, "--now", &t2.to_string(), "--status-cache", &cache_s,
-        "--out", &out2.to_string_lossy(), "--summary",
+        "--config",
+        &cfg_s,
+        "--now",
+        &t2.to_string(),
+        "--status-cache",
+        &cache_s,
+        "--out",
+        &out2.to_string_lossy(),
+        "--summary",
     ]);
     assert!(ok, "run2 stderr: {}", stderr);
     assert!(stdout.contains("CACHE source=cache hit=true fresh=true age_secs=600 max_age_secs=1800 cached_at=\"2026-12-25 20:05:00 PT\" reason=hit_under_max_age"), "run2 stdout:\n{}", stdout);
-    assert!(stdout.contains("PRS 2 "), "cached snapshot keeps snapshot data:\n{}", stdout);
+    assert!(
+        stdout.contains("PRS 2 "),
+        "cached snapshot keeps snapshot data:\n{}",
+        stdout
+    );
     let snap2 = Json::parse(&fs::read_to_string(&out2).unwrap()).unwrap();
     assert_eq!(s(&snap2, "cache.source"), "cache");
     assert!(b(&snap2, "cache.hit"));
     assert!(b(&snap2, "cache.fresh"));
     assert_eq!(i(&snap2, "cache.age_secs"), 600);
-    assert_eq!(i(&snap2, "collected_at_unix"), t, "cached snapshot keeps its own PT timestamp");
+    assert_eq!(
+        i(&snap2, "collected_at_unix"),
+        t,
+        "cached snapshot keeps its own PT timestamp"
+    );
     assert_eq!(s(&snap2, "collected_at_pt"), "2026-12-25 20:05:00 PT");
     assert_eq!(s(&snap2, "status_as_of_pt"), "2026-12-25 20:05:00 PT");
 
     // Comparing a cache hit against the earlier live snapshot stays UNCHANGED:
     // cache annotation fields do not move the stable hash.
     let (ok, stdout, stderr) = run_cli(&[
-        "--config", &cfg_s, "--now", &t2.to_string(), "--status-cache", &cache_s,
-        "--compare", &out1.to_string_lossy(), "--quiet",
+        "--config",
+        &cfg_s,
+        "--now",
+        &t2.to_string(),
+        "--status-cache",
+        &cache_s,
+        "--compare",
+        &out1.to_string_lossy(),
+        "--quiet",
     ]);
     assert!(ok, "compare stderr: {}", stderr);
-    assert!(stdout.starts_with("UNCHANGED"), "compare stdout: {}", stdout);
+    assert!(
+        stdout.starts_with("UNCHANGED"),
+        "compare stdout: {}",
+        stdout
+    );
 
     // Run 3: 31 minutes after the first collect -> stale, live refresh, cache rewritten.
     let t3 = t + 31 * 60;
     let (ok, stdout, stderr) = run_cli(&[
-        "--config", &cfg_s, "--now", &t3.to_string(), "--status-cache", &cache_s,
-        "--out", &out3.to_string_lossy(), "--summary",
+        "--config",
+        &cfg_s,
+        "--now",
+        &t3.to_string(),
+        "--status-cache",
+        &cache_s,
+        "--out",
+        &out3.to_string_lossy(),
+        "--summary",
     ]);
     assert!(ok, "run3 stderr: {}", stderr);
     assert!(stdout.contains("CACHE source=live hit=false fresh=true age_secs=0 max_age_secs=1800 cached_at=\"2026-12-25 20:36:00 PT\" reason=refreshed_stale_age_secs=1860"), "run3 stdout:\n{}", stdout);
@@ -491,11 +573,22 @@ fn cli_status_cache_hits_under_30_min_and_refreshes_after() {
     // Custom max age: with --cache-max-age 60, run 4 one minute later refreshes.
     let t4 = t3 + 61;
     let (ok, stdout, stderr) = run_cli(&[
-        "--config", &cfg_s, "--now", &t4.to_string(), "--status-cache", &cache_s,
-        "--cache-max-age", "60", "--summary",
+        "--config",
+        &cfg_s,
+        "--now",
+        &t4.to_string(),
+        "--status-cache",
+        &cache_s,
+        "--cache-max-age",
+        "60",
+        "--summary",
     ]);
     assert!(ok, "run4 stderr: {}", stderr);
-    assert!(stdout.contains("CACHE source=live hit=false fresh=true age_secs=0 max_age_secs=60"), "run4 stdout:\n{}", stdout);
+    assert!(
+        stdout.contains("CACHE source=live hit=false fresh=true age_secs=0 max_age_secs=60"),
+        "run4 stdout:\n{}",
+        stdout
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }

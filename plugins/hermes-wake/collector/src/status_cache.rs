@@ -126,7 +126,10 @@ pub fn parse_doc(text: &str) -> Result<CacheDoc, String> {
         .filter(|s| s.as_obj().is_some())
         .cloned()
         .ok_or_else(|| "cache_corrupt: missing snapshot".to_string())?;
-    let snap_schema = snapshot.get("schema").and_then(|x| x.as_str()).unwrap_or("");
+    let snap_schema = snapshot
+        .get("schema")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
     if snap_schema != crate::collect::SCHEMA {
         return Err(format!("cache_snapshot_schema_mismatch: {}", snap_schema));
     }
@@ -199,7 +202,12 @@ pub fn write_atomic(path: &str, data: &str) -> Result<(), String> {
 }
 
 /// Write the snapshot to the shared cache file with its PT timestamp.
-pub fn write_cache(path: &Path, snapshot: &Json, now: i64, max_age_secs: i64) -> Result<(), String> {
+pub fn write_cache(
+    path: &Path,
+    snapshot: &Json,
+    now: i64,
+    max_age_secs: i64,
+) -> Result<(), String> {
     let doc = wrap_doc(snapshot, now, max_age_secs);
     let text = format!("{}\n", doc.to_pretty());
     write_atomic(&path.to_string_lossy(), &text)

@@ -130,7 +130,7 @@ fn main() {
         None => Config::defaults(),
     };
     let now = now_override.unwrap_or_else(collect::now_unix);
-    let cache_path = status_cache_path.as_ref().map(|s| std::path::PathBuf::from(s));
+    let cache_path = status_cache_path.as_ref().map(std::path::PathBuf::from);
     let (snap, _cache_info) = status_cache::load_or_collect(
         cache_path.as_deref(),
         now,
