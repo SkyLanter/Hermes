@@ -169,12 +169,13 @@ class LazySkillsTests(unittest.TestCase):
         self.apply()
         rc, out, err = run("catalog", "--root", self.root, "--router", self.root / "skill-router")
         self.assertEqual(rc, 0, out + err)
-        self.assertEqual(json.loads(out)["skills"], 5)
+        self.assertEqual(json.loads(out)["skills"], 4)
         cat = self.root / "skill-router" / "references" / "catalog-index.md"
         text = cat.read_text(encoding="utf-8")
         self.assertIn(long_desc, text)
-        self.assertIn("# 5 skills. Load one by its bare name: skill_view(name).", text)
+        self.assertIn("# 4 skills. Load one by its bare name: skill_view(name).", text)
         self.assertNotIn("- skill-router:", text)
+        self.assertNotIn("- skill-index-hygiene:", text)
         rc, out, _ = run("check", "--root", self.root, "--catalog", cat)
         self.assertEqual(rc, 0, out)
         cat.write_text(text.replace("long description", "stale description"), encoding="utf-8")
@@ -385,6 +386,41 @@ class LazySkillsTests(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertEqual(json.loads(out)["restored"], 4)
         self.assertEqual(sha(other_root / "extra/one/SKILL.md"), before)
+
+
+    def test_23_manifest_entry_without_path_is_a_usage_error(self):
+        # Review P2: a manifest entry with no "path" crashed apply and rollback with KeyError (exit 1)
+        # instead of the documented exit 2 refusal.
+        self.apply()
+        man = json.loads(self.manifest.read_text("utf-8"))
+        good_entries = list(man["entries"])
+        bad_cases = [{"action": "added_hermes_line"}, {"path": ""}, {"path": None},
+                     {"path": 7}, ["not-a-dict"]]
+        for bad_entry in bad_cases:
+            man["entries"] = good_entries + [bad_entry]
+            self.manifest.write_text(json.dumps(man), encoding="utf-8")
+            before = self.tree_hashes()
+            rc, out, _ = run("apply", "--root", self.root, "--manifest", self.manifest)
+            self.assertEqual(rc, 2, f"{bad_entry!r} -> {out}")
+            self.assertIn("no path", json.loads(out)["error"])
+            rc, out, _ = run("rollback", "--manifest", self.manifest)
+            self.assertEqual(rc, 2, f"{bad_entry!r} -> {out}")
+            self.assertIn("no path", json.loads(out)["error"])
+            self.assertEqual(self.tree_hashes(), before)
+        man["entries"] = good_entries
+        man["roots"] = "not-a-list"
+        self.manifest.write_text(json.dumps(man), encoding="utf-8")
+        rc, out, _ = run("rollback", "--manifest", self.manifest)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("roots is not a list", json.loads(out)["error"])
+
+    def test_24_check_refuses_non_list_entries(self):
+        self.manifest.write_text(json.dumps({"schema": "lazy-skills-manifest/2", "roots": [str(self.root)],
+                                             "entries": {"x": 1}}), encoding="utf-8")
+        rc, out, _ = run("apply", "--root", self.root, "--manifest", self.manifest)
+        self.assertEqual(rc, 2, out)
+        rc, out, _ = run("rollback", "--manifest", self.manifest)
+        self.assertEqual(rc, 2, out)
 
 
 @unittest.skipUnless(LIVE.exists(), "live skills tree not present on this host")

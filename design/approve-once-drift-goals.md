@@ -138,6 +138,21 @@ job result.md. Covered checks:
   stdout stays empty;
 - skill and design files exist with the required rules; no placeholder or secret-like text in the new files.
 
+## Review fixes
+
+- Metric command split: on Windows a backslash is a path separator, so the split keeps backslashes
+  (sentinel swap before shlex, restore after) instead of POSIX shlex eating them.
+- Queue row: goal text, metric and folder are flattened to one line (newlines, tabs and control
+  characters become spaces), so a goal title cannot inject a second row.
+- One run at a time: `run` takes an exclusive lock file `<registry>.lock` next to the registry,
+  waits up to 30 s, takes over a lock older than 10 minutes (crashed run) and removes the lock
+  in a `finally`. A second run that cannot get the lock logs and returns 1.
+- The tzdata-free Pacific fallback (`PacificFallback`) compares DST boundaries in UTC (10:00 UTC
+  second Sunday of March, 09:00 UTC first Sunday of November) and implements `fromutc`, so the
+  switch hour is no longer compared in naive local time.
+- `fix_ref` is deliberately kept after the goal comes back in range (no second fix row for the
+  same drift); the skill and tests state this.
+
 ## Not changed
 
 No live file, cron job, vault note, queue row, config or skill was modified. No machine was restarted. No

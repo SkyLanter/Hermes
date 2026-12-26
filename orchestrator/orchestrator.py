@@ -35,6 +35,8 @@ SUMMARY_FAIL_RE = re.compile(
 NON_SUMMARY_HEADING_RE = re.compile(
     r"(?i)^#+\s+(loop|loops|loop table|verification|verify|numbers ledger|number ledger|open items|open problems)\b"
 )
+# "PASSED 38 FAILED 0", "FAILURES 0", "0 failed": a zero count is not a failed check.
+ZERO_FAIL_RE = re.compile(r"(?i)\b(?:failed|failure|failures|fails?)\s*[:=]?\s*0\b|\b0\s+(?:failed|failure|failures|fails?)\b")
 # Placement wording (v4.1). Only EXPLICIT pins count: a machine name on its own is just a mention.
 # W2 / W1 / WALL name worker machines (NUC 2, NUC 3, NUC 4, nuc-2, nuc2, worker-3 ...).
 # pre-proactive v1 recognized only 2 and 3; now any worker number except 1 (registry decides who is eligible).
@@ -628,7 +630,8 @@ def check_result_content(folder: Path, device: str = ""):
         if not in_non_summary:
             if handover_mode.CONTRACT_LINE_RE.match(line):
                 continue  # contract lines are judged by the contract gate below
-            if SUMMARY_FAIL_RE.search(line) or re.search(r"\bFAILED\b", line):
+            scan_line = ZERO_FAIL_RE.sub("", line)
+            if SUMMARY_FAIL_RE.search(scan_line) or re.search(r"\bFAILED\b", scan_line):
                 return False, f"result.md reports a failed check: {line[:140]}"
 
     bf = folder / "brief.md"
@@ -639,7 +642,8 @@ def check_result_content(folder: Path, device: str = ""):
         brief_requires_verdict = "Verdict: PASS" in btxt
     if brief_requires_verdict and not has_pass:
         return False, "result.md is missing required 'Verdict: PASS' line"
-    contract_ok, contract_why = handover_mode.enforce_contract(text, btxt)
+    contract_ok, contract_why = handover_mode.enforce_contract(
+        text, btxt, runner=lambda cmd: handover_mode.run_check_command(cmd, folder))
     if not contract_ok:
         return False, contract_why
 

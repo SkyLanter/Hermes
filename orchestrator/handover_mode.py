@@ -9,14 +9,19 @@ result.md and the check really moved from fail before work to pass after.
 Standard library only. Imported by orchestrator.py beside this file, and by the repo
 tests. Nothing here touches a live machine, a network or a config file.
 """
+import os
 import re
 import shlex
+import subprocess
 
 # One fixed acknowledgement line owned by the hand-over (report w1-nuc2-omh-13, F3 / Patch 5).
 ONE_ACK = "Slaves will be on it."
 
 # Marker that tells workers and the result gate that a brief carries the contract.
 CONTRACT_MARKER = "DONE WHEN CONTRACT:"
+# A brief really carries the contract only when the block starts a line with its own instruction.
+# A prose mention of the marker inside a piece, a design note or a quoted earlier result is not a contract.
+CONTRACT_BLOCK_RE = re.compile(r"(?m)^\s*DONE WHEN CONTRACT:\s*put these five labelled lines")
 
 CONTRACT_LABELS = ("Goal", "Constraints", "Done when", "Evidence", "Known facts")
 GATE_LABELS = CONTRACT_LABELS + ("Check run",)
@@ -37,6 +42,22 @@ CHECK_RESULT_OK_RE = re.compile(
 
 # Commands that only print something and cannot fail for the right reason.
 PRINT_ONLY = {"echo", "printf", "cat", "true", "false", ":", "yes", "pwd", "ls", "dir"}
+# Programs a Done-when check must never be: they delete or move data, change the machine,
+# install software or reach the network. A check is read-only proof, nothing else.
+DENY_PROGRAMS = {
+    "rm", "rmdir", "del", "erase", "unlink", "mv", "move", "ren", "rename", "chmod", "chown", "chgrp",
+    "dd", "mkfs", "format", "shutdown", "reboot", "restart", "halt", "poweroff", "taskkill", "kill",
+    "pkill", "killall", "curl", "wget", "invoke-webrequest", "iwr", "irm", "remove-item", "ri",
+    "copy", "cp", "xcopy", "robocopy", "scp", "rsync", "ssh", "pip", "pip3", "npm", "npx", "yarn",
+    "pnpm", "apt", "apt-get", "choco", "winget", "msiexec", "reg", "setx", "crontab", "schtasks", "at",
+}
+# git subcommands that write: a Done-when check may read git state, never change it.
+GIT_DENY = {
+    "push", "reset", "clean", "rebase", "commit", "checkout", "switch", "restore", "merge", "tag",
+    "cherry-pick", "am", "apply", "stash", "gc", "prune", "filter-branch", "update-ref", "branch", "rm", "mv",
+}
+# The example command inside the brief's own Done when template line. It is not a real check.
+TEMPLATE_EXAMPLE_CMD = "pytest tests/test_name.py::test_it"
 # Shell chains, redirection, pipes and command substitution.
 SHELL_META = ("&&", "||", ";", "|", ">", "<", "`", "$(", "\n", "\r")
 # Interpreters that take inline code flags.
@@ -88,11 +109,23 @@ def extract_command(done_when_value: str):
     return m.group(1).strip() if m else None
 
 
+def split_command(cmd):
+    """Split one command line into argv. POSIX quoting rules everywhere, but on Windows a
+    backslash is a path separator, not an escape: backslashes are kept as they are."""
+    text = str(cmd or "")
+    if os.name == "nt" and "\\" in text:
+        sentinel = "\x00"
+        return [p.replace(sentinel, "\\") for p in shlex.split(text.replace("\\", sentinel))]
+    return shlex.split(text)
+
+
 def check_command(cmd):
     """Judge a Done-when command the way OMH refuses checks that cannot fail.
 
     Returns (ok, reason). Refuses empty commands, print-only programs, shell chains,
-    redirects, inline scripts, bare git print commands and test with no file operand.
+    redirects, inline scripts, bare git print commands, test with no file operand,
+    destructive or network programs, writing git subcommands and anything that is not
+    one plain read-only command.
     """
     if not cmd or not str(cmd).strip():
         return False, "Done when has no command in code marks"
@@ -101,15 +134,19 @@ def check_command(cmd):
         if meta in cmd:
             return False, "Done when command is not one plain command (shell chain, pipe or redirect)"
     try:
-        args = shlex.split(cmd)
+        args = split_command(cmd)
     except ValueError:
         return False, "Done when command has unbalanced quotes"
     if not args:
         return False, "Done when has no command in code marks"
     prog = args[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if prog.endswith(".exe"):
+        prog = prog[:-4]
     rest = args[1:]
     if prog in PRINT_ONLY:
         return False, f"Done when command only prints ({prog})"
+    if prog in DENY_PROGRAMS:
+        return False, f"Done when command can change or delete data or reach the network ({prog})"
     flags = INLINE_CODE_FLAGS.get(prog, ())
     for a in rest:
         low = a.lower()
@@ -119,6 +156,8 @@ def check_command(cmd):
         sub = rest[0].lower() if rest else ""
         if not sub:
             return False, "Done when command is a bare git call"
+        if sub in GIT_DENY:
+            return False, f"Done when command writes with git (git {sub})"
         if sub in GIT_PRINT and "--exit-code" not in rest and "--verify" not in rest:
             return False, f"Done when command only prints git output (git {sub})"
     if prog == "test" or prog == "[":
@@ -127,13 +166,66 @@ def check_command(cmd):
     return True, "ok"
 
 
-def enforce_contract(result_text: str, brief_text: str):
+def _norm(s):
+    return " ".join(str(s or "").split())
+
+
+def brief_commands(brief_text: str) -> list:
+    """Every real Done when command named in the brief's own contract (the template example is skipped)."""
+    cmds = []
+    for m in LABEL_LINE_RE.finditer(strip_quoted_results(brief_text or "")):
+        if m.group(1).lower() != "done when":
+            continue
+        c = extract_command(m.group(2))
+        if c and _norm(c) != TEMPLATE_EXAMPLE_CMD:
+            cmds.append(_norm(c))
+    return cmds
+
+
+def has_contract(brief_text: str) -> bool:
+    """True only when the brief itself carries the DONE WHEN CONTRACT block (not a quoted mention)."""
+    return bool(CONTRACT_BLOCK_RE.search(strip_quoted_results(brief_text or "")))
+
+
+def strip_quoted_results(text):
+    """Drop earlier results quoted inside a brief (they are information, never the brief's own contract)."""
+    out, inside = [], False
+    for line in (text or "").splitlines(keepends=True):
+        s = line.lstrip()
+        if s.startswith("--- BEGIN earlier result"):
+            inside = True
+            continue
+        if inside and s.startswith("--- END earlier result"):
+            inside = False
+            continue
+        if not inside:
+            out.append(line)
+    return "".join(out)
+
+
+def run_check_command(cmd, folder, timeout_s=180):
+    """Re-run a Done-when command in the job folder. Returns (exit_code or None, detail)."""
+    try:
+        argv = split_command(cmd)
+        proc = subprocess.run(argv, cwd=str(folder), capture_output=True, text=True,
+                              timeout=timeout_s, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return None, f"Done when command did not finish in {timeout_s}s"
+    except (OSError, ValueError) as exc:
+        return None, f"Done when command could not run: {type(exc).__name__}"
+    return proc.returncode, ""
+
+
+def enforce_contract(result_text: str, brief_text: str, runner=None):
     """Gate result.md on the done-when contract when the brief carries the marker.
 
     Briefs without DONE WHEN CONTRACT: keep the old behavior (returns True, 'no contract in brief').
+    The gate checks the labels, that Check run is the same command as Done when (and the brief's
+    own command when the brief names a real one), that the command is a plain read-only check,
+    and, when runner is given, that the command really passes when run again in the job folder.
     Returns (ok, reason).
     """
-    if CONTRACT_MARKER not in (brief_text or ""):
+    if not has_contract(brief_text):
         return True, "no contract in brief"
     vals = {}
     for label in GATE_LABELS:
@@ -145,9 +237,19 @@ def enforce_contract(result_text: str, brief_text: str):
     ok, why = check_command(cmd)
     if not ok:
         return False, why
+    check_run = vals["Check run"].strip().strip("`").strip()
+    if _norm(check_run) != _norm(cmd):
+        return False, "result.md Check run is not the same command as Done when"
+    brief_cmds = brief_commands(brief_text)
+    if brief_cmds and _norm(cmd) not in brief_cmds:
+        return False, "result.md Done when command is not the command in the brief's contract"
     check_result = label_value(result_text, "Check result")
     if not check_result or not CHECK_RESULT_OK_RE.match(check_result):
         return False, "result.md is missing 'Check result: FAIL before, PASS after' (or 'PASS before, kept PASS after')"
+    if runner is not None:
+        rc, detail = runner(cmd)
+        if rc != 0:
+            return False, detail or f"Done when command did not pass when run again (exit {rc})"
     return True, "ok"
 
 
@@ -171,8 +273,9 @@ def _cli(argv):
     import json as _json
     ap = argparse.ArgumentParser(prog="handover_mode", description="Handover mode helper: contract gate, command check, review line.")
     sub = ap.add_subparsers(dest="action", required=True)
-    c = sub.add_parser("contract", help="gate a job folder's result.md against its brief.md")
+    c = sub.add_parser("contract", help="gate a job folder's result.md against its brief.md and re-run the check command")
     c.add_argument("folder")
+    c.add_argument("--no-run", action="store_true", help="text checks only; do not re-run the Done when command")
     k = sub.add_parser("command", help="judge one Done-when command")
     k.add_argument("cmd")
     r = sub.add_parser("review", help="print the one-line review signature")
@@ -188,7 +291,8 @@ def _cli(argv):
         bf, rf = d / "brief.md", d / "result.md"
         btxt = bf.read_text(encoding="utf-8", errors="replace") if bf.exists() else ""
         rtxt = rf.read_text(encoding="utf-8", errors="replace") if rf.exists() else ""
-        ok, why = enforce_contract(rtxt, btxt)
+        runner = None if a.no_run else (lambda cmd: run_check_command(cmd, d))
+        ok, why = enforce_contract(rtxt, btxt, runner=runner)
         print(_json.dumps({"ok": ok, "reason": why}))
         return 0 if ok else 1
     if a.action == "command":

@@ -87,6 +87,11 @@ token (26,661 / 4 = 6,665; the full pre-patch index was 26,857 / 4 = 6,714 token
    bytes from just before the last apply instead of a stale first-apply backup. Test 18.
 7. Tests 19 to 22 cover BOM preservation, usage errors and rollback --dry-run, multiple roots in one
    manifest, and a corrupt manifest refused with exit 2.
+8. Review fixes (P2/P3): a manifest entry with no usable `path` (missing key, empty, not a string,
+   not an object) or a non-list `roots` or `entries` is refused with exit 2 on apply and rollback
+   instead of a KeyError crash (tests 23 and 24). `under_roots` compares real paths
+   (`os.path.realpath`), so a symlink cannot point outside a root. `catalog` skips both visible
+   skills (`skill-router` and `skill-index-hygiene`), and the catalog test expects 4 rows.
 
 ## 5. Risks and rollback
 

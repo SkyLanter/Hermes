@@ -28,44 +28,61 @@ import re
 import shlex
 import subprocess
 import sys
-from datetime import datetime
+import time
+from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 
 BOUND_KEYS = ("metric", "target", "most", "keep", "folder", "budget")
 NUMBER_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
 DEFAULT_HOME = r"C:\hermes\home"
 DEFAULT_VAULT = r"C:\Users\skyla\Documents\HermesVault"
+
+
+class PacificFallback(tzinfo):
+    """US Pacific without tzdata: UTC-8 standard, UTC-7 from 2nd Sunday of March 10:00 UTC
+    (02:00 PST) to 1st Sunday of November 09:00 UTC (02:00 PDT). Boundaries are compared in
+    UTC, never in naive local time."""
+
+    @staticmethod
+    def _dst_utc(utc_naive):
+        def nth_sunday(month, n):
+            first = datetime(utc_naive.year, month, 1)
+            off = (6 - first.weekday()) % 7
+            return first.replace(day=1 + off + 7 * (n - 1))
+        start = nth_sunday(3, 2).replace(hour=10)
+        end = nth_sunday(11, 1).replace(hour=9)
+        return start <= utc_naive < end
+
+    def fromutc(self, dt):
+        utc_naive = dt.replace(tzinfo=None)
+        off = -7 if self._dst_utc(utc_naive) else -8
+        return (utc_naive + timedelta(hours=off)).replace(tzinfo=self)
+
+    def utcoffset(self, dt):
+        if dt is None:
+            return None
+        wall = dt.replace(tzinfo=None)
+        for off in (-7, -8):
+            if (-7 if self._dst_utc(wall - timedelta(hours=off)) else -8) == off:
+                return timedelta(hours=off)
+        return timedelta(hours=-8)
+
+    def dst(self, dt):
+        if dt is None:
+            return None
+        return timedelta(hours=1) if self.utcoffset(dt) == timedelta(hours=-7) else timedelta(0)
+
+    def tzname(self, dt):
+        if dt is not None and self.utcoffset(dt) == timedelta(hours=-7):
+            return "PDT"
+        return "PST"
+
+
 try:
     from zoneinfo import ZoneInfo
     PT = ZoneInfo("America/Los_Angeles")
 except Exception:  # Windows without the tzdata package: US Pacific DST rules
-    from datetime import timedelta, tzinfo
-
-    class _Pacific(tzinfo):
-        """US Pacific: UTC-8 standard, UTC-7 from 2nd Sunday of March 02:00 to 1st Sunday of November 02:00."""
-
-        @staticmethod
-        def _dst(d):
-            def nth_sunday(month, n):
-                first = datetime(d.year, month, 1)
-                off = (6 - first.weekday()) % 7
-                return first.replace(day=1 + off + 7 * (n - 1))
-            return nth_sunday(3, 2).replace(hour=2) <= d < nth_sunday(11, 1).replace(hour=2)
-
-        def utcoffset(self, dt):
-            if dt is None:
-                return None
-            return timedelta(hours=-7 if self._dst(dt.replace(tzinfo=None)) else -8)
-
-        def dst(self, dt):
-            if dt is None:
-                return None
-            return timedelta(hours=1) if self._dst(dt.replace(tzinfo=None)) else timedelta(0)
-
-        def tzname(self, dt):
-            return "PDT" if dt is not None and self._dst(dt.replace(tzinfo=None)) else "PST"
-
-    PT = _Pacific()
+    PT = PacificFallback()
 
 
 def now_pt() -> str:
@@ -121,6 +138,22 @@ def log(log_path: Path, line: str) -> None:
         pass
 
 
+def split_command(line: str) -> list:
+    """Split one command line into argv. POSIX quoting rules everywhere, but on Windows a
+    backslash is a path separator, not an escape: backslashes are kept as they are."""
+    text = str(line or "")
+    if os.name == "nt" and "\\" in text:
+        sentinel = "\x00"
+        return [p.replace(sentinel, "\\") for p in shlex.split(text.replace("\\", sentinel))]
+    return shlex.split(text)
+
+
+def one_line(text, limit: int = 200) -> str:
+    """One safe queue line: newlines, tabs and control characters become single spaces."""
+    s = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", str(text or ""))
+    return " ".join(s.split())[:limit]
+
+
 def measure(goal: dict) -> float:
     """Run the approved read-only check command once; the bare number is the last line."""
     metric = str(goal.get("metric") or "").strip()
@@ -132,7 +165,7 @@ def measure(goal: dict) -> float:
     folder = Path(folder_text)
     if not folder.is_dir():
         raise RuntimeError(f"folder missing: {folder_text}")
-    argv = shlex.split(metric)
+    argv = split_command(metric)
     if not argv:
         raise RuntimeError("no metric")
     try:
@@ -183,10 +216,10 @@ def open_fix(goal: dict, value: float, queue_path: Path, gid: str = "") -> str:
     ref = f"outcome-watch-{gid}"
     direction = "<=" if goal.get("most") else ">="
     keep = "; keep it there" if goal.get("keep") else ""
-    title = str(goal.get("goal") or gid).strip()
+    title = one_line(goal.get("goal") or gid)
     row = (
-        f"- [ ] {ref}: {title} (check `{goal['metric']}` gives {value:g}; approved target "
-        f"{direction} {float(goal['target']):g}{keep}; folder `{goal['folder']}`). "
+        f"- [ ] {ref}: {title} (check `{one_line(goal['metric'])}` gives {value:g}; approved target "
+        f"{direction} {float(goal['target']):g}{keep}; folder `{one_line(goal['folder'])}`). "
         f"Open one fix job through the normal handoff path. Do not change what is measured.\n"
     )
     append_row(queue_path, row)
@@ -208,11 +241,57 @@ def note_daily(daily_dir: Path, line: str) -> None:
         handle.write(f"{lead}- {line}\n")
 
 
+def acquire_lock(registry_path: Path, wait_s: float = 30.0, stale_s: float = 600.0):
+    """One watcher at a time: an exclusive lock file next to the registry. A lock older than
+    stale_s is treated as left by a crashed run and taken over. Returns the lock path or None."""
+    lock = registry_path.with_name(registry_path.name + ".lock")
+    end = time.monotonic() + wait_s
+    while True:
+        try:
+            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, str(os.getpid()).encode("ascii"))
+            finally:
+                os.close(fd)
+            return lock
+        except FileExistsError:
+            try:
+                age = time.time() - lock.stat().st_mtime
+            except OSError:
+                continue
+            if age > stale_s:
+                try:
+                    lock.unlink()
+                except OSError:
+                    pass
+                continue
+            if time.monotonic() >= end:
+                return None
+            time.sleep(0.2)
+        except OSError:
+            return None
+
+
 def run(paths_: dict) -> int:
     registry_path = paths_["registry"]
     if not registry_path.exists():
         log(paths_["log"], "registry missing, nothing to watch")
         return 0
+    lock = acquire_lock(registry_path)
+    if lock is None:
+        log(paths_["log"], "another run holds the lock, skipped")
+        return 1
+    try:
+        return _run_locked(paths_)
+    finally:
+        try:
+            lock.unlink()
+        except OSError:
+            pass
+
+
+def _run_locked(paths_: dict) -> int:
+    registry_path = paths_["registry"]
     try:
         goals = json.loads(registry_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:

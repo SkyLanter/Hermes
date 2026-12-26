@@ -97,8 +97,9 @@ machine and no network.
   `orchestrator/orchestrator.py` beside each other in `C:/AI/orchestrator` (the orchestrator
   imports handover_mode from its own folder), and copy `orchestrator/handoff.py`.
 - Small CLI for a manual check: `python orchestrator/handover_mode.py contract <job folder>`
-  gates a result, `command "<cmd>"` judges a Done-when command, `review --writer A
-  --reviewer B` prints the review signature line.
+  gates a result (and re-runs the Done-when command in that folder; `--no-run` does text checks
+  only), `command "<cmd>"` judges a Done-when command, `review --writer A --reviewer B` prints
+  the review signature line.
 
 ## 6. Numbers ledger
 
@@ -110,23 +111,44 @@ machine and no network.
 | Print-only programs refused | 10 (`echo`, `printf`, `cat`, `true`, `false`, `:`, `yes`, `pwd`, `ls`, `dir`) | `PRINT_ONLY` |
 | Accepted Check result prefixes | 2 (`FAIL before, PASS after`; `PASS before, kept PASS after`) | `CHECK_RESULT_OK_RE` |
 | Exit code of the CLI | 0 ok, 1 gate refused, 2 usage | `_cli` |
-| Repo checks in this suite | 38 | `tests/test_handover_mode.py` |
+| Repo checks in this suite | 51 | `tests/test_handover_mode.py` |
 
 ## 7. Review response (PR #3 body review at f0c4d11)
 
 | Sev | Finding | Status |
 | --- | --- | --- |
-| P1 | The gate is text only: a result with the labels and the Check result line passes with no proof the command ran, and an unrelated destructive command was accepted | Open. Not fixed in this writing job. Fix list for the next code pass: (1) deny interactive or destructive programs and `git push`; (2) require the result's Done when command to equal the brief's; (3) record a proof line (command output hash or exit proof) the gate can check |
-| P1 | `check_command` accepts `rm` and `git push` | Open, same fix list |
+| P1 | The gate is text only: a result with the labels and the Check result line passes with no proof the command ran, and an unrelated destructive command was accepted | Fixed: the gate re-runs the Done when command in the job folder and refuses a non-zero exit; see section 9 |
+| P1 | `check_command` accepts `rm` and `git push` | Fixed: DENY_PROGRAMS and GIT_DENY refuse them; see section 9 |
 | P3 | `orchestrator.py` hard imports `handover_mode`; deploy both files together | Documented in section 5 deploy note |
 | P3 | Contract-labelled lines skipped in the generic failed-check scan | Documented in section 1 (a contract may say the test fails today) |
 
 ## 8. Acceptance criteria
 
-- [x] Contract lines, marker, refusal rules and the gate are implemented as specced and covered by 38
+- [x] Contract lines, marker, refusal rules and the gate are implemented as specced and covered by 51
       repo checks.
 - [x] A brief without the marker keeps old behavior.
 - [x] One fixed acknowledgement line on new handoffs only.
 - [x] Deploy note names all three files.
-- [ ] P1 gate-strength and command-allowlist fixes (section 7) before any live rollout.
+- [x] P1 gate-strength and command-allowlist fixes (section 7) done in code and tests.
 - [x] Staged only; PR #3 open, draft, not merged; no live file changed; `SOUL.md` untouched.
+
+## 9. Review fixes (P1 and content-check gap)
+
+- The gate is no longer text only. `enforce_contract(..., runner=...)` re-runs the Done-when
+  command in the job folder (180 s timeout) and refuses the result unless it exits 0.
+  `check_result_content` passes that runner, so a claimed `Check result: FAIL before, PASS after`
+  with a command that does not pass now fails the gate. The CLI `contract` command does the same
+  by default.
+- `Check run:` must be the same command as `Done when:`. When the brief's own Done when line names
+  a real command (not the template example `pytest tests/test_name.py::test_it`), the result's
+  command must be that command too.
+- `check_command` refuses destructive, writing and network programs (`rm`, `del`, `mv`, `cp`,
+  `curl`, `wget`, `pip`, `npm`, and the OS halt programs) and writing git subcommands (`git push`,
+  `git reset`, `git clean`, `git checkout`, ...), not only print-only commands, chains and inline
+  scripts. Arguments are split with a Windows-safe splitter that keeps backslashes in paths.
+- Content-check gap that blocked piece o-2e474e5a8904-p2s4 (W-20261226-015702): its real result.md
+  was refused with "result.md reports a failed check" because the line `TOTAL 38 PASSED 38 FAILED 0`
+  contains FAILED, and its brief mentions `DONE WHEN CONTRACT:` only in prose and in a quoted
+  earlier result. `ZERO_FAIL_RE` now ignores zero fail counts (`FAILED 0`, `FAILURES 0`, `0 failed`)
+  and `has_contract` requires the real contract block line, skipping quoted earlier results.
+  `check_result_content` on that job folder now returns `(True, 'ok')`.

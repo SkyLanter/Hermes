@@ -13,7 +13,9 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -474,6 +476,61 @@ class RunTests(WatcherCase):
         r1 = self.run_tool()
         r2 = self.run_tool()
         self.assertEqual((r1.stdout, r1.stderr, r2.stdout, r2.stderr), ("", "", "", ""))
+
+
+class ReviewFixTests(WatcherCase):
+    def test_backslash_path_metric_keeps_its_backslashes(self):
+        # Review P2: shlex.split in POSIX mode ate Windows backslashes in a metric command.
+        py = sys.executable.replace("/", "\\")
+        g = self.goal(metric=py + " -c \"print(0)\"")
+        self.write_goals([g])
+        r = self.run_tool()
+        self.assertEqual(r.returncode, 0)
+        saved = self.read_goals()[0]
+        self.assertEqual(saved["last_value"], 0.0, saved.get("last_error", ""))
+        args = ow.split_command(py + " script.py")
+        self.assertEqual(args[0], py)
+        self.assertIn("\\", args[0])
+
+    def test_newlines_in_goal_text_never_split_the_queue_row(self):
+        g = self.goal(metric=self.cmd_print("5"), goal="Line one\nLine two\r\n- [ ] fake row")
+        self.write_goals([g])
+        self.run_tool()
+        self.run_tool()
+        lines = self.queue_lines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertNotIn("\r", lines[0])
+        self.assertIn("Line one Line two - [ ] fake row", lines[0])
+
+    def test_one_watcher_at_a_time_lock(self):
+        self.write_goals([self.goal()])
+        lock = self.registry.with_name(self.registry.name + ".lock")
+        lock.write_text("99999", encoding="utf-8")
+        r = self.run_tool()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("another run holds the lock, skipped", self.log_text())
+        # a lock left by a crashed run (older than 10 minutes) is taken over and removed after the run
+        old = time.time() - 3600
+        os.utime(lock, (old, old))
+        r = self.run_tool()
+        self.assertEqual(r.returncode, 0)
+        self.assertFalse(lock.exists())
+
+    def test_pacific_fallback_dst_boundaries_are_utc(self):
+        fb = ow.PacificFallback()
+        n = datetime(2026, 3, 8, 9, 59, tzinfo=timezone.utc).astimezone(fb)
+        self.assertEqual((n.hour, n.utcoffset()), (1, timedelta(hours=-8)))
+        n = datetime(2026, 3, 8, 10, 0, tzinfo=timezone.utc).astimezone(fb)
+        self.assertEqual((n.hour, n.utcoffset()), (3, timedelta(hours=-7)))
+        n = datetime(2026, 11, 1, 8, 59, tzinfo=timezone.utc).astimezone(fb)
+        self.assertEqual((n.hour, n.utcoffset()), (1, timedelta(hours=-7)))
+        # 09:00 UTC is the first 01:00 PST (the repeated hour); one hour later is unambiguous
+        n = datetime(2026, 11, 1, 10, 0, tzinfo=timezone.utc).astimezone(fb)
+        self.assertEqual((n.hour, n.utcoffset()), (2, timedelta(hours=-8)))
+        self.assertFalse(fb._dst_utc(datetime(2026, 11, 1, 9, 0)))
+        self.assertTrue(fb._dst_utc(datetime(2026, 11, 1, 8, 59, 59)))
+        self.assertEqual(fb.tzname(datetime(2026, 7, 1, tzinfo=fb)), "PDT")
+        self.assertEqual(fb.tzname(datetime(2026, 1, 1, tzinfo=fb)), "PST")
 
 
 class DocTests(unittest.TestCase):

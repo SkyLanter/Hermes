@@ -145,14 +145,28 @@ def files(root):
 
 
 def under_roots(path, roots):
-    np = os.path.normcase(os.path.abspath(str(path)))
+    np = os.path.normcase(os.path.realpath(str(path)))
     for r in roots:
-        nr = os.path.normcase(os.path.abspath(str(r)))
+        nr = os.path.normcase(os.path.realpath(str(r)))
         if not nr:
             continue
         if np == nr or np.startswith(nr.rstrip("\\/") + os.sep):
             return True
     return False
+
+
+def manifest_entries(man):
+    """Return the manifest's entry list. Raises ValueError on any entry with no usable path."""
+    ents = man.get("entries", [])
+    if not isinstance(ents, list):
+        raise ValueError("manifest entries is not a list")
+    for e in ents:
+        if not isinstance(e, dict) or not isinstance(e.get("path"), str) or not e["path"].strip():
+            raise ValueError("manifest entry has no path")
+    roots = man.get("roots", [])
+    if roots is not None and not isinstance(roots, list):
+        raise ValueError("manifest roots is not a list")
+    return ents
 
 
 def cmd_apply(a):
@@ -174,9 +188,14 @@ def cmd_apply(a):
         if not isinstance(man, dict) or not isinstance(man.get("entries", []), list):
             print(json.dumps({"error": "manifest has an unexpected shape"}))
             return 2
+        try:
+            manifest_entries(man)
+        except ValueError as exc:
+            print(json.dumps({"error": str(exc)}))
+            return 2
     else:
         man = {"schema": MANIFEST_SCHEMA, "roots": [], "entries": []}
-    old_roots = [str(x) for x in man.get("roots", [])]
+    old_roots = [str(x) for x in man.get("roots") or []]
     man["roots"] = sorted(set(old_roots) | {str(r) for r in roots})
     man["schema"] = MANIFEST_SCHEMA
     man.setdefault("entries", [])
@@ -242,9 +261,14 @@ def cmd_rollback(a):
     if not isinstance(man, dict) or not isinstance(man.get("entries", []), list):
         print(json.dumps({"error": "manifest has an unexpected shape"}))
         return 2
+    try:
+        entries = manifest_entries(man)
+    except ValueError as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 2
     roots = man.get("roots") or []
     ok, bad = 0, []
-    for e in man.get("entries", []):
+    for e in entries:
         p = Path(e["path"])
         if not roots:
             bad.append([str(p), "manifest_no_roots"])
@@ -302,7 +326,7 @@ def collect(root):
         if not sp:
             continue
         name = skill_name(sp[0], p)
-        if name == "skill-router":
+        if name in VISIBLE:
             continue
         rel = p.parent.relative_to(root).as_posix()
         cat = rel.split("/")[0] if rel not in (".", "") else "root"
