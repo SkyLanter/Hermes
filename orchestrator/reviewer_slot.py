@@ -122,6 +122,21 @@ def claude_route_error(rv):
 
 
 REVIEWER_KEYS = ("name", "provider", "model", "cli")
+OPTIONAL_REVIEWER_KEYS = ("ssh_host",)
+SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,79}$")
+
+
+def ssh_host_error(rv):
+    """Why ssh_host on this reviewer is bad, or None. ssh_host runs the same tested
+    Claude CLI path on another host (for example the NUC 1 machine) over OpenSSH."""
+    if "ssh_host" not in rv:
+        return None
+    host = rv.get("ssh_host")
+    if not isinstance(host, str) or not SSH_HOST_RE.match(host):
+        return f"bad ssh_host {host!r}: must be a plain SSH host or alias"
+    if rv.get("provider") != "claude-cli":
+        return "ssh_host only applies to provider 'claude-cli'"
+    return None
 
 
 def check_reviewers(items):
@@ -142,12 +157,15 @@ def check_reviewers(items):
         why = claude_route_error(r)
         if why:
             raise ValueError(f"reviewer {i}: {why}")
+        why = ssh_host_error(r)
+        if why:
+            raise ValueError(f"reviewer {i}: {why}")
         if not model_fits(r["model"], r["provider"]):
             raise ValueError(f"reviewer {i} model {r['model']!r} cannot run on {r['provider']!r}")
         if r["name"].lower() in seen:
             raise ValueError(f"duplicate reviewer name {r['name']!r}")
         seen.add(r["name"].lower())
-        out.append({k: r[k] for k in REVIEWER_KEYS})
+        out.append({k: r[k] for k in REVIEWER_KEYS + OPTIONAL_REVIEWER_KEYS if k in r})
     return out
 
 
@@ -157,7 +175,12 @@ def reviewers_of(cfg):
     if cfg.get("reviewers") is not None:
         return check_reviewers(cfg["reviewers"])
     one = {"name": cfg["model"], "provider": cfg["provider"], "model": cfg["model"], "cli": cfg.get("cli")}
+    if cfg.get("ssh_host") is not None:
+        one["ssh_host"] = cfg["ssh_host"]
     why = claude_route_error(one)
+    if why:
+        raise ValueError(why)
+    why = ssh_host_error(one)
     if why:
         raise ValueError(why)
     return [one]
@@ -196,6 +219,8 @@ def apply_choice(cfg, model=None, provider=None, cli=None):
             first["cli"] = cli
         elif provider and provider != prior["provider"]:
             first["cli"] = cli_for(provider)
+        if provider and provider != "claude-cli":
+            first.pop("ssh_host", None)
         new["reviewers"] = [check_reviewers([first])[0], *rs[1:]]
         return new
     picked = model is not None
@@ -225,6 +250,8 @@ def apply_choice(cfg, model=None, provider=None, cli=None):
     if provider != cfg["provider"] or cli:
         new["cli"] = cli or cli_for(provider)
         new.pop("endpoint", None)
+    if provider != "claude-cli":
+        new.pop("ssh_host", None)
     new["model"], new["provider"] = model, provider
     return new
 
@@ -235,6 +262,9 @@ def unsupported(cfg):
     if prov not in PROVEN:
         return f"no proven tool-free way to run {prov}"
     why = claude_route_error(cfg)
+    if why:
+        return why
+    why = ssh_host_error(cfg)
     if why:
         return why
     if prov == "claude-cli":
@@ -387,6 +417,9 @@ def load(path):
         raise ValueError("bad settings")
     why = claude_route_error(cfg)
     if why:  # an Opus/Claude reviewer on OpenKodo or any non claude-cli provider is refused at load
+        raise ValueError(why)
+    why = ssh_host_error(cfg)
+    if why:
         raise ValueError(why)
     return cfg
 

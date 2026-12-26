@@ -7,8 +7,12 @@ Command shapes: `hermes chat` for the Hermes providers; `claude -p --model <cano
 --strict-mcp-config --no-session-persistence` for claude-cli (flags per the local claude-code CLI
 reference table; the live --help check belongs on the host that has claude.exe); and
 `codex exec --sandbox read-only -` for codex-cli.
+When a claude-cli reviewer sets "ssh_host", the same tested Claude CLI command runs on that host
+over OpenSSH (`ssh -o BatchMode=yes -o ConnectTimeout=15 <host> "<cli>" -p --model <id> ...`)
+with the prompt on stdin, so a worker that has no claude.exe locally can still run the Opus
+reviewer on the machine with the signed-in Claude Code subscription.
 """
-import json, os, re, subprocess, sys, time
+import json, os, re, shutil, subprocess, sys, time
 from pathlib import Path
 
 import reviewer_slot
@@ -29,20 +33,38 @@ MODEL_IDS = {("custom:vercel", "deepseek"): "deepseek-v4.1-flash-1214",
              ("commandcode", "deepseek"): "deepseek-v4.1-flash"}
 
 
-def claude_cli_error(rv: dict, exists=os.path.isfile):
+def claude_cli_error(rv: dict, exists=os.path.isfile, which=shutil.which):
     """Clear failure reason when an Opus/Claude reviewer cannot use the Claude Code CLI, else None.
-    Opus never falls back to OpenKodo or the refusal-router."""
+    Opus never falls back to OpenKodo or the refusal-router. With ssh_host set, the CLI lives on
+    that host and only the local ssh client is required."""
     model, prov = rv.get("model"), rv.get("provider")
     if prov != "claude-cli" and not reviewer_slot.CLAUDE_RE.match(str(model or "")):
         return None
     why = reviewer_slot.claude_route_error(rv)
     if why:
         return why
+    why = reviewer_slot.ssh_host_error(rv)
+    if why:
+        return why
     cli = rv.get("cli") or ""
+    host = rv.get("ssh_host")
+    if host:
+        if not which("ssh"):
+            return (f"SSH client not found on this worker to reach {host!r} for reviewer {rv.get('name')}. "
+                    "With ssh_host set the Claude CLI runs on that host; Opus only runs on the Claude "
+                    "Code CLI subscription (claude-cli) and never falls back to OpenKodo.")
+        return None
     if not cli or not exists(cli):
         return (f"Claude CLI not found at {cli!r} for reviewer {rv.get('name')}. Opus only runs on the "
                 "Claude Code CLI subscription (claude-cli); it never falls back to OpenKodo.")
     return None
+
+
+def _win_quote(arg: str) -> str:
+    """Quote one argument for a remote Windows SSH command line (empty args stay visible)."""
+    if arg and not re.search(r'[\s"]', arg):
+        return arg
+    return '"' + arg.replace('"', '\\"') + '"'
 
 
 def command(settings: dict, prompt_file: Path):
@@ -51,9 +73,15 @@ def command(settings: dict, prompt_file: Path):
     if prov == "claude-cli":
         if not reviewer_slot.CLAUDE_RE.match(str(model or "")):
             raise ValueError("Claude CLI only runs Claude models")
-        return ([settings.get("cli") or "claude", "-p", "--model", reviewer_slot.claude_alias(model),
-                 "--tools", "", "--strict-mcp-config", "--no-session-persistence"],
-                prompt_file.read_text(encoding="utf-8"))
+        cli = settings.get("cli") or "claude"
+        args = ["-p", "--model", reviewer_slot.claude_alias(model), "--tools", "",
+                "--strict-mcp-config", "--no-session-persistence"]
+        prompt = prompt_file.read_text(encoding="utf-8")
+        host = settings.get("ssh_host")
+        if host:
+            remote = " ".join(['"' + cli.replace('"', '\\"') + '"', *(_win_quote(a) for a in args)])
+            return (["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host, remote], prompt)
+        return ([cli, *args], prompt)
     why = reviewer_slot.claude_route_error(settings)
     if why:  # an Opus/Claude model never runs through hermes, OpenKodo or the refusal-router
         raise ValueError(why)
@@ -159,7 +187,8 @@ def compact_material(plan: dict, cap=COMPACT_CAP, blocks=None) -> str:
     return out
 
 
-def run(plan_file, settings_file, out_file, runner=subprocess.run, check_cli=None):
+def run(plan_file, settings_file, out_file, runner=subprocess.run, check_cli=None,
+        exists=os.path.isfile, which=shutil.which):
     out_file = Path(out_file)
     verdicts, require_all = {}, True
     if check_cli is None:
@@ -174,7 +203,7 @@ def run(plan_file, settings_file, out_file, runner=subprocess.run, check_cli=Non
             raise ValueError("bad approval rule")
         for rv in reviewers:
             if check_cli:
-                why = claude_cli_error(rv)
+                why = claude_cli_error(rv, exists, which)
                 if why:
                     raise ValueError(why)  # fail loudly; Opus never falls back to OpenKodo
             why = reviewer_slot.unsupported(rv)

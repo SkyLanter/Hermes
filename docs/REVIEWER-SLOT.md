@@ -15,7 +15,9 @@ Top level keys:
   REVIEW: PASS, up to `max_fix_rounds`. When `false`, one round decides and a no ends the run.
 - `reviewers` (list): one object per reviewer with `name`, `provider`, `model`, `cli`.
   `name` is unique and is the key its verdict is recorded under. A malformed entry is rejected
-  with a clear error naming the bad field.
+  with a clear error naming the bad field. A `claude-cli` entry may also set `ssh_host` to run
+  the same CLI on another host over SSH (see "Running Opus 5.6 from a worker that has no
+  claude.exe" below).
 
 Shipped config (enabled false):
 
@@ -90,6 +92,39 @@ with `require_all` defaulting to true. No manual migration is needed.
   records it as a blocker signal, and no other provider is called. A Claude CLI failure is an
   error, never a usage-limit queue.
 - DeepSeek routes (for example `custom:openkodo` with `deepseek-v4.1-flash-1214`) are unchanged.
+
+## Running Opus 5.6 from a worker that has no claude.exe
+
+The signed-in Claude Code CLI is only on the host with the Claude subscription (NUC 1). A
+worker (NUC 2 or NUC 3) runs the same Opus 5.6 reviewer by adding an optional `ssh_host` to the
+`claude-cli` entry, set to an SSH host or alias that worker can reach with key auth:
+
+```json
+{"name": "opus-5.6", "provider": "claude-cli", "model": "opus-5.6", "cli": "C:\\Users\\skyla\\.local\\bin\\claude.exe", "ssh_host": "nuc1"}
+```
+
+Exact invocations:
+
+- On the host that has the CLI (omit `ssh_host`), the prompt goes on stdin:
+
+  `"C:\Users\skyla\.local\bin\claude.exe" -p --model claude-opus-5-6 --tools "" --strict-mcp-config --no-session-persistence < prompt.md`
+
+- From a worker with no local CLI (`ssh_host` set), the same command runs on that host, prompt
+  on stdin, no password prompt (`BatchMode=yes`), 15 second connect timeout:
+
+  `ssh -o BatchMode=yes -o ConnectTimeout=15 nuc1 "C:\Users\skyla\.local\bin\claude.exe" -p --model claude-opus-5-6 --tools "" --strict-mcp-config --no-session-persistence < prompt.md`
+
+- The runner builds that ssh argv itself; the prompt is always piped on stdin, never passed as
+  an argument. `model` `opus-5.6` becomes the canonical CLI id `claude-opus-5-6`.
+- With `ssh_host` set, no local claude.exe is required; the runner only needs `ssh`. Without
+  it, the local claude.exe check is unchanged. If `ssh` or `claude.exe` is missing, the run
+  writes `status: error` with a clear `why` and never calls another provider.
+- `ssh_host` is accepted only on provider `claude-cli`, must be a plain host or alias, and
+  `cli` must still be the tested `C:\Users\skyla\.local\bin\claude.exe` on that host.
+  The shipped `reviewer.json` leaves `ssh_host` out because the orchestrator host has the CLI
+  locally; add it to the entry on a worker.
+- Tests: `tests/test_reviewer_slot_multi.py` class `OpusFromWorkerWithoutCli` pins the exact
+  argv, stdin prompt, the missing-ssh loud failure and the config checks.
 
 ## Rollout and wiring
 
