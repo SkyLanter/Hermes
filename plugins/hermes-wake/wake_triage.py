@@ -21,6 +21,10 @@ Behaviors:
 - dedupe_24h: a signature (category + key + target) delivered in a wake within the
   last 24 hours is suppressed, unless its severity went up (escalation) or
   force=True. The window is stamped when the wake is delivered, never at submit.
+  This layer keeps NO dedupe memory of its own: the 24h dedupe is owned by the job
+  report gate (helpers/job_report_gate.py, ReportGate.check_alert and
+  record_alert), and GateDedupe below only asks that gate and tells it when a wake
+  is delivered. Without the gate module (this branch on its own) dedupe is off.
 - quiet hours: non-urgent events are held during quiet hours and delivered as one
   coalesced wake at the first poll after quiet hours end. An urgent failure can
   still wake during quiet hours when quiet_allow_urgent is on (default).
@@ -38,16 +42,19 @@ register(ctx) and this layer runs inside the Python wake_engine.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import time
-from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SCHEMA = "hermes-wake-triage/1"
 PACIFIC = timezone(timedelta(hours=-8))
+GATE_STATE_NAME = "report-gate-state.json"
+GATE_RELATIVE_PATH = Path("helpers") / "job_report_gate.py"
+MAX_SEVERITY = 5
 
 DEFAULTS = {
     "coalesce_seconds": 90,
@@ -58,7 +65,6 @@ DEFAULTS = {
     "urgent_severity": 3,
     "deadline_urgent_seconds": 3600,
     "max_buffer": 64,
-    "max_seen": 1024,
     "low_quota_percent": 10.0,
 }
 
@@ -316,13 +322,91 @@ def events_from_changes(changes, now=None):
 
 
 # --------------------------------------------------------------------------- #
+# 24h dedupe: delegated to the job report gate (single owner of dedupe state)
+# --------------------------------------------------------------------------- #
+
+def load_report_gate(repo_root=None):
+    """Load ReportGate from helpers/job_report_gate.py, or None when that file is absent.
+
+    The job report gate (PR #10) owns the 24h dedupe rules and state. This module
+    never keeps a copy of them; it only calls the gate.
+    """
+    root = Path(repo_root) if repo_root else Path(__file__).resolve().parents[2]
+    path = root / GATE_RELATIVE_PATH
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("hermes_job_report_gate", str(path))
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        return None
+    return getattr(mod, "ReportGate", None)
+
+
+class GateDedupe:
+    """Thin bridge from wake triage to the job report gate's 24h dedupe.
+
+    No dedupe rule or store lives here. The gate's ReportGate keeps the recorded
+    send times and decides whether a key is still inside its 24h window.
+    Escalation (a higher severity for the same signature) is allowed because each
+    severity has its own gate key under the same signature.
+    """
+
+    def __init__(self, gate):
+        self.gate = gate
+
+    @classmethod
+    def from_path(cls, state_path, dedupe_hours=24.0, repo_root=None):
+        gate_cls = load_report_gate(repo_root)
+        if gate_cls is None:
+            return None
+        return cls(gate_cls(state_path, dedupe_hours=dedupe_hours))
+
+    @staticmethod
+    def _dt(now):
+        return datetime.fromtimestamp(float(now), timezone.utc)
+
+    @staticmethod
+    def _key(sig, severity):
+        return f"wake:{sig}#sev{int(severity)}"
+
+    def _recorded(self, sig, severity, now):
+        key = self._key(sig, severity)
+        try:
+            decision = self.gate.check_alert(key, key, now=self._dt(now))
+        except ValueError:
+            return False
+        return not decision.send
+
+    def allows(self, sig, severity, now):
+        """Return (allowed, escalated) for one signature at one severity."""
+        sev = int(severity)
+        for higher in range(sev, MAX_SEVERITY + 1):
+            if self._recorded(sig, higher, now):
+                return False, False
+        escalated = any(self._recorded(sig, lower, now) for lower in range(0, sev))
+        return True, escalated
+
+    def record(self, sig, severity, now):
+        """Tell the gate this signature was delivered in a wake at ``now``."""
+        key = self._key(sig, severity)
+        try:
+            self.gate.record_alert(key, key, now=self._dt(now))
+        except ValueError:
+            pass
+
+
+# --------------------------------------------------------------------------- #
 # the triage layer
 # --------------------------------------------------------------------------- #
 
 class WakeTriage:
     """Decides whether accepted changes deserve a wake, and when."""
 
-    def __init__(self, clock=time.time, state_path=None, **cfg):
+    def __init__(self, clock=time.time, state_path=None, dedupe=None, repo_root=None, **cfg):
         self.cfg = dict(DEFAULTS)
         known = {k: v for k, v in cfg.items() if v is not None}
         self.cfg.update(known)
@@ -331,7 +415,15 @@ class WakeTriage:
         self.buffer = []
         self.buffer_since = None
         self.deferred_quiet = False
-        self.seen = OrderedDict()
+        if dedupe is not None and not isinstance(dedupe, GateDedupe):
+            dedupe = GateDedupe(dedupe)
+        if dedupe is None and self.state_path is not None:
+            dedupe = GateDedupe.from_path(
+                self.state_path.with_name(GATE_STATE_NAME),
+                dedupe_hours=float(self.cfg["dedupe_seconds"]) / 3600.0,
+                repo_root=repo_root,
+            )
+        self.dedupe = dedupe
         self.last_wake_at = None
         self.last_reason = ""
         self.stats = {
@@ -347,14 +439,6 @@ class WakeTriage:
 
     def _urgent(self, sev):
         return int(sev) >= int(self.cfg["urgent_severity"])
-
-    def _prune(self, now):
-        horizon = float(self.cfg["dedupe_seconds"])
-        stale = [k for k, v in self.seen.items() if (now - float(v.get("at", 0))) >= horizon]
-        for k in stale:
-            self.seen.pop(k, None)
-        while len(self.seen) > int(self.cfg["max_seen"]):
-            self.seen.popitem(last=False)
 
     def _payload(self, ev, cls):
         key = _sig_token(ev.get("key") or ev.get("detail") or ev.get("kind") or "event", 60)
@@ -403,19 +487,17 @@ class WakeTriage:
             return {"accepted": False, "reason": self.last_reason, "category": "trivia",
                     "severity": 0, "wake_due": False}
         payload = self._payload(ev, cls)
-        self._prune(now)
-        rec = self.seen.get(payload["sig"])
-        dedupe_s = float(self.cfg["dedupe_seconds"])
-        if rec is not None and (now - float(rec["at"])) < dedupe_s:
-            if payload["severity"] <= int(rec.get("severity", 0)):
+        if self.dedupe is not None:
+            allowed, escalated = self.dedupe.allows(payload["sig"], payload["severity"], now)
+            if not allowed:
                 self.stats["deduped"] += 1
                 self.last_reason = "dedupe_24h"
                 return {"accepted": False, "reason": "dedupe_24h", "category": payload["category"],
-                        "severity": int(rec.get("severity", payload["severity"])), "wake_due": False,
-                        "sig": payload["sig"]}
-            self.stats["escalated"] += 1
-        # dedupe memory is committed in _take(), when a wake is actually delivered,
-        # so a buffered or dropped event never poisons the 24h window
+                        "severity": payload["severity"], "wake_due": False, "sig": payload["sig"]}
+            if escalated:
+                self.stats["escalated"] += 1
+        # the gate is told about the delivery in _take(), never at submit, so a
+        # buffered or dropped event never poisons the 24h window
         self.stats["accepted"] += 1
         self._buffer_put(payload, now)
         quiet = self._quiet(now)
@@ -459,7 +541,6 @@ class WakeTriage:
     def poll(self, now=None):
         """Return a wake payload when the buffer is due, else None."""
         now = self.clock() if now is None else float(now)
-        self._prune(now)
         if not self.buffer:
             return None
         quiet = self._quiet(now)
@@ -490,10 +571,9 @@ class WakeTriage:
         self.buffer = []
         self.buffer_since = None
         self.deferred_quiet = False
-        for e in events:
-            self.seen[e["sig"]] = {"at": now, "severity": int(e["severity"])}
-        while len(self.seen) > int(self.cfg["max_seen"]):
-            self.seen.popitem(last=False)
+        if self.dedupe is not None:
+            for e in events:
+                self.dedupe.record(e["sig"], e["severity"], now)
         self.stats["wakes"] += 1
         self.last_wake_at = now
         self._save_state()
@@ -521,8 +601,6 @@ class WakeTriage:
             "buffer": [dict(e) for e in self.buffer],
             "buffer_since": self.buffer_since,
             "deferred_quiet": self.deferred_quiet,
-            "seen": [{"sig": k, "at": v.get("at"), "severity": v.get("severity", 0)}
-                     for k, v in self.seen.items()],
             "last_wake_at": self.last_wake_at,
             "stats": dict(self.stats),
         }
@@ -534,12 +612,6 @@ class WakeTriage:
             self.buffer = [dict(e) for e in state["buffer"] if isinstance(e, dict)]
         self.buffer_since = state.get("buffer_since")
         self.deferred_quiet = bool(state.get("deferred_quiet"))
-        if isinstance(state.get("seen"), list):
-            self.seen = OrderedDict()
-            for row in state["seen"]:
-                if isinstance(row, dict) and row.get("sig"):
-                    self.seen[str(row["sig"])] = {"at": row.get("at", 0),
-                                                  "severity": row.get("severity", 0)}
         self.last_wake_at = state.get("last_wake_at")
         if isinstance(state.get("stats"), dict):
             for key in self.stats:
@@ -684,5 +756,5 @@ def wrap_engine(engine, layer=None, **cfg):
 
 __all__ = [
     "SCHEMA", "DEFAULTS", "TRIVIA_KINDS", "KIND_TABLE", "WakeTriage", "wrap_engine",
-    "classify", "events_from_changes", "in_quiet_hours",
+    "GateDedupe", "load_report_gate", "classify", "events_from_changes", "in_quiet_hours",
 ]

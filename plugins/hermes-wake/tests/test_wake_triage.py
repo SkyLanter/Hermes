@@ -7,6 +7,10 @@ Covers: trivia suppression, real changes wake, coalescing into one wake, 24h
 dedupe with escalation, quiet hours (held, then one wake at quiet end; urgent
 override on/off), state persistence across restart, engine wrapper end to end
 with the real WakeEngine, and the change-line adapter.
+
+24h dedupe is owned by the job report gate (helpers/job_report_gate.py) and this
+layer only delegates to it. The dedupe tests use the real gate and skip when that
+file is not on the branch yet; TestDedupeOwnership runs either way.
 """
 from __future__ import annotations
 
@@ -26,6 +30,9 @@ import wake_note as WN  # noqa: E402
 import wake_triage as T  # noqa: E402
 
 PACIFIC = timezone(timedelta(hours=-8))
+GATE_PATH = Path(__file__).resolve().parents[3] / "helpers" / "job_report_gate.py"
+HAS_GATE = GATE_PATH.is_file()
+NEEDS_GATE = unittest.skipUnless(HAS_GATE, "needs helpers/job_report_gate.py from the job report gate PR")
 
 
 def pt_ts(hour, minute=0, day=25):
@@ -345,10 +352,18 @@ class TestCoalescing(unittest.TestCase):
 # 24h dedupe
 # --------------------------------------------------------------------------- #
 
+@NEEDS_GATE
 class TestDedupe24h(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.state = str(self.tmp / "triage-state.json")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
     def test_repeat_within_24h_suppressed_then_wakes_after(self):
         clock = Clock(pt_ts(14, day=25))
-        layer = T.WakeTriage(clock=clock, coalesce_seconds=30)
+        layer = T.WakeTriage(clock=clock, state_path=self.state, coalesce_seconds=30)
         ev = {"kind": "job_state", "key": "W-5", "from": "running", "to": "done"}
         self.assertTrue(layer.submit(ev, now=clock.now)["accepted"])
         self.assertEqual(layer.poll(clock.advance(30))["count"], 1)
@@ -378,7 +393,7 @@ class TestDedupe24h(unittest.TestCase):
 
     def test_different_target_is_not_deduped(self):
         clock = Clock(pt_ts(14))
-        layer = T.WakeTriage(clock=clock, coalesce_seconds=30)
+        layer = T.WakeTriage(clock=clock, state_path=self.state, coalesce_seconds=30)
         layer.submit({"kind": "job_state", "key": "W-5", "from": "running", "to": "done"}, now=clock.now)
         layer.poll(clock.advance(30))
         res = layer.submit({"kind": "job_state", "key": "W-5", "from": "done", "to": "failed"},
@@ -388,7 +403,7 @@ class TestDedupe24h(unittest.TestCase):
 
     def test_escalation_beats_dedupe(self):
         clock = Clock(pt_ts(14))
-        layer = T.WakeTriage(clock=clock, coalesce_seconds=30)
+        layer = T.WakeTriage(clock=clock, state_path=self.state, coalesce_seconds=30)
         # a deadline two days out: meaningful, severity 2
         far = {"kind": "deadline", "key": "todo-9", "due_at": clock.now + 2 * 86400}
         self.assertEqual(layer.submit(far, now=clock.now)["severity"], 2)
@@ -407,17 +422,18 @@ class TestDedupe24h(unittest.TestCase):
     def test_buffered_event_does_not_poison_dedupe(self):
         clock = Clock(pt_ts(14))
         ev = {"kind": "job_state", "key": "W-8", "from": "running", "to": "done"}
-        a = T.WakeTriage(clock=clock, coalesce_seconds=600)
+        a = T.WakeTriage(clock=clock, state_path=self.state, coalesce_seconds=600)
         self.assertTrue(a.submit(ev, now=clock.now)["accepted"])
         self.assertEqual(a.pending(), 1)
-        # never delivered: a fresh layer (no shared state) must accept the same event
-        b = T.WakeTriage(clock=clock, coalesce_seconds=600)
+        # never delivered: a fresh layer on the same gate state must accept the same event
+        b = T.WakeTriage(clock=clock, state_path=self.state, coalesce_seconds=600)
         res = b.submit(dict(ev), now=clock.advance(10))
         self.assertTrue(res["accepted"], res)
 
     def test_deduped_noise_does_not_extend_window(self):
         clock = Clock(pt_ts(14, day=25))
-        layer = T.WakeTriage(clock=clock, coalesce_seconds=30, dedupe_seconds=3600)
+        layer = T.WakeTriage(clock=clock, state_path=self.state, coalesce_seconds=30,
+                             dedupe_seconds=3600)
         ev = {"kind": "result", "key": "W-9", "detail": "W-9 posted"}
         layer.submit(ev, now=clock.now)
         layer.poll(clock.advance(30))
@@ -428,6 +444,66 @@ class TestDedupe24h(unittest.TestCase):
         # the window starts at the delivered wake (first + 30s), not at submit
         clock.now = first + 3631
         self.assertTrue(layer.submit(dict(ev), now=clock.now)["accepted"])
+
+
+class StubGate:
+    """Minimal gate test double: records keys, answers check/record calls."""
+
+    def __init__(self, state_path, dedupe_hours=24.0):
+        self.state_path = state_path
+        self.dedupe_hours = dedupe_hours
+        self.sent = {}
+        self.checks = 0
+        self.records = 0
+
+    def check_alert(self, key, message, now=None):
+        self.checks += 1
+        class D:
+            send = key.lower() not in self.sent and message.lower() not in self.sent.values()
+        return D()
+
+    def record_alert(self, key, message, now=None):
+        self.records += 1
+        self.sent[key.lower()] = message.lower()
+        return {"send": True}
+
+
+class TestDedupeOwnership(unittest.TestCase):
+    def test_layer_state_has_no_dedupe_memory(self):
+        state = T.WakeTriage(clock=Clock(pt_ts(14)))
+        self.assertNotIn("seen", state.export_state())
+        self.assertNotIn("seen", T.DEFAULTS)
+        self.assertNotIn("max_seen", T.DEFAULTS)
+
+    def test_layer_delegates_to_gate_and_keeps_nothing(self):
+        clock = Clock(pt_ts(14))
+        gate = StubGate("unused.json")
+        layer = T.WakeTriage(clock=clock, coalesce_seconds=30, dedupe=gate)
+        ev = {"kind": "job_state", "key": "W-5", "from": "running", "to": "done"}
+        self.assertTrue(layer.submit(ev, now=clock.now)["accepted"])
+        self.assertEqual(gate.records, 0, "submit must not record in the gate")
+        self.assertEqual(layer.poll(clock.advance(30))["count"], 1)
+        self.assertGreaterEqual(gate.records, 1, "delivery must be recorded in the gate")
+        res = layer.submit(dict(ev), now=clock.advance(60))
+        self.assertFalse(res["accepted"])
+        self.assertEqual(res["reason"], "dedupe_24h")
+        self.assertGreaterEqual(gate.checks, 2)
+        self.assertNotIn("seen", layer.export_state())
+
+    @unittest.skipIf(HAS_GATE, "gate module present, real gate tests run in TestDedupe24h")
+    def test_without_gate_module_dedupe_is_off(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            clock = Clock(pt_ts(14))
+            layer = T.WakeTriage(clock=clock, state_path=str(tmp / "s.json"), coalesce_seconds=30)
+            self.assertIsNone(layer.dedupe)
+            ev = {"kind": "job_state", "key": "W-5", "from": "running", "to": "done"}
+            layer.submit(ev, now=clock.now)
+            layer.poll(clock.advance(30))
+            res = layer.submit(dict(ev), now=clock.advance(60))
+            self.assertTrue(res["accepted"], res)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -500,6 +576,7 @@ class TestQuietHours(unittest.TestCase):
 # --------------------------------------------------------------------------- #
 
 class TestStatePersistence(unittest.TestCase):
+    @NEEDS_GATE
     def test_buffer_and_dedupe_survive_restart(self):
         tmp = Path(tempfile.mkdtemp())
         try:
@@ -687,6 +764,7 @@ class TestEngineWrapper(unittest.TestCase):
         self.assertTrue(res["fired"], res)
         self.assertEqual(len(env.sink.calls), 1)
 
+    @NEEDS_GATE
     def test_dedupe_24h_through_engine(self):
         env = EngineEnv(self.tmp, pt_ts(14, day=25), coalesce_seconds=30)
         env.engine.prime(env.clock.now)
