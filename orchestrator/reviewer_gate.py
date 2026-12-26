@@ -122,12 +122,12 @@ def gate(root: Path, plan: dict, start, log, make_fix, now=None) -> str:
         if now - r.get("started_at", now) > wait_s:
             return _error(plan, r)
         return "running"
+    if isinstance(v.get("verdicts"), dict):
+        r["verdicts"] = {str(k): x.get("verdict") for k, x in v["verdicts"].items()}
     if v.get("status") == "limit":
         r.update(status="waiting-limit", reset_at=float(v.get("reset_at") or now + 5 * 3600), errors=r["errors"] + 1)
         _signal(plan, "plan_change", "review is waiting for the usage limit to reset", f"revlimit{r['round']}")
         return "running"
-    if isinstance(v.get("verdicts"), dict):
-        r["verdicts"] = {str(k): x.get("verdict") for k, x in v["verdicts"].items()}
     verdict = parse_verdict(v.get("text")) if v.get("status") == "ok" else "error"
     if verdict == "pass":
         r["status"] = "pass"

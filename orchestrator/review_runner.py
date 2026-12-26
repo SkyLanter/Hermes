@@ -27,8 +27,9 @@ def command(settings: dict, prompt_file: Path):
     """(argv, stdin text or None)."""
     prov, model = settings["provider"], settings["model"]
     if prov == "claude-cli":
-        return ([settings.get("cli") or "claude", "-p", "--model", model, "--tools", "", "--strict-mcp-config",
-                 "--no-session-persistence"], prompt_file.read_text(encoding="utf-8"))
+        return ([settings.get("cli") or "claude", "-p", "--model", reviewer_slot.claude_alias(model),
+                 "--tools", "", "--strict-mcp-config", "--no-session-persistence"],
+                prompt_file.read_text(encoding="utf-8"))
     if prov == "codex-cli":
         extra = [] if model == "codex" else ["-m", model]
         return ([settings.get("cli") or "codex", "exec", "--sandbox", "read-only", *extra, "-"],

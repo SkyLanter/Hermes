@@ -413,6 +413,19 @@ def force_off(path, by):
         return backup
 
 
+class SettingsError(ValueError):
+    """Reviewer settings file problem (CLI exit 1), not a bad argument (CLI exit 2)."""
+
+
+def _load_settings(path):
+    try:
+        return load(path)
+    except json.JSONDecodeError:
+        raise SettingsError("bad settings")
+    except ValueError as e:
+        raise SettingsError(str(e))
+
+
 class Parser(argparse.ArgumentParser):
     def error(self, message):
         print(f"Reviewer: did not understand ({message}), nothing changed.")
@@ -482,20 +495,20 @@ def main(argv=None):
                 print("Reviewer: not set up (settings file missing), reviews are held.")
                 return 1
             with locked(path):
-                reply = line_for(load(path))
+                reply = line_for(_load_settings(path))
             if a.cmd == "say":
                 log_say(path, text, reply)
             print(reply)
             return 0
         try:
             with locked(path):
-                load(path)
+                _load_settings(path)
         except ValueError:
             if action != "off":
                 raise
             backup = force_off(path, by)  # lock, reload, back up the bad file, write a minimal OFF config
         with locked(path):
-            cfg = load(path)
+            cfg = _load_settings(path)
             if action in ("on", "off"):
                 new = {**cfg, "enabled": action == "on"}
             elif not (model or provider or cli):
@@ -521,11 +534,12 @@ def main(argv=None):
         print(reply)
         return 0
     except ValueError as e:
-        why = "settings file unreadable" if isinstance(e, json.JSONDecodeError) or str(e) == "bad settings" else str(e)
+        bad_file = isinstance(e, (SettingsError, json.JSONDecodeError)) or str(e) == "bad settings"
+        why = "settings file unreadable" if bad_file else str(e)
         if a.cmd == "say":
             log_say(path, text, "failed: " + why)
         print(f"Reviewer: {why}, nothing changed.")
-        return 1 if why == "settings file unreadable" else 2
+        return 1 if bad_file else 2
     except (OSError, TimeoutError) as e:
         if a.cmd == "say":
             log_say(path, text, "failed: " + type(e).__name__)

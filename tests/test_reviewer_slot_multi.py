@@ -434,6 +434,35 @@ class Shipped(Base):
         self.assertEqual((first["provider"], first["model"], first["cli"]), ("codex-cli", "codex", "codex"))
         self.assertEqual(x["reviewers"][1]["name"], "opus-5.6")
 
+    def test_opus_command_uses_canonical_model_id(self):
+        import review_runner
+        prompt = self.root / "p.md"
+        prompt.write_text("Review this", encoding="utf-8")
+        argv, stdin = review_runner.command(dict(R1), prompt)
+        self.assertEqual(argv[:4], [CLAUDE, "-p", "--model", "claude-opus-5-6"])
+        self.assertEqual(stdin, "Review this")
+
+    def test_limit_verdicts_recorded_per_reviewer(self):
+        self.cfgfile(dict(NEW, reviewers=[dict(D1), dict(R1)], enabled=True))
+        plan = self.gate_plan()
+        def start(root, plan, settings, out_path):
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps({"status": "limit", "reset_at": 9999999999.0,
+                "verdicts": {"deepseek-1214": {"verdict": "limit"}, "opus-5.6": {"verdict": "error"}}}),
+                encoding="utf-8")
+        out1 = reviewer_gate.gate(self.root, plan, start, lambda m: None, lambda *a: None, now=100.0)
+        out2 = reviewer_gate.gate(self.root, plan, start, lambda m: None, lambda *a: None, now=101.0)
+        self.assertEqual((out1, out2), ("running", "running"))
+        self.assertEqual(plan["reviewer"]["status"], "waiting-limit")
+        self.assertEqual(plan["reviewer"]["verdicts"], {"deepseek-1214": "limit", "opus-5.6": "error"})
+
+    def test_cli_bad_settings_file_exits_1(self):
+        import reviewer_slot
+        bad = dict(NEW, reviewers=[{k: v for k, v in R1.items() if k != "cli"}])
+        p = self.cfgfile(bad)
+        self.assertEqual(reviewer_slot.main(["status", "--config", str(p)]), 1)
+        self.assertEqual(reviewer_slot.main(["on", "--config", str(p)]), 1)
+
 
 class DiffBig(Base):
     def test_h_results_trimmed_but_pr_diff_always_kept(self):
