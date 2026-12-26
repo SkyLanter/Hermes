@@ -80,7 +80,7 @@ c8f464a39d3db57cf7b2a14567dca39f2ba87eddb10fee5568e91144e95c88e8    42928  plugi
 166a1ece6c3aede0bc7de5cf974440c5d3d77fbf636ad39ee80225fdafce72b2    12026  plugins/refusal-router/router.yaml  | NUC2:C:\hermes\home\plugins\refusal-router
 e4b9a6be4424e89188b1ca421f46c4e01b52db69250a31421eac4f806e00cafb     7148  plugins/refusal-router/test_openkodo.py  | NUC2:C:\hermes\home\plugins\refusal-router
 f902016e7417ca457420b9059f66ec8ce65e19f992f6518b60d652728424c5ac    76636  plugins/refusal-router/test_router.py  | NUC2:C:\hermes\home\plugins\refusal-router
-470f12fd075a94233c3762df61a6218d63bb93968c8269bafe33bb1932e5b2f6     7027  rules/rules.md  | NUC3:Hermes/Memory/rules.md (Dec 26, reminder rule added)
+a6d80e84846642e9c3eca54fbbbff15708ea0b960eaa73e81d41db73d77464fb     7143  rules/rules.md  | NUC3:Hermes/Memory/rules.md (Dec 26, reminder rule added)
 5675cacc31d4fdddadf731475858688323176543850760365a700bc5901b55ea      446  scripts/admin/admin-setup-hermes.ps1  | NUC3 live C:/AI/admin-setup-hermes.ps1 (Dec 25 admin fix)
 563c06f2e154b40fcdc1729fa984066bd1b34fbf7bcd59d97f7575724712150e      322  scripts/admin/startup-vbs/AI-device-router-worker.vbs  | NUC3 live Startup folder (Dec 25 elevated launcher)
 80e0a43a398d09151250f1be2089dde339dd76d3621ec98d169ee18c75f8b552      344  scripts/admin/startup-vbs/Hermes_web_autostart.vbs  | NUC3 live Startup folder (Dec 25 elevated launcher)
