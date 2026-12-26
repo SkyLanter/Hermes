@@ -111,7 +111,11 @@ def compact_material(plan: dict, cap=COMPACT_CAP, blocks=None) -> str:
                    if results else 0)
     head_room = max(0, cap - diff_reserve - res_reserve - 3 * sep)
     head_c = _cut(head, head_room, "\n[goal cut at 12KB]\n") if head else ""
-    res_room = min(len(results.encode("utf-8")), res_reserve) if results else 0
+    res_room = 0
+    if results:
+        fixed = len(head_c.encode("utf-8")) + sep + (sep if diffs else 0) + diff_reserve
+        res_room = min(len(results.encode("utf-8")), max(res_reserve, cap - fixed))
+        res_room = max(0, min(res_room, cap - len(head_c.encode("utf-8")) - sep - (sep if diffs else 0) - 1))
     res_c = _cut(results, res_room, res_marker) if results and res_room > 0 else ""
     used = len(head_c.encode("utf-8"))
     if head_c and (res_c or diffs):

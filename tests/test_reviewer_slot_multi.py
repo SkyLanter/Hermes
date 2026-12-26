@@ -653,5 +653,40 @@ class DiffBig(Base):
         self.assertLessEqual(len(prompt.encode("utf-8")), 12288)
 
 
+    def test_long_results_use_leftover_room(self):
+        import review_runner
+        brief = self.root / "brief.md"
+        result = self.root / "result.md"
+        brief.write_text("b", encoding="utf-8")
+        result.write_text("".join(f"result line {i:04d} abcdefghijklmnopqrstuvwxyz\n" for i in range(400)),
+                          encoding="utf-8")
+        plan = {"goal": "g", "boss_words": "b", "done_means": "d", "results": [str(result)],
+                "opened_prs": [{"repo": "x/y", "num": 11}]}
+        self.cfgfile(NEW)
+        pf, out_f = self.root / "plan.json", self.root / "out.json"
+        pf.write_text(json.dumps(plan), encoding="utf-8")
+        prompts = []
+        real_run = review_runner.subprocess.run
+
+        def fake_gh(argv, **kw):
+            return SimpleNamespace(returncode=0, stdout=b"diff --git a/x b/x\n+small\n", stderr=b"")
+
+        def fake_reviewer(argv, **kw):
+            prompts.append(kw.get("input") or b"")
+            return SimpleNamespace(returncode=0, stdout=b"ok\nREVIEW: PASS", stderr=b"")
+
+        review_runner.subprocess.run = fake_gh
+        try:
+            review_runner.run(pf, self.root / "orchestrator" / "reviewer.json", out_f, runner=fake_reviewer)
+        finally:
+            review_runner.subprocess.run = real_run
+        prompt = prompts[0].decode("utf-8", "replace")
+        self.assertIn("[results cut at 12KB]", prompt)
+        self.assertIn("result line 0200", prompt)
+        self.assertIn("--- PR x/y#11 diff ---", prompt)
+        self.assertGreater(len(prompt.encode("utf-8")), 10000)
+        self.assertLessEqual(len(prompt.encode("utf-8")), 12288)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

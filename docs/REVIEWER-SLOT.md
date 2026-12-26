@@ -27,9 +27,17 @@ Shipped config (enabled false):
   "reviewers": [
     {"name": "deepseek-1214", "provider": "custom:openkodo", "model": "deepseek-v4.1-flash-1214", "cli": "hermes"},
     {"name": "opus-5.6", "provider": "claude-cli", "model": "opus-5.6", "cli": "C:\\Users\\skyla\\.local\\bin\\claude.exe"}
-  ]
+  ],
+  "fallback_model": null,
+  "auto_review_scope": "code-pr-tuning",
+  "when_limit_hit": "queue-until-reset",
+  "max_fix_rounds": 3,
+  "updated_at": "2026-12-26T01:40:00-08:00",
+  "updated_by": "worker-reviewer-slots"
 }
 ```
+`max_fix_rounds` (0 to 10, shipped 3), `auto_review_scope` and `when_limit_hit` may be omitted in
+a hand written file; the loader fills them from the defaults shown above.
 
 ## Order
 
@@ -52,9 +60,13 @@ reviewer name (verdict, text), so one reviewer's answer never overwrites another
 ## Compact diff limit
 
 Every reviewer receives the same prompt, and that prompt stays under 12 KB (12288 bytes).
-Longer result notes are cut first (marked `[results cut at 12KB]`), and if the PR diff itself
-is over the limit it is cut and ends with `[compact diff cut at 12KB]`. The PR diff block is
-never dropped for other material.
+
+- If the goal head, result notes and PR diff all fit, the prompt is left untouched.
+- When it is over, the goal head is cut first (marked `[goal cut at 12KB]`) to leave room.
+- Result notes keep a section: full when they fit in the room left, otherwise trimmed and marked
+  `[results cut at 12KB]`.
+- The PR diff always stays. A small diff is kept whole; a large one keeps at least half the 12 KB
+  and is cut with `[compact diff cut at 12KB]` if it is still over.
 
 ## Old single entry files still work
 
