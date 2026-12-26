@@ -1430,6 +1430,9 @@ const VOLATILE_KEYS: &[&str] = &[
     "updated_text",
     "router_line",
     "today_pt",
+    "cache",
+    "status_fresh",
+    "status_as_of_pt",
 ];
 
 fn keep_keys(v: &Json, keys: &[&str]) -> Json {
@@ -1837,6 +1840,18 @@ pub fn summary_lines(snap: &Json) -> Vec<String> {
         g(snap, &["limits", "claude", "five_hour_used"]).and_then(|x| x.as_str()).unwrap_or("unknown"),
         g(snap, &["limits", "opencode", "present"]).and_then(|x| x.as_bool()).unwrap_or(false)
     ));
+    if let Some(c) = snap.get("cache") {
+        out.push(format!(
+            "CACHE source={} hit={} fresh={} age_secs={} max_age_secs={} cached_at=\"{}\" reason={}",
+            c.get("source").and_then(|x| x.as_str()).unwrap_or("?"),
+            c.get("hit").and_then(|x| x.as_bool()).unwrap_or(false),
+            c.get("fresh").and_then(|x| x.as_bool()).unwrap_or(false),
+            c.get("age_secs").and_then(|x| x.as_i64()).unwrap_or(-1),
+            c.get("max_age_secs").and_then(|x| x.as_i64()).unwrap_or(-1),
+            c.get("cached_at_pt").and_then(|x| x.as_str()).unwrap_or(""),
+            c.get("reason").and_then(|x| x.as_str()).unwrap_or("")
+        ));
+    }
     out.push(format!("HASH {}", g(snap, &["stable_hash"]).and_then(|x| x.as_str()).unwrap_or("")));
     out
 }
