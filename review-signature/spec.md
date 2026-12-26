@@ -16,7 +16,7 @@ Every review of a PR or code change leaves a signature that says who reviewed it
 
 ## 2. Language choice
 
-Python. Boss's Rust-by-default rule has a stated exception here because this is job and ledger tooling: it glues git trailers, `gh`/PR comments, JSONL files and the Hermes JOBS.md table, all of which are scripted in Python on these machines. The brief for this work item also pins Python. No long-lived service is added, so there is no runtime or performance reason to pick Rust. This spec records that reason as required.
+Python 3.11 or newer. Boss's Rust-by-default rule has a stated exception here because this is job and ledger tooling: it glues git trailers, `gh`/PR comments, JSONL files and the Hermes JOBS.md table, all of which are scripted in Python on these machines. The brief for this work item also pins Python. No long-lived service is added, so there is no runtime or performance reason to pick Rust. This spec records that reason as required.
 
 ## 3. Review record schema
 
@@ -36,7 +36,7 @@ One review = one JSON object. Field names are exact and fixed.
 | `source` | string | yes | actual hostname of the worker that recorded the review, e.g. `NUC3`. Default: `socket.gethostname()`. A caller may pass a more specific origin like `NUC3:orchestrator`, always starting with the hostname. |
 | `notes` | string or null | no | one short line, optional, no secrets. |
 | `pr_url` | string or null | no | PR URL when known. |
-| `dedupe_key` | string | yes (derived) | `repo + "|" + sha12 + "|" + reviewer_name + "|" + verdict`, see 4.2. |
+| `dedupe_key` | string | yes (derived) | `repo + "|" + sha12 + "|" + reviewer_name + "|" + reviewer_model + "|" + verdict`, see 4.2. |
 
 Validation rules enforced by `record()`:
 - `commit_sha` must be 40 lowercase hex chars; `sha12 = commit_sha[:12]`.
@@ -49,7 +49,7 @@ Validation rules enforced by `record()`:
 Example record:
 
 ```json
-{"schema":"review-sig/1","reviewer_name":"Opus","reviewer_model":"claude-opus-4-6","verdict":"OK","repo":"sassy-closet/shop","pr_number":42,"commit_sha":"3f9a1c0d2b7e4f5a6b8c9d0e1f2a3b4c5d6e7f80","sha12":"3f9a1c0d2b7e","reviewed_at":"2026-12-26T01:20:13-08:00","source":"NUC3","notes":null,"pr_url":null,"dedupe_key":"sassy-closet/shop|3f9a1c0d2b7e|Opus|OK"}
+{"schema":"review-sig/1","reviewer_name":"Opus","reviewer_model":"claude-opus-4-6","verdict":"OK","repo":"sassy-closet/shop","pr_number":42,"commit_sha":"3f9a1c0d2b7e4f5a6b8c9d0e1f2a3b4c5d6e7f80","sha12":"3f9a1c0d2b7e","reviewed_at":"2026-12-26T01:20:13-08:00","source":"NUC3","notes":null,"pr_url":null,"dedupe_key":"sassy-closet/shop|3f9a1c0d2b7e|Opus|claude-opus-4-6|OK"}
 ```
 
 ## 4. Ledger
@@ -59,12 +59,12 @@ Example record:
 - Path: `C:/AI/shared/review-ledger.jsonl` (exact, fixed constant `LEDGER_PATH` in `review_sig`). One shared file for all devices and all repos.
 - Format: append-only JSONL. One JSON object per line, one line per review record matching section 3, UTF-8, `\n` line endings, no blank lines, no trailing commas, no wrapping array.
 - Append only: records are never edited or deleted. A correction is a new record line (for example a new review with verdict `FAIL` or `OK` at the same sha). Readers take the last line per dedupe key and the last `reviewed_at` per `(sha12, reviewer_name)` as current.
-- Concurrency: append using one binary `os.write` of one line ending in `\n`; if the existing file does not end in a newline a leading `\n` is added first so the new record never glues onto the last line. A lock file `C:/AI/shared/review-ledger.jsonl.lock` created with `O_CREAT|O_EXCL` guards concurrent writers, released after write; a lock older than 60 s is broken, and a held lock retries briefly then fails loudly.
+- Concurrency: append using one binary `os.write` of one line ending in `\n`; if the existing file does not end in a newline a leading `\n` is added first so the new record never glues onto the last line. A lock file `C:/AI/shared/review-ledger.jsonl.lock` created with `O_CREAT|O_EXCL` holds `<host> <pid> <time>`; a same-host lock whose pid is gone is broken at once, another host's lock is broken after 300 s, and a held lock retries briefly then fails loudly.
 - Creation: if the ledger file does not exist, the first append creates it. Never pre-seed it with fake rows.
 
 ### 4.2 Dedupe key
 
-Key = `repo` + `sha12` + `reviewer_name` + `verdict`, joined with a pipe: `"<repo>|<sha12>|<reviewer_name>|<verdict>"`. `repo` was added after the independent review (F7): without it the same sha in two repos collided and returned the other repo's record. Time and model are deliberately NOT in the key. Behavior:
+Key = `repo` + `sha12` + `reviewer_name` + `verdict`, joined with a pipe: `"<repo>|<sha12>|<reviewer_name>|<reviewer_model>|<verdict>"`. `repo` was added after the independent review (F7) and `reviewer_model` after review round 2: without repo the same sha in two repos collided, and without model a different model under the same reviewer name silently reused the old record and attributed the signature to the wrong model. Time is deliberately NOT in the key. Behavior:
 - `append_ledger(record)` computes the key. If any existing line already has the same key, it is a no-op: it does not append and returns the existing record with `"appended": false`.
 - Otherwise it appends and returns the written record with `"appended": true`.
 - The same sha reviewed again by the same reviewer with a changed verdict has a new key (different verdict) and is appended as a new line. Review by a different reviewer is a new key. A re-review by the same reviewer with the same verdict at a later time is deduped and NOT appended; to force a fresh timestamp the caller must change reviewer_name or verdict, or keep a separate record outside the ledger. This is the stated tradeoff of the brief's dedupe key.
@@ -143,8 +143,8 @@ A record matches a change when `record.repo == change.repo` and `record.sha12 ==
 ### 6.3 Sort rules (highest priority first)
 
 1. Tier 0, UNREVIEWED: no matching record at all, or only STALE records (reviewed an older sha, current sha never reviewed). Sorted inside the tier by `committed_at` ascending (oldest unreviewed change first); missing `committed_at` sorts last inside the tier; tiebreak `sha12` ascending then `repo` ascending.
-2. Tier 1, FAIL: latest matching record has `verdict == FAIL`. Sorted by that record's `reviewed_at` ascending (oldest failure first); tiebreak `sha12` ascending then `repo`.
-3. Tier 2, OK: latest matching record has `verdict == OK`. Sorted by `reviewed_at` ascending (oldest signed off first, so Boss re-reviews the oldest signature first); tiebreak `sha12` ascending then `repo`.
+2. Tier 1, FAIL: any matching record at the current sha has `verdict == FAIL` (both reviewers must say OK for a change to be OK). Sorted by the latest matching record's `reviewed_at` ascending (oldest failure first); tiebreak `sha12` ascending then `repo`.
+3. Tier 2, OK: matching records exist and none is FAIL. Sorted by the latest matching record's `reviewed_at` ascending (oldest signed off first, so Boss re-reviews the oldest signature first); tiebreak `sha12` ascending then `repo`. On equal `reviewed_at` values the last ledger line wins. A change with no `repo` never matches a record.
 
 Each output row carries: `rank` (1-based), `tier` (`UNREVIEWED` | `FAIL` | `OK`), `repo`, `pr_number`, `sha12`, `title`, `status`, `reviewer_name`, `reviewer_model`, `verdict` (null for unreviewed), `reviewed_at` (null for unreviewed), `age_days` (whole days from `reviewed_at` to now, null when unreviewed), `stale` (bool).
 
@@ -164,7 +164,7 @@ Total: 3   Unreviewed: 1   Failed: 1   Signed OK: 1
 Rules:
 - Header states the sort rule in words and the `as of` time in ISO 8601 with offset and the ` PT` marker when the time is Pacific.
 - Columns are fixed width, space padded, left aligned; `TIER` is 10 chars (`UNREVIEWED`, `FAIL`, `OK`); `REVIEWED_AT` shows `never` for unreviewed; nulls show `-`.
-- Rows are ordered by `rank` exactly as returned by `rereview_order`.
+- Rows are ordered by `rank` exactly as returned by `rereview_order`; long values are truncated with `..` to keep columns aligned (the row data keeps the full values).
 - Summary counts derive from the rows; they are never typed by hand.
 - No ANSI color, no box drawing that breaks in a plain terminal, no em or en dashes.
 
@@ -189,11 +189,11 @@ Module `review_sig` (Python), constant `LEDGER_PATH = "C:/AI/shared/review-ledge
 - `review_sig.jobs_activity_line(record: dict) -> str`
   Returns the single JOBS.md activity line from 5.3.
 - `review_sig.rereview_order(changes: list[dict], records: list[dict] | None = None) -> list[dict]`
-  Implements section 6. When `records` is None, calls `read_ledger()`; a path string is also accepted. Returns ranked rows as in 6.3. `stale` is true only when the change's current sha has no review while the same PR has a review at another sha.
+  Implements section 6; non-dict entries in `changes` are skipped. When `records` is None, calls `read_ledger()`; a path string is also accepted. Returns ranked rows as in 6.3. `stale` is true only when the change's current sha has no review while the same PR has a review at another sha.
 - `review_sig.render_queue(ordered: list[dict], now: str | None = None) -> str`
   Implements 6.4 on the output of `rereview_order`. `now` defaults to current local time; the header time is shown in Pacific with a literal ` PT` suffix. Long values are truncated with `..` to keep columns aligned.
 - `review_sig.publish_review(result: dict, *, repo_dir: str | None = None, dry_run: bool = True, post_comment: bool = False, amend_trailer: bool = False, jobs_md: str | None = None, ledger_path: str = LEDGER_PATH, run=None) -> dict`
-  Orchestrates one review publication. Steps: (a) build and validate the record, (b) build `trailer`, `comment`, `jobs_line`, (c) when `dry_run` is True (default) write nothing anywhere and return the payloads with `"applied": false` and a read-only `duplicate` flag; when `dry_run` is False append one deduped ledger line and apply only what the caller enabled: `amend_trailer` adds a review marker commit carrying the trailer (never rewrites the reviewed commit; refused on `master`, detached HEAD or with staged changes; never pushes), `post_comment` posts the PR comment through `gh pr comment` unless an identical comment body already exists (pre-checked with `gh api ... --paginate --slurp`; a failed pre-check skips the post), `jobs_md` appends the single JOBS.md line if absent. Notes are published with `@`, `<` and `>` neutralized. Optional-writer failures are collected in `"errors"`, never raised. Returns `{"record", "ledger": {"appended": bool}, "trailer", "comment", "jobs_line", "applied": bool, "duplicate": bool, "errors": [...]}`.
+  Orchestrates one review publication. Steps: (a) build and validate the record, (b) build `trailer`, `comment`, `jobs_line`, (c) when `dry_run` is True (default) write nothing anywhere and return the payloads with `"applied": false` and a read-only `duplicate` flag; when `dry_run` is False append one deduped ledger line and apply only what the caller enabled: `amend_trailer` adds a review marker commit carrying the trailer (never rewrites the reviewed commit; refused on `master`, detached HEAD or with staged changes; never pushes), `post_comment` posts the PR comment through `gh pr comment` unless an identical comment body already exists (pre-checked with `gh api ... --paginate --slurp`; a failed pre-check skips the post), `jobs_md` appends the single JOBS.md line if absent. All free text in the PR comment (reviewer, model, source, notes) is published with `@`, `<` and `>` neutralized, and trailer fields reject newlines. Optional-writer failures are collected in `"errors"`, never raised. Returns `{"record", "ledger": {"appended": bool}, "trailer", "comment", "jobs_line", "applied": bool, "duplicate": bool, "errors": [...]}`.
 - CLI `review_sig.py add ... --ledger PATH` (`--ledger` required, the live ledger is never a default) and `review_sig.py queue --changes FILE --ledger PATH [--now ISO]`.
 
 ## 8. Wiring (piece 4 reference, staged)

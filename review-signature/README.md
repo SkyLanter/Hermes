@@ -7,13 +7,14 @@ as a git commit trailer and a PR comment, one line in the Hermes JOBS.md activit
 one shared JSONL ledger. A sorted queue shows Boss what to re-review first: never-reviewed
 changes first, then the oldest signed-off first.
 
-Language: Python, a deliberate exception to Boss's Rust default. This is git, gh, JSONL and
-JOBS.md glue with no service or performance need (same reason recorded in `spec.md` section 2).
+Language: Python 3.11 or newer, a deliberate exception to Boss's Rust default. This is git, gh,
+JSONL and JOBS.md glue with no service or performance need (same reason recorded in `spec.md`
+section 2).
 
 ## Files
 
 - `review_sig.py`: the whole system (core, formatters, adapter, CLI).
-- `test_review_sig.py`: 24 tests, temp ledgers only, never writes the real ledger.
+- `test_review_sig.py`: 28 tests, temp ledgers only, never writes the real ledger.
 - `spec.md`: the design spec, updated for the fixes listed below.
 
 ## Quick start
@@ -28,7 +29,7 @@ Python API:
     import review_sig as rs
     rec = rs.record("Opus", "claude-opus-5-6", "OK", "SkyLanter/Hermes", 4, "<40-hex>",
                     reviewed_at="2026-12-26T01:20:13-08:00", source="NUC3")
-    rs.append_ledger(rec)                       # deduped, locked, one JSON line
+    rs.append_ledger(rec, ledger_path="path/to/review-ledger.jsonl")  # deduped, locked, one JSON line
     rs.trailer_line(rec)                        # Reviewed-by: ... sha=<sha12> verdict=OK
     rs.pr_comment_block(rec)                    # deterministic markdown block
     rs.jobs_activity_line(rec)                  # - <PT time> PT | review signature: ... | owner: review_sig
@@ -58,9 +59,10 @@ amend_trailer=False, jobs_md=None, ledger_path=LEDGER_PATH, run=None)`:
 ## Rules baked in
 
 - Ledger: `C:/AI/shared/review-ledger.jsonl`, append-only JSONL, one line per review, locked
-  append (stale lock older than 60 s is broken). Malformed lines are skipped on read.
-- Dedupe key: `repo|sha12|reviewer_name|verdict`. Same review twice is a no-op; a new verdict,
-  reviewer, repo or sha appends a new line.
+  append. The lock names its host and pid: a same-host dead pid is broken at once; another
+  host's lock is broken after 300 s. Malformed lines are skipped on read.
+- Dedupe key: `repo|sha12|reviewer_name|reviewer_model|verdict`. Same review twice is a no-op; a
+  new verdict, reviewer, model, repo or sha appends a new line.
 - `reviewed_at` must carry a UTC offset; shapes with no seconds, fractional seconds or a space
   separator are normalized to `YYYY-MM-DDTHH:MM:SS+HH:MM` so the trailer always matches
   `^Reviewed-by: (?P<reviewer>.+?) (?P<model>\S+) (?P<at>...\d{2}:\d{2}:\d{2}(?:[+-]\d{2}:\d{2}|Z)) sha=(?P<sha12>[0-9a-f]{12}) verdict=(OK|FAIL)$`.
@@ -74,7 +76,13 @@ amend_trailer=False, jobs_md=None, ledger_path=LEDGER_PATH, run=None)`:
   pick the last ledger line; a change without a repo never matches a record.
 - Ledger append is one binary write under the lock and repairs a missing final newline
   instead of gluing the new record onto the last line. `--ledger` is required on the CLI
-  `add` command so a bare command can never write the live ledger.
+  `add` command so a bare command can never write the live ledger. All free text in the PR
+  comment and the trailer fields is mention and HTML neutralized; bad `changes` entries are
+  skipped by the queue; the CLI reports bad input without a traceback.
+
+## Environment
+
+Python 3.11+ (uses `datetime.fromisoformat` shapes such as `T01:20-08:00` and `Z`).
 
 ## Fixes over the first staged copy (work item W-20261226-011606-d82c80)
 

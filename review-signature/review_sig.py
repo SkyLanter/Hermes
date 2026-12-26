@@ -83,7 +83,7 @@ def validate(r):
         raise ValueError("reviewer_name must use single spaces")
     out["reviewed_at"] = parse_ts(out["reviewed_at"]).isoformat(timespec="seconds")
     out.update(schema=SCHEMA, pr_number=pr, sha12=sha[:12], notes=r.get("notes"), pr_url=r.get("pr_url"),
-               dedupe_key="%s|%s|%s|%s" % (out["repo"], sha[:12], out["reviewer_name"], out["verdict"]))
+               dedupe_key="%s|%s|%s|%s|%s" % (out["repo"], sha[:12], out["reviewer_name"], out["reviewer_model"], out["verdict"]))
     return {k: out[k] for k in FIELDS}
 
 
@@ -98,17 +98,44 @@ def record(reviewer_name, reviewer_model, verdict, repo, pr_number, commit_sha,
         "notes": notes, "pr_url": pr_url})
 
 
-def _lock(path, timeout=2.0, stale=60.0):
+def _pid_alive(pid):
+    if os.name == "nt":
+        import ctypes
+        h = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return False
+        ctypes.windll.kernel32.CloseHandle(h)
+        return True
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _lock_expired(lock, stale):
+    try:
+        parts = Path(lock).read_text(encoding="utf-8", errors="replace").split()
+        host = parts[0] if parts else ""
+        pid = int(parts[1]) if len(parts) > 1 else 0
+        if host == socket.gethostname() and pid > 0:
+            return not _pid_alive(pid)
+        return time.time() - os.path.getmtime(lock) > stale
+    except (OSError, ValueError):
+        return False
+
+
+def _lock(path, timeout=2.0, stale=300.0):
     lock, end = path + ".lock", time.time() + timeout
     while True:
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, ("%d %.3f" % (os.getpid(), time.time())).encode())
+            os.write(fd, ("%s %d %.3f" % (socket.gethostname(), os.getpid(), time.time())).encode())
             return fd, lock
         except FileExistsError:
             try:
                 st = os.stat(lock)
-                if time.time() - st.st_mtime > stale and os.stat(lock).st_mtime_ns == st.st_mtime_ns:
+                if _lock_expired(lock, stale) and os.stat(lock).st_mtime_ns == st.st_mtime_ns:
                     os.unlink(lock)
             except OSError:
                 pass
@@ -190,20 +217,23 @@ def append_trailer(msg, line):
     return out + keep
 
 
+def _esc(v):
+    return str(v).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("@", "@\u200b")
+
+
 def pr_comment_block(rev):
     rev = validate(rev)
     out = ["### Review signature",
-           "- Reviewer: %s (%s)" % (rev["reviewer_name"], rev["reviewer_model"]),
+           "- Reviewer: %s (%s)" % (_esc(rev["reviewer_name"]), _esc(rev["reviewer_model"])),
            "- Verdict: %s" % rev["verdict"],
            "- Commit: %s (%s)" % (rev["sha12"], rev["commit_sha"]),
            "- Reviewed at: %s" % rev["reviewed_at"],
-           "- Source: %s" % rev["source"],
+           "- Source: %s" % _esc(rev["source"]),
            "- Schema: %s" % rev["schema"]]
     if rev["pr_number"] is not None:
         out.append("- PR: #%d" % rev["pr_number"])
     if rev.get("notes"):
-        note = rev["notes"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("@", "@\u200b")
-        out.append("- Notes: %s" % note)
+        out.append("- Notes: %s" % _esc(rev["notes"]))
     return "\n".join(out)
 
 
@@ -233,6 +263,7 @@ def rereview_order(changes, records=None):
             except (ValueError, TypeError):
                 pass
     rows = [(parse_ts(r["reviewed_at"]), i, r) for i, r in enumerate(rows)]
+    changes = [c for c in (changes or []) if isinstance(c, dict)]
     now, out, src = datetime.now(timezone.utc), [], {}
     for c in changes:
         repo, sha12, prn = c.get("repo"), _sha12(c), c.get("pr_number")
@@ -283,7 +314,7 @@ def _fit(v, w):
 
 def render_queue(ordered, now=None):
     """Fixed-column plain-text re-review queue plus derived summary counts."""
-    cols = (("RANK", 5), ("TIER", 10), ("REPO", 24), ("PR", 5), ("SHA12", 13),
+    cols = (("RANK", 5), ("TIER", 10), ("REPO", 30), ("PR", 8), ("SHA12", 13),
             ("VERDICT", 8), ("REVIEWED_AT", 26), ("REVIEWER/MODEL", 0))
 
     def line(vals):
@@ -328,6 +359,7 @@ def _amend(repo_dir, rec, trailer, run):
     msg = git("log", "-1", "--format=%B")
     if trailer in msg.splitlines():
         return False
+    git("merge-base", "--is-ancestor", rec["commit_sha"], "HEAD")
     git("diff", "--cached", "--quiet")
     body = "review signature: sha=%s\n\n%s\n" % (rec["sha12"], trailer)
     if head == rec["commit_sha"]:
@@ -336,7 +368,7 @@ def _amend(repo_dir, rec, trailer, run):
     os.close(fd)
     try:
         Path(tmp).write_bytes(body.encode("utf-8"))
-        git("commit", "--allow-empty", "--no-verify", "-F", tmp)
+        git("commit", "--allow-empty", "-F", tmp)
     finally:
         os.unlink(tmp)
     return True
@@ -455,7 +487,7 @@ def main(argv=None):
         ch = json.loads(Path(ns.changes).read_text(encoding="utf-8")) if ns.changes else []
         print(render_queue(rereview_order(ch, ns.ledger), ns.now))
         return 0
-    except (ValueError, TypeError, OSError, RuntimeError) as e:
+    except (ValueError, TypeError, AttributeError, OSError, RuntimeError) as e:
         print("error: %s" % (e,), file=sys.stderr)
         return 2
 
