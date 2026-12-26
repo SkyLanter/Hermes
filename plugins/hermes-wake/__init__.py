@@ -48,7 +48,7 @@ DEFAULTS = dict(E.DEFAULTS, **{
     "limits_claude": "C:/Users/skyla/Documents/HermesVault/Hermes/Memory/live/claude-limit-nuc1.txt",
     "limits_opencode": "C:/hermes/home/cache/opencode-limit.txt",
     "collector_bin": str(_PKG_DIR / "collector" / "wake-collector.exe"),
-    "nudge_cooldown_seconds": 30, "turn_active_seconds": 45,
+    "nudge_cooldown_seconds": 30, "turn_active_seconds": 45, "interval_seconds": 120, "hyper_proactive": True,
 })
 
 

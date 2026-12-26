@@ -17,6 +17,7 @@ MODEL = "deepseek-v4.1-flash-1214"
 FAST_PLANNER = True  # batched per-tick reads and one results scan; tests flip it off to compare against the old path
 import review_gate, review_runner  # Reviewer slot, beside this file
 import planner_speed  # Batch planner reads, short inbox backoff, tick timing (beside this file)
+import hyper_proactive  # hyper proactive round 2 (orchestrator side)
 DEFAULT_MANAGER = ["hermes", "chat", "-Q", "--provider", "custom:vercel", "-m", MODEL, "--reasoning", "max", "--reasoning", "max",
                    "--query-file", "{prompt_file}"]
 MAX_SUBAGENTS = 28  # 14 jobs per worker x 2 workers (NUC 2 + NUC 3); excess briefs wait in the queue until a worker has room
@@ -1264,6 +1265,10 @@ def due(item: Path, conf: Path) -> bool:
 def send_reports(root: Path, log, cache=None):
     """Never raises: reporting must not break the orchestrator."""
     try:
+        try:
+            hyper_proactive.emit_merged_reports(root / "orchestrator", root / "orchestrator" / "prs.json", log)
+        except Exception:
+            pass
         od = root / "orchestrator"
         since = report_since(od)
         if since is None:
@@ -1477,6 +1482,7 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
     stems = {b["stem"] for _, plan in active for b in plan["briefs"] if b.get("stem")}
     index = find_folders(results_root, stems, cache=cache) if stems else {}
     review_cfg = review_settings(od, cache) if active else None
+    queued_total = 0
     for p, plan in active:
         prev = {"state": plan.get("state"), "occurrence": plan.get("occurrence")}  # for save_plan without re-reading
         review_gate.collect(plan, od / "reviews", stem_for, review_cfg)
@@ -1501,7 +1507,12 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
         except Exception as e:  # reading signals must never stop the work itself
             log(f"SIGNALS not read for {plan.get('work_id')}: {type(e).__name__}: {e}")
 
-        router_bad = [s for s, st in states.items() if st in BAD]
+        # hyper proactive: failed pieces are relaunched at once with a fresh attempt stem
+        # (never relaunch a plan that is on hold or has a sticky reviewer block)
+        if not plan.get("hold") and not review_gate.sticky(plan):
+            hyper_proactive.plan_relaunches(plan, states, log=log)
+        relaunched_from = {b["relaunch_of"] for b in plan["briefs"] if b.get("relaunch_of")}
+        router_bad = [s for s, st in states.items() if st in BAD and s not in relaunched_from]
         problems = [f"{s} is {states[s]}" for s in router_bad] + [f"{s} failed content check: {why}" for s, why in content_bad.items()]
         note = "; ".join(problems)
         new_state = "running"
@@ -1517,28 +1528,25 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
             if review_gate.sticky(plan):
                 note = review_gate.reason(plan)
         else:
-            # Per-piece gate: queue every brief whose own inputs have passed, all in this same tick.
+            # Hyper proactive: per-piece gate, queue only as many pieces as free worker slots.
+            # A brief whose folder already exists has run (or is running): never queue twice.
             for b in plan["briefs"]:
-                if passed[b["stem"]] or b.get("queued") or plan.get("hold"):
-                    continue
-                if folders[b["stem"]] is not None:  # already ran (or is running): never queue twice
+                if folders.get(b["stem"]) is not None and not passed.get(b["stem"]):
                     b["queued"] = True
-                    continue
-                if not piece_ready(plan, b, passed):
-                    continue
-                if float(b.get("not_before", 0) or 0) > time.time():  # proactive-v2: retry backoff
-                    continue
-                if ctx and ctx.get("budget") is not None:  # proactive-v2: RAM / 429 queue budget
-                    if ctx["budget"] <= 0:
-                        continue
-                    ctx["budget"] -= 1
-                target = queue / (b["stem"] + ".md")
-                if not target.exists():  # crash-safe: never queue twice
-                    deps = dep_stems(plan, b)
-                    earlier = inline_results([folders[s] for s in deps if passed.get(s) and folders.get(s)], cache=cache)
-                    atomic_write(target, brief_text(plan, b, earlier + ([b["review_notes"]] if b.get("review_notes") else []), root))
-                    log(f"QUEUED {b['stem']}")
-                b["queued"] = True
+            def _write_brief(b, target, _folders=folders, _passed=passed, _cache=cache, _plan=plan):
+                deps = dep_stems(_plan, b)
+                earlier = inline_results([_folders[s] for s in deps if _passed.get(s) and _folders.get(s)], cache=_cache)
+                atomic_write(target, brief_text(_plan, b, earlier + ([b["review_notes"]] if b.get("review_notes") else []), root))
+            slots = (ctx or {}).get("budget")  # proactive-v2: RAM / 429 queue budget (None = one per ready worker)
+            status_path = queue.parent / "device-router-status.json"
+            health = (hyper_proactive.worker_preflight(status_path) if status_path.exists()
+                      else {"ok": True, "workers": [], "why": "no router status file; no slot limit"})
+            n = len(hyper_proactive.dispatch_ready(
+                plan, passed, queue, _write_brief, slots=slots, health=health,
+                ready=lambda b: piece_ready(plan, b, passed), log=log))
+            queued_total += n
+            if ctx and ctx.get("budget") is not None:
+                ctx["budget"] = max(0, ctx["budget"] - n)
 
         if plan.get("hold") and not review_gate.sticky(plan):  # proactive-v2: exhausted retries/review stay blocked
             new_state, note = "blocked", note or str(plan["hold"])
@@ -1551,6 +1559,8 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
         plan["results"] = [str(folders[s] / "result.md") for s, ok in passed.items() if ok and folders[s]]
         plan["failed_results"] = [str(folders[s] / "result.md") for s in content_bad if folders[s] and (folders[s] / "result.md").exists()]
         save_plan(root, plan, old=prev, cache=cache)
+
+    return queued_total
 
 
 def write_summary(root: Path, cache=None):
@@ -1638,7 +1648,7 @@ def main():
             # Loop so an instruction that arrives during a long manager call is not left behind.
             for _ in range(20):
                 cache = core_section(None)
-                if not inbox_actionable(od, cache=cache):
+                if not inbox_actionable(od, cache=cache) and not hyper_proactive.watch_inbox(od / "inbox"):
                     break
         finally:
             lock.close()
@@ -1742,7 +1752,7 @@ def main():
             planner_speed.finish_tick(od, timer, log=log, cache=cache)
         finally:
             lock.close()
-        if not inbox_actionable(od, cache=cache):
+        if not inbox_actionable(od, cache=cache) and not hyper_proactive.watch_inbox(od / "inbox"):
             break
     return 0
 

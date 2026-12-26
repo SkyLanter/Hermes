@@ -1,8 +1,8 @@
 name: hermes-wake
-version: "0.2.1"
+version: "0.3.0"
 manifest_version: 2
 description: >-
-  Hidden 24/7 wake for the main chat. Every 5 minutes, and at once on a nudge (new Boss message,
+  Hidden 24/7 hyper proactive wake: every 2 minutes it always acts first (fixes a broken gateway, relaunches blocked work, starts the next todo when idle, watches gateways/queue/PRs) and carries one short plain report line whenever it acted; at once on a nudge (new Boss message,
   new orchestrator handoff in inbox, new RESULTS-FOR-HERMES.md entry), reads the Obsidian wake
   note (schema hermes-wake/1), the full watcher snapshot (PRs, TO file, devices, router freshness,
   cron, JOBS board, GOALS, manager results, fleet, wake note, latest results, limits, nudges),
