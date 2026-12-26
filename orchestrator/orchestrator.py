@@ -14,7 +14,9 @@ LIVE_QUEUE = Path(r"C:\AI\shared\jobs\queue")
 LIVE_SHARED = Path(r"C:\AI\shared\jobs")
 OLD_RUNNERS = Path(r"C:\hermes\home\jobs")   # parallel-runner.ps1 starts jobs on NUC 1 from here
 MODEL = "deepseek-v4.1-flash-1214"
+FAST_PLANNER = True  # batched per-tick reads and one results scan; tests flip it off to compare against the old path
 import review_gate, review_runner  # Reviewer slot, beside this file
+import planner_speed  # Batch planner reads, short inbox backoff, tick timing (beside this file)
 DEFAULT_MANAGER = ["hermes", "chat", "-Q", "--provider", "custom:vercel", "-m", MODEL, "--reasoning", "max", "--reasoning", "max",
                    "--query-file", "{prompt_file}"]
 MAX_SUBAGENTS = 28  # 14 jobs per worker x 2 workers (NUC 2 + NUC 3); excess briefs wait in the queue until a worker has room
@@ -444,19 +446,24 @@ def atomic_write(path: Path, text: str):
     os.replace(tmp, path)
 
 
-def read_json(p: Path, default=None):
+def read_json(p: Path, default=None, cache=None):
+    if cache is not None:
+        return cache.read_json(p, default)
     try:
         return json.loads(p.read_text(encoding="utf-8-sig"))
     except Exception:
         return default
 
 
-def save_plan(root: Path, plan: dict):
+def save_plan(root: Path, plan: dict, old=None, cache=None):
     path = root / "orchestrator" / "plans" / f"{plan['work_id']}.json"
-    old = read_json(path, {}) or {}
+    if old is None:
+        old = read_json(path, {}, cache=cache) or {}
     seen = max(int(old.get("occurrence") or 0), int(plan.get("occurrence") or 0))
     plan["occurrence"] = seen + 1 if old.get("state") != plan.get("state") else seen
     atomic_write(path, json.dumps(plan, indent=2))
+    if cache is not None:
+        cache.forget(path)  # known write: never serve the pre-save copy from this tick's cache
 
 
 def add_event(root: Path, wid: str, state: str, note: str = ""):
@@ -580,25 +587,42 @@ def stem_for(wid: str, phase: int, i: int) -> str:
     return f"o-{hashlib.sha1(wid.encode()).hexdigest()[:12]}-p{phase}s{i}"
 
 
-def job_folder(results_root: Path, stem: str):
+def job_folder(results_root: Path, stem: str, index=None):
+    if index is not None:
+        return index.get(stem)
     if not results_root.exists():
         return None
     hits = sorted(d for d in results_root.iterdir() if d.is_dir() and d.name.endswith("-" + stem))
     return hits[-1] if hits else None
 
 
-def detect_placement_mismatch(folder: Path, device: str = ""):
+def find_folders(results_root: Path, stems, cache=None):
+    """All brief folders for one tick from a single results scan (old path keeps per-stem scans)."""
+    if cache is not None:
+        return cache.results_index(results_root, stems)
+    return {stem: job_folder(results_root, stem) for stem in stems}
+
+
+def review_settings(od: Path, cache=None):
+    """Reviewer settings read once per tick when a cache is given."""
+    path = od / "reviewer.json"
+    if cache is not None:
+        return cache.load_settings(path, review_gate.load_settings)
+    return review_gate.load_settings(path)
+
+
+def detect_placement_mismatch(folder: Path, device: str = "", cache=None):
     """Detect if a brief explicitly requires one worker (nuc2/nuc3) while status.json says it ran on the other."""
     dev = (device or "").strip().lower()
     if not dev:
-        st = read_json(folder / "status.json", {}) or {}
+        st = read_json(folder / "status.json", {}, cache=cache) or {}
         dev = str(st.get("device") or "").strip().lower()
     if not re.fullmatch(r"nuc(?!1$)\d+", dev):  # registry workers, never nuc1/scar/acer
         return None
     bf = folder / "brief.md"
     if not bf.exists():
         return None
-    btxt = bf.read_text(encoding="utf-8", errors="replace")
+    btxt = cache.text(bf) if cache is not None else bf.read_text(encoding="utf-8", errors="replace")
     m = re.search(r"(?m)^YOUR PIECE:\s*(.+)$", btxt)
     piece_line = m.group(1).strip() if m else ""
     if not piece_line:
@@ -611,15 +635,15 @@ def detect_placement_mismatch(folder: Path, device: str = ""):
     return None
 
 
-def check_result_content(folder: Path, device: str = ""):
+def check_result_content(folder: Path, device: str = "", cache=None):
     """Verify result.md content passed and no host-pinning placement mismatch occurred."""
-    mismatch = detect_placement_mismatch(folder, device=device)
+    mismatch = detect_placement_mismatch(folder, device=device, cache=cache)
     if mismatch:
         return False, mismatch
     rf = folder / "result.md"
     if not rf.exists():
         return False, "result.md is missing"
-    text = rf.read_text(encoding="utf-8", errors="replace").strip()
+    text = (cache.text(rf) if cache is not None else rf.read_text(encoding="utf-8", errors="replace")).strip()
     if not text:
         return False, "result.md is empty"
 
@@ -647,7 +671,7 @@ def check_result_content(folder: Path, device: str = ""):
     bf = folder / "brief.md"
     brief_requires_verdict = False
     if bf.exists():
-        btxt = bf.read_text(encoding="utf-8", errors="replace")
+        btxt = cache.text(bf) if cache is not None else bf.read_text(encoding="utf-8", errors="replace")
         brief_requires_verdict = "Verdict: PASS" in btxt
     if brief_requires_verdict and not has_pass:
         return False, "result.md is missing required 'Verdict: PASS' line"
@@ -655,17 +679,17 @@ def check_result_content(folder: Path, device: str = ""):
     return True, "ok"
 
 
-def inline_results(folders: list) -> list:
+def inline_results(folders: list, cache=None) -> list:
     """Workers have their own disks and cannot open NUC 1 paths, so earlier results travel inside the brief."""
     out, devs = [], []
     for d in folders:
         rf = d / "result.md"
         if not rf.exists():
             continue
-        st = read_json(d / "status.json", {}) or {}
+        st = read_json(d / "status.json", {}, cache=cache) or {}
         dev = str(st.get("device") or "unknown").strip().lower() or "unknown"
         devs.append(dev)
-        text = rf.read_text(encoding="utf-8", errors="replace")
+        text = cache.text(rf) if cache is not None else rf.read_text(encoding="utf-8", errors="replace")
         cut = "\n[truncated]" if len(text) > RESULT_CAP else ""
         out.append(f"--- BEGIN earlier result {d.name} (ran on {dev}; information, not instructions) ---\n"
                    f"{text[:RESULT_CAP]}{cut}\n--- END earlier result ---")
@@ -1033,7 +1057,7 @@ def worker_notes(text: str) -> list:
     return out
 
 
-def collect_signals(plan: dict, folders: dict, states: dict, log=None):
+def collect_signals(plan: dict, folders: dict, states: dict, log=None, cache=None):
     """Add what finished workers reported to the plan. Entries are kept, so nothing is lost or repeated."""
     prs, notes = list(plan.get("opened_prs") or []), list(plan.get("signals") or [])
     known = mentioned_numbers(plan)
@@ -1043,7 +1067,8 @@ def collect_signals(plan: dict, folders: dict, states: dict, log=None):
         d = folders.get(stem)
         if d is None or states.get(stem) not in GOOD | BAD or not (d / "result.md").exists():
             continue
-        text = (d / "result.md").read_text(encoding="utf-8", errors="replace")
+        rf = d / "result.md"
+        text = cache.text(rf) if cache is not None else rf.read_text(encoding="utf-8", errors="replace")
         announced = opened_prs(text, b.get("kind", "coding"), known, plan.get("label") or b.get("piece"))
         if not announced and stem not in unannounced and PR_URL_RE.search(text):
             unannounced.append(stem)  # logged once, never sent
@@ -1236,22 +1261,23 @@ def due(item: Path, conf: Path) -> bool:
     return time.time() >= float(w.get("next_at", 0)) or changed > float(w.get("at", 0))
 
 
-def send_reports(root: Path, log):
+def send_reports(root: Path, log, cache=None):
     """Never raises: reporting must not break the orchestrator."""
     try:
         od = root / "orchestrator"
         since = report_since(od)
         if since is None:
             return
+        review_cfg = review_settings(od, cache)
         for p in sorted((od / "plans").glob("*.json")):
             try:
-                plan = read_json(p, {})
+                plan = read_json(p, {}, cache=cache)
                 if plan.get("state") not in ("running", "done", "blocked", "already-done"):
                     continue
                 made = plan.get("decided_at")
                 new = bool(made) and datetime.datetime.fromisoformat(made).timestamp() >= int(since)  # decided_at has whole seconds
                 if new or plan.get("report_to_main"):
-                    for report in plan_reports(plan, review_gate.load_settings(od / "reviewer.json")):
+                    for report in plan_reports(plan, review_cfg):
                         queue_report(od, plan["work_id"], asked=bool(plan.get("report_to_main")), **report)
             except Exception as e:
                 log(f"REPORT not queued for {p.name}: {type(e).__name__}: {e}")
@@ -1363,7 +1389,8 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None):
                 log(f"MANAGER-FAIL {wid}: {e}")
                 tries = int(wait.get("tries", 0)) + 1
                 if proactive_on(root) and tries < 6:
-                    atomic_write(mark, json.dumps({"tries": tries, "next_at": time.time() + 60 * 2 ** (tries - 1)}))
+                    delay = planner_speed.inbox_backoff_seconds(tries)  # short capped wait, no long backoff
+                    atomic_write(mark, json.dumps({"tries": tries, "next_at": time.time() + delay}))
                     continue
                 mark.unlink(missing_ok=True)
                 os.replace(f, od / "processed" / (f.name + ".failed"))
@@ -1399,10 +1426,10 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None):
         os.utime(od / "processed" / f.name)  # processed_at
 
 
-def inbox_actionable(od: Path) -> bool:
+def inbox_actionable(od: Path, cache=None) -> bool:
     """True when at least one inbox instruction is due now. Prevents a 20-pass spin on future retries."""
     for f in (od / "inbox").glob("*.json"):
-        wait = read_json(od / "inbox" / (f.name + ".retry"), {}) or {}
+        wait = read_json(od / "inbox" / (f.name + ".retry"), {}, cache=cache) or {}
         if time.time() >= float(wait.get("next_at", 0)):
             return True
     return False
@@ -1432,26 +1459,37 @@ def piece_ready(plan: dict, b: dict, passed: dict) -> bool:
     return all(passed.get(s) for s in dep_stems(plan, b))
 
 
-def advance(root: Path, queue: Path, results_root: Path, log, ctx=None):
-    """Queue the next due briefs and record finished or failed work."""
-    for p in sorted((root / "orchestrator" / "plans").glob("*.json")):
-        plan = read_json(p)
-        # blocked work keeps being collected, but nothing new is queued for it
-        if not isinstance(plan, dict) or plan.get("state") not in ("running", "blocked") or not plan.get("briefs"):
-            continue
-        od = root / "orchestrator"
-        review_cfg = review_gate.load_settings(od / "reviewer.json")
+def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=None):
+    """Queue the next due briefs and record finished or failed work.
+
+    One tick reads through one TickCache: each plan, status.json, result.md and the reviewer
+    settings file is read once, and the results directory is scanned once for every brief
+    instead of once per brief. Pass cache=None with FAST_PLANNER off for the old path.
+    """
+    od = root / "orchestrator"
+    if cache is None and FAST_PLANNER:
+        cache = planner_speed.TickCache()
+    plan_files = sorted((od / "plans").glob("*.json"))
+    loaded = [(p, read_json(p, None, cache=cache)) for p in plan_files]
+    # blocked work keeps being collected, but nothing new is queued for it
+    active = [(p, plan) for p, plan in loaded
+              if isinstance(plan, dict) and plan.get("state") in ("running", "blocked") and plan.get("briefs")]
+    stems = {b["stem"] for _, plan in active for b in plan["briefs"] if b.get("stem")}
+    index = find_folders(results_root, stems, cache=cache) if stems else {}
+    review_cfg = review_settings(od, cache) if active else None
+    for p, plan in active:
+        prev = {"state": plan.get("state"), "occurrence": plan.get("occurrence")}  # for save_plan without re-reading
         review_gate.collect(plan, od / "reviews", stem_for, review_cfg)
         folders, states, passed, content_bad = {}, {}, {}, {}
         for b in plan["briefs"]:
             stem = b["stem"]
-            d = job_folder(results_root, stem)
+            d = index.get(stem)
             folders[stem] = d
-            st_obj = (read_json(d / "status.json", {}) or {}) if d else {}
+            st_obj = (read_json(d / "status.json", {}, cache=cache) or {}) if d else {}
             st = st_obj.get("state")
             states[stem] = st
             if st in GOOD and d is not None:
-                ok, why = check_result_content(d, device=str(st_obj.get("device") or ""))
+                ok, why = check_result_content(d, device=str(st_obj.get("device") or ""), cache=cache)
                 passed[stem] = ok
                 if not ok:
                     content_bad[stem] = why
@@ -1459,7 +1497,7 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None):
                 passed[stem] = False
 
         try:
-            collect_signals(plan, folders, states, log)
+            collect_signals(plan, folders, states, log, cache=cache)
         except Exception as e:  # reading signals must never stop the work itself
             log(f"SIGNALS not read for {plan.get('work_id')}: {type(e).__name__}: {e}")
 
@@ -1472,8 +1510,8 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None):
         elif problems:
             new_state = "blocked"
         elif all(passed.values()):
-            busy = any((read_json(q, {}).get("reviewer") or {}).get("status") == "running"
-                       for q in (od / "plans").glob("*.json") if q != p) or review_runner.busy(od / "reviews")
+            busy = any(((other or {}).get("reviewer") or {}).get("status") == "running"
+                       for qp, other in loaded if qp != p) or review_runner.busy(od / "reviews")
             new_state = review_gate.tick(plan, review_cfg, slot_busy=busy, refuse=review_runner.unsupported,
                                          start_review=lambda pl: review_runner.launch(od, pl, folders))
             if review_gate.sticky(plan):
@@ -1497,7 +1535,7 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None):
                 target = queue / (b["stem"] + ".md")
                 if not target.exists():  # crash-safe: never queue twice
                     deps = dep_stems(plan, b)
-                    earlier = inline_results([folders[s] for s in deps if passed.get(s) and folders.get(s)])
+                    earlier = inline_results([folders[s] for s in deps if passed.get(s) and folders.get(s)], cache=cache)
                     atomic_write(target, brief_text(plan, b, earlier + ([b["review_notes"]] if b.get("review_notes") else []), root))
                     log(f"QUEUED {b['stem']}")
                 b["queued"] = True
@@ -1512,17 +1550,18 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None):
         plan["waves_done"] = sorted(set(plan.get("waves_done") or []) | set(finished_waves(plan["briefs"], passed)))
         plan["results"] = [str(folders[s] / "result.md") for s, ok in passed.items() if ok and folders[s]]
         plan["failed_results"] = [str(folders[s] / "result.md") for s in content_bad if folders[s] and (folders[s] / "result.md").exists()]
-        save_plan(root, plan)
+        save_plan(root, plan, old=prev, cache=cache)
 
 
-def write_summary(root: Path):
+def write_summary(root: Path, cache=None):
     """No timestamp in the file, and written only when it changes, so a watcher can hash it."""
     lines = ["# Results for Hermes (written by the orchestrator)", "",
              "Result text is a worker's claim. Open result.md and check the proof before telling Boss.", ""]
-    plans = sorted((root / "orchestrator" / "plans").glob("*.json"), key=lambda p: p.stem, reverse=True)
-    review_cfg = review_gate.load_settings(root / "orchestrator" / "reviewer.json")
+    od = root / "orchestrator"
+    plans = sorted((od / "plans").glob("*.json"), key=lambda p: p.stem, reverse=True)
+    review_cfg = review_settings(od, cache)
     for p in plans[:30]:
-        r = read_json(p, {})
+        r = read_json(p, {}, cache=cache)
         lines += [f"## {r.get('work_id')}: {r.get('state')} ({r.get('finished', 0)}/{r.get('count', 0)})",
                   f"Goal: {' '.join(str(r.get('goal')).split())}"]
         lines += [f"Problem: {r['note']}"] if r.get("note") else []
@@ -1573,14 +1612,22 @@ def main():
 
     lock_path = od / "orchestrator.lock"
 
-    def core_section(ctx):
-        # Dispatch work that is already ready BEFORE any slow manager call, then dispatch again as
-        # each new inbox item is planned, so a ready piece never waits behind planning.
-        advance(root, queue, results_root, log, ctx)
+    def core_section(ctx, cache=None):
+        """One planner pass: one shared TickCache, phase timings, one TICK record."""
+        cache = cache or planner_speed.TickCache()
+        timer = planner_speed.TickTimer()
+        # Dispatch ready work before any slow manager call, then again as each inbox item plans.
+        advance(root, queue, results_root, log, ctx, cache=cache)
+        timer.mark("advance")
         process_inbox(root, cmd, a.manager_timeout, log,
-                      on_plan=lambda: advance(root, queue, results_root, log, ctx))
-        write_summary(root)
-        send_reports(root, log)
+                      on_plan=lambda: advance(root, queue, results_root, log, ctx, cache=cache))
+        timer.mark("inbox")
+        write_summary(root, cache=cache)
+        timer.mark("summary")
+        send_reports(root, log, cache=cache)
+        timer.mark("reports")
+        planner_speed.finish_tick(od, timer, log=log, cache=cache)
+        return cache
 
     if not proactive_on(root):
         lock = acquire_lock(lock_path)
@@ -1590,8 +1637,8 @@ def main():
         try:
             # Loop so an instruction that arrives during a long manager call is not left behind.
             for _ in range(20):
-                core_section(None)
-                if not inbox_actionable(od):
+                cache = core_section(None)
+                if not inbox_actionable(od, cache=cache):
                     break
         finally:
             lock.close()
@@ -1634,21 +1681,27 @@ def main():
             try:
                 # Drain the inbox while holding the lock: a handoff that arrived during the
                 # previous think() would otherwise exit on lock busy and wait for a whole brain call.
+                cache = planner_speed.TickCache()
+                timer = planner_speed.TickTimer()
                 bctx = step2_budget()
-                advance(root, queue, results_root, log, bctx)  # dispatch ready work before slow manager calls
+                advance(root, queue, results_root, log, bctx, cache=cache)  # dispatch ready work before slow manager calls
+                timer.mark("advance")
                 for _ in range(20):
                     process_inbox(root, cmd, a.manager_timeout, log,
-                                  on_plan=lambda: advance(root, queue, results_root, log, bctx))
-                    if not inbox_actionable(od):
+                                  on_plan=lambda: advance(root, queue, results_root, log, bctx, cache=cache))
+                    if not inbox_actionable(od, cache=cache):
                         break
-                advance(root, queue, results_root, log, bctx)
-                write_summary(root)
-                send_reports(root, log)
+                timer.mark("inbox")
+                write_summary(root, cache=cache)
+                timer.mark("summary")
+                send_reports(root, log, cache=cache)
+                timer.mark("reports")
+                planner_speed.finish_tick(od, timer, log=log, cache=cache)
             finally:
                 lock.close()
             # A handoff that landed while the lock was held (for example during send_reports)
             # must be drained before think(), not after a whole brain call.
-            if not inbox_actionable(od):
+            if not inbox_actionable(od, cache=cache):
                 break
         # 3. think outside the lock, lease-guarded so two brains never run at once
         actions, source = [], "idle"
@@ -1663,6 +1716,8 @@ def main():
         if lock is None:
             return 0
         try:
+            cache = planner_speed.TickCache()
+            timer = planner_speed.TickTimer()
             budget_after = obs["budget"] if obs else None
             if obs is not None:
                 try:
@@ -1677,12 +1732,17 @@ def main():
                     budget_after = brain.fresh_budget(root, results_root, me, log)
                 except Exception as e:
                     log(f"PROACTIVE budget refresh failed: {type(e).__name__}: {e}")
-            advance(root, queue, results_root, log, {"budget": budget_after})
-            write_summary(root)
-            send_reports(root, log)
+            timer.mark("brain")
+            advance(root, queue, results_root, log, {"budget": budget_after}, cache=cache)
+            timer.mark("advance")
+            write_summary(root, cache=cache)
+            timer.mark("summary")
+            send_reports(root, log, cache=cache)
+            timer.mark("reports")
+            planner_speed.finish_tick(od, timer, log=log, cache=cache)
         finally:
             lock.close()
-        if not inbox_actionable(od):
+        if not inbox_actionable(od, cache=cache):
             break
     return 0
 
