@@ -155,7 +155,7 @@ def main():
             kicked = True
         except OSError:
             pass  # the scheduled tick picks it up
-    print(json.dumps({"ok": True, "id": wid, "kicked": kicked, "say_to_boss": "On it."}))
+    print(json.dumps({"ok": True, "id": wid, "kicked": kicked, "say_to_boss": "Slaves will be on it."}))
     return 0
 
 

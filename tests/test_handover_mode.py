@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""Repo-side tests for handover mode (OMH 7.0.0 steal, PR #3).
+
+Runs against the files in this repo (no live machine, no network, no secrets).
+Usage: python tests/test_handover_mode.py
+"""
+import ast
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import types
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+ORCH_DIR = ROOT / "orchestrator"
+HANDOFF = ORCH_DIR / "handoff.py"
+ORCH = ORCH_DIR / "orchestrator.py"
+HM = ORCH_DIR / "handover_mode.py"
+PLAYBOOK = ROOT / "playbooks" / "PROACTIVE-PLAYBOOK.md"
+DESIGN = ROOT / "design" / "handover-mode.md"
+MANIFEST = ROOT / "MANIFEST.txt"
+SCRATCH = Path(tempfile.mkdtemp(prefix="handovermode_"))
+RESULTS = []
+
+
+def check(name, ok, detail=""):
+    RESULTS.append((name, bool(ok), detail))
+    print(("PASS " if ok else "FAIL ") + name + (" :: " + str(detail) if detail else ""))
+
+
+def load_hm():
+    spec = importlib.util.spec_from_file_location("handover_mode", str(HM))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def load_orch():
+    # orchestrator imports the reviewer slot modules beside it (not in this repo); stub them.
+    for name in ("review_gate", "review_runner"):
+        if name not in sys.modules:
+            sys.modules[name] = types.ModuleType(name)
+    if str(ORCH_DIR) not in sys.path:
+        sys.path.insert(0, str(ORCH_DIR))
+    spec = importlib.util.spec_from_file_location("orchestrator_repo_test", str(ORCH))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+GOOD_RESULT = """Goal: handover mode works in the repo
+Constraints: staged only, no live change
+Done when: `pytest tests/test_handover_mode.py` fails today and passes after
+Evidence: test output shown
+Known facts: brief carries the contract marker
+Check run: python tests/test_handover_mode.py
+Check result: FAIL before, PASS after
+
+Verdict: PASS
+"""
+
+
+try:
+    hm = load_hm()
+    orch = load_orch()
+
+    # T0 files present and no placeholder
+    check("T0a_files_present", all(p.exists() for p in (HM, HANDOFF, ORCH, PLAYBOOK, DESIGN, MANIFEST)),
+          str([p.name for p in (HM, HANDOFF, ORCH, PLAYBOOK, DESIGN, MANIFEST) if not p.exists()]))
+    check("T0b_no_todo_placeholder", not (ROOT / ".todo").exists())
+
+    # T1 syntax
+    ok = True
+    for p in (HM, HANDOFF, ORCH):
+        try:
+            ast.parse(p.read_text(encoding="utf-8"))
+        except SyntaxError as e:
+            ok = False
+            print("syntax error:", p.name, e)
+    check("T1a_ast_parse_ok", ok)
+
+    # T2 brief text and manager prompt carry the contract
+    prompt = orch.PROMPT.format(max=orch.MAX_SUBAGENTS, kinds=",".join(orch.KINDS),
+                                instruction="{}", recent="(none)", error="")
+    check("T2a_prompt_has_contract_rule",
+          "CONTRACT: every done_means names one plain command" in prompt
+          and "never echo, printf, cat, shell chains or inline scripts" in prompt)
+    brief = orch.brief_text({"work_id": "W-test", "goal": "do x", "done_means": "y", "priority": "normal",
+                             "context": "", "boss_words": ""},
+                            {"stem": "test_piece", "piece": "do x", "kind": "coding", "done_means": "y"}, [])
+    need = [hm.CONTRACT_MARKER, "Goal: what has to be true for the person", "Constraints: what must stay",
+            "Done when: one plain command in code marks", "Evidence: how each point is shown",
+            "Known facts: the request's own words", "Check run: <the command>",
+            "Check result: FAIL before, PASS after", "Before you change anything"]
+    missing = [x for x in need if x not in brief]
+    check("T2b_brief_text_has_contract_block", not missing, "missing: " + "; ".join(missing))
+    check("T2c_brief_verdict_requires_check_result",
+          "AND \"Check result: FAIL before, PASS after\" (or \"PASS before, kept PASS after\") stands in the same file"
+          in brief)
+
+    # T3 command check accepts real checks and refuses print-only, chains and inline scripts
+    good = ["pytest tests/test_handover_mode.py", "python tests/test_handover_mode.py", "python check.py",
+            "cargo test", "python -m unittest tests.test_x", "git diff --exit-code HEAD"]
+    bad = ["echo ok", "printf ok", "cat result.md", "true", "echo ok && pytest x", "pytest x | tee y",
+           "pytest x > out.txt", "python -c \"print(1)\"", "node -e \"process.exit(0)\"", "bash -c pytest",
+           "git log", "git", "test -z \"\"", ""]
+    gbad = [(c, hm.check_command(c)) for c in good if not hm.check_command(c)[0]]
+    bbad = [(c, hm.check_command(c)) for c in bad if hm.check_command(c)[0]]
+    check("T3a_command_accepts_real_checks", not gbad, str(gbad))
+    check("T3b_command_refuses_print_only_chains_inline", not bbad, str(bbad))
+
+    # T4 enforce_contract positive and negative
+    check("T4a_good_contract_passes", hm.enforce_contract(GOOD_RESULT, "x\n" + hm.CONTRACT_MARKER + "\ny") == (True, "ok"))
+    check("T4b_brief_without_marker_is_old_behavior",
+          hm.enforce_contract("Verdict: PASS\n", "plain old brief") == (True, "no contract in brief"))
+    r = hm.enforce_contract(GOOD_RESULT.replace("Goal: handover mode works in the repo\n", ""), hm.CONTRACT_MARKER)
+    check("T4c_missing_goal_refused", r[0] is False and "Goal:" in r[1], r)
+    r = hm.enforce_contract(GOOD_RESULT.replace("Check run: python tests/test_handover_mode.py\n", ""), hm.CONTRACT_MARKER)
+    check("T4d_missing_check_run_refused", r[0] is False and "Check run:" in r[1], r)
+    r = hm.enforce_contract(GOOD_RESULT.replace("FAIL before, PASS after", "FAIL before, FAIL after"), hm.CONTRACT_MARKER)
+    check("T4e_bad_check_result_refused", r[0] is False and "Check result" in r[1], r)
+    r = hm.enforce_contract(GOOD_RESULT.replace("`pytest tests/test_handover_mode.py`", "`echo done`"), hm.CONTRACT_MARKER)
+    check("T4f_print_only_done_when_refused", r[0] is False and "only prints" in r[1], r)
+    r = hm.enforce_contract(GOOD_RESULT.replace("`pytest tests/test_handover_mode.py`", "no command here"), hm.CONTRACT_MARKER)
+    check("T4g_done_when_without_code_marks_refused", r[0] is False and "code marks" in r[1], r)
+    kept = GOOD_RESULT.replace("FAIL before, PASS after", "PASS before, kept PASS after")
+    check("T4h_kept_pass_after_allowed", hm.enforce_contract(kept, hm.CONTRACT_MARKER) == (True, "ok"))
+
+    # T5 check_result_content end to end on temp job folders
+    def job(name, brief, result):
+        d = SCRATCH / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "brief.md").write_text(brief, encoding="utf-8")
+        (d / "result.md").write_text(result, encoding="utf-8")
+        return d
+
+    contract_brief = "YOUR PIECE: do x\n" + hm.CONTRACT_MARKER + "\nVERDICT LINE: Verdict: PASS\n"
+    old_brief = "YOUR PIECE: do x\nVERDICT LINE: Verdict: PASS\n"
+    check("T5a_gate_accepts_full_contract", orch.check_result_content(job("j1", contract_brief, GOOD_RESULT)) == (True, "ok"),
+          orch.check_result_content(job("j1", contract_brief, GOOD_RESULT)))
+    d2 = job("j2", contract_brief, GOOD_RESULT.replace("Check run: python tests/test_handover_mode.py\n", ""))
+    r = orch.check_result_content(d2)
+    check("T5b_gate_refuses_missing_check_run", r == (False, "result.md is missing the contract line 'Check run:'"), r)
+    d3 = job("j3", contract_brief, "Verdict: PASS\nGoal: x\n")
+    r = orch.check_result_content(d3)
+    check("T5c_gate_refuses_bare_pass_in_contract_brief", r[0] is False and "contract line" in r[1], r)
+    d4 = job("j4", old_brief, "Goal: x\nVerdict: PASS\n")
+    check("T5d_old_brief_without_marker_still_passes", orch.check_result_content(d4) == (True, "ok"),
+          orch.check_result_content(d4))
+    contract_words = GOOD_RESULT.replace("Evidence: test output shown",
+                                         "Evidence: Done when: the test fails today and Check result is verified")
+    check("T5e_contract_lines_do_not_trip_failure_scan",
+          orch.check_result_content(job("j5", contract_brief, contract_words)) == (True, "ok"))
+    d6 = job("j6", old_brief, "Goal: x\nStatus: tests failed\nVerdict: PASS\n")
+    r = orch.check_result_content(d6)
+    check("T5f_real_failure_still_refused", r[0] is False and "failed check" in r[1], r)
+
+    # T6 review line
+    check("T6a_independent_line", hm.review_line("DeepSeek writer", "Opus reviewer", True)
+          == "Written by DeepSeek writer, reviewed by Opus reviewer \u00b7 independent")
+    check("T6b_same_maker_not_independent",
+          hm.review_line("DeepSeek writer", "DeepSeek reviewer", True, "deepseek", "DeepSeek")
+          == "Written by DeepSeek writer, reviewed by DeepSeek reviewer \u00b7 not independent")
+    check("T6c_flagged_unclean_not_independent",
+          hm.review_line("A", "B", False) == "Written by A, reviewed by B \u00b7 not independent")
+
+    # T7 handoff acknowledgement line is the one fixed line
+    root = SCRATCH / "handoff_root"
+    for sub in ("inbox", "plans", "processed"):
+        (root / "orchestrator" / sub).mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run([sys.executable, str(HANDOFF), "--root", str(root), "--no-kick",
+                           "--goal", "ack line check"], capture_output=True, text=True)
+    try:
+        out = json.loads(proc.stdout)
+    except Exception:
+        out = {"raw": proc.stdout + proc.stderr}
+    check("T7a_handoff_ack_is_one_fixed_line",
+          proc.returncode == 0 and out.get("say_to_boss") == "Slaves will be on it." == hm.ONE_ACK, str(out))
+    rc, o2 = proc.returncode, out
+    dup = subprocess.run([sys.executable, str(HANDOFF), "--root", str(root), "--no-kick",
+                          "--goal", "ack line check"], capture_output=True, text=True)
+    try:
+        o3 = json.loads(dup.stdout)
+    except Exception:
+        o3 = {"raw": dup.stdout + dup.stderr}
+    check("T7b_duplicate_ack_unchanged", dup.returncode == 0 and o3.get("duplicate") is True
+          and o3.get("say_to_boss") == "That is already being worked on.", str(o3))
+    check("T7c_handoff_source_has_no_old_ack", '"say_to_boss": "On it."' not in HANDOFF.read_text(encoding="utf-8"))
+
+    # T8 playbook bullets and repo docs
+    pb = PLAYBOOK.read_text(encoding="utf-8")
+    check("T8a_playbook_done_when_bullet",
+          pb.count("Every Done means names one executable Done-when command") == 1)
+    check("T8b_playbook_review_line_bullet",
+          pb.count("Written by <writer>, reviewed by <reviewer> \u00b7 independent") == 1)
+    check("T8c_readme_lists_handover_mode",
+          "orchestrator/handover_mode.py" in (ROOT / "README.md").read_text(encoding="utf-8"))
+    check("T8d_design_doc_staged_only",
+          all(x in DESIGN.read_text(encoding="utf-8") for x in
+              ("DONE WHEN CONTRACT", "Slaves will be on it.", "Never touch `SOUL.md`", "staged")))
+
+    # T9 manifest hashes match the committed files
+    bad = []
+    for ln in MANIFEST.read_text(encoding="utf-8").splitlines():
+        if not ln or ln.startswith("#") or ln.startswith("Total"):
+            continue
+        parts = ln.split("|", 1)[0].split()
+        if len(parts) < 3:
+            continue
+        sha, size, rel = parts[0], int(parts[1]), parts[2]
+        fp = ROOT / rel
+        if not fp.exists():
+            bad.append(rel + " missing")
+            continue
+        data = fp.read_bytes()
+        if len(data) != size or hashlib.sha256(data).hexdigest() != sha:
+            bad.append(rel)
+    check("T9a_manifest_hashes_match", not bad, str(bad[:5]))
+    check("T9b_manifest_lists_new_files",
+          all(f"orchestrator/{n}" in MANIFEST.read_text(encoding="utf-8")
+              for n in ("handover_mode.py",)) and "tests/test_handover_mode.py" in MANIFEST.read_text(encoding="utf-8")
+          and "design/handover-mode.md" in MANIFEST.read_text(encoding="utf-8"))
+    mb = MANIFEST.read_text(encoding="utf-8").splitlines()
+    total = [ln for ln in mb if ln.startswith("Total files:")]
+    entries = [ln for ln in mb if ln and not ln.startswith("#") and not ln.startswith("Total")]
+    check("T9c_manifest_total_matches_lines",
+          bool(total) and int(total[-1].split(":")[1].strip()) == len(entries),
+          f"{total[-1] if total else 'none'} vs {len(entries)}")
+except Exception as e:
+    import traceback
+    traceback.print_exc()
+    check("UNCAUGHT", False, repr(e))
+finally:
+    shutil.rmtree(SCRATCH, ignore_errors=True)
+
+passed = sum(1 for _, ok, _ in RESULTS if ok)
+print(f"TOTAL {len(RESULTS)} PASSED {passed} FAILED {len(RESULTS) - passed}")
+sys.exit(0 if passed == len(RESULTS) else 1)

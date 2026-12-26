@@ -21,7 +21,9 @@ Private repository for the Hermes pieces Boss cares about. Everything here is re
 - `scripts/outcome_watch.py`: the approve-once drift-checking goals watcher (stdlib Python). One approval fingerprint bound to metric, target, keep, folder and budget; two out-of-range looks open one fix row in the vault queue; silent local log, no model call.
 - `skills/watched-outcome/SKILL.md`: the watched-outcome skill v2.0.0 (approve-once registry, no per-look model routine).
 - `design/approve-once-drift-goals.md`: the approve-once drift-checking goals design, rollout steps, conflict check and test coverage.
-- `tests/`: repo-side tests for staged items (for example `tests/test_omh7_steals.py`, `tests/test_lazy_skills.py`, `tests/test_outcome_watch.py`).
+- `tests/`: repo-side tests for staged items (for example `tests/test_omh7_steals.py`, `tests/test_lazy_skills.py`, `tests/test_handover_mode.py`, `tests/test_outcome_watch.py`).
+- `orchestrator/handover_mode.py`: handover mode helper (stdlib Python: done-when contract parser and gate, print-only command refusal, one-line review signature, fixed acknowledgement line). Used by `orchestrator/orchestrator.py` and `orchestrator/handoff.py`.
+- `design/handover-mode.md`: the handover mode design, the staged patches and their verify commands.
 - `MANIFEST.txt`: included files with sha256, size and source.
 - `.gitignore`: patterns kept out of git.
 

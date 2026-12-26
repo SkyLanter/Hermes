@@ -1,16 +1,16 @@
 # Included files manifest: sha256  bytes  path  | source (sha256 over the committed LF-normalized file bytes)
 d60f352d0db1404c70afb4bb8b2ca3fd1c610572aa40720e8a0b7baa7885418c       19  .gitattributes  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (written)
 a9eb36569efd4b5455cf5640cfb56078a3ad21a67069c924d0fc1cafafe90147      500  .gitignore  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (written)
-458e846e2e9a68781deb6ea448db6d720dbf889392c8b0d0bbcd22b9d9d5a592     4213  README.md  | NUC2 job 20261226-024034-o-2e474e5a8904-p1s3r1 (PR #3 approve-once drift goals)
-5fa4eb8c7f842502a42050d71990e92ec0bb884032a559bf306280301186ff27     6764  orchestrator/handoff.py  | repo-master (sibling import, not present on this host)
-9425b7a81541e3f112c7ce48bb1a96ffade37864454a4686a33fae42f8b063b1    86609  orchestrator/orchestrator.py  | repo-master (sibling import, not present on this host)
+3daa305085da14b7f1b8fc7ca90afbf4258bc46085ed6d8dbbfb7d9eb926e470     4607  README.md  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s2r1 (PR #3 handover mode)
+bb1539e5731e6410d7e102cc5ed855a5d8e9f1ac9638a9ef4669f1809047e98f     6779  orchestrator/handoff.py  | repo-master (sibling import, not present on this host)
+f5435a7e0405b23b2402e2035906a144dd4f6ef6a63dcd9c7a4bc6189b029026    87286  orchestrator/orchestrator.py  | repo-master (sibling import, not present on this host)
 054f10060d43b462dcd3c9efb93942a221b0581dc30636843c6870de33ec20bd    17423  orchestrator/reviewer_slot_live.py  | NUC2:C:\AI\shared\omh7-review\reviewer_slot_live.py
 0d00b987469f3aa24f619202a509634f59af3fcab5a768a4e92d8033fdcd34fd     4299  playbooks/AUTO-SYNC.md  | NUC2:01-RULES/AUTO-SYNC.md
 df3eda9251e475861fd4132fc047ac2b6e59e804d2259c39db39496a47b26478    31200  playbooks/HUGE-TODO-PLAYBOOK.md  | NUC2:01-RULES/HUGE-TODO-PLAYBOOK.md
 7ea990b300878616e61c955682debb43d93352f7fada6760e262bdd1e66429de     2827  playbooks/LOW-RAM-PLAYBOOK.md  | NUC2:01-RULES/LOW-RAM-PLAYBOOK.md
 69cd44c49e77b9fe6de6462772b518b31f9c46729b4b3119afd81adcc243b824     7012  playbooks/NUC4-ONBOARDING.md  | NUC2:01-RULES/NUC4-ONBOARDING.md
 05f7d92132831539524ffeec7f9b974c5024610d2da3d216f66cc384c774adfa      895  playbooks/PR-HANDLING.md  | NUC2:01-RULES/PR-HANDLING.md
-0fb0d7cd5c976872331177972cb65cca315e1229bc09f569c469e08ffee61314   100601  playbooks/PROACTIVE-PLAYBOOK.md  | NUC2:01-RULES/PROACTIVE-PLAYBOOK.md
+eea3224e7d19672d95e1dce859192a6e6e0c52ceed3ad7d535b8ee5e0f36b2c2   101977  playbooks/PROACTIVE-PLAYBOOK.md  | NUC2:01-RULES/PROACTIVE-PLAYBOOK.md
 9d9915a2925256740046858d45258091ad438056201d659612ab03c8da67c26d    13881  playbooks/WORKFLOW-MAP.md  | NUC2:01-RULES/WORKFLOW-MAP.md
 20d1ff9c880cbee21cb6e2375d1824954d64c61cc406a19a189dadb81aab7956      818  playbooks/_INDEX.md  | NUC2:01-RULES/_INDEX.md
 4e2b44eeee01183fc9f2a4e2f6f67c8e4c42448ea471ffa18ff6e53d101f87e1    66762  plugins/cost-footer/__init__.py  | NUC2:C:\hermes\home\plugins\cost-footer
@@ -88,4 +88,7 @@ bff978efbe647f849bce24ef9b5c61b05287e4b9c531a2276a53c14d94a177e6     6926  desig
 8ffde3828f072ed38fdd4fa10ce0860406bf273b3cce33ce89b50b4b279f361c     4166  skills/watched-outcome/SKILL.md  | NUC2 job 20261226-024034-o-2e474e5a8904-p1s3r1 (PR #3 approve-once drift goals)
 dfbe2c9299a528888115bb0a572e15f6fb2b4a4b661ebc8c67239c938bf9eb41    21714  tests/test_outcome_watch.py  | NUC2 job 20261226-024034-o-2e474e5a8904-p1s3r1 (PR #3 approve-once drift goals)
 9027e521ec6b747d0df21c5d9000d972a44bdbc622001e326c3948d32b8b6cac     9109  design/approve-once-drift-goals.md  | NUC2 job 20261226-024034-o-2e474e5a8904-p1s3r1 (PR #3 approve-once drift goals)
-Total files: 89
+3dc35e98503af648c8032ec15a68c92e730825fb729101ddef7c9124fb8ad692     8397  orchestrator/handover_mode.py  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s2r1 (PR #3 handover mode)
+d55f81b03009770d1dc53d035ebc4fe1a94e0310315f94ac8cecf2b5192f859c    12664  tests/test_handover_mode.py  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s2r1 (PR #3 handover mode)
+047c428a93194be17db9bcc511e159417435953762835cdaf45f194f8f67824a     5424  design/handover-mode.md  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s2r1 (PR #3 handover mode)
+Total files: 92

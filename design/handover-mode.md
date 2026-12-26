@@ -1,0 +1,95 @@
+# Handover mode for Hermes (OMH 7.0.0 steal)
+
+Status: staged in repo branch `todo/omh-big-steals` (PR #3). Not live. Nothing in this
+branch changes a running machine.
+
+Owner piece: handover mode (one of the three PR #3 steals). Spec source: OMH 7.0.0 design
+report `w1-nuc2-omh-13-handover-main-session-free.md` under
+`C:/Users/skyla/tune-snap-dec23/omh7-swarm/reports/`, written for the design job
+W-20261226-010938-db5544. This job (NUC2, `20261226-023253-o-2e474e5a8904-p1s2r1`) turns
+the report's adopted patches 1 to 5 into working code in this repo.
+
+## 1. The steal
+
+In OMH 7.0.0 the main chat stays free. The head only acknowledges and hands the goal over,
+the worker gets an executable card, and the card is accepted only when its own done-when
+check moved from fail to pass. The adopted parts for Hermes, taken from the report:
+
+- F1 / F5 (patches 1 and 2): the orchestrator manager prompt and worker brief carry a
+  DONE WHEN CONTRACT. The worker writes five labelled lines near the top of result.md
+  (Goal, Constraints, Done when, Evidence, Known facts), runs the Done when command before
+  changing anything, and writes `Check run: <command>` plus `Check result: FAIL before,
+  PASS after` (or `PASS before, kept PASS after` for a goal that must stay true). A
+  print-only command (echo, printf, cat, true), a shell chain or an inline script is not a
+  check. The result gate in `check_result_content` refuses a PASS without the contract
+  when the brief carries the marker, and it skips contract-labelled lines in the generic
+  failure scan (a contract may say "the test fails today").
+- F3 (patch 5): one fixed acknowledgement line. `handoff.py` prints
+  `"say_to_boss": "Slaves will be on it."` instead of "On it.", matching the playbook.
+- F2 / F4 (patches 3 and 4): playbook bullets for the Done means contract and for the
+  one-line review signature `Written by <writer>, reviewed by <reviewer> · independent`
+  (same model maker is `not independent`).
+
+Backward compatible: a brief without `DONE WHEN CONTRACT:` keeps the old gate behavior,
+so old jobs and tests are untouched.
+
+Skipped from the same report, as it recommends: the `omh handover on` config switch
+(would run cards on NUC 1), per-request tool narrowing (needs a plugin hook not in the
+snapshot and would break everyday chat tools), the outcome engine, stays-open goals,
+silent board news, forward parsing, card edit/reopen, the 2 second tick, and SQLite maker
+attribution.
+
+## 2. What changed in this branch
+
+- `orchestrator/handover_mode.py` (new): stdlib Python helper. Parses the contract lines,
+  extracts the command in code marks, refuses print-only commands, shell chains, redirects,
+  inline scripts, bare git print commands and `test` without a file operand, gates result.md
+  against the brief marker, builds the one-line review signature, and holds the one ack
+  line `ONE_ACK = "Slaves will be on it."`.
+- `orchestrator/orchestrator.py`: imports `handover_mode`; PROMPT gains the CONTRACT rule
+  for the manager; `brief_text` emits the DONE WHEN CONTRACT block and the tightened
+  VERDICT LINE; `check_result_content` skips contract-labelled lines in the failure scan
+  and calls `handover_mode.enforce_contract` after the existing verdict check.
+- `orchestrator/handoff.py`: `say_to_boss` on a new handoff is `Slaves will be on it.`
+  Duplicate messages keep their existing wording.
+- `playbooks/PROACTIVE-PLAYBOOK.md`: section 6.4 gains the review signature bullet,
+  section 10.4 gains the Done means contract bullets (from report patches 3 and 4).
+- `README.md`, `MANIFEST.txt`: list and hash the new files and the changed files.
+- `tests/test_handover_mode.py` (new): repo-side checks for every point above.
+- `design/handover-mode.md` (new): this note.
+
+Not in this repo and not edited: the live handoff skill
+(`hermes-orchestrator-handoff/SKILL.md`) and the live orchestrator files under
+`C:/AI/orchestrator`. Report patch 5 also changes the skill wording to
+`Reply "Slaves will be on it." exactly`; that live file stays untouched until Boss says so.
+
+## 3. Language
+
+Python, not Rust, because the touched code is the existing Python orchestrator and
+handoff scripts and a Rust rewrite of one helper would add a second runtime to a stdlib
+script pair that runs on the NUC with the system Python. The RUST RULE allows another
+language when technically necessary; here the module is imported by an existing Python
+file and must stay dependency free.
+
+## 4. Verify
+
+Run from the repo root with the system Python 3:
+
+    python tests/test_handover_mode.py
+    python tests/test_omh7_steals.py
+    python tests/test_lazy_skills.py
+
+`tests/test_handover_mode.py` stubs the reviewer slot modules (`review_gate`,
+`review_runner`, not in this repo) before importing `orchestrator.py`, so it needs no live
+machine and no network.
+
+## 5. Open notes
+
+- Staged only: PR #3 stays open and unmerged, draft until Boss decides. No live install or
+  config change on any machine.
+- Never touch `SOUL.md`; the locked head rules file is out of scope.
+- The worker-side skill wording for the new contract lines lives in the orchestrator
+  worker rules, not in this repo; if the live prompt template changes, keep the marker
+  `DONE WHEN CONTRACT:` exact or the gate will fall back to old behavior.
+- Report note kept as open: `DONE WHEN CONTRACT` enforcement applies to future briefs only;
+  running jobs with old briefs are not re-gated.
