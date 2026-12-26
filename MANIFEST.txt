@@ -8,13 +8,13 @@ a221ead76eba7f6e0383d364141498790e513e69833100d0d89427b3ebb21ff8      368  .gith
 a9eb36569efd4b5455cf5640cfb56078a3ad21a67069c924d0fc1cafafe90147      500  .gitignore  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (written)
 4469262a1a901080456562c8ee5def69e4d90821618ca6f06fadd25ec0049063     3109  README.md  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (updated: scripts/admin, review-signature)
 3844749f8c1c4b45ff7a1f30f339aa7e3e92897fa4af7caeddd0542e131bb06d     3943  docs/PR-FLOW.md  | origin/main dffcd6c (NUC2 job 20261226-014239-o-b52384cae200-p2s2)
-5365b25c7c7fe3611956756bcc1dcf62409458e0d5860c0c4da7fe4e48844200     7832  docs/REVIEWER-SLOT.md  | NUC3 job 20261226-095627-o-9806ffc1cdef-p1s1 (Opus reviewer route lock) (Opus ssh_host worker route)
+c660857372c0a45c6008dc40d9562334076907022b6ad451f70b7e7ffeea3f85     8301  docs/REVIEWER-SLOT.md  | NUC3 job 20261226-095627-o-9806ffc1cdef-p1s1 (Opus reviewer route lock) (Opus ssh_host worker route) (Opus route review r2)
 5fa4eb8c7f842502a42050d71990e92ec0bb884032a559bf306280301186ff27     6764  orchestrator/handoff.py  | repo-master (sibling import, not present on this host)
 9425b7a81541e3f112c7ce48bb1a96ffade37864454a4686a33fae42f8b063b1    86609  orchestrator/orchestrator.py  | repo-master (sibling import, not present on this host)
 a7c8a40c769a1d2f6d312fac9411f9b082f5df091bdba550aea039b0977f837e    15164  orchestrator/review_runner.py  | NUC3 job 20261226-095627-o-9806ffc1cdef-p1s1 (Opus reviewer route lock) (Opus ssh_host worker route)
 4c5f12398308d873fc04980172b9844b98b30a4e13fbe65f7e0a0c5947f4611d      547  orchestrator/reviewer.json  | PR #2 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s2)
 a532e2e80ba8ee1e519cd8dcbe7a011a55f731934858c3c892f1b252b61ac41c     7243  orchestrator/reviewer_gate.py  | NUC3 job 20261226-095627-o-9806ffc1cdef-p1s1 (Opus reviewer route lock)
-f86c7e6a97c20ace8425acedd9e35d16e70545bcde80c7c278f78ed588433e23    28875  orchestrator/reviewer_slot.py  | NUC3 job 20261226-095627-o-9806ffc1cdef-p1s1 (Opus reviewer route lock) (Opus ssh_host worker route)
+b8d3e0bd1e70ebc041b2cb5cd5c01569028260f164c0ee9a93141cb17dbf70d7    29316  orchestrator/reviewer_slot.py  | NUC3 job 20261226-095627-o-9806ffc1cdef-p1s1 (Opus reviewer route lock) (Opus ssh_host worker route) (Opus route review r2)
 054f10060d43b462dcd3c9efb93942a221b0581dc30636843c6870de33ec20bd    17423  orchestrator/reviewer_slot_live.py  | NUC2:C:\AI\shared\omh7-review\reviewer_slot_live.py
 0d00b987469f3aa24f619202a509634f59af3fcab5a768a4e92d8033fdcd34fd     4299  playbooks/AUTO-SYNC.md  | NUC2:01-RULES/AUTO-SYNC.md
 df3eda9251e475861fd4132fc047ac2b6e59e804d2259c39db39496a47b26478    31200  playbooks/HUGE-TODO-PLAYBOOK.md  | NUC2:01-RULES/HUGE-TODO-PLAYBOOK.md
@@ -97,7 +97,7 @@ a6d80e84846642e9c3eca54fbbbff15708ea0b960eaa73e81d41db73d77464fb     7143  rules
 563c06f2e154b40fcdc1729fa984066bd1b34fbf7bcd59d97f7575724712150e      322  scripts/admin/startup-vbs/AI-device-router-worker.vbs  | NUC3 live Startup folder (Dec 25 elevated launcher)
 80e0a43a398d09151250f1be2089dde339dd76d3621ec98d169ee18c75f8b552      344  scripts/admin/startup-vbs/Hermes_web_autostart.vbs  | NUC3 live Startup folder (Dec 25 elevated launcher)
 1cce1b6c6bd08f3f1e7a34e8a19ad6fa1c87837ba09c64956c2dcda1b3d21ef8      349  scripts/admin/startup-vbs/Syncthing.vbs  | NUC3 live Startup folder (Dec 25 elevated launcher)
-ffd106bac2a9a19ce9f91330a09b85af607c96a82b18ad1688847fd2d755f415    58479  tests/test_reviewer_slot_multi.py  | NUC3 job 20261226-095627-o-9806ffc1cdef-p1s1 (Opus reviewer route lock) (Opus ssh_host worker route)
+d8fb06604a0d4da54ebc7d3eb05bb94a840d26bc70b86a15fe59119d206b22f8    60083  tests/test_reviewer_slot_multi.py  | NUC3 job 20261226-095627-o-9806ffc1cdef-p1s1 (Opus reviewer route lock) (Opus ssh_host worker route) (Opus route review r2)
 bc96e523f7f56227aebbac3ff9e7d45bcc2d28f4640eb74f57d1ecef2d0e9cff     9912  vault/JOBS.md  | NUC2:Hermes/JOBS.md
 
 Total files: 99

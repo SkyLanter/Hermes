@@ -1089,6 +1089,30 @@ class OpusFromWorkerWithoutCli(Base):
         moved = reviewer_slot.apply_choice(cfg, "deepseek-v4.1-flash-1214", "custom:openkodo", "hermes")
         self.assertNotIn("ssh_host", moved["reviewers"][0])
 
+    def test_ssh_host_allow_list_refuses_other_hosts(self):
+        import reviewer_slot
+        for host in ("scar", "acer", "nuc2", "nuc3", "192.168.1.50", "example.com"):
+            bad = dict(self.SSH_R, ssh_host=host)
+            for cfg in (dict(NEW, reviewers=[bad]), dict(LEGACY, **bad)):
+                with self.assertRaises(ValueError) as cm:
+                    reviewer_slot.load(self.cfgfile(cfg))
+                self.assertIn("ssh_host", str(cm.exception))
+            self.assertIn("not allowed", reviewer_slot.ssh_host_error(bad))
+        self.assertIsNone(reviewer_slot.ssh_host_error(dict(self.SSH_R, ssh_host="NUC1")))
+        self.assertIsNone(reviewer_slot.ssh_host_error(dict(self.SSH_R, ssh_host="nuc-1")))
+
+    def test_claude_lock_case_insensitive_and_every_provider(self):
+        import reviewer_slot
+        for model in ("Opus-5.6", "OPUS", "CLAUDE-OPUS-5-6", "Sonnet", "claude-sonnet-4-5-20250929"):
+            for prov in ("custom:openkodo", "opencode-go", "commandcode", "custom:vercel",
+                         "hermes", "custom:newco", "openrouter"):
+                self.assertFalse(reviewer_slot.model_fits(model, prov), (model, prov))
+                self.assertIn("claude-cli", reviewer_slot.claude_route_error({"model": model, "provider": prov}))
+                with self.assertRaises(ValueError):
+                    reviewer_slot.reviewers_of({"model": model, "provider": prov, "cli": "hermes"})
+        self.assertTrue(reviewer_slot.model_fits("claude-opus-5-6", "claude-cli"))
+        self.assertTrue(reviewer_slot.model_fits("opus-5.6", "claude-cli"))
+
     def test_ssh_command_exact_and_prompt_on_stdin(self):
         import review_runner
         prompt = self.root / "p.md"

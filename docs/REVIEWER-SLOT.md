@@ -92,6 +92,8 @@ with `require_all` defaulting to true. No manual migration is needed.
   back to OpenKodo"), the gate records it as a blocker signal, and no other provider is called.
   A Claude CLI usage-limit answer keeps verdict `limit`; the gate queues until the limit resets
   (the shipped `when_limit_hit: queue-until-reset`) and still calls no other provider.
+- The Claude model match is case-insensitive, so `Opus-5.6` or `CLAUDE-OPUS-5-6` is refused the
+  same way, and the lock covers every provider other than `claude-cli`, not only a named list.
 - DeepSeek routes (for example `custom:openkodo` with `deepseek-v4.1-flash-1214`) are unchanged.
 
 ## Running Opus 5.6 from a worker that has no claude.exe
@@ -122,6 +124,9 @@ Exact invocations:
   writes `status: error` with a clear `why` and never calls another provider.
 - `ssh_host` is accepted only on provider `claude-cli`, must be a plain host or alias, and
   `cli` must still be the tested `C:\Users\skyla\.local\bin\claude.exe` on that host.
+  The only allowed values are `nuc1` and `nuc-1` (the host with the Claude subscription).
+  Any other host, including `scar`, `acer` and the workers, is refused with a clear message,
+  and a remote host can only ever run the tested claude.exe command with no OpenKodo fallback.
   The shipped `reviewer.json` leaves `ssh_host` out because the orchestrator host has the CLI
   locally; add it to the entry on a worker.
 - Tests: `tests/test_reviewer_slot_multi.py` class `OpusFromWorkerWithoutCli` pins the exact

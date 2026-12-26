@@ -38,7 +38,7 @@ CANT = " It can't review yet, so jobs will be held."
 BY_ALLOWED = ("boss", "cli", "hermes", "prebuild-default")
 MODEL_NAMES = {"opus": "Opus", "sonnet": "Sonnet", "haiku": "Haiku", "fable": "Fable", "codex": "Codex",
                "deepseek": "DeepSeek"}
-CLAUDE_RE = re.compile(r"^(?:(?:opus|sonnet|haiku|fable)(?:-\d+(?:[.-]\d+)*)?|claude-[a-z0-9.-]+)$")
+CLAUDE_RE = re.compile(r"^(?:(?:opus|sonnet|haiku|fable)(?:-\d+(?:[.-]\d+)*)?|claude-[a-z0-9.-]+)$", re.IGNORECASE)
 CLAUDE_ALIAS_RE = re.compile(r"^(opus|sonnet|haiku|fable)(?:-(\d+(?:[.-]\d+)*))?(?![a-z])")
 CODEX_RE = re.compile(r"^(?:codex|gpt-?[a-z0-9.-]*|o[34][a-z0-9.-]*)$")
 VERSIONED_RE = re.compile(r"^(?:claude[ -])?(opus|sonnet|haiku|fable)[ -]?(\d+(?:[.-]\d+)*)$")
@@ -124,6 +124,9 @@ def claude_route_error(rv):
 REVIEWER_KEYS = ("name", "provider", "model", "cli")
 OPTIONAL_REVIEWER_KEYS = ("ssh_host",)
 SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,79}$")
+# Only the host that has the signed-in Claude Code CLI subscription (the main NUC 1).
+# Scar, the Acer, other workers and any other host are refused.
+SSH_HOSTS_ALLOWED = ("nuc1", "nuc-1")
 
 
 def ssh_host_error(rv):
@@ -134,6 +137,9 @@ def ssh_host_error(rv):
     host = rv.get("ssh_host")
     if not isinstance(host, str) or not SSH_HOST_RE.match(host):
         return f"bad ssh_host {host!r}: must be a plain SSH host or alias"
+    if host.lower() not in SSH_HOSTS_ALLOWED:
+        return (f"ssh_host {host!r} is not allowed: Opus CLI runs only on the NUC 1 host "
+                f"({', '.join(SSH_HOSTS_ALLOWED)}); the Scar, the Acer and other hosts are refused")
     if rv.get("provider") != "claude-cli":
         return "ssh_host only applies to provider 'claude-cli'"
     return None
