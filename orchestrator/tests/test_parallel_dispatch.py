@@ -114,6 +114,17 @@ class ValidateNeedsTests(unittest.TestCase):
                 {"piece": "b", "done_means": "x", "kind": "coding", "phase": 2, "needs": None},
             ]))
 
+    def test_earlier_phase_piece_may_have_higher_index(self):
+        out = orch.validate(self.plan([
+            {"piece": "a", "done_means": "x", "kind": "coding", "phase": 2, "needs": [2]},
+            {"piece": "b", "done_means": "x", "kind": "coding", "phase": 1},
+        ]))
+        self.assertEqual(out["subagents"][0]["needs"], [2])
+        plan = {"briefs": [{**s, "stem": f"s{i}"} for i, s in enumerate(out["subagents"], 1)]}
+        self.assertEqual(orch.dep_stems(plan, plan["briefs"][0]), ["s2"])
+        self.assertFalse(orch.piece_ready(plan, plan["briefs"][0], {"s1": False, "s2": False}))
+        self.assertTrue(orch.piece_ready(plan, plan["briefs"][0], {"s1": False, "s2": True}))
+
     def test_breadth_cap_is_28_pieces(self):
         self.assertEqual(orch.MAX_SUBAGENTS, 28)
         subs = [{"piece": f"p{i}", "done_means": "x", "kind": "coding", "phase": 1} for i in range(28)]
