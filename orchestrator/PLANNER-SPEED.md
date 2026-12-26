@@ -59,8 +59,9 @@ outage.
 
 - One results scan per tick means a result folder created in the middle of a tick is
   seen on the next tick, not mid-tick. Each orchestrator pass makes a new `TickCache`
-  (including each pass of the inbox drain loop), so the delay is one pass, and the old
-  per-brief scan only helped briefs processed after the folder appeared in the same pass.
+  (each pass of the proactive inbox drain loop reuses one cache for its retry checks
+  and the single `advance()` after it), so the delay is one pass, and the old per-brief
+  scan only helped briefs processed after the folder appeared in the same pass.
 - Cache keys are `(mtime_ns, size)`. A same-size rewrite inside one filesystem timestamp
   quantum could be served from the cache for the rest of that short tick; known writes
   (`save_plan`) call `cache.forget()` and atomic writes change `mtime_ns`.
@@ -76,8 +77,10 @@ folders, 5 runs each, timing `advance()` only:
 | new (this branch) | 208.0 | 204.1 | 1 | 320 |
 
 About 11.5x faster on the advance phase; directory scans drop from 100 to 1 per tick
-and file reads from 920 to 320. Raw numbers: `planner-bench-results.json` in the PR #18
-job folder; run any time with `work/bench.py`.
+and file reads from 920 to 320. The bench that produced these numbers was a one-off
+script in the PR #18 job work folder and is not shipped in this repo; the in-repo
+speed test `tests/test_planner_speed.py` checks the same scan and read reductions on
+every test run.
 
 ## Tests
 
