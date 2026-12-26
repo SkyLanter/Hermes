@@ -26,9 +26,10 @@ below a milestone, router queue jitter, unknown kinds unless `force=True`.
 - coalesce: accepted events are buffered for `coalesce_seconds` (default 90) and
   delivered as ONE wake carrying every change. An urgent event (severity >= 3)
   flushes the buffer at once, still as one merged wake.
-- dedupe_24h: a signature (category + key + target) that already woke within the
-  last 24 hours is suppressed, unless the severity goes up (escalation) or
-  `force=True`. Repeats do not extend the window.
+- dedupe_24h: a signature (category + key + target) that was delivered in a wake
+  within the last 24 hours is suppressed, unless the severity goes up (escalation)
+  or `force=True`. The window is stamped when the wake is delivered, so a buffered
+  or dropped event never poisons it, and repeats do not extend the window.
 - quiet hours (default 22:00-07:00 PT): non-urgent events are held and delivered
   as one coalesced wake at the first poll after quiet hours end. An urgent failure
   still wakes during quiet hours when `quiet_allow_urgent` is on (default); set it
@@ -62,7 +63,7 @@ From `plugins/hermes-wake`:
 
     python -m unittest discover -s tests -p "test_wake_triage.py" -v
 
-`tests/test_wake_triage.py` holds 39 cases: 500 trivia events over 500 polls with
+`tests/test_wake_triage.py` holds 40 cases: 500 trivia events over 500 polls with
 zero wakes, progress jitter, single transition wakes after the coalesce window,
 six changes coalesced into one wake, urgent failure flushing the buffer as one
 wake, 24h dedupe plus escalation and post-window re-wake, quiet hours held and

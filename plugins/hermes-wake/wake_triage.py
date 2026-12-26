@@ -18,9 +18,9 @@ Behaviors:
 - coalesce: accepted events are buffered for coalesce_seconds (default 90); one
   wake carries all of them. An urgent event (severity >= 3) flushes the buffer at
   once, still as a single merged wake.
-- dedupe_24h: a signature (category + key + target) that already woke within the
+- dedupe_24h: a signature (category + key + target) delivered in a wake within the
   last 24 hours is suppressed, unless its severity went up (escalation) or
-  force=True.
+  force=True. The window is stamped when the wake is delivered, never at submit.
 - quiet hours: non-urgent events are held during quiet hours and delivered as one
   coalesced wake at the first poll after quiet hours end. An urgent failure can
   still wake during quiet hours when quiet_allow_urgent is on (default).
@@ -69,6 +69,9 @@ TRIVIA_KINDS = frozenset({
 })
 
 # Event kinds that carry a fixed meaning; value is (category, severity).
+# Kinds handled by their own branch in classify(): job_state, transition,
+# state_change, pr_state, progress, job_progress, deadline, due_item,
+# deadline_due, deadline_expired, low_quota.
 KIND_TABLE = {
     "failure": ("failure", 3),
     "job_failed": ("failure", 3),
@@ -77,15 +80,6 @@ KIND_TABLE = {
     "device_offline": ("failure", 3),
     "offline": ("failure", 3),
     "blocked": ("failure", 3),
-    "deadline_due": ("deadline", 3),
-    "deadline_expired": ("deadline", 3),
-    "deadline": ("deadline", 2),
-    "due_item": ("deadline", 2),
-    "low_quota": ("deadline", 2),
-    "job_state": ("transition", 2),
-    "transition": ("transition", 2),
-    "state_change": ("transition", 2),
-    "pr_state": ("transition", 2),
     "milestone": ("milestone", 2),
     "boss_message": ("message", 3),
     "handoff": ("handoff", 2),
@@ -210,7 +204,9 @@ def classify(event, now=None, cfg=None):
                     sev = max(sev, 2)
         if kind == "low_quota":
             pct = _parse_progress(ev.get("percent", ev.get("detail", "")))
-            if pct is not None and pct > float(cfg["low_quota_percent"]):
+            if pct is None:
+                return {"meaningful": False, "category": "trivia", "severity": 0, "reason": "quota_unknown"}
+            if pct > float(cfg["low_quota_percent"]):
                 return {"meaningful": False, "category": "trivia", "severity": 0, "reason": "quota_ok"}
             sev = max(sev, 2)
         return {"meaningful": True, "category": "deadline", "severity": sev, "reason": kind}
@@ -233,7 +229,7 @@ _TRIVIA_PATH_HINTS = (
     "status_at", "router_freshness", "fleet_refresh", "sources",
 )
 _TRIVIA_FIELD_HINTS = (
-    "heartbeat_at", "fetched_at", "checked_at", "updated_at", "age_s", "at:", "now",
+    "heartbeat_at", "fetched_at", "checked_at", "updated_at", "age_s",
     "sha256", "bytes", "lines", "timestamp", "count", "queued", "router_running",
     "router.queued", "router.waiting_long",
 )
@@ -418,7 +414,8 @@ class WakeTriage:
                         "severity": int(rec.get("severity", payload["severity"])), "wake_due": False,
                         "sig": payload["sig"]}
             self.stats["escalated"] += 1
-        self.seen[payload["sig"]] = {"at": now, "severity": payload["severity"]}
+        # dedupe memory is committed in _take(), when a wake is actually delivered,
+        # so a buffered or dropped event never poisons the 24h window
         self.stats["accepted"] += 1
         self._buffer_put(payload, now)
         quiet = self._quiet(now)
@@ -493,6 +490,10 @@ class WakeTriage:
         self.buffer = []
         self.buffer_since = None
         self.deferred_quiet = False
+        for e in events:
+            self.seen[e["sig"]] = {"at": now, "severity": int(e["severity"])}
+        while len(self.seen) > int(self.cfg["max_seen"]):
+            self.seen.popitem(last=False)
         self.stats["wakes"] += 1
         self.last_wake_at = now
         self._save_state()
@@ -662,8 +663,10 @@ def wrap_engine(engine, layer=None, **cfg):
     def gated_poll(now=None):
         now = engine.clock() if now is None else float(now)
         res = original_poll(now)
+        if isinstance(res, dict) and res.get("fired"):
+            return res
         payload = layer.poll(now)
-        if payload is not None and not (isinstance(res, dict) and res.get("fired")):
+        if payload is not None:
             try:
                 snap = engine._ensure_fields(engine._collect_snapshot())
             except Exception:

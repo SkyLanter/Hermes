@@ -175,6 +175,9 @@ class TestClassify(unittest.TestCase):
         self.assertTrue(c["meaningful"])
         c = T.classify({"kind": "low_quota", "key": "claude", "percent": 42})
         self.assertFalse(c["meaningful"])
+        c = T.classify({"kind": "low_quota", "key": "claude", "detail": "no number"})
+        self.assertFalse(c["meaningful"])
+        self.assertEqual(c["reason"], "quota_unknown")
 
     def test_trivia_kinds_never_wake(self):
         for kind in ("heartbeat", "timestamp", "refresh", "poll", "unchanged",
@@ -299,12 +302,11 @@ class TestCoalescing(unittest.TestCase):
         layer.submit(ev, now=clock.now)
         clock.advance(10)
         second = layer.submit(dict(ev, detail="second"), now=clock.now)
-        self.assertFalse(second["accepted"])
-        self.assertEqual(second["reason"], "dedupe_24h")
+        self.assertTrue(second["accepted"])
         self.assertEqual(layer.pending(), 1)
         payload = layer.poll(clock.advance(30))
         self.assertEqual(payload["count"], 1)
-        self.assertEqual(payload["events"][0]["detail"], "first")
+        self.assertEqual(payload["events"][0]["detail"], "second")
 
     def test_buffer_cap_keeps_highest_severity(self):
         clock = Clock(pt_ts(14))
@@ -387,20 +389,31 @@ class TestDedupe24h(unittest.TestCase):
     def test_escalation_beats_dedupe(self):
         clock = Clock(pt_ts(14))
         layer = T.WakeTriage(clock=clock, coalesce_seconds=30)
-        layer.submit({"kind": "job_state", "key": "W-6", "from": "queued", "to": "running"}, now=clock.now)
-        layer.poll(clock.advance(30))
+        # a deadline two days out: meaningful, severity 2
+        far = {"kind": "deadline", "key": "todo-9", "due_at": clock.now + 2 * 86400}
+        self.assertEqual(layer.submit(far, now=clock.now)["severity"], 2)
+        self.assertEqual(layer.poll(clock.advance(30))["count"], 1)
         clock.advance(60)
-        # same signature re-submitted as a higher severity forced event -> accepted
-        low = {"kind": "job_state", "key": "W-6", "from": "queued", "to": "running"}
-        self.assertEqual(layer.submit(dict(low), now=clock.now)["reason"], "dedupe_24h")
-        high = dict(low, kind="failure", force=False)
-        # a failure carries its own signature (category failure), no collision
-        self.assertTrue(layer.submit(high, now=clock.now)["accepted"])
-        # same signature with a bumped severity through a forced re-raise escalates
-        dup = dict(low, severity=3, force=True)
-        res = layer.submit(dup, now=clock.advance(1))
+        # same signature, same severity -> deduped
+        self.assertEqual(layer.submit(dict(far), now=clock.now)["reason"], "dedupe_24h")
+        # same signature, now urgent (due within an hour) -> escalation accepted
+        near = {"kind": "deadline", "key": "todo-9", "due_at": clock.now + 600}
+        res = layer.submit(near, now=clock.now)
         self.assertTrue(res["accepted"], res)
-        self.assertEqual(res["reason"], "buffered")
+        self.assertEqual(res["severity"], 3)
+        self.assertEqual(res["reason"], "wake_due")
+        self.assertEqual(layer.stats["escalated"], 1)
+
+    def test_buffered_event_does_not_poison_dedupe(self):
+        clock = Clock(pt_ts(14))
+        ev = {"kind": "job_state", "key": "W-8", "from": "running", "to": "done"}
+        a = T.WakeTriage(clock=clock, coalesce_seconds=600)
+        self.assertTrue(a.submit(ev, now=clock.now)["accepted"])
+        self.assertEqual(a.pending(), 1)
+        # never delivered: a fresh layer (no shared state) must accept the same event
+        b = T.WakeTriage(clock=clock, coalesce_seconds=600)
+        res = b.submit(dict(ev), now=clock.advance(10))
+        self.assertTrue(res["accepted"], res)
 
     def test_deduped_noise_does_not_extend_window(self):
         clock = Clock(pt_ts(14, day=25))
@@ -412,7 +425,8 @@ class TestDedupe24h(unittest.TestCase):
         for minutes in (10, 20, 30, 40, 50):
             clock.now = first + minutes * 60
             self.assertEqual(layer.submit(dict(ev), now=clock.now)["reason"], "dedupe_24h")
-        clock.now = first + 3601
+        # the window starts at the delivered wake (first + 30s), not at submit
+        clock.now = first + 3631
         self.assertTrue(layer.submit(dict(ev), now=clock.now)["accepted"])
 
 
@@ -549,6 +563,8 @@ class TestEventsFromChanges(unittest.TestCase):
             ("quiet_exemption:due_item", True, "deadline"),
             ("quiet_exemption:broken", True, "failure"),
             ("something.mystery: 1 -> 2", False, "trivia"),
+            ("job: open -> merged at: 12:00", True, "transition"),
+            ("job.snow: 1 -> 2", False, "trivia"),
         ]
         for line, meaningful, category in cases:
             evs = T.events_from_changes([line], now=now)
