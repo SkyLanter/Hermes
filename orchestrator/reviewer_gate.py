@@ -87,6 +87,10 @@ def gate(root: Path, plan: dict, start, log, make_fix, now=None) -> str:
         if r["round"] == 1 and not in_scope(plan):
             r["status"] = "skipped-scope"
             return "done"
+        bad = [why for why in (reviewer_slot.unsupported(rv) for rv in reviewer_slot.reviewers_of(cfg)) if why]
+        if bad:
+            _signal(plan, "blocker", "reviewer cannot run: " + bad[0], "revunsup")
+            return "running"
         if r["status"] == "waiting-limit":
             same = (reviewer_slot.reviewers_of(cfg) == reviewer_slot.reviewers_of(r["settings"])
                     and cfg.get("require_all", True) == r["settings"].get("require_all", True)

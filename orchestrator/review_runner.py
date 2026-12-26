@@ -38,30 +38,59 @@ def command(settings: dict, prompt_file: Path):
 def compact_diff(text, cap=COMPACT_CAP):
     """One compact diff shared by every reviewer, at most 12KB."""
     raw = material(text) if isinstance(text, dict) else str(text or "")
-    b = raw.encode("utf-8")
-    if len(b) <= cap - 48:
-        return raw
-    return b[:cap - 48].decode("utf-8", "ignore") + "\n[compact diff cut at 12KB]\n"
+    return _cut(raw, cap, "\n[compact diff cut at 12KB]\n")
 
 
+def _cut(text, room, marker="\n[compact diff cut at 12KB]\n"):
+    """Text at most room bytes; when too long it is cut and ends with the marker."""
+    if room <= 0 or not text:
+        return ""
+    b = text.encode("utf-8")
+    if len(b) <= room:
+        return text
+    mb = marker.encode("utf-8")
+    if room <= len(mb):
+        return mb[:room].decode("utf-8", "ignore")
+    return b[:room - len(mb)].decode("utf-8", "ignore") + marker
 
-def material(plan: dict) -> str:
-    """Everything the reviewer judges. Raises if any of it is missing or too large: never review a part."""
-    parts = [f"GOAL: {plan.get('goal')}\nBOSS WORDS: {plan.get('boss_words')}\nDONE MEANS: {plan.get('done_means')}"]
+
+def _blocks(plan: dict):
+    """(head, results text, PR diffs text). The PR diff is its own block so it can never be dropped."""
+    head = f"GOAL: {plan.get('goal')}\nBOSS WORDS: {plan.get('boss_words')}\nDONE MEANS: {plan.get('done_means')}"
+    results = []
     for path in plan.get("results") or []:
         p = Path(path)
         brief = p.with_name("brief.md")
-        parts.append(f"--- {p.parent.name} brief ---\n{brief.read_text(encoding='utf-8', errors='replace')}\n"
-                     f"--- {p.parent.name} result ---\n{p.read_text(encoding='utf-8', errors='replace')}")
+        results.append(f"--- {p.parent.name} brief ---\n{brief.read_text(encoding='utf-8', errors='replace')}\n"
+                       f"--- {p.parent.name} result ---\n{p.read_text(encoding='utf-8', errors='replace')}")
+    diffs = []
     for pr in plan.get("opened_prs") or []:
         r = subprocess.run(["gh", "pr", "diff", str(pr["num"]), "--repo", pr["repo"]], capture_output=True, timeout=120)
         if r.returncode != 0:
             raise ValueError("PR diff unavailable")
-        parts.append(f"--- PR {pr['repo']}#{pr['num']} diff ---\n{r.stdout.decode('utf-8', 'replace')}")
-    text = "\n\n".join(parts)
+        diffs.append(f"--- PR {pr['repo']}#{pr['num']} diff ---\n{r.stdout.decode('utf-8', 'replace')}")
+    return head, "\n\n".join(results), "\n\n".join(diffs)
+
+
+def material(plan: dict) -> str:
+    """Everything the reviewer judges. Raises if any of it is missing or too large: never review a part."""
+    head, results, diffs = _blocks(plan)
+    text = "\n\n".join(x for x in (head, results, diffs) if x)
     if not plan.get("results") or len(text) > MATERIAL_CAP:
         raise ValueError("review material missing or too large")
     return text
+
+
+def compact_material(plan: dict, cap=COMPACT_CAP) -> str:
+    """Prompt body at most cap bytes: head, results, then the PR diff. Results are trimmed first and
+    the PR diff is always kept (cut with a marker) so reviewers always see the diff under review."""
+    head, results, diffs = _blocks(plan)
+    head_c = _cut(head, max(0, min(cap // 4, cap - 64)), "\n[goal cut at 12KB]\n")
+    used = len(head_c.encode("utf-8"))
+    diff_c = _cut(diffs, cap - used - (2 if diffs else 0)) if diffs else ""
+    used += len(diff_c.encode("utf-8")) + (2 if diff_c else 0)
+    res_c = _cut(results, cap - used - (2 if results else 0), "\n[results cut at 12KB]\n") if results else ""
+    return "\n\n".join(x for x in (head_c, res_c, diff_c) if x)
 
 
 def run(plan_file, settings_file, out_file, runner=subprocess.run):
@@ -75,8 +104,13 @@ def run(plan_file, settings_file, out_file, runner=subprocess.run):
         loop_no = settings.get("loop_on_no", require_all)
         if not isinstance(require_all, bool) or not isinstance(loop_no, bool):
             raise ValueError("bad approval rule")
+        for rv in reviewers:
+            why = reviewer_slot.unsupported(rv)
+            if why:
+                raise ValueError("reviewer cannot run: " + why)
         prompt = out_file.with_suffix(".prompt.md")
-        prompt.write_text(PROMPT_HEAD + compact_diff(material(plan), COMPACT_CAP - len(PROMPT_HEAD)), encoding="utf-8")
+        cap = COMPACT_CAP - len(PROMPT_HEAD.encode("utf-8"))
+        prompt.write_text(PROMPT_HEAD + compact_material(plan, cap), encoding="utf-8", newline="\n")
         texts, votes, limit_at = [], [], None
         for rv in reviewers:
             argv, stdin = command(rv, prompt)

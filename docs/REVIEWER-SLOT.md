@@ -51,8 +51,10 @@ reviewer name (verdict, text), so one reviewer's answer never overwrites another
 
 ## Compact diff limit
 
-Every reviewer receives the same compact diff, and that diff must stay under 12 KB (12288
-bytes). A diff over the limit is refused, not trimmed and not sent partly.
+Every reviewer receives the same prompt, and that prompt stays under 12 KB (12288 bytes).
+Longer result notes are cut first (marked `[results cut at 12KB]`), and if the PR diff itself
+is over the limit it is cut and ends with `[compact diff cut at 12KB]`. The PR diff block is
+never dropped for other material.
 
 ## Old single entry files still work
 

@@ -7,8 +7,9 @@ Default source dir: the repo orchestrator/ folder. Tests only.
 
 Contract pinned by these tests:
 - reviewer.json new shape: enabled bool, require_all bool (default true), reviewers list of
-  {name, provider, model, cli}. Two entries: opus-5.6 (claude-cli, claude.exe) and codex
-  (codex-cli, codex.cmd); exact paths are CLAUDE and CODEX below.
+  {name, provider, model, cli}. Generic fixtures below use opus-5.6 (claude-cli, claude.exe) and
+  codex (codex-cli, codex.cmd); the shipped orchestrator/reviewer.json (deepseek-1214 first on
+  custom:openkodo, then opus-5.6 on claude-cli) is pinned by Shipped tests.
 - reviewer_slot.load(path) accepts both shapes and rejects bad entries with a clear error;
   require_all defaults to true when absent (gate and runner apply that default, load keeps the
   file's own keys). Old single-entry files keep loading and line_for() output identical, and
@@ -232,6 +233,137 @@ class Diff(Base):
         self.assertLessEqual(len(diff_part), 12288,
                              f"diff sent to reviewer is {len(diff_part)} bytes, over 12KB")
         self.assertLess(len(diff_part), len(big), "diff was not compacted")
+
+
+D1 = {"name": "deepseek-1214", "provider": "custom:openkodo",
+      "model": "deepseek-v4.1-flash-1214", "cli": "hermes"}
+
+
+class Shipped(Base):
+    def shipped_cfg(self):
+        import reviewer_slot
+        path = Path(reviewer_slot.__file__).with_name("reviewer.json")
+        return path, reviewer_slot.load(path)
+
+    def test_shipped_config_deepseek_first_opus_second(self):
+        import reviewer_slot
+        _path, cfg = self.shipped_cfg()
+        self.assertIs(cfg["enabled"], False)
+        self.assertIs(cfg["require_all"], True)
+        self.assertIs(cfg["loop_on_no"], True)
+        rs = reviewer_slot.reviewers_of(cfg)
+        self.assertEqual([r["name"] for r in rs], ["deepseek-1214", "opus-5.6"])
+        self.assertEqual((rs[0]["provider"], rs[0]["model"], rs[0]["cli"]),
+                         ("custom:openkodo", "deepseek-v4.1-flash-1214", "hermes"))
+        self.assertEqual((rs[1]["provider"], rs[1]["model"]), ("claude-cli", "opus-5.6"))
+
+    def test_hermes_reviewer_uses_query_file(self):
+        import review_runner
+        prompt = self.root / "p.md"
+        prompt.write_text("Review this", encoding="utf-8")
+        argv, stdin = review_runner.command(dict(D1), prompt)
+        self.assertEqual(argv, ["hermes", "chat", "-Q", "--provider", "custom:openkodo", "-m",
+                                "deepseek-v4.1-flash-1214", "--query-file", str(prompt)])
+        self.assertIsNone(stdin)
+        self.assertEqual(review_runner.MODEL_IDS[("custom:openkodo", "deepseek")], "deepseek-v4.1-flash-1214")
+
+    def test_order_kept_across_fix_round_and_same_prompt(self):
+        import review_runner
+        self.cfgfile(dict(NEW, reviewers=[dict(D1), dict(R1)], enabled=True))
+        plan = self.gate_plan()
+        order, prompts = [], []
+        rounds = {"n": 0}
+
+        def start(root, plan, settings, out_path):
+            rounds["n"] += 1
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            pf, sf = self.root / "plan.json", self.root / "settings.json"
+            pf.write_text(json.dumps(plan), encoding="utf-8")
+            sf.write_text(json.dumps(settings), encoding="utf-8")
+
+            def runner(argv, **kw):
+                name = "deepseek-1214" if "custom:openkodo" in argv else "opus-5.6"
+                order.append(name)
+                if "--query-file" in argv:
+                    prompts.append(Path(argv[argv.index("--query-file") + 1]).read_bytes())
+                else:
+                    prompts.append(kw.get("input") or b"")
+                last = "REVIEW: FIX" if (rounds["n"] == 1 and name == "deepseek-1214") else "REVIEW: PASS"
+                return SimpleNamespace(returncode=0, stdout=("note\n" + last).encode(), stderr=b"")
+
+            review_runner.run(pf, sf, out_path, runner=runner)
+
+        logs = []
+        outs = []
+        for _ in range(4):
+            outs.append(reviewer_gate.gate(self.root, plan, start, logs.append,
+                                           lambda p, n, r: logs.append(("fix", r))))
+            if _ == 1:
+                self.assertEqual(plan["reviewer"]["status"], "fix")
+        self.assertEqual(outs, ["running", "running", "running", "done"])
+        self.assertEqual(plan["reviewer"]["status"], "pass")
+        self.assertEqual(order, ["deepseek-1214", "opus-5.6", "deepseek-1214", "opus-5.6"])
+        self.assertEqual(logs, [("fix", 1)])
+        self.assertEqual(len(prompts), 4)
+        self.assertEqual(prompts[0], prompts[1])
+        self.assertEqual(prompts[2], prompts[3])
+        self.assertTrue(prompts[0].startswith(b"You are the Reviewer."))
+
+    def test_say_use_opus_switches_provider_and_status_ok(self):
+        import reviewer_slot
+        _path, cfg = self.shipped_cfg()
+        new = reviewer_slot.apply_choice(cfg, "opus", None, None)
+        first = new["reviewers"][0]
+        self.assertEqual((first["provider"], first["model"], first["cli"]),
+                         ("claude-cli", "opus", reviewer_slot.CLAUDE_EXE))
+        self.assertEqual(new["reviewers"][1]["name"], "opus-5.6")
+        on = reviewer_slot.line_for(dict(cfg, enabled=True))
+        self.assertIn("2 reviewers (deepseek-1214, opus-5.6)", on)
+        self.assertNotIn("can't review", on)
+
+    def test_off_works_with_malformed_reviewers(self):
+        import reviewer_slot
+        bad = dict(NEW, reviewers=[{"name": "x", "provider": "claude-cli", "model": "opus", "cli": ""}])
+        p = self.cfgfile(bad)
+        rc = reviewer_slot.main(["off", "--config", str(p)])
+        self.assertEqual(rc, 0)
+        self.assertIs(reviewer_slot.load(p)["enabled"], False)
+
+
+class DiffBig(Base):
+    def test_h_results_trimmed_but_pr_diff_always_kept(self):
+        import review_runner
+        brief = self.root / "brief.md"
+        result = self.root / "result.md"
+        brief.write_text("brief", encoding="utf-8")
+        result.write_text("r" * 25000, encoding="utf-8")
+        plan = {"goal": "g", "boss_words": "b", "done_means": "d", "results": [str(result)],
+                "opened_prs": [{"repo": "x/y", "num": 7}]}
+        big = (b"diff --git a/x b/x\n" + b"".join(f"+line {i} yyyyyyyyyyyyyyyyyy\n".encode() for i in range(2000)))
+        self.cfgfile(NEW)
+        plan_f, out_f = self.root / "plan.json", self.root / "out.json"
+        plan_f.write_text(json.dumps(plan), encoding="utf-8")
+        prompts = []
+        real_run = review_runner.subprocess.run
+
+        def fake_gh(argv, **kw):
+            return SimpleNamespace(returncode=0, stdout=big, stderr=b"")
+
+        def fake_reviewer(argv, **kw):
+            prompts.append(kw.get("input") or b"")
+            return SimpleNamespace(returncode=0, stdout=b"ok\nREVIEW: PASS", stderr=b"")
+
+        review_runner.subprocess.run = fake_gh
+        try:
+            review_runner.run(plan_f, self.root / "orchestrator" / "reviewer.json", out_f, runner=fake_reviewer)
+        finally:
+            review_runner.subprocess.run = real_run
+        self.assertEqual(len(prompts), 2)
+        self.assertEqual(prompts[0], prompts[1])
+        prompt = prompts[0].decode("utf-8", "replace")
+        self.assertIn("--- PR x/y#7 diff ---", prompt)
+        self.assertIn("+line 0 yyyyyyyyyyyyyyyyyy", prompt)
+        self.assertLessEqual(len(prompt.encode("utf-8")), 12288)
 
 
 if __name__ == "__main__":

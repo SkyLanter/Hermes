@@ -31,7 +31,9 @@ PROVIDER_ALIASES = {
 PAIR_ALIASES = {"codex": "codex-cli", "openkodo": "custom:openkodo", "opencode": "opencode-go"}
 PROVIDER_NAMES = {"claude-cli": "Claude CLI", "codex-cli": "Codex CLI",
                   "custom:openkodo": "OpenKodo", "custom:vercel": "Vercel"}
-PROVEN = ("claude-cli",)  # providers shown to run tool-free by a write test (CLI-PROOF.txt)
+PROVEN = ("claude-cli", "codex-cli", "custom:openkodo", "opencode-go", "commandcode", "custom:vercel")
+# Providers the runner can drive tool-free: claude -p --tools "", codex exec --sandbox read-only,
+# and hermes chat with a --query-file prompt for the rest.
 CANT = " It can't review yet, so jobs will be held."
 BY_ALLOWED = ("boss", "cli", "hermes", "prebuild-default")
 MODEL_NAMES = {"opus": "Opus", "sonnet": "Sonnet", "haiku": "Haiku", "fable": "Fable", "codex": "Codex",
@@ -135,8 +137,28 @@ def apply_choice(cfg, model=None, provider=None, cli=None):
     new = dict(cfg)
     if cfg.get("reviewers") is not None:
         rs = reviewers_of(cfg)
-        first = dict(rs[0], **{k: v for k, v in (("model", model), ("provider", provider), ("cli", cli)) if v})
-        if provider and provider != rs[0]["provider"] and not cli:
+        prior = rs[0]
+        if model and not provider:
+            if CLAUDE_RE.match(model):
+                provider = "claude-cli"
+            elif model == "codex" or CODEX_RE.match(model):
+                provider = "codex-cli"
+            elif prior["provider"] in ("claude-cli", "codex-cli"):
+                provider = "custom:openkodo"
+            else:
+                provider = prior["provider"]
+        if model and provider and not model_fits(model, provider):
+            if provider == "claude-cli":
+                raise ValueError("Claude CLI only runs Claude models")
+            if provider == "codex-cli":
+                raise ValueError("Codex CLI only runs Codex/GPT models")
+            raise ValueError(f"{provider} cannot run {model}")
+        if provider == "claude-cli" and model:
+            model = claude_alias(model)
+        first = dict(prior, **{k: v for k, v in (("model", model), ("provider", provider), ("cli", cli)) if v})
+        if cli:
+            first["cli"] = cli
+        elif provider and provider != prior["provider"]:
             first["cli"] = cli_for(provider)
         new["reviewers"] = [check_reviewers([first])[0], *rs[1:]]
         return new
@@ -170,12 +192,18 @@ def apply_choice(cfg, model=None, provider=None, cli=None):
 
 def unsupported(cfg):
     """Why these settings must not be run, or None. The runner and the status line share this."""
-    if cfg.get("provider") not in PROVEN:
-        return f"no proven tool-free way to run {cfg.get('provider')}"
-    if cfg.get("cli") != CLAUDE_EXE:
-        return "the reviewer program is not the tested Claude CLI"
-    if not CLAUDE_RE.match(str(cfg.get("model"))):
-        return "Claude CLI only runs Claude models"
+    prov = cfg.get("provider")
+    if prov not in PROVEN:
+        return f"no proven tool-free way to run {prov}"
+    if prov == "claude-cli":
+        if os.path.normcase(os.path.normpath(str(cfg.get("cli") or ""))) != os.path.normcase(os.path.normpath(CLAUDE_EXE)):
+            return "the reviewer program is not the tested Claude CLI"
+        if not CLAUDE_RE.match(str(cfg.get("model"))):
+            return "Claude CLI only runs Claude models"
+    if prov == "codex-cli":
+        m = str(cfg.get("model"))
+        if m != "codex" and not CODEX_RE.match(m):
+            return "Codex CLI only runs Codex/GPT models"
     return None
 
 
@@ -448,8 +476,8 @@ def main(argv=None):
         try:
             with locked(path):
                 load(path)
-        except ValueError as e:
-            if not (isinstance(e, json.JSONDecodeError) or str(e) == "bad settings") or action != "off":
+        except ValueError:
+            if action != "off":
                 raise
             backup = force_off(path, by)  # lock, reload, back up the bad file, write a minimal OFF config
         with locked(path):
