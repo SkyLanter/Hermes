@@ -18,7 +18,10 @@ Private repository for the Hermes pieces Boss cares about. Everything here is re
 - `scripts/lazy_skills.py`: the lazy-loaded skills tool (stdlib Python: apply, rollback, catalog, check). Adds `fallback_for_tools: [skill_view]` to hide skills from the prompt index while skill_view and skills_list still work.
 - `skills/skill-router/SKILL.md`: the visible router skill that points the model at the generated skill catalog and skills_list.
 - `design/lazy-loaded-skills.md`: the lazy-loaded skills design, measured numbers and rollout notes.
-- `tests/`: repo-side tests for staged items (for example `tests/test_omh7_steals.py`, `tests/test_lazy_skills.py`).
+- `scripts/outcome_watch.py`: the approve-once drift-checking goals watcher (stdlib Python). One approval fingerprint bound to metric, target, keep, folder and budget; two out-of-range looks open one fix row in the vault queue; silent local log, no model call.
+- `skills/watched-outcome/SKILL.md`: the watched-outcome skill v2.0.0 (approve-once registry, no per-look model routine).
+- `design/approve-once-drift-goals.md`: the approve-once drift-checking goals design, rollout steps, conflict check and test coverage.
+- `tests/`: repo-side tests for staged items (for example `tests/test_omh7_steals.py`, `tests/test_lazy_skills.py`, `tests/test_outcome_watch.py`).
 - `MANIFEST.txt`: included files with sha256, size and source.
 - `.gitignore`: patterns kept out of git.
 

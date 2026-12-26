@@ -1,7 +1,7 @@
 # Included files manifest: sha256  bytes  path  | source (sha256 over the committed LF-normalized file bytes)
 d60f352d0db1404c70afb4bb8b2ca3fd1c610572aa40720e8a0b7baa7885418c       19  .gitattributes  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (written)
 a9eb36569efd4b5455cf5640cfb56078a3ad21a67069c924d0fc1cafafe90147      500  .gitignore  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (written)
-8a0a9bf548cee14f276e09b46ece5e2ad34985bdae1df60f93aba6b0fe57e247     3664  README.md  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
+458e846e2e9a68781deb6ea448db6d720dbf889392c8b0d0bbcd22b9d9d5a592     4213  README.md  | NUC2 job 20261226-024034-o-2e474e5a8904-p1s3r1 (PR #3 approve-once drift goals)
 5fa4eb8c7f842502a42050d71990e92ec0bb884032a559bf306280301186ff27     6764  orchestrator/handoff.py  | repo-master (sibling import, not present on this host)
 9425b7a81541e3f112c7ce48bb1a96ffade37864454a4686a33fae42f8b063b1    86609  orchestrator/orchestrator.py  | repo-master (sibling import, not present on this host)
 054f10060d43b462dcd3c9efb93942a221b0581dc30636843c6870de33ec20bd    17423  orchestrator/reviewer_slot_live.py  | NUC2:C:\AI\shared\omh7-review\reviewer_slot_live.py
@@ -84,4 +84,8 @@ d791637a86ae374e6370a7966364de1c2f06c9cbc43cfad2f3473ac1b7fdab43    11819  desig
 6d71583ce73980330dd60052379ed96e26ad89cd750aba0b4c8b5c7ccaea37c4      598  skills/skill-router/SKILL.md  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
 64d51330dba0c04b49a5c6385070ba013ebd86a8482c761fd1790588f7757c73    22259  tests/test_lazy_skills.py  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
 bff978efbe647f849bce24ef9b5c61b05287e4b9c531a2276a53c14d94a177e6     6926  design/lazy-loaded-skills.md  | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
-Total files: 85
+5e66b7beb99ee95cf00fb6da337aea032674638946ce701baa125cf78ebbe25e    10523  scripts/outcome_watch.py  | NUC2 job 20261226-024034-o-2e474e5a8904-p1s3r1 (PR #3 approve-once drift goals)
+8ffde3828f072ed38fdd4fa10ce0860406bf273b3cce33ce89b50b4b279f361c     4166  skills/watched-outcome/SKILL.md  | NUC2 job 20261226-024034-o-2e474e5a8904-p1s3r1 (PR #3 approve-once drift goals)
+dfbe2c9299a528888115bb0a572e15f6fb2b4a4b661ebc8c67239c938bf9eb41    21714  tests/test_outcome_watch.py  | NUC2 job 20261226-024034-o-2e474e5a8904-p1s3r1 (PR #3 approve-once drift goals)
+9027e521ec6b747d0df21c5d9000d972a44bdbc622001e326c3948d32b8b6cac     9109  design/approve-once-drift-goals.md  | NUC2 job 20261226-024034-o-2e474e5a8904-p1s3r1 (PR #3 approve-once drift goals)
+Total files: 89
