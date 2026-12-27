@@ -1,7 +1,8 @@
 # install-orch-loop.ps1
 # Replaces the once-a-minute HermesOrchTick scheduled task with the self-looping
 # orchestrator tick (orchestrator/orch_loop.py) plus a 1-minute watchdog fallback.
-# Run on the orchestrator host (NUC 1) from an elevated PowerShell:
+# Run on the orchestrator host (NUC 1) from an elevated PowerShell, by Boss or with Boss's
+# explicit OK: it disables a scheduled task, registers one and writes a Startup launcher.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File install-orch-loop.ps1
 #
 # What it does:
@@ -67,13 +68,18 @@ if ($old) {
     Write-Output "NOTE $OldTask not found; nothing to disable"
 }
 
-# 2. Startup launcher for the self-looping process.
+# 2. Startup launcher for the self-looping process. The command line carries double quotes
+#    (paths, --root, --vault), so every one is doubled for the VBScript string literal.
+$cmdLine = '"' + $Python + '" "' + $loopScript + '" ' + $common
+$runLine = 'sh.Run "' + ($cmdLine -replace '"', '""') + '", 0, False'
 $vbs = @"
 Set sh = CreateObject("WScript.Shell")
-sh.Run """$Python"" ""$loopScript"" $common", 0, False
+$runLine
 "@
 Set-Content -Path $vbsPath -Value $vbs -Encoding ASCII
-Write-Output "OK wrote $vbsPath"
+$got = Get-Content -Raw -Path $vbsPath
+if (-not $got.Contains($runLine)) { throw "VBS read-back failed: Run line missing in $vbsPath" }
+Write-Output "OK wrote $vbsPath (Run line read back and verified)"
 
 # 3. Watchdog fallback: every minute, no-op while the loop heartbeat is fresh.
 $action = New-ScheduledTaskAction -Execute $Python -Argument "`"$loopScript`" --watchdog $common"
@@ -85,9 +91,10 @@ Register-ScheduledTask -TaskName $TaskFallback -Action $action -Trigger $trigger
     -Force | Out-Null
 Write-Output "OK registered $TaskFallback (every 1 minute, fallback only)"
 
-# 4. Prove the state we just installed.
+# 4. Prove the state we just installed: fallback task, old task, VBS launcher.
 $t = Get-ScheduledTask -TaskName $TaskFallback
-Write-Output "STATE $TaskFallback=$($t.State)"
+$oldNow = Get-ScheduledTask -TaskName $OldTask -ErrorAction SilentlyContinue
+Write-Output "STATE $TaskFallback=$($t.State) $OldTask=$(if ($oldNow) { $oldNow.State } else { 'not-found' }) vbs=$((Get-Item $vbsPath).Length) bytes"
 if (Test-Path (Join-Path $orchestratorDir 'orch_loop.py')) {
     $compile = & ($Python -replace 'pythonw\.exe$', 'python.exe') -c "import py_compile,sys; py_compile.compile(sys.argv[1], doraise=True); print('py ok')" $loopScript 2>&1
     Write-Output "CHECK orch_loop.py: $compile"

@@ -153,6 +153,38 @@ class WatchTests(LoopCase):
         self.assertEqual(orch_loop.parse_args(["--root", "."]).idle_interval, 8.0)
 
 
+class WakeDuringTickTests(LoopCase):
+    def test_handoff_during_tick_wakes_immediately_after_tick(self):
+        """A handoff that lands while a tick runs must wake the next tick at once, not wait for idle."""
+        calls = []
+        inbox = self.od / "inbox"
+        real = orch_loop.run_tick
+
+        def fake(cmd, log, timeout, hb=None):
+            calls.append(time.monotonic())
+            if len(calls) == 1:
+                (inbox / "W-during.json").write_text(json.dumps(handoff(wid="W-during")), encoding="utf-8")
+            if hb is not None:
+                hb.write("ticking")
+            return 0
+
+        def stop():
+            return len(calls) >= 2 or (bool(calls) and time.monotonic() - calls[0] > 6)
+
+        args = orch_loop.parse_args(["--root", str(self.root), "--idle-interval", "8",
+                                     "--debounce", "0.05", "--watch-poll", "0.05", "--tick-timeout", "5"])
+        orch_loop.run_tick = fake
+        try:
+            orch_loop.run_loop(self.root, args, lambda m: None, stop=stop)
+        finally:
+            orch_loop.run_tick = real
+        self.assertGreaterEqual(len(calls), 2,
+                                "a handoff landing during a tick must trigger a wake tick right after it")
+        gap = calls[1] - calls[0]
+        self.assertLess(gap, 3.0,
+                        f"wake tick came {gap:.1f}s after the first tick; idle is 8 s, so it was not a wake")
+
+
 class EndToEndTests(LoopCase):
     def test_new_handoff_planned_within_15s(self):
         self.start_loop("--idle-interval", "10")

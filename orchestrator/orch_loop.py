@@ -17,7 +17,9 @@ Safe fallback: `orch_loop.py --watchdog` (registered as HermesOrchLoopFallback, 
 minute). It exits in milliseconds when the heartbeat is fresh and the pid is alive.
 When the loop is dead or its heartbeat is older than 30 s it runs one tick itself and
 spawns a fresh loop. If the watchdog task also fails, the old HermesOrchTick task stays
-registered (disabled) and can be re-enabled with one command.
+registered (disabled) and can be re-enabled with one command. A hung loop (pid alive,
+lock held, stale heartbeat) is never killed: the watchdog runs its fallback tick and the
+fresh loop exits on the lock, repeating each minute until Boss clears the hung process.
 
 Language: Python, on purpose. The tick is orchestrator.py itself, a Python program whose
 process_inbox/advance functions must run in-process; a Rust wrapper would only shell out
@@ -239,11 +241,14 @@ def run_loop(root: Path, args, log, stop=None):
             if wake or due:
                 reason = "wake" if wake else ("startup" if ticks == 0 else "idle")
                 hb.write("ticking", force=True, last_trigger=reason)
+                # Baseline before the tick: a handoff that lands while the tick runs must differ from
+                # this signature after the tick, so it wakes right away instead of waiting for idle.
+                sig_before = inbox_signature(inbox)
                 rc = run_tick(cmd, log, args.tick_timeout, hb)
                 ticks += 1
                 last_tick = time.time()
                 pending_since = None
-                sig = inbox_signature(inbox)
+                sig = sig_before
                 hb.write("watching", force=True, ticks=ticks, last_tick_finished=last_tick,
                          last_tick_rc=rc, last_trigger=reason)
                 log(f"LOOP {reason} tick #{ticks} rc={rc} at {time.strftime('%H:%M:%S')}")
