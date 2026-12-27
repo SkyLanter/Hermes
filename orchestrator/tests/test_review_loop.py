@@ -666,6 +666,17 @@ class LiveAdapterTests(unittest.TestCase):
             argv = run.call_args[0][0]
             self.assertIn("--repo", argv)
 
+    def test_gh_repo_view_passes_slug_positionally_not_as_repo_flag(self):
+        with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                returncode=0, stdout="SkyLanter/Hermes\n", stderr="")) as run:
+            slug = review_loop._gh(".", "SkyLanter/Hermes",
+                                   ["repo", "view", "SkyLanter/Hermes",
+                                    "--json", "nameWithOwner", "-q", ".nameWithOwner"])
+            argv = run.call_args[0][0]
+            self.assertEqual(slug.strip(), "SkyLanter/Hermes")
+            self.assertEqual(argv[:4], ["gh", "repo", "view", "SkyLanter/Hermes"])
+            self.assertNotIn("--repo", argv)
+
     def test_preexisting_ignored_env_is_not_flagged_or_deleted(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

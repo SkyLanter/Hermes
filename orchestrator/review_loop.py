@@ -377,10 +377,8 @@ def _run(argv: Sequence[str], cwd: str, timeout: int = 1500,
 
 def _gh(repo_dir: str, gh_repo: str, args: Sequence[str], timeout: int = 90) -> str:
     argv = ["gh", *args]
-    if gh_repo:
+    if gh_repo and args[:1] != ["api"] and args[:2] != ["repo", "view"]:
         argv += ["--repo", gh_repo]
-    if gh_repo and args[:1] == ["api"]:
-        argv = ["gh", *args]
     proc = _run(argv, repo_dir, timeout=timeout)
     if proc.returncode != 0:
         raise LoopError("gh %s failed (%d): %s"
@@ -443,8 +441,11 @@ class LiveAdapters:
         return sha or None
 
     def _prompt(self, pr: int, sha: str, head: str, suffix: str = "") -> str:
+        view_args = ["repo", "view"]
+        if self.gh_repo:
+            view_args.append(self.gh_repo)
         slug = _gh(self.repo_dir, self.gh_repo,
-                   ["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"]).strip()
+                   [*view_args, "--json", "nameWithOwner", "-q", ".nameWithOwner"]).strip()
         base = _gh(self.repo_dir, self.gh_repo,
                    ["pr", "view", str(pr), "--json", "baseRefName",
                     "-q", ".baseRefName"]).strip()
