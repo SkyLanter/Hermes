@@ -318,7 +318,7 @@ def _pid_alive(pid) -> bool:
 # timeout and records the exit code beside the log, so a detached launch can
 # still tell a good exit from a failed or timed-out one on a later tick.
 _LAUNCH_WRAPPER = (
-    "import json, subprocess, sys, time\n"
+    "import json, os, subprocess, sys, time\n"
     "res, argv, timeout = sys.argv[1], json.loads(sys.argv[2]), float(sys.argv[3])\n"
     "rc, timed_out = 97, False\n"
     "try:\n"
@@ -329,7 +329,11 @@ _LAUNCH_WRAPPER = (
     "        timed_out = True\n"
     "        rc = 124\n"
     "        try:\n"
-    "            proc.kill()\n"
+    "            if os.name == 'nt':\n"
+    "                subprocess.run(['taskkill', '/PID', str(proc.pid), '/T', '/F'],\n"
+    "                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)\n"
+    "            else:\n"
+    "                proc.kill()\n"
     "        except Exception:\n"
     "            pass\n"
     "        try:\n"
@@ -597,7 +601,7 @@ def on_job_done(root, plan, *, repo_dir=None, **kw) -> list:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Priority PR automatic review-loop hook")
-    p.add_argument("--event", choices=("pr_opened", "job_done"), required=True)
+    p.add_argument("--event", choices=("pr_opened", "job_done"), default="")
     p.add_argument("--pr", type=int, default=0)
     p.add_argument("--sha", default="")
     p.add_argument("--title", default="")
@@ -625,6 +629,9 @@ def main(argv=None) -> int:
     if a.tick:
         print(json.dumps({"ok": True, "result": tick(root, repo_dir=repo_dir, roster=roster, config=config)}))
         return 0
+    if a.event not in ("pr_opened", "job_done"):
+        print(json.dumps({"ok": False, "error": "--event pr_opened or job_done is required"}))
+        return 1
     if a.event == "job_done":
         try:
             plan = json.loads(Path(a.plan_file).read_text(encoding="utf-8")) if a.plan_file else {"opened_prs": []}

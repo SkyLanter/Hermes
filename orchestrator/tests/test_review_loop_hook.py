@@ -446,6 +446,31 @@ class ClaimAndRetryTests(Base):
             time.sleep(0.1)
         self.assertFalse(hook._pid_alive(res["pid"]))
 
+    def test_timeout_kills_child_tree(self):
+        gp = self.root / "grandchild.pid"
+        (self.root / "parent.py").write_text(
+            "import subprocess, sys, time\n"
+            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            f"open(r'{gp}', 'w').write(str(c.pid))\n"
+            "time.sleep(30)\n", encoding="utf-8")
+        log_path = str(self.root / "tree.log")
+        hook._launch_detached([sys.executable, str(self.root / "parent.py")], cwd=str(self.root),
+                              log_path=log_path, timeout_s=1.5)
+        deadline = time.time() + 10
+        outcome = None
+        while time.time() < deadline:
+            outcome = hook._read_launch_result(log_path)
+            if outcome is not None and gp.exists():
+                break
+            time.sleep(0.1)
+        self.assertIsNotNone(outcome)
+        self.assertEqual(outcome["rc"], 124)
+        child_pid = int(gp.read_text(encoding="utf-8").strip())
+        deadline = time.time() + 5
+        while time.time() < deadline and hook._pid_alive(child_pid):
+            time.sleep(0.1)
+        self.assertFalse(hook._pid_alive(child_pid))
+
 
 class TickTests(Base):
     def test_tick_retries_failed_launch_after_backoff(self):
@@ -571,6 +596,15 @@ class CliTests(Base):
         self.assertTrue(out["ok"])
         self.assertTrue(out["results"][0]["triggered"])
         self._wait_result(out["results"][0]["log"])
+
+    def test_cli_main_tick_needs_no_event(self):
+        rc = hook.main(["--tick", "--repo-dir", str(self.root), "--state-root", str(self.state_root)])
+        self.assertEqual(rc, 0)
+
+    def test_cli_main_requires_event_without_tick(self):
+        rc = hook.main(["--pr", "27", "--sha", SHA, "--repo-dir", str(self.root),
+                        "--state-root", str(self.state_root)])
+        self.assertEqual(rc, 1)
 
     def test_cli_main_rejects_missing_pr(self):
         rc = hook.main(["--event", "pr_opened", "--repo-dir", str(self.root),
