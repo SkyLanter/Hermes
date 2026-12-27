@@ -245,6 +245,8 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
             return "protected file"
     if rec.get("status") == "merged" and rec.get("sha") and rec.get("sha") == pr.get("headRefOid"):
         return "already merged"
+    if merge_conflict(pr):
+        return "merge conflict"
     if not review_passed(sig or {}, pr.get("headRefOid")):
         return "no review"
     # Boss's OK is required before anything goes live (README, docs/PR-FLOW.md section 7).
@@ -261,6 +263,19 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
             for c in checks):
         return "checks red"
     return None
+
+
+def merge_conflict(pr):
+    """True when the PR data says the branch cannot merge cleanly (never merge a conflict)."""
+    if not isinstance(pr, dict):
+        return False
+    if pr.get("mergeable") is False:
+        return True
+    for key in ("mergeStateStatus", "mergeable_state", "mergeableStatus"):
+        state = str(pr.get(key) or "").strip().upper()
+        if state in ("DIRTY", "CONFLICTING", "CONFLICT"):
+            return True
+    return bool(pr.get("has_conflict") or pr.get("conflict"))
 
 
 def _gate_reason(pr, rec, sig, now):

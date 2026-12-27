@@ -32,7 +32,20 @@ from pathlib import Path
 STATE_SCHEMA = "hermes-pr-review-loop/1"
 REVIEWERS = ("deepseek", "opus")
 STAGES = ("deepseek_review", "deepseek_fix", "opus_review", "opus_fix", "merge", "done", "blocked")
-MERGE_WAIT_REASONS = frozenset({"draft", "checks not green", "no boss ok on head sha"})
+MERGE_WAIT_REASONS = frozenset({"draft", "checks not green", "no boss ok on head sha", "merge conflict"})
+
+
+def merge_conflict(pr):
+    """True when the PR says the branch conflicts; a conflict is never merged."""
+    if not isinstance(pr, dict):
+        return False
+    if pr.get("mergeable") is False:
+        return True
+    for key in ("mergeStateStatus", "mergeable_state", "mergeableStatus"):
+        state = str(pr.get(key) or "").strip().upper()
+        if state in ("DIRTY", "CONFLICTING", "CONFLICT"):
+            return True
+    return bool(pr.get("has_conflict") or pr.get("conflict"))
 
 DEFAULT_CONFIG = {
     "max_fix_rounds": 3,
@@ -227,6 +240,8 @@ def merge_gate_reason(rec, pr, sha, cfg):
         return "draft"
     if not sha or str(pr.get("headRefOid") or "") != sha:
         return "head sha mismatch"
+    if merge_conflict(pr):
+        return "merge conflict"
     ds, op = rec["deepseek"], rec["opus"]
     if ds["verdict"] != "pass" or str(ds["sha"] or "") != sha:
         return "no deepseek pass on head sha"
