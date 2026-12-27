@@ -18,10 +18,17 @@ Routing (config.json, all values editable live):
     only it polls at poll_busy_s. Only a truly empty queue backs off, from poll_idle_min_s up to poll_s.
   * Soft avoid marks (avoid_device header or repeated failures) only reorder workers and expire (8 min); an
     expired or stale mark is cleared and never holds a job. A single failure never avoids a worker.
-  * Pending entries from a worker report expire after pending_ttl_s so a stale pending name cannot hold a job.
+  * Pending entries from a worker report are pruned by evidence, never by age alone: a name is dropped when
+    the piece finished, was cancelled or died (router job state, latest attempt state, or the worker report
+    job entry has a terminal state or exit code), or when no router job owns the name. A pending name for a
+    still-running job is held (no duplicate dispatch) however long the worker legitimately holds it.
   * If no device has room, the job stays queued; one full device never blocks a later job from another device.
 Results: C:\AI\shared\jobs\<id>\ (brief.md, status.json, result.md, output.txt, usage.json, review.md).
-Failures / lost / offline devices: re-queued up to max_retries (2). Kill switch: config.json "enabled": false
+Failures / lost / offline devices: re-queued up to max_retries (2). A dead dispatch (worker ended failed,
+exit 1, no output: gateway down signature) fails fast to state "needs-fix" on the first attempt, never
+retried. A failed review or failed check (self-review below the pass score, too few loops, or no self-score
+found in the finished result) also fails fast to state "needs-fix" in one step: no fix loop, no requeue,
+and the job is never left waiting open in needs-review. Kill switch: config.json "enabled": false
 or the file C:\AI\device-router\STOP (running jobs finish, nothing new starts).
 Model choice is NOT made here: every machine runs the same refusal-router plugin (synced), OpenKodo first.
 """
@@ -50,7 +57,9 @@ DISPATCH_WAIT_S = 0.25     # short wait between live RAM re-checks when all work
 DISPATCH_WAIT_MAX_S = 5.0  # cap on the wait loop per tick
 POLL_QUEUED_S = 0.05       # tiny yield between ticks while queued work exists (never a poll sleep)
 POLL_IDLE_MIN_S = 0.25     # first backoff step when the queue is truly empty (ramps up to poll_s)
-PENDING_TTL_S = 300.0      # a pending name older than this in worker reports is stale and ignored
+PENDING_TTL_S = 300.0      # kept for config compatibility; pending names are pruned by evidence, not age
+PENDING_DEAD_STATES = {"done", "failed", "cancelled", "superseded", "ready-for-qa", "review-failed",
+                       "dropped", "parked", "needs-fix", "blocked"}
 FORBIDDEN_DEVICES = {"scar", "acer"}  # never selected, even if a config enables them
 # The head NUC 1 device coordinates only and never takes a dispatched job.
 HEAD_DEVICES = {"nuc", "nuc1", "nuc-1", "nuc_1", "head"}
@@ -274,6 +283,33 @@ def notify_thread(c, text, job=None):
         log(f"SLACK-FAIL rc={rc} {err.strip()[:200]}")
 
 
+# ---- fail-fast to needs-fix (dead dispatch, failed review, failed check) ----------------
+NEEDS_FIX_STATE = "needs-fix"
+NEEDS_FIX_EXIT = 1
+NEEDS_FIX_KINDS = ("dispatch", "review", "check")
+NEEDS_FIX_CONFIRM_S = 30.0    # grace after a dead-dispatch signature so a lagging result pull is not final
+SELFREVIEW_WAIT_S = 120.0     # grace for result.md to appear before a missing self-score is a failed check
+NEEDS_FIX_COOLDOWN_S = 480.0  # soft avoid after a dead dispatch, so one dead gateway cannot drain the queue
+
+
+def _exit_code(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def is_dead_dispatch(state, exit_code, output):
+    """Gateway-down signature: the worker attempt ended failed with exit 1 and wrote no output.
+
+    A worker whose Hermes gateway is down dies like this on its first action. Retrying it once
+    more on another device burns a second dead attempt (about 5 minutes each), so the job is
+    marked needs-fix on the first dead attempt instead of being requeued.
+    """
+    return (str(state or "").lower() == "failed" and _exit_code(exit_code) == NEEDS_FIX_EXIT
+            and not str(output or "").strip())
+
+
 def write_drop_marker(slug, state="dropped", reason="", job_id=""):
     DROPPED.mkdir(parents=True, exist_ok=True)
     clean = "-".join(slug_tokens(slug)) or str(slug)
@@ -402,7 +438,8 @@ class D:
         self.down_since = {}
         self.last_status_post = 0
         self.avoided = st.get("avoided", {})
-        self.pending_since = {}
+        self.pending_seen = {}          # (device, pending key) -> first seen; dropped when the name leaves the report
+        self.pending_logged = set()     # (device, pending key) already logged as stale
         self.device_failures = {}
         self.prune_avoided()
         for j in self.jobs.values():
@@ -557,6 +594,49 @@ class D:
             a.update(extra)
         j["attempts"].append(a)
         return a
+
+    def _set_needs_fix(self, c, j, reason, kind, info=None, notice=None):
+        """One-step write to terminal state needs-fix: state, reason, history, attempt, notice, status.json."""
+        now = time.time()
+        j["state"] = NEEDS_FIX_STATE
+        j["reason"] = reason
+        payload = {"reason": reason, "kind": kind, "device": j.get("device"), "at": now}
+        if info:
+            payload.update(info)
+        j["needs_fix"] = payload
+        j["ended"] = now
+        j["history"].append({"t": now, "event": NEEDS_FIX_STATE, "kind": kind, "why": reason,
+                             "key": j.get("key"), "device": j.get("device")})
+        self.mark_attempt(j, j.get("key"), NEEDS_FIX_STATE, {"ended": now, "reason": reason})
+        log(f"NEEDS-FIX {j['id']} on {str(j.get('device')).upper()} key={j.get('key')}: {reason}")
+        notify_thread(c, notice or f"[device-router] NEEDS-FIX {j.get('title')} on {str(j.get('device')).upper()}: "
+                                   f"{reason}", j)
+        self.jstatus(j)
+
+    def mark_needs_fix(self, c, j, state, exit_code, why=None):
+        """Fail fast on a dead dispatch: state needs-fix on the first dead attempt, no retry.
+        The device gets a soft avoid mark so a dead gateway does not take the next queued job."""
+        code = _exit_code(exit_code)
+        reason = ("dead dispatch: worker ended %s exit %s with no output (gateway down signature); "
+                  "marked needs-fix, not retried" % (state or "failed", exit_code))
+        if why:
+            reason += "; " + str(why)
+        dev = j.get("device")
+        if dev:
+            try:
+                self.mark_avoid(dev, NEEDS_FIX_COOLDOWN_S, "dead dispatch (gateway down signature)")
+            except Exception as e:
+                log(f"AVOID-ERR {dev}: {e!r}")
+        self._set_needs_fix(c, j, reason, "dispatch", {"exit": code},
+                            notice=f"[device-router] NEEDS-FIX {j.get('title')} on {str(j.get('device')).upper()}: "
+                                   f"dead dispatch (exit {exit_code}, no output, gateway down signature); not retrying")
+
+    def mark_needs_fix_review(self, c, j, why, kind="review", info=None):
+        """Fail fast on a failed review or failed check: one step to needs-fix, no fix loop, never waits open."""
+        reason = f"{kind} failed: {why}; marked needs-fix, not retried"
+        self._set_needs_fix(c, j, reason, kind, info,
+                            notice=f"[device-router] NEEDS-FIX {j.get('title')} on {str(j.get('device')).upper()}: "
+                                   f"{kind} failed ({why}); not retrying")
 
     def fail_job(self, c, j, why):
         j["state"] = "failed"
@@ -851,6 +931,82 @@ class D:
             log(f"REQUEUE {j['id']} ({why}) retry {j['retries']} counted_attempts={counted}/{cap}")
         self.jstatus(j)
 
+    # ---- pending names: pruned by evidence, never by age alone ------------------------------------------
+    def _pending_is_stale(self, name, key, rep=None):
+        """True when the piece behind a worker report pending name finished, died, was cancelled, or no
+        router job owns the name. A still-running job's latest attempt is never stale on age alone."""
+        key = str(key or "").strip()
+        if not key:
+            return True
+        owner = None
+        for j in self.jobs.values():
+            keys = [j.get("key")] + [a.get("key") for a in (j.get("attempts") or [])]
+            if key in [k for k in keys if k]:
+                owner = j
+                break
+        if owner is None:
+            return True  # orphan: no router job owns this pending name, nothing it could hold
+        if owner.get("state") in PENDING_DEAD_STATES:
+            return True
+        # Key reuse: only the latest attempt with this key decides. A dead latest attempt drops the
+        # name even when the job is still marked running on that key (dead evidence the piece ended);
+        # an old attempt's key is stale while the job retries under a newer key.
+        last = None
+        for a in (owner.get("attempts") or []):
+            if a.get("key") == key:
+                last = a
+        current_key = owner.get("state") == "running" and key == owner.get("key")
+        if last is not None and last.get("state") in PENDING_DEAD_STATES:
+            return True
+        if not (current_key and last is not None and last.get("state") not in PENDING_DEAD_STATES):
+            # A running retry with a reused key keeps its protection even if the worker report still
+            # carries an older terminal entry for that key.
+            rep = rep if rep is not None else (self.reports.get(name) or {})
+            js = ((rep.get("jobs") or {}) if isinstance(rep, dict) else {}).get(key)
+            if isinstance(js, dict) and (js.get("state") in PENDING_DEAD_STATES or js.get("exit") is not None):
+                return True
+        return False
+
+    def live_pending(self, name, rep=None):
+        """Pending names from a worker report that are still live. A name is dropped only on evidence:
+        its piece is finished, cancelled or dead, or no router job owns it. A pending name for a
+        still-running job is kept however long the worker holds it, so a valid hold is never requeued
+        into a duplicate dispatch. Room is always judged on the fresh RAM reading only."""
+        rep = rep if rep is not None else (self.reports.get(name) or {})
+        raw = rep.get("pending") or []
+        if not isinstance(raw, list):
+            raw = []
+        now = time.time()
+        seen_map = getattr(self, "pending_seen", None)
+        if not isinstance(seen_map, dict):
+            seen_map = {}
+            self.pending_seen = seen_map
+        logged = getattr(self, "pending_logged", None)
+        if not isinstance(logged, set):
+            logged = set()
+            self.pending_logged = logged
+        live, raw_pairs = [], set()
+        for item in raw:
+            key = str(item)
+            pair = (name, key)
+            raw_pairs.add(pair)
+            if self._pending_is_stale(name, key, rep):
+                seen_map.pop(pair, None)
+                if pair not in logged:
+                    logged.add(pair)
+                    log(f"PENDING-DROP {name} {key} (piece finished, dead, cancelled or unowned)")
+                continue
+            live.append(key)
+            seen_map.setdefault(pair, now)
+            logged.discard(pair)
+        # Remember only names that left the worker report entirely; a stale name still in the report
+        # stays in pending_logged so the next poll does not log it again.
+        for pair in [p for p in list(seen_map) if isinstance(p, tuple) and p[0] == name and p not in raw_pairs]:
+            seen_map.pop(pair, None)
+        for pair in [p for p in list(logged) if isinstance(p, tuple) and p[0] == name and p not in raw_pairs]:
+            logged.discard(pair)
+        return live
+
     def collect(self, c):
         for j in list(self.jobs.values()):
             if j["state"] != "running":
@@ -868,19 +1024,11 @@ class D:
             if js is None:
                 if PAUSED.exists():
                     continue
-                if j["key"] in rep.get("pending", []):
-                    # Pending names expire: a stale pending entry must never hold a job forever.
-                    if not isinstance(getattr(self, "pending_since", None), dict):
-                        self.pending_since = {}
-                    pkey = (name, j["key"])
-                    seen = self.pending_since.setdefault(pkey, time.time())
-                    if time.time() - seen <= float(c.get("pending_ttl_s", PENDING_TTL_S)):
-                        continue
-                    self.pending_since.pop(pkey, None)
-                    self.requeue(c, j, "stale pending on worker")
+                if j["key"] in self.live_pending(name, rep):
                     continue
-                if isinstance(getattr(self, "pending_since", None), dict):
-                    self.pending_since.pop((name, j["key"]), None)
+                # The pending name is gone or dead, but the worker report has no job entry for the
+                # key yet: keep the 120 s started-at guard so a fresh launch's report lag cannot
+                # requeue a piece the worker just started. After the guard the job is requeued.
                 if time.time() - j["started"] > 120:
                     self.requeue(c, j, "job vanished on worker")
                 continue
@@ -968,6 +1116,21 @@ class D:
                 slack(c, f"[device-router] DONE {j['title']} on {name.upper()} in {int((j['ended'] - j['started']) / 60)} min"
                          + (" - waiting for Hermes self-review" if j["review"] else "") + f"\nResult: C:\\AI\\shared\\jobs\\{j['id']}", j)
                 self.jstatus(j)
+            elif is_dead_dispatch(st, js.get("exit"), out):
+                # Fail fast: the gateway-down signature gets state needs-fix on the first dead attempt,
+                # but only after a short grace so a lagging or failed result pull is not treated as final.
+                pending = getattr(self, "dead_pending", None)
+                if not isinstance(pending, dict):
+                    pending = {}
+                    self.dead_pending = pending
+                first = pending.setdefault(j["id"], time.time())
+                grace = float(c.get("dead_confirm_s", NEEDS_FIX_CONFIRM_S))
+                if time.time() - first < grace:
+                    log(f"DEAD-CONFIRM-WAIT {j['id']} on {name}: exit {js.get('exit')} no output yet; "
+                        f"re-pulling results for {int(grace)}s before needs-fix")
+                    continue
+                pending.pop(j["id"], None)
+                self.mark_needs_fix(c, j, st, js.get("exit"))
             else:
                 self.mark_attempt(j, j["key"], "failed", {"exit": js.get("exit"), "ended": time.time()})
                 self.requeue(c, j, f"{st} exit={js.get('exit')}" + ("" if out else " (no output)"))
@@ -1029,6 +1192,8 @@ class D:
         self.save()
 
     def apply_review(self, c, rc_cfg, j, d, reviewer, out):
+        if int((rc_cfg or {}).get("max_loops", 0) or 0) > 0:
+            log("REVIEW-CONFIG max_loops is not used: fail-fast needs-fix has no fix loop")
         score = int(re.findall(r"SCORE:\s*(\d+)", out)[-1])
         (d / "review.md").write_text(f"Reviewer: {reviewer}\n\n{out}", encoding="utf-8")
         j["history"].append({"t": time.time(), "event": "review", "reviewer": reviewer, "score": score})
@@ -1036,7 +1201,6 @@ class D:
         j.pop("review_note", None)
         proto = self.is_prototype(j, d)
         pass_score = 7 if proto else int(rc_cfg.get("pass_score", 8))
-        max_loops = 0 if proto else int(rc_cfg.get("max_loops", 2))
         if score >= pass_score:
             j["state"] = "ready-for-qa"
             slack(c, f"[device-router] REVIEW PASS {j['title']}: {reviewer} {score}/10 - ready for Retard QA", j)
@@ -1048,20 +1212,9 @@ class D:
             self.drop_job(c, j, d, "dropped", reason,
                           f"[device-router] PROTOTYPE DROPPED {j['title']}: {reviewer} {score}/10 (needs 7) - concept dropped, no fix loop")
             return
-        if int(j.get("review_loops", 0)) < max_loops:
-            j["review_loops"] = int(j.get("review_loops", 0)) + 1
-            j["review_loop_pending"] = True
-            b = d / "brief.md"
-            b.write_text(b.read_text(encoding="utf-8") + f"\n\n## Review loop {j['review_loops']} ({reviewer} scored {score}/10). "
-                         "Fix everything in these notes, then rewrite result.md:\n\n" + out, encoding="utf-8")
-            j["state"] = "queued"
-            slack(c, f"[device-router] REVIEW {score}/10 {j['title']} - sent back to Hermes with {reviewer} notes (loop {j['review_loops']})", j)
-            log(f"REVIEW {j['id']} by {reviewer}: {score}/10 -> queued (fix loop {j['review_loops']}, not counted toward max_attempts)")
-            self.jstatus(j)
-            return
-        reason = f"{reviewer} {score}/10 after {j['review_loops']} fix loops"
-        self.drop_job(c, j, d, "parked", reason,
-                      f"[device-router] REVIEW FAIL {j['title']}: {score}/10 after {j['review_loops']} fix loops - parked, needs Retard")
+        # Fail fast: a failed review goes straight to needs-fix in one step, no fix loop and no parked wait.
+        self.mark_needs_fix_review(c, j, f"{reviewer} {score}/10 (needs {pass_score})", kind="review",
+                                   info={"reviewer": reviewer, "score": score, "pass_score": pass_score})
 
     def self_review(self, d):
         """Hermes self-review (Boss Dec 16 2026: Hermes reviews its own work on DeepSeek 1214; no Opus).
@@ -1109,46 +1262,60 @@ class D:
         rc_cfg = c.get("review") or {}
         if not rc_cfg.get("enabled"):
             return
+        if int(rc_cfg.get("max_loops", 0) or 0) > 0:
+            log("REVIEW-CONFIG max_loops is not used: fail-fast needs-fix has no fix loop")
         pass_score = float(rc_cfg.get("pass_score", 9))
         min_loops = int(rc_cfg.get("min_loops", 5))
-        max_loops = int(rc_cfg.get("max_loops", 2))
         for j in [x for x in self.jobs.values() if x["state"] == "needs-review"]:
             d = SHARED / j["id"]
             score, loops, note = self.self_review(d)
             if score is None:
-                msg = "waiting for Hermes self-score in result.md (Opus review removed)"
-                if j.get("review_note") != msg:
-                    j["review_note"] = msg
-                    log(f"SELF-REVIEW {j['id']}: {note}; left in needs-review")
-                    self.jstatus(j)
+                # Grace first: a missing result or self-score can be a lagging copy. Only after the wait
+                # is a finished job with no self-score a failed check, and it never sits open in needs-review.
+                waits = getattr(self, "selfreview_wait", None)
+                if not isinstance(waits, dict):
+                    waits = {}
+                    self.selfreview_wait = waits
+                first = waits.setdefault(j["id"], time.time())
+                wait = float(rc_cfg.get("selfreview_wait_s", SELFREVIEW_WAIT_S))
+                if time.time() - first < wait:
+                    msg = f"waiting for Hermes self-score in result.md ({note or 'no self-score found'})"
+                    if j.get("review_note") != msg:
+                        j["review_note"] = msg
+                        log(f"SELF-REVIEW-WAIT {j['id']}: {note}; grace {int(wait)}s before needs-fix")
+                        self.jstatus(j)
+                    continue
+                waits.pop(j["id"], None)
+                self.mark_needs_fix_review(c, j, note or "no self-score found", kind="check",
+                                           info={"reviewer": "hermes-self"})
                 continue
+            if isinstance(getattr(self, "selfreview_wait", None), dict):
+                self.selfreview_wait.pop(j["id"], None)
             loops_ok = loops is None or loops >= min_loops
+            ok = score >= pass_score and loops_ok
             (d / "review.md").write_text(
                 f"Reviewer: hermes-self (DeepSeek self-score)\n\nSelf-score: {score:g}/10\nLoops: {loops if loops is not None else 'not stated'}\n"
-                f"Pass rule: self-score >= {pass_score:g} and at least {min_loops} loops.\n", encoding="utf-8")
+                f"Pass rule: self-score >= {pass_score:g} and at least {min_loops} loops.\n"
+                f"Verdict: {'PASS' if ok else 'FAIL'}\n", encoding="utf-8")
             j["history"].append({"t": time.time(), "event": "review", "reviewer": "hermes-self", "score": score, "loops": loops})
             j["review_score"] = score
             j.pop("review_note", None)
-            if score >= pass_score and loops_ok:
+            if ok:
                 j["state"] = "ready-for-qa"
                 slack(c, f"[device-router] SELF-REVIEW PASS {j['title']}: Hermes self-score {score:g}/10 - ready for Retard QA", j)
                 log(f"SELF-REVIEW {j['id']}: {score:g}/10 loops={loops} -> ready-for-qa")
                 self.jstatus(j)
                 continue
-            why = f"self-score {score:g}/10" + ("" if loops_ok else f", only {loops} loops (<{min_loops})")
-            if int(j.get("review_loops", 0)) < max_loops:
-                j["review_loops"] = int(j.get("review_loops", 0)) + 1
-                j["review_loop_pending"] = True
-                b = d / "brief.md"
-                b.write_text(b.read_text(encoding="utf-8", errors="replace") + f"\n\n## Self-review loop {j['review_loops']} ({why}; needs >= {pass_score:g}/10 after >= {min_loops} loops). "
-                             "Re-test the real game (Playwright, 5 viewports, ads, console), fix what you find, and rewrite result.md with the new self-score and loop count.\n", encoding="utf-8")
-                j["state"] = "queued"
-                slack(c, f"[device-router] SELF-REVIEW {why} {j['title']} - sent back to Hermes (loop {j['review_loops']})", j)
-                log(f"SELF-REVIEW {j['id']}: {why} -> queued (fix loop {j['review_loops']})")
-                self.jstatus(j)
-                continue
-            self.drop_job(c, j, d, "parked", f"{why} after {j['review_loops']} fix loops",
-                          f"[device-router] SELF-REVIEW FAIL {j['title']}: {why} after {j['review_loops']} fix loops - parked, needs Retard")
+            parts = []
+            if score < pass_score:
+                parts.append(f"self-score {score:g}/10 below {pass_score:g}/10")
+            if not loops_ok:
+                parts.append(f"only {loops} loops (<{min_loops})")
+            why = ", ".join(parts) or "self-review failed"
+            # Fail fast: one step to needs-fix. No fix-loop requeue, no parked drop that waits on a person.
+            self.mark_needs_fix_review(c, j, why, kind="review",
+                                       info={"reviewer": "hermes-self", "score": score, "loops": loops,
+                                             "pass_score": pass_score, "min_loops": min_loops})
 
     # ---- main loop ----------------------------------------------------------------------------------------
     def refresh_reports(self, c):
@@ -1253,7 +1420,7 @@ class D:
             slack(c, "[device-router] " + " | ".join(f"{n.upper()}: {v}" for n, v in lines.items()) + f" | queued: {q}")
         # forget finished jobs after 3 days
         for jid, j in list(self.jobs.items()):
-            if j["state"] in ("done", "failed", "cancelled", "superseded", "ready-for-qa", "review-failed") and time.time() - j.get("ended", j["queued_at"]) > 3 * 86400:
+            if j["state"] in ("done", "failed", "cancelled", "superseded", "ready-for-qa", "review-failed", NEEDS_FIX_STATE) and time.time() - j.get("ended", j["queued_at"]) > 3 * 86400:
                 self.jobs.pop(jid)
         self.save()
         return c
