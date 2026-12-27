@@ -59,9 +59,15 @@ The installer checks `orch_loop.py` and `orchestrator.py` exist, reads the old
 writes `Hermes_OrchLoop_Autostart.vbs` into the Startup folder, registers
 `HermesOrchLoopFallback` (every minute, reusing the old task's principal so a headless host
 keeps an interactive or SYSTEM logon type), and reads the task and a `py_compile` check back.
-Only after both checks pass does it disable `HermesOrchTick`; if any earlier step fails it
-rolls back the partial replacement and leaves the old tick enabled.
+Old arguments are split with Windows quoting rules, so a `--manager-cmd` value with escaped
+quotes (for example a JSON array) round-trips intact. Only after both checks pass does it
+disable `HermesOrchTick`; if any earlier step fails it restores the previous VBS and fallback
+task and re-enables the old tick if it was already disabled by an earlier run, so a failed
+re-run never leaves the host without a trigger.
 `-Remove` undoes it and re-enables the old task. Idle interval is clamped to 5..10 s.
+Neither a re-run nor `-Remove` stops a loop that is already running: new code or arguments
+take effect after that process exits or at next logon (and `-Remove` leaves the running loop
+until then). `orch-loop.log` is append-only with no rotation; rotate it by hand if it grows.
 
 ## Live activation
 

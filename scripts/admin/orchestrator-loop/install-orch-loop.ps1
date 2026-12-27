@@ -43,14 +43,45 @@ if ($Remove) {
     exit 0
 }
 
+function Split-ArgLine([string]$s) {
+    # Windows-style argv splitter: handles "quoted values" and backslash-escaped quotes (\").
+    $tokens = New-Object System.Collections.ArrayList
+    if (-not $s) { return $tokens }
+    $i = 0; $n = $s.Length
+    while ($i -lt $n) {
+        while ($i -lt $n -and [char]::IsWhiteSpace($s[$i])) { $i++ }
+        if ($i -ge $n) { break }
+        $sb = New-Object System.Text.StringBuilder
+        $inQ = $false
+        while ($i -lt $n) {
+            $ch = $s[$i]
+            if ($ch -eq '"') { $inQ = -not $inQ; $i++; continue }
+            if ($ch -eq '\') {
+                $bs = 0
+                while ($i -lt $n -and $s[$i] -eq '\') { $bs++; $i++ }
+                if ($i -lt $n -and $s[$i] -eq '"') {
+                    if ($bs -gt 1) { [void]$sb.Append(('\' * [math]::Floor($bs / 2))) }
+                    if ($bs % 2 -eq 1) { [void]$sb.Append('"'); $i++ }
+                    else { $inQ = -not $inQ; $i++ }
+                } else {
+                    [void]$sb.Append(('\' * $bs))
+                }
+                continue
+            }
+            if (-not $inQ -and [char]::IsWhiteSpace($ch)) { break }
+            [void]$sb.Append($ch)
+            $i++
+        }
+        [void]$tokens.Add($sb.ToString())
+    }
+    return $tokens
+}
+
 function Get-ArgValue([string]$argsText, [string]$name) {
     if (-not $argsText) { return '' }
-    # Accept --name value, --name "value with spaces" or --name 'value'.
-    $pat = '(?i)(?:^|\s)' + [regex]::Escape($name) + '\s+("([^"]*)"|''([^'']*)''|(\S+))'
-    $m = [regex]::Match($argsText, $pat)
-    if (-not $m.Success) { return '' }
-    foreach ($i in 2, 3, 4) {
-        if ($m.Groups[$i].Success) { return $m.Groups[$i].Value }
+    $tokens = @(Split-ArgLine $argsText)
+    for ($i = 0; $i -lt $tokens.Count; $i++) {
+        if ($tokens[$i] -ieq $name -and ($i + 1) -lt $tokens.Count) { return $tokens[$i + 1] }
     }
     return ''
 }
@@ -113,10 +144,16 @@ script = "$loopScript"
 args = "$vbsCommon"
 sh.Run """" & py & """ """ & script & """ " & args, 0, False
 "@
+$vbsBackup = $null
+if (Test-Path $vbsPath) { $vbsBackup = Get-Content -Raw -Path $vbsPath }
+$prevFallbackXml = $null
+if (Get-ScheduledTask -TaskName $TaskFallback -ErrorAction SilentlyContinue) {
+    $prevFallbackXml = Export-ScheduledTask -TaskName $TaskFallback
+}
 try {
     Set-Content -Path $vbsPath -Value $vbs -Encoding ASCII
-    $rendered = Get-Content -Raw -Path $vbsPath
-    if ($rendered -notmatch '(?m)^args = ".*"$' -or $rendered -notmatch 'sh\.Run """" & py') {
+    $rendered = (Get-Content -Raw -Path $vbsPath) -replace "`r`n", "`n"
+    if ($rendered -notmatch '(?m)^args = ".*"\r?$' -or $rendered -notmatch 'sh\.Run """" & py') {
         throw "rendered autostart vbs failed the quote check"
     }
     Write-Output "OK wrote $vbsPath"
@@ -148,10 +185,21 @@ try {
     Write-Output "CHECK orch_loop.py: $compile"
     if ($LASTEXITCODE -ne 0) { throw "orch_loop.py failed py_compile (exit $LASTEXITCODE): $compile" }
 } catch {
-    # Roll back the half-made replacement; the old tick task was never disabled.
-    Remove-Item -Force -ErrorAction SilentlyContinue $vbsPath
+    # Roll back the half-made replacement, restore any previous autostart/watchdog, and make sure
+    # a trigger exists (re-enable the old tick if it was already disabled by an earlier run).
+    if ($null -ne $vbsBackup) { Set-Content -Path $vbsPath -Value $vbsBackup -Encoding ASCII }
+    else { Remove-Item -Force -ErrorAction SilentlyContinue $vbsPath }
     Unregister-ScheduledTask -TaskName $TaskFallback -Confirm:$false -ErrorAction SilentlyContinue
-    Write-Output "ERROR $($_.Exception.Message); old $OldTask left untouched"
+    if ($prevFallbackXml) {
+        try { Register-ScheduledTask -TaskName $TaskFallback -Xml $prevFallbackXml -Force | Out-Null } catch { }
+    }
+    if ($old) {
+        try {
+            if ($old.State -eq 'Disabled') { Enable-ScheduledTask -TaskName $OldTask | Out-Null }
+            Write-Output "ROLLBACK $OldTask is enabled as the working trigger"
+        } catch { Write-Output "ROLLBACK could not re-enable $OldTask : $($_.Exception.Message)" }
+    }
+    Write-Output "ERROR $($_.Exception.Message); previous state restored"
     throw
 }
 

@@ -28,7 +28,9 @@ and probed; later ticks settled to about 5 ms). A live full worker is already co
 Live activation: the change takes effect only after the device-router dispatcher process is restarted on
 its host. A worker does not restart services on its own (that needs Boss's OK through the head), and the
 dispatcher host is not reachable from the worker's job folder. Until that restart the running dispatcher
-keeps its old loop; verification of the live process is a follow-up on the dispatcher host.
+keeps its old loop; verification of the live process is a follow-up on the dispatcher host. After rollout,
+check the live `config.json` on that host: `poll_s`, `poll_busy_s`, `poll_queued_s` and `poll_idle_min_s`
+there override these defaults (an old `poll_s` of 15 would still slow an empty-queue idle poll).
 
 Tests: `python -m unittest tests/test_dispatcher_never_idle.py -v` (also run by CI job
 `python tests (device-router)`). Env overrides `DEVICE_ROUTER_BASE`, `DEVICE_ROUTER_SHARED`,
