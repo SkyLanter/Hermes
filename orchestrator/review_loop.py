@@ -535,28 +535,49 @@ def _gh(repo_dir: str, gh_repo: str, args: Sequence[str], timeout: int = 90) -> 
     return proc.stdout
 
 
+def _split_template_windows(template: str) -> list:
+    """Windows command-line split: quotes group whitespace, doubled quotes are literal,
+    backslashes are always literal (so drive, UNC and trailing-backslash paths survive)."""
+    tokens, cur, quote, in_token = [], [], None, False
+    i = 0
+    while i < len(template):
+        ch = template[i]
+        if quote:
+            if ch == quote:
+                if i + 1 < len(template) and template[i + 1] == quote:
+                    cur.append(quote)
+                    i += 2
+                    continue
+                quote = None
+            else:
+                cur.append(ch)
+        elif ch in ("'", '"'):
+            quote = ch
+            in_token = True
+        elif ch.isspace():
+            if in_token:
+                tokens.append("".join(cur))
+                cur = []
+                in_token = False
+        else:
+            cur.append(ch)
+            in_token = True
+        i += 1
+    if quote is not None:
+        raise ValueError("unterminated quote in template")
+    if in_token:
+        tokens.append("".join(cur))
+    return tokens
+
+
 def _split_template(template: str) -> list:
     """Split a command template into argv tokens.
 
-    POSIX shlex quoting is used everywhere (embedded quotes like --opt="a b" work).
-    On Windows a bare backslash outside quotes would be eaten as an escape, so
-    unquoted backslashes are doubled first; inside quotes POSIX keeps them literal."""
-    if os.name != "nt":
-        return shlex.split(template, posix=True)
-    out, quote = [], None
-    for ch in template:
-        if quote:
-            out.append(ch)
-            if ch == quote:
-                quote = None
-        elif ch in ("'", '"'):
-            quote = ch
-            out.append(ch)
-        elif ch == "\\":
-            out.append("\\\\")
-        else:
-            out.append(ch)
-    return shlex.split("".join(out), posix=True)
+    POSIX shlex quoting is used off Windows. On Windows quotes group whitespace and
+    backslashes are literal so paths (quoted, unquoted or UNC) are never mangled."""
+    if os.name == "nt":
+        return _split_template_windows(template)
+    return shlex.split(template, posix=True)
 
 
 def _fill(template: str, values: Mapping[str, Any]) -> list:
@@ -687,12 +708,14 @@ class LiveAdapters:
         for rel in sorted(p for p in _status_paths_z(text) if _is_protected(p)):
             raw = root / rel
             if raw.is_symlink():
-                digests.append((rel, "symlink"))
-            elif raw.is_file():
+                raise LoopError("protected ignored path %s is a symlink; refusing to review "
+                                "(cannot prove the reviewer left it unchanged)" % rel)
+            if raw.is_file():
                 try:
                     digests.append((rel, hashlib.sha256(raw.read_bytes()).hexdigest()))
                 except OSError:
-                    digests.append((rel, "unreadable"))
+                    raise LoopError("protected ignored path %s is unreadable; refusing to "
+                                    "review" % rel)
             else:
                 digests.append((rel, "absent"))
         return head.stdout.strip(), text, tuple(digests)

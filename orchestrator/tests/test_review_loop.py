@@ -1905,8 +1905,38 @@ class HardeningTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "windows backslash template split")
     def test_fill_keeps_windows_backslash_path(self):
-        argv = review_loop._fill('tool "C:\\tools\\claude.exe" --sha {sha}', {"sha": "s"})
+        argv = review_loop._fill(
+            'tool "C:\\tools\\claude.exe" C:\\plain\\x.exe --unterminated=keep {sha}',
+            {"sha": "s"})
         self.assertEqual(argv[1], "C:\\tools\\claude.exe")
+        self.assertEqual(argv[2], "C:\\plain\\x.exe")
+
+    def test_fill_unterminated_quote_is_loop_error(self):
+        with self.assertRaises(review_loop.LoopError):
+            review_loop._fill('tool "unterminated {sha}', {"sha": "s"})
+
+    def test_reviewer_rejects_protected_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = Path(tmp).parent / "outside_env_probe.txt"
+            try:
+                os.symlink(str(outside), str(Path(tmp) / ".env"))
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks not available on this host")
+            adapters = review_loop.LiveAdapters(tmp)
+            adapters.resolve_head = lambda pr: SHA1
+
+            def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+                if argv[:2] == ["git", "rev-parse"]:
+                    return SimpleNamespace(returncode=0, stdout=SHA1 + "\n", stderr="")
+                if argv[:2] == ["git", "status"]:
+                    return SimpleNamespace(returncode=0, stdout="!! .env\0", stderr="")
+                return SimpleNamespace(returncode=0, stdout="REVIEW: PASS\n", stderr="")
+
+            with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
+                with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+                    with self.assertRaises(review_loop.LoopError) as ctx:
+                        adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
+            self.assertIn("is a symlink; refusing to review", str(ctx.exception))
 
     def test_reviewer_runs_in_empty_workdir(self):
         adapters = review_loop.LiveAdapters(".")
