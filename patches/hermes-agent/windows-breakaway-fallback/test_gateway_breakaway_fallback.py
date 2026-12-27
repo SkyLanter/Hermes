@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Regression test: the gateway still starts when Windows denies job-object breakaway.
+
+Simulates CreateProcess refusing CREATE_BREAKAWAY_FROM_JOB with WinError 5 inside
+spawn_unmanaged_gateway() and proves the fallback spawn without breakaway is used
+and the gateway process is returned. Stdlib only; runs without hermes installed.
+"""
+from __future__ import annotations
+
+import importlib.util
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+MODULE_PATH = HERE / "gateway_runtime_start.py"
+BREAKAWAY_FLAG = 0x01000000
+FALLBACK_FLAGS = 0x00000200
+
+
+class RuntimeStartError(Exception):
+    def __init__(self, reason: str, detail: str | None = None):
+        super().__init__(reason)
+        self.reason = reason
+        self.detail = detail
+
+
+class FakeProc:
+    pid = 424242
+
+
+def _mod(name: str, **attrs) -> types.ModuleType:
+    m = types.ModuleType(name)
+    for k, v in attrs.items():
+        setattr(m, k, v)
+    return m
+
+
+def build_stubs() -> dict[str, types.ModuleType]:
+    stubs: dict[str, types.ModuleType] = {}
+    pkg_names = ["hermes_cli", "gateway", "terminal_backends"]
+    for name in pkg_names:
+        pkg = types.ModuleType(name)
+        pkg.__path__ = []
+        stubs[name] = pkg
+    stubs["hermes_cli._subprocess_compat"] = _mod(
+        "hermes_cli._subprocess_compat",
+        _WINDOWS_GATEWAY_BREAKAWAY_ENV="_HERMES_GATEWAY_BREAKAWAY",
+        windows_detach_popen_kwargs=lambda: {"creationflags": BREAKAWAY_FLAG},
+        windows_detach_flags_without_breakaway=lambda: FALLBACK_FLAGS,
+        reap_in_background=lambda _proc: None,
+    )
+    stubs["hermes_cli.gateway_launchd_runtime"] = _mod(
+        "hermes_cli.gateway_launchd_runtime", GatewayJob=object, start_gateway_job=lambda *a, **k: None
+    )
+    stubs["hermes_cli.gateway_runtime_service"] = _mod(
+        "hermes_cli.gateway_runtime_service", RuntimeStartError=RuntimeStartError,
+        remaining=lambda _deadline: None,
+    )
+    stubs["hermes_cli._startup_fast"] = _mod(
+        "hermes_cli._startup_fast", project_root_str=lambda: str(HERE)
+    )
+    stubs["hermes_cli.gateway"] = _mod(
+        "hermes_cli.gateway", get_python_path=lambda: sys.executable
+    )
+    pm_pkg = types.ModuleType("pm")
+    pm_pkg.__path__ = []
+    stubs["pm"] = pm_pkg
+    stubs["pm.environments"] = _mod(
+        "pm.environments", named_install_state_dir=lambda: "test-install-state"
+    )
+    stubs["hermes_cli.gateway_windows"] = _mod(
+        "hermes_cli.gateway_windows",
+        windowless_gateway_restart_spec=lambda command: (command, None, {"WINDOWLESS": "1"}),
+    )
+    stubs["hermes_dir_acl"] = _mod(
+        "hermes_dir_acl", TOKEN_ELEVATION_TYPE_DEFAULT=1,
+        process_elevation_type=lambda: 1, process_is_elevated=lambda: False,
+    )
+    stubs["terminal_backends.local"] = _mod(
+        "terminal_backends.local", gateway_child_env=lambda home, base=None: dict(base or {})
+    )
+    stubs["terminal_backends.local_env_policy"] = _mod(
+        "terminal_backends.local_env_policy", carry_gateway_profile_pin=lambda _env: None
+    )
+    stubs["gateway.session_context"] = _mod("gateway.session_context", _VAR_MAP={})
+    return stubs
+
+
+def load_module(stubs: dict[str, types.ModuleType]):
+    sys.modules.update(stubs)
+    spec = importlib.util.spec_from_file_location("grs_breakaway_under_test", MODULE_PATH)
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(module)
+    return module
+
+
+class BreakawayFallbackTest(unittest.TestCase):
+    def _denied(self) -> PermissionError:
+        exc = PermissionError(13, "Access is denied")
+        exc.winerror = 5
+        return exc
+
+    def _run(self, platform: str, popen):
+        stubs = build_stubs()
+        saved = {k: sys.modules.get(k) for k in stubs}
+        try:
+            module = load_module(stubs)
+            with tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp) / "home"
+                home.mkdir()
+                calls: list[dict] = []
+
+                def fake_popen(argv, **kwargs):
+                    calls.append({
+                        "argv": list(argv),
+                        "kwargs": dict(kwargs),
+                        "env": dict(kwargs.get("env") or {}),
+                    })
+                    return popen(argv, kwargs)
+
+                with mock.patch.object(sys, "platform", platform), \
+                        mock.patch.object(module.subprocess, "Popen", side_effect=fake_popen):
+                    try:
+                        result = module.spawn_unmanaged_gateway(home, deadline=100.0)
+                        error = None
+                    except RuntimeStartError as exc:
+                        result, error = None, exc
+        finally:
+            for k, old in saved.items():
+                if old is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = old
+        return result, error, calls
+
+    def test_breakaway_denied_falls_back_and_starts(self):
+        def popen(_argv, kwargs):
+            flags = kwargs.get("creationflags", 0)
+            if flags & BREAKAWAY_FLAG:
+                raise self._denied()
+            return FakeProc()
+
+        result, error, calls = self._run("win32", popen)
+        self.assertIsNone(error)
+        self.assertIsInstance(result, FakeProc)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0]["kwargs"]["creationflags"] & BREAKAWAY_FLAG)
+        second = calls[1]["kwargs"]["creationflags"]
+        self.assertFalse(second & BREAKAWAY_FLAG)
+        self.assertEqual(second, FALLBACK_FLAGS)
+        self.assertEqual(calls[0]["env"]["_HERMES_GATEWAY_BREAKAWAY"], "1")
+        self.assertEqual(calls[1]["env"]["_HERMES_GATEWAY_BREAKAWAY"], "0")
+        self.assertIn("gateway", calls[1]["argv"])
+        self.assertIn("run", calls[1]["argv"])
+
+    def test_breakaway_and_fallback_denied_raises(self):
+        def popen(_argv, _kwargs):
+            raise self._denied()
+
+        _result, error, calls = self._run("win32", popen)
+        self.assertIsNotNone(error)
+        self.assertEqual(error.reason, "windows_breakaway_unavailable")
+        self.assertIn("WinError 5", error.detail or "")
+        self.assertEqual(len(calls), 2)
+
+    def test_first_spawn_success_does_not_retry(self):
+        result, error, calls = self._run("win32", lambda _argv, _kwargs: FakeProc())
+        self.assertIsNone(error)
+        self.assertIsInstance(result, FakeProc)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["kwargs"]["creationflags"], BREAKAWAY_FLAG)
+        self.assertEqual(calls[0]["env"]["_HERMES_GATEWAY_BREAKAWAY"], "1")
+
+    def test_non_windows_failure_raises_spawn_failed(self):
+        def popen(_argv, _kwargs):
+            raise OSError(2, "No such file or directory")
+
+        _result, error, calls = self._run("linux", popen)
+        self.assertIsNotNone(error)
+        self.assertEqual(error.reason, "spawn_failed")
+        self.assertEqual(len(calls), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

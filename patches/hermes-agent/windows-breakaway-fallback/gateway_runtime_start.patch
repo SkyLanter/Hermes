@@ -1,0 +1,34 @@
+--- a/hermes_cli/gateway_runtime_start.py
++++ b/hermes_cli/gateway_runtime_start.py
+@@ -10,6 +10,7 @@
+ 
+ from hermes_cli._subprocess_compat import (
+     _WINDOWS_GATEWAY_BREAKAWAY_ENV,
++    windows_detach_flags_without_breakaway,
+     windows_detach_popen_kwargs,
+ )
+ from hermes_cli.gateway_launchd_runtime import GatewayJob, start_gateway_job
+@@ -202,9 +203,20 @@
+                                      # detached-spawn: ok — a gateway daemon launch must outlive its launcher
+                                      **windows_detach_popen_kwargs())
+         except OSError as exc:
+-            # Only CreateProcess's own refusal is the job's verdict.
+-            reason = "windows_breakaway_unavailable" if sys.platform == "win32" else "spawn_failed"
+-            raise RuntimeStartError(reason, detail=os_refusal(exc)) from exc
++            if sys.platform != "win32":
++                raise RuntimeStartError("spawn_failed", detail=os_refusal(exc)) from exc
++            # Windows may deny CREATE_BREAKAWAY_FROM_JOB (WinError 5) when the parent sits in a
++            # job object such as a worker job under Task Scheduler. Retry once without the
++            # breakaway bit so the gateway still starts inside the parent's job.
++            env[_WINDOWS_GATEWAY_BREAKAWAY_ENV] = "0"
++            try:
++                child = subprocess.Popen(command, cwd=root, env=env, close_fds=True,
++                                         stdin=subprocess.DEVNULL, stdout=output, stderr=output,
++                                         # detached-spawn: ok, same launch without breakaway
++                                         creationflags=windows_detach_flags_without_breakaway())
++            except OSError as exc2:
++                raise RuntimeStartError("windows_breakaway_unavailable",
++                                        detail=os_refusal(exc2)) from exc2
+     # The caller only polls the daemon while it starts. A dashboard or attached client can outlive
+     # an idle-exit daemon, which would then stay a zombie of that client.
+     reap_in_background(child)
