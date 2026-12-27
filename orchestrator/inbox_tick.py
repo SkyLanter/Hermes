@@ -144,8 +144,12 @@ def run_tick(root: Path, *, manager_cmd=None, manager_timeout=None, live_queue=F
                 result["r"] = _in_process_tick(root, live_queue, manager_cmd, manager_timeout, log, env)
             finally:
                 _IN_PROCESS_BUSY.release()
-        th = threading.Thread(target=work, name="inbox-tick", daemon=True)
-        th.start()
+        try:
+            th = threading.Thread(target=work, name="inbox-tick", daemon=True)
+            th.start()
+        except Exception as e:
+            _IN_PROCESS_BUSY.release()  # never leave the busy lock held if the thread could not start
+            return 1, f"in-process tick could not start: {type(e).__name__}: {e}"
         th.join(timeout)
         if th.is_alive():
             return 124, f"in-process tick timed out after {timeout}s"

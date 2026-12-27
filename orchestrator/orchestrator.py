@@ -1434,6 +1434,11 @@ def send_reports(root: Path, log, cache=None):
 CLAIM_STALE_S = 1800  # a claim older than this is from a crashed run and may be reclaimed
 
 
+def _win_pid_gone(error: int) -> bool:
+    """True only for ERROR_INVALID_PARAMETER (87), the one OpenProcess error that means the PID is gone."""
+    return error == 87
+
+
 def _claim_holder_alive(mark: Path) -> bool:
     """True when the PID stored in a claim file is still running (unknown holder counts as alive)."""
     try:
@@ -1448,7 +1453,7 @@ def _claim_holder_alive(mark: Path) -> bool:
         try:
             import ctypes
             from ctypes import wintypes
-            kernel32 = ctypes.windll.kernel32
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             kernel32.OpenProcess.restype = wintypes.HANDLE
             kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
             kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
@@ -1456,7 +1461,7 @@ def _claim_holder_alive(mark: Path) -> bool:
             handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
             if not handle:
                 # 87 = ERROR_INVALID_PARAMETER: the PID is gone. Access denied means an unknown, live holder.
-                return kernel32.GetLastError() != 87
+                return not _win_pid_gone(ctypes.get_last_error())
             try:
                 code = wintypes.DWORD()
                 ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
@@ -1510,11 +1515,11 @@ def claim_inbox_file(f: Path):
                 except OSError:
                     same = False
                 if not same:
+                    # Never delete an unconfirmed claim. Put it back only if the slot is still free
+                    # (os.link fails atomically when mark exists); otherwise leave the tomb file.
                     try:
-                        if not mark.exists():
-                            os.replace(tomb, mark)
-                        else:
-                            tomb.unlink(missing_ok=True)
+                        os.link(tomb, mark)
+                        tomb.unlink(missing_ok=True)
                     except OSError:
                         pass
                     return None
@@ -1525,7 +1530,6 @@ def claim_inbox_file(f: Path):
                 continue
             except OSError:
                 continue
-            return None
         except OSError:
             return None
     return None

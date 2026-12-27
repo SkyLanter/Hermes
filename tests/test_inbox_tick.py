@@ -407,7 +407,9 @@ class InboxTickTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(seen.get("v"), "yes-1")
         self.assertIsNone(os.environ.get("HERMES_INBOX_TICK_TEST"))
+        started = threading.Event()
         def slow_tick(*a, **k):
+            started.set()
             time.sleep(0.8)
             return 0
         with mock.patch.object(orchestrator, "tick_once", slow_tick):
@@ -417,6 +419,7 @@ class InboxTickTests(unittest.TestCase):
             self.assertIn("timed out", tail)
             self.assertLess(time.monotonic() - t0, 0.9)
             # While the hung tick is alive, its env override stays and a second call fails fast.
+            self.assertTrue(started.wait(2.0), "slow tick never started")
             self.assertEqual(os.environ.get("HERMES_INBOX_TICK_TEST"), "busy")
             n_threads = threading.active_count()
             t1 = time.monotonic()
@@ -437,6 +440,62 @@ class InboxTickTests(unittest.TestCase):
         claim = f.with_name(f.name + ".claim")
         claim.write_text("not-a-pid", encoding="ascii")
         self.assertTrue(orchestrator._claim_holder_alive(claim))
+        # Windows OpenProcess error mapping: only 87 (invalid parameter) means the PID is gone.
+        self.assertTrue(orchestrator._win_pid_gone(87))
+        self.assertFalse(orchestrator._win_pid_gone(5))   # access denied: unknown, live holder
+        self.assertFalse(orchestrator._win_pid_gone(0))
+
+    def test_claim_reclaim_race_restores_fresh_claim(self):
+        from unittest import mock
+        root = self.make_root()
+        od = root / "orchestrator"
+        f = od / "inbox" / f"{WID}.json"
+        claim = f.with_name(f.name + ".claim")
+        # stale claim judged by stat
+        claim.write_text("999999 1", encoding="ascii")
+        old_t = time.time() - orchestrator.CLAIM_STALE_S - 60
+        os.utime(claim, (old_t, old_t))
+        orig_replace = os.replace
+        state = {"n": 0}
+        def racing_replace(src, dst):
+            if state["n"] == 0 and Path(src) == claim:
+                state["n"] += 1
+                # fresh claim created between the stat and the atomic move
+                Path(src).write_text(f"{os.getpid()} {time.time()}", encoding="ascii")
+            return orig_replace(src, dst)
+        with mock.patch.object(orchestrator.os, "replace", side_effect=racing_replace):
+            got = orchestrator.claim_inbox_file(f)
+        self.assertIsNone(got, "a fresh claim moved in error must not be handed out")
+        self.assertTrue(claim.exists(), "fresh claim must be put back")
+        self.assertTrue(claim.read_text(encoding="ascii").startswith(f"{os.getpid()} "),
+                        "restored file must be the fresh claim, not the stale one")
+
+    def test_claim_reclaim_race_never_clobbers_occupied_slot(self):
+        from unittest import mock
+        root = self.make_root()
+        od = root / "orchestrator"
+        f = od / "inbox" / f"{WID}.json"
+        claim = f.with_name(f.name + ".claim")
+        claim.write_text("999999 1", encoding="ascii")
+        old_t = time.time() - orchestrator.CLAIM_STALE_S - 60
+        os.utime(claim, (old_t, old_t))
+        orig_replace = os.replace
+        state = {"n": 0}
+        def racing_replace(src, dst):
+            if state["n"] == 0 and Path(src) == claim:
+                state["n"] += 1
+                Path(src).write_text(f"{os.getpid()} {time.time()}", encoding="ascii")
+            r = orig_replace(src, dst)
+            if state["n"] == 1 and not claim.exists():
+                state["n"] = 2
+                claim.write_text("third claim", encoding="ascii")
+            return r
+        with mock.patch.object(orchestrator.os, "replace", side_effect=racing_replace):
+            got = orchestrator.claim_inbox_file(f)
+        self.assertIsNone(got)
+        self.assertTrue(claim.exists())
+        self.assertEqual(claim.read_text(encoding="ascii"), "third claim",
+                         "a new claim in the slot must never be overwritten or deleted")
 
     # 12e. subprocess fallback path runs and its timeout branch returns 124
     def test_subprocess_fallback_runs_and_times_out(self):
