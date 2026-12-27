@@ -2,7 +2,8 @@
 """Hermes -> orchestrator handoff. LIVE (one orchestrator, Dec 22).
 
 Writes one instruction file, starts the orchestrator detached, and returns at once.
-A scheduled tick of orchestrator.py is still required as the backstop.
+The self-looping orch_loop.py watches the inbox and plans the handoff within seconds;
+its watchdog fallback (orch_loop.py --watchdog) covers the loop being down.
 """
 import argparse, datetime, hashlib, json, os, re, subprocess, sys
 from pathlib import Path
