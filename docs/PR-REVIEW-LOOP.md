@@ -102,8 +102,12 @@ One JSON file, schema `hermes-pr-review-loop/1`:
 - A whole tick holds an exclusive lock file `<state>.lock` (created with O_CREAT|O_EXCL).
   A second overlapping tick gets `busy` instead of racing; the state file is re-read under
   the lock before advancing. The lock timestamp is refreshed as a heartbeat before each PR
-  step and around every adapter call, and a lock older than `lock_stale_s` is taken over
-  once. `reset` takes the same lock and re-reads the state under it before saving.
+  step and around every adapter call (atomic temp file plus replace), and a lock older
+  than `lock_stale_s` is taken over once. An unreadable or partial lock file is aged from
+  its mtime, never treated as stale just because it cannot be parsed. `reset` takes the
+  same lock and re-reads the state under it before saving.
+- A head change during `deepseek_review` (even after review errors left `sha` null) resets
+  the per-SHA counters through the saved `head_sha`, like every other stage.
 - `history` is capped at the newest 200 entries per PR.
 - Merged or blocked PRs are reported once (`reported` flags); a report whose adapter call
   failed is not marked reported and is retried on the next tick. Later ticks are no-ops once
@@ -209,14 +213,15 @@ CLI.
 python -m unittest discover -s orchestrator/tests -p "test_pr_review_loop.py" -v
 ```
 
-58 tests cover: full PASS path on both reviewers and same SHA, DeepSeek FAIL then
+62 tests cover: full PASS path on both reviewers and same SHA, DeepSeek FAIL then
 fix push then re-review, Opus FAIL then fix push returning to DeepSeek on the new
-SHA, stale/wrong-SHA verdict rejection, head change between reviews, every merge gate
+SHA, stale/wrong-SHA verdict rejection, head change between reviews and after a review
+error, every merge gate
 (draft, checks, Boss OK for the exact SHA, opus/deepseek SHA mismatch, refused auto
 policy blocking cleanly), Boss OK author filtering, diff-cap refusal, prompt-dir and fixer
-notes cleanup, state lock concurrency/stale-takeover/heartbeat/reset and fresh-state read,
-retry caps (fix rounds, fix attempts, review attempts, merge attempts, transient get_pr
-errors), report retry after failure, fixer unavailable, state persistence and resume,
-corrupt state, lease busy/expiry, closed and already-merged PRs, report-once, manual
-reset, multiple PRs, CLI contract helpers, and tick exit codes (0 progressing, 2 blocked,
-1 usage error).
+notes cleanup, state lock concurrency/stale-takeover/heartbeat/reset/unreadable-lock and
+fresh-state read, retry caps (fix rounds, fix attempts, review attempts, merge attempts,
+transient get_pr errors), report retry after failure, fixer unavailable, state persistence
+and resume, corrupt state, lease busy/expiry, closed and already-merged PRs (merge commit
+oid), report-once, manual reset, multiple PRs, CLI contract helpers, and tick exit codes
+(0 progressing, 2 blocked, 1 usage error).

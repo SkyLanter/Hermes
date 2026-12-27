@@ -82,22 +82,33 @@ class StateLock:
         except (OSError, ValueError):
             return None
 
+    def _payload(self):
+        return json.dumps({"pid": self._pid, "at": float(self._clock())})
+
+    def _age(self):
+        data = self._read_lock()
+        if isinstance(data, dict):
+            try:
+                return float(self._clock()) - float(data.get("at") or 0)
+            except (TypeError, ValueError):
+                pass
+        # Unreadable or partial lock file: age it from the file mtime, never treat it as
+        # stale just because it cannot be parsed (a fresh file stays owned by its tick).
+        try:
+            return time.time() - self.path.stat().st_mtime
+        except OSError:
+            return self.stale_s + 1
+
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         for _ in range(2):
             try:
                 fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except FileExistsError:
-                data = self._read_lock()
-                if data is None:
-                    age = self.stale_s + 1  # unreadable/corrupt lock file is stale, never a permanent wedge
-                else:
-                    try:
-                        age = float(self._clock()) - float(data.get("at") or 0)
-                    except (TypeError, ValueError):
-                        age = self.stale_s + 1
+                age = self._age()
                 if age < self.stale_s:
-                    pid = (data or {}).get("pid") if isinstance(data, dict) else None
+                    data = self._read_lock()
+                    pid = data.get("pid") if isinstance(data, dict) else "?"
                     raise LockBusy(f"state lock {self.path.name} held by pid {pid} for {age:.0f}s")
                 try:
                     self.path.unlink()
@@ -105,7 +116,7 @@ class StateLock:
                     raise LockBusy(f"stale state lock {self.path.name} could not be cleared: {exc}") from exc
                 continue
             try:
-                os.write(fd, json.dumps({"pid": self._pid, "at": float(self._clock())}).encode("utf-8"))
+                os.write(fd, self._payload().encode("utf-8"))
             finally:
                 os.close(fd)
             self.held = True
@@ -122,14 +133,18 @@ class StateLock:
         return False
 
     def refresh(self):
-        """Heartbeat: bump the lock timestamp so a long tick is never taken over as stale."""
+        """Heartbeat: atomically bump the lock timestamp (temp file + replace)."""
         if not self.held:
             return
+        tmp = self.path.with_name(self.path.name + f".{os.getpid()}.tmp")
         try:
-            self.path.write_text(json.dumps({"pid": self._pid, "at": float(self._clock())}),
-                                  encoding="utf-8")
+            tmp.write_text(self._payload(), encoding="utf-8")
+            os.replace(tmp, self.path)
         except OSError:
-            pass
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def _iso(ts):
@@ -430,7 +445,8 @@ class PrReviewLoop:
         if merged:
             rec["stage"] = "done"
             rec["status"] = "done"
-            rec["merge"]["merged_sha"] = rec["merge"].get("merged_sha") or sha
+            rec["merge"]["merged_sha"] = (rec["merge"].get("merged_sha")
+                                         or str(pr.get("merge_commit") or "") or sha)
             rec["lease"] = None
             if not any(h["event"] in ("merged", "already_merged") for h in rec["history"]):
                 self._history(rec, "already_merged", sha)
@@ -452,7 +468,7 @@ class PrReviewLoop:
             self._count_crash(rec, rec["stage"])
         # same-SHA rule: any head change starts again from DeepSeek on the new SHA
         if rec["stage"] == "deepseek_review":
-            if rec["deepseek"]["sha"] and rec["deepseek"]["sha"] != sha:
+            if (old_sha and old_sha != sha) or (rec["deepseek"]["sha"] and rec["deepseek"]["sha"] != sha):
                 self._reset_for_head(rec)
                 self._history(rec, "head_changed", f"{old_sha} -> {sha}")
         elif rec["stage"] in ("deepseek_fix", "opus_review", "opus_fix", "merge"):

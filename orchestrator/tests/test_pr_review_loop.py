@@ -8,8 +8,10 @@ run offline on any host and exercise the real state machine and state persistenc
 """
 import copy
 import json
+import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -439,6 +441,41 @@ class ConcurrencyTests(LoopTestBase):
         loop.tick([12, 13])
         self.assertEqual(seen.get("at"), 1500.0)
 
+    def test_unreadable_fresh_lock_is_busy_not_stolen(self):
+        lock = Path(str(self.state_path) + ".lock")
+        lock.write_text("not json", encoding="utf-8")
+        loop = self.make_loop(lock_stale_s=100)
+        self.fake.pass_at("deepseek")
+        res = self.step(loop)
+        self.assertEqual(res["step"]["event"], "busy")
+        self.assertEqual(self.reviews("deepseek"), [])
+
+    def test_old_unreadable_lock_is_taken_over_by_mtime(self):
+        lock = Path(str(self.state_path) + ".lock")
+        lock.write_text("not json", encoding="utf-8")
+        old = time.time() - 500
+        os.utime(lock, (old, old))
+        loop = self.make_loop(lock_stale_s=100)
+        self.fake.pass_at("deepseek")
+        res = self.step(loop)
+        self.assertEqual(res["step"]["event"], "deepseek_pass")
+        self.assertFalse(lock.exists())
+
+    def test_head_change_after_review_error_resets_attempts(self):
+        self.fake.review_q["deepseek"] = [RuntimeError("once")]
+        loop = self.make_loop(max_review_attempts=2)
+        first = self.step(loop)
+        self.assertEqual(first["step"]["event"], "deepseek_review_error")
+        self.assertEqual(loop.state["prs"]["12"]["deepseek"]["attempts"], 1)
+        self.fake.prs[12]["headRefOid"] = SHA_B
+        self.fake.prs[12]["boss_ok_sha"] = SHA_B
+        self.fake.pass_at("deepseek")  # SHA_B
+        self.fake.pass_at("opus")      # SHA_B
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(res["deepseek"]["attempts"], 1)  # attempts restarted for the new SHA
+        self.assertEqual(res["deepseek"]["sha"], SHA_B)
+
     def test_reset_takes_state_lock_and_rereads(self):
         loop = self.make_loop(max_review_attempts=1)
         self.fake.review_q["deepseek"] = [RuntimeError("boom")]
@@ -794,6 +831,14 @@ class LifecycleTests(LoopTestBase):
         self.assertEqual(len(self.fake.report_calls), 1)
         self.step(loop)
         self.assertEqual(len(self.fake.report_calls), 1)
+
+    def test_already_merged_uses_merge_commit_oid_when_present(self):
+        self.fake.prs[12].update(state="MERGED", merged=True,
+                                 mergedAt="2026-12-26T00:00:00Z", merge_commit=SHA_C)
+        loop = self.make_loop()
+        res = self.run_until(loop)
+        self.assertEqual(res["merge"]["merged_sha"], SHA_C)
+        self.assertEqual(self.fake.report_calls[0]["merged_sha"], SHA_C)
 
     def test_blocked_report_once_and_tick_noop(self):
         loop = self.make_loop(max_review_attempts=1)
