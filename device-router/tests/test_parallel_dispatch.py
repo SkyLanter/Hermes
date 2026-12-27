@@ -322,8 +322,16 @@ class TestDispatcherParallel(unittest.TestCase):
         self.assertLess(disp.DEFAULT_CFG["poll_busy_s"], disp.DEFAULT_CFG["poll_s"])
 
     def test_36_main_loop_uses_short_busy_sleep(self):
-        src = inspect.getsource(disp.main)
-        self.assertIn('c.get("poll_busy_s", 1) if busy else c.get("poll_s", 5)', src)
+        # Main delegates to run_loop + loop_delay: queued work gets a tiny yield, running-only work
+        # polls at poll_busy_s, and an empty queue backs off from poll_idle_min_s up to poll_s.
+        self.assertIn("run_loop(d)", inspect.getsource(disp.main))
+        self.assertIn("loop_delay(c, queued, running, idle_streak)", inspect.getsource(disp.run_loop))
+        c = dict(disp.DEFAULT_CFG)
+        self.assertEqual(disp.loop_delay(c, True, False), disp.DEFAULT_CFG["poll_queued_s"])
+        self.assertEqual(disp.loop_delay(c, False, True), disp.DEFAULT_CFG["poll_busy_s"])
+        self.assertEqual(disp.loop_delay(c, False, False), disp.DEFAULT_CFG["poll_idle_min_s"])
+        self.assertLess(disp.DEFAULT_CFG["poll_queued_s"], disp.DEFAULT_CFG["poll_busy_s"])
+        self.assertLess(disp.DEFAULT_CFG["poll_busy_s"], disp.DEFAULT_CFG["poll_s"])
 
     def test_37_ready_job_launches_on_the_very_first_tick_no_wait(self):
         cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}})
@@ -508,7 +516,8 @@ class TestDispatcherParallel(unittest.TestCase):
         self.assertEqual(d.live_pending("nuc2"), ["j1__a1"], "no dead evidence, so the pending name stays live")
 
     def test_52b_pending_entry_for_dead_piece_is_dropped_and_job_requeued(self):
-        cfg = make_cfg(DEV2)
+        # dead_confirm_s=0: after PR #27 an exit-1 no-output report fails fast to needs-fix after the grace.
+        cfg = make_cfg(DEV2, dead_confirm_s=0)
         j = mkjob("j1")
         j.update({"state": "running", "device": "nuc2", "key": "j1__a1", "attempt": 1,
                   "counted_attempts": 1, "started": time.time() - 600})
@@ -517,7 +526,8 @@ class TestDispatcherParallel(unittest.TestCase):
         d.reports = {"nuc2": self._rep(["j1__a1"], jobs={"j1__a1": {"state": "failed", "exit": 1}}),
                      "nuc3": self._rep([])}
         d.collect(cfg)
-        self.assertEqual(j["state"], "queued", "dead pending entry no longer holds the job")
+        # Dead dispatch (failed, exit 1, no output) fails fast to needs-fix since PR #27 merged into main.
+        self.assertEqual(j["state"], "needs-fix", "dead pending entry no longer holds the job")
         self.assertEqual(d.live_pending("nuc2"), [], "dead worker-report entry drops the pending name")
 
     def test_52c_pending_entry_for_finished_cancelled_or_orphan_piece_is_dropped(self):

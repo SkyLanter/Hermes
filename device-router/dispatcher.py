@@ -13,6 +13,9 @@ Routing (config.json, all values editable live):
     RAM reserve and no projected/pending RAM added to the reading: room is judged on the real reading only.
   * Pieces are dispatched one at a time; after each launch that device's RAM is read again. When no device has
     room, a short bounded wait loop re-reads memory so the next piece leaves the moment room opens.
+  * The main loop never sits idle while queued work exists: with queued pieces it yields only poll_queued_s
+    (default 0.05 s) between ticks, so the next piece launches the moment capacity frees. With running work
+    only it polls at poll_busy_s. Only a truly empty queue backs off, from poll_idle_min_s up to poll_s.
   * Soft avoid marks (avoid_device header or repeated failures) only reorder workers and expire (8 min); an
     expired or stale mark is cleared and never holds a job. A single failure never avoids a worker.
   * Pending entries from a worker report are pruned by evidence, never by age alone: a name is dropped when
@@ -21,20 +24,25 @@ Routing (config.json, all values editable live):
     still-running job is held (no duplicate dispatch) however long the worker legitimately holds it.
   * If no device has room, the job stays queued; one full device never blocks a later job from another device.
 Results: C:\AI\shared\jobs\<id>\ (brief.md, status.json, result.md, output.txt, usage.json, review.md).
-Failures / lost / offline devices: re-queued up to max_retries (2). Kill switch: config.json "enabled": false
+Failures / lost / offline devices: re-queued up to max_retries (2). A dead dispatch (worker ended failed,
+exit 1, no output: gateway down signature) fails fast to state "needs-fix" on the first attempt, never
+retried. A failed review or failed check (self-review below the pass score, too few loops, or no self-score
+found in the finished result) also fails fast to state "needs-fix" in one step: no fix loop, no requeue,
+and the job is never left waiting open in needs-review. Kill switch: config.json "enabled": false
 or the file C:\AI\device-router\STOP (running jobs finish, nothing new starts).
 Model choice is NOT made here: every machine runs the same refusal-router plugin (synced), OpenKodo first.
 """
 import ctypes, json, os, re, shutil, sqlite3, subprocess, sys, time
 from pathlib import Path
 
-BASE = Path(r"C:\AI\device-router")
-SHARED = Path(r"C:\AI\shared\jobs")
+# Env overrides exist so tests can point every path at a temp folder; production leaves them unset.
+BASE = Path(os.environ.get("DEVICE_ROUTER_BASE") or r"C:\AI\device-router")
+SHARED = Path(os.environ.get("DEVICE_ROUTER_SHARED") or r"C:\AI\shared\jobs")
 QUEUE = SHARED / "queue"
 DROPPED = SHARED / "dropped"
 PAUSED = SHARED / "PAUSED"
-JOBS_LOCAL = Path(r"C:\AI\jobs-local")
-HERMES_HOME = Path(r"C:\hermes\home")
+JOBS_LOCAL = Path(os.environ.get("DEVICE_ROUTER_JOBS_LOCAL") or r"C:\AI\jobs-local")
+HERMES_HOME = Path(os.environ.get("DEVICE_ROUTER_HERMES_HOME") or r"C:\hermes\home")
 CFGF = BASE / "config.json"
 STATEF = BASE / "dispatcher-state.json"
 LOG = BASE / "dispatcher.log"
@@ -47,6 +55,8 @@ AVOID_MARK_S = 480.0       # soft avoid mark: 8 minutes, never blocks all routin
 AVOID_AFTER_FAILURES = 3   # only repeated failures add a soft avoid mark; one failure never does
 DISPATCH_WAIT_S = 0.25     # short wait between live RAM re-checks when all workers are full
 DISPATCH_WAIT_MAX_S = 5.0  # cap on the wait loop per tick
+POLL_QUEUED_S = 0.05       # tiny yield between ticks while queued work exists (never a poll sleep)
+POLL_IDLE_MIN_S = 0.25     # first backoff step when the queue is truly empty (ramps up to poll_s)
 PENDING_TTL_S = 300.0      # kept for config compatibility; pending names are pruned by evidence, not age
 PENDING_DEAD_STATES = {"done", "failed", "cancelled", "superseded", "ready-for-qa", "review-failed",
                        "dropped", "parked", "needs-fix", "blocked"}
@@ -59,6 +69,7 @@ for _d in (QUEUE, BASE / "inbox", DROPPED):
 DEFAULT_CFG = {
     "enabled": True, "poll_s": 5, "poll_busy_s": 1, "settle_s": 20,
     "dispatch_wait_s": DISPATCH_WAIT_S, "dispatch_wait_max_s": DISPATCH_WAIT_MAX_S,
+    "poll_queued_s": POLL_QUEUED_S, "poll_idle_min_s": POLL_IDLE_MIN_S,
     "avoid_mark_s": AVOID_MARK_S, "avoid_after_failures": AVOID_AFTER_FAILURES, "pending_ttl_s": PENDING_TTL_S,
     "devices": {
         "nuc": {"local": True, "ram_gate_pct": 92, "max_jobs": None, "head": True},
@@ -270,6 +281,33 @@ def notify_thread(c, text, job=None):
     rc, _, err = run(["hermes", "send", "-q", "--to", target, text], 60)
     if rc != 0:
         log(f"SLACK-FAIL rc={rc} {err.strip()[:200]}")
+
+
+# ---- fail-fast to needs-fix (dead dispatch, failed review, failed check) ----------------
+NEEDS_FIX_STATE = "needs-fix"
+NEEDS_FIX_EXIT = 1
+NEEDS_FIX_KINDS = ("dispatch", "review", "check")
+NEEDS_FIX_CONFIRM_S = 30.0    # grace after a dead-dispatch signature so a lagging result pull is not final
+SELFREVIEW_WAIT_S = 120.0     # grace for result.md to appear before a missing self-score is a failed check
+NEEDS_FIX_COOLDOWN_S = 480.0  # soft avoid after a dead dispatch, so one dead gateway cannot drain the queue
+
+
+def _exit_code(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def is_dead_dispatch(state, exit_code, output):
+    """Gateway-down signature: the worker attempt ended failed with exit 1 and wrote no output.
+
+    A worker whose Hermes gateway is down dies like this on its first action. Retrying it once
+    more on another device burns a second dead attempt (about 5 minutes each), so the job is
+    marked needs-fix on the first dead attempt instead of being requeued.
+    """
+    return (str(state or "").lower() == "failed" and _exit_code(exit_code) == NEEDS_FIX_EXIT
+            and not str(output or "").strip())
 
 
 def write_drop_marker(slug, state="dropped", reason="", job_id=""):
@@ -556,6 +594,49 @@ class D:
             a.update(extra)
         j["attempts"].append(a)
         return a
+
+    def _set_needs_fix(self, c, j, reason, kind, info=None, notice=None):
+        """One-step write to terminal state needs-fix: state, reason, history, attempt, notice, status.json."""
+        now = time.time()
+        j["state"] = NEEDS_FIX_STATE
+        j["reason"] = reason
+        payload = {"reason": reason, "kind": kind, "device": j.get("device"), "at": now}
+        if info:
+            payload.update(info)
+        j["needs_fix"] = payload
+        j["ended"] = now
+        j["history"].append({"t": now, "event": NEEDS_FIX_STATE, "kind": kind, "why": reason,
+                             "key": j.get("key"), "device": j.get("device")})
+        self.mark_attempt(j, j.get("key"), NEEDS_FIX_STATE, {"ended": now, "reason": reason})
+        log(f"NEEDS-FIX {j['id']} on {str(j.get('device')).upper()} key={j.get('key')}: {reason}")
+        notify_thread(c, notice or f"[device-router] NEEDS-FIX {j.get('title')} on {str(j.get('device')).upper()}: "
+                                   f"{reason}", j)
+        self.jstatus(j)
+
+    def mark_needs_fix(self, c, j, state, exit_code, why=None):
+        """Fail fast on a dead dispatch: state needs-fix on the first dead attempt, no retry.
+        The device gets a soft avoid mark so a dead gateway does not take the next queued job."""
+        code = _exit_code(exit_code)
+        reason = ("dead dispatch: worker ended %s exit %s with no output (gateway down signature); "
+                  "marked needs-fix, not retried" % (state or "failed", exit_code))
+        if why:
+            reason += "; " + str(why)
+        dev = j.get("device")
+        if dev:
+            try:
+                self.mark_avoid(dev, NEEDS_FIX_COOLDOWN_S, "dead dispatch (gateway down signature)")
+            except Exception as e:
+                log(f"AVOID-ERR {dev}: {e!r}")
+        self._set_needs_fix(c, j, reason, "dispatch", {"exit": code},
+                            notice=f"[device-router] NEEDS-FIX {j.get('title')} on {str(j.get('device')).upper()}: "
+                                   f"dead dispatch (exit {exit_code}, no output, gateway down signature); not retrying")
+
+    def mark_needs_fix_review(self, c, j, why, kind="review", info=None):
+        """Fail fast on a failed review or failed check: one step to needs-fix, no fix loop, never waits open."""
+        reason = f"{kind} failed: {why}; marked needs-fix, not retried"
+        self._set_needs_fix(c, j, reason, kind, info,
+                            notice=f"[device-router] NEEDS-FIX {j.get('title')} on {str(j.get('device')).upper()}: "
+                                   f"{kind} failed ({why}); not retrying")
 
     def fail_job(self, c, j, why):
         j["state"] = "failed"
@@ -1035,6 +1116,21 @@ class D:
                 slack(c, f"[device-router] DONE {j['title']} on {name.upper()} in {int((j['ended'] - j['started']) / 60)} min"
                          + (" - waiting for Hermes self-review" if j["review"] else "") + f"\nResult: C:\\AI\\shared\\jobs\\{j['id']}", j)
                 self.jstatus(j)
+            elif is_dead_dispatch(st, js.get("exit"), out):
+                # Fail fast: the gateway-down signature gets state needs-fix on the first dead attempt,
+                # but only after a short grace so a lagging or failed result pull is not treated as final.
+                pending = getattr(self, "dead_pending", None)
+                if not isinstance(pending, dict):
+                    pending = {}
+                    self.dead_pending = pending
+                first = pending.setdefault(j["id"], time.time())
+                grace = float(c.get("dead_confirm_s", NEEDS_FIX_CONFIRM_S))
+                if time.time() - first < grace:
+                    log(f"DEAD-CONFIRM-WAIT {j['id']} on {name}: exit {js.get('exit')} no output yet; "
+                        f"re-pulling results for {int(grace)}s before needs-fix")
+                    continue
+                pending.pop(j["id"], None)
+                self.mark_needs_fix(c, j, st, js.get("exit"))
             else:
                 self.mark_attempt(j, j["key"], "failed", {"exit": js.get("exit"), "ended": time.time()})
                 self.requeue(c, j, f"{st} exit={js.get('exit')}" + ("" if out else " (no output)"))
@@ -1096,6 +1192,8 @@ class D:
         self.save()
 
     def apply_review(self, c, rc_cfg, j, d, reviewer, out):
+        if int((rc_cfg or {}).get("max_loops", 0) or 0) > 0:
+            log("REVIEW-CONFIG max_loops is not used: fail-fast needs-fix has no fix loop")
         score = int(re.findall(r"SCORE:\s*(\d+)", out)[-1])
         (d / "review.md").write_text(f"Reviewer: {reviewer}\n\n{out}", encoding="utf-8")
         j["history"].append({"t": time.time(), "event": "review", "reviewer": reviewer, "score": score})
@@ -1103,7 +1201,6 @@ class D:
         j.pop("review_note", None)
         proto = self.is_prototype(j, d)
         pass_score = 7 if proto else int(rc_cfg.get("pass_score", 8))
-        max_loops = 0 if proto else int(rc_cfg.get("max_loops", 2))
         if score >= pass_score:
             j["state"] = "ready-for-qa"
             slack(c, f"[device-router] REVIEW PASS {j['title']}: {reviewer} {score}/10 - ready for Retard QA", j)
@@ -1115,20 +1212,9 @@ class D:
             self.drop_job(c, j, d, "dropped", reason,
                           f"[device-router] PROTOTYPE DROPPED {j['title']}: {reviewer} {score}/10 (needs 7) - concept dropped, no fix loop")
             return
-        if int(j.get("review_loops", 0)) < max_loops:
-            j["review_loops"] = int(j.get("review_loops", 0)) + 1
-            j["review_loop_pending"] = True
-            b = d / "brief.md"
-            b.write_text(b.read_text(encoding="utf-8") + f"\n\n## Review loop {j['review_loops']} ({reviewer} scored {score}/10). "
-                         "Fix everything in these notes, then rewrite result.md:\n\n" + out, encoding="utf-8")
-            j["state"] = "queued"
-            slack(c, f"[device-router] REVIEW {score}/10 {j['title']} - sent back to Hermes with {reviewer} notes (loop {j['review_loops']})", j)
-            log(f"REVIEW {j['id']} by {reviewer}: {score}/10 -> queued (fix loop {j['review_loops']}, not counted toward max_attempts)")
-            self.jstatus(j)
-            return
-        reason = f"{reviewer} {score}/10 after {j['review_loops']} fix loops"
-        self.drop_job(c, j, d, "parked", reason,
-                      f"[device-router] REVIEW FAIL {j['title']}: {score}/10 after {j['review_loops']} fix loops - parked, needs Retard")
+        # Fail fast: a failed review goes straight to needs-fix in one step, no fix loop and no parked wait.
+        self.mark_needs_fix_review(c, j, f"{reviewer} {score}/10 (needs {pass_score})", kind="review",
+                                   info={"reviewer": reviewer, "score": score, "pass_score": pass_score})
 
     def self_review(self, d):
         """Hermes self-review (Boss Dec 16 2026: Hermes reviews its own work on DeepSeek 1214; no Opus).
@@ -1176,46 +1262,60 @@ class D:
         rc_cfg = c.get("review") or {}
         if not rc_cfg.get("enabled"):
             return
+        if int(rc_cfg.get("max_loops", 0) or 0) > 0:
+            log("REVIEW-CONFIG max_loops is not used: fail-fast needs-fix has no fix loop")
         pass_score = float(rc_cfg.get("pass_score", 9))
         min_loops = int(rc_cfg.get("min_loops", 5))
-        max_loops = int(rc_cfg.get("max_loops", 2))
         for j in [x for x in self.jobs.values() if x["state"] == "needs-review"]:
             d = SHARED / j["id"]
             score, loops, note = self.self_review(d)
             if score is None:
-                msg = "waiting for Hermes self-score in result.md (Opus review removed)"
-                if j.get("review_note") != msg:
-                    j["review_note"] = msg
-                    log(f"SELF-REVIEW {j['id']}: {note}; left in needs-review")
-                    self.jstatus(j)
+                # Grace first: a missing result or self-score can be a lagging copy. Only after the wait
+                # is a finished job with no self-score a failed check, and it never sits open in needs-review.
+                waits = getattr(self, "selfreview_wait", None)
+                if not isinstance(waits, dict):
+                    waits = {}
+                    self.selfreview_wait = waits
+                first = waits.setdefault(j["id"], time.time())
+                wait = float(rc_cfg.get("selfreview_wait_s", SELFREVIEW_WAIT_S))
+                if time.time() - first < wait:
+                    msg = f"waiting for Hermes self-score in result.md ({note or 'no self-score found'})"
+                    if j.get("review_note") != msg:
+                        j["review_note"] = msg
+                        log(f"SELF-REVIEW-WAIT {j['id']}: {note}; grace {int(wait)}s before needs-fix")
+                        self.jstatus(j)
+                    continue
+                waits.pop(j["id"], None)
+                self.mark_needs_fix_review(c, j, note or "no self-score found", kind="check",
+                                           info={"reviewer": "hermes-self"})
                 continue
+            if isinstance(getattr(self, "selfreview_wait", None), dict):
+                self.selfreview_wait.pop(j["id"], None)
             loops_ok = loops is None or loops >= min_loops
+            ok = score >= pass_score and loops_ok
             (d / "review.md").write_text(
                 f"Reviewer: hermes-self (DeepSeek self-score)\n\nSelf-score: {score:g}/10\nLoops: {loops if loops is not None else 'not stated'}\n"
-                f"Pass rule: self-score >= {pass_score:g} and at least {min_loops} loops.\n", encoding="utf-8")
+                f"Pass rule: self-score >= {pass_score:g} and at least {min_loops} loops.\n"
+                f"Verdict: {'PASS' if ok else 'FAIL'}\n", encoding="utf-8")
             j["history"].append({"t": time.time(), "event": "review", "reviewer": "hermes-self", "score": score, "loops": loops})
             j["review_score"] = score
             j.pop("review_note", None)
-            if score >= pass_score and loops_ok:
+            if ok:
                 j["state"] = "ready-for-qa"
                 slack(c, f"[device-router] SELF-REVIEW PASS {j['title']}: Hermes self-score {score:g}/10 - ready for Retard QA", j)
                 log(f"SELF-REVIEW {j['id']}: {score:g}/10 loops={loops} -> ready-for-qa")
                 self.jstatus(j)
                 continue
-            why = f"self-score {score:g}/10" + ("" if loops_ok else f", only {loops} loops (<{min_loops})")
-            if int(j.get("review_loops", 0)) < max_loops:
-                j["review_loops"] = int(j.get("review_loops", 0)) + 1
-                j["review_loop_pending"] = True
-                b = d / "brief.md"
-                b.write_text(b.read_text(encoding="utf-8", errors="replace") + f"\n\n## Self-review loop {j['review_loops']} ({why}; needs >= {pass_score:g}/10 after >= {min_loops} loops). "
-                             "Re-test the real game (Playwright, 5 viewports, ads, console), fix what you find, and rewrite result.md with the new self-score and loop count.\n", encoding="utf-8")
-                j["state"] = "queued"
-                slack(c, f"[device-router] SELF-REVIEW {why} {j['title']} - sent back to Hermes (loop {j['review_loops']})", j)
-                log(f"SELF-REVIEW {j['id']}: {why} -> queued (fix loop {j['review_loops']})")
-                self.jstatus(j)
-                continue
-            self.drop_job(c, j, d, "parked", f"{why} after {j['review_loops']} fix loops",
-                          f"[device-router] SELF-REVIEW FAIL {j['title']}: {why} after {j['review_loops']} fix loops - parked, needs Retard")
+            parts = []
+            if score < pass_score:
+                parts.append(f"self-score {score:g}/10 below {pass_score:g}/10")
+            if not loops_ok:
+                parts.append(f"only {loops} loops (<{min_loops})")
+            why = ", ".join(parts) or "self-review failed"
+            # Fail fast: one step to needs-fix. No fix-loop requeue, no parked drop that waits on a person.
+            self.mark_needs_fix_review(c, j, why, kind="review",
+                                       info={"reviewer": "hermes-self", "score": score, "loops": loops,
+                                             "pass_score": pass_score, "min_loops": min_loops})
 
     # ---- main loop ----------------------------------------------------------------------------------------
     def refresh_reports(self, c):
@@ -1320,10 +1420,54 @@ class D:
             slack(c, "[device-router] " + " | ".join(f"{n.upper()}: {v}" for n, v in lines.items()) + f" | queued: {q}")
         # forget finished jobs after 3 days
         for jid, j in list(self.jobs.items()):
-            if j["state"] in ("done", "failed", "cancelled", "superseded", "ready-for-qa", "review-failed") and time.time() - j.get("ended", j["queued_at"]) > 3 * 86400:
+            if j["state"] in ("done", "failed", "cancelled", "superseded", "ready-for-qa", "review-failed", NEEDS_FIX_STATE) and time.time() - j.get("ended", j["queued_at"]) > 3 * 86400:
                 self.jobs.pop(jid)
         self.save()
         return c
+
+
+def has_queued_work(jobs):
+    """True when any piece is queued or a brief file is waiting in the queue folder."""
+    return any(j.get("state") == "queued" for j in jobs) or any(QUEUE.glob("*.md"))
+
+
+def loop_delay(c, queued, running, idle_streak=0):
+    """Seconds to sleep after a dispatcher tick.
+
+    Queued work: only a tiny yield (poll_queued_s), so the loop is tight and the next piece launches as
+    soon as capacity is free. Running work but nothing queued: poll_busy_s. Truly empty: short backoff
+    starting at poll_idle_min_s, doubling each empty tick, capped at poll_s.
+    """
+    if queued:
+        return max(0.0, float(c.get("poll_queued_s", POLL_QUEUED_S)))
+    if running:
+        return max(0.0, float(c.get("poll_busy_s", 1)))
+    base = max(0.0, float(c.get("poll_idle_min_s", POLL_IDLE_MIN_S)))
+    cap = max(base, float(c.get("poll_s", 5)))
+    return min(cap, base * (2 ** min(max(0, int(idle_streak)), 16)))
+
+
+def run_loop(d, sleep=time.sleep, max_steps=None):
+    """Dispatcher main loop: tick, then sleep loop_delay(...). max_steps is for tests."""
+    idle_streak = 0
+    steps = 0
+    while max_steps is None or steps < max_steps:
+        try:
+            c = d.tick()
+        except Exception as e:
+            log(f"TICK-ERR {e!r}")
+            c = DEFAULT_CFG
+        # Kill switch (config disabled, STOP file or PAUSED): back off like an empty queue, never hot-loop.
+        active = c.get("enabled", True) and not (BASE / "STOP").exists() and not PAUSED.exists()
+        queued = active and has_queued_work(d.jobs.values())
+        running = active and any(j.get("state") == "running" for j in d.jobs.values())
+        delay = loop_delay(c, queued, running, idle_streak)
+        idle_streak = 0 if (queued or running) else idle_streak + 1
+        steps += 1
+        if max_steps is not None and steps >= max_steps:
+            break
+        sleep(delay)
+    return d
 
 
 def main():
@@ -1338,14 +1482,7 @@ def main():
     sj(lock, {"pid": os.getpid()})
     d = D()
     log("dispatcher started pid=%d" % os.getpid())
-    while True:
-        try:
-            c = d.tick()
-        except Exception as e:
-            log(f"TICK-ERR {e!r}")
-            c = DEFAULT_CFG
-        busy = any(j["state"] == "queued" for j in d.jobs.values()) or any(QUEUE.glob("*.md"))
-        time.sleep(c.get("poll_busy_s", 1) if busy else c.get("poll_s", 5))
+    run_loop(d)
 
 
 if __name__ == "__main__":
