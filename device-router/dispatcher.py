@@ -683,6 +683,84 @@ class D:
             if is_retry_job(j):
                 self.supersede_older(c, j)
 
+    # ---- orphan recovery -----------------------------------------------------------------------------------
+    ADOPT_SKIP = {"queue", "dropped", "archive", "stage1", "PAUSED"}
+
+    def adopt_orphans(self, c):
+        """Re-adopt queued job dirs in SHARED that are missing from the dispatcher-state jobs map.
+
+        A job dir can be state queued on disk but absent from dispatcher-state.json (state reset, crash
+        between intake and save, a dir copied in by hand). dispatch_ready only looks at self.jobs, so
+        such a dir would sit queued forever. Every pass rebuilds its job record from status.json plus
+        brief.md, adds it to self.jobs, and lets the same tick route it. Queued dirs with no brief.md
+        cannot be routed and are skipped with a log line.
+        """
+        adopted = []
+        try:
+            dirs = sorted(p for p in SHARED.iterdir() if p.is_dir())
+        except OSError:
+            return adopted
+        for d in dirs:
+            jid = d.name
+            if jid in self.jobs or jid in self.ADOPT_SKIP:
+                continue
+            stf = d / "status.json"
+            if not stf.is_file():
+                continue
+            st = lj(stf, None)
+            if not isinstance(st, dict) or str(st.get("state", "")).lower() != "queued":
+                continue
+            bf = d / "brief.md"
+            if not bf.is_file():
+                log(f"ADOPT-SKIP {jid}: status queued but brief.md missing")
+                continue
+            try:
+                text = bf.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            diff, review, notify, title = parse_brief(text, c) if text else ("hard", True, True, None)
+            j = dict(st)
+            j["id"] = jid
+            j["title"] = j.get("title") or title or jid
+            if j.get("difficulty") not in ("hard", "easy"):
+                j["difficulty"] = diff
+            j["review"] = bool(j.get("review", review))
+            j["notify"] = bool(j.get("notify", notify))
+            j["state"] = "queued"
+            for k, dv in (("attempt", 0), ("counted_attempts", 0), ("retries", 0), ("review_loops", 0)):
+                try:
+                    j[k] = int(j.get(k, dv) or dv)
+                except (TypeError, ValueError):
+                    j[k] = dv
+            j["stage"] = j.get("stage") or _stage_of(text)
+            try:
+                j["queued_at"] = float(j.get("queued_at") or time.time())
+            except (TypeError, ValueError):
+                j["queued_at"] = time.time()
+            j["game"] = j.get("game") or derive_game_slug(j["title"], jid)
+            if not isinstance(j.get("history"), list):
+                j["history"] = []
+            if not isinstance(j.get("attempts"), list):
+                j["attempts"] = []
+            # Drop live-attempt fields from any stale status.json: the job starts fresh in the queue.
+            for k in ("key", "device", "started", "last_progress", "stalled", "stall_flagged", "stall_flag_act", "ended", "reason"):
+                j.pop(k, None)
+            stall_sec = parse_stall_sec(text) if text else None
+            if stall_sec:
+                j["stall_sec"] = stall_sec
+            m = re.search(r"slack:C0CQTK01328:(\d+\.\d+)", text)
+            if m:
+                j["thread"] = "slack:C0CQTK01328:" + m.group(1)
+            j["history"].append({"t": time.time(), "event": "adopted-orphan",
+                                 "why": "queued dir missing from dispatcher-state.json jobs map"})
+            self.jobs[jid] = j
+            self.jstatus(j)
+            log(f"ADOPT-ORPHAN {jid}: queued job dir missing from dispatcher-state jobs map; re-added to jobs and queued")
+            if is_retry_job(j):
+                self.supersede_older(c, j)
+            adopted.append(jid)
+        return adopted
+
     # ---- device eligibility ----------------------------------------------------------------------------------
     def is_head(self, name, dev=None):
         """True for the head NUC 1 device (or any device marked head): coordinates only, never takes a job."""
@@ -1222,6 +1300,7 @@ class D:
             self.reconcile_retries(c)
             self.normalize_proto_briefs()
             self.intake(c)
+            self.adopt_orphans(c)
             self.check_drops(c)
         self.collect(c)
         active = c.get("enabled", True) and not (BASE / "STOP").exists() and not paused
