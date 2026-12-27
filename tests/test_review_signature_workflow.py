@@ -4,12 +4,13 @@
 Run: python -m unittest tests/test_review_signature_workflow.py -v
 
 Pinned behavior:
-- On normal pull_request events (opened, edited, synchronize, reopened,
-  ready_for_review) on an unreviewed or draft PR with no signature, the gate
-  runs in advisory mode and exits 0: no failed check, no failure email.
-- The gate enforces (exits 1 with no valid signature) only on workflow_dispatch
-  or when the PR carries the 'ready-to-merge' label, and passes with a valid
-  PASS signature for the head commit.
+- Noise triggers are gone: pull_request opened no longer starts a run, and
+  unlabeled, synchronize, edited, reopened, ready_for_review and review events
+  are skipped by the job-level 'if' unless the PR carries the
+  'ready-to-merge' label. A skipped job sends no failure email.
+- The gate runs only for workflow_dispatch or a PR with the 'ready-to-merge'
+  label, in enforce mode: it exits 1 with no valid signature, and passes with
+  a valid PASS signature for the head commit.
 - The orchestrator merge gate (workflow_auto.merge_block_reason) still blocks
   merging without a valid review signature and passes with one.
 """
@@ -78,11 +79,25 @@ class WorkflowTriggerTests(unittest.TestCase):
         self.assertIn("pull_request", self.on)
         self.assertIn("pull_request_review", self.on)
 
-    def test_pull_request_events_kept_advisory(self):
+    def test_noise_triggers_removed(self):
         types = self.on["pull_request"]["types"]
-        for event in ("opened", "edited", "synchronize", "reopened", "ready_for_review", "labeled", "unlabeled"):
+        # Opening a PR, or removing a label, must not start a run at all.
+        self.assertNotIn("opened", types)
+        self.assertNotIn("unlabeled", types)
+        for event in ("labeled", "edited", "synchronize", "reopened", "ready_for_review"):
             self.assertIn(event, types)
         self.assertEqual(self.on["pull_request"]["branches"], ["main"])
+        review_types = self.on["pull_request_review"]["types"]
+        for event in ("submitted", "edited", "dismissed"):
+            self.assertIn(event, review_types)
+
+    def test_job_skips_events_without_ready_to_merge_label(self):
+        job = self.doc["jobs"]["review-signature"]
+        cond = str(job.get("if", ""))
+        self.assertIn("github.event_name == 'workflow_dispatch'", cond)
+        self.assertIn("github.event.pull_request.base.ref == 'main'", cond)
+        self.assertIn("contains(github.event.pull_request.labels.*.name, 'ready-to-merge')", cond)
+        self.assertIn("||", cond)
 
     def test_enforce_only_on_dispatch_or_label(self):
         steps = self.doc["jobs"]["review-signature"]["steps"]
@@ -93,12 +108,42 @@ class WorkflowTriggerTests(unittest.TestCase):
         self.assertIn("workflow_dispatch", mode)
         self.assertIn("'enforce'", mode)
         self.assertIn("'advisory'", mode)
-        # Enforce is selected by workflow_dispatch or the ready-to-merge label only.
-        self.assertIn("github.event_name == 'workflow_dispatch'", mode)
+        # Enforce is selected by workflow_dispatch or the ready-to-merge label,
+        # for any event type (pull_request and pull_request_review alike).
+        self.assertNotIn("github.event_name == 'pull_request' &&", mode)
         self.assertIn("contains(github.event.pull_request.labels.*.name, 'ready-to-merge')", mode)
         self.assertIn("&& 'enforce' || 'advisory'", mode)
         self.assertIn("github.event_name", str(env.get("GATE_EVENT_NAME", "")))
         self.assertIn("github.event.inputs.pr_number", str(env.get("PR_NUMBER", "")))
+
+    def _starts_job(self, event_name, action=None, labels=()):
+        """Dry-run GitHub's trigger filter then the job-level 'if'."""
+        if event_name not in self.on:
+            return False
+        trigger = self.on[event_name]
+        if action is not None:
+            types = trigger.get("types")
+            if types and action not in types:
+                return False
+        if event_name == "workflow_dispatch":
+            return True
+        cond = str(self.doc["jobs"]["review-signature"].get("if", ""))
+        # The condition is an OR of the dispatch check and the label check.
+        return "ready-to-merge" in labels and "ready-to-merge" in cond
+
+    def test_trigger_dry_run_matrix(self):
+        cases = [
+            ("noise: PR opened", "pull_request", "opened", (), False),
+            ("noise: push to unlabeled PR", "pull_request", "synchronize", (), False),
+            ("noise: other label added", "pull_request", "labeled", ("bug",), False),
+            ("noise: comment review on unlabeled PR", "pull_request_review", "submitted", (), False),
+            ("enforce: ready-to-merge label added", "pull_request", "labeled", ("ready-to-merge",), True),
+            ("enforce: new commit on labeled PR", "pull_request", "synchronize", ("ready-to-merge",), True),
+            ("enforce: review on labeled PR", "pull_request_review", "submitted", ("ready-to-merge",), True),
+            ("enforce: manual dispatch", "workflow_dispatch", None, (), True),
+        ]
+        for name, event_name, action, labels, want in cases:
+            self.assertEqual(self._starts_job(event_name, action, labels), want, name)
 
     def test_advisory_exit_one_is_tolerated_in_step_but_enforce_propagates(self):
         steps = self.doc["jobs"]["review-signature"]["steps"]
