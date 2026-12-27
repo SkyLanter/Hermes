@@ -20,6 +20,7 @@ import review_loop_hook  # Auto-start the review loop for priority PRs (workflow
 import planner_speed  # Batch planner reads, short inbox backoff, tick timing (beside this file)
 import hyper_proactive  # hyper proactive round 2 (orchestrator side)
 import hyper_wire  # hyper active host loop wiring (PR #20): wake, routing order, workflow tick
+import self_heal  # self-healing tick: queue, gateways, blocked pieces, PR reviews, dispatcher log, goals
 DEFAULT_MANAGER = ["hermes", "chat", "-Q", "--provider", "custom:vercel", "-m", MODEL, "--reasoning", "max", "--reasoning", "max",
                    "--query-file", "{prompt_file}"]
 MAX_SUBAGENTS = 28  # 14 jobs per worker x 2 workers (NUC 2 + NUC 3); excess briefs wait in the queue until a worker has room
@@ -2170,6 +2171,12 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
 
     # Hyper active host tick: wake report, provider order and auto workflow over the live files.
     hyper_wire.host_tick(root, queue, results_root, log=log, now=time.time())
+    # Self-healing tick: inspect queue, both worker gateways, failed/blocked pieces, open PRs,
+    # dispatcher log and goals, then repair reversible failures (locks, intake, reviews, routing).
+    try:
+        self_heal.tick(root, queue, results_root, log=log, now=time.time())
+    except Exception as e:
+        log(f"SELF-HEAL tick failed: {type(e).__name__}: {e}")
     return queued_total
 
 
