@@ -555,6 +555,20 @@ def queued_brief_files(now=None):
     return sorted(files, key=lambda x: files[x])
 
 
+def measured_ram_pct(rep):
+    """The real measured RAM percent from a worker report, or None when there is no real reading.
+
+    Only rep["ram"] counts, and only as a number from 0 to 100. There is deliberately no fallback to
+    estimate, projection, reserve or pending fields.
+    """
+    v = (rep or {}).get("ram")
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    if not 0 <= v <= 100:  # also rejects NaN and infinity
+        return None
+    return float(v)
+
+
 class D:
     def __init__(self):
         st = lj(STATEF, {})
@@ -928,15 +942,14 @@ class D:
             return None, "settling"  # need a RAM reading taken AFTER the last launch on this device
         # The single 92% gate from the real live RAM reading only. Per-device config gates and any
         # reserve/projection math are ignored so no worker is idled by a stale safety margin.
-        gate = RAM_GATE_MAX
-        try:
-            ram = float(rep.get("ram"))
-        except (TypeError, ValueError):
-            return False, "RAM reading missing or invalid"  # never crash the tick or guess room
-        if not math.isfinite(ram):
-            return False, f"RAM reading invalid ({rep.get('ram')!r})"  # NaN must not pass the gate
-        if ram >= gate:
-            return False, f"RAM {ram}% >= {gate}%"
+        ram = measured_ram_pct(rep)
+        if ram is None:  # never crash the tick or guess room; NaN must not pass the gate
+            raw = rep.get("ram")
+            if raw is None:
+                return False, "RAM reading missing or invalid"
+            return False, f"RAM reading invalid ({raw!r})"
+        if ram >= RAM_GATE_MAX:
+            return False, f"RAM {ram}% >= {RAM_GATE_MAX}%"
         mj = self._job_cap(c, name)
         running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
         if running >= mj:
