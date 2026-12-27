@@ -1,7 +1,7 @@
 """Hyper active main chat + orchestrator helpers (PR #20).
 
 Four behaviors, all composed by hyper_tick so a host loop calls one function per cycle:
-- hyper_wake: report a real change in the host snapshot at once, dedupe for 24h, silent when unchanged.
+- hyper_wake: report every real change in the host snapshot at once, silent when unchanged.
 - dispatch_open: start queued work on any worker with room, no avoid lock, one item at a time.
 - order_providers / route_call: fastest healthy provider first, fast failover on 429 with a short cooldown.
 - workflow automation: workflow_auto.run_tick (auto review, safe priority merge, blocked relaunch).
@@ -17,7 +17,6 @@ except ImportError:  # imported flat, the way orchestrator.py loads its siblings
     import workflow_auto as wf
 
 PRIORITY_MERGE_SET = wf.PRIORITY_MERGE_SET
-WAKE_DEDUPE_S = 86400
 ROUTE_429_COOLDOWN_S = 60
 VOLATILE_KEYS = frozenset({"ts", "time", "updated", "checked_at", "at"})
 RESTRICTED_HOSTS = wf.RESTRICTED_HOSTS
@@ -39,19 +38,15 @@ def _sig(value):
 def hyper_wake(snap, st, now, report=lambda msg: None):
     """Return the keys whose value really changed since the last call.
 
-    The first call records a baseline and reports nothing. After that, a new key, a removed key
-    or a changed value reports the key once; the same key+value pair is silent for 24h.
+    The first call records a baseline and reports nothing. After that, every key whose value
+    is new, changed or removed is reported at once, every time it changes. Unchanged keys
+    stay silent (same signature as the last call).
     """
-    seen = st.setdefault("seen", {})
     sigs = st.setdefault("sig", {})
-    for tag, at in list(seen.items()):
-        if now - float(at) >= WAKE_DEDUPE_S:
-            del seen[tag]
-
     snap = _norm(snap)
     new_sigs = {k: _sig(v) for k, v in snap.items()}
-    # A fresh state records a baseline; an older state that already has sigs/seen is live.
-    baseline = not st.get("initialized") and not st.get("sig") and not st.get("seen")
+    # A fresh state records a baseline; an older state that already has sigs is live.
+    baseline = not st.get("initialized") and not sigs
     changed = []
     for key in sorted(set(sigs) | set(new_sigs)):
         old, new = sigs.get(key), new_sigs.get(key)
@@ -63,12 +58,8 @@ def hyper_wake(snap, st, now, report=lambda msg: None):
             sigs[key] = new
         if baseline:
             continue
-        tag = key + ":" + str(new)
-        if tag in seen:
-            continue
-        seen[tag] = now
         changed.append(key)
-        report("CHANGE " + key)
+        report(("GONE " if new is None else "CHANGE ") + key)
     st["initialized"] = True
     return changed
 
@@ -83,9 +74,11 @@ def dispatch_open(queue, workers, room, start):
     for worker in workers:
         if not isinstance(worker, dict):
             continue
-        host = worker.get("host") or worker.get("name")
-        if wf.is_restricted_host(host):
+        # Check every identity field; a worker with no known host, or any restricted one, is refused.
+        names = [str(worker[k]) for k in ("host", "name", "device", "machine", "target") if worker.get(k)]
+        if not names or any(wf.is_restricted_host(n) for n in names):
             continue  # NUC 1, the Scar and the Acer never get dispatched work
+        host = names[0]
         try:
             left = int(room(worker))
         except Exception:
@@ -105,14 +98,25 @@ def dispatch_open(queue, workers, room, start):
 def order_providers(provs, st, now):
     """Healthy provider names, fastest first. Limited providers and active 429 cooldowns are skipped."""
     cooldown = st.setdefault("cooldown", {})
-    healthy = [p for p in provs
-               if not p.get("limited") and float(cooldown.get(p["name"], 0)) <= now]
-    healthy.sort(key=lambda p: (float(p.get("latency_ms", 1e9)), p["name"]))
-    return [p["name"] for p in healthy]
+    healthy = []
+    for p in provs or []:
+        if not isinstance(p, dict) or not p.get("name") or p.get("limited"):
+            continue
+        try:
+            until = float(cooldown.get(p["name"], 0))
+            latency = float(p.get("latency_ms", 1e9))
+        except (TypeError, ValueError):
+            continue
+        if until <= now:
+            healthy.append((latency, str(p["name"])))
+    healthy.sort()
+    return [name for _, name in healthy]
 
 
 def _is_429(exc):
-    return (getattr(exc, "status", None) or getattr(exc, "status_code", None)) == 429
+    resp = getattr(exc, "response", None)
+    return (getattr(exc, "status", None) or getattr(exc, "status_code", None)
+            or getattr(resp, "status_code", None)) == 429
 
 
 def route_call(provs, st, now, call, names=None):
@@ -145,20 +149,23 @@ def hyper_tick(snap, wake_st, now, queue, workers, room, start, provs, route_st,
     """
     wake = hyper_wake(snap, wake_st, now, report)
     started = dispatch_open(queue, workers, room, start)
-    order = order_providers(provs, route_st, now)
-    routed, route_error = None, None
-    if call:
-        try:
+    order, routed, route_error = [], None, None
+    try:
+        order = order_providers(provs, route_st, now)
+        if call:
             routed = route_call(provs, route_st, now, call, names=order)
-        except Exception as exc:
-            route_error = type(exc).__name__
-            report("ROUTE ERROR " + route_error)
+    except Exception as exc:
+        route_error = type(exc).__name__
+        report("ROUTE ERROR " + route_error)
     workflow_error = None
     try:
-        result = workflow() if callable(workflow) else workflow
-        if result is None and prs is not None and wf_ops is not None:
+        if callable(workflow):
+            result = workflow()  # an explicit host hook always wins, even when it returns None
+        elif prs is not None and wf_ops is not None:
             state = wf_state if wf_state is not None else wake_st.setdefault("workflow", {})
             result = wf.run_tick(prs, plans or [], sigs or {}, state, wf_ops, checks_for, now)
+        else:
+            result = workflow
     except Exception as exc:
         workflow_error = type(exc).__name__
         result = {"error": workflow_error}

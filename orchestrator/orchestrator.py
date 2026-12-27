@@ -18,6 +18,7 @@ FAST_PLANNER = True  # batched per-tick reads and one results scan; tests flip i
 import review_gate, review_runner  # Reviewer slot, beside this file
 import planner_speed  # Batch planner reads, short inbox backoff, tick timing (beside this file)
 import hyper_proactive  # hyper proactive round 2 (orchestrator side)
+import hyper_wire  # hyper active host loop wiring (PR #20): wake, routing order, workflow tick
 DEFAULT_MANAGER = ["hermes", "chat", "-Q", "--provider", "custom:vercel", "-m", MODEL, "--reasoning", "max", "--reasoning", "max",
                    "--query-file", "{prompt_file}"]
 MAX_SUBAGENTS = 28  # 14 jobs per worker x 2 workers (NUC 2 + NUC 3); excess briefs wait in the queue until a worker has room
@@ -1613,6 +1614,8 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
         plan["failed_results"] = [str(folders[s] / "result.md") for s in content_bad if folders[s] and (folders[s] / "result.md").exists()]
         save_plan(root, plan, old=prev, cache=cache)
 
+    # Hyper active host tick: wake report, provider order and auto workflow over the live files.
+    hyper_wire.host_tick(root, queue, results_root, log=log, now=time.time())
     return queued_total
 
 

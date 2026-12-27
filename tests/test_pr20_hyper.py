@@ -196,12 +196,13 @@ class HyperTests(unittest.TestCase):
         A(HW({"jobs": 1}, st, 1060, msgs.append), [])
         A(HW({"jobs": 2}, st, 1120, msgs.append), ["jobs"])
         A(HW({"jobs": 1}, st, 1240, msgs.append), ["jobs"])
-        A(HW({"jobs": 2}, st, 1300, msgs.append), [])
+        # A repeat transition is a real change and is reported again at once (no 24h silence).
+        A(HW({"jobs": 2}, st, 1300, msgs.append), ["jobs"])
         A(HW({"jobs": 2, "note": "x"}, st, 1301, msgs.append), ["note"])
         A(HW({"jobs": 2}, st, 1302, msgs.append), ["note"])
-        # After 24h the earlier jobs:1 signature is no longer deduped.
-        A(HW({"jobs": 1}, st, 1000 + h.WAKE_DEDUPE_S + 300, msgs.append), ["jobs"])
-        A(msgs, ["CHANGE jobs", "CHANGE jobs", "CHANGE note", "CHANGE note", "CHANGE jobs"])
+        A(HW({"jobs": 1}, st, 50000, msgs.append), ["jobs"])
+        A(msgs, ["CHANGE jobs", "CHANGE jobs", "CHANGE jobs", "CHANGE note",
+                 "GONE note", "CHANGE jobs"])
 
     def test_wake_ignores_volatile_keys(self):
         st = {}
