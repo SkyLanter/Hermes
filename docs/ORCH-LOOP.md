@@ -40,6 +40,15 @@ ticks the orchestrator itself.
 - Log: `orchestrator/orch-loop.log` (`orch loop started`, `LOOP wake tick #n rc=0`,
   `LOOP idle tick #n rc=0`, `WATCHDOG ...`).
 
+## Busy lock
+
+A tick that finds `orchestrator/orchestrator.lock` held by another run waits for it
+(retry every 0.2 s, up to `LOCK_WAIT_S` = 55 s) and then does the normal tick work, so a
+handoff that lands while a run is finishing is planned by the waiting tick. If the holder
+is still running at the deadline the tick logs it and exits 0; the lock is never taken
+over. A holder busy for longer than the wait (for example a long manager call) still picks
+up the handoff itself or leaves it for a later tick.
+
 ## Safe fallback
 
 `--watchdog` checks the heartbeat and the pid. If the heartbeat is fresh (<= 30 s) and
