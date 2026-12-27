@@ -829,8 +829,10 @@ class D:
 
     def pending_holds(self, name, key, rep):
         """True when a pending name in a worker report belongs to a still-running attempt for this
-        key, so the job is not requeued into a duplicate dispatch. Pending names never project RAM
-        and never affect can_take/pick; routing stays on the live RAM reading under the 92% gate."""
+        key, so the job is not requeued into a duplicate dispatch. The router's own latest attempt
+        for the key decides; a terminal latest attempt is dead evidence and not a hold. Pending
+        names never project RAM and never affect can_take/pick; routing stays on the live RAM
+        reading under the 92% gate."""
         key = str(key or "").strip()
         if not key:
             return False
@@ -848,13 +850,8 @@ class D:
         for a in (owner.get("attempts") or []):
             if a.get("key") == key:
                 last = a
-        # The router's own latest attempt for this key decides first: a newer running attempt
-        # (key reuse) stays held even when the worker report still carries an older terminal entry.
         if last is not None:
             return last.get("state") not in dead
-        js = ((rep or {}).get("jobs") or {}).get(key)
-        if isinstance(js, dict) and (js.get("state") in dead or js.get("exit") is not None):
-            return False
         return True
 
     def collect(self, c):
@@ -874,7 +871,9 @@ class D:
             if js is None:
                 if PAUSED.exists():
                     continue
-                if j["key"] in (rep.get("pending") or []) and self.pending_holds(name, j["key"], rep):
+                pending = rep.get("pending")
+                if (isinstance(pending, list) and j["key"] in pending
+                        and self.pending_holds(name, j["key"], rep)):
                     continue
                 if time.time() - j["started"] > 120:
                     self.requeue(c, j, "job vanished on worker")
