@@ -7,7 +7,8 @@
 #
 # What it does:
 #   1. Reads the old HermesOrchTick task's action arguments and carries over --root,
-#      --manager-cmd, --manager-timeout, --vault and --live-queue when present.
+#      --manager-cmd, --manager-timeout and --vault when present. --live-queue is never
+#      carried over or baked in: orch_loop.py reads the ALLOW-LIVE-QUEUE marker per tick.
 #   2. Installs Hermes_OrchLoop_Autostart.vbs into the user's Startup folder: starts the
 #      self-looping process hidden at every logon (watches inbox, ticks every 8 s idle).
 #   3. Registers HermesOrchLoopFallback: every 1 minute runs orch_loop.py --watchdog.
