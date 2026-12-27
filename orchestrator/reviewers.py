@@ -352,14 +352,23 @@ def run_opus_review(repo, sha, diff: str | None = None, *, model=OPUS_MODEL,
         return _result(name, model, sha, None, None, None, [],
                        error=f"model {model!r} is not an Opus model; this reviewer only runs Opus")
     if cli is not None:
-        # bare command names go through PATH lookup; explicit paths need os.path.isfile
-        resolved = _which(str(cli), which, exists)
-        cli = resolved if resolved else cli
+        # bare command names go through PATH lookup only (never a relative file in
+        # the working tree); explicit paths must exist on disk.
+        s = str(cli)
+        if os.path.sep in s or "/" in s:
+            resolved = s if exists(s) else None
+        else:
+            resolved = which(s)
+        if not resolved:
+            return _result(name, model, sha, None, None, None, [],
+                           error=f"Claude CLI not found (cli={cli!r}); Opus 5.6 reviewer cannot run")
+        cli = resolved
     else:
         cli = CLAUDE_EXE if exists(CLAUDE_EXE) else which("claude")
-    if not cli or not exists(cli):
-        return _result(name, model, sha, None, None, None, [],
-                       error=f"Claude CLI not found (cli={cli or CLAUDE_EXE!r}); Opus 5.6 reviewer cannot run")
+        if not cli:
+            return _result(name, model, sha, None, None, None, [],
+                           error=f"Claude CLI not found (cli={CLAUDE_EXE!r} and not on PATH); "
+                                 "Opus 5.6 reviewer cannot run")
     if diff is None:
         try:
             diff = build_diff(repo, sha, runner=runner)

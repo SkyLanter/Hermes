@@ -443,6 +443,55 @@ class OpusTests(unittest.TestCase):
         self.assertEqual(res["verdict"], "PASS")
         self.assertEqual(runner.calls[0]["argv"][0], "C:/found/claude.exe")
 
+    def test_bare_cli_not_on_path_never_runs_local_file(self):
+        runner = FakeRunner(stdout=pass_text().encode())
+        res = reviewers.run_opus_review("C:/repo", SHA, DIFF, runner=runner, cli="claude",
+                                        which=lambda n: None,
+                                        exists=lambda p: True)  # a local ./claude file must not win
+        self.assertEqual(res["verdict"], "ERROR")
+        self.assertFalse(res["valid"])
+        self.assertIn("Claude CLI not found", res["error"])
+        self.assertEqual(runner.calls, [])
+
+    def test_timeout_is_error(self):
+        runner = FakeRunner(exc=subprocess.TimeoutExpired(["claude"], 5))
+        res = reviewers.run_opus_review("C:/repo", SHA, DIFF, runner=runner,
+                                        cli="claude", which=lambda n: "C:/bin/claude.exe",
+                                        exists=lambda p: True)
+        self.assertEqual(res["verdict"], "ERROR")
+        self.assertFalse(res["valid"])
+        self.assertIn("timed out", res["error"])
+
+    def test_file_not_found_is_error(self):
+        runner = FakeRunner(exc=FileNotFoundError("no such file"))
+        res = reviewers.run_opus_review("C:/repo", SHA, DIFF, runner=runner,
+                                        cli="claude", which=lambda n: "C:/bin/claude.exe",
+                                        exists=lambda p: True)
+        self.assertEqual(res["verdict"], "ERROR")
+        self.assertIn("not runnable", res["error"])
+
+    def test_generic_exception_is_error(self):
+        runner = FakeRunner(exc=OSError("boom"))
+        res = reviewers.run_opus_review("C:/repo", SHA, DIFF, runner=runner,
+                                        cli="claude", which=lambda n: "C:/bin/claude.exe",
+                                        exists=lambda p: True)
+        self.assertEqual(res["verdict"], "ERROR")
+        self.assertIn("boom", res["error"])
+
+    def test_default_cli_from_path_when_exe_missing(self):
+        runner = FakeRunner(stdout=pass_text().encode())
+        res = reviewers.run_opus_review("C:/repo", SHA, DIFF, runner=runner,
+                                        which=lambda n: "C:/onpath/claude.exe",
+                                        exists=lambda p: p == "C:/onpath/claude.exe")
+        self.assertEqual(res["verdict"], "PASS")
+        self.assertEqual(runner.calls[0]["argv"][0], "C:/onpath/claude.exe")
+
+    def test_default_cli_missing_everywhere_is_error(self):
+        res = reviewers.run_opus_review("C:/repo", SHA, DIFF,
+                                        which=lambda n: None, exists=lambda p: False)
+        self.assertEqual(res["verdict"], "ERROR")
+        self.assertIn("Claude CLI not found", res["error"])
+
     def test_non_opus_model_rejected(self):
         res = reviewers.run_opus_review("C:/repo", SHA, DIFF, model="sonnet",
                                         cli="claude", exists=lambda p: True)
