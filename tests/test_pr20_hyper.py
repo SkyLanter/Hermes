@@ -15,7 +15,7 @@ SIG = ("Reviewer: r1\nModel: opus\nCommit reviewed: {sha}\nDate (PT): 2026-12-26
 
 def pr(n=12, sha=SHA, **k):
     d = {"number": n, "state": "OPEN", "isDraft": False, "headRefOid": sha,
-         "boss_ok": True, "boss_ok_sha": sha}
+         "baseRefName": "main", "files": ["orchestrator/x.py"], "boss_ok": True, "boss_ok_sha": sha}
     d.update(k)
     return d
 
@@ -25,7 +25,7 @@ def sig(sha=SHA):
 
 
 def plan(wid="W-1", **k):
-    d = {"work_id": wid, "state": "blocked", "note": "worker timed out"}
+    d = {"work_id": wid, "state": "blocked", "note": "worker timed out", "host": "nuc2"}
     d.update(k)
     return d
 
