@@ -207,15 +207,13 @@ read for these notices, no od/reports JSON payload is written, and tell_hermes.p
 | 22 tests, 0 failed | run 2 | Result first |
 | 68 tests, 0 failed | run 3 | Result first |
 
-## Loop table
-
+Loop table:
 | Loop | What ran | Real result | Fix made | Score |
 |---|---|---|---|---|
-| 1 | first run | 3 failed | fixed the wording | 7.0 |
+| 1 | first implementation; PT timezone test failed at first | 3 failed | fixed the wording | 7.0 |
 | 2 | rerun | 0 failed | none | 9.0 |
 
-## Open problems
-
+Open problems:
 None. No live file was changed. No merge was made.
 
 Self-score: 9.5/10
@@ -229,6 +227,21 @@ class ReportToObsidianResultPasses(_CheckCase):
 
     def test_report_to_obsidian_result_with_heading_verdict_passes(self):
         self.assertPasses("# Result: report to Obsidian\n\n" + REPORT_TO_VAULT_RESULT)
+
+    def test_plain_loop_table_label_skips_history_failure_word(self):
+        self.assertPasses(
+            "Verdict: PASS\n\nRan 5 tests, OK.\n\nLoop table:\n"
+            "| 1 | First implementation + new tests; PT timezone test failed (aware UTC printed 22:30) | 6.0 |\n"
+            "| 2 | Fixed PT conversion; full suite failed because test stub leaked | 7.5 |\n\n"
+            "Open problems:\nNone.\n"
+        )
+
+    def test_plain_label_outside_exempt_section_still_catches_failure(self):
+        self.assertFails(
+            "Verdict: PASS\n\nLoop table:\n| 1 | test failed at first | 6.0 |\n\n"
+            "Check failed:\nThe suite is broken.\n",
+            "reports a failed check",
+        )
 
 
 if __name__ == "__main__":

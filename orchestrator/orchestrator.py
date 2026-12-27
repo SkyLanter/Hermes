@@ -38,6 +38,11 @@ SUMMARY_FAIL_RE = re.compile(
 NON_SUMMARY_HEADING_RE = re.compile(
     r"(?i)^#+\s+(loop|loops|loop table|verification|verify|numbers ledger|number ledger|open items|open problems)\b"
 )
+# Plain section labels without markdown heading marks ("Loop table:", "Open problems:", "**Verification:**").
+PLAIN_SECTION_RE = re.compile(r"(?i)^(?:\*\*)?([A-Za-z][A-Za-z0-9 _/()-]{0,60}?)(?:\*\*)?\s*:\s*$")
+NON_SUMMARY_LABEL_RE = re.compile(
+    r"(?i)^(loop|loops|loop table|verification|verify|numbers ledger|number ledger|open items|open problems)\b"
+)
 # Failure-intent parsing: zero counts mean success, not failure ("FAILED 0", "failures=0", "0 failed").
 _ZERO_FAIL_COUNT_RE = re.compile(
     r"(?i)\b(?:fail|fails|failed|failing|failure|failures)\s*[:=\-\u2013\u2014]?\s*0\b"
@@ -691,6 +696,7 @@ def check_result_content(folder: Path, device: str = "", cache=None):
     has_pass = any(m.group(1).upper() == "PASS" for m in matches)
 
     in_non_summary = False
+    in_plain_section = False
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
@@ -699,7 +705,17 @@ def check_result_content(folder: Path, device: str = "", cache=None):
             if _heading_reports_failure(line):
                 return False, f"result.md heading reports failure: {line[:140]}"
             in_non_summary = bool(NON_SUMMARY_HEADING_RE.search(line))
+            in_plain_section = False
             continue
+        label = PLAIN_SECTION_RE.match(line)
+        if label:
+            if NON_SUMMARY_LABEL_RE.search(label.group(1)):
+                in_non_summary = True
+                in_plain_section = True
+                continue
+            if in_plain_section:
+                in_non_summary = False
+                in_plain_section = False
         if not in_non_summary:
             if _line_reports_failure(line):
                 return False, f"result.md reports a failed check: {line[:140]}"
