@@ -70,6 +70,13 @@ def pid_alive(pid) -> bool:
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
         k32 = ctypes.windll.kernel32
+        # Explicit types: a 64-bit HANDLE must not be truncated to a default c_int.
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.GetExitCodeProcess.restype = ctypes.c_int
+        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        k32.CloseHandle.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
         h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not h:
             return False
@@ -104,6 +111,14 @@ def inbox_signature(inbox: Path):
         return ()
     out.sort()
     return tuple(out)
+
+
+def inbox_changes(prev, cur):
+    """True when cur has an entry that is new or modified compared with prev (name, mtime, size).
+    A pure removal does not count: after a tick consumes a handoff, its file is moved out of the
+    inbox and that must not trigger a second, empty wake tick."""
+    old = set(prev or ())
+    return any(e not in old for e in (cur or ()))
 
 
 def loop_status(hb_path: Path, now=None, max_age_s: float = HEARTBEAT_MAX_AGE_S):
@@ -233,10 +248,9 @@ def run_loop(root: Path, args, log, stop=None):
         while not (stop() if callable(stop) else False):
             now = time.time()
             cur = inbox_signature(inbox)
-            if cur != sig:
+            if inbox_changes(sig, cur):
                 sig = cur
-                if pending_since is None:
-                    pending_since = now
+                pending_since = now  # every further change restarts the debounce window
             wake = pending_since is not None and (now - pending_since) >= args.debounce
             due = (now - last_tick) >= args.idle_interval
             if wake or due:

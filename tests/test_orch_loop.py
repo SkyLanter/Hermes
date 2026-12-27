@@ -220,6 +220,83 @@ class LiveQueueFlipTests(LoopCase):
                          "tick 1 has no marker, tick 2 sees the new ALLOW-LIVE-QUEUE: %r" % seen)
 
 
+class DebounceAndNoExtraWakeTests(LoopCase):
+    def test_consumed_handoff_does_not_cause_a_second_empty_wake(self):
+        """A handoff moved out of inbox by its tick must not trigger another wake tick."""
+        calls = []
+        inbox = self.od / "inbox"
+        real = orch_loop.run_tick
+
+        def fake(cmd, log, timeout, hb=None):
+            calls.append(time.monotonic())
+            for f in inbox.glob("*.json"):
+                f.unlink()  # the tick consumed and removed the handoff
+            return 0
+
+        args = orch_loop.parse_args(["--root", str(self.root), "--idle-interval", "8",
+                                     "--debounce", "0.05", "--watch-poll", "0.05", "--tick-timeout", "5"])
+        orch_loop.run_tick = fake
+        try:
+            import threading
+            stop_flag = {"stop": False}
+            t = threading.Thread(target=orch_loop.run_loop,
+                                 args=(self.root, args, lambda m: None),
+                                 kwargs={"stop": lambda: stop_flag["stop"]}, daemon=True)
+            t.start()
+            time.sleep(0.4)  # startup tick consumed nothing
+            (inbox / "W-one.json").write_text(json.dumps(handoff(wid="W-one")), encoding="utf-8")
+            deadline = time.time() + 3
+            while len(calls) < 2 and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(len(calls), 2, "wake tick after the single handoff")
+            time.sleep(1.5)
+            self.assertEqual(len(calls), 2, "no extra empty wake tick after the handoff was consumed")
+            stop_flag["stop"] = True
+            t.join(timeout=3)
+        finally:
+            orch_loop.run_tick = real
+
+    def test_debounce_restarts_on_every_change(self):
+        """Two quick rewrites of the same inbox file: the tick waits past the LAST change."""
+        changes = []
+        calls = []
+        inbox = self.od / "inbox"
+        real = orch_loop.run_tick
+
+        def fake(cmd, log, timeout, hb=None):
+            calls.append(time.monotonic())
+            return 0
+
+        args = orch_loop.parse_args(["--root", str(self.root), "--idle-interval", "8",
+                                     "--debounce", "0.5", "--watch-poll", "0.05", "--tick-timeout", "5"])
+        orch_loop.run_tick = fake
+        stop_flag = {"stop": False}
+        try:
+            import threading
+            t = threading.Thread(target=orch_loop.run_loop, args=(self.root, args, lambda m: None),
+                                 kwargs={"stop": lambda: stop_flag["stop"]}, daemon=True)
+            t.start()
+            time.sleep(0.4)  # let the startup tick finish
+            base = len(calls)
+            f = inbox / "W-two.json"
+            f.write_text(json.dumps(handoff(wid="W-two")), encoding="utf-8")
+            changes.append(time.monotonic())
+            time.sleep(0.25)  # less than the 0.5 s debounce
+            f.write_text(json.dumps(handoff(wid="W-two", goal="rewritten")), encoding="utf-8")
+            changes.append(time.monotonic())
+            deadline = time.time() + 3
+            while len(calls) <= base and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertGreater(len(calls), base, "a wake tick eventually runs")
+            self.assertGreaterEqual(calls[base] - changes[-1], 0.4,
+                                    "tick ran %.2fs after the last change; the 0.5 s debounce restarted"
+                                    % (calls[base] - changes[-1]))
+            stop_flag["stop"] = True
+            t.join(timeout=3)
+        finally:
+            orch_loop.run_tick = real
+
+
 class EndToEndTests(LoopCase):
     def test_new_handoff_planned_within_15s(self):
         self.start_loop("--idle-interval", "10")

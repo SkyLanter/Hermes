@@ -16,11 +16,13 @@ ticks the orchestrator itself.
 ## Loop behavior
 
 - Inbox watch: reads `orchestrator/inbox` names, mtime and size every 0.4 s. A new or
-  changed `*.json` starts a tick after a 0.25 s debounce (so a half-written atomic file is
-  never read). The inbox signature taken just before a tick is the baseline for the next
-  compare, so a handoff that lands while a tick is running wakes the next tick right after
-  it instead of waiting for the idle interval. Measured in the test: a handoff was planned
-  about a second (0.62 s in the last run) after landing.
+  changed `*.json` starts a tick after a 0.25 s debounce; every further change restarts the
+  debounce window, so a file written twice in quick succession is only read after the last
+  write. The inbox signature taken just before a tick is the baseline for the next compare:
+  a handoff that lands while a tick is running (new or changed entry) wakes the next tick
+  right after it instead of waiting for the idle interval, while the handoff the tick just
+  moved out of the inbox is a removal and does not cause a second empty wake tick. Measured
+  in the test: a handoff was planned 0.56 s after landing.
 - Idle tick: even with an empty inbox it runs a tick every `--idle-interval` seconds
   (default 8, clamped to 5..10), so queued work, finished pieces and reports advance
   without waiting for a minute. It also runs one tick immediately at startup.
@@ -90,13 +92,14 @@ file watch is a stdlib directory scan, so there are no new third-party dependenc
 python -m unittest tests.test_orch_loop -v
 ```
 
-`Ran 13 tests in 32.984s` / `OK` (last run on NUC 2). 7 tests are in-process (inbox
+`Ran 15 tests in 37.651s` / `OK` (last run on NUC 2). 9 tests are in-process (inbox
 signature, pid check, live-queue pass-through, idle interval clamp, manager-timeout
 forwarding, wake after a handoff during a tick, ALLOW-LIVE-QUEUE marker flipped between
-ticks). 6 spawn real subprocesses: new handoff planned in under 15 s (0.56 s last run),
-idle tick fires with no handoff, second loop exits on the lock, watchdog no-op with a
-fresh heartbeat, watchdog runs a tick and plans a waiting handoff when the loop is dead,
-and watchdog respawns a dead loop.
+ticks, no extra wake after a consumed handoff, debounce restart on repeated changes).
+6 spawn real subprocesses: new handoff planned in under 15 s (0.61 s last run), idle tick
+fires with no handoff, second loop exits on the lock, watchdog no-op with a fresh
+heartbeat, watchdog runs a tick and plans a waiting handoff when the loop is dead, and
+watchdog respawns a dead loop.
 
 ## Numbers ledger
 
@@ -109,5 +112,5 @@ and watchdog respawns a dead loop.
 | heartbeat stale limit (watchdog) | 30 s | `HEARTBEAT_MAX_AGE_S` |
 | tick timeout | 900 s | `TICK_TIMEOUT_S` / `--tick-timeout` |
 | watchdog task period | 1 minute | `install-orch-loop.ps1` |
-| measured handoff wake latency | 0.56 s last run (varies) | `tests/test_orch_loop.py` proof line |
+| measured handoff wake latency | 0.61 s last run (varies) | `tests/test_orch_loop.py` proof line |
 | handoff latency gate | < 15 s | `test_new_handoff_planned_within_15s` |
