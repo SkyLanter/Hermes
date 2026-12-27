@@ -474,12 +474,23 @@ class LiveAdapterTests(unittest.TestCase):
         self.assertIn("head moved", out.reason)
         run.assert_not_called()
 
+    def test_merge_blocked_when_base_is_master(self):
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
+        adapters.resolve_head = lambda pr: SHA1
+        with mock.patch.object(review_loop, "_gh", return_value="master\n"):
+            with mock.patch.object(review_loop, "_run") as run:
+                out = adapters.merge(12, SHA1)
+        self.assertFalse(out.merged)
+        self.assertIn("master", out.reason)
+        run.assert_not_called()
+
     def test_merge_failure_returns_reason(self):
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
         adapters.resolve_head = lambda pr: SHA1
-        with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
-                returncode=1, stdout="", stderr="checks are red")):
-            out = adapters.merge(12, SHA1)
+        with mock.patch.object(review_loop, "_gh", return_value="main\n"):
+            with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                    returncode=1, stdout="", stderr="checks are red")):
+                out = adapters.merge(12, SHA1)
         self.assertFalse(out.merged)
         self.assertIn("checks are red", out.reason)
 
@@ -598,6 +609,22 @@ class LiveAdapterTests(unittest.TestCase):
             self.assertEqual(git(repo, "rev-parse", "HEAD"), out.sha)
             self.assertEqual(git(remote, "rev-parse", "fixbranch"), out.sha)
             (repo / "SOUL.md").unlink()
+
+            committer = root / "committer.py"
+            committer.write_text(
+                "import subprocess\n"
+                "open('SOUL.md', 'w').write('changed')\n"
+                "subprocess.run(['git', 'add', 'SOUL.md'], check=True)\n"
+                "subprocess.run(['git', 'commit', '-m', 'bad'], check=True)\n",
+                encoding="utf-8")
+            commit_template = '"%s" "%s"' % (
+                sys.executable.replace("\\", "/"), str(committer).replace("\\", "/"))
+            adapters7 = review_loop.LiveAdapters(str(repo), fix_cmd=commit_template)
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters7.apply_fix("deepseek-1214", 7, out.sha, ("bug seven",), 7)
+            self.assertIn("protected path", str(ctx.exception))
+            self.assertEqual(git(remote, "rev-parse", "fixbranch"), out.sha)
 
 
 if __name__ == "__main__":

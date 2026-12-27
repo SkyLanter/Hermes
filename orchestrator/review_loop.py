@@ -348,6 +348,11 @@ def _fill(template: str, values: Mapping[str, Any]) -> list:
     return [token.format(**values) for token in shlex.split(template)]
 
 
+def _is_protected(path: str) -> bool:
+    base = str(path).replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return base in PROTECTED_BASENAMES
+
+
 def protected_paths(status_lines: Iterable[str]) -> list:
     """Return porcelain paths that the runner must never commit (SOUL.md, .env)."""
     hits = []
@@ -356,8 +361,7 @@ def protected_paths(status_lines: Iterable[str]) -> list:
         if " -> " in path:
             path = path.split(" -> ")[-1].strip()
         path = path.strip('"')
-        base = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
-        if base in PROTECTED_BASENAMES:
+        if _is_protected(path):
             hits.append(path)
     return hits
 
@@ -481,6 +485,14 @@ class LiveAdapters:
         if status.returncode != 0:
             raise LoopError("git status failed: %s" % status.stderr.strip()[:200])
         touched = protected_paths(status.stdout.splitlines())
+        after = _run(["git", "rev-parse", "HEAD"], self.repo_dir, timeout=60)
+        after_sha = after.stdout.strip() if after.returncode == 0 else ""
+        if after_sha and after_sha != sha:
+            committed = _run(["git", "diff", "--name-only", "%s..%s" % (sha, after_sha)],
+                             self.repo_dir, timeout=60)
+            if committed.returncode != 0:
+                raise LoopError("git diff failed: %s" % committed.stderr.strip()[:200])
+            touched += [p for p in committed.stdout.splitlines() if _is_protected(p)]
         if touched:
             raise LoopError("fixer touched protected path(s): %s" % ", ".join(touched))
         if status.stdout.strip():
@@ -517,6 +529,13 @@ class LiveAdapters:
             return MergeOutcome(False, None,
                                 "merge blocked: PR #%d head moved to %s since reviewers passed on %s"
                                 % (pr, (live or "unknown")[:12], sha[:12]))
+        base = _gh(self.repo_dir, self.gh_repo,
+                   ["pr", "view", str(pr), "--json", "baseRefName",
+                    "-q", ".baseRefName"]).strip().lower()
+        if base == "master":
+            return MergeOutcome(False, None,
+                                "merge blocked: PR #%d targets master; this runner never merges to master"
+                                % pr)
         argv = _fill(self.merge_cmd, {"pr": pr, "sha": sha})
         if self.gh_repo and self.merge_cmd == DEFAULT_MERGE_CMD:
             argv += ["--repo", self.gh_repo]
