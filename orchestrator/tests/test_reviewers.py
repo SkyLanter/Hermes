@@ -40,8 +40,8 @@ class FakeRunner:
         self.exc = exc
         self.on_call = on_call
 
-    def __call__(self, argv, input=None, capture_output=True, timeout=None):
-        self.calls.append({"argv": list(argv), "input": input, "timeout": timeout})
+    def __call__(self, argv, input=None, capture_output=True, timeout=None, cwd=None):
+        self.calls.append({"argv": list(argv), "input": input, "timeout": timeout, "cwd": cwd})
         if self.on_call:
             self.on_call(argv, input)
         if self.exc:
@@ -174,11 +174,10 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(p["verdict"], "INVALID")
         self.assertEqual(p["reason"], "pass-with-findings")
 
-    def test_pass_with_empty_findings_line_accepted_as_none(self):
+    def test_pass_with_empty_findings_line_invalid(self):
         p = reviewers.parse_verdict(f"REVIEWED-SHA: {SHA}\nVERDICT: PASS\nFINDINGS:\n", SHA)
-        self.assertEqual(p["verdict"], "PASS")
-        self.assertTrue(p["valid"])
-        self.assertEqual(p["findings"], "none")
+        self.assertEqual(p["verdict"], "INVALID")
+        self.assertEqual(p["reason"], "missing-findings")
 
     def test_fail_with_findings_none_invalid(self):
         p = reviewers.parse_verdict(f"REVIEWED-SHA: {SHA}\nVERDICT: FAIL\nFINDINGS: none\n", SHA)
@@ -217,6 +216,7 @@ class ParseTests(unittest.TestCase):
                                     "FINDINGS: 1. bug\nVERDICT: PASS\n", SHA)
         self.assertEqual(p["verdict"], "INVALID")
         self.assertFalse(p["valid"])
+        self.assertEqual(p["reason"], "conflicting-verdicts")
 
 
 class DiffTests(unittest.TestCase):
@@ -244,6 +244,26 @@ class DiffTests(unittest.TestCase):
         big = b"x" * (reviewers.DIFF_CAP + 1)
         with self.assertRaises(reviewers.ReviewError):
             reviewers.build_diff("C:/repo", SHA, runner=FakeRunner(stdout=big))
+
+    def test_build_diff_git_missing(self):
+        with self.assertRaises(reviewers.ReviewError):
+            reviewers.build_diff("C:/repo", SHA,
+                                 runner=FakeRunner(exc=FileNotFoundError("git missing")))
+
+    def test_build_diff_timeout(self):
+        with self.assertRaises(reviewers.ReviewError):
+            reviewers.build_diff("C:/repo", SHA,
+                                 runner=FakeRunner(exc=subprocess.TimeoutExpired(["git"], 120)))
+
+    def test_resolve_cli_explicit_missing_path(self):
+        self.assertIsNone(reviewers._resolve_cli("C:/nope/claude.exe", which=lambda n: None,
+                                                 exists=lambda p: False))
+
+    def test_resolve_cli_rejects_which_result_in_cwd(self):
+        import os
+        planted = os.path.join(os.getcwd(), "claude.exe")
+        self.assertIsNone(reviewers._resolve_cli("claude", which=lambda n: planted,
+                                                 exists=lambda p: True))
 
     def test_guard_diff_rejects_empty_and_oversized(self):
         with self.assertRaises(reviewers.ReviewError):
@@ -340,6 +360,46 @@ class DeepSeekTests(unittest.TestCase):
         self.assertEqual(res["verdict"], "ERROR")
         self.assertIn("git diff origin/main...", res["error"])
 
+    def test_file_not_found_is_error(self):
+        runner = FakeRunner(exc=FileNotFoundError("no hermes"))
+        res = reviewers.run_deepseek_review("C:/repo", SHA, DIFF, runner=runner, **DS_KW)
+        self.assertEqual(res["verdict"], "ERROR")
+        self.assertIn("not runnable", res["error"])
+
+    def test_generic_exception_is_error(self):
+        runner = FakeRunner(exc=OSError("boom"))
+        res = reviewers.run_deepseek_review("C:/repo", SHA, DIFF, runner=runner, **DS_KW)
+        self.assertEqual(res["verdict"], "ERROR")
+        self.assertIn("boom", res["error"])
+
+    def test_prompt_file_and_temp_dir_cleaned_up(self):
+        import os
+        for exc in (None, subprocess.TimeoutExpired(["hermes"], 5)):
+            with self.subTest(exc=type(exc).__name__):
+                seen = {}
+
+                def on_call(argv, data):
+                    p = Path(argv[argv.index("--query-file") + 1])
+                    seen["file"] = p
+                    seen["dir"] = p.parent
+                    seen["exists_during"] = p.is_file()
+                    seen["cwd"] = runner.calls[0]["cwd"] if runner.calls else None
+
+                runner = FakeRunner(stdout=pass_text().encode(), exc=exc, on_call=on_call)
+                reviewers.run_deepseek_review("C:/repo", SHA, DIFF, runner=runner, **DS_KW)
+                self.assertTrue(seen["exists_during"])
+                self.assertFalse(seen["file"].exists())
+                self.assertFalse(seen["dir"].exists())
+
+    def test_deepseek_runs_in_empty_temp_cwd(self):
+        import os
+        runner = FakeRunner(stdout=pass_text().encode())
+        reviewers.run_deepseek_review("C:/repo", SHA, DIFF, runner=runner, **DS_KW)
+        cwd = runner.calls[0]["cwd"]
+        self.assertTrue(cwd)
+        self.assertNotEqual(Path(cwd).resolve(), Path(os.getcwd()).resolve())
+        self.assertFalse(Path(cwd).exists())  # cleaned up after the call
+
     def test_supplied_empty_diff_is_error(self):
         runner = FakeRunner(stdout=pass_text().encode())
         res = reviewers.run_deepseek_review("C:/repo", SHA, "", runner=runner, **DS_KW)
@@ -375,6 +435,7 @@ class OpusTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--tools") + 1], "")
         self.assertIn("--strict-mcp-config", argv)
         self.assertIn("--no-session-persistence", argv)
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "user")
         self.assertIn(SHA, seen["stdin"])
         self.assertIn("git diff origin/main...", seen["stdin"])
         self.assertIn("+print('hi')", seen["stdin"])
@@ -442,6 +503,17 @@ class OpusTests(unittest.TestCase):
                                         exists=lambda p: p == "C:/found/claude.exe")
         self.assertEqual(res["verdict"], "PASS")
         self.assertEqual(runner.calls[0]["argv"][0], "C:/found/claude.exe")
+
+    def test_opus_runs_in_empty_temp_cwd(self):
+        import os
+        runner = FakeRunner(stdout=pass_text().encode())
+        reviewers.run_opus_review("C:/repo", SHA, DIFF, runner=runner,
+                                  cli="claude", which=lambda n: "C:/bin/claude.exe",
+                                  exists=lambda p: True)
+        cwd = runner.calls[0]["cwd"]
+        self.assertTrue(cwd)
+        self.assertNotEqual(Path(cwd).resolve(), Path(os.getcwd()).resolve())
+        self.assertFalse(Path(cwd).exists())
 
     def test_bare_cli_not_on_path_never_runs_local_file(self):
         runner = FakeRunner(stdout=pass_text().encode())
@@ -583,6 +655,13 @@ class MainCliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(seen["model"], "claude-opus-5-6")
         self.assertEqual(json.loads(out)["verdict"], "FAIL")
+
+    def test_bad_sha_and_missing_diff_file_exit_2(self):
+        code, _ = self._run_main(["--repo", "C:/repo", "--sha", "abc", "--reviewer", "deepseek"])
+        self.assertEqual(code, 2)
+        code, _ = self._run_main(["--repo", "C:/repo", "--sha", SHA, "--reviewer", "deepseek",
+                                  "--diff-file", "C:/definitely/missing.patch"])
+        self.assertEqual(code, 2)
 
     def test_model_rejected_for_deepseek(self):
         code, _ = self._run_main(["--repo", "C:/repo", "--sha", SHA, "--reviewer", "deepseek",

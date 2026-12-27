@@ -5,10 +5,12 @@ Two independent reviewers, each run read-only on the exact PR head SHA and the
 exact diff `git diff origin/main...<sha>`:
 
   * run_deepseek_review: DeepSeek V4.1 Flash 1214 through `hermes chat`
-    (provider custom:openkodo), no toolsets, prompt from a --query-file.
+    (provider custom:openkodo), only the harmless todo toolset (`-t todo`,
+    `--ignore-rules`), prompt from a --query-file, run in an empty temp cwd.
   * run_opus_review: Opus 5.6 through the Claude Code CLI in read-only plan mode
     (`claude -p --permission-mode plan --tools "" --strict-mcp-config
-    --no-session-persistence`), prompt on stdin.
+    --setting-sources user --no-session-persistence`), prompt on stdin, run in an
+    empty temp cwd so no project files or settings from the repo are loaded.
 
 Both return one dict:
   {"reviewer", "model", "sha" (asked), "reviewed_sha", "verdict", "valid",
@@ -26,8 +28,8 @@ or
 
 parse_verdict is strict: markers in order REVIEWED-SHA, VERDICT (one exact PASS or
 FAIL value), FINDINGS, each exactly once, SHA equal to the exact expected head SHA,
-no conflicting values, and a non-empty FINDINGS line (PASS says "none"; FAIL lists
-problems). Anything else is INVALID and never counts as a PASS.
+no conflicting values, and a non-empty FINDINGS line (PASS must say exactly "none",
+FAIL lists problems). Anything else is INVALID and never counts as a PASS.
 A diff, built or supplied, must be non-empty and at most DIFF_CAP chars; anything
 else is ERROR, never a verdict on part of a diff.
 
@@ -102,13 +104,29 @@ def _check_sha(sha: str) -> str:
     return s.lower()
 
 
-def _which(cli, which=shutil.which, exists=os.path.isfile):
-    """Resolve a CLI path: an explicit existing path wins, else look on PATH."""
-    if cli:
-        if os.path.sep in cli or "/" in cli:
-            return cli if exists(cli) else None
-        return which(cli)
-    return None
+def _resolve_cli(cli, which=shutil.which, exists=os.path.isfile):
+    """Resolve a CLI path: an explicit existing path wins, else look on PATH.
+
+    A bare name found by which() in the current working directory is rejected,
+    because shutil.which on Windows searches the cwd before PATH and a planted
+    file in the checkout must never run as the reviewer.
+    """
+    s = str(cli or "").strip()
+    if not s:
+        return None
+    if os.path.sep in s or "/" in s:
+        return s if exists(s) else None
+    cand = which(s)
+    if not cand:
+        return None
+    try:
+        cwd = Path(os.getcwd()).resolve()
+        p = Path(cand).resolve()
+        if p == cwd or p.parent == cwd:
+            return None
+    except OSError:
+        return None
+    return cand
 
 
 def _guard_diff(diff: str) -> str:
@@ -227,23 +245,23 @@ def parse_verdict(text: str, expected_sha: str | None = None) -> dict:
         return invalid("out-of-order", reviewed_sha=reviewed)
     m = FINDINGS_RE.match(lines[at])
     parts = [m.group(1).strip()] if m.group(1).strip() else []
+    # Any marker line after FINDINGS was already counted above (duplicate, malformed
+    # or out of order), so only ordinary findings text can follow it here.
     for line in lines[at + 1:]:
         s = line.strip()
-        if not s:
-            continue
-        if VERDICT_RE.match(s) or SHA_ANY_RE.match(s) or FINDINGS_RE.match(s):
-            # any marker after FINDINGS breaks order: the reply is malformed, never a PASS
-            return invalid("out-of-order", reviewed_sha=reviewed)
-        parts.append(s)
+        if s:
+            parts.append(s)
     text_findings = "\n".join(parts).strip()
-    is_none = text_findings.lower() in ("", "none")
+    is_none = text_findings.lower() == "none"
     if verdict == "FAIL":
-        if is_none:
+        if not text_findings or is_none:
             return invalid("missing-findings", reviewed_sha=reviewed)
         return {"verdict": "FAIL", "valid": True, "reviewed_sha": reviewed,
                 "findings": text_findings, "reason": None}
-    # PASS must carry exactly "none" (or an empty FINDINGS line): a PASS that lists
-    # problems is contradictory and is not a valid verdict.
+    # PASS must say exactly "none": an empty FINDINGS line can be a cut off reply,
+    # and a PASS that lists problems is contradictory. Neither is a valid verdict.
+    if not text_findings:
+        return invalid("missing-findings", reviewed_sha=reviewed)
     if not is_none:
         return invalid("pass-with-findings", reviewed_sha=reviewed)
     return {"verdict": "PASS", "valid": True, "reviewed_sha": reviewed,
@@ -277,8 +295,8 @@ def _decode(b) -> str:
     return str(b or "")
 
 
-def _run(argv, *, runner, timeout, stdin_bytes=None):
-    return runner(argv, input=stdin_bytes, capture_output=True, timeout=timeout)
+def _run(argv, *, runner, timeout, stdin_bytes=None, cwd=None):
+    return runner(argv, input=stdin_bytes, capture_output=True, timeout=timeout, cwd=cwd)
 
 
 def run_deepseek_review(repo, sha, diff: str | None = None, *, timeout=DEFAULT_TIMEOUT_S,
@@ -286,7 +304,7 @@ def run_deepseek_review(repo, sha, diff: str | None = None, *, timeout=DEFAULT_T
                         exists=os.path.isfile) -> dict:
     """Run DeepSeek V4.1 Flash 1214 as a read-only reviewer on origin/main...<sha>."""
     sha = _check_sha(sha)
-    exe = _which(cli or "hermes", which, exists)
+    exe = _resolve_cli(cli or "hermes", which, exists)
     if not exe:
         return _result(DEEPSEEK_NAME, DEEPSEEK_MODEL, sha, None, None, None, [], 
                        error=f"hermes CLI not found (cli={cli or 'hermes'!r}); DeepSeek 1214 reviewer cannot run")
@@ -311,7 +329,8 @@ def run_deepseek_review(repo, sha, diff: str | None = None, *, timeout=DEFAULT_T
     argv = [exe, "chat", "-Q", "--provider", DEEPSEEK_PROVIDER, "-m", DEEPSEEK_MODEL,
             "-t", "todo", "--ignore-rules", "--query-file", str(pfile)]
     try:
-        r = _run(argv, runner=runner, timeout=timeout)
+        # run in the empty temp dir: the reviewer never sees a checkout as cwd
+        r = _run(argv, runner=runner, timeout=timeout, cwd=tmpdir)
     except FileNotFoundError as exc:
         return _result(DEEPSEEK_NAME, DEEPSEEK_MODEL, sha, None, None, None, argv,
                        error=f"hermes CLI not runnable: {exc}")
@@ -352,19 +371,13 @@ def run_opus_review(repo, sha, diff: str | None = None, *, model=OPUS_MODEL,
         return _result(name, model, sha, None, None, None, [],
                        error=f"model {model!r} is not an Opus model; this reviewer only runs Opus")
     if cli is not None:
-        # bare command names go through PATH lookup only (never a relative file in
-        # the working tree); explicit paths must exist on disk.
-        s = str(cli)
-        if os.path.sep in s or "/" in s:
-            resolved = s if exists(s) else None
-        else:
-            resolved = which(s)
+        resolved = _resolve_cli(cli, which, exists)
         if not resolved:
             return _result(name, model, sha, None, None, None, [],
                            error=f"Claude CLI not found (cli={cli!r}); Opus 5.6 reviewer cannot run")
         cli = resolved
     else:
-        cli = CLAUDE_EXE if exists(CLAUDE_EXE) else which("claude")
+        cli = CLAUDE_EXE if exists(CLAUDE_EXE) else _resolve_cli("claude", which, exists)
         if not cli:
             return _result(name, model, sha, None, None, None, [],
                            error=f"Claude CLI not found (cli={CLAUDE_EXE!r} and not on PATH); "
@@ -380,12 +393,14 @@ def run_opus_review(repo, sha, diff: str | None = None, *, model=OPUS_MODEL,
         except ReviewError as exc:
             return _result(name, model, sha, None, None, None, [], error=str(exc))
     prompt = build_prompt(name, sha, diff)
-    # Plan mode plus an empty tool list: the reviewer can read the prompt only and
-    # cannot edit, write or run commands.
+    # Plan mode plus an empty tool list: no edit, write or run tools. Only user
+    # settings load (--setting-sources user) so project/local hooks and CLAUDE.md
+    # in a checkout cannot steer the review, and the call runs in an empty temp cwd.
     argv = [cli, "-p", "--model", str(model), "--permission-mode", "plan", "--tools", "",
-            "--strict-mcp-config", "--no-session-persistence"]
+            "--strict-mcp-config", "--setting-sources", "user", "--no-session-persistence"]
+    tmpdir = tempfile.mkdtemp(prefix="rvw-opus-")
     try:
-        r = _run(argv, runner=runner, timeout=timeout, stdin_bytes=prompt.encode("utf-8"))
+        r = _run(argv, runner=runner, timeout=timeout, stdin_bytes=prompt.encode("utf-8"), cwd=tmpdir)
     except FileNotFoundError as exc:
         return _result(name, model, sha, None, None, None, argv,
                        error=f"Claude CLI not runnable: {exc}")
@@ -395,6 +410,11 @@ def run_opus_review(repo, sha, diff: str | None = None, *, model=OPUS_MODEL,
     except Exception as exc:  # noqa: BLE001 - recorded, never invented
         return _result(name, model, sha, None, None, None, argv,
                        error=f"claude CLI failed: {type(exc).__name__}: {exc}")
+    finally:
+        try:
+            Path(tmpdir).rmdir()
+        except OSError:
+            pass
     out, err = _decode(r.stdout), _decode(r.stderr)
     if r.returncode != 0:
         msg = (err or out).strip()[:500]
@@ -412,7 +432,12 @@ def main(argv=None) -> int:
     ap.add_argument("--diff-file", default=None)
     ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_S)
     args = ap.parse_args(argv)
-    diff = Path(args.diff_file).read_text(encoding="utf-8") if args.diff_file else None
+    if not SHA_RE.match(str(args.sha or "").strip()):
+        ap.error(f"--sha must be a 40 character head sha, got {args.sha!r}")
+    try:
+        diff = Path(args.diff_file).read_text(encoding="utf-8") if args.diff_file else None
+    except OSError as exc:
+        ap.error(f"--diff-file cannot be read: {exc}")
     if args.reviewer == "deepseek":
         if args.model:
             ap.error("--model only applies to the opus reviewer")
