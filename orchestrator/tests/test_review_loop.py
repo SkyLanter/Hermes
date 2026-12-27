@@ -54,6 +54,17 @@ def gh_for_review(diff_text="diff\n"):
     return fake_gh
 
 
+def gh_merge_fake(base="main", state="OPEN", payload=""):
+    """Fake gh for merge(): state and base queries answered, everything else returns payload."""
+    def fake_gh(repo_dir, gh_repo, args, timeout=90):
+        if "state" in args:
+            return state + "\n"
+        if "baseRefName" in args:
+            return base + "\n"
+        return payload
+    return fake_gh
+
+
 class Harness:
     """Scripted adapters that record every call in order."""
 
@@ -567,6 +578,8 @@ class LiveAdapterTests(unittest.TestCase):
             calls.append(list(args))
             if "nameWithOwner" in args:
                 return "SkyLanter/Hermes\n"
+            if "state" in args:
+                return "OPEN\n"
             if "baseRefName" in args:
                 return "main\n"
             return "diff --git a/x b/x\n"
@@ -702,10 +715,12 @@ class LiveAdapterTests(unittest.TestCase):
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1,
                                             merge_cmd="gh pr merge {pr} --match-head-commit={sha}")
         adapters.resolve_head = lambda pr: SHA1
-        payload = json.dumps({"mergedAt": "2026-12-26T10:00:00Z",
+        payload = json.dumps({"state": "MERGED", "mergedAt": "2026-12-26T10:00:00Z",
                               "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA1})
 
         def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            if "state" in args:
+                return "OPEN\n"
             return "main\n" if "baseRefName" in args else payload
 
         with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
@@ -724,12 +739,14 @@ class LiveAdapterTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_merge_reads_merged_commit_sha(self):
-        payload = json.dumps({"mergedAt": "2026-12-26T10:00:00Z",
+        payload = json.dumps({"state": "MERGED", "mergedAt": "2026-12-26T10:00:00Z",
                               "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA1})
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
         adapters.resolve_head = lambda pr: SHA1
 
         def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            if "state" in args:
+                return "OPEN\n"
             if "baseRefName" in args:
                 return "main\n"
             return payload
@@ -742,12 +759,14 @@ class LiveAdapterTests(unittest.TestCase):
         self.assertEqual(out.sha, SHA_MERGED)
 
     def test_merge_blocked_when_merged_head_differs(self):
-        payload = json.dumps({"mergedAt": "2026-12-26T10:00:00Z",
+        payload = json.dumps({"state": "MERGED", "mergedAt": "2026-12-26T10:00:00Z",
                               "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA2})
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
         adapters.resolve_head = lambda pr: SHA1
 
         def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            if "state" in args:
+                return "OPEN\n"
             if "baseRefName" in args:
                 return "main\n"
             return payload
@@ -771,7 +790,7 @@ class LiveAdapterTests(unittest.TestCase):
     def test_merge_blocked_when_base_is_master(self):
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
         adapters.resolve_head = lambda pr: SHA1
-        with mock.patch.object(review_loop, "_gh", return_value="master\n"):
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_merge_fake(base="master")):
             with mock.patch.object(review_loop, "_run") as run:
                 out = adapters.merge(12, SHA1)
         self.assertFalse(out.merged)
@@ -788,7 +807,7 @@ class LiveAdapterTests(unittest.TestCase):
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1,
                                             merge_cmd="my_merge_tool {pr}")
         adapters.resolve_head = lambda pr: SHA1
-        with mock.patch.object(review_loop, "_gh", return_value="main\n"):
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_merge_fake()):
             with mock.patch.object(review_loop, "_run") as run:
                 out = adapters.merge(12, SHA1)
         self.assertFalse(out.merged)
@@ -805,10 +824,12 @@ class LiveAdapterTests(unittest.TestCase):
             captured["argv"] = argv
             return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-        payload = json.dumps({"mergedAt": "2026-12-26T10:00:00Z",
+        payload = json.dumps({"state": "MERGED", "mergedAt": "2026-12-26T10:00:00Z",
                               "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA1})
 
         def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            if "state" in args:
+                return "OPEN\n"
             return "main\n" if "baseRefName" in args else payload
 
         with mock.patch.object(review_loop, "_run", side_effect=fake_run):
@@ -822,7 +843,7 @@ class LiveAdapterTests(unittest.TestCase):
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1,
                                             merge_cmd="gh pr merge {pr} --match-head-commit main")
         adapters.resolve_head = lambda pr: SHA1
-        with mock.patch.object(review_loop, "_gh", return_value="main\n"):
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_merge_fake()):
             with mock.patch.object(review_loop, "_run") as run:
                 out = adapters.merge(12, SHA1)
         self.assertFalse(out.merged)
@@ -864,10 +885,12 @@ class LiveAdapterTests(unittest.TestCase):
             captured["argv"] = argv
             return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-        payload = json.dumps({"mergedAt": "2026-12-26T10:00:00Z",
+        payload = json.dumps({"state": "MERGED", "mergedAt": "2026-12-26T10:00:00Z",
                               "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA1})
 
         def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            if "state" in args:
+                return "OPEN\n"
             if "baseRefName" in args:
                 return "main\n"
             return payload
@@ -880,10 +903,32 @@ class LiveAdapterTests(unittest.TestCase):
         idx = argv.index("--match-head-commit")
         self.assertEqual(argv[idx + 1], SHA1)
 
+    def test_gh_merge_cmd_duplicate_pin_is_refused(self):
+        adapters = review_loop.LiveAdapters(
+            ".", boss_ok_sha=SHA1,
+            merge_cmd="gh pr merge {pr} --match-head-commit {sha} --match-head-commit deadbeef")
+        adapters.resolve_head = lambda pr: SHA1
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_merge_fake()):
+            with mock.patch.object(review_loop, "_run") as run:
+                out = adapters.merge(12, SHA1)
+        self.assertFalse(out.merged)
+        self.assertIn("more than one", out.reason)
+        run.assert_not_called()
+
+    def test_merge_blocked_when_pr_not_open(self):
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
+        adapters.resolve_head = lambda pr: SHA1
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_merge_fake(state="CLOSED")):
+            with mock.patch.object(review_loop, "_run") as run:
+                out = adapters.merge(12, SHA1)
+        self.assertFalse(out.merged)
+        self.assertIn("not OPEN", out.reason)
+        run.assert_not_called()
+
     def test_merge_blocked_when_base_is_empty(self):
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
         adapters.resolve_head = lambda pr: SHA1
-        with mock.patch.object(review_loop, "_gh", return_value="\n"):
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_merge_fake(base="")):
             with mock.patch.object(review_loop, "_run") as run:
                 out = adapters.merge(12, SHA1)
         self.assertFalse(out.merged)
@@ -893,7 +938,7 @@ class LiveAdapterTests(unittest.TestCase):
     def test_merge_blocked_when_base_is_not_main(self):
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
         adapters.resolve_head = lambda pr: SHA1
-        with mock.patch.object(review_loop, "_gh", return_value="develop\n"):
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_merge_fake(base="develop")):
             with mock.patch.object(review_loop, "_run") as run:
                 out = adapters.merge(12, SHA1)
         self.assertFalse(out.merged)
@@ -923,7 +968,7 @@ class LiveAdapterTests(unittest.TestCase):
     def test_merge_failure_returns_reason(self):
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
         adapters.resolve_head = lambda pr: SHA1
-        with mock.patch.object(review_loop, "_gh", return_value="main\n"):
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_merge_fake()):
             with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
                     returncode=1, stdout="", stderr="checks are red")):
                 out = adapters.merge(12, SHA1)

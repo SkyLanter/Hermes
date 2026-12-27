@@ -28,13 +28,14 @@ one). The merge step runs `gh pr merge` and reads back the merged commit SHA.
 
 Exit codes: 0 merged, 2 blocked/failed, 1 usage or config error.
 
-Residual risk: the fixer runs as a full-tool agent in the checkout; the
-protected-path guard covers the checkout (tracked, untracked, ignored files and
-renames), and a fixer that pushes on its own is detected by the remote head
-check and stops the loop (fail closed), but the runner cannot unwind a push
-that already landed and does not otherwise sandbox the fixer. findings_fixed in
-the report line is the fixers' count of findings on rounds that produced a new
-commit, not a per-finding re-verification.
+Residual risk: the fixer runs as a full-tool agent in the checkout with the
+same credentials as the runner. The protected-path guard covers the checkout
+(tracked, untracked, ignored files and renames) and the PR head is re-checked
+after the fixer and before the push, so a fixer that pushes the PR branch is
+detected and the loop stops (fail closed); pushes to other refs are not
+detected, an already landed push is not unwound, and the fixer is not otherwise
+sandboxed. findings_fixed in the report line is the fixers' count of findings
+on rounds that produced a new commit, not a per-finding re-verification.
 
 Language note: Python on purpose (not Rust), because this runner sits beside the
 existing Python orchestrator (review_runner.py, reviewer_slot.py, workflow_auto.py)
@@ -665,6 +666,12 @@ class LiveAdapters:
             return MergeOutcome(False, None,
                                 "merge blocked: PR #%d head moved to %s since reviewers passed on %s"
                                 % (pr, (live or "unknown")[:12], sha[:12]))
+        state = _gh(self.repo_dir, self.gh_repo,
+                    ["pr", "view", str(pr), "--json", "state", "-q", ".state"]).strip().upper()
+        if state != "OPEN":
+            return MergeOutcome(False, None,
+                                "merge blocked: PR #%d state is %r, not OPEN"
+                                % (pr, state or "unknown"))
         base = _gh(self.repo_dir, self.gh_repo,
                    ["pr", "view", str(pr), "--json", "baseRefName",
                     "-q", ".baseRefName"]).strip().lower()
@@ -685,26 +692,23 @@ class LiveAdapters:
         argv = _fill(template, {"pr": pr, "sha": sha})
         is_gh_merge = ("gh" in argv[:1] or "gh.exe" in argv[:1]) and "merge" in argv
         if is_gh_merge:
-            pin_index = None
+            pins = []
             for i, tok in enumerate(argv):
                 if tok == "--match-head-commit":
-                    pin_index = i
-                    break
-                if tok.startswith("--match-head-commit="):
-                    if tok.split("=", 1)[1].strip().lower() != sha.lower():
-                        return MergeOutcome(False, None,
-                                            "merge blocked: merge command pins %r, not the "
-                                            "reviewed SHA %s" % (tok, sha[:12]))
-                    pin_index = i
-                    break
-            if pin_index is None:
+                    value = argv[i + 1] if i + 1 < len(argv) else ""
+                    pins.append(value)
+                elif tok.startswith("--match-head-commit="):
+                    pins.append(tok.split("=", 1)[1])
+            if len(pins) > 1:
+                return MergeOutcome(False, None,
+                                    "merge blocked: merge command has more than one "
+                                    "--match-head-commit pin (%s)" % ", ".join(pins))
+            if pins and pins[0].strip().lower() != sha.lower():
+                return MergeOutcome(False, None,
+                                    "merge blocked: merge command pins %r, not the "
+                                    "reviewed SHA %s" % (pins[0], sha[:12]))
+            if not pins:
                 argv += ["--match-head-commit", sha]
-            elif argv[pin_index] == "--match-head-commit":
-                value = argv[pin_index + 1] if pin_index + 1 < len(argv) else ""
-                if value.strip().lower() != sha.lower():
-                    return MergeOutcome(False, None,
-                                        "merge blocked: merge command pins %r, not the "
-                                        "reviewed SHA %s" % (value, sha[:12]))
         elif "--match-head-commit {sha}" not in template and "--match-head-commit={sha}" not in template:
             return MergeOutcome(False, None,
                                 "merge blocked: merge command must pin the reviewed SHA "
@@ -724,6 +728,10 @@ class LiveAdapters:
             raise LoopError("gh pr view returned invalid JSON") from exc
         if not data.get("mergedAt"):
             return MergeOutcome(False, None, "PR is not merged after the merge command")
+        if str(data.get("state") or "").upper() != "MERGED":
+            return MergeOutcome(False, None,
+                                "PR #%d state after the merge command is %r, not MERGED"
+                                % (pr, data.get("state")))
         merged_head = str(data.get("headRefOid") or "").strip()
         if merged_head != sha:
             return MergeOutcome(False, None,
