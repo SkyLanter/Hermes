@@ -177,6 +177,17 @@ class OrderTests(unittest.TestCase):
             rro.record_review(st, sonnet())
         self.assertEqual(json.dumps(st, sort_keys=True), before)
 
+    def test_mismatched_model_family_is_rejected(self):
+        st = predone()
+        with self.assertRaisesRegex(rro.OrderError, "cannot claim model"):
+            rro.record_review(st, {"reviewer": "deepseek-1214", "model": "claude-sonnet-5-6",
+                                    "verdict": "PASS", "sha": SHA})
+        st = rro.record_review(st, deepseek())
+        with self.assertRaisesRegex(rro.OrderError, "cannot claim model"):
+            rro.record_review(st, {"reviewer": "sonnet-5.6", "model": "deepseek-v4.1-flash-1214",
+                                    "verdict": "PASS", "sha": SHA})
+        self.assertEqual(st["stage"], "await_sonnet")
+
     def test_reviewer_aliases_and_model_ids_map_to_same_order(self):
         st = predone()
         st = rro.record_review(st, {"reviewer": "deepseek", "verdict": "pass", "sha": SHA})

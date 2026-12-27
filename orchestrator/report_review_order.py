@@ -230,6 +230,15 @@ def record_review(state: dict, review: dict, *, now: str | None = None) -> dict:
         )
     if review.get("valid") is False:
         raise OrderError(f"review rejected: {key} verdict is marked invalid")
+    model = str(_field(review, "model") or "").strip().lower()
+    if model:
+        family = "deepseek" if key == DEEPSEEK_NAME else "sonnet"
+        other = "sonnet" if family == "deepseek" else "deepseek"
+        if family not in model or other in model:
+            raise OrderError(
+                f"review rejected: {key} reviewer cannot claim model {review.get('model')!r}; "
+                f"expected a {family} model"
+            )
 
     # 1. The report must be predone for this head SHA before any review counts.
     rep = st["report"]
