@@ -5,8 +5,8 @@ use std::process::Command;
 
 use wake_collector::json::Json;
 use wake_collector::status_cache::{
-    self, annotate, evaluate, load_or_collect, parse_doc, wrap_doc, write_cache, CacheInfo,
-    DEFAULT_MAX_AGE_SECS, SCHEMA,
+    self, annotate, evaluate, load_or_collect, load_or_collect_for, parse_doc, wrap_doc,
+    write_cache, write_cache_with_id, CacheInfo, DEFAULT_MAX_AGE_SECS, SCHEMA,
 };
 use wake_collector::timept::{self, unix_from_utc};
 
@@ -589,6 +589,66 @@ fn cli_status_cache_hits_under_30_min_and_refreshes_after() {
         "run4 stdout:\n{}",
         stdout
     );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cache_identity_mismatch_forces_live_and_refreshes() {
+    let tmp = temp_root("config-id");
+    let cache = tmp.join("cache.json");
+    let now = t0();
+
+    // First write stores the identity that produced the snapshot.
+    let (_s1, info1) = load_or_collect_for(Some(&cache), now, 1800, Some("hostA:cfgA"), |n| {
+        mock_snap("a", n)
+    });
+    assert_eq!(info1.source, "live");
+    assert!(!info1.hit);
+
+    // Same identity inside max age is a real cache hit.
+    let (snap2, info2) = load_or_collect_for(Some(&cache), now + 10, 1800, Some("hostA:cfgA"), |n| {
+        mock_snap("live-for-a", n)
+    });
+    assert!(info2.hit, "same config identity should hit");
+    assert_eq!(s(&snap2, "marker"), "a");
+
+    // Different config on the same cache path must not get the other config's data.
+    let (snap3, info3) = load_or_collect_for(Some(&cache), now + 20, 1800, Some("hostA:cfgB"), |n| {
+        mock_snap("b", n)
+    });
+    assert!(!info3.hit, "different config identity must miss");
+    assert_eq!(info3.source, "live");
+    assert_eq!(s(&snap3, "marker"), "b");
+    assert!(
+        info3.reason.contains("config_mismatch"),
+        "reason: {}",
+        info3.reason
+    );
+
+    // A legacy document with no config_id is not trusted by an identity caller.
+    write_cache(&cache, &mock_snap("legacy", now + 30), now + 30, 1800).unwrap();
+    let (snap4, info4) = load_or_collect_for(Some(&cache), now + 40, 1800, Some("hostA:cfgB"), |n| {
+        mock_snap("c", n)
+    });
+    assert!(!info4.hit, "missing config identity must miss");
+    assert_eq!(s(&snap4, "marker"), "c");
+    assert!(
+        info4.reason.contains("config_identity_missing"),
+        "reason: {}",
+        info4.reason
+    );
+
+    // Writing with an identity records it in the document and a matching reader hits.
+    write_cache_with_id(&cache, &mock_snap("d", now + 50), now + 50, 1800, Some("hostA:cfgB"))
+        .unwrap();
+    let doc = parse_doc(&fs::read_to_string(&cache).unwrap()).unwrap();
+    assert_eq!(doc.config_id.as_deref(), Some("hostA:cfgB"));
+    let (snap5, info5) = load_or_collect_for(Some(&cache), now + 60, 1800, Some("hostA:cfgB"), |n| {
+        mock_snap("live-for-cfgB", n)
+    });
+    assert!(info5.hit);
+    assert_eq!(s(&snap5, "marker"), "d");
 
     let _ = fs::remove_dir_all(&tmp);
 }
