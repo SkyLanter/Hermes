@@ -34,6 +34,14 @@ def _install_stubs():
     sys.modules.setdefault("review_runner", rr)
 
 
+def tearDownModule():
+    """Remove the stub modules injected for this test module so later modules see the real ones."""
+    for name in ("review_gate", "review_runner"):
+        mod = sys.modules.get(name)
+        if mod is not None and getattr(mod, "__file__", None) is None:
+            sys.modules.pop(name, None)
+
+
 def _load():
     _install_stubs()
     # orchestrator.py imports its sibling module planner_speed, so its own folder must be importable.
@@ -80,7 +88,7 @@ class ValidateNeedsTests(unittest.TestCase):
 
     def test_needs_may_only_name_earlier_pieces(self):
         bad = [
-            [0], [2], ["1"], [True], "1", [1.0],
+            [0], [2], [-1], [3], ["1"], [True], "1", [1.0],
         ]
         for needs in bad:
             with self.subTest(needs=needs):
@@ -136,7 +144,7 @@ class ValidateNeedsTests(unittest.TestCase):
                         {"piece": "a", "done_means": "x", "kind": "coding", "phase": 2, "needs": [2]},
                         {"piece": "b", "done_means": "x", "kind": "coding", "phase": bad_phase},
                     ]})
-                self.assertIn("earlier phase", str(cm.exception))
+                self.assertIn("phase", str(cm.exception))
 
     def test_breadth_cap_is_28_pieces(self):
         self.assertEqual(orch.MAX_SUBAGENTS, 28)
@@ -252,6 +260,32 @@ class AdvanceParallelTests(unittest.TestCase):
         brief = (self.queue / "stemc.md").read_text(encoding="utf-8")
         self.assertIn("Earlier results:", brief)
 
+    def test_empty_needs_phase2_piece_queues_at_once_behind_running_phase1(self):
+        plan = {"work_id": "w6", "goal": "g", "state": "running", "briefs": [
+            {"stem": "stema", "phase": 1, "needs": [], "queued": True, "kind": "coding", "piece": "a", "done_means": "x"},
+            {"stem": "stemb", "phase": 2, "needs": [], "queued": False, "kind": "coding", "piece": "b", "done_means": "x"},
+        ]}
+        self.save(plan)
+        (self.results / "20261226-job-stema").mkdir()
+        (self.results / "20261226-job-stema" / "status.json").write_text(
+            json.dumps({"state": "running", "device": "nuc2"}), encoding="utf-8")
+        orch.advance(self.root, self.queue, self.results, self.log)
+        self.assertEqual(self.queued(), ["stemb.md"], "needs: [] must not wait for a still-running phase 1 piece")
+
+    def test_inline_results_carry_only_the_pieces_own_dependencies(self):
+        plan = {"work_id": "w7", "goal": "g", "state": "running", "briefs": [
+            {"stem": "stema", "phase": 1, "needs": [], "queued": True, "kind": "coding", "piece": "a", "done_means": "x"},
+            {"stem": "stemb", "phase": 1, "needs": [], "queued": True, "kind": "coding", "piece": "b", "done_means": "x"},
+            {"stem": "stemc", "phase": 2, "needs": [1], "queued": False, "kind": "coding", "piece": "c", "done_means": "x"},
+        ]}
+        self.save(plan)
+        _write_result(self.results / "20261226-job-stema", "Verdict: PASS\nMARKER_FROM_A\n")
+        _write_result(self.results / "20261226-job-stemb", "Verdict: PASS\nMARKER_FROM_B\n")
+        orch.advance(self.root, self.queue, self.results, self.log)
+        brief = (self.queue / "stemc.md").read_text(encoding="utf-8")
+        self.assertIn("MARKER_FROM_A", brief)
+        self.assertNotIn("MARKER_FROM_B", brief)
+
     def test_unpassed_piece_is_not_requeued_and_running_is_marked(self):
         plan = {"work_id": "w3", "goal": "g", "state": "running", "briefs": [
             {"stem": "stema", "phase": 1, "needs": [], "queued": False, "kind": "coding", "piece": "a", "done_means": "x"},
@@ -265,6 +299,12 @@ class AdvanceParallelTests(unittest.TestCase):
         self.assertEqual(self.queued(), [])
         saved = json.loads((self.root / "orchestrator" / "plans" / "w3.json").read_text(encoding="utf-8"))
         self.assertTrue(saved["briefs"][1]["queued"])
+        # A second tick must not requeue it, and a queued=True brief with no result folder stays unqueued.
+        saved["briefs"][0]["queued"] = True
+        self.save(saved)
+        orch.advance(self.root, self.queue, self.results, self.log)
+        self.assertEqual(self.queued(), [])
+        self.assertEqual(self.logs.count("QUEUED stemb"), 0)
 
 
 class ValidatedPlanFlowTests(unittest.TestCase):

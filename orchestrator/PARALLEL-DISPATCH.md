@@ -87,9 +87,24 @@ in the same tick.
     python -B -m unittest discover -s orchestrator/tests -p "test_*.py" -v
     python device-router/tests/test_parallel_dispatch.py
 
-The orchestrator suite has 20 tests; the dispatcher suite has 24 parallel tests plus 17
-head-guard, forbidden-alias, local-device, config-sanitize and remote-command tests (41 total),
+The orchestrator suite has 22 tests; the dispatcher suite has 54 tests (parallel dispatch,
+head-guard, forbidden-alias, local-device, config-sanitize, remote-command and self-review),
 stdlib only.
+
+## Review hardening (DeepSeek 1214 review)
+
+- Head guard aliases: `user@host`, `host:port`, `head.host` and `head-1` style
+  names/ssh values, numeric and `on`/`yes` truthy `head` flags, and any `role`
+  that starts with the `head` token (`head`, `head-1`, `head coordinator`).
+  `head: false` and `head: 0` stay eligible.
+- Forbidden guard: Scar and Acer matched by name, ssh or hostname after
+  stripping `user@` and `:port`, including `scar.lan` and `scar-ws` variants.
+  The tick probe (`refresh_reports`) uses the same normalized alias check, so
+  it never ssh-probes a forbidden or head alias.
+- `pull_results()` now copies `status.json` too, so the self-review gate can
+  read a worker-written `self_score` / `self_loops`.
+- Self-review gate: a missing loop count no longer passes; the pass rule
+  (score >= 9 and at least 5 loops) is now enforced as written.
 
 `DEFAULT_CFG` marks `nuc` as `head` and routes `balance_devices` and
 `difficulty_map` to workers `nuc2` and `nuc3`, so a missing or partial

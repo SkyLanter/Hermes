@@ -119,6 +119,8 @@ def is_forbidden_alias(*names):
     """True when any name/ssh/hostname token names Scar or Acer (exact, FQDN or suffix, any case)."""
     for n in names:
         t = norm_dev_token(n)
+        t = re.sub(r"^[^@\s]+@", "", t)   # "skyla@scar" -> "scar"
+        t = re.sub(r":\d+$", "", t).rstrip(".")
         if not t:
             continue
         for base in FORBIDDEN_DEVICES:
@@ -243,7 +245,7 @@ def push_brief(name, dev, key, src):
 
 def pull_results(name, dev, key, dest):
     dest.mkdir(parents=True, exist_ok=True)
-    files = ["output.txt", "result.md", "usage.json", "err.log"]
+    files = ["output.txt", "result.md", "status.json", "usage.json", "err.log"]
     if dev.get("local"):
         for f in files:
             s = Path(r"C:\AI\jobs-local") / key / f
@@ -945,6 +947,9 @@ class D:
 
         def alias(n):
             n = str(n or "").strip().lower()
+            n = re.sub(r"^[^@\s]+@", "", n)   # "skyla@nuc1" -> "nuc1"
+            n = re.sub(r":\d+$", "", n)        # "nuc1:22" -> "nuc1"
+            n = n.rstrip(".")
             if not n:
                 return False
             if n in HEAD_DEVICES:
@@ -953,15 +958,27 @@ class D:
             if compact in HEAD_DEVICES:  # "nuc 1", "nuc_1" -> nuc-1
                 return True
             # nuc1, nuc-1, nuc1.lan, nuc-1-pc; never nuc10 or nuc-10 (workers)
-            return bool(re.match(r"^nuc-?1($|[.-])", compact))
+            if re.match(r"^nuc-?1($|[.-])", compact):
+                return True
+            return bool(re.match(r"^head($|[.-])", compact))  # head.nuc, head-1
 
         if any(alias(n) for n in (name, dev.get("ssh"), dev.get("hostname"))):
             return True
         head_flag = dev.get("head")
-        if head_flag is True or str(head_flag).strip().lower() in ("true", "yes", "1", "head"):
+        if head_flag is True:
+            return True
+        if isinstance(head_flag, (int, float)) and not isinstance(head_flag, bool):
+            if head_flag != 0:
+                return True
+        if str(head_flag or "").strip().lower() in ("true", "yes", "on", "1", "head"):
             return True
         role = str(dev.get("role") or "").strip().lower()
-        return role == "head" or role.startswith("head ")
+        return bool(re.match(r"^head($|[\s_\-/])", role))
+
+    def is_forbidden(self, name, dev=None):
+        """True for Scar and Acer, by device name or ssh alias (user@, :port, FQDN, spaces, dash)."""
+        dev = dev or {}
+        return is_forbidden_alias(name, dev.get("ssh"), dev.get("hostname"))
 
     def can_take(self, c, name):
         dev = c["devices"].get(name)
@@ -1564,6 +1581,7 @@ class D:
             if isinstance(getattr(self, "selfreview_wait", None), dict):
                 self.selfreview_wait.pop(j["id"], None)
             loops_ok = loops is None or loops >= min_loops
+            loops_ok = loops is not None and loops >= min_loops  # an unstated loop count does not pass
             ok = score >= pass_score and loops_ok
             (d / "review.md").write_text(
                 f"Reviewer: hermes-self (DeepSeek self-score)\n\nSelf-score: {score:g}/10\nLoops: {loops if loops is not None else 'not stated'}\n"
@@ -1582,7 +1600,7 @@ class D:
             if score < pass_score:
                 parts.append(f"self-score {score:g}/10 below {pass_score:g}/10")
             if not loops_ok:
-                parts.append(f"only {loops} loops (<{min_loops})")
+                parts.append(f"loops not stated (<{min_loops})" if loops is None else f"only {loops} loops (<{min_loops})")
             why = ", ".join(parts) or "self-review failed"
             # Fail fast: one step to needs-fix. No fix-loop requeue, no parked drop that waits on a person.
             self.mark_needs_fix_review(c, j, why, kind="review",

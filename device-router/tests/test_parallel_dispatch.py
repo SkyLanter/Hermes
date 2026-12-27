@@ -31,7 +31,6 @@ CANDIDATES = [
     os.environ.get("STAGED_DIR", ""),
     str(HERE.parents[1]) if len(HERE.parents) > 1 else "",
     str(HERE / "work" / "staging"),
-    r"C:\AI\shared\jobs\20261226-013444-o-2f2f7538fa2d-p1s1\staging",
 ]
 
 
@@ -844,14 +843,25 @@ class TestHeadGuardNUC1NeverTakesAJob(unittest.TestCase):
                    "fqdn": {"ssh": "nuc1.lan", "ram_gate_pct": 92, "max_jobs": None},
                    "byhost": {"ssh": "byhost", "hostname": "NUC1.lan", "ram_gate_pct": 92, "max_jobs": None},
                    "byrole": {"ssh": "byrole", "role": "head coordinator", "ram_gate_pct": 92, "max_jobs": None},
-                   "strflag": {"ssh": "strflag", "head": "true", "ram_gate_pct": 92, "max_jobs": None}}
+                   "strflag": {"ssh": "strflag", "head": "true", "ram_gate_pct": 92, "max_jobs": None},
+                   "numflag": {"ssh": "numflag", "head": 1, "ram_gate_pct": 92, "max_jobs": None},
+                   "yesflag": {"ssh": "yesflag", "head": "yes", "ram_gate_pct": 92, "max_jobs": None},
+                   "onflag": {"ssh": "onflag", "head": "on", "ram_gate_pct": 92, "max_jobs": None},
+                   "dashrole": {"ssh": "dashrole", "role": "head-1", "ram_gate_pct": 92, "max_jobs": None},
+                   "spacerole": {"ssh": "spacerole", "role": " Head ", "ram_gate_pct": 92, "max_jobs": None},
+                   "atuser": {"ssh": "skyla@nuc1", "ram_gate_pct": 92, "max_jobs": None},
+                   "atport": {"ssh": "nuc1:22", "ram_gate_pct": 92, "max_jobs": None},
+                   "headfqdn": {"ssh": "head.nuc", "ram_gate_pct": 92, "max_jobs": None},
+                   "falsyflag": {"ssh": "falsyflag", "head": "false", "ram_gate_pct": 92, "max_jobs": None},
+                   "zeroflag": {"ssh": "zeroflag", "head": 0, "ram_gate_pct": 92, "max_jobs": None}}
         env, d, cfg, _ = self.make(devices)
-        for name in ("nuc1", "NUC1", "nuc-1", "head", "mainbox", "whole", "NUC 1", "spaced", "fqdn", "byhost", "byrole", "strflag"):
+        for name in ("nuc1", "NUC1", "nuc-1", "head", "mainbox", "whole", "NUC 1", "spaced", "fqdn", "byhost", "byrole",
+                     "strflag", "numflag", "yesflag", "onflag", "dashrole", "spacerole", "atuser", "atport", "headfqdn"):
             ok, why = d.can_take(cfg, name)
             self.assertFalse(ok, "%s is the head and must be refused" % name)
             self.assertIn("head", why.lower())
-        for name in ("nuc2", "nuc3"):
-            self.assertTrue(d.can_take(cfg, name)[0], "%s is a worker and must stay eligible" % name)
+        for name in ("nuc2", "nuc3", "falsyflag", "zeroflag"):
+            self.assertTrue(d.can_take(cfg, name)[0], "%s is not the head and must stay eligible" % name)
 
     def test_47_pick_never_returns_head_even_when_head_is_least_loaded(self):
         devices = {"nuc": {"local": True, "ram_gate_pct": 80, "max_jobs": None},
@@ -874,7 +884,7 @@ class TestHeadGuardNUC1NeverTakesAJob(unittest.TestCase):
         env, d, cfg, _ = self.make(devices, jobs=runs + [j], rams={"nuc": 5, "nuc2": 50, "nuc3": 50})
         self.assertIsNone(d.pick(cfg, j), "when both workers are full the job waits; it is never sent to NUC 1")
 
-    def test_49_pick_skips_head_listed_as_primary_and_uses_worker(self):
+    def test_60_pick_skips_head_listed_as_primary_and_uses_worker(self):
         devices = {"nuc": {"local": True, "ram_gate_pct": 80, "max_jobs": None},
                    "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None}}
         cfg = make_cfg(devices)
@@ -890,7 +900,8 @@ class TestHeadGuardNUC1NeverTakesAJob(unittest.TestCase):
         self.assertEqual(d.pick(cfg, j), "nuc2")
         d.tick()
         self.assertEqual([p[0] for p in env.pushes], ["nuc2"])
-        self.assertIsNone(d.jobs["j1"].get("device") if d.jobs["j1"]["state"] == "queued" else None)
+        self.assertEqual(d.jobs["j1"]["state"], "running")
+        self.assertEqual(d.jobs["j1"].get("device"), "nuc2")
         self.assertEqual(len(env.running("nuc")), 0)
 
     def test_50_tick_never_launches_anything_on_head_device(self):
@@ -935,6 +946,67 @@ class TestHeadGuardNUC1NeverTakesAJob(unittest.TestCase):
             self.assertFalse(d.launch(cfg, j, name))
             self.assertEqual(j["state"], "queued")
             self.assertEqual(env.pushes, [])
+        # Alias keyed Scar / Acer devices (FQDN, dash, spaces, user@ssh) are refused too.
+        alias_devices = {"scar.lan": {"ssh": "scar.lan", "ram_gate_pct": 50, "max_jobs": None},
+                         "scar-ws": {"ssh": "scar-ws", "ram_gate_pct": 50, "max_jobs": None},
+                         "Scar WS": {"ssh": "Scar WS", "ram_gate_pct": 50, "max_jobs": None},
+                         "scar 2": {"ssh": "scar 2", "ram_gate_pct": 50, "max_jobs": None},
+                         "laptop_x": {"ssh": "scar", "ram_gate_pct": 50, "max_jobs": None},
+                         "acer.box": {"ssh": "skyla@acer", "ram_gate_pct": 50, "max_jobs": None},
+                         "nuc3": {"ssh": "nuc3", "ram_gate_pct": 92, "max_jobs": None}}
+        for name in ("scar.lan", "scar-ws", "Scar WS", "scar 2", "laptop_x", "acer.box"):
+            j = mkjob("ja_" + name)
+            env, d, cfg, rep = self.make(alias_devices, jobs=[j], rams={name: 5, "nuc3": 50})
+            self.assertFalse(d.can_take(cfg, name)[0], "%s is Scar/Acer and must not be eligible" % name)
+            self.assertFalse(d.launch(cfg, j, name), "%s is Scar/Acer and launch must refuse" % name)
+            self.assertEqual(j["state"], "queued")
+            self.assertEqual(env.pushes, [])
+
+    def test_61_pick_and_launch_refuse_every_head_variant(self):
+        devices = {"nuc1": {"ssh": "nuc1", "ram_gate_pct": 92, "max_jobs": None},
+                   "nuc-1": {"ssh": "nuc-1", "ram_gate_pct": 92, "max_jobs": None},
+                   "spaced": {"ssh": "nuc 1", "ram_gate_pct": 92, "max_jobs": None},
+                   "fqdn": {"ssh": "nuc1.lan", "ram_gate_pct": 92, "max_jobs": None},
+                   "atuser": {"ssh": "skyla@nuc1", "ram_gate_pct": 92, "max_jobs": None},
+                   "byhost": {"ssh": "byhost", "hostname": "NUC1.lan", "ram_gate_pct": 92, "max_jobs": None},
+                   "byrole": {"ssh": "byrole", "role": "head coordinator", "ram_gate_pct": 92, "max_jobs": None},
+                   "dashrole": {"ssh": "dashrole", "role": "head-1", "ram_gate_pct": 92, "max_jobs": None},
+                   "strflag": {"ssh": "strflag", "head": "true", "ram_gate_pct": 92, "max_jobs": None},
+                   "numflag": {"ssh": "numflag", "head": 1, "ram_gate_pct": 92, "max_jobs": None},
+                   "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None}}
+        for name in devices:
+            if name == "nuc2":
+                continue
+            with self.subTest(head=name):
+                j = mkjob("jh_" + name)
+                env, d, cfg, rep = self.make(devices, jobs=[j], rams={n: 5 for n in devices})
+                self.assertNotEqual(d.pick(cfg, j), name, "pick must never return head variant %s" % name)
+                self.assertFalse(d.launch(cfg, j, name), "launch must refuse head variant %s" % name)
+                self.assertEqual(j["state"], "queued")
+                self.assertEqual(env.pushes, [])
+        # A tick with a head variant listed first in the difficulty map still launches on nuc2 only.
+        j = mkjob("jt")
+        env, d, cfg, rep = self.make(devices, jobs=[j], rams={n: 5 for n in devices})
+        d.tick()
+        self.assertEqual([p[0] for p in env.pushes], ["nuc2"])
+        self.assertEqual(d.jobs["jt"]["state"], "running")
+
+    def test_62_self_review_needs_an_explicit_loop_count(self):
+        j = mkjob("jrev")
+        j["state"] = "needs-review"
+        env, d, cfg2, rep = self.make(DEV2, [j], rams={"nuc2": 50, "nuc3": 50})
+        cfg2["review"] = dict(cfg2["review"], enabled=True, pass_score=9, min_loops=5, max_loops=2)
+        shared = disp.SHARED
+        (shared / "jrev").mkdir(parents=True, exist_ok=True)
+        (shared / "jrev" / "result.md").write_text("Self-score: 9.5/10\n", encoding="utf-8")
+        (shared / "jrev" / "brief.md").write_text("brief\n", encoding="utf-8")
+        disp.D.review(d, cfg2)
+        self.assertEqual(j["state"], "queued", "score 9.5 with no loop count must not pass the gate")
+        # With 5 loops stated it passes.
+        j["state"] = "needs-review"
+        (shared / "jrev" / "result.md").write_text("Self-score: 9.5/10\nCompleted 5 loops\n", encoding="utf-8")
+        disp.D.review(d, cfg2)
+        self.assertEqual(j["state"], "ready-for-qa")
 
     def test_52_worker_named_nuc2_or_nuc3_is_not_mistaken_for_head(self):
         for name in ("nuc2", "nuc3", "nuc20", "nuc10", "nuc-10"):
@@ -1060,6 +1132,20 @@ class TestSelectionAudit(unittest.TestCase):
         self.assertNotIn("machineC", rep.calls)
         self.assertEqual(rep.calls, ["machineB", "machineB"])
         self.assertEqual([n for n, _ in got2], ["machineB"])
+
+    def test_63_tick_never_probes_forbidden_devices_by_user_or_port_alias(self):
+        env = DispEnv(); self.addCleanup(env.restore)
+        devices = copy.deepcopy(disp.DEFAULT_CFG["devices"])
+        devices["laptop_s"] = {"ssh": "skyla@scar", "ram_gate_pct": 50, "max_jobs": None}
+        devices["box_a"] = {"ssh": "acer:22", "ram_gate_pct": 50, "max_jobs": None}
+        devices["box_h"] = {"ssh": "skyla@nuc1", "ram_gate_pct": 50, "max_jobs": None}
+        cfg = make_cfg(devices)
+        rep = FakeReports({n: 50 for n in devices})
+        d = env.install(cfg, [], rep)
+        d.tick()
+        for name in ("laptop_s", "box_a", "box_h"):
+            self.assertNotIn(name, rep.calls, "tick must never probe forbidden/head alias %s" % name)
+
 
 class TestConfigSanitize(unittest.TestCase):
     def test_59_hard_ceilings_clamped_and_review_window_valid(self):
