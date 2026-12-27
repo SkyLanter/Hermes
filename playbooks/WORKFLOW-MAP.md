@@ -15,7 +15,7 @@ Boss's workflow plan diagram (Dec 23, 2026), written out as text. Boss, Dec 25, 
 - **Rapid-fire Boss messages:** immediately capture every job/request into the dedicated Obsidian queue/board .md before anything can be dropped. (A turn whose SOUL reply forbids tools saves on the next allowed turn, see [[Hermes/BOSS-QUEUE|BOSS-QUEUE]] rule 8.)
 - **Real work** -> **One orchestrator** on NUC 1 (the manager, never a worker; splits jobs, checks results) -> **Device router** -> **NUC 2 / NUC 3 workers (and NUC 4 once ready)** (do their piece, write results back to orchestrator).
 - **No background jobs on NUC 1, Scar, or Acer** (kept out of job rotation; Scar only acts when Boss explicitly asks; all 5 devices still receive every update/sync). This means worker jobs and subagents; Hermes's and the orchestrator's own silent scheduled ticks on NUC 1 are allowed.
-- **Proactive orchestrator v2 (LIVE Dec 25, 2026):** the ONE orchestrator brain runs OUTSIDE the orchestrator lock behind a brain-lease.json lease, so a rapid-fire Boss handoff is planned and advanced while the brain is still thinking. It monitors and heals workers on a cadence ladder (fault 0s / active 60s / idle_queue 300s / healthy 900s) with an action ledger that blocks blind repeats, packs workers to **92% RAM / 1.2 GB free reserve with NO artificial 14-worker cap**, reroutes retries away from a failed node, and stays inert until ALLOW-PROACTIVE exists. The brain calls C:\hermes\payload\bin\hermes.exe (not the PATH shim). Dropped or cancelled pieces are never auto-retried.
+- **Proactive orchestrator v2 (LIVE Dec 25, 2026):** the ONE orchestrator brain runs OUTSIDE the orchestrator lock behind a brain-lease.json lease, so a rapid-fire Boss handoff is planned and advanced while the brain is still thinking. It monitors and heals workers on a cadence ladder (fault 0s / active 60s / idle_queue 300s / healthy 900s) with an action ledger that blocks blind repeats, packs workers to fresh live RAM under **92%** with at most **14** running jobs per worker (no RAM reserve), does not reroute retries away from a failed node (the router picks on live RAM only), and stays inert until ALLOW-PROACTIVE exists. The brain calls C:\hermes\payload\bin\hermes.exe (not the PATH shim). Dropped or cancelled pieces are never auto-retried.
 - **Live Reviewer slot stays byte-identical and wired:** review_gate.py, review_runner.py, reviewer_slot.py, reviewer.json. No reviewer_gate.py.
 - **Orchestrator -> Hermes** (done / real milestone: tell Boss) -> **Boss** (plain 1-2 line smart-filtered updates, zero cron spam).
 
@@ -50,7 +50,7 @@ Boss (phone) <-> Hermes (NUC 1) --capture--> BOSS-QUEUE
                    |
              Device router
               |         |              (NUC 4 plug-in slot when ready)
-           NUC 2      NUC 3    92% RAM / 1.2 GB free, no 14 cap
+           NUC 2      NUC 3    live RAM < 92%, max 14 jobs
               \         /
         results -> Live Reviewer slot -> orchestrator -> Hermes -> Boss (1-2 lines)
         (NUC 1 head, no worker jobs; Scar always synced, never a worker; Acer never a worker)
@@ -63,7 +63,7 @@ Details: [[01-RULES/PROACTIVE-PLAYBOOK|PROACTIVE-PLAYBOOK]] section 7, and [[Her
 
 ## IMPORTANT: Worker capacity and placement (v2)
 Boss, Dec 25, 2026, 9:32 AM PT:
-- **NUC 2 and NUC 3 workers pack up to the 92% RAM / 1.2 GB free reserve ceiling.** There is **NO artificial 14-worker cap**.
+- **NUC 2 and NUC 3 workers are gated on fresh live RAM under 92% with at most 14 running jobs each and no RAM reserve.**
 - The orchestrator registry workers.json decides who is a worker; NUC 4 is tracked only once ready.
 - **NUC 1, Scar and Acer stay out of the worker rotation.** Scar still receives all updates.
 
@@ -127,7 +127,7 @@ Boss (phone) <-> Hermes (NUC 1) --capture--> IMPORTANT Boss Queue
                    |                                                    |
              Device router <--------- FIX (fix notes, max 3) ------+    |
               |         |                                          |    |
-           NUC 2      NUC 3     (92% RAM / 1.2 GB free, no cap)    |    |
+           NUC 2      NUC 3     (live RAM < 92%, max 14 jobs)    |    |
               \         /                                          |    |
              worker results ----------------------------> REVIEWER SLOT (swappable)
                                                           ON / OFF, any model or provider
@@ -140,7 +140,7 @@ No worker jobs: NUC 1, Scar, Acer (Scar still gets every update)
 ## IMPORTANT: NUC 4 plug-in worker slot (v3)
 Boss, Dec 25, 2026, 10:12-10:13 AM PT: NUC 4 will be added soon as another worker. The map has a **NUC 4 WORKER** plug-in slot, marked **PLUG-IN SLOT · READY**, next to NUC 2 and NUC 3 under the Device router.
 - Until NUC 4 is installed, verified, and registered, it gets **no jobs**. NUC 2 and NUC 3 stay the only workers.
-- When NUC 4 is added, the Device router splits jobs across **NUC 2, NUC 3 and NUC 4**, each packing up to the **92% RAM / 1.2 GB free reserve** ceiling, with **no artificial 14-worker cap**.
+- When NUC 4 is added, the Device router splits jobs across **NUC 2, NUC 3 and NUC 4**, each gated on fresh live RAM under **92%** with at most **14** running jobs and no RAM reserve.
 - **NUC 1, Scar and Acer stay out of the worker rotation.** Scar still receives all updates.
 - Hermes adds NUC 4 **on its own, with zero mistakes**: one deterministic onboarding script plus a Hermes skill, no manual guessing or ad-hoc edits.
   - **Preflight first:** Tailscale reachability, Tailscale-only SSH from NUC 1, free disk and RAM, OS build, and a clean backup of the NUC 1 device-router and orchestrator configs.
@@ -164,6 +164,6 @@ Boss, Dec 25, 2026:
 
 
 ## Boss rule (Dec 25, 2026, 5:45 PM PT): max speed, max parallel subagents
-- Finish every Boss task as fast as possible. Fan out as many parallel DeepSeek subagents as worker RAM allows: up to 92% RAM with a 1.2 GB free reserve on NUC 2, NUC 3 and NUC 4, zero artificial cap. Main chat or the orchestrator may split; always go wide.
+- Finish every Boss task as fast as possible. Fan out as many parallel DeepSeek subagents as worker RAM allows: under the router gate of fresh live RAM under 92% with at most 14 running jobs per worker on NUC 2, NUC 3 and NUC 4. Main chat or the orchestrator may split; always go wide.
 - Never ration DeepSeek tokens; burn them for speed and parallelism. Keep Claude Sonnet and Opus lean with compact staged diffs under 12KB.
 - Never make Boss hurry: split aggressively upfront, keep workers saturated, auto-chain the next step immediately with no idle gaps, and push straight to completion.

@@ -527,10 +527,8 @@ class TestDispatcherParallel(unittest.TestCase):
                   "attempts": [{"key": "k1", "state": "failed", "exit": 1},
                                {"key": "k1", "state": "running"}]})
         env, d, _ = self.make(cfg, [j], {"nuc2": 50, "nuc3": 50})
-        rep = {"at": time.time() + 5, "ram": 50, "worker_alive": True,
-               "jobs": {"k1": {"state": "failed", "exit": 1}}, "pending": ["k1"]}
         self.assertTrue(d.pending_holds(j),
-                        "newer running attempt on the key wins over an old report entry")
+                        "latest attempt for the key is running, so the pending hold applies")
         j["attempts"][-1]["state"] = "failed"
         self.assertFalse(d.pending_holds(j),
                          "terminal latest attempt is dead evidence, not a hold")
@@ -721,6 +719,25 @@ class TestHeadGuardNUC1NeverTakesAJob(unittest.TestCase):
         self.assertIn(d.pick(cfg, mkjob("j1")), ("nuc2", "nuc3"))
         for diff in ("hard", "easy"):
             self.assertTrue(set(disp.DEFAULT_CFG["difficulty_map"][diff]) & set(eligible))
+
+    def test_59_disabled_device_with_running_job_is_still_collected(self):
+        devices = {"nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None},
+                   "nuc3": {"ssh": "nuc3", "ram_gate_pct": 92, "max_jobs": None}}
+        j = mkjob("j1")
+        j.update({"state": "running", "device": "nuc2", "key": "k1", "attempt": 1,
+                  "counted_attempts": 1, "started": time.time() - 5,
+                  "attempts": [{"key": "k1", "state": "running"}]})
+        env, d, cfg, rep = self.make(devices, [j], {"nuc2": 50, "nuc3": 50})
+        cfg["devices"]["nuc2"]["disabled"] = True
+        rep.calls.clear()
+        d.refresh_reports(cfg)
+        self.assertIn("nuc2", rep.calls, "disabled device with a running job must still be probed")
+        self.assertIn("nuc2", d.reports)
+        self.assertFalse(d.can_take(cfg, "nuc2")[0], "a disabled device still takes no new work")
+        j["state"] = "done"
+        rep.calls.clear()
+        d.refresh_reports(cfg)
+        self.assertNotIn("nuc2", rep.calls, "disabled device with no running jobs is not probed")
 
 
 if __name__ == "__main__":

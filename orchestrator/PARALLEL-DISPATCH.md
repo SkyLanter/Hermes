@@ -70,6 +70,9 @@ threshold. Removed from `device-router/dispatcher.py`:
   Avoid marks are not used to hide this; the mitigation is the live worker
   report (`worker_alive`, fresh RAM reading) and operator action: disable the
   device (`"disabled": true`) as soon as dead-dispatch NEEDS-FIX notices repeat.
+  Running jobs on a disabled device are still collected (`refresh_reports()` keeps
+  probing any device with a running job) while `can_take()` refuses new work there,
+  so disabling mid-run never strands or stalls a job.
 
 `orchestrator/orchestrator.py` no longer writes an `avoid_device` header into
 retry briefs. Tests in `device-router/tests/test_parallel_dispatch.py` assert
@@ -82,10 +85,13 @@ in the same tick.
     python -B -m unittest discover -s orchestrator/tests -p "test_*.py" -v
     python device-router/tests/test_parallel_dispatch.py
 
-The orchestrator suite has 28 tests; the dispatcher suite has 47 tests
-covering parallel dispatch, pending-name handling, avoid-lock removal, NUC 1
-head-guard rejection, Scar/Acer refusal (can_take, pick and direct launch),
-default config worker targets and worker acceptance, stdlib only.
+The orchestrator suite runs from the command above (244 tests on main
+7e4bd3e; one pre-existing main failure in
+`test_pr_review_loop.LiveAdapterTests.test_review_cleans_prompt_dir_when_command_fails`,
+unrelated to this PR). The dispatcher suite has 48 tests covering parallel
+dispatch, pending-name handling, avoid-lock removal, NUC 1 head-guard
+rejection, Scar/Acer refusal (can_take, pick and direct launch), default config
+worker targets and worker acceptance, stdlib only.
 
 `DEFAULT_CFG` marks `nuc` as `head` and routes `balance_devices` and
 `difficulty_map` to workers `nuc2` and `nuc3`, so a missing or partial
@@ -118,4 +124,4 @@ forbidden Scar/Acer.
 - Tests: `orchestrator/tests/test_swarm_split.py` (33 tests: overlap variants, root/absolute/empty
   owns rejection, glob/folder/bracket overlaps, missing check, phase-1 check, phase-1 review work
   pieces, collapsed plan, atomic single + check, prompt wording, brief ownership line, manager
-  retry and 3-try failure). Full orchestrator suite: 61 tests pass.
+  retry and 3-try failure). Run the full orchestrator suite with the command above.

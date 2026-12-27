@@ -9,7 +9,7 @@
 > - Model: DeepSeek V4.1 Flash only.
 > - When handing work to helper bots, say: "Slaves will be on it."
 > - Never change any SOUL.md; rule changes go in Obsidian only (Boss, Dec 24, 10:54 PM PT). Auto-sync every change to all devices without being asked: read [[01-RULES/AUTO-SYNC]].
-> - Max speed (Boss, Dec 25, 5:45 PM PT): max parallel subagents to 92% RAM / 1.2 GB reserve on NUC 2, NUC 3 and NUC 4, no cap; never ration DeepSeek tokens; keep Claude lean (staged diffs under 12 KB). See [[01-RULES/PROACTIVE-PLAYBOOK]].
+> - Max speed (Boss, Dec 25, 5:45 PM PT): max parallel subagents under the router gate of fresh live RAM under 92% with at most 14 running jobs per worker on NUC 2, NUC 3 and NUC 4; never ration DeepSeek tokens; keep Claude lean (staged diffs under 12 KB). See [[01-RULES/PROACTIVE-PLAYBOOK]].
 > - Auto-Obsidian rule (Boss, Dec 25, 11:23 AM PT): every live update also updates the matching Obsidian notes and verifies 5/5 sync, never SOUL.md. See [[01-RULES/WORKFLOW-MAP]].
 
 ## CURRENT standing rules (organized Dec 23, 2026 by Retard)

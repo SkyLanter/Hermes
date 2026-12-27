@@ -15,7 +15,7 @@ NUC 4 is the next worker beside NUC 2 and NUC 3. Hermes onboards it with the sta
 - NUC 1 stays the head and orchestrator host. It does not run worker jobs.
 - Scar and Acer are never workers. Scar still receives every sync and update, and the 5/5 check always includes Scar.
 - Model stays DeepSeek V4.1 Flash, context 1,000,000. No other first choice.
-- Worker gate stays 92% RAM used and 1.2 GB free reserve. There is no 14-job cap (`max_jobs` is `null` on NUC 2 and NUC 3 today).
+- Worker gate is fresh live RAM under 92% with a 14-job cap per worker and no RAM reserve (`max_jobs` null uses the default 14 cap; NUC 2 and NUC 3 run with that default today).
 - The Reviewer slot stays as installed. Onboarding never edits reviewer files and never turns the Reviewer on or off.
 - SOUL.md is locked. Onboarding may copy the existing worker SOUL onto NUC 4 and compare hashes. It never edits SOUL.md content.
 - Background jobs stay silent (local / log only). No "Cronjob Response" chat posts.
@@ -51,7 +51,7 @@ Every gate must PASS before NUC 4 is marked ready:
 5. Syncthing on NUC 4 has the four folders and is connected.
 6. Gateway `http://<nuc4-tailscale-ip>:9120/api/status` returns HTTP 200.
 7. Hermes payload and Python are present.
-8. Free RAM on NUC 4 is at least 2.0 GB at install. Later job packing uses 92% / 1.2 GB.
+8. Free RAM on NUC 4 is at least 2.0 GB at install. Later job packing uses fresh live RAM under 92% with at most 14 jobs per worker.
 9. Free disk on C: is at least 40 GB.
 10. SOUL.md hash is unchanged from the recorded baseline.
 

@@ -1038,11 +1038,13 @@ class D:
             if j["state"] != "running":
                 continue
             name = j["device"]; dev = c["devices"].get(name, {})
+            if not isinstance(dev, dict):
+                dev = {}
             rep = self.reports.get(name)
             if rep is None:
                 if PAUSED.exists():
                     continue
-                since = self.down_since.get(name, time.time())
+                since = self.down_since.setdefault(name, time.time())
                 if time.time() - since > c["offline_requeue_s"]:
                     self.requeue(c, j, f"{name} offline")
                 continue
@@ -1345,8 +1347,12 @@ class D:
     # ---- main loop ----------------------------------------------------------------------------------------
     def refresh_reports(self, c):
         for name, dev in c["devices"].items():
-            if dev.get("disabled"):
-                continue
+            running = any(j.get("state") == "running" and j.get("device") == name
+                          for j in self.jobs.values())
+            if dev.get("disabled") and not running:
+                continue  # disabled device with no running jobs: never probe it
+            # A disabled device that still has running jobs is probed so their reports keep
+            # arriving and collect() can finish them instead of freezing or stalling them.
             rep = report(name, dev)
             if rep is None:
                 self.down_since.setdefault(name, time.time())

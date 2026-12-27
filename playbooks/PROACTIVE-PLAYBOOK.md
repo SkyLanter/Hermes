@@ -429,8 +429,8 @@ Never restart, reboot, stop or kill a bot, gateway, service, scheduled task or P
 | Machine | What it is | Jobs? | Notes |
 |---|---|---|---|
 | NUC 1 (computer name NUC) | Head: main Hermes, Boss's chat, orchestrator, router dispatcher, Slack gateway | **No.** Runs no subagents itself | Router gate 88% RAM, reserve 1.5 GB |
-| NUC 2 | Worker, high RAM and swarm capacity | Yes | Router gate 92% RAM, reserve 1.2 GB, no fixed job-count cap; packs to 92% RAM / 1.2 GB free |
-| NUC 3 | Worker, high RAM and swarm capacity | Yes | Router gate 92% RAM, reserve 1.2 GB, no fixed job-count cap; packs to 92% RAM / 1.2 GB free |
+| NUC 2 | Worker, high RAM and swarm capacity | Yes | Router gate: fresh live RAM under 92%, max 14 running jobs, no RAM reserve |
+| NUC 3 | Worker, high RAM and swarm capacity | Yes | Router gate: fresh live RAM under 92%, max 14 running jobs, no RAM reserve |
 | NUC 4 | Plug-in slot, tracked only once ready | Not until ready | Never receives jobs until ready |
 | Scar (ASUS ROG Strix Scar 15) | Boss's personal laptop | **Never**, unless Boss explicitly asks | Disabled in the router. Don't touch it |
 | Acer | Laptop | No, out of worker rotation | Disabled in the router |
@@ -505,7 +505,7 @@ LIVE Dec 25, 2026. The orchestrator stays the ONE manager; NUC 1 runs no worker 
 - **Dropped or cancelled work is never auto-retried.** A piece whose job state is dropped or cancelled, or whose plan/brief is marked dropped/cancelled, or whose plan note says that stem is dropped or cancelled, is not retried by the brain or by the rules fallback. A normal failed piece with empty or tiny output is still retried.
 - **Live Reviewer slot unchanged.** review_gate.py, review_runner.py, reviewer_slot.py and reviewer.json stay byte-identical and wired. There is no reviewer_gate.py.
 - **Inert default.** Without ALLOW-PROACTIVE, behavior is identical to the non-proactive orchestrator: no proactive state file, no brain call, no auto-pull.
-- **Model and rules unchanged.** Brain stays DeepSeek V4.1 Flash, context_length 1000000, never Nebius. NUC 2/NUC 3 and future NUC 4 = workers gated by 92% / 1.2 GB; NUC 1 = head, no subagents; Scar always synced, never a worker; Acer never a worker. Background crons stay deliver=local.
+- **Model and rules unchanged.** Brain stays DeepSeek V4.1 Flash, context_length 1000000, never Nebius. NUC 2/NUC 3 and future NUC 4 = workers gated by fresh live RAM under 92% with at most 14 running jobs (no reserve); NUC 1 = head, no subagents; Scar always synced, never a worker; Acer never a worker. Background crons stay deliver=local.
 
 ## 8. Finish to verified completion, never stop midway
 
@@ -812,7 +812,7 @@ Big effort, small message. Boss sees the result of the digging, not the digging.
 ## 12. Fan out and swarm
 
 ### 12.1 Where work runs
-- NUC 2 and NUC 3 only. Gate 92% RAM each, reserve 1.2 GB, no artificial job-count cap, packs to 92% / 1.2 GB. If both are full, jobs wait.
+- NUC 2 and NUC 3 only. Gate fresh live RAM under 92% each with at most 14 running jobs, no reserve. If both are full, jobs wait.
 - NUC 1 is the head and runs no subagents. No delegate_task there.
 - Scar: never, unless Boss asks. Acer: out of rotation.
 
@@ -1536,6 +1536,6 @@ Real lessons behind these, from LESSONS.md: apply a correction and read the file
 
 
 ## Boss rule (Dec 25, 2026, 5:45 PM PT): max speed, max parallel subagents
-- Finish every Boss task as fast as possible. Fan out as many parallel DeepSeek subagents as worker RAM allows: up to 92% RAM with a 1.2 GB free reserve on NUC 2, NUC 3 and NUC 4, zero artificial cap. Main chat or the orchestrator may split; always go wide.
+- Finish every Boss task as fast as possible. Fan out as many parallel DeepSeek subagents as worker RAM allows: up to the router gate of fresh live RAM under 92% with at most 14 running jobs per worker on NUC 2, NUC 3 and NUC 4. Main chat or the orchestrator may split; always go wide.
 - Never ration DeepSeek tokens; burn them for speed and parallelism. Keep Claude Sonnet and Opus lean with compact staged diffs under 12KB.
 - Never make Boss hurry: split aggressively upfront, keep workers saturated, auto-chain the next step immediately with no idle gaps, and push straight to completion.
