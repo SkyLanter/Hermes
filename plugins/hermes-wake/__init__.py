@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import sys
 import threading
+import time
 from pathlib import Path
 
 _PKG_DIR = Path(__file__).resolve().parent
@@ -53,8 +54,30 @@ DEFAULTS = dict(E.DEFAULTS, **{
 })
 
 
-def _msg_event_id(text):
-    return "boss_message:" + hashlib.sha256(str(text).encode("utf-8", "replace")).hexdigest()[:12]
+MSG_DEDUPE_SECONDS = 10.0
+
+
+def _msg_event_id(text, now=None, recent=None):
+    """Event id for one Boss message.
+
+    The gateway and LLM hooks fire for the same message seconds apart and must share an
+    id (recent maps text hash -> (first_seen_ts, event_id) for MSG_DEDUPE_SECONDS). The
+    same words sent again later get a fresh id, so a repeated "todo" or "subs" still
+    nudges instead of being dropped forever by a pure content hash.
+    """
+    h = hashlib.sha256(str(text).encode("utf-8", "replace")).hexdigest()[:12]
+    now = time.time() if now is None else float(now)
+    if recent is None:
+        return "boss_message:%s:%d" % (h, int(now * 1000))
+    hit = recent.get(h)
+    if hit and (now - hit[0]) < MSG_DEDUPE_SECONDS:
+        return hit[1]
+    ev = "boss_message:%s:%d" % (h, int(now * 1000))
+    recent[h] = (now, ev)
+    if len(recent) > 64:
+        for key in sorted(recent, key=lambda k: recent[k][0])[:len(recent) - 64]:
+            recent.pop(key, None)
+    return ev
 
 
 class CtxHost:
@@ -135,12 +158,14 @@ def register(ctx):
         # Never swallow silently: prime() will re-prime the nudge source and report the fallback.
         engine.nudge_prime_error = f"{type(exc).__name__}: {exc}"
 
+    recent_messages = {}
+
     def pre_llm_call(user_message=None, platform=None, **_kw):
         try:
             text = user_message if isinstance(user_message, str) else ""
             if text and not text.lstrip().startswith(WAKE_PREFIX) and platform not in ("subagent", "cron"):
                 engine.set_turn_active(True)
-                engine.nudge(_msg_event_id(text), "boss message")
+                engine.nudge(_msg_event_id(text, recent=recent_messages), "boss message")
         except Exception:
             pass
         return None
@@ -149,7 +174,7 @@ def register(ctx):
         try:
             text = getattr(event, "text", None) if event is not None else None
             if isinstance(text, str) and text.strip() and not text.lstrip().startswith(WAKE_PREFIX):
-                engine.nudge(_msg_event_id(text), "boss message")
+                engine.nudge(_msg_event_id(text, recent=recent_messages), "boss message")
         except Exception:
             pass
         return None

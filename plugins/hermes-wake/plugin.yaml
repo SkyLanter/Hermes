@@ -1,5 +1,5 @@
 name: hermes-wake
-version: "0.3.0"
+version: "0.3.1"
 manifest_version: 2
 description: >-
   Hidden 24/7 hyper proactive wake: every 2 minutes it always acts first (fixes a broken gateway, relaunches blocked work, starts the next todo when idle, watches gateways/queue/PRs) and carries one short plain report line whenever it acted; at once on a nudge (new Boss message,

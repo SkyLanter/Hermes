@@ -61,6 +61,25 @@ no vault note was created, no cron was touched. Staged on NUC3.
 4. Note write-back self-trigger: the engine refreshes the note hash baseline after its own
    `(wake)` append so the next tick stays no_change (tested).
 
+## Event reporting and quiet-hours fixes
+
+1. Nudge events blocked by `nudge_cooldown`, or by an active turn for non-direct kinds
+   (handoff, jobdir, result), are no longer marked seen and dropped: the event stays in
+   `pending` and fires on the first poll after the block clears. Direct/boss_message/timer
+   nudges during an active turn are still consumed, since the turn already handles them.
+2. A burst of events in one poll (for example two handoffs written before one poll) keeps the
+   rest of the burst in `pending`; every event is delivered instead of only the first.
+3. Quiet-hour exemptions fire once per source. The engine stores the exemption keys (todo id
+   + due date, background item id + text hash, snapshot flag) in `quiet_exempt_seen` in the
+   state file and persists them across restart, so an old overdue todo or a stale "finished
+   report" note line no longer wakes every timer tick all night. A new due item, a changed
+   finished-report item, or a scan/nudge exemption still wakes once.
+4. Boss message event ids use a 10 s dedupe window per text hash plus a timestamp nonce, so
+   the gateway and LLM hooks for one message still share an id, while the same word sent
+   again later ("todo", "subs") is a new event instead of a permanent duplicate.
+5. Regression tests: `tests/test_wake_event_reporting.py` (9 cases); each defect failed before
+   the fix and the full wake suite passes after it.
+
 ## Main chat turn path speed (PR speed/wake-turn-path, staged only)
 
 Measured on NUC3 with a 1000-folder results fixture, a 96 KB RESULTS-FOR-HERMES.md and the real
