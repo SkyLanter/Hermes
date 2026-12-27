@@ -548,6 +548,36 @@ class TestDispatcherParallel(unittest.TestCase):
         j["attempts"] = [{"key": "k1", "state": "failed", "exit": 1}]
         self.assertEqual(d.live_pending("nuc2"), [], "a queued job after a dead attempt is not held pending")
 
+    def test_52i_dead_current_key_attempt_without_report_entry_is_stale(self):
+        # A running job whose latest attempt on its current key already died is dead evidence even
+        # when the worker report has no jobs entry for that key. The pending name must not hold it.
+        j = mkjob("j1")
+        j.update({"state": "running", "device": "nuc2", "key": "j1__a1", "attempt": 1,
+                  "counted_attempts": 1, "started": time.time() - 600,
+                  "attempts": [{"key": "j1__a1", "state": "failed", "exit": 1}]})
+        env, d, _ = self.make(make_cfg(DEV2), [j], {"nuc2": 50, "nuc3": 50})
+        d.reports = {"nuc2": self._rep(["j1__a1"], jobs={}), "nuc3": self._rep([])}
+        self.assertEqual(d.live_pending("nuc2"), [],
+                         "dead latest attempt on the current key drops the pending name")
+        d.collect(make_cfg(DEV2))
+        self.assertEqual(j["state"], "queued", "no pending hold, started past 120 s: requeued")
+
+    def test_52j_dead_evidence_within_120s_holds_job_until_started_guard_passes(self):
+        # Dead evidence drops the pending name at once, but collect still keeps the 120 s started-at
+        # guard before requeuing a job the worker report has no jobs entry for.
+        j = mkjob("j1")
+        j.update({"state": "running", "device": "nuc2", "key": "j1__a1", "attempt": 1,
+                  "counted_attempts": 1, "started": time.time() - 30,
+                  "attempts": [{"key": "j1__a1", "state": "failed", "exit": 1}]})
+        env, d, _ = self.make(make_cfg(DEV2), [j], {"nuc2": 50, "nuc3": 50})
+        d.reports = {"nuc2": self._rep(["j1__a1"], jobs={}), "nuc3": self._rep([])}
+        self.assertEqual(d.live_pending("nuc2"), [])
+        d.collect(make_cfg(DEV2))
+        self.assertEqual(j["state"], "running", "started 30 s ago: the 120 s guard holds the requeue")
+        j["started"] = time.time() - 600
+        d.collect(make_cfg(DEV2))
+        self.assertEqual(j["state"], "queued", "past the guard the dead-evidence job is requeued")
+
     def test_52f_can_take_and_pick_have_no_pending_projection_math(self):
         src = inspect.getsource(disp.D.can_take) + inspect.getsource(disp.D.pick)
         for banned in ("pending_pct", "projected"):

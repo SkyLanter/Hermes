@@ -867,14 +867,15 @@ class D:
             return True  # orphan: no router job owns this pending name, nothing it could hold
         if owner.get("state") in PENDING_DEAD_STATES:
             return True
-        # Key reuse: only the latest attempt with this key decides. A running retry keeps its
-        # protection only for the job's current key; an old attempt's key is stale while it retries.
+        # Key reuse: only the latest attempt with this key decides. A dead latest attempt drops the
+        # name even when the job is still marked running on that key (dead evidence the piece ended);
+        # an old attempt's key is stale while the job retries under a newer key.
         last = None
         for a in (owner.get("attempts") or []):
             if a.get("key") == key:
                 last = a
         current_key = owner.get("state") == "running" and key == owner.get("key")
-        if last is not None and last.get("state") in PENDING_DEAD_STATES and not current_key:
+        if last is not None and last.get("state") in PENDING_DEAD_STATES:
             return True
         if not (current_key and last is not None and last.get("state") not in PENDING_DEAD_STATES):
             # A running retry with a reused key keeps its protection even if the worker report still
@@ -944,6 +945,9 @@ class D:
                     continue
                 if j["key"] in self.live_pending(name, rep):
                     continue
+                # The pending name is gone or dead, but the worker report has no job entry for the
+                # key yet: keep the 120 s started-at guard so a fresh launch's report lag cannot
+                # requeue a piece the worker just started. After the guard the job is requeued.
                 if time.time() - j["started"] > 120:
                     self.requeue(c, j, "job vanished on worker")
                 continue
