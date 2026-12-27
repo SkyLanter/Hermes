@@ -46,7 +46,15 @@ pub struct CacheDoc {
     pub cached_at_unix: i64,
     pub cached_at_pt: String,
     pub max_age_secs: i64,
+    /// Identity of the config and host that produced this snapshot.
+    pub config_id: Option<String>,
     pub snapshot: Json,
+}
+
+/// Hash of the effective config and host, so a cache written under one
+/// config/profile/host is never served to a caller with different settings.
+pub fn config_fingerprint(cfg: &crate::config::Config, host: &str) -> String {
+    crate::sha256::sha256_hex(format!("{}\n{:?}", host, cfg).as_bytes())
 }
 
 /// A non-positive or missing max age falls back to the 30 minute default.
@@ -79,11 +87,24 @@ fn num(n: i64) -> Json {
 
 /// Build the on-disk cache document wrapping a snapshot with its PT timestamp.
 pub fn wrap_doc(snapshot: &Json, now: i64, max_age_secs: i64) -> Json {
+    wrap_doc_with_id(snapshot, now, max_age_secs, None)
+}
+
+/// Same as `wrap_doc`, also recording the config/host identity that produced it.
+pub fn wrap_doc_with_id(
+    snapshot: &Json,
+    now: i64,
+    max_age_secs: i64,
+    config_id: Option<&str>,
+) -> Json {
     let mut doc = Json::obj();
     doc.insert("schema", Json::str(SCHEMA));
     doc.insert("cached_at_unix", num(now));
     doc.insert("cached_at_pt", Json::str(&tp::pt_datetime(now)));
     doc.insert("max_age_secs", num(effective_max_age(max_age_secs)));
+    if let Some(id) = config_id {
+        doc.insert("config_id", Json::str(id));
+    }
     doc.insert("snapshot", snapshot.clone());
     doc
 }
@@ -121,6 +142,13 @@ pub fn parse_doc(text: &str) -> Result<CacheDoc, String> {
             _ => return Err("cache_corrupt: bad max_age_secs".to_string()),
         },
     };
+    let config_id = match v.get("config_id") {
+        None => None,
+        Some(x) => match x.as_str() {
+            Some(s) if !s.is_empty() => Some(s.to_string()),
+            _ => return Err("cache_corrupt: bad config_id".to_string()),
+        },
+    };
     let snapshot = v
         .get("snapshot")
         .filter(|s| s.as_obj().is_some())
@@ -138,6 +166,7 @@ pub fn parse_doc(text: &str) -> Result<CacheDoc, String> {
         cached_at_unix,
         cached_at_pt: cached_at_pt.to_string(),
         max_age_secs,
+        config_id,
         snapshot,
     })
 }
@@ -208,7 +237,18 @@ pub fn write_cache(
     now: i64,
     max_age_secs: i64,
 ) -> Result<(), String> {
-    let doc = wrap_doc(snapshot, now, max_age_secs);
+    write_cache_with_id(path, snapshot, now, max_age_secs, None)
+}
+
+/// Same as `write_cache`, also recording the config/host identity.
+pub fn write_cache_with_id(
+    path: &Path,
+    snapshot: &Json,
+    now: i64,
+    max_age_secs: i64,
+    config_id: Option<&str>,
+) -> Result<(), String> {
+    let doc = wrap_doc_with_id(snapshot, now, max_age_secs, config_id);
     let text = format!("{}\n", doc.to_pretty());
     write_atomic(&path.to_string_lossy(), &text)
 }
@@ -243,14 +283,37 @@ pub fn load_or_collect<F: FnOnce(i64) -> Json>(
     max_age_secs: i64,
     collect_live: F,
 ) -> (Json, CacheInfo) {
+    load_or_collect_for(cache_path, now, max_age_secs, None, collect_live)
+}
+
+/// Like `load_or_collect`, and when `config_id` is given the cached document
+/// must carry the same identity; a missing or different identity is a miss so
+/// another config/profile/host never serves its snapshot to this caller.
+pub fn load_or_collect_for<F: FnOnce(i64) -> Json>(
+    cache_path: Option<&Path>,
+    now: i64,
+    max_age_secs: i64,
+    config_id: Option<&str>,
+    collect_live: F,
+) -> (Json, CacheInfo) {
     let max = effective_max_age(max_age_secs);
     let mut prior_reason = String::from("no_cache_path");
 
     if let Some(path) = cache_path {
         match read_cache(path) {
             Ok(doc) => {
+                let id_ok = match config_id {
+                    None => true,
+                    Some(want) => doc.config_id.as_deref() == Some(want),
+                };
                 let (fresh, age, reason) = evaluate(doc.cached_at_unix, now, max);
-                if fresh {
+                if !id_ok {
+                    prior_reason = if doc.config_id.is_none() {
+                        "config_identity_missing".to_string()
+                    } else {
+                        "config_mismatch".to_string()
+                    };
+                } else if fresh {
                     let info = CacheInfo {
                         source: "cache",
                         hit: true,
@@ -264,8 +327,9 @@ pub fn load_or_collect<F: FnOnce(i64) -> Json>(
                     };
                     let snap = annotate(doc.snapshot, &info);
                     return (snap, info);
+                } else {
+                    prior_reason = reason;
                 }
-                prior_reason = reason;
             }
             Err(e) => prior_reason = e,
         }
@@ -274,7 +338,7 @@ pub fn load_or_collect<F: FnOnce(i64) -> Json>(
     let collected = collect_live(now);
     let mut write_error = None;
     if let Some(path) = cache_path {
-        if let Err(e) = write_cache(path, &collected, now, max) {
+        if let Err(e) = write_cache_with_id(path, &collected, now, max, config_id) {
             write_error = Some(e);
         }
     }
