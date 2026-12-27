@@ -688,6 +688,31 @@ def acquire_lock_wait(path: Path, timeout_s: float = None, poll_s: float = LOCK_
             return lock
 
 
+def release_lock(lock):
+    """Explicitly unlock and close a tick lock handle. Safe on None and safe to call twice.
+
+    The OS releases the byte lock when the process exits or crashes, but unlocking first makes a
+    finished tick give the lock back at once on both Windows and POSIX instead of relying on the
+    close path. Nothing here deletes the lock file, so there is never a stale-lock file to guess at.
+    """
+    if lock is None:
+        return
+    try:
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_UN)
+    except (AttributeError, OSError, ValueError):
+        pass
+    try:
+        lock.close()
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
 def extract_plan(text: str):
     dec, found = json.JSONDecoder(), None
     for m in re.finditer(r"\{", text):
@@ -2305,7 +2330,7 @@ def tick_once(root: Path, *, live_queue: bool = False, manager_cmd=None, manager
             if not inbox_actionable(od):
                 break
     finally:
-        lock.close()
+        release_lock(lock)
     return 0
 
 
@@ -2383,7 +2408,7 @@ def main():
                 if not inbox_actionable(od, cache=cache) and not hyper_proactive.watch_inbox(od / "inbox"):
                     break
         finally:
-            lock.close()
+            release_lock(lock)
         return 0
 
     # ---- proactive-v2: brain runs OUTSIDE the orchestrator lock, behind a lease ----
@@ -2439,7 +2464,7 @@ def main():
                 timer.mark("reports")
                 planner_speed.finish_tick(od, timer, log=log, cache=cache)
             finally:
-                lock.close()
+                release_lock(lock)
             # A handoff that landed while the lock was held (for example during send_reports)
             # must be drained before think(), not after a whole brain call.
             if not inbox_actionable(od, cache=cache):
@@ -2482,7 +2507,7 @@ def main():
             timer.mark("reports")
             planner_speed.finish_tick(od, timer, log=log, cache=cache)
         finally:
-            lock.close()
+            release_lock(lock)
         if not inbox_actionable(od, cache=cache) and not hyper_proactive.watch_inbox(od / "inbox"):
             break
     return 0

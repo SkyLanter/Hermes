@@ -49,6 +49,12 @@ is still running at the deadline the tick logs it and exits 0; the lock is never
 over. A holder busy for longer than the wait (for example a long manager call) still picks
 up the handoff itself or leaves it for a later tick.
 
+Release is explicit: every tick site closes its lock through `release_lock()` (unlock, then
+close), so a finished tick hands the lock back at once and a safely repeatable call does not
+drop a live holder. A holder that crashes is released by the OS, because the lock is a byte
+lock on the open handle and not a PID file, so there is no stale lock file and PID reuse can
+never block a tick.
+
 ## Safe fallback
 
 `--watchdog` checks the heartbeat and the pid. If the heartbeat is fresh (<= 30 s) and
