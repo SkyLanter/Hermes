@@ -869,7 +869,10 @@ class LiveAdapters:
                     # remove the symlink itself, never its target, then rewrite the bytes.
                     try:
                         if raw.is_symlink():
-                            raw.unlink()
+                            try:
+                                raw.unlink()
+                            except OSError:
+                                raw.rmdir()  # Windows directory symlink / junction
                     except OSError:
                         failed.append(rel)
                         continue
@@ -895,7 +898,11 @@ class LiveAdapters:
                     raw.unlink()
                     return True
                 except OSError:
-                    return False
+                    try:
+                        raw.rmdir()  # Windows directory symlink / junction
+                        return True
+                    except OSError:
+                        return False
             resolved = raw.resolve()
             if root in resolved.parents and resolved.is_file():
                 try:
@@ -991,18 +998,12 @@ class LiveAdapters:
                     if _is_protected(p) and p not in touched and p not in ignored_hits_before]
         after = _run(["git", "rev-parse", "HEAD"], self.repo_dir, timeout=60)
         if after.returncode != 0 or not after.stdout.strip():
-            if touched:
-                _revert(touched)
-            else:
-                _restore_ignored()
+            _revert(touched)
             raise LoopError("git rev-parse HEAD failed after fixer: %s"
                             % after.stderr.strip()[:200])
         after_sha = after.stdout.strip()
         if not _is_hex_sha(after_sha):
-            if touched:
-                _revert(touched)
-            else:
-                _restore_ignored()
+            _revert(touched)
             raise LoopError("git rev-parse HEAD returned %r after fixer" % after_sha)
         if after_sha != sha:
             committed = _run(["git", "log", "--format=", "--name-only", "--no-renames", "-m", "-z",
@@ -1107,6 +1108,12 @@ class LiveAdapters:
                             "files restored from %s: %s)"
                             % (", ".join(push_hits), detail, ", ".join(removed) or "none",
                                sha[:12], ", ".join(kept) or "none"))
+        branch_ref = _run(["git", "rev-parse", "--verify", "refs/heads/%s" % branch_name],
+                          self.repo_dir, timeout=60)
+        if branch_ref.returncode != 0 or branch_ref.stdout.strip() != new_sha:
+            _revert([])
+            raise LoopError("branch %s is not at %s before push (found %s)"
+                            % (branch_name, new_sha[:12], branch_ref.stdout.strip()[:12] or "none"))
         push = _run(["git", "push", "origin", branch_name], self.repo_dir, timeout=300)
         if push.returncode != 0:
             raise LoopError("git push failed: %s" % push.stderr.strip()[:300])

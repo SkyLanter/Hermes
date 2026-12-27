@@ -1924,12 +1924,14 @@ class HardeningTests(unittest.TestCase):
                 self.skipTest("symlinks not available on this host")
             adapters = review_loop.LiveAdapters(tmp)
             adapters.resolve_head = lambda pr: SHA1
+            reviewer_calls = []
 
             def fake_run(argv, cwd, timeout=1500, stdin_text=None):
                 if argv[:2] == ["git", "rev-parse"]:
                     return SimpleNamespace(returncode=0, stdout=SHA1 + "\n", stderr="")
                 if argv[:2] == ["git", "status"]:
                     return SimpleNamespace(returncode=0, stdout="!! .env\0", stderr="")
+                reviewer_calls.append(argv)
                 return SimpleNamespace(returncode=0, stdout="REVIEW: PASS\n", stderr="")
 
             with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
@@ -1937,6 +1939,7 @@ class HardeningTests(unittest.TestCase):
                     with self.assertRaises(review_loop.LoopError) as ctx:
                         adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
             self.assertIn("is a symlink; refusing to review", str(ctx.exception))
+            self.assertEqual(reviewer_calls, [])
 
     def test_reviewer_runs_in_empty_workdir(self):
         adapters = review_loop.LiveAdapters(".")
