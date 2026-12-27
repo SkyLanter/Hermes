@@ -689,6 +689,40 @@ class TestDispatcherParallel(unittest.TestCase):
         pushed_before = len(env.pushes)
         d.tick()
         self.assertEqual(len(env.pushes), pushed_before, "the piece whose commit raised is never pushed twice")
+        saved = json.loads(Path(disp.STATEF).read_text(encoding="utf-8"))
+        row = (saved.get("jobs") or {}).get("j1") or {}
+        self.assertEqual(row.get("state"), "running",
+                         "the commit-error bookkeeping is persisted, so a restart cannot re-dispatch j1")
+        self.assertEqual(row.get("counted_attempts"), 1)
+
+    def test_63_no_spin_when_every_prepare_fails_or_only_failed_pushes_remain(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}}, dispatch_wait_max_s=5.0)
+        j = mkjob("j0", queued_at=1000)
+        j["state"] = "queued"
+        env, d, rep = self.make(cfg, [j], {"nuc2": 50})
+        # every prepare fails: the job is on a forbidden device, so nothing can be launched
+        calls = {"n": 0}
+        real_prep = d._prepare_launch
+
+        def refusing_prep(c, job, name):
+            calls["n"] += 1
+            return None
+
+        d.refresh_reports(cfg)
+        d._prepare_launch = refusing_prep
+        t0 = time.monotonic()
+        d.dispatch_ready(cfg)
+        self.assertLess(time.monotonic() - t0, 1.0,
+                        "all-refused batch must return at once, not wait out the 5 s deadline")
+        self.assertEqual(calls["n"], 1, "prepare is not retried in a tight loop in the same pass")
+        d._prepare_launch = real_prep
+        # only a failed push remains: the pass returns at once for the next tick
+        env.patch("push_brief", lambda name, dev, key, src: False)
+        d.refresh_reports(cfg)
+        t0 = time.monotonic()
+        d.dispatch_ready(cfg)
+        self.assertLess(time.monotonic() - t0, 1.0,
+                        "a failed push returns for the next tick, not the 5 s wait deadline")
 
     def test_62_batch_failed_reset_even_when_nothing_is_prepared(self):
         cfg = make_cfg(DEV2, dispatch_wait_max_s=0.1)

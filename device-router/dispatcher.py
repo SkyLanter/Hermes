@@ -997,13 +997,28 @@ class D:
                 try:
                     self._commit_launch(c, j, name, prep, notify=False)
                 except Exception as e:
-                    # The brief is already on the worker. Never leave the job queued for a second dispatch:
-                    # mark it running in memory, log the commit error, and keep committing the rest.
+                    # The brief is already on the worker. Do the same bookkeeping in a guarded way and
+                    # persist it, so a restart can never leave the job queued for a second dispatch.
                     log(f"COMMIT-ERR {j.get('id')} -> {name}: {e!r}")
-                    j.update({"state": "running", "device": name, "key": prep["key"],
-                              "started": time.time(), "last_progress": time.time()})
-                    j.pop("stalled", None)
-                    j.pop("stall_flagged", None)
+                    try:
+                        j["attempt"] = prep["attempt"]
+                        if prep["review_launch"]:
+                            j["review_loop_pending"] = False
+                        else:
+                            j["counted_attempts"] = prep["old_counted"] + 1
+                        j.update({"state": "running", "device": name, "key": prep["key"],
+                                  "started": time.time(), "last_progress": time.time()})
+                        for k in ("stalled", "stall_flagged", "stall_flag_act"):
+                            j.pop(k, None)
+                        j["history"].append({"t": time.time(), "event": "start", "device": name,
+                                             "key": prep["key"], "commit_error": repr(e)[:120]})
+                        self.last_launch[name] = time.time()
+                    except Exception as e2:
+                        log(f"COMMIT-ERR bookkeeping failed for {j.get('id')}: {e2!r}")
+                    try:
+                        self.save()
+                    except Exception as e2:
+                        log(f"COMMIT-ERR save failed for {j.get('id')}: {e2!r}")
                 launched.append((j, name))
             else:
                 self.reports.pop(name, None)
@@ -1014,14 +1029,13 @@ class D:
                 j, name = launched[0]
                 slack(c, f"[device-router] START {j['title']} on {name.upper()} ({j['difficulty']}, attempt {j.get('counted_attempts')})", j)
             else:
-                def _notify(item):
-                    j, name = item
+                # Serialized on purpose: slack() shares session/retry state, so it is never called
+                # from concurrent threads; a failed notice is logged and never blocks the batch.
+                for j, name in launched:
                     try:
                         slack(c, f"[device-router] START {j['title']} on {name.upper()} ({j['difficulty']}, attempt {j.get('counted_attempts')})", j)
                     except Exception as e:
                         log(f"SLACK-ERR {j.get('id')}: {e!r}")
-                with ThreadPoolExecutor(max_workers=min(len(launched), 32)) as ex:
-                    list(ex.map(_notify, launched))
         by_dev = {}
         for _j, name in launched:
             by_dev[name] = by_dev.get(name, 0) + 1
@@ -1470,6 +1484,11 @@ class D:
                     continue
                 if getattr(self, "_batch_failed", None):
                     return launches  # push failure, not RAM: let the next tick retry
+                # Nothing was prepared or launched (dropped, cap, refused device): do not spin on the
+                # same jobs until the wait deadline; the next tick re-reads them.
+                return launches
+            if failed_ids and not assignments:
+                return launches  # the only queued jobs left failed their push this tick: next tick
             if time.monotonic() >= deadline:
                 return launches
             if wait_s <= 0 or not self.has_live_worker(c):

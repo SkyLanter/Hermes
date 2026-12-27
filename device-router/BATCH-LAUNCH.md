@@ -31,8 +31,12 @@ pass in parallel instead of one piece every few seconds, and keep launching whil
 - 56: 30 queued pieces across nuc2 and nuc3 -> 28 launch in one batch pass (14 each), 2 stay queued, RAM is read
   exactly twice per worker (before and after the batch).
 - 57: a failed push inside a batch does not block the other pieces and does not count as an attempt.
-- 58: the dispatcher log carries one combined `BATCH-PASS launched N/M` line naming both workers.
+- 58: the dispatcher log carries one combined `BATCH-PASS launched N/M` line naming both workers (START notices are sent one at a time: slack() is not called from threads).
 - 59: dispatch_ready has no per-piece sleep and no "one piece at a time" break.
+- 60: at most MAX_PUSH_PER_DEVICE = 6 concurrent pushes per worker (below OpenSSH MaxStartups 10).
+- 61: a commit error is isolated per item, the piece stays running, the bookkeeping is persisted and it is never pushed twice.
+- 62: _batch_failed is reset at the top of launch_batch even when nothing was prepared.
+- 63: all-refused prepares or only-failed-pushes return at once (no 5 s deadline spin).
 - 23 and 27 updated to the batch contract: one reading after the batch; a reading at 93% after a batch stops
   further launches (20 queued -> 14 launched, 6 stay queued).
 
@@ -44,3 +48,5 @@ Run-log proof for this piece (captured in the job work folder, not committed; sc
 (28 concurrent pushes with 0.15s simulated SSH latency finish in under 1s, versus 4.2s one by one), then
 readings 93%/94% stop launches; scenario B: nuc3 at 95% at tick start,
 batch 1 fills nuc2 with 14, re-read shows nuc3 at 60%, batch 2 launches 6 in the same tick).
+
+Full file run: `Ran 54 tests in ...` / `OK` (tests 1 to 63, with 55 to 63 covering the batch pass).
