@@ -118,13 +118,20 @@ def parse_signature(text):
 
 
 def verdict_at_head(sig, sha):
-    """A completed verdict (PASS or FIX) for this head sha, or None."""
+    """A completed verdict (PASS, FAIL or FIX) for this head sha, or None.
+
+    Accepts the full head sha or a 7+ char prefix, the same rule as review_passed, and a
+    verdict with detail after it ("FAIL: reason") as the plain verdict tag.
+    """
     if not isinstance(sig, dict) or not sha or not all(_ok(sig.get(k)) for k, _ in FIELDS):
         return None
-    if str(sig.get("commit", "")).strip().lower() != str(sha).lower():
+    commit = str(sig.get("commit", "")).strip().lower()
+    head = str(sha).strip().lower()
+    if len(commit) < 7 or not (head.startswith(commit) or commit.startswith(head)):
         return None
     v = str(sig.get("verdict", "")).strip().upper()
-    return v if v in ("PASS", "FIX") else None
+    tag = re.split(r"[\s:]", v, maxsplit=1)[0]
+    return tag if tag in ("PASS", "FAIL", "FIX") else None
 
 
 def review_passed(sig, sha):
@@ -210,6 +217,15 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
         return "not priority"
     if pr.get("state") != "OPEN" or pr.get("isDraft") or pr.get("merged"):
         return "not ready"
+    if pr.get("baseRefName") != "main":
+        return "not main"
+    files = pr.get("files")
+    if not isinstance(files, list) or not files:
+        return "no files"
+    for f in files:
+        path = str((f.get("path") if isinstance(f, dict) else f) or "")
+        if path.replace("\\", "/").split("/")[-1].lower() == "soul.md":
+            return "protected file"
     if rec.get("status") == "merged" and rec.get("sha") and rec.get("sha") == pr.get("headRefOid"):
         return "already merged"
     if not review_passed(sig or {}, pr.get("headRefOid")):
@@ -282,9 +298,9 @@ def relaunch_block_reason(plan, rec, now=None):
     reviewer = plan.get("reviewer")
     if (isinstance(reviewer, dict) and reviewer.get("status") == "exhausted") or "review" in str(plan.get("hold") or "").lower():
         return "review"
-    if not identity_values(plan):
-        return "host missing"
-    if not code_hosts_ok(plan):
+    # Placement is the device-router's job, so a plan with no identity field is allowed;
+    # any identity field present must be a permitted worker (NUC 2 / NUC 3).
+    if identity_values(plan) and not code_hosts_ok(plan):
         return "host not permitted"
     note = str(plan.get("note") or plan.get("blocked_reason") or "")
     if STICKY.search(note) or not TRANSIENT.search(note):
@@ -326,7 +342,7 @@ def relaunch_blocked(plans, st, launch, get_plan, now=None):
     return launched
 
 
-def run_tick(prs, plans, sigs, st, ops, checks_for=None, now=None):
+def run_tick(prs, plans, sigs, st, ops, checks_for=None, now=None, report=None):
     """Run one workflow automation tick: review, then safe merge, then relaunch. Never raises."""
     done_cb = getattr(ops, "review_done", None)
     active_cb = getattr(ops, "review_active", None)
@@ -337,14 +353,19 @@ def run_tick(prs, plans, sigs, st, ops, checks_for=None, now=None):
             return True
         return review_passed((sigs or {}).get(str(number)) or {}, sha)
 
-    def safe(fn):
+    def safe(fn, name):
         try:
             return fn()
-        except Exception:
+        except Exception as exc:
+            if report:
+                try:
+                    report(f"WORKFLOW {name} ERROR {type(exc).__name__}")
+                except Exception:
+                    pass
             return []
 
     return {
-        "reviewed": safe(lambda: auto_review(prs, st, ops.review, now, done=_done, active=active_cb, sigs=sigs)),
-        "merged": safe(lambda: auto_merge(prs, sigs, st, ops, checks_for, now)),
-        "relaunched": safe(lambda: relaunch_blocked(plans, st, ops.relaunch, ops.get_plan, now)),
+        "reviewed": safe(lambda: auto_review(prs, st, ops.review, now, done=_done, active=active_cb, sigs=sigs), "review"),
+        "merged": safe(lambda: auto_merge(prs, sigs, st, ops, checks_for, now), "merge"),
+        "relaunched": safe(lambda: relaunch_blocked(plans, st, ops.relaunch, ops.get_plan, now), "relaunch"),
     }
