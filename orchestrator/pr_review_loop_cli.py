@@ -76,7 +76,9 @@ def default_config(script_dir):
             data = {}
         for rv in data.get("reviewers") or []:
             name = str(rv.get("name") or "").lower()
-            key = "deepseek" if "deepseek" in name else "opus" if "opus" in name or "claude" in name else None
+            # "opus" is the engine's Claude reviewer slot; reviewer.json may fill it with Sonnet.
+            key = ("deepseek" if "deepseek" in name
+                   else "opus" if any(w in name for w in ("opus", "sonnet", "claude")) else None)
             if key and key not in cfg.get("reviewers", {}):
                 cfg.setdefault("reviewers", {})[key] = dict(rv)
     return cfg

@@ -9,7 +9,7 @@ Contract pinned by these tests:
 - reviewer.json new shape: enabled bool, require_all bool (default true), reviewers list of
   {name, provider, model, cli}. Generic fixtures below use opus-5.6 (claude-cli, claude.exe) and
   codex (codex-cli, codex.cmd); the shipped orchestrator/reviewer.json (deepseek-1214 first on
-  custom:openkodo, then opus-5.6 on claude-cli) is pinned by Shipped tests.
+  custom:openkodo, then sonnet-5.6 on claude-cli) is pinned by Shipped tests.
 - reviewer_slot.load(path) accepts both shapes and rejects bad entries with a clear error;
   require_all defaults to true when absent (gate and runner apply that default, load keeps the
   file's own keys). Old single-entry files keep loading and line_for() output identical, and
@@ -245,17 +245,17 @@ class Shipped(Base):
         path = Path(reviewer_slot.__file__).with_name("reviewer.json")
         return path, reviewer_slot.load(path)
 
-    def test_shipped_config_deepseek_first_opus_second(self):
+    def test_shipped_config_deepseek_first_sonnet_second(self):
         import reviewer_slot
         _path, cfg = self.shipped_cfg()
         self.assertIs(cfg["enabled"], False)
         self.assertIs(cfg["require_all"], True)
         self.assertIs(cfg["loop_on_no"], True)
         rs = reviewer_slot.reviewers_of(cfg)
-        self.assertEqual([r["name"] for r in rs], ["deepseek-1214", "opus-5.6"])
+        self.assertEqual([r["name"] for r in rs], ["deepseek-1214", "sonnet-5.6"])
         self.assertEqual((rs[0]["provider"], rs[0]["model"], rs[0]["cli"]),
                          ("custom:openkodo", "deepseek-v4.1-flash-1214", "hermes"))
-        self.assertEqual((rs[1]["provider"], rs[1]["model"]), ("claude-cli", "opus-5.6"))
+        self.assertEqual((rs[1]["provider"], rs[1]["model"]), ("claude-cli", "claude-sonnet-5-6"))
 
     def test_hermes_reviewer_uses_query_file(self):
         import review_runner
@@ -317,9 +317,9 @@ class Shipped(Base):
         first = new["reviewers"][0]
         self.assertEqual((first["provider"], first["model"], first["cli"]),
                          ("claude-cli", "opus", reviewer_slot.CLAUDE_EXE))
-        self.assertEqual(new["reviewers"][1]["name"], "opus-5.6")
+        self.assertEqual(new["reviewers"][1]["name"], "sonnet-5.6")
         on = reviewer_slot.line_for(dict(cfg, enabled=True))
-        self.assertIn("2 reviewers (deepseek-1214, opus-5.6)", on)
+        self.assertIn("2 reviewers (deepseek-1214, sonnet-5.6)", on)
         self.assertNotIn("can't review", on)
 
     def test_off_works_with_malformed_reviewers(self):
@@ -432,7 +432,7 @@ class Shipped(Base):
         x = reviewer_slot.apply_choice(cfg, None, "codex-cli", None)
         first = x["reviewers"][0]
         self.assertEqual((first["provider"], first["model"], first["cli"]), ("codex-cli", "codex", "codex"))
-        self.assertEqual(x["reviewers"][1]["name"], "opus-5.6")
+        self.assertEqual(x["reviewers"][1]["name"], "sonnet-5.6")
 
     def test_opus_command_uses_canonical_model_id(self):
         import review_runner
@@ -973,9 +973,9 @@ class OpusClaudeCliOnly(Base):
                      "use deepseek on opencode-go as reviewer"):
             action, model, provider = reviewer_slot.parse(text)
             rs = reviewer_slot.reviewers_of(reviewer_slot.apply_choice(shipped, model, provider))
-            self.assertEqual(rs[1]["name"], "opus-5.6")
+            self.assertEqual(rs[1]["name"], "sonnet-5.6")
             self.assertEqual((rs[1]["provider"], rs[1]["model"], rs[1]["cli"]),
-                             ("claude-cli", "opus-5.6", reviewer_slot.CLAUDE_EXE))
+                             ("claude-cli", "claude-sonnet-5-6", reviewer_slot.CLAUDE_EXE))
             self.assertFalse(any(r["provider"] != "claude-cli" and reviewer_slot.CLAUDE_RE.match(r["model"])
                                  for r in rs))
 
