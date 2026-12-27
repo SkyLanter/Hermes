@@ -1,7 +1,8 @@
 # Batch launch pass in device-router (opt-in)
 
 Piece o-20a2fc4a6c9f-p1s2 (W-20261226-154312-2a1573). Goal: the dispatcher can launch many queued pieces per
-pass in parallel instead of one piece every few seconds, and keep launching while a real RAM reading is under 92%.
+pass in parallel instead of one piece every few seconds, and keep launching while a real RAM reading is under 92%
+and leaves the 1.2 GB free-RAM reserve.
 
 ## Off by default: the real_ram_only rule still wins
 
@@ -33,8 +34,9 @@ that goes with updating the rule flag and prompt text; the code and docs here do
   next tick); the failed job itself is not retried in a tight loop inside the same tick. START
   notifications are sent after the commits one at a time, never from concurrent threads (`slack()`
   shares session/retry state); a failed notice is logged and never blocks the batch.
-- No RAM projection, no pending projection, no reserve: the batch uses the real reading already taken, and
-  the worker's RAM is read once per worker after the whole batch (in parallel), never once per piece.
+- The gate is 92% of REAL RAM plus the 1.2 GB free-RAM reserve (`device-router/ram_gate.py`), judged on the
+  worker's real reading only: no RAM projection and no pending projection. The worker's memory is read once
+  per worker after the whole batch (in parallel), never once per piece.
 - If the real reading after a batch is still under 92% (and the worker still has cap room with queued work
   left), the next batch launches immediately in the same tick. Once a real reading is at or above 92%, that
   worker takes no more pieces until a later fresh reading drops below 92% (the existing bounded wait loop
@@ -83,3 +85,13 @@ for the failing item; 57 also checks the failed worker's reading is dropped and 
 pass; 64 checks a slack error on a one-piece batch never escapes). The whole device-router/tests folder
 runs 100 tests: 99 pass; test_same_pass_launch test_03 (no room: one RAM read per pass) is a known
 pre-existing failure on main, reproduced on a pristine main checkout.
+
+
+## Real-RAM gate source (`device-router/ram_gate.py`)
+
+Both workers (NUC 2, NUC 3) share one gate: RAM percent must be under `RAM_GATE_MAX = 92.0` of real physical
+memory AND real free RAM must stay at or above `RAM_RESERVE_GB = 1.2` GB. `read_real_memory()` reads the OS
+(GlobalMemoryStatusEx on Windows, /proc/meminfo on Linux), never an estimate. `worker_report_fields()` returns
+`ram`, `ram_total_gb`, `mem_free_gb`, `ram_total_bytes`, `mem_free_bytes` for `worker.py --report` to merge in;
+the dispatcher accepts `mem_free_gb` or `mem_free_bytes`, falls back to `ram_total_gb`/`ram_total_bytes` with
+the live percent, and applies the same boundary math in `gate_from_report()`.

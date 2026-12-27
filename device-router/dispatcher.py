@@ -8,10 +8,11 @@ dropped on any machine reaches the NUC). Optional header lines at the very top o
 Routing (config.json, all values editable live):
   * Filesystem routing by config.json devices. Scar and Acer are NEVER selected (hard-coded), whatever the config says.
   * The head NUC 1 (device "nuc"/"nuc1", or any device marked head) is NEVER selected: it coordinates only.
-  * Worker utilization: every ready queued job is launched to the least-loaded eligible device whose LIVE RAM
-    reading is under the single 92% gate and which has fewer than max_jobs running (hard cap 14). There is no
-    RAM reserve, no pre-estimate, no projected/pending RAM and no avoid lock: room is judged on the real live
-    reading only, and the 92% RAM gate (RAM_GATE_MAX) is the only RAM threshold.
+  * Worker utilization: every ready queued job is launched to the least-loaded eligible device whose LIVE REAL
+    RAM reading is under the 92% gate and leaves at least the 1.2 GB free-RAM reserve, and which has fewer
+    than max_jobs running (hard cap 14). No pre-estimate, no projected/pending RAM and no avoid lock: room is
+    judged on the real live reading only, through ram_gate.gate_from_report (RAM_GATE_MAX = 92.0% of real
+    RAM, RAM_RESERVE_GB = 1.2 GB free; the worker report carries mem_free_gb / ram_total_gb or exact bytes).
   * Default dispatch is one piece at a time (config batch_launch false or absent, matching the real_ram_only
     rule dispatch_one_at_a_time = true): after each launch that device's RAM is read again before the next
     launch decision. With config "batch_launch": true each pass batches every eligible queued piece per
@@ -37,6 +38,14 @@ import ctypes, json, os, re, shutil, sqlite3, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+try:
+    import ram_gate as _ram_gate
+except Exception:  # loaded by path when device-router is not on sys.path (tests, staged copies)
+    import importlib.util as _ilu
+    _rg_spec = _ilu.spec_from_file_location("device_router_ram_gate", Path(__file__).resolve().with_name("ram_gate.py"))
+    _ram_gate = _ilu.module_from_spec(_rg_spec)
+    _rg_spec.loader.exec_module(_ram_gate)
+
 # Env overrides exist so tests can point every path at a temp folder; production leaves them unset.
 BASE = Path(os.environ.get("DEVICE_ROUTER_BASE") or r"C:\AI\device-router")
 SHARED = Path(os.environ.get("DEVICE_ROUTER_SHARED") or r"C:\AI\shared\jobs")
@@ -51,7 +60,8 @@ LOG = BASE / "dispatcher.log"
 PY_REMOTE = r"C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe"
 WORKER = r"C:\AI\device-router\worker.py"
 # Hard safety ceilings. Config may make these stricter, never looser.
-RAM_GATE_MAX = 92.0        # the ONLY RAM gate/reserve constant: no job is launched at or above this live RAM percent
+RAM_GATE_MAX = _ram_gate.RAM_GATE_MAX      # 92.0% of REAL RAM: no launch at or above this live reading
+RAM_RESERVE_GB = _ram_gate.RAM_RESERVE_GB  # 1.2 GB real free RAM that must stay available at the gate
 MAX_JOBS_PER_DEVICE = 14   # hard cap of concurrent jobs on one worker
 DISPATCH_WAIT_S = 0.25     # short wait between live RAM re-checks when all workers are full
 MAX_PUSH_PER_DEVICE = 6    # concurrent brief pushes per worker: below OpenSSH MaxStartups default 10
@@ -903,11 +913,11 @@ class D:
         last = float(self.last_launch.get(name, 0))
         if float(rep.get("at", 0)) <= last:
             return None, "settling"  # need a RAM reading taken AFTER the last launch on this device
-        # The single 92% gate from the real live RAM reading only. Per-device config gates and any
-        # reserve/projection math are ignored so no worker is idled by a stale safety margin.
-        gate = RAM_GATE_MAX
-        if rep["ram"] >= gate:
-            return False, f"RAM {rep['ram']}% >= {gate}%"
+        # 92% of real RAM plus the 1.2 GB free-RAM reserve, from the worker's real live memory fields.
+        # Per-device config gates and any projection math are ignored so no worker is idled by a stale margin.
+        ok_ram, why = _ram_gate.gate_from_report(rep)
+        if not ok_ram:
+            return False, why
         mj = self._job_cap(c, name)
         running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
         if running >= mj:
