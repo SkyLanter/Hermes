@@ -107,7 +107,7 @@ def _which(cli, which=shutil.which, exists=os.path.isfile):
 
 
 def build_diff(repo, sha, runner=subprocess.run, timeout=120) -> str:
-    """Exact `git diff origin/main...<sha>` for the given head sha, cut if huge."""
+    """Exact `git diff origin/main...<sha>` for the given head sha; over DIFF_CAP chars raises."""
     sha = _check_sha(sha)
     repo = str(repo)
     argv = ["git", "-C", repo, "diff", f"origin/main...{sha}"]
@@ -124,7 +124,8 @@ def build_diff(repo, sha, runner=subprocess.run, timeout=120) -> str:
     if not out.strip():
         raise ReviewError(f"git diff origin/main...{sha} is empty")
     if len(out) > DIFF_CAP:
-        out = out[:DIFF_CAP] + "\n[diff cut at 60KB]\n"
+        # Never review part of a diff and call it a verdict.
+        raise ReviewError(f"diff too large for one review ({len(out)} chars > {DIFF_CAP}); split the review")
     return out
 
 
@@ -166,8 +167,7 @@ def parse_verdict(text: str, expected_sha: str | None = None) -> dict:
         return invalid("empty-output")
 
     verdict_hits, bad_values = [], []
-    sha_hits = []
-    findings_at = None
+    sha_hits, findings_hits = [], []
     for i, line in enumerate(lines):
         m = VERDICT_RE.match(line)
         if m:
@@ -181,40 +181,50 @@ def parse_verdict(text: str, expected_sha: str | None = None) -> dict:
         if m:
             sha_hits.append(m.group(1).lower())
             continue
-        if FINDINGS_RE.match(line) and findings_at is None:
-            findings_at = i
+        if FINDINGS_RE.match(line):
+            findings_hits.append(i)
     if bad_values:
         return invalid("malformed-verdict")
     if not verdict_hits:
         return invalid("missing-verdict")
-    if len(set(verdict_hits)) > 1:
-        return invalid("conflicting-verdicts")
+    if len(verdict_hits) > 1:
+        # "each exactly once": a repeated marker line is never a valid verdict
+        return invalid("conflicting-verdicts" if len(set(verdict_hits)) > 1 else "duplicate-verdict")
     if not sha_hits:
         return invalid("missing-sha")
-    if len(set(sha_hits)) > 1:
-        return invalid("conflicting-shas")
+    if len(sha_hits) > 1:
+        return invalid("conflicting-shas" if len(set(sha_hits)) > 1 else "duplicate-sha")
     reviewed = sha_hits[0]
     if exp is not None and reviewed != exp:
         return invalid("wrong-sha", reviewed_sha=reviewed)
-    if findings_at is None:
+    if not findings_hits:
         return invalid("missing-findings", reviewed_sha=reviewed)
-    m = FINDINGS_RE.match(lines[findings_at])
-    parts = [m.group(1).strip()] if m.group(1).strip().lower() not in ("", "none") else []
-    for line in lines[findings_at + 1:]:
+    if len(findings_hits) > 1:
+        return invalid("duplicate-findings", reviewed_sha=reviewed)
+    verdict = verdict_hits[0]
+    at = findings_hits[0]
+    m = FINDINGS_RE.match(lines[at])
+    parts = [m.group(1).strip()] if m.group(1).strip() else []
+    for line in lines[at + 1:]:
         s = line.strip()
         if not s:
             continue
         if VERDICT_RE.match(s) or SHA_LINE_RE.match(s) or FINDINGS_RE.match(s):
             break
         parts.append(s)
-    findings = "\n".join(p for p in parts if p).strip()
-    if findings_at is not None and not findings:
-        # A PASS may say "none"; a FAIL with no text is malformed.
-        if verdict_hits[-1] == "FAIL":
+    text_findings = "\n".join(parts).strip()
+    is_none = text_findings.lower() in ("", "none")
+    if verdict == "FAIL":
+        if is_none:
             return invalid("missing-findings", reviewed_sha=reviewed)
-        findings = "none"
-    return {"verdict": verdict_hits[-1], "valid": True, "reviewed_sha": reviewed,
-            "findings": findings, "reason": None}
+        return {"verdict": "FAIL", "valid": True, "reviewed_sha": reviewed,
+                "findings": text_findings, "reason": None}
+    # PASS must carry exactly "none" (or an empty FINDINGS line): a PASS that lists
+    # problems is contradictory and is not a valid verdict.
+    if not is_none:
+        return invalid("pass-with-findings", reviewed_sha=reviewed)
+    return {"verdict": "PASS", "valid": True, "reviewed_sha": reviewed,
+            "findings": "none", "reason": None}
 
 
 def _result(name, model, sha, out, raw, returncode, command, error=None) -> dict:
@@ -343,6 +353,8 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     diff = Path(args.diff_file).read_text(encoding="utf-8") if args.diff_file else None
     if args.reviewer == "deepseek":
+        if args.model:
+            ap.error("--model only applies to the opus reviewer")
         res = run_deepseek_review(args.repo, args.sha, diff, timeout=args.timeout)
     else:
         res = run_opus_review(args.repo, args.sha, diff, timeout=args.timeout,
