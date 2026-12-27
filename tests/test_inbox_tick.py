@@ -408,14 +408,35 @@ class InboxTickTests(unittest.TestCase):
         self.assertEqual(seen.get("v"), "yes-1")
         self.assertIsNone(os.environ.get("HERMES_INBOX_TICK_TEST"))
         def slow_tick(*a, **k):
-            time.sleep(1.0)
+            time.sleep(0.8)
             return 0
         with mock.patch.object(orchestrator, "tick_once", slow_tick):
             t0 = time.monotonic()
-            rc, tail = inbox_tick.run_tick(root, timeout=0.1)
-        self.assertEqual(rc, 124)
-        self.assertIn("timed out", tail)
-        self.assertLess(time.monotonic() - t0, 0.9)
+            rc, tail = inbox_tick.run_tick(root, timeout=0.1, env={"HERMES_INBOX_TICK_TEST": "busy"})
+            self.assertEqual(rc, 124)
+            self.assertIn("timed out", tail)
+            self.assertLess(time.monotonic() - t0, 0.9)
+            # While the hung tick is alive, its env override stays and a second call fails fast.
+            self.assertEqual(os.environ.get("HERMES_INBOX_TICK_TEST"), "busy")
+            n_threads = threading.active_count()
+            t1 = time.monotonic()
+            rc2, tail2 = inbox_tick.run_tick(root, timeout=5, env={"HERMES_INBOX_TICK_TEST": "other"})
+            self.assertEqual(rc2, 124)
+            self.assertIn("already running", tail2)
+            self.assertLess(time.monotonic() - t1, 0.3)
+            self.assertEqual(threading.active_count(), n_threads)
+            self.assertEqual(os.environ.get("HERMES_INBOX_TICK_TEST"), "busy")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and os.environ.get("HERMES_INBOX_TICK_TEST") is not None:
+            time.sleep(0.05)
+        self.assertIsNone(os.environ.get("HERMES_INBOX_TICK_TEST"))
+
+    def test_claim_unknown_holder_counts_alive(self):
+        root = self.make_root()
+        f = root / "orchestrator" / "inbox" / "x.json"
+        claim = f.with_name(f.name + ".claim")
+        claim.write_text("not-a-pid", encoding="ascii")
+        self.assertTrue(orchestrator._claim_holder_alive(claim))
 
     # 12e. subprocess fallback path runs and its timeout branch returns 124
     def test_subprocess_fallback_runs_and_times_out(self):

@@ -96,32 +96,31 @@ def acquire_instance_lock(path: Path):
     return fh
 
 
-_ENV_LOCK = threading.Lock()
+_IN_PROCESS_BUSY = threading.Lock()
 
 
 def _in_process_tick(root, live_queue, manager_cmd, manager_timeout, log, env):
     """Run one in-process tick with env applied for the duration, restoring it afterwards."""
-    with _ENV_LOCK:
-        old = {}
+    old = {}
+    try:
+        if env:
+            for k, v in env.items():
+                k = str(k)
+                old[k] = os.environ.get(k)
+                os.environ[k] = str(v)
         try:
-            if env:
-                for k, v in env.items():
-                    k = str(k)
-                    old[k] = os.environ.get(k)
-                    os.environ[k] = str(v)
-            try:
-                import orchestrator as orch
-                code = orch.tick_once(root, live_queue=live_queue, manager_cmd=manager_cmd,
-                                      manager_timeout=int(manager_timeout or 300), log=log)
-                return int(code or 0), "in-process tick"
-            except Exception as e:
-                return 1, f"in-process tick failed: {type(e).__name__}: {e}"
-        finally:
-            for k, v in old.items():
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
+            import orchestrator as orch
+            code = orch.tick_once(root, live_queue=live_queue, manager_cmd=manager_cmd,
+                                  manager_timeout=int(manager_timeout or 300), log=log)
+            return int(code or 0), "in-process tick"
+        except Exception as e:
+            return 1, f"in-process tick failed: {type(e).__name__}: {e}"
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 def run_tick(root: Path, *, manager_cmd=None, manager_timeout=None, live_queue=False,
@@ -130,14 +129,21 @@ def run_tick(root: Path, *, manager_cmd=None, manager_timeout=None, live_queue=F
 
     timeout bounds both paths: the in-process tick runs on a worker thread and returns 124 if it
     is still running after `timeout` seconds (the thread is left to finish on its own); the
-    subprocess fallback is killed at `timeout`. env is applied to os.environ for the in-process
-    tick (restored afterwards) and to the child environment for the subprocess fallback.
+    subprocess fallback is killed at `timeout`. Only one in-process tick runs at a time: while a
+    previous (possibly hung) one is still alive, a new call returns 124 at once instead of
+    stacking threads. env is applied to os.environ for the in-process tick (restored when it
+    exits) and to the child environment for the subprocess fallback.
     """
     root = Path(root).resolve()
     if in_process:
+        if not _IN_PROCESS_BUSY.acquire(blocking=False):
+            return 124, "in-process tick already running; skipped"
         result = {}
         def work():
-            result["r"] = _in_process_tick(root, live_queue, manager_cmd, manager_timeout, log, env)
+            try:
+                result["r"] = _in_process_tick(root, live_queue, manager_cmd, manager_timeout, log, env)
+            finally:
+                _IN_PROCESS_BUSY.release()
         th = threading.Thread(target=work, name="inbox-tick", daemon=True)
         th.start()
         th.join(timeout)

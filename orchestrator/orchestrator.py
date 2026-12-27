@@ -1447,12 +1447,18 @@ def _claim_holder_alive(mark: Path) -> bool:
     if os.name == "nt":
         try:
             import ctypes
+            from ctypes import wintypes
             kernel32 = ctypes.windll.kernel32
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
             handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
             if not handle:
-                return False
+                # 87 = ERROR_INVALID_PARAMETER: the PID is gone. Access denied means an unknown, live holder.
+                return kernel32.GetLastError() != 87
             try:
-                code = ctypes.c_ulong()
+                code = wintypes.DWORD()
                 ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
                 return bool(ok) and code.value == 259  # STILL_ACTIVE
             finally:
@@ -1488,10 +1494,35 @@ def claim_inbox_file(f: Path):
             return mark
         except FileExistsError:
             try:
-                age = time.time() - mark.stat().st_mtime
-                if age > CLAIM_STALE_S or not _claim_holder_alive(mark):
-                    mark.unlink(missing_ok=True)  # crashed holder: reclaim
+                st = mark.stat()
+                if time.time() - st.st_mtime <= CLAIM_STALE_S and _claim_holder_alive(mark):
+                    return None
+                # Move the stale claim aside atomically, then confirm we moved the same file we judged
+                # (a fresh claim created in between is put back, never deleted).
+                tomb = mark.with_name(f"{mark.name}.tomb.{os.getpid()}.{time.time_ns()}")
+                try:
+                    os.replace(mark, tomb)
+                except OSError:
                     continue
+                try:
+                    st2 = tomb.stat()
+                    same = st2.st_mtime_ns == st.st_mtime_ns and (not st.st_ino or st2.st_ino == st.st_ino)
+                except OSError:
+                    same = False
+                if not same:
+                    try:
+                        if not mark.exists():
+                            os.replace(tomb, mark)
+                        else:
+                            tomb.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    return None
+                try:
+                    tomb.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
             except OSError:
                 continue
             return None
