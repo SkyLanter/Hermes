@@ -400,7 +400,7 @@ class RealEngineIntegrationTests(unittest.TestCase):
             loop = engine.PrReviewLoop(
                 state_path,
                 adapters,
-                {"repo": "SkyLanter/Hermes", "merge_policy": "auto", "require_checks": True},
+                {"repo": "SkyLanter/Hermes", "merge_policy": "boss_ok", "require_checks": True},
             )
             # The trigger record lists PR 99 automatically; run it through the engine.
             trigger = trig.build_trigger(pr_event(number=99), "SkyLanter/Hermes", list(trig.DEFAULT_PRIORITY), "auto")
