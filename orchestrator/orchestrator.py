@@ -1166,6 +1166,7 @@ SOUL RULE (Boss 12/24): SOUL.md is locked. Never edit, overwrite, rewrite, appen
 
 No overthinking or looping. The completion contract appended below says what proof is required.
 """
+    # PR #20 piece 2: no avoid lock, avoid_device hints are never written into a brief.
     return fleet_text(text, root)
 
 
