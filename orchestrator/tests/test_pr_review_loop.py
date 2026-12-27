@@ -331,13 +331,15 @@ class MergeGatingTests(LoopTestBase):
         self.assertEqual(res["stage"], "done")
         self.assertEqual(self.merges(), [("merge", 12, SHA_A)])
 
-    def test_auto_policy_merges_without_boss_ok(self):
+    def test_auto_policy_is_refused_and_never_merges_without_boss_ok(self):
         loop = self.make_loop(merge_policy="auto")
         self._advance_to_merge(loop)
         self.fake.prs[12]["boss_ok"] = False
         res = self.step(loop)
-        self.assertEqual(res["stage"], "done")
-        self.assertEqual(self.merges(), [("merge", 12, SHA_A)])
+        self.assertEqual(res["step"]["event"], "merge_reroute")
+        self.assertIn("unknown merge policy", res["step"]["detail"])
+        self.assertEqual(self.merges(), [])
+        self.assertNotEqual(res["stage"], "done")
 
     def test_merge_failure_retried_then_cap_blocks(self):
         loop = self.make_loop()
@@ -358,6 +360,203 @@ class MergeGatingTests(LoopTestBase):
         res = self.run_until(loop)
         self.assertEqual(res["stage"], "done")
         self.assertEqual(len(self.merges()), 2)
+
+
+class ConcurrencyTests(LoopTestBase):
+    def test_second_tick_is_busy_while_first_tick_holds_lock(self):
+        loop1 = self.make_loop()
+        loop2 = self.make_loop()
+        seen = {}
+
+        def deeps(fake, number, sha):
+            r = loop2.tick([12])
+            seen["busy"] = r.get("busy")
+            seen["event"] = r["prs"][0]["step"]["event"]
+            return {"verdict": "pass"}
+
+        self.fake.review_q["deepseek"].append(deeps)
+        self.fake.pass_at("opus")
+        res = self.run_until(loop1)
+        self.assertEqual(seen.get("busy"), True)
+        self.assertEqual(seen.get("event"), "busy")
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(self.merges(), [("merge", 12, SHA_A)])
+        self.assertFalse(Path(str(self.state_path) + ".lock").exists())
+
+    def test_stale_lock_is_taken_over_and_lock_is_released(self):
+        lock = Path(str(self.state_path) + ".lock")
+        lock.write_text(json.dumps({"pid": 999, "at": 1000.0}), encoding="utf-8")
+        loop = self.make_loop(lock_stale_s=100)
+        self.fake.pass_at("deepseek")
+        self.now[0] = 1050.0
+        res = self.step(loop)
+        self.assertEqual(res["step"]["event"], "busy")
+        self.assertEqual(self.reviews("deepseek"), [])
+        self.now[0] = 1200.0
+        res = self.step(loop)
+        self.assertEqual(res["step"]["event"], "deepseek_pass")
+        self.assertFalse(lock.exists())
+
+    def test_tick_reads_fresh_state_under_lock(self):
+        loop1 = self.make_loop()
+        self.fake.prs[12].update(state="CLOSED")
+        self.step(loop1)  # another writer marks the PR closed in the saved state
+        loop2 = self.make_loop()
+        loop2.state["prs"].pop("12", None)  # stale in-memory view
+        res = self.step(loop2)
+        self.assertEqual(res["status"], "closed")
+
+
+class ReportRetryTests(LoopTestBase):
+    def test_failed_merged_report_is_retried_on_next_tick(self):
+        calls = []
+        orig = self.fake.report
+
+        def flaky(payload):
+            calls.append(payload)
+            if len(calls) == 1:
+                raise RuntimeError("disk full")
+            orig(payload)
+
+        self.fake.report = flaky
+        loop = self.make_loop()
+        self.fake.prs[12].update(state="MERGED", merged=True, mergedAt="2026-12-26T00:00:00Z")
+        first = self.step(loop)
+        self.assertEqual(first["stage"], "done")
+        rec = loop.state["prs"]["12"]
+        self.assertFalse(rec["reported"]["merged"])
+        self.assertEqual(len(self.fake.report_calls), 0)
+        self.step(loop)
+        rec = loop.state["prs"]["12"]
+        self.assertTrue(rec["reported"]["merged"])
+        self.assertEqual(len(self.fake.report_calls), 1)
+        self.assertIsNone(rec.get("last_report_error"))
+
+    def test_failed_blocked_report_is_retried_on_next_tick(self):
+        calls = []
+        orig = self.fake.report
+
+        def flaky(payload):
+            calls.append(payload)
+            if len(calls) == 1:
+                raise RuntimeError("disk full")
+            orig(payload)
+
+        self.fake.report = flaky
+        loop = self.make_loop(max_review_attempts=1)
+        self.fake.review_q["deepseek"] = [RuntimeError("boom")]
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertEqual(len(self.fake.report_calls), 0)
+        self.step(loop)
+        self.assertEqual(len(self.fake.report_calls), 1)
+        self.assertEqual(self.fake.report_calls[0]["event"], "blocked")
+
+
+class GetPrRetryTests(LoopTestBase):
+    def test_transient_get_pr_errors_retried_then_recovered(self):
+        orig = self.fake.get_pr
+        n = {"c": 0}
+
+        def flaky(number):
+            n["c"] += 1
+            if n["c"] <= 2:
+                raise RuntimeError("network")
+            return orig(number)
+
+        self.fake.get_pr = flaky
+        self.fake.pass_at("deepseek")
+        self.fake.pass_at("opus")
+        loop = self.make_loop(max_transient_errors=5)
+        first = self.step(loop)
+        self.assertEqual(first["step"]["event"], "get_pr_error")
+        self.assertEqual(first["stage"], "deepseek_review")
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "done")
+
+    def test_get_pr_errors_block_at_cap(self):
+        def always(number):
+            raise RuntimeError("down")
+
+        self.fake.get_pr = always
+        loop = self.make_loop(max_transient_errors=2)
+        first = self.step(loop)
+        self.assertEqual(first["step"]["event"], "get_pr_error")
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("get_pr failed 2 times", res["blocked_reason"])
+
+
+class LiveAdapterTests(unittest.TestCase):
+    def setUp(self):
+        import pr_review_loop_cli as cli
+        self.cli = cli
+        self.cfg = {"boss_login": "SkyLanter", "reviewers": {}, "fix_commands": {}, "report_file": ""}
+        self.ad = cli.LiveAdapters("SkyLanter/Hermes", self.cfg)
+
+    def _pr_json(self, body="", author="SkyLanter", comments=None):
+        return json.dumps({"number": 42, "title": "T", "state": "OPEN", "isDraft": False,
+                           "headRefOid": SHA_A, "mergedAt": None, "body": body,
+                           "author": {"login": author}, "comments": comments or [],
+                           "statusCheckRollup": []})
+
+    def _get_pr(self, payload):
+        from unittest import mock
+        with mock.patch.object(self.cli, "_gh", lambda args, timeout=90: payload):
+            return self.ad.get_pr(42)
+
+    def test_boss_ok_from_boss_comment_counts(self):
+        pr = self._get_pr(self._pr_json(comments=[{"author": {"login": "SkyLanter"},
+                                                   "body": f"Boss OK: {SHA_A}"}]))
+        self.assertTrue(pr["boss_ok"])
+        self.assertEqual(pr["boss_ok_sha"], SHA_A)
+
+    def test_boss_ok_from_non_boss_comment_is_ignored(self):
+        pr = self._get_pr(self._pr_json(comments=[{"author": {"login": "random-bot"},
+                                                   "body": f"Boss OK: {SHA_A}"}]))
+        self.assertFalse(pr["boss_ok"])
+        self.assertEqual(pr["boss_ok_sha"], "")
+
+    def test_boss_ok_in_body_only_for_boss_author(self):
+        pr = self._get_pr(self._pr_json(body=f"Boss OK: {SHA_A}", author="someone-else"))
+        self.assertFalse(pr["boss_ok"])
+        pr = self._get_pr(self._pr_json(body=f"Boss OK: {SHA_A}", author="SkyLanter"))
+        self.assertTrue(pr["boss_ok"])
+
+    def test_review_refuses_diff_over_cap(self):
+        ad = self.cli.LiveAdapters("SkyLanter/Hermes", {"reviewers": {
+            "deepseek": {"provider": "custom:openkodo", "model": "deepseek-v4.1-flash-1214", "cli": "hermes"}}})
+        from unittest import mock
+        with mock.patch.object(self.cli, "_gh", lambda args, timeout=90: "x" * (self.cli.DIFF_CAP + 1)):
+            res = ad.review("deepseek", 42, SHA_A, {"title": "T", "body": ""})
+        self.assertEqual(res["verdict"], "error")
+        self.assertEqual(res["sha"], SHA_A)
+        self.assertIn("over the", res["why"])
+
+    def test_fix_removes_notes_dir(self):
+        seen = {}
+        ad = self.cli.LiveAdapters("SkyLanter/Hermes", {
+            "fix_commands": {"default": ["python", "-c", "pass", "{notes_file}"]},
+            "fix_timeout_s": 30, "report_file": ""})
+        from unittest import mock
+
+        class R:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def fake_run(argv, timeout, cwd=None, stdin_text=None, env=None):
+            seen["notes_file"] = argv[-1]
+            seen["exists_during"] = Path(argv[-1]).exists()
+            return R()
+
+        with mock.patch.object(self.cli, "_run", fake_run), \
+                mock.patch.object(self.cli, "_gh", lambda args, timeout=90: json.dumps({"headRefOid": SHA_A})):
+            res = ad.fix("deepseek", 42, SHA_A, "notes", {"title": "T"})
+        self.assertTrue(seen["exists_during"])
+        self.assertFalse(Path(seen["notes_file"]).exists())
+        self.assertFalse(Path(seen["notes_file"]).parent.exists())
+        self.assertFalse(res["pushed"])
 
 
 class RetryCapTests(LoopTestBase):
@@ -572,6 +771,7 @@ class LifecycleTests(LoopTestBase):
         self.assertEqual(by_num[13]["deepseek"]["attempts"], 1)
         rec13 = loop.state["prs"]["13"]
         rec13["deepseek"]["attempts"] = 99
+        loop._save()
         out = self.step(loop, 13)
         self.assertEqual(out["stage"], "blocked")
         # PR 12 is unaffected and can still finish

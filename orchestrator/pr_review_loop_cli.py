@@ -67,6 +67,7 @@ def default_config(script_dir):
     cfg["review_timeout_s"] = 1500
     cfg["fix_timeout_s"] = 1800
     cfg["fix_commands"] = {}
+    cfg["boss_login"] = "SkyLanter"  # only Boss's GitHub account can give Boss OK
     rv_path = Path(script_dir) / "reviewer.json"
     if rv_path.exists():
         try:
@@ -91,7 +92,7 @@ class LiveAdapters:
 
     # -- PR state --------------------------------------------------------
     def get_pr(self, number):
-        fields = "number,title,state,isDraft,headRefOid,mergedAt,body,comments,statusCheckRollup"
+        fields = "number,title,state,isDraft,headRefOid,mergedAt,mergeCommit,body,author,comments,statusCheckRollup"
         out = _gh(["pr", "view", str(number), "--repo", self.repo, "--json", fields])
         try:
             pr = json.loads(out)
@@ -104,12 +105,26 @@ class LiveAdapters:
             concl = c.get("conclusion") or (c.get("state") if c.get("state") in
                                             ("SUCCESS", "FAILURE", "ERROR", "PENDING", "EXPECTED") else None)
             checks.append({"name": c.get("name") or c.get("context") or "", "conclusion": concl or ""})
+        # Boss OK counts only from Boss's own GitHub account (config boss_login): the PR body
+        # when Boss authored the PR, or a comment written by Boss. Any other author is ignored.
+        boss_login = str(self.cfg.get("boss_login") or "").strip().lower()
+        pr_author = str(((pr.get("author") or {}).get("login")) or "").strip().lower()
         boss_sha = ""
-        texts = [str(pr.get("body") or "")] + [str((c or {}).get("body") or "") for c in pr.get("comments") or []]
-        for text in texts:
-            m = BOSS_OK_RE.search(text or "")
+        if boss_login and pr_author == boss_login:
+            m = BOSS_OK_RE.search(str(pr.get("body") or ""))
             if m:
                 boss_sha = m.group(1).lower()
+        for c in pr.get("comments") or []:
+            if not isinstance(c, dict):
+                continue
+            author = str(((c.get("author") or {}).get("login")) or "").strip().lower()
+            if not boss_login or author != boss_login:
+                continue
+            m = BOSS_OK_RE.search(str(c.get("body") or ""))
+            if m:
+                boss_sha = m.group(1).lower()
+        merge_commit = pr.get("mergeCommit")
+        merge_sha = str(merge_commit.get("oid") or "") if isinstance(merge_commit, dict) else ""
         return {
             "number": pr.get("number", number),
             "title": pr.get("title") or "",
@@ -118,6 +133,7 @@ class LiveAdapters:
             "headRefOid": pr.get("headRefOid") or "",
             "merged": bool(pr.get("mergedAt")),
             "mergedAt": pr.get("mergedAt"),
+            "merge_commit": merge_sha,
             "body": str(pr.get("body") or "")[:4000],
             "checks": checks,
             "boss_ok": bool(boss_sha),
@@ -136,7 +152,10 @@ class LiveAdapters:
         rv = self._reviewer_settings(reviewer)
         diff = _gh(["pr", "diff", str(number), "--repo", self.repo], timeout=120)
         if len(diff) > DIFF_CAP:
-            diff = diff[:DIFF_CAP] + "\n[diff cut]\n"
+            # Never let a reviewer approve a diff it could not see in full.
+            return {"verdict": "error", "sha": sha,
+                    "why": f"PR diff is {len(diff)} chars, over the {DIFF_CAP} char review cap; "
+                           "refusing to review a truncated diff"}
         prompt = (PROMPT_HEAD
                   + f"REPOSITORY: {self.repo}\nPR: #{number} {pr.get('title') or ''}\n"
                   + f"Reviewed commit: {sha}\n\nPR BODY:\n{str(pr.get('body') or '')[:4000]}\n\nDIFF:\n{diff}\n")
@@ -191,7 +210,14 @@ class LiveAdapters:
             "notes_file": str(notes_file),
         }
         argv = [str(a).format(**mapping) if "{" in str(a) else str(a) for a in template]
-        p = _run(argv, timeout=int(self.cfg.get("fix_timeout_s", 1800)), cwd=str(HERE))
+        try:
+            p = _run(argv, timeout=int(self.cfg.get("fix_timeout_s", 1800)), cwd=str(HERE))
+        finally:
+            try:
+                notes_file.unlink()
+                notes_dir.rmdir()
+            except OSError:
+                pass
         head_now = str(self.get_pr(number).get("headRefOid") or "")
         return {
             "pushed": head_now.lower() != sha.lower(),
@@ -209,7 +235,7 @@ class LiveAdapters:
             return {"merged": False, "error": f"gh pr merge exit {p.returncode}: {(p.stderr or '').strip()[:300]}"}
         if not after.get("merged"):
             return {"merged": False, "error": "merge not confirmed on the PR"}
-        return {"merged": True, "merge_sha": str(after.get("headRefOid") or sha)}
+        return {"merged": True, "merge_sha": str(after.get("merge_commit") or after.get("headRefOid") or sha)}
 
     # -- report ----------------------------------------------------------
     def report(self, payload):

@@ -39,8 +39,10 @@ DEFAULT_CONFIG = {
     "max_review_attempts": 3,
     "max_fix_attempts": 2,
     "max_merge_attempts": 3,
+    "max_transient_errors": 5,
     "stale_lease_s": 1800,
-    "merge_policy": "boss_ok",  # "boss_ok" (default, needs Boss OK naming this SHA) or "auto"
+    "lock_stale_s": 1800,
+    "merge_policy": "boss_ok",  # Boss OK naming the exact head SHA is always required; "auto" is refused
     "require_checks": True,
     "priority_prs": [12, 13, 15, 20, 24, 25, 26, 27, 28],
     "repo": "",
@@ -53,6 +55,71 @@ class StateError(ValueError):
 
 class FixerUnavailable(RuntimeError):
     """No fixer is configured for this reviewer."""
+
+
+class LockBusy(RuntimeError):
+    """Another live tick holds the state lock."""
+
+
+class StateLock:
+    """Exclusive lock file beside the state file, held for a whole tick.
+
+    O_CREAT|O_EXCL makes acquisition atomic on Windows and POSIX. A lock older than stale_s
+    is treated as left by a crashed tick and taken over once; a fresh one means another
+    tick is running and this tick must return busy instead of racing it.
+    """
+
+    def __init__(self, state_path, stale_s, clock, pid=None):
+        self.path = Path(str(state_path) + ".lock")
+        self.stale_s = float(stale_s)
+        self._clock = clock
+        self._pid = os.getpid() if pid is None else pid
+        self.held = False
+
+    def _read_lock(self):
+        try:
+            return json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        for _ in range(2):
+            try:
+                fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                data = self._read_lock()
+                if data is None:
+                    age = self.stale_s + 1  # unreadable/corrupt lock file is stale, never a permanent wedge
+                else:
+                    try:
+                        age = float(self._clock()) - float(data.get("at") or 0)
+                    except (TypeError, ValueError):
+                        age = self.stale_s + 1
+                if age < self.stale_s:
+                    pid = (data or {}).get("pid") if isinstance(data, dict) else None
+                    raise LockBusy(f"state lock {self.path.name} held by pid {pid} for {age:.0f}s")
+                try:
+                    self.path.unlink()
+                except OSError as exc:
+                    raise LockBusy(f"stale state lock {self.path.name} could not be cleared: {exc}") from exc
+                continue
+            try:
+                os.write(fd, json.dumps({"pid": self._pid, "at": float(self._clock())}).encode("utf-8"))
+            finally:
+                os.close(fd)
+            self.held = True
+            return self
+        raise LockBusy(f"could not acquire state lock {self.path.name}")
+
+    def __exit__(self, *exc):
+        if self.held:
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
+            self.held = False
+        return False
 
 
 def _iso(ts):
@@ -72,6 +139,7 @@ def new_record(repo, number, title=""):
         "opus": _new_reviewer(),
         "merge": {"attempts": 0, "last_error": None, "merged_sha": None},
         "lease": None,
+        "transient_errors": 0,
         "reported": {"merged": False, "blocked": False},
         "history": [],
         "created_at": None,
@@ -147,11 +215,10 @@ def merge_gate_reason(rec, pr, sha, cfg):
                                  for c in checks):
             return "checks not green"
     policy = str(cfg.get("merge_policy") or "boss_ok")
-    if policy == "boss_ok":
-        if pr.get("boss_ok") is not True or str(pr.get("boss_ok_sha") or "").lower() != sha.lower():
-            return "no boss ok on head sha"
-    elif policy != "auto":
-        return f"unknown merge policy {policy}"
+    if policy != "boss_ok":
+        return f"unknown merge policy {policy}"  # only boss_ok exists; there is no bypass
+    if pr.get("boss_ok") is not True or str(pr.get("boss_ok_sha") or "").lower() != sha.lower():
+        return "no boss ok on head sha"
     return None
 
 
@@ -187,7 +254,6 @@ class PrReviewLoop:
     def _report(self, rec, event):
         if rec["reported"].get(event):
             return
-        rec["reported"][event] = True
         payload = {
             "repo": rec.get("repo") or self.cfg.get("repo") or "",
             "number": rec["number"],
@@ -202,8 +268,14 @@ class PrReviewLoop:
         }
         try:
             self._call("report", payload)
-        except Exception:
-            pass  # a report failure never changes the PR state
+        except Exception as exc:
+            # Mark the event reported only after the adapter succeeded; a failed report is
+            # retried on the next tick instead of being lost.
+            rec["last_report_error"] = f"{type(exc).__name__}: {exc}"[:300]
+            self._history(rec, "report_error", rec["last_report_error"])
+            return
+        rec["reported"][event] = True
+        rec.pop("last_report_error", None)
 
     def _block(self, rec, reason):
         rec["stage"] = "blocked"
@@ -229,22 +301,41 @@ class PrReviewLoop:
     # -- main entry ------------------------------------------------------
     def tick(self, numbers):
         """Advance each listed PR by one step. Saves state after each PR. Never raises for a PR error."""
-        results = []
-        for raw in numbers:
-            number = int(raw)
-            key = str(number)
-            rec = self.state["prs"].get(key)
-            if rec is None:
-                rec = new_record(self.cfg.get("repo") or "", number)
-                rec["created_at"] = _iso(self._t())
-                self.state["prs"][key] = rec
-            try:
-                step = self._advance(rec, number)
-            except Exception as exc:  # keep other PRs moving; this PR records the failure
-                step = self._block(rec, f"engine error: {type(exc).__name__}: {exc}")
-            self._save()
-            results.append(self._summary(rec, step))
-        return {"ok": True, "updated_at": _iso(self._t()), "prs": results}
+        try:
+            with StateLock(self.state_path, float(self.cfg.get("lock_stale_s") or 1800), self._t):
+                if self.state_path.exists():
+                    # Re-read under the lock so a tick never races another writer with stale state.
+                    self.state = load_state(self.state_path)
+                results = []
+                for raw in numbers:
+                    number = int(raw)
+                    key = str(number)
+                    rec = self.state["prs"].get(key)
+                    if rec is None:
+                        rec = new_record(self.cfg.get("repo") or "", number)
+                        rec["created_at"] = _iso(self._t())
+                        self.state["prs"][key] = rec
+                    try:
+                        step = self._advance(rec, number)
+                    except Exception as exc:  # keep other PRs moving; this PR records the failure
+                        step = self._block(rec, f"engine error: {type(exc).__name__}: {exc}")
+                    self._save()
+                    results.append(self._summary(rec, step))
+                return {"ok": True, "updated_at": _iso(self._t()), "prs": results}
+        except LockBusy as exc:
+            step = {"event": "busy", "detail": str(exc)}
+            summaries = []
+            for raw in numbers:
+                number = int(raw)
+                rec = self.state["prs"].get(str(number))
+                if rec is None:
+                    summaries.append({"number": number, "repo": self.cfg.get("repo") or "", "stage": None,
+                                      "status": "busy", "head_sha": None, "blocked_reason": None,
+                                      "deepseek": None, "opus": None, "merge": None, "step": step})
+                else:
+                    summaries.append(self._summary(rec, step))
+            return {"ok": True, "busy": True, "detail": str(exc), "updated_at": _iso(self._t()),
+                    "prs": summaries}
 
     def status(self):
         return {"ok": True, "updated_at": self.state.get("updated_at"),
@@ -261,10 +352,12 @@ class PrReviewLoop:
         rec["blocked_reason"] = None
         rec["lease"] = None
         rec["head_sha"] = ""
+        rec["transient_errors"] = 0
         rec["deepseek"] = _new_reviewer()
         rec["opus"] = _new_reviewer()
         rec["merge"] = {"attempts": 0, "last_error": None, "merged_sha": None}
         rec["reported"] = {"merged": False, "blocked": False}
+        rec.pop("last_report_error", None)
         self._history(rec, "manual_reset", key)
         self._save()
         return self._summary(rec, None)
@@ -273,12 +366,28 @@ class PrReviewLoop:
     def _advance(self, rec, number):
         now = self._t()
         if rec["stage"] == "done":
+            if rec.get("status") == "done":
+                self._report(rec, "merged")  # retries a failed report; no-op once reported
             return {"event": "done", "detail": rec["status"]}
         if rec["stage"] == "blocked":
+            self._report(rec, "blocked")  # retries a failed report; no-op once reported
             return {"event": "blocked", "detail": rec["blocked_reason"]}
-        pr = self._call("get_pr", number)
+        try:
+            pr = self._call("get_pr", number)
+        except Exception as exc:
+            rec["transient_errors"] = int(rec.get("transient_errors") or 0) + 1
+            cap = int(self.cfg.get("max_transient_errors") or 5)
+            msg = f"{type(exc).__name__}: {exc}"
+            if rec["transient_errors"] >= cap:
+                return self._block(rec, f"get_pr failed {rec['transient_errors']} times: {msg}")
+            rec["last_error"] = msg[:300]
+            rec["status"] = "pending"
+            self._history(rec, "get_pr_error", rec["last_error"])
+            return {"event": "get_pr_error", "detail": rec["last_error"]}
         if not isinstance(pr, dict):
             return self._block(rec, "PR not found")
+        if rec.get("transient_errors"):
+            rec["transient_errors"] = 0
         sha = str(pr.get("headRefOid") or "").strip()
         if not sha:
             return self._block(rec, "PR head sha missing")
