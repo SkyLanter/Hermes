@@ -18,6 +18,7 @@ FAST_PLANNER = True  # batched per-tick reads and one results scan; tests flip i
 import review_gate, review_runner  # Reviewer slot, beside this file
 import planner_speed  # Batch planner reads, short inbox backoff, tick timing (beside this file)
 import hyper_proactive  # hyper proactive round 2 (orchestrator side)
+import pr_workflow  # PR #20 live hyper_tick entry: wake snapshot + PR workflow + blocked relaunch
 DEFAULT_MANAGER = ["hermes", "chat", "-Q", "--provider", "custom:vercel", "-m", MODEL, "--reasoning", "max", "--reasoning", "max",
                    "--query-file", "{prompt_file}"]
 MAX_SUBAGENTS = 28  # 14 jobs per worker x 2 workers (NUC 2 + NUC 3); excess briefs wait in the queue until a worker has room
@@ -1629,6 +1630,7 @@ def main():
         # Dispatch ready work before any slow manager call, then again as each inbox item plans.
         advance(root, queue, results_root, log, ctx, cache=cache)
         timer.mark("advance")
+        pr_workflow.pr_workflow_step(root, log, cache=cache)
         process_inbox(root, cmd, a.manager_timeout, log,
                       on_plan=lambda: advance(root, queue, results_root, log, ctx, cache=cache))
         timer.mark("inbox")
@@ -1696,6 +1698,7 @@ def main():
                 bctx = step2_budget()
                 advance(root, queue, results_root, log, bctx, cache=cache)  # dispatch ready work before slow manager calls
                 timer.mark("advance")
+                pr_workflow.pr_workflow_step(root, log, cache=cache)
                 for _ in range(20):
                     process_inbox(root, cmd, a.manager_timeout, log,
                                   on_plan=lambda: advance(root, queue, results_root, log, bctx, cache=cache))
@@ -1745,6 +1748,7 @@ def main():
             timer.mark("brain")
             advance(root, queue, results_root, log, {"budget": budget_after}, cache=cache)
             timer.mark("advance")
+            pr_workflow.pr_workflow_step(root, log, cache=cache)
             write_summary(root, cache=cache)
             timer.mark("summary")
             send_reports(root, log, cache=cache)
