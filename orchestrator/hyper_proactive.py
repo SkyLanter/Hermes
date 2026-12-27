@@ -8,7 +8,7 @@ Small, local, fast handlers wired into orchestrator.py:
 - plan_relaunches: automatically relaunch failed pieces with a fresh attempt stem.
 - merged_pr_lines / emit_merged_reports: one report line for each PR merged.
 """
-import hashlib, json, os, time
+import hashlib, json, os, re, time
 from pathlib import Path
 
 FAST_PICKUP_S = 2.0
@@ -19,6 +19,41 @@ RELAUNCH_BACKOFF_S = 0.0
 BAD_STATES = {"failed", "cancelled", "dropped", "parked", "review-failed", "needs-retard", "superseded"}
 UNHEALTHY_WORDS = ("offline", "not used", "disabled", "down", "unreachable", "hold", "no room")
 HEAD_DEVICES = {"nuc", "nuc1", "scar", "acer", "main", "head"}
+# Free-slot math for dispatch: the device-router status line looks like "50.9% RAM, 12 jobs".
+# The same limits the dispatcher uses apply here (hard job cap 14 per worker, 92% RAM gate).
+MAX_JOBS_PER_DEVICE = 14
+RAM_GATE_PCT = 92.0
+_RAM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%\s*ram", re.I)
+_JOBS_RE = re.compile(r"(\d+)\s*jobs?\b", re.I)
+
+
+def device_load(line):
+    """Parse a device-router status line ('50.9% RAM, 12 jobs') into (ram_pct, jobs or None).
+    Returns (None, None) when the line carries no RAM percentage (offline, not used, head only)."""
+    text = str(line or "")
+    m = _RAM_RE.search(text)
+    if not m:
+        return None, None
+    try:
+        ram = float(m.group(1))
+    except ValueError:
+        ram = None
+    jm = _JOBS_RE.search(text)
+    return ram, (int(jm.group(1)) if jm else None)
+
+
+def free_slots_for(line):
+    """Free job slots one worker has right now from its status line, or None when not a worker line.
+    A worker at or above the 92% RAM gate has no room; otherwise slots = 14 - running jobs.
+    A worker line with no job count keeps the old one-slot default."""
+    ram, jobs = device_load(line)
+    if ram is None:
+        return None
+    if ram >= RAM_GATE_PCT:
+        return 0
+    if jobs is None:
+        return 1
+    return max(0, MAX_JOBS_PER_DEVICE - int(jobs))
 
 
 def atomic_write(path: Path, text: str):
@@ -91,16 +126,21 @@ def worker_preflight(status_path: Path, now: float = None, max_age_s: float = HE
         return {"ok": False, "age": round(age, 1), "workers": [], "why": "router disabled"}
     devs = st.get("devices") if isinstance(st.get("devices"), dict) else {}
     ready = []
+    free_slots = {}
     for name, val in devs.items():
         low = str(name).lower()
         text = str(val).lower()
         if low in HEAD_DEVICES:
             continue
         if "% ram" in text and not any(w in text for w in UNHEALTHY_WORDS):
+            ram, _jobs = device_load(text)
+            if ram is not None and ram >= RAM_GATE_PCT:
+                continue  # at or above the 92% RAM gate: the dispatcher cannot place work here
             ready.append(name)
+            free_slots[name] = free_slots_for(text)
     if not ready:
-        return {"ok": False, "age": round(age, 1), "workers": [], "why": "no ready worker"}
-    return {"ok": True, "age": round(age, 1), "workers": ready, "why": "ok"}
+        return {"ok": False, "age": round(age, 1), "workers": [], "free_slots": {}, "why": "no ready worker"}
+    return {"ok": True, "age": round(age, 1), "workers": ready, "free_slots": free_slots, "why": "ok"}
 
 
 # ---- 3. dispatch as room opens: never pile pieces into the queue ----
@@ -114,8 +154,11 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
         return []
     if callable(health):
         health = health()
+    free_slots = None
     if isinstance(health, dict):
         ok, why, workers = health.get("ok"), health.get("why", ""), health.get("workers") or []
+        if isinstance(health.get("free_slots"), dict):
+            free_slots = health["free_slots"]
     elif health is not None:
         ok, why, workers = bool(health[0]), (health[1] if len(health) > 1 else ""), []
     else:
@@ -127,6 +170,16 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
     briefs = plan.get("briefs") or []
     if slots is not None:
         room_limit = int(slots)
+    elif workers and free_slots is not None:
+        # Real free slots per ready worker (14 - running jobs, 0 at or above the 92% RAM gate) so a
+        # worker with room gets every piece it can take now, not one per worker per tick.
+        room_limit = 0
+        for w in workers:
+            v = free_slots.get(w)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                room_limit += int(v)
+            elif v is None:
+                room_limit += 1  # worker reported without a job count: keep the old one-slot default
     elif workers:
         room_limit = max(1, len(workers))
     else:

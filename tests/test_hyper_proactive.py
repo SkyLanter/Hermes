@@ -146,6 +146,34 @@ class PreflightTest(unittest.TestCase):
                 hp.worker_preflight(p)
             self.assertLess(time.monotonic() - t0, 1.0)
 
+    def test_preflight_reports_real_free_slots_per_worker(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "device-router-status.json"
+            write_status(p, {
+                "nuc": "54.2% RAM, 0 jobs, head only, no dispatched jobs",
+                "scar": "not used for dispatch (Dec 22 rule)",
+                "nuc2": "50.9% RAM, 12 jobs",
+                "nuc3": "44.6% RAM, 12 jobs",
+                "nuc4": "93.5% RAM, 3 jobs",     # at or above the 92% RAM gate: no room, not ready
+                "nuc5": "44.0% RAM, 20 jobs",    # over the hard 14 job cap: ready but 0 free slots
+                "nuc6": "44.0% RAM",             # no job count: old one-slot default
+            })
+            now = p.stat().st_mtime + 1
+            r = hp.worker_preflight(p, now=now)
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(r["free_slots"]["nuc2"], 2)
+            self.assertEqual(r["free_slots"]["nuc3"], 2)
+            self.assertEqual(r["free_slots"]["nuc5"], 0)
+            self.assertEqual(r["free_slots"]["nuc6"], 1)
+            self.assertNotIn("nuc", r["free_slots"])
+            self.assertNotIn("scar", r["free_slots"])
+            self.assertNotIn("nuc4", r["workers"])
+            self.assertNotIn("nuc4", r["free_slots"])
+            self.assertEqual(hp.device_load("50.9% RAM, 12 jobs"), (50.9, 12))
+            self.assertEqual(hp.device_load("not used for dispatch"), (None, None))
+            self.assertEqual(hp.free_slots_for("76.3% RAM, 8 jobs"), 6)
+            self.assertEqual(hp.free_slots_for("93.5% RAM, 0 jobs"), 0)
+
 
 class DispatchTest(unittest.TestCase):
     def _plan(self, n=3):
@@ -189,6 +217,31 @@ class DispatchTest(unittest.TestCase):
             self.assertFalse((q / "c.md").exists())  # phase 2 never jumps ahead of an open phase 1 piece
             self.assertEqual(hp.dispatch_ready(plan, {"b": True, "a": True}, q, lambda b, t: t.write_text("x"),
                                                slots=5, health=health), ["c"])
+
+    def test_dispatch_fills_every_real_free_slot_not_one_per_worker(self):
+        with tempfile.TemporaryDirectory() as td:
+            q = Path(td)
+            plan = self._plan(6)
+            health = {"ok": True, "workers": ["nuc2", "nuc3"], "why": "ok",
+                      "free_slots": {"nuc2": 2, "nuc3": 2}}
+
+            def writer(b, target):
+                target.write_text("brief " + b["stem"], encoding="utf-8")
+
+            out = hp.dispatch_ready(plan, {}, q, writer, health=health)
+            self.assertEqual(out, ["o-x-p1s1", "o-x-p1s2", "o-x-p1s3", "o-x-p1s4"])  # 2 + 2 free slots
+            self.assertEqual(hp.dispatch_ready(plan, {}, q, writer, health=health), [])
+            passed = {"o-x-p1s1": True, "o-x-p1s2": True}  # two pieces finish, two slots open
+            self.assertEqual(hp.dispatch_ready(plan, passed, q, writer, health=health),
+                             ["o-x-p1s5", "o-x-p1s6"])
+
+    def test_dispatch_sends_nothing_when_every_slot_is_full(self):
+        with tempfile.TemporaryDirectory() as td:
+            q = Path(td)
+            plan = self._plan(3)
+            health = {"ok": True, "workers": ["nuc2"], "why": "ok", "free_slots": {"nuc2": 0}}
+            self.assertEqual(hp.dispatch_ready(plan, {}, q, lambda b, t: t.write_text("x"), health=health), [])
+            self.assertEqual(list(q.glob("*.md")), [])
 
     def test_no_dispatch_when_preflight_fails(self):
         with tempfile.TemporaryDirectory() as td:
@@ -342,9 +395,10 @@ class MainFlowTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr[-500:])
             self.assertLess(took, 8.0)
             self.assertTrue((od / "plans" / "W-9.json").exists())
+            # Real free slots on the one worker: 14 - 1 job = 13, so both ready phase-1 pieces go at once.
             self.assertEqual([q.stem for q in (root / "test-queue").glob("*.md")],
-                             [b["stem"] for b in json.loads((od / "plans" / "W-9.json").read_text(encoding="utf-8"))["briefs"]][:1])
-            self.assertEqual(len(list((root / "test-queue").glob("*.md"))), 1)  # one slot, one piece; no pile
+                             [b["stem"] for b in json.loads((od / "plans" / "W-9.json").read_text(encoding="utf-8"))["briefs"]][:2])
+            self.assertEqual(len(list((root / "test-queue").glob("*.md"))), 2)
 
 
 class MergedPrReportTest(unittest.TestCase):

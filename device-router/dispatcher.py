@@ -170,7 +170,7 @@ def pull_results(name, dev, key, dest):
     files = ["output.txt", "result.md", "usage.json", "err.log"]
     if dev.get("local"):
         for f in files:
-            s = Path(r"C:\AI\jobs-local") / key / f
+            s = JOBS_LOCAL / key / f  # same folder as production by default; the env override lets tests isolate it
             if s.exists():
                 shutil.copyfile(s, dest / f)
         return
