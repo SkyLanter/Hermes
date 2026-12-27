@@ -132,7 +132,7 @@ class WFTests(unittest.TestCase):
         o5 = Ops()
         A(AM([pr(12, boss_ok_sha="c" * 40)], {"12": sig()}, {}, o5, GO, now=100), [])
         A(o5.calls, [])
-        A(w.PRIORITY_MERGE_SET, (6, 12, 13, 15, 17, 18, 20))
+        A(w.PRIORITY_MERGE_SET, (12, 13, 20, 24, 25, 26, 27, 28, 47))
         b, st2 = Ops(m=False), {}
         A(AM([pr(12)], {"12": sig()}, st2, b, GO, now=100), [])
         A(st2["merges"]["12"]["status"], "error")
@@ -285,7 +285,7 @@ class HyperTests(unittest.TestCase):
         A(r["provider_order"], ["fast", "slow"])
         A(r["routed"], ("fast", "ok"))
         A(r["workflow"], {"reviewed": [], "merged": [20], "relaunched": ["W-1"]})
-        A(r["priority_merge_set"], (6, 12, 13, 15, 17, 18, 20))
+        A(r["priority_merge_set"], (12, 13, 20, 24, 25, 26, 27, 28, 47))
 
     def test_integration_tick_runs_workflow_by_default(self):
         o = Ops()
