@@ -389,6 +389,10 @@ class LiveAdapterTests(unittest.TestCase):
         captured = {}
 
         def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            if argv[:2] == ["git", "rev-parse"]:
+                return SimpleNamespace(returncode=0, stdout=SHA1 + "\n", stderr="")
+            if argv[:2] == ["git", "status"]:
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
             captured["argv"] = argv
             captured["stdin"] = stdin_text
             prompt_path = Path(argv[-1])
@@ -416,12 +420,48 @@ class LiveAdapterTests(unittest.TestCase):
     def test_run_reviewer_nonzero_exit_blocks(self):
         adapters = review_loop.LiveAdapters(".")
         adapters.resolve_head = lambda pr: SHA1
+
+        def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            if argv[0] == "git":
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            return SimpleNamespace(returncode=3, stdout="", stderr="limiter")
+
         with mock.patch.object(review_loop, "_gh", return_value="diff\n"):
-            with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
-                    returncode=3, stdout="", stderr="limiter")):
+            with mock.patch.object(review_loop, "_run", side_effect=fake_run):
                 with self.assertRaises(review_loop.LoopError) as ctx:
                     adapters.run_reviewer("opus-5.6", 12, SHA1, 2)
         self.assertIn("exited 3", str(ctx.exception))
+
+    def test_run_reviewer_tree_mutation_blocks(self):
+        adapters = review_loop.LiveAdapters(".")
+        adapters.resolve_head = lambda pr: SHA1
+        state = {"calls": 0}
+
+        def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            if argv[:2] == ["git", "rev-parse"]:
+                state["calls"] += 1
+                head = SHA1 if state["calls"] == 1 else SHA2
+                return SimpleNamespace(returncode=0, stdout=head + "\n", stderr="")
+            if argv[:2] == ["git", "status"]:
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            return SimpleNamespace(returncode=0, stdout="REVIEW: PASS\n", stderr="")
+
+        with mock.patch.object(review_loop, "_gh", return_value="diff\n"):
+            with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
+        self.assertIn("changed the checkout during review", str(ctx.exception))
+
+    def test_run_reviewer_truncated_diff_blocks(self):
+        adapters = review_loop.LiveAdapters(".")
+        adapters.resolve_head = lambda pr: SHA1
+        big = "x" * (review_loop.DIFF_CAP + 1)
+        with mock.patch.object(review_loop, "_gh", return_value=big):
+            with mock.patch.object(review_loop, "_run") as run:
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
+        self.assertIn("review cap", str(ctx.exception))
+        run.assert_not_called()
 
     def test_run_reviewer_without_verdict_line_blocks(self):
         adapters = review_loop.LiveAdapters(".")
@@ -446,9 +486,15 @@ class LiveAdapterTests(unittest.TestCase):
                               "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA1})
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
         adapters.resolve_head = lambda pr: SHA1
+
+        def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            if "baseRefName" in args:
+                return "main\n"
+            return payload
+
         with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
                 returncode=0, stdout="", stderr="")):
-            with mock.patch.object(review_loop, "_gh", return_value=payload):
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
                 out = adapters.merge(12, SHA1)
         self.assertTrue(out.merged)
         self.assertEqual(out.sha, SHA_MERGED)
@@ -458,9 +504,15 @@ class LiveAdapterTests(unittest.TestCase):
                               "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA2})
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
         adapters.resolve_head = lambda pr: SHA1
+
+        def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            if "baseRefName" in args:
+                return "main\n"
+            return payload
+
         with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
                 returncode=0, stdout="", stderr="")):
-            with mock.patch.object(review_loop, "_gh", return_value=payload):
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
                 out = adapters.merge(12, SHA1)
         self.assertFalse(out.merged)
         self.assertIn("not the reviewed SHA", out.reason)
@@ -483,6 +535,41 @@ class LiveAdapterTests(unittest.TestCase):
         self.assertFalse(out.merged)
         self.assertIn("master", out.reason)
         run.assert_not_called()
+
+    def test_merge_blocked_when_base_is_empty(self):
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
+        adapters.resolve_head = lambda pr: SHA1
+        with mock.patch.object(review_loop, "_gh", return_value="\n"):
+            with mock.patch.object(review_loop, "_run") as run:
+                out = adapters.merge(12, SHA1)
+        self.assertFalse(out.merged)
+        self.assertIn("not main", out.reason)
+        run.assert_not_called()
+
+    def test_merge_blocked_when_base_is_not_main(self):
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
+        adapters.resolve_head = lambda pr: SHA1
+        with mock.patch.object(review_loop, "_gh", return_value="develop\n"):
+            with mock.patch.object(review_loop, "_run") as run:
+                out = adapters.merge(12, SHA1)
+        self.assertFalse(out.merged)
+        self.assertIn("not main", out.reason)
+        run.assert_not_called()
+
+    def test_protected_path_guard_covers_env_variants_and_soul_suffixes(self):
+        for path in ("SOUL.md", "soul.md", ".env", ".env.local", ".env.production",
+                     "config/.env.test", "secrets.env", "SOUL.md.bak", "SOUL.md.old"):
+            self.assertTrue(review_loop._is_protected(path), path)
+        for path in ("orchestrator/review_loop.py", "README.md", "docs/env.md"):
+            self.assertFalse(review_loop._is_protected(path), path)
+        hits = review_loop.protected_paths(["?? .env.local", "?? SOUL.md.bak", " M x.py"])
+        self.assertEqual(sorted(hits), [".env.local", "SOUL.md.bak"])
+
+    def test_as_review_bool_true_is_rejected(self):
+        with self.assertRaises(TypeError):
+            review_loop._as_review(True)
+        with self.assertRaises(TypeError):
+            review_loop._as_review(False)
 
     def test_merge_failure_returns_reason(self):
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
@@ -625,6 +712,23 @@ class LiveAdapterTests(unittest.TestCase):
                     adapters7.apply_fix("deepseek-1214", 7, out.sha, ("bug seven",), 7)
             self.assertIn("protected path", str(ctx.exception))
             self.assertEqual(git(remote, "rev-parse", "fixbranch"), out.sha)
+
+            git(repo, "reset", "--hard", out.sha)
+            for name in (".env.local", "SOUL.md.bak"):
+                leak_fixer = root / ("leak_%s.py" % name.replace(".", "_"))
+                leak_fixer.write_text("open(%r, 'w').write('secret\\n')\n" % name,
+                                      encoding="utf-8")
+                leak_template = '"%s" "%s"' % (
+                    sys.executable.replace("\\", "/"), str(leak_fixer).replace("\\", "/"))
+                adapters8 = review_loop.LiveAdapters(str(repo), fix_cmd=leak_template)
+                with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                    with self.assertRaises(review_loop.LoopError) as ctx:
+                        adapters8.apply_fix("deepseek-1214", 7, out.sha, ("leak",), 8)
+                self.assertIn("protected path", str(ctx.exception))
+                self.assertEqual(git(repo, "rev-parse", "HEAD"), out.sha)
+                self.assertEqual(git(remote, "rev-parse", "fixbranch"), out.sha)
+                self.assertNotIn(name, git(repo, "ls-tree", "-r", "--name-only", "HEAD"))
+                (repo / name).unlink()
 
 
 if __name__ == "__main__":

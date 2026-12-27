@@ -143,8 +143,6 @@ def _as_review(value: Any) -> ReviewOutcome:
         else:
             findings = tuple(str(item) for item in (raw or ()))
         return ReviewOutcome(verdict, findings)
-    if isinstance(value, bool):
-        return ReviewOutcome(PASS if value else FAIL, () if value else ("reviewer said no",))
     if isinstance(value, str):
         return parse_verdict(value)
     raise TypeError("unsupported reviewer result: %r" % (value,))
@@ -349,8 +347,11 @@ def _fill(template: str, values: Mapping[str, Any]) -> list:
 
 
 def _is_protected(path: str) -> bool:
+    """SOUL.md (and suffixed variants) and any .env file (.env, .env.*, *.env)."""
     base = str(path).replace("\\", "/").rsplit("/", 1)[-1].lower()
-    return base in PROTECTED_BASENAMES
+    if base in PROTECTED_BASENAMES:
+        return True
+    return base.startswith(".env.") or base.startswith("soul.md.") or base.endswith(".env")
 
 
 def protected_paths(status_lines: Iterable[str]) -> list:
@@ -395,7 +396,9 @@ class LiveAdapters:
     def _prompt(self, pr: int, sha: str, head: str, suffix: str = "") -> str:
         diff = _gh(self.repo_dir, self.gh_repo, ["pr", "diff", str(pr)], timeout=120)
         if len(diff) > DIFF_CAP:
-            diff = diff[:DIFF_CAP] + "\n[diff cut at 120KB]\n"
+            raise LoopError("PR #%d diff is %d bytes, over the %d byte review cap; "
+                            "refusing to review a truncated diff"
+                            % (pr, len(diff), DIFF_CAP))
         return "%sPR #%d head SHA %s\n%s%s" % (head, pr, sha, diff, suffix)
 
     def _write_prompt(self, text: str) -> str:
@@ -407,6 +410,16 @@ class LiveAdapters:
             handle.close()
         return handle.name
 
+    def _git_state(self) -> tuple:
+        """Local HEAD and porcelain status, used to prove a reviewer changed nothing."""
+        head = _run(["git", "rev-parse", "HEAD"], self.repo_dir, timeout=60)
+        if head.returncode != 0:
+            raise LoopError("git rev-parse HEAD failed: %s" % head.stderr.strip()[:200])
+        status = _run(["git", "status", "--porcelain"], self.repo_dir, timeout=60)
+        if status.returncode != 0:
+            raise LoopError("git status failed: %s" % status.stderr.strip()[:200])
+        return head.stdout.strip(), status.stdout
+
     def run_reviewer(self, reviewer: str, pr: int, sha: str, round_no: int) -> ReviewOutcome:
         template = self.reviewer_cmds.get(reviewer)
         if not template:
@@ -417,6 +430,7 @@ class LiveAdapters:
                             % (pr, sha[:12], (live or "unknown")[:12], reviewer))
         prompt = self._prompt(pr, sha, PROMPT_HEAD)
         prompt_file = self._write_prompt(prompt)
+        before_head, before_status = self._git_state()
         try:
             argv = _fill(template, {"pr": pr, "sha": sha, "reviewer": reviewer,
                                     "round": round_no, "prompt_file": prompt_file})
@@ -427,6 +441,15 @@ class LiveAdapters:
                 os.unlink(prompt_file)
             except OSError:
                 pass
+        after_head, after_status = self._git_state()
+        if after_head != before_head or after_status != before_status:
+            raise LoopError("reviewer %s changed the checkout during review (HEAD %s -> %s); "
+                            "reviewers must not modify the working tree"
+                            % (reviewer, before_head[:12], after_head[:12]))
+        after_live = (self.resolve_head(pr) or "").strip()
+        if after_live != sha:
+            raise LoopError("PR #%d head moved from %s to %s during review by %s"
+                            % (pr, sha[:12], (after_live or "unknown")[:12], reviewer))
         if proc.returncode != 0:
             raise LoopError("reviewer %s exited %d: %s"
                             % (reviewer, proc.returncode,
@@ -536,6 +559,10 @@ class LiveAdapters:
             return MergeOutcome(False, None,
                                 "merge blocked: PR #%d targets master; this runner never merges to master"
                                 % pr)
+        if base != "main":
+            return MergeOutcome(False, None,
+                                "merge blocked: PR #%d base is %r, not main "
+                                "(an empty or unknown base never merges)" % (pr, base))
         argv = _fill(self.merge_cmd, {"pr": pr, "sha": sha})
         if self.gh_repo and self.merge_cmd == DEFAULT_MERGE_CMD:
             argv += ["--repo", self.gh_repo]
