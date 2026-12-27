@@ -642,6 +642,78 @@ class LiveAdapterTests(unittest.TestCase):
             self.assertEqual((repo / "SOUL.md").read_text(encoding="utf-8"), "original soul\n")
             self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
 
+    def test_gh_api_call_omits_repo_flag(self):
+        with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                returncode=0, stdout="", stderr="")) as run:
+            review_loop._gh(".", "SkyLanter/Hermes", ["api", "repos/SkyLanter/Hermes/compare/main...x"])
+            argv = run.call_args[0][0]
+            self.assertEqual(argv[:2], ["gh", "api"])
+            self.assertNotIn("--repo", argv)
+            review_loop._gh(".", "SkyLanter/Hermes", ["pr", "view", "12"])
+            argv = run.call_args[0][0]
+            self.assertIn("--repo", argv)
+
+    def test_preexisting_ignored_env_is_not_flagged_or_deleted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            remote = root / "remote.git"
+            repo.mkdir()
+
+            def git(cwd, *args):
+                res = subprocess.run(["git", *args], cwd=str(cwd),
+                                     capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                return res.stdout.strip()
+
+            git(root, "init", "--bare", str(remote))
+            git(repo, "init", "-b", "fixbranch")
+            git(repo, "config", "user.email", "test@example.com")
+            git(repo, "config", "user.name", "Test")
+            (repo / ".gitignore").write_text(".env\n", encoding="utf-8")
+            (repo / "a.txt").write_text("one\n", encoding="utf-8")
+            git(repo, "add", ".gitignore", "a.txt")
+            git(repo, "commit", "-m", "base")
+            old_sha = git(repo, "rev-parse", "HEAD")
+            git(repo, "remote", "add", "origin", str(remote))
+            git(repo, "push", "-u", "origin", "fixbranch")
+            (repo / ".env").write_text("LOCAL=1\n", encoding="utf-8")
+            fixer = root / "fixer.py"
+            fixer.write_text("open('fixed.txt', 'w').write('ok\\n')\n", encoding="utf-8")
+            template = '"%s" "%s"' % (
+                sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+
+            def fake_gh(repo_dir, gh_repo, args, timeout=90):
+                if "headRefName" in args:
+                    return "fixbranch\n"
+                if "headRefOid" in args:
+                    return git(repo, "rev-parse", "HEAD") + "\n"
+                return "diff --git a/a b/a\n"
+
+            adapters = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                out = adapters.apply_fix("deepseek-1214", 7, old_sha, ("add a file",), 1)
+            self.assertNotEqual(out.sha, old_sha)
+            self.assertTrue((repo / ".env").exists())
+            self.assertEqual((repo / ".env").read_text(encoding="utf-8"), "LOCAL=1\n")
+            self.assertEqual(git(repo, "show", out.sha + ":fixed.txt"), "ok")
+
+    def test_custom_merge_cmd_equals_form_sha_pin_is_accepted(self):
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1,
+                                            merge_cmd="gh pr merge {pr} --match-head-commit={sha}")
+        adapters.resolve_head = lambda pr: SHA1
+        payload = json.dumps({"mergedAt": "2026-12-26T10:00:00Z",
+                              "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA1})
+
+        def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            return "main\n" if "baseRefName" in args else payload
+
+        with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                returncode=0, stdout="", stderr="")):
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                out = adapters.merge(12, SHA1)
+        self.assertTrue(out.merged)
+
     def test_run_reviewer_moved_head_blocks(self):
         adapters = review_loop.LiveAdapters(".")
         adapters.resolve_head = lambda pr: SHA2
@@ -838,6 +910,9 @@ class LiveAdapterTests(unittest.TestCase):
         self.assertEqual(sorted(hits), [".env.local", "SOUL.md.bak"])
         ignored = review_loop.protected_paths(["!! .env.local", "!! node_modules/"])
         self.assertEqual(ignored, [".env.local"])
+        renames = review_loop.protected_paths(["R  SOUL.md -> notes.txt", "R  .env -> a.env.bak",
+                                               "R  src/a.py -> src/b.py"])
+        self.assertEqual(renames, ["SOUL.md", ".env"])
 
     def test_as_review_bool_true_is_rejected(self):
         with self.assertRaises(TypeError):

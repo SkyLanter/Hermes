@@ -29,10 +29,12 @@ one). The merge step runs `gh pr merge` and reads back the merged commit SHA.
 Exit codes: 0 merged, 2 blocked/failed, 1 usage or config error.
 
 Residual risk: the fixer runs as a full-tool agent in the checkout; the
-protected-path guard covers the checkout (tracked, untracked and ignored files)
-and the runner re-checks the remote head before pushing, so a fixer that edits
-SOUL.md or .env or pushes on its own is blocked, but the fixer is not otherwise
-sandboxed.
+protected-path guard covers the checkout (tracked, untracked, ignored files and
+renames), and a fixer that pushes on its own is detected by the remote head
+check and stops the loop (fail closed), but the runner cannot unwind a push
+that already landed and does not otherwise sandbox the fixer. findings_fixed in
+the report line is the fixers' count of findings on rounds that produced a new
+commit, not a per-finding re-verification.
 
 Language note: Python on purpose (not Rust), because this runner sits beside the
 existing Python orchestrator (review_runner.py, reviewer_slot.py, workflow_auto.py)
@@ -376,6 +378,8 @@ def _gh(repo_dir: str, gh_repo: str, args: Sequence[str], timeout: int = 90) -> 
     argv = ["gh", *args]
     if gh_repo:
         argv += ["--repo", gh_repo]
+    if gh_repo and args[:1] == ["api"]:
+        argv = ["gh", *args]
     proc = _run(argv, repo_dir, timeout=timeout)
     if proc.returncode != 0:
         raise LoopError("gh %s failed (%d): %s"
@@ -396,15 +400,18 @@ def _is_protected(path: str) -> bool:
 
 
 def protected_paths(status_lines: Iterable[str]) -> list:
-    """Return porcelain paths that the runner must never commit (SOUL.md, .env)."""
+    """Return porcelain paths that the runner must never commit (SOUL.md, .env).
+    Rename lines are checked on both the old and the new name."""
     hits = []
     for line in status_lines:
         path = line[3:].strip() if len(line) > 3 else ""
         if " -> " in path:
-            path = path.split(" -> ")[-1].strip()
-        path = path.strip('"')
-        if _is_protected(path):
-            hits.append(path)
+            names = [p.strip().strip('"') for p in path.split(" -> ")]
+        else:
+            names = [path.strip('"')]
+        for name in names:
+            if _is_protected(name):
+                hits.append(name)
     return hits
 
 
@@ -545,6 +552,12 @@ class LiveAdapters:
         if before_status.stdout.strip():
             raise LoopError("working tree is not clean before fix: %s"
                             % before_status.stdout.strip()[:200])
+        ignored_before = _run(["git", "status", "--porcelain", "--ignored=matching"],
+                              self.repo_dir, timeout=60)
+        if ignored_before.returncode != 0:
+            raise LoopError("git status --ignored failed: %s"
+                            % ignored_before.stderr.strip()[:200])
+        ignored_hits_before = set(protected_paths(ignored_before.stdout.splitlines()))
         suffix = "\nFindings from %s on %s:\n%s\n" % (
             reviewer, sha, "\n".join("%d. %s" % (i + 1, f) for i, f in enumerate(findings)))
         prompt = self._prompt(pr, sha, FIX_PROMPT_HEAD, suffix)
@@ -568,13 +581,16 @@ class LiveAdapters:
         touched = protected_paths(status.stdout.splitlines())
         ignored = _run(["git", "status", "--porcelain", "--ignored=matching"],
                        self.repo_dir, timeout=60)
-        if ignored.returncode == 0:
-            touched += [p for p in protected_paths(ignored.stdout.splitlines())
-                        if p not in touched]
+        if ignored.returncode != 0:
+            raise LoopError("git status --ignored failed: %s"
+                            % ignored.stderr.strip()[:200])
+        touched += [p for p in protected_paths(ignored.stdout.splitlines())
+                    if p not in touched and p not in ignored_hits_before]
         after = _run(["git", "rev-parse", "HEAD"], self.repo_dir, timeout=60)
         after_sha = after.stdout.strip() if after.returncode == 0 else ""
         if after_sha and after_sha != sha:
-            committed = _run(["git", "diff", "--name-only", "%s..%s" % (sha, after_sha)],
+            committed = _run(["git", "diff", "--name-only", "--no-renames",
+                              "%s..%s" % (sha, after_sha)],
                              self.repo_dir, timeout=60)
             if committed.returncode != 0:
                 raise LoopError("git diff failed: %s" % committed.stderr.strip()[:200])
