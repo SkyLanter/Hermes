@@ -1033,7 +1033,10 @@ class D:
         if launched:
             if len(launched) == 1:
                 j, name = launched[0]
-                slack(c, f"[device-router] START {j['title']} on {name.upper()} ({j['difficulty']}, attempt {j.get('counted_attempts')})", j)
+                try:
+                    slack(c, f"[device-router] START {j['title']} on {name.upper()} ({j['difficulty']}, attempt {j.get('counted_attempts')})", j)
+                except Exception as e:
+                    log(f"SLACK-ERR {j.get('id')}: {e!r}")
             else:
                 # Serialized on purpose: slack() shares session/retry state, so it is never called
                 # from concurrent threads; a failed notice is logged and never blocks the batch.

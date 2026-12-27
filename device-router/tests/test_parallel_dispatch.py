@@ -701,6 +701,30 @@ class TestDispatcherParallel(unittest.TestCase):
                          "the commit-error bookkeeping is persisted, so a restart cannot re-dispatch j1")
         self.assertEqual(row.get("counted_attempts"), 1)
 
+    def test_64_single_launch_slack_error_is_logged_and_pass_completes(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}}, dispatch_wait_max_s=0.1)
+        jobs = [mkjob("j0", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50})
+
+        def boom(*a, **k):
+            raise RuntimeError("slack down")
+
+        d.refresh_reports(cfg)  # initial reading; tick's own status slack call is not under test
+        env.patch("slack", boom)
+        reads = {"n": 0}
+        real_refresh = d.refresh_reports
+
+        def counting_refresh(c, names=None):
+            reads["n"] += 1
+            return real_refresh(c, names)
+
+        d.refresh_reports = counting_refresh
+        d.dispatch_ready(cfg)
+        self.assertEqual(d.jobs["j0"]["state"], "running", "the single launched piece still runs")
+        logtxt = (env.tmp / "base" / "dispatcher.log").read_text(encoding="utf-8")
+        self.assertIn("SLACK-ERR j0", logtxt, "the failed START notice is logged")
+        self.assertGreaterEqual(reads["n"], 1, "the post-batch refresh still ran after the slack error")
+
     def test_63_no_spin_when_every_prepare_fails_or_only_failed_pushes_remain(self):
         cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}}, dispatch_wait_max_s=5.0)
         j = mkjob("j0", queued_at=1000)

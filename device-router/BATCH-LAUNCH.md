@@ -46,6 +46,7 @@ pass in parallel instead of one piece every few seconds, and keep launching whil
 - 61: a commit error is isolated per item, the piece stays running, the bookkeeping is persisted and it is never pushed twice.
 - 62: _batch_failed is reset at the top of launch_batch even when nothing was prepared.
 - 63: all-refused prepares or only-failed-pushes return at once (no 5 s deadline spin).
+- 64: a START notice that raises slack() on a one-piece batch is logged as SLACK-ERR and the pass still completes its refresh.
 - 23 and 27 updated to the batch contract: one reading after the batch; a reading at 93% after a batch stops
   further launches (20 queued -> 14 launched, 6 stay queued).
 
@@ -58,7 +59,8 @@ Run-log proof for this piece (captured in the job work folder, not committed; sc
 readings 93%/94% stop launches; scenario B: nuc3 at 95% at tick start,
 batch 1 fills nuc2 with 14, re-read shows nuc3 at 60%, batch 2 launches 6 in the same tick).
 
-Full file run: `Ran 63 tests in ...` / `OK` (tests 1 to 63, with 55 to 63 covering the batch
+Full file run: `Ran 64 tests in ...` / `OK` (tests 1 to 64, with 55 to 64 covering the batch
 pass; 61 checks the real commit path for the other items and the persisted fallback for the
 failing item; 57 also checks the failed worker's reading is dropped and not re-read in the same
-pass). The whole device-router/tests folder runs 82 tests, OK.
+pass; 64 checks a slack error on a one-piece batch never escapes). The whole device-router/tests
+folder runs 83 tests, OK.
