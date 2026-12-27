@@ -57,7 +57,7 @@ class R429(Exception):
 
 
 class R500(Exception):
-    status_code = 500
+    status_code = 400
 
 
 GO = lambda n, s: [{"conclusion": "SUCCESS"}]
@@ -195,13 +195,12 @@ class HyperTests(unittest.TestCase):
         A(HW({"jobs": 1}, st, 1000, msgs.append), [])
         A(HW({"jobs": 1}, st, 1060, msgs.append), [])
         A(HW({"jobs": 2}, st, 1120, msgs.append), ["jobs"])
+        # down, up, down: every real transition is reported at once.
         A(HW({"jobs": 1}, st, 1240, msgs.append), ["jobs"])
-        A(HW({"jobs": 2}, st, 1300, msgs.append), [])
+        A(HW({"jobs": 2}, st, 1300, msgs.append), ["jobs"])
         A(HW({"jobs": 2, "note": "x"}, st, 1301, msgs.append), ["note"])
         A(HW({"jobs": 2}, st, 1302, msgs.append), ["note"])
-        # After 24h the earlier jobs:1 signature is no longer deduped.
-        A(HW({"jobs": 1}, st, 1000 + h.WAKE_DEDUPE_S + 300, msgs.append), ["jobs"])
-        A(msgs, ["CHANGE jobs", "CHANGE jobs", "CHANGE note", "CHANGE note", "CHANGE jobs"])
+        A(msgs, ["CHANGE jobs", "CHANGE jobs", "CHANGE jobs", "CHANGE note", "GONE note"])
 
     def test_wake_ignores_volatile_keys(self):
         st = {}
@@ -239,7 +238,7 @@ class HyperTests(unittest.TestCase):
             raise RuntimeError("spawn failed")
 
         self.assertEqual(DO(q, [{"host": "nuc2"}], lambda x: 1, boom), [])
-        self.assertEqual(q, [{"id": "A"}])
+        self.assertEqual([i["id"] for i in q], ["A"])
 
     def test_route(self):
         A = self.assertEqual

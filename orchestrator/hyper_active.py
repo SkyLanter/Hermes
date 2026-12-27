@@ -1,15 +1,16 @@
 """Hyper active main chat + orchestrator helpers (PR #20).
 
 Four behaviors, all composed by hyper_tick so a host loop calls one function per cycle:
-- hyper_wake: report a real change in the host snapshot at once, dedupe for 24h, silent when unchanged.
-- dispatch_open: start queued work on any worker with room, no avoid lock, one item at a time.
-- order_providers / route_call: fastest healthy provider first, fast failover on 429 with a short cooldown.
+- hyper_wake: report a real transition at once, silent when unchanged.
+- dispatch_open: start queued work on NUC 2 / NUC 3 workers with room, one item at a time.
+- order_providers / route_call: fastest healthy provider first, failover on 429/5xx/timeout.
 - workflow automation: workflow_auto.run_tick (auto review, safe priority merge, blocked relaunch).
 
 All functions are pure over the state dicts passed in; no threads, no live writes, no network.
 """
 import hashlib
 import json
+import time
 
 try:
     from . import workflow_auto as wf
@@ -21,6 +22,20 @@ WAKE_DEDUPE_S = 86400
 ROUTE_429_COOLDOWN_S = 60
 VOLATILE_KEYS = frozenset({"ts", "time", "updated", "checked_at", "at"})
 RESTRICTED_HOSTS = wf.RESTRICTED_HOSTS
+
+
+def _num(value, default=0.0):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _say(report, msg):
+    try:
+        report(msg)
+    except Exception:
+        pass
 
 
 def _norm(obj):
@@ -36,66 +51,61 @@ def _sig(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
 
 
-def hyper_wake(snap, st, now, report=lambda msg: None):
-    """Return the keys whose value really changed since the last call.
-
-    The first call records a baseline and reports nothing. After that, a new key, a removed key
-    or a changed value reports the key once; the same key+value pair is silent for 24h.
-    """
-    seen = st.setdefault("seen", {})
+def hyper_wake(snap, st, now=None, report=lambda msg: None):
+    """Return the keys whose value really changed since the last call. First call is a silent
+    baseline; after that every real transition reports at once. State saves only after report()."""
     sigs = st.setdefault("sig", {})
-    for tag, at in list(seen.items()):
-        if now - float(at) >= WAKE_DEDUPE_S:
-            del seen[tag]
-
-    snap = _norm(snap)
-    new_sigs = {k: _sig(v) for k, v in snap.items()}
-    # A fresh state records a baseline; an older state that already has sigs/seen is live.
-    baseline = not st.get("initialized") and not st.get("sig") and not st.get("seen")
+    baseline = not st.get("initialized") and not sigs
+    new_sigs = {k: _sig(v) for k, v in _norm(snap).items()}
     changed = []
     for key in sorted(set(sigs) | set(new_sigs)):
         old, new = sigs.get(key), new_sigs.get(key)
         if old == new:
             continue
+        if not baseline:
+            try:
+                report(("GONE " if new is None else "CHANGE ") + key)
+            except Exception:
+                continue  # old sig stays, so the change is reported again next tick
+            changed.append(key)
         if new is None:
             del sigs[key]
         else:
             sigs[key] = new
-        if baseline:
-            continue
-        tag = key + ":" + str(new)
-        if tag in seen:
-            continue
-        seen[tag] = now
-        changed.append(key)
-        report("CHANGE " + key)
     st["initialized"] = True
     return changed
 
 
-def dispatch_open(queue, workers, room, start):
-    """Start queued items while workers have room. Ignore any avoid mark.
-
-    If start() raises, the item goes back to the front of the queue and that worker is skipped
-    for this cycle so no item is lost.
-    """
+def dispatch_open(queue, workers, room, start, now=None):
+    """Start queued items on permitted workers. A failing start moves the item to the back
+    with a growing cooldown: never blocks the queue, never lost."""
+    now = time.time() if now is None else now
     started = []
     for worker in workers:
         if not isinstance(worker, dict):
             continue
+        ids = [worker.get(k) for k in wf.IDENTITY_FIELDS if worker.get(k) not in (None, "")]
+        if not (worker.get("host") or worker.get("name")) or not ids or not all(wf.host_allowed(x) for x in ids):
+            continue  # NUC 1, Scar, Acer or unknown hosts never get work
         host = worker.get("host") or worker.get("name")
-        if wf.is_restricted_host(host):
-            continue  # NUC 1, the Scar and the Acer never get dispatched work
         try:
             left = int(room(worker))
         except Exception:
             continue
-        while left > 0 and queue:
+        tries = len(queue)
+        while left > 0 and queue and tries > 0:
+            tries -= 1
             item = queue[0]
+            if not isinstance(item, dict) or _num(item.get("retry_at")) > now:
+                queue.append(queue.pop(0))
+                continue
             try:
                 start(host, item)
             except Exception:
-                break
+                item["retries"] = int(_num(item.get("retries"))) + 1
+                item["retry_at"] = now + min(30 * 2 ** item["retries"], 600)
+                queue.append(queue.pop(0))
+                continue
             queue.pop(0)
             started.append((host, item.get("id") or item.get("stem")))
             left -= 1
@@ -103,30 +113,35 @@ def dispatch_open(queue, workers, room, start):
 
 
 def order_providers(provs, st, now):
-    """Healthy provider names, fastest first. Limited providers and active 429 cooldowns are skipped."""
+    """Healthy provider names, fastest first. Limited, down and cooling providers are skipped."""
     cooldown = st.setdefault("cooldown", {})
-    healthy = [p for p in provs
-               if not p.get("limited") and float(cooldown.get(p["name"], 0)) <= now]
-    healthy.sort(key=lambda p: (float(p.get("latency_ms", 1e9)), p["name"]))
+    healthy = [p for p in provs if isinstance(p, dict) and p.get("name")
+               and not p.get("limited") and not p.get("down") and p.get("ok") is not False
+               and _num(cooldown.get(p.get("name"), 0)) <= now]
+    healthy.sort(key=lambda p: (_num(p.get("latency_ms"), 1e9), p["name"]))
     return [p["name"] for p in healthy]
 
 
 def _is_429(exc):
-    return (getattr(exc, "status", None) or getattr(exc, "status_code", None)) == 429
+    for obj in (exc, getattr(exc, "response", None)):
+        for attr in ("status", "status_code"):
+            val = getattr(obj, attr, None)
+            if isinstance(val, int):
+                return val
+    return None
 
 
 def route_call(provs, st, now, call, names=None):
-    """Call providers in fast-first order. A 429 puts that provider on cooldown and tries the next.
-
-    Returns (provider_name, result), or (None, None) when every provider is limited or cooling down.
-    Any error other than 429 is raised here; hyper_tick catches it, reports ROUTE ERROR and continues.
-    """
+    """Call providers fastest first; 429, 5xx and timeout errors cool that provider and try the
+    next at once. Other errors raise. Returns (name, result) or (None, None)."""
     names = list(names) if names is not None else order_providers(provs, st, now)
     for name in names:
         try:
             return name, call(name)
         except Exception as exc:
-            if _is_429(exc):
+            code = _is_429(exc)
+            if (code == 429 or (code is not None and 500 <= code < 600)
+                    or isinstance(exc, (TimeoutError, ConnectionError)) or "timeout" in type(exc).__name__.lower()):
                 st.setdefault("cooldown", {})[name] = now + ROUTE_429_COOLDOWN_S
                 continue
             raise
@@ -138,21 +153,35 @@ def hyper_tick(snap, wake_st, now, queue, workers, room, start, provs, route_st,
                wf_ops=None, checks_for=None, wf_state=None):
     """One hyper-active cycle: wake check, instant dispatch, fast routing, workflow tick.
 
+    Every step is isolated: one failure reports and never skips the others.
     Workflow automation runs every tick without an external lambda when prs and wf_ops are
     given (workflow_auto.run_tick: auto review, safe merge, blocked relaunch). A callable
     `workflow` still overrides it for tests or a custom host. Workflow state lives under
     wake_st["workflow"] unless wf_state is passed.
     """
-    wake = hyper_wake(snap, wake_st, now, report)
-    started = dispatch_open(queue, workers, room, start)
-    order = order_providers(provs, route_st, now)
-    routed, route_error = None, None
-    if call:
+    wake, wake_error = [], None
+    try:
+        wake = hyper_wake(snap, wake_st, now, report)
+    except Exception as exc:
+        wake_error = type(exc).__name__
+        _say(report, "WAKE ERROR " + wake_error)
+    started = []
+    try:
+        started = dispatch_open(queue, workers, room, start, now)
+    except Exception as exc:
+        _say(report, "DISPATCH ERROR " + type(exc).__name__)
+    order, routed, route_error = [], None, None
+    try:
+        order = order_providers(provs, route_st, now)
+    except Exception as exc:
+        route_error = type(exc).__name__
+        _say(report, "ROUTE ERROR " + route_error)
+    if call and order:
         try:
             routed = route_call(provs, route_st, now, call, names=order)
         except Exception as exc:
             route_error = type(exc).__name__
-            report("ROUTE ERROR " + route_error)
+            _say(report, "ROUTE ERROR " + route_error)
     workflow_error = None
     try:
         result = workflow() if callable(workflow) else workflow
@@ -162,9 +191,10 @@ def hyper_tick(snap, wake_st, now, queue, workers, room, start, provs, route_st,
     except Exception as exc:
         workflow_error = type(exc).__name__
         result = {"error": workflow_error}
-        report("WORKFLOW ERROR " + workflow_error)
+        _say(report, "WORKFLOW ERROR " + workflow_error)
     return {
         "wake": wake,
+        "wake_error": wake_error,
         "started": started,
         "provider_order": order,
         "routed": routed,
