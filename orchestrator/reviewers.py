@@ -63,6 +63,9 @@ OPUS_NAME = "opus-5.6"
 # Pinned Opus 5.6 model id (accepted by the local Claude Code CLI 2.1.358).
 # Pass --model to override; the reviewer name is derived from the model used.
 OPUS_MODEL = "claude-opus-5-6"
+SONNET_NAME = "sonnet-5.6"
+# Reviewer 2 for the unattended pipeline (Boss, Dec 26: Sonnet 5.6 replaces Opus 5.6).
+SONNET_MODEL = "claude-sonnet-5-6"
 CLAUDE_EXE = r"C:\Users\skyla\.local\bin\claude.exe"
 DEFAULT_TIMEOUT_S = 900
 DIFF_CAP = 60_000
@@ -361,27 +364,28 @@ def _opus_name(model) -> str:
     return m or OPUS_NAME
 
 
-def run_opus_review(repo, sha, diff: str | None = None, *, model=OPUS_MODEL,
-                    timeout=DEFAULT_TIMEOUT_S, runner=subprocess.run, cli=None,
-                    which=shutil.which, exists=os.path.isfile) -> dict:
-    """Run Opus 5.6 through the Claude Code CLI in read-only plan mode on origin/main...<sha>."""
-    sha = _check_sha(sha)
-    name = _opus_name(model)
-    if "opus" not in str(model or "").lower():
-        return _result(name, model, sha, None, None, None, [],
-                       error=f"model {model!r} is not an Opus model; this reviewer only runs Opus")
+def _claude_name(model, fallback) -> str:
+    """Reviewer name from the model actually used: claude-sonnet-5-6 -> sonnet-5.6."""
+    m = re.sub(r"^claude-", "", str(model or "").strip().lower())
+    m = re.sub(r"(\d)-(\d)", r"\1.\2", m)
+    return m or fallback
+
+
+def _run_claude_review(repo, sha, diff, *, model, name, label,
+                       timeout, runner, cli, which, exists) -> dict:
+    """Shared Claude Code CLI read-only plan-mode review call on origin/main...<sha>."""
     if cli is not None:
         resolved = _resolve_cli(cli, which, exists)
         if not resolved:
             return _result(name, model, sha, None, None, None, [],
-                           error=f"Claude CLI not found (cli={cli!r}); Opus 5.6 reviewer cannot run")
+                           error=f"Claude CLI not found (cli={cli!r}); {label} reviewer cannot run")
         cli = resolved
     else:
         cli = CLAUDE_EXE if exists(CLAUDE_EXE) else _resolve_cli("claude", which, exists)
         if not cli:
             return _result(name, model, sha, None, None, None, [],
                            error=f"Claude CLI not found (cli={CLAUDE_EXE!r} and not on PATH); "
-                                 "Opus 5.6 reviewer cannot run")
+                                 f"{label} reviewer cannot run")
     if diff is None:
         try:
             diff = build_diff(repo, sha, runner=runner)
@@ -398,7 +402,7 @@ def run_opus_review(repo, sha, diff: str | None = None, *, model=OPUS_MODEL,
     # in a checkout cannot steer the review, and the call runs in an empty temp cwd.
     argv = [cli, "-p", "--model", str(model), "--permission-mode", "plan", "--tools", "",
             "--strict-mcp-config", "--setting-sources", "user", "--no-session-persistence"]
-    tmpdir = tempfile.mkdtemp(prefix="rvw-opus-")
+    tmpdir = tempfile.mkdtemp(prefix="rvw-claude-")
     try:
         r = _run(argv, runner=runner, timeout=timeout, stdin_bytes=prompt.encode("utf-8"), cwd=tmpdir)
     except FileNotFoundError as exc:
@@ -423,11 +427,37 @@ def run_opus_review(repo, sha, diff: str | None = None, *, model=OPUS_MODEL,
     return _result(name, model, sha, out, out, r.returncode, argv)
 
 
+def run_opus_review(repo, sha, diff: str | None = None, *, model=OPUS_MODEL,
+                    timeout=DEFAULT_TIMEOUT_S, runner=subprocess.run, cli=None,
+                    which=shutil.which, exists=os.path.isfile) -> dict:
+    """Run Opus 5.6 through the Claude Code CLI in read-only plan mode on origin/main...<sha>."""
+    sha = _check_sha(sha)
+    name = _opus_name(model)
+    if "opus" not in str(model or "").lower():
+        return _result(name, model, sha, None, None, None, [],
+                       error=f"model {model!r} is not an Opus model; this reviewer only runs Opus")
+    return _run_claude_review(repo, sha, diff, model=model, name=name, label="Opus 5.6",
+                              timeout=timeout, runner=runner, cli=cli, which=which, exists=exists)
+
+
+def run_sonnet_review(repo, sha, diff: str | None = None, *, model=SONNET_MODEL,
+                      timeout=DEFAULT_TIMEOUT_S, runner=subprocess.run, cli=None,
+                      which=shutil.which, exists=os.path.isfile) -> dict:
+    """Run Sonnet 5.6 through the Claude Code CLI in read-only plan mode on origin/main...<sha>."""
+    sha = _check_sha(sha)
+    name = _claude_name(model, SONNET_NAME)
+    if "sonnet" not in str(model or "").lower():
+        return _result(name, model, sha, None, None, None, [],
+                       error=f"model {model!r} is not a Sonnet model; this reviewer only runs Sonnet 5.6")
+    return _run_claude_review(repo, sha, diff, model=model, name=name, label="Sonnet 5.6",
+                              timeout=timeout, runner=runner, cli=cli, which=which, exists=exists)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Run one real read-only reviewer on a head SHA.")
     ap.add_argument("--repo", required=True)
     ap.add_argument("--sha", required=True)
-    ap.add_argument("--reviewer", choices=["deepseek", "opus"], required=True)
+    ap.add_argument("--reviewer", choices=["deepseek", "opus", "sonnet"], required=True)
     ap.add_argument("--model", default=None)
     ap.add_argument("--diff-file", default=None)
     ap.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_S)
@@ -440,8 +470,11 @@ def main(argv=None) -> int:
         ap.error(f"--diff-file cannot be read: {exc}")
     if args.reviewer == "deepseek":
         if args.model:
-            ap.error("--model only applies to the opus reviewer")
+            ap.error("--model only applies to the claude reviewers")
         res = run_deepseek_review(args.repo, args.sha, diff, timeout=args.timeout)
+    elif args.reviewer == "sonnet":
+        res = run_sonnet_review(args.repo, args.sha, diff, timeout=args.timeout,
+                                **({"model": args.model} if args.model else {}))
     else:
         res = run_opus_review(args.repo, args.sha, diff, timeout=args.timeout,
                               **({"model": args.model} if args.model else {}))

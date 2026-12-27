@@ -431,20 +431,40 @@ class TestDispatcherParallel(unittest.TestCase):
 
 
     # ---- H. worker utilization: live RAM, 92% gate only, no reserve, stale marks/pending ----
-    def test_45_default_worker_gates_are_all_92_and_no_reserve_constant(self):
+    def test_45_default_worker_gates_are_all_92_with_1_2_gb_reserve(self):
         for n in ("nuc2", "nuc3"):
             self.assertEqual(disp.DEFAULT_CFG["devices"][n]["ram_gate_pct"], 92)
         self.assertEqual(disp.RAM_GATE_MAX, 92.0)
-        self.assertFalse(hasattr(disp, "RAM_RESERVE_GB"))
-        self.assertFalse(hasattr(disp, "RAM_RESERVE_MB"))
+        self.assertEqual(disp.RAM_RESERVE_GB, 1.2)
 
-    def test_46_no_ram_reserve_math_blocks_a_worker_under_the_gate(self):
-        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None, "ram_reserve_gb": 2}})
+    def test_46_free_ram_above_the_1_2_gb_reserve_still_launches_under_the_gate(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}})
         env, d, rep = self.make(cfg, [mkjob("j1")], {"nuc2": 91.5})
         d.reports = {"nuc2": {"at": time.time() + 5, "ram": 91.5, "worker_alive": True, "jobs": {}, "pending": [],
                                "mem_free_gb": 1.9, "ram_total_gb": 24.0}}
         d.dispatch_ready(cfg)
-        self.assertEqual(len(env.running()), 1, "1.9 GB free at 91.5% RAM still launches (no 2GB reserve)")
+        self.assertEqual(len(env.running()), 1, "1.9 GB free at 91.5% RAM is above the 1.2 GB reserve, launches")
+
+    def test_46b_free_ram_below_the_1_2_gb_reserve_blocks_launch_even_under_92(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}}, dispatch_wait_max_s=0.0)
+        env, d, rep = self.make(cfg, [mkjob("j1")], {"nuc2": 88.0})
+        d.reports = {"nuc2": {"at": time.time() + 5, "ram": 88.0, "worker_alive": True, "jobs": {}, "pending": [],
+                               "mem_free_gb": 1.0, "ram_total_gb": 16.0}}
+        ok, why = d.can_take(cfg, "nuc2")
+        self.assertFalse(ok)
+        self.assertIn("reserve", why)
+        d.dispatch_ready(cfg)
+        self.assertEqual(len(env.running()), 0, "1.0 GB free is below the 1.2 GB reserve; no launch")
+
+    def test_46c_reserve_is_computed_from_total_ram_when_free_is_not_reported(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}}, dispatch_wait_max_s=0.0)
+        env, d, rep = self.make(cfg, [mkjob("j1")], {"nuc2": 88.0})
+        # 8 GB total at 88% leaves 0.96 GB free, below the 1.2 GB reserve.
+        d.reports = {"nuc2": {"at": time.time() + 5, "ram": 88.0, "worker_alive": True, "jobs": {}, "pending": [],
+                               "ram_total_gb": 8.0}}
+        ok, why = d.can_take(cfg, "nuc2")
+        self.assertFalse(ok)
+        self.assertIn("reserve", why)
 
     def test_47_pending_names_are_not_projected_into_ram(self):
         cfg = make_cfg(DEV2)
