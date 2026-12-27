@@ -27,14 +27,22 @@ MANAGER_TRIES = 3
 RESULT_CAP = 6000
 GOOD = {"ready-for-qa", "done"}
 BAD = {"failed", "cancelled", "dropped", "parked", "review-failed", "needs-retard", "needs-fix", "superseded"}
+# ---- auto-requeue for infrastructure glitches (scheduler only) ----
+_now = time.time
+# Only true worker/infra stops are retried. review-failed, needs-retard, blocked, parked and
+# superseded are deliberate outcomes and stay with the review/block gate, never auto-requeued.
+INFRA_STATES = {"failed", "cancelled", "dropped"}
+PIECE_RETRY_MAX = 3
+PIECE_RETRY_HARD_CAP = 10
+PIECE_RETRY_BASE_DELAY = 60.0
+PIECE_RETRY_MAX_DELAY = 3600.0
 KINDS = ("game-design", "game-build", "game-polish", "game-packaging", "writing", "research", "coding", "review")
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 
 VERDICT_RE = re.compile(
     r"(?im)^\s*(?:#{1,6}\s*)?(?:[-*]\s*)?(?:\*\*)?verdict(?:\*\*)?\s*:?\s*(?:\*\*)?\s*(PASS|FAIL)\b(.*)$"
 )
-HEADING_FAIL_RE = re.compile(r"(?i)^#+\s+.*\b(fail|failed)\b")
-SUMMARY_FAIL_RE = re.compile(
+_SUMMARY_FAIL_RE = re.compile(
     r"(?i)\b(check|test|verdict|gate|verification|agreement|qa|outcome|status)\s+(fail|failed)\b"
     r"|^\s*(?:[-*]\s*)?(?:\*\*)?(?:outcome|status|result|qa)(?:\*\*)?\s*:\s*.*\b(fail|failed)\b"
 )
@@ -79,7 +87,60 @@ def _line_reports_failure(line: str) -> bool:
     cleaned = _strip_zero_failure_counts(line)
     if not cleaned.strip():
         return False
-    return bool(SUMMARY_FAIL_RE.search(cleaned) or re.search(r"\bFAILED\b", cleaned))
+    return bool(_SUMMARY_FAIL_RE.search(cleaned) or re.search(r"\bFAILED\b", cleaned))
+# Result wording (plain reporting, v4):
+# - line 1 of result.md is always the verdict: "Verdict: PASS" or "Verdict: FAIL: <short reason>".
+# - a passing report never uses the banned words in its prose (fail, failed, error and their forms);
+#   only a genuine failure report (line 1 is Verdict: FAIL) may use them.
+# - a hostname mismatch is always "Verdict: FAIL: wrong worker (needed <target>, ran on <actual>)".
+# Hyphen-joined compounds (fail-safe, pre-fail) and filenames (fail.py) are not prose words.
+BANNED_WORD_RE = re.compile(
+    r"(?i)(?<![-\w])(?:fails|failed|failing|failure|failures|fail|errors|error)(?![-\w])(?!\.[A-Za-z0-9])")
+CODE_FENCE_RE = re.compile(r"(?ms)^\s*(`{3,}|~{3,}).*?^\s*\1\s*$")
+INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+EARLIER_BLOCK_RE = re.compile(r"(?s)--- BEGIN earlier result.*?(?:--- END earlier result ---|\Z)")
+WORKER_RESULT_PASS_TEMPLATE = """Verdict: PASS
+
+Ran on {hostname}.
+
+What changed:
+- {what_changed}
+
+Verified:
+- {verified}
+
+Open items: {open_items}
+"""
+WORKER_RESULT_FAIL_TEMPLATE = """Verdict: FAIL: {reason}
+
+Ran on {hostname}.
+
+What happened:
+- {what_happened}
+
+Verified so far:
+- {verified}
+
+Open items: {open_items}
+"""
+WRONG_WORKER_FIRST_LINE = "Verdict: FAIL: wrong worker (needed {needed}, ran on {actual})"
+
+
+def render_result_template(verdict="PASS", hostname="unknown", what_changed="", verified="",
+                           open_items="none", reason="", what_happened=""):
+    """Fill the worker result template. Line 1 is always the verdict. PASS reports must not use banned words."""
+    if str(verdict).upper() == "PASS":
+        return WORKER_RESULT_PASS_TEMPLATE.format(hostname=hostname, what_changed=what_changed,
+                                                  verified=verified, open_items=open_items)
+    return WORKER_RESULT_FAIL_TEMPLATE.format(reason=reason, hostname=hostname, what_happened=what_happened,
+                                              verified=verified, open_items=open_items)
+
+
+def wrong_worker_report(needed, actual, hostname="", what_happened="", verified="", open_items="none"):
+    """Hostname mismatch report: line 1 is the explicit wrong worker verdict."""
+    first = WRONG_WORKER_FIRST_LINE.format(needed=needed, actual=actual)
+    return (first + "\n\n" + WORKER_RESULT_FAIL_TEMPLATE.split("\n\n", 1)[1].format(
+        hostname=hostname or actual, what_happened=what_happened, verified=verified, open_items=open_items))
 # Placement wording (v4.1). Only EXPLICIT pins count: a machine name on its own is just a mention.
 # W2 / W1 / WALL name worker machines (NUC 2, NUC 3, NUC 4, nuc-2, nuc2, worker-3 ...).
 # pre-proactive v1 recognized only 2 and 3; now any worker number except 1 (registry decides who is eligible).
@@ -870,23 +931,70 @@ def detect_placement_mismatch(folder: Path, device: str = "", cache=None):
     return None
 
 
-def check_result_content(folder: Path, device: str = "", cache=None):
-    """Verify result.md content passed and no host-pinning placement mismatch occurred."""
-    mismatch = detect_placement_mismatch(folder, device=device, cache=cache)
-    if mismatch:
-        return False, mismatch
-    rf = folder / "result.md"
-    if not rf.exists():
-        return False, "result.md is missing"
-    text = (cache.text(rf) if cache is not None else rf.read_text(encoding="utf-8", errors="replace")).strip()
-    if not text:
-        return False, "result.md is empty"
+NEW_VERDICT_BRIEF_MARK = "the FIRST line of result.md is always the verdict"
+# Strict line-1 verdict for the new brief: exactly "Verdict: PASS" or "Verdict: FAIL: <reason>".
+FIRST_LINE_RE = re.compile(r"^Verdict: (PASS|FAIL)(?:: (.+))?$")
 
+
+def _strip_bom(text: str) -> str:
+    """Drop a leading UTF-8 byte-order mark so a BOM-prefixed verdict line still matches."""
+    return (text or "").lstrip("\ufeff")
+
+
+def result_first_line_problem(text: str) -> str:
+    """Return a plain reason when line 1 of result.md is not a verdict line, else ''."""
+    stripped = _strip_bom(text).strip()
+    if not stripped:
+        return "result.md is empty"
+    first = stripped.splitlines()[0].strip()
+    m = FIRST_LINE_RE.match(first)
+    if not m:
+        return "result.md first line must be 'Verdict: PASS' or 'Verdict: FAIL: <short reason>'"
+    if m.group(1).upper() == "PASS" and (m.group(2) or "").strip():
+        return "result.md first line must be exactly 'Verdict: PASS'"
+    if m.group(1).upper() == "FAIL" and not (m.group(2) or "").strip():
+        return "result.md first line must be 'Verdict: FAIL: <short reason>'"
+    return ""
+
+
+def result_wording_problems(text: str) -> list:
+    """Banned words found in a passing report's prose. A genuine failure report (line 1 Verdict: FAIL) may use them."""
+    stripped = _strip_bom(text).strip()
+    if not stripped:
+        return ["result.md is empty"]
+    first = stripped.splitlines()[0].strip()
+    m = FIRST_LINE_RE.match(first)
+    if not m:
+        return []
+    if m.group(1).upper() == "FAIL":
+        return []  # genuine failure report: the words are allowed
+    body = CODE_FENCE_RE.sub("\n", stripped)
+    body = EARLIER_BLOCK_RE.sub("\n", body)
+    body = INLINE_CODE_RE.sub(" ", body)
+    problems = []
+    for line in body.splitlines():
+        clean = line.strip()
+        if not clean or clean.startswith(">"):  # quoted material is not the report's own prose
+            continue
+        mm = BANNED_WORD_RE.search(clean)
+        if mm:
+            problems.append(f"result.md uses banned word '{mm.group(0)}' in passing report prose: {clean[:140]}")
+            if len(problems) >= 5:
+                break
+    return problems
+
+
+def _old_result_content_problem(text: str, brief_requires_verdict: bool):
+    """Previous result.md checks for briefs written before the first-line verdict rule.
+
+    Returns (ok, why) so jobs already in flight when the new rules land are still judged
+    by the rules their brief actually stated.
+    """
     matches = list(VERDICT_RE.finditer(text))
     for m in matches:
         if m.group(1).upper() == "FAIL":
-            detail = " ".join(m.group(2).split())[:140]
-            return False, f"result.md reports Verdict: FAIL{(' ' + detail) if detail else ''}"
+            detail = " ".join((m.group(2) or "").split())[:140]
+            return False, f"result.md reports Verdict: FAIL{(': ' + detail) if detail else ''}"
     has_pass = any(m.group(1).upper() == "PASS" for m in matches)
 
     in_non_summary = False
@@ -913,12 +1021,49 @@ def check_result_content(folder: Path, device: str = "", cache=None):
         if not in_non_summary:
             if _line_reports_failure(line):
                 return False, f"result.md reports a failed check: {line[:140]}"
+    if brief_requires_verdict and not has_pass:
+        return False, "result.md is missing required 'Verdict: PASS' line"
+    return True, "ok"
+
+
+def check_result_content(folder: Path, device: str = "", cache=None):
+    """Verify result.md content passed and no host-pinning placement mismatch occurred.
+
+    Only line 1 decides the verdict for briefs with the new rule. A passing report that embeds a
+    'Verdict: FAIL' line later in its own unfenced prose is not rejected for that line alone; the
+    wording rule still checks its prose. Briefs written before the new rule keep the old checks.
+    """
+    mismatch = detect_placement_mismatch(folder, device=device, cache=cache)
+    if mismatch:
+        return False, mismatch
+    rf = folder / "result.md"
+    if not rf.exists():
+        return False, "result.md is missing"
+    raw_text = cache.text(rf) if cache is not None else rf.read_text(encoding="utf-8", errors="replace")
+    text = _strip_bom(raw_text).strip()  # a UTF-8 BOM from Windows PowerShell must not hide line 1
+    if not text:
+        return False, "result.md is empty"
 
     bf = folder / "brief.md"
-    brief_requires_verdict = False
+    btxt = ""
     if bf.exists():
         btxt = cache.text(bf) if cache is not None else bf.read_text(encoding="utf-8", errors="replace")
-        brief_requires_verdict = "Verdict: PASS" in btxt
+    brief_requires_verdict = "Verdict: PASS" in btxt
+    if NEW_VERDICT_BRIEF_MARK not in btxt:
+        return _old_result_content_problem(text, brief_requires_verdict)
+
+    first_problem = result_first_line_problem(text)
+    if first_problem:
+        return False, first_problem
+    m = FIRST_LINE_RE.match(text.splitlines()[0].strip())
+    if m.group(1).upper() == "FAIL":
+        detail = " ".join((m.group(2) or "").split())[:140]
+        return False, f"result.md reports Verdict: FAIL{(': ' + detail) if detail else ''}"
+    wording = result_wording_problems(text)
+    if wording:
+        return False, wording[0]
+
+    has_pass = m.group(1).upper() == "PASS"
     if brief_requires_verdict and not has_pass:
         return False, "result.md is missing required 'Verdict: PASS' line"
 
@@ -957,6 +1102,10 @@ def inline_results(folders: list, cache=None) -> list:
 def brief_text(plan: dict, b: dict, earlier: list, root=None) -> str:
     one = lambda s: " ".join(str(s or "").split())
     prior = "".join(f"\n{p}" for p in earlier) or " none"
+    retry_note = ""
+    if b.get("retry_count"):
+        retry_note = (f"\nRETRY: this piece is being retried (attempt {int(b['retry_count']) + 1}). "
+                      f"Previous attempt ended: {one(b.get('retry_reason') or 'did not finish')}. Fix that cause and finish the piece.")
     text = f"""title: {b['stem']}
 kind: {b['kind']}
 difficulty: hard
@@ -967,7 +1116,7 @@ orchestrator_work_id: {plan['work_id']}
 
 GOAL (overall): {one(plan['goal'])}
 
-YOUR PIECE: {b['piece']}
+YOUR PIECE: {b['piece']}{retry_note}
 
 FILES YOU OWN: {', '.join(b.get('owns') or []) or 'not recorded; write only the files your piece requires'}
 
@@ -975,13 +1124,31 @@ CONTEXT: {one(plan.get('context')) or '(none given)'}
 Boss's words: {one(plan.get('boss_words')) or '(not recorded)'}
 Earlier results:{prior}
 
-HOST IDENTITY & PLACEMENT RULE: Other subagents have other pieces and may run on different worker computers (NUC 2 or NUC 3). The device router places jobs by load and ignores machine names in briefs. Always check and report your own actual hostname (e.g. hostname / $env:COMPUTERNAME) and local facts from THIS worker only. Never read sibling job folders on shared storage to substitute another machine's data. If your piece truly requires a specific other machine that you cannot safely reach from here, do not pretend or substitute: stop and write "Verdict: FAIL: wrong worker (needed <target>, ran on <actual_hostname>)". If you are merging or checking earlier results, label each part by the actual worker hostname reported in that result (and the "ran on <device>" header), and fail honestly if a required distinct worker was not covered.
+HOST IDENTITY & PLACEMENT RULE: Other subagents have other pieces and may run on different worker computers (NUC 2 or NUC 3). The device router places jobs by load and ignores machine names in briefs. Always check and report your own actual hostname (e.g. hostname / $env:COMPUTERNAME) and local facts from THIS worker only. Never read sibling job folders on shared storage to substitute another machine's data. If your piece truly requires a specific other machine that you cannot safely reach from here, do not pretend or substitute: stop and make the FIRST line of result.md exactly "Verdict: FAIL: wrong worker (needed <target>, ran on <actual_hostname>)". If you are merging or checking earlier results, label each part by the actual worker hostname reported in that result (and the "ran on <device>" header), and if a required distinct worker was not covered make the FIRST line of result.md "Verdict: FAIL: missing worker coverage".
 
 WORKER RULES: model DeepSeek V4.1 Flash 1214. The device router places this job on NUC 2 or NUC 3. Never send work to the main NUC, the Scar or the Acer. Do not create swarm.json or start subagents of your own. Never merge or push master; branches and PRs only. Never print secrets.
 
 DONE MEANS: {b['done_means'] or one(plan.get('done_means')) or 'result.md shows the finished piece with proof.'}
 
-VERDICT LINE: include a standalone line "Verdict: PASS" in result.md ONLY if every requirement in DONE MEANS passed. If any check or requirement failed, write "Verdict: FAIL: <short reason>" instead.
+VERDICT LINE: the FIRST line of result.md is always the verdict, with nothing above it.
+- All requirements in DONE MEANS met: line 1 is exactly "Verdict: PASS".
+- A real failure or unmet requirement: line 1 is "Verdict: FAIL: <short plain reason>".
+- Hostname mismatch: line 1 is exactly "Verdict: FAIL: wrong worker (needed <target>, ran on <actual_hostname>)".
+
+RESULT WORDING: in a passing report (line 1 "Verdict: PASS") do not use the words fail, failed or error anywhere in the prose, and avoid their forms (fails, failing, failure, errors). Say it plainly another way, for example "the test rejects the old wording and passes on the new wording", "the check reports a problem", "the probe returned a problem". Only fenced code blocks, `inline code`, lines starting with > and quoted earlier-result blocks are exempt from this check: fence any pasted command output and put literal words in backticks. All other text, including double-quoted text, is checked as prose. A genuine failure report (line 1 "Verdict: FAIL: <reason>") may use those words freely.
+
+RESULT TEMPLATE (copy this shape):
+Verdict: PASS
+
+Ran on <hostname>.
+
+What changed:
+- <plain line>
+
+Verified:
+- <command and result>
+
+Open items: none
 
 REPORT: write result.md and done.json in your job folder.
 
@@ -1618,6 +1785,81 @@ def inbox_actionable(od: Path, cache=None) -> bool:
     return False
 
 
+def piece_retry_config(od: Path):
+    """Retry limits for infrastructure glitches. Clamped so a bad config file cannot spin."""
+    cfg = read_json(od / "retry-config.json", {}) or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    def num(key, default, lo, hi):
+        try:
+            v = int(cfg.get(key, default))
+        except Exception:
+            v = default
+        return max(lo, min(hi, v))
+    mx = num("max_retries", PIECE_RETRY_MAX, 0, PIECE_RETRY_HARD_CAP)
+    base = float(num("base_delay_s", int(PIECE_RETRY_BASE_DELAY), 0, 86400))
+    cap = float(num("max_delay_s", int(PIECE_RETRY_MAX_DELAY), 0, 86400))
+    if cap < base:
+        cap = base
+    return mx, base, cap
+
+
+def genuine_verdict_fail(folder):
+    """True only when line 1 of result.md is a real Verdict: FAIL line (a content verdict, never retried).
+
+    Only the first non-empty line counts, so a 'Verdict: FAIL' line quoted inside an earlier-result block
+    or a code fence later in the report is not mistaken for a genuine content verdict.
+    """
+    if folder is None:
+        return False
+    rf = folder / "result.md"
+    if not rf.exists():
+        return False
+    try:
+        text = rf.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    stripped = text.lstrip("\ufeff").strip()
+    if not stripped:
+        return False
+    m = VERDICT_RE.match(stripped.splitlines()[0].strip())
+    return bool(m and m.group(1).upper() == "FAIL")
+
+
+def piece_failure(state, ok, why, folder):
+    """Classify a piece that did not pass: 'verdict' (genuine FAIL), 'infra' (retryable), 'content' (other), or None."""
+    if state in GOOD and ok:
+        return None
+    if genuine_verdict_fail(folder):
+        return "verdict"
+    if state in INFRA_STATES:
+        return "infra"
+    if state in GOOD and not ok and why in ("result.md is missing", "result.md is empty"):
+        return "infra"
+    return "content"
+
+
+def _retry_reason(state, why):
+    """One plain line, no paths, capped, for the retry record and the retry brief."""
+    bits = []
+    if state in INFRA_STATES:
+        bits.append(f"worker ended {state}")
+    if why:
+        bits.append(str(why))
+    text = " ".join(" ".join(bits).split())
+    words = []
+    for w in text.split(" "):
+        if chr(92) in w or w.count("/") >= 2:
+            w = "a file"
+        words.append(w)
+    text = " ".join(words)
+    return text[:180] or "worker did not finish"
+
+
+def _retry_delay(retry_no, base, cap):
+    return min(float(base) * (2 ** max(0, int(retry_no) - 1)), float(cap))
+
+
 def finished_waves(briefs: list, passed: dict) -> list:
     """Phases that are fully passed, along with every earlier one. The last phase is the job itself."""
     out = []
@@ -1648,6 +1890,9 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
     One tick reads through one TickCache: each plan, status.json, result.md and the reviewer
     settings file is read once, and the results directory is scanned once for every brief
     instead of once per brief. Pass cache=None with FAST_PLANNER off for the old path.
+
+    A piece that ended on an infrastructure glitch and left no genuine content verdict is requeued
+    under a retry stem with backoff and a capped retry counter, instead of parking the plan blocked.
     """
     od = root / "orchestrator"
     if cache is None and FAST_PLANNER:
@@ -1664,21 +1909,29 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
     for p, plan in active:
         prev = {"state": plan.get("state"), "occurrence": plan.get("occurrence")}  # for save_plan without re-reading
         review_gate.collect(plan, od / "reviews", stem_for, review_cfg)
-        folders, states, passed, content_bad = {}, {}, {}, {}
-        for b in plan["briefs"]:
-            stem = b["stem"]
-            d = index.get(stem)
-            folders[stem] = d
-            st_obj = (read_json(d / "status.json", {}, cache=cache) or {}) if d else {}
-            st = st_obj.get("state")
-            states[stem] = st
-            if st in GOOD and d is not None:
-                ok, why = check_result_content(d, device=str(st_obj.get("device") or ""), cache=cache)
-                passed[stem] = ok
-                if not ok:
-                    content_bad[stem] = why
-            else:
-                passed[stem] = False
+        max_retries, base_delay, max_delay = piece_retry_config(od)
+
+        def scan(refresh=False):
+            if refresh:  # retried stems changed: look their folders up again
+                index.update(find_folders(results_root, [b["stem"] for b in plan["briefs"]], cache=cache))
+            folders, states, passed, content_bad = {}, {}, {}, {}
+            for b in plan["briefs"]:
+                stem = b["stem"]
+                d = index.get(stem)
+                folders[stem] = d
+                st_obj = (read_json(d / "status.json", {}, cache=cache) or {}) if d else {}
+                st = st_obj.get("state")
+                states[stem] = st
+                if st in GOOD and d is not None:
+                    ok, why = check_result_content(d, device=str(st_obj.get("device") or ""), cache=cache)
+                    passed[stem] = ok
+                    if not ok:
+                        content_bad[stem] = why
+                else:
+                    passed[stem] = False
+            return folders, states, passed, content_bad
+
+        folders, states, passed, content_bad = scan()
 
         prs_before = len(plan.get("opened_prs") or [])
         try:
@@ -1691,10 +1944,42 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
             except Exception as e:
                 log(f"REVIEW-HOOK pr_opened failed for {plan.get('work_id')}: {type(e).__name__}: {e}")
 
-        # hyper proactive: failed pieces are relaunched at once with a fresh attempt stem
-        # (never relaunch a plan that is on hold or has a sticky reviewer block)
+        retried = []
+        # Never requeue a plan that is on hold or has a sticky reviewer block (same guard the old relaunch path had).
         if not plan.get("hold") and not review_gate.sticky(plan):
-            hyper_proactive.plan_relaunches(plan, states, log=log)
+            for b in plan["briefs"]:
+                stem = b["stem"]
+                d = folders.get(stem)
+                if d is None:
+                    continue
+                why = content_bad.get(stem, "")
+                if piece_failure(states.get(stem), passed.get(stem, False), why, d) != "infra":
+                    continue
+                n = int(b.get("retry_count") or 0)
+                if n >= max_retries:
+                    continue  # retry cap reached: the piece stays a real problem
+                new_n = n + 1
+                base_stem = b.get("base_stem") or stem
+                new_stem = f"{base_stem}r{new_n}"
+                reason = _retry_reason(states.get(stem), why)
+                delay = _retry_delay(new_n, base_delay, max_delay)
+                b.setdefault("retry_history", []).append(
+                    {"from": stem, "to": new_stem, "retry": new_n, "reason": reason, "at": now_s()})
+                b["base_stem"], b["stem"] = base_stem, new_stem
+                b["queued"], b["retry_count"], b["retry_reason"] = False, new_n, reason
+                b["not_before"] = _now() + delay
+                rec = {"at": now_s(), "from": stem, "stem": new_stem, "retry": new_n, "action": "scheduled",
+                       "reason": reason, "next_in_s": delay}
+                plan.setdefault("retry_attempts", []).append(rec)
+                retried.append((b, rec))
+                log(f"RETRY scheduled {new_stem} (retry {new_n}/{max_retries}, next in {int(delay)}s): {reason}")
+
+        if retried:  # re-read the plan now that the retried stems changed
+            folders, states, passed, content_bad = scan(refresh=True)
+
+        # A failed piece is handled by the retry scheduler above (bounded attempts with backoff).
+        # hyper_proactive.plan_relaunches stays for callers outside the scheduler; do not run both
+        # on the same failed piece or it would be requeued twice under two different stem names.
         relaunched_from = {b["relaunch_of"] for b in plan["briefs"] if b.get("relaunch_of")}
         router_bad = [s for s, st in states.items() if st in BAD and s not in relaunched_from]
         problems = [f"{s} is {states[s]}" for s in router_bad] + [f"{s} failed content check: {why}" for s, why in content_bad.items()]
@@ -1726,11 +2011,18 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
             health = (hyper_proactive.worker_preflight(status_path) if status_path.exists()
                       else {"ok": True, "workers": [], "why": "no router status file; no slot limit"})
             n = len(hyper_proactive.dispatch_ready(
-                plan, passed, queue, _write_brief, slots=slots, health=health,
+                plan, passed, queue, _write_brief, slots=slots, health=health, now=_now(),
                 ready=lambda b: piece_ready(plan, b, passed), log=log))
             queued_total += n
             if ctx and ctx.get("budget") is not None:
                 ctx["budget"] = max(0, ctx["budget"] - n)
+            for rec in plan.get("retry_attempts") or []:
+                if rec.get("action") == "scheduled" and rec.get("stem") in {b["stem"] for b in plan["briefs"] if b.get("queued")}:
+                    rec["action"] = "queued"
+
+        for bb, rec in retried:
+            add_event(root, plan["work_id"], new_state,
+                      f"piece requeued as {rec['stem']} (retry {rec['retry']}/{max_retries}): {rec['reason']}")
 
         if plan.get("hold") and not review_gate.sticky(plan):  # proactive-v2: exhausted retries/review stay blocked
             new_state, note = "blocked", note or str(plan["hold"])
@@ -1769,14 +2061,33 @@ def write_summary(root: Path, cache=None):
     review_cfg = review_settings(od, cache)
     for p in plans[:30]:
         r = read_json(p, {}, cache=cache)
-        lines += [f"## {r.get('work_id')}: {r.get('state')} ({r.get('finished', 0)}/{r.get('count', 0)})",
-                  f"Goal: {' '.join(str(r.get('goal')).split())}"]
+        state = r.get("state") or "unknown"
+        fixed, total = r.get("finished", 0), r.get("count", 0)
+        lines += [f"## {r.get('work_id')}: {state} ({fixed}/{total})"]
+        if state == "done" and total and fixed == total:
+            lines.append("Verdict: PASS")
+        elif state == "already-done":
+            lines.append("Verdict: PASS")
+        elif state == "blocked":
+            lines.append("Verdict: FAIL: " + (_one_line(r.get("note") or "blocked", 200) or "blocked"))
+        lines.append(f"Goal: {' '.join(str(r.get('goal')).split())}")
+        max_r = piece_retry_config(root / "orchestrator")[0]
+        rt = []
+        for i, b in enumerate(r.get("briefs") or [], 1):
+            n = int(b.get("retry_count") or 0)
+            if n:
+                wait = ""
+                if not b.get("queued") and float(b.get("not_before") or 0) > _now():
+                    wait = f", next attempt in {int(max(0.0, float(b['not_before']) - _now()))}s"
+                rt.append(f"piece {i} retry {n}/{max_r}{wait}")
+        if rt:
+            lines += ["Retries: " + "; ".join(rt)]
         lines += [f"Problem: {r['note']}"] if r.get("note") else []
         rv = r.get("reviewer")
         lines += [review_gate.status_line(r)] if rv else []
         tag = review_gate.result_tag(r, review_cfg)
         lines += [f"- {tag}: {x}" for x in r.get("results", [])]
-        lines += [f"- failed result: {x}" for x in r.get("failed_results", [])]
+        lines += [f"- result with a problem: {x}" for x in r.get("failed_results", [])]
         lines += [""]
     out, text = root / "orchestrator" / "RESULTS-FOR-HERMES.md", "\n".join(lines)
     if not out.exists() or out.read_text(encoding="utf-8") != text:

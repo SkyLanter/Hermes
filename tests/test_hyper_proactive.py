@@ -267,13 +267,14 @@ class RelaunchTest(unittest.TestCase):
             d.mkdir()
             (d / "status.json").write_text(json.dumps({"state": "failed", "device": "nuc2"}), encoding="utf-8")
             logs = []
-            self.assertEqual(orc.advance(root, queue, results, logs.append, {"budget": 1}), 1)
+            # unified auto-requeue: a glitch-failed piece is retried under a retry stem with backoff
+            self.assertEqual(orc.advance(root, queue, results, logs.append, {"budget": 1}), 0)
             saved = json.loads((root / "orchestrator" / "plans" / "W-4.json").read_text(encoding="utf-8"))
             b = saved["briefs"][0]
             self.assertEqual(saved["state"], "running")
-            self.assertEqual((b["stem"], b["relaunches"], b["queued"]), ("o-f-p1s1-r1", 1, True))
-            self.assertTrue((queue / "o-f-p1s1-r1.md").exists())
-            self.assertTrue(any("RELAUNCH" in line for line in logs))
+            self.assertEqual((b["stem"], b["retry_count"], b["queued"]), ("o-f-p1s1r1", 1, False))
+            self.assertFalse((queue / "o-f-p1s1r1.md").exists())
+            self.assertTrue(any("RETRY scheduled" in line for line in logs))
 
 
     def test_orchestrator_blocks_after_three_relaunches(self):
@@ -285,16 +286,16 @@ class RelaunchTest(unittest.TestCase):
             results.mkdir()
             write_status(root / "device-router-status.json", {"nuc2": "70% RAM, 2 jobs"})
             plan = {"work_id": "W-5", "goal": "g", "state": "running", "briefs": [
-                {"stem": "o-e-p1s1-r3", "phase": 1, "kind": "coding", "piece": "p", "done_means": "d",
-                 "queued": True, "base_stem": "o-e-p1s1", "relaunches": 3}]}
+                {"stem": "o-e-p1s1r3", "phase": 1, "kind": "coding", "piece": "p", "done_means": "d",
+                 "queued": True, "base_stem": "o-e-p1s1", "retry_count": 3}]}
             (root / "orchestrator" / "plans" / "W-5.json").write_text(json.dumps(plan), encoding="utf-8")
-            d = results / "20261226-job-o-e-p1s1-r3"
+            d = results / "20261226-job-o-e-p1s1r3"
             d.mkdir()
             (d / "status.json").write_text(json.dumps({"state": "failed", "device": "nuc2"}), encoding="utf-8")
             self.assertEqual(orc.advance(root, queue, results, lambda m: None, {"budget": 2}), 0)
             saved = json.loads((root / "orchestrator" / "plans" / "W-5.json").read_text(encoding="utf-8"))
             self.assertEqual(saved["state"], "blocked")
-            self.assertTrue(saved["briefs"][0]["relaunch_exhausted"])
+            self.assertEqual(saved["briefs"][0]["stem"], "o-e-p1s1r3")
             self.assertEqual(list(queue.glob("*.md")), [])
 
 

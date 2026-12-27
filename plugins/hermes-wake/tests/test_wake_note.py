@@ -505,5 +505,67 @@ class TestEdgeCases(Base):
             self.assertNotIn(bad, source)
 
 
+    def test_repeated_merge_corrupt_load_reuses_one_backup(self):
+        # Opus 5.6 review: repeated loads of the same corrupt bytes leave one backup, not one per load.
+        self.note_path.write_bytes(b"not a valid note {{{ \xff\xfe")
+        r1 = wn.load_note(self.note_path, now=T0, merge=True)
+        r2 = wn.load_note(self.note_path, now=T0, merge=True)
+        self.assertEqual(r1.status, "corrupt")
+        self.assertEqual(r1.backup_path, r2.backup_path)
+        self.assertEqual(len(list(self.note_path.parent.glob(self.note_path.name + ".corrupt-*.bak"))), 1)
+
+    def test_merge_notes_never_overwrites_newer_schema_disk_text_with_old_raw(self):
+        # Opus 5.6 review: a free-text note loaded earlier must not replace schema-valid disk edits.
+        base = sample_note()
+        wn.add_todo(
+            base,
+            wn.Todo(id="t-900", title="new disk todo", priority="P1", boss_set=True,
+                    boss_priority_raw="today", due="2026-12-25", status="open"),
+            wn.TaskDetail(id="t-900", goal="keep the newer disk edit", updated=wn.fmt_stamp(T0)),
+        )
+        base = wn.parse_note(wn.render_note(base), today=TODAY)
+        old_free_text = """## Priority Todos
+- [ ] t-001 old free text todo
+
+## Task Details
+### t-001 old free text
+
+## Background Info
+- bg-1 old free text bg
+
+## Last Session Notes
+"""
+        add, merged = wn.merge_parse(old_free_text, updated=wn.fmt_stamp(T0), today=TODAY)
+        self.assertTrue(merged)
+        out = wn.merge_notes(base, add)
+        rendered = wn.render_sections(out)
+        self.assertIn("t-900", rendered)
+        self.assertIn("keep the newer disk edit", rendered)
+        self.assertNotIn("old free text", rendered)
+
+
+class TestQuietTimerMerge(Base):
+    def test_quiet_timer_ticks_do_not_duplicate_last_session_note(self):
+        # DeepSeek 1214 review on rebased head: two quiet timer ticks in a row must coalesce into
+        # one trailing "(timer)" session note, not append a fresh duplicate on every tick.
+        self.save_sample()
+        import wake_engine as we
+        adapter = we.WakeNoteAdapter(wn, str(self.note_path), -8)
+        ts = T0.timestamp()
+        note, status, raw, warnings = adapter.read(ts)
+        self.assertIsNotNone(note)
+        ok, why = adapter.record_wake(note, ts + 60, "timer", [], checked=1, quiet=True)
+        self.assertTrue(ok, why)
+        note2, _, _, _ = adapter.read(ts + 60)
+        timers = [x for x in note2.session_notes if str(x.heading).strip().endswith("(timer)")]
+        self.assertEqual(len(timers), 1)
+        ok, why = adapter.record_wake(note2, ts + 120, "timer", [], checked=2, quiet=True)
+        self.assertTrue(ok, why)
+        note3, _, _, _ = adapter.read(ts + 120)
+        timers = [x for x in note3.session_notes if str(x.heading).strip().endswith("(timer)")]
+        self.assertEqual(len(timers), 1, "quiet ticks must keep exactly one timer note")
+        self.assertEqual(sum(1 for line in timers[0].body if "checked 1 signals" in line), 1)
+        self.assertEqual(sum(1 for line in timers[0].body if "checked 2 signals" in line), 1)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
