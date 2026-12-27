@@ -1,0 +1,135 @@
+name: PR review loop auto trigger
+
+# Every PR opened or updated against main enters the automatic review-fix loop
+# without anyone asking: DeepSeek 1214 review -> fix and re-review on FAIL ->
+# Opus 5.6 review on the same head SHA -> fix and re-review on FAIL -> gated
+# merge when both PASS. Contract: docs/PR-REVIEW-LOOP.md.
+#
+# Both jobs run on GitHub-hosted ubuntu-latest only and check out the trusted base
+# branch (main), never the PR head; the pull_request event payload and trigger
+# artifact are treated as data only. No self-hosted reviewer runner is wired in
+# here, because a workflow file comes from the PR merge ref and a self-hosted
+# runner would execute PR-controlled YAML beside the reviewer CLIs.
+# Until the trigger script is in main the jobs emit a notice and defer.
+#
+# The `trigger` job always emits a hermes-pr-review-loop-trigger/1 record (artifact)
+# carrying the event PR plus the priority list. The `advance` job tries
+# orchestrator/pr_review_loop_cli.py tick; on a hosted runner without the reviewer
+# CLIs the trigger script exits 3 (deferred) and the record stays for the
+# orchestrator host tick, which ticks from its own main checkout. It never fakes
+# a review.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pr-review-loop-auto-${{ github.event.pull_request.number || github.event.inputs.pr }}-${{ github.event.pull_request.head.sha || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  trigger:
+    name: emit review loop trigger
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out trusted main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Validate workflow trigger script
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f .github/scripts/pr_review_loop_trigger.py ]; then
+            echo "::notice::Trigger script is not in main yet; deferring."
+            exit 0
+          fi
+          python -m py_compile .github/scripts/pr_review_loop_trigger.py
+      - name: Emit loop trigger record
+        shell: bash
+        env:
+          PR_REVIEW_LOOP_STATE: ${{ vars.PR_REVIEW_LOOP_STATE }}
+          PR_REVIEW_LOOP_CONFIG: ${{ vars.PR_REVIEW_LOOP_CONFIG }}
+        run: |
+          set -euo pipefail
+          if [ ! -f .github/scripts/pr_review_loop_trigger.py ]; then
+            printf '{"schema":"hermes-pr-review-loop-trigger/1","skip":true,"skip_reason":"trigger_script_not_in_main","triggered_at":"%s"}\n' \
+              "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > review-loop-trigger.json
+            exit 0
+          fi
+          python .github/scripts/pr_review_loop_trigger.py emit \
+            --event "$GITHUB_EVENT_PATH" \
+            --repo "$GITHUB_REPOSITORY" \
+            --out review-loop-trigger.json
+      - name: Upload trigger record
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: review-loop-trigger-${{ github.run_id }}-${{ github.run_attempt }}
+          path: review-loop-trigger.json
+          retention-days: 7
+
+  advance:
+    name: advance review loop for this PR
+    needs: trigger
+    # Always hosted ubuntu-latest: never a self-hosted runner beside the reviewer
+    # CLIs. Without them the trigger script defers (exit 3) and the saved record is
+    # consumed by the orchestrator host tick.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out trusted main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Download trigger record
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: review-loop-trigger-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Advance loop engine tick
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_REVIEW_LOOP_STATE: ${{ vars.PR_REVIEW_LOOP_STATE }}
+          PR_REVIEW_LOOP_CONFIG: ${{ vars.PR_REVIEW_LOOP_CONFIG }}
+          PR_REVIEW_LOOP_CLAUDE_CLI: ${{ vars.PR_REVIEW_LOOP_CLAUDE_CLI }}
+        run: |
+          set +e
+          if [ ! -f .github/scripts/pr_review_loop_trigger.py ]; then
+            printf '{"schema":"hermes-pr-review-loop-trigger-result/1","ran":false,"status":"deferred","reason":"trigger_script_not_in_main","trigger_saved":true}\n' \
+              > review-loop-result.json
+            code=3
+          else
+            python .github/scripts/pr_review_loop_trigger.py run \
+              --trigger review-loop-trigger.json \
+              --out review-loop-result.json
+            code=$?
+          fi
+          set -e
+          if [ -f review-loop-result.json ]; then
+            cat review-loop-result.json >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$code" -eq 3 ]; then
+            echo "::notice::Review loop trigger saved; deferred to the orchestrator host tick (no reviewer CLIs on this runner)."
+            exit 0
+          fi
+          exit "$code"

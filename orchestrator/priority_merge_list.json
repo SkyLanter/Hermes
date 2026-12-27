@@ -1,0 +1,99 @@
+{
+  "schema": "hermes-priority-merge-list/1",
+  "repo": "SkyLanter/Hermes",
+  "updated_at_pt": "2026-12-26 17:05:42 PT",
+  "hyper_proactive_pr": 47,
+  "count": 9,
+  "entries": [
+    {
+      "number": 12,
+      "repo": "SkyLanter/Hermes",
+      "head_sha": "384c0b1afc157883654b50c9f0d525fea2aa27ca",
+      "head_branch": "ci/lint-and-tests",
+      "state": "MERGED",
+      "is_draft": false,
+      "merged_at": "2026-12-26T23:52:14Z",
+      "title": "ci: lint and tests workflow on every PR branch push"
+    },
+    {
+      "number": 13,
+      "repo": "SkyLanter/Hermes",
+      "head_sha": "7f3ba745032fd0542a96aeea1cd2d1be8d7fee2f",
+      "head_branch": "cache/fleet-status-cache",
+      "state": "MERGED",
+      "is_draft": false,
+      "merged_at": "2026-12-26T23:49:26Z",
+      "title": "collector: shared fleet status cache with PT timestamp and 30 minute refresh"
+    },
+    {
+      "number": 20,
+      "repo": "SkyLanter/Hermes",
+      "head_sha": "b194d2e7dd0882318191651486ac5a9adb61ef9c",
+      "head_branch": "todo/hyper-speed",
+      "state": "MERGED",
+      "is_draft": false,
+      "merged_at": "2026-12-26T23:49:31Z",
+      "title": "Hyper active Hermes chat + orchestrator: super speed and better workflow"
+    },
+    {
+      "number": 24,
+      "repo": "SkyLanter/Hermes",
+      "head_sha": "9310743d6140610a95a4328f3a90667faac05f12",
+      "head_branch": "speed/planner-loop-integration",
+      "state": "OPEN",
+      "is_draft": false,
+      "merged_at": null,
+      "title": "Faster orchestrator planning loop: watch tick, parallel trimmed planning, fast retry backoff"
+    },
+    {
+      "number": 25,
+      "repo": "SkyLanter/Hermes",
+      "head_sha": "f95d2d95f8f571c9be13dcb3efbb8efbdbc9fb19",
+      "head_branch": "todo/hyper-proactive-2",
+      "state": "MERGED",
+      "is_draft": false,
+      "merged_at": "2026-12-26T23:59:57Z",
+      "title": "Hyper proactive round 2: Hermes wake + orchestrator, plus worker utilization"
+    },
+    {
+      "number": 26,
+      "repo": "SkyLanter/Hermes",
+      "head_sha": "51d56482cf6432faba4039448fd541ff1ee2ab56",
+      "head_branch": "fix/device-router-phantom-pending",
+      "state": "OPEN",
+      "is_draft": false,
+      "merged_at": null,
+      "title": "test(device-router): guard against phantom pending RAM projection holding workers"
+    },
+    {
+      "number": 27,
+      "repo": "SkyLanter/Hermes",
+      "head_sha": "e9f096d7b1adfa49caf0c2a7f8099a0102ca3737",
+      "head_branch": "fail-fast/dead-dispatch",
+      "state": "OPEN",
+      "is_draft": true,
+      "merged_at": null,
+      "title": "device-router: fail fast to needs-fix on dead dispatch, failed review and failed check"
+    },
+    {
+      "number": 28,
+      "repo": "SkyLanter/Hermes",
+      "head_sha": "25c22122b0cf5b0d27f7be5d53b38b610e5b1a8d",
+      "head_branch": "orchestrator-rules-dec26-prompt",
+      "state": "OPEN",
+      "is_draft": false,
+      "merged_at": null,
+      "title": "Orchestrator Dec 26 rules: config + live manager prompt"
+    },
+    {
+      "number": 47,
+      "repo": "SkyLanter/Hermes",
+      "head_sha": "d3a6e37911239d71adace75d5c04a968876c0d7c",
+      "head_branch": "feat/orch-loop-tick-p1s1",
+      "state": "OPEN",
+      "is_draft": false,
+      "merged_at": null,
+      "title": "orchestrator: self-looping hyper-proactive tick with inbox watch and watchdog fallback"
+    }
+  ]
+}

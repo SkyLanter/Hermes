@@ -10,6 +10,7 @@ max_results_chars: 3000
 session_key: ""
 # Host paths (fill for the target host at rollout; staged left as NUC 1 defaults).
 wake_note: "C:/Users/skyla/Documents/HermesVault/03-NOTES/HERMES-WAKE-NOTE.md"
+orch_report: "C:/Users/skyla/Documents/HermesVault/03-NOTES/HERMES-ORCH-REPORT.md"
 results: "C:/AI/orchestrator-home/orchestrator/RESULTS-FOR-HERMES.md"
 inbox_dir: "C:/AI/orchestrator-home/orchestrator/inbox"
 watcher_state: "C:/hermes/home/cache/scratch/mold-polish/WATCH-STATE.json"

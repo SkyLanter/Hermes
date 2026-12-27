@@ -8,7 +8,12 @@ KNOWN_ST = {"running", "done", "complete", "completed", "blocked", "stuck", "fai
 ST = re.compile(r"\b(?:state|status)\s*[:=]\s*([a-z_][a-z_-]{0,23})", re.I)
 PG = re.compile(r"\b(\d{1,3})/(\d{1,3})\b")
 VD = re.compile(r"\bverdict\s*[:=]\s*(.+)", re.I)
-TY = {"job_state": "job_state", "job_blocked": "job_state", "job_failed": "job_state", "job_done": "job_state", "job_progress": "job_state", "job_verdict": "job_state", "results_edit": "results_edit", "results_rewrite": "results_edit", "job_board_flag": "job_board", "fleet_change": "fleet", "pr_change": "pr", "limit_change": "limits"}
+ORCH = "C:/Users/skyla/Documents/HermesVault/03-NOTES/HERMES-ORCH-REPORT.md"
+ORCH_ST = re.compile(r"^[^|]+\|[^|]+\|\s*(blocked|finished)\s*(?:\||$)", re.I)
+def _orch_state(text):
+    m = ORCH_ST.search(str(text or ""))
+    return m.group(1).lower() if m else ""
+TY = {"orch_report": "orch_report", "job_state": "job_state", "job_blocked": "job_state", "job_failed": "job_state", "job_done": "job_state", "job_progress": "job_state", "job_verdict": "job_state", "results_edit": "results_edit", "results_rewrite": "results_edit", "job_board_flag": "job_board", "fleet_change": "fleet", "pr_change": "pr", "limit_change": "limits"}
 def _hdr(hdr):
     """Parse a RESULTS-FOR-HERMES section header: 'W-id: state (done/count) title' -> (id, state, progress, title)."""
     m = re.match(r"^([A-Za-z0-9][A-Za-z0-9_.-]{0,79})(.*)$", hdr.strip())
@@ -23,6 +28,30 @@ def _hdr(hdr):
     if parts and parts[0].lower() in KNOWN_ST:
         hst = parts[0].lower(); rest = parts[1] if len(parts) > 1 else ""
     return hid[:80], hst, hp, rest.strip()[:60]
+def _sections(text):
+    """Split a results report into (heading, body) pairs on '## ' lines."""
+    out, k, buf = [], None, []
+    for ln in text.splitlines():
+        if ln.startswith("## "):
+            if k is not None: out.append((k, "\n".join(buf)))
+            k, buf = ln[3:].strip()[:120], []
+        elif k is not None: buf.append(ln)
+    if k is not None: out.append((k, "\n".join(buf)))
+    return out
+def job_states(text):
+    """Per '## ' section state fields: {job_id: {title, state, progress, verdict}}."""
+    out = {}
+    for hdr, b in _sections(text):
+        k, hst, hpg, title = _hdr(hdr)
+        st, vd, pg = ST.search(b), VD.search(b), None
+        for ln in b.splitlines():
+            if re.search(r"\b(?:state|status|progress|step)\b", ln, re.I):
+                pg = PG.search(ln)
+                if pg: break
+        out[k[:120]] = {"title": title, "state": hst or (st.group(1).strip().lower() if st else ""),
+                        "progress": hpg or (pg.group(0) if pg else ""),
+                        "verdict": re.sub(r"\s+", " ", vd.group(1).strip().lower())[:60] if vd else ""}
+    return out
 def _t(p):
     try: return Path(p).read_text(encoding="utf-8", errors="replace") if p else ""
     except OSError: return ""
@@ -30,26 +59,14 @@ def _j(p):
     try: return json.loads(Path(p).read_text(encoding="utf-8", errors="replace"))
     except (OSError, ValueError, TypeError): return {}
 def snapshot(c):
-    s, rt, k, buf, bl = {}, _t(c.get("results")), None, [], []
+    s, rt = {}, _t(c.get("results"))
     if rt:
         s["results:sha"] = hashlib.sha256(rt.encode("utf-8", "replace")).hexdigest()[:16]
-        for ln in rt.splitlines():
-            if ln.startswith("## "):
-                if k is not None: bl.append((k, "\n".join(buf)))
-                k, buf = ln[3:].strip()[:120], []
-            elif k is not None: buf.append(ln)
-        if k is not None: bl.append((k, "\n".join(buf)))
-        for hdr, b in bl:
-            k, hst, hpg, title = _hdr(hdr)
-            if title: s["job:%s:head" % k] = title
-            st, vd, pg = ST.search(b), VD.search(b), None
-            for ln in b.splitlines():
-                if re.search(r"\b(?:state|status|progress|step)\b", ln, re.I):
-                    pg = PG.search(ln)
-                    if pg: break
-            s["job:%s:state" % k] = hst or (st.group(1).strip().lower() if st else "")
-            s["job:%s:progress" % k] = hpg or (pg.group(0) if pg else "")
-            s["job:%s:verdict" % k] = re.sub(r"\s+", " ", vd.group(1).strip().lower())[:60] if vd else ""
+        for k, d in job_states(rt).items():
+            if d.get("title"): s["job:%s:head" % k] = d["title"]
+            s["job:%s:state" % k] = d["state"]
+            s["job:%s:progress" % k] = d["progress"]
+            s["job:%s:verdict" % k] = d["verdict"]
     for ln in _t(c.get("jobs_md")).splitlines():
         if not ln.strip().startswith("|"): continue
         cells = [x.strip() for x in ln.strip().strip("|").split("|")]
@@ -104,6 +121,10 @@ def snapshot(c):
             if pmtext:
                 m = re.search(r"loops?\s*[:=]?\s*(\d{1,3})\s*/\s*(\d{1,3})", pmtext, re.I)
                 if m: s["jobdir:%s:progress_md" % jid] = "%s/%s" % (m.group(1), m.group(2))
+    for ln in _t(c.get("orch_report", ORCH)).splitlines():
+        t = re.sub(r"\s+", " ", ln.strip())
+        if not t or t.startswith("#") or not _orch_state(t): continue
+        s["orch_report:" + hashlib.sha256(t.encode("utf-8", "replace")).hexdigest()[:12]] = t[:240]
     return s
 def _p(x):
     m = re.match(r"^(\d+)/(\d+)$", str(x or ""))
@@ -178,6 +199,13 @@ def classify(k, old, new):
     elif k.startswith("pr:"):
         pr, f = k[3:].rsplit(":", 1)
         c.update(type="pr_change", text="PR #%s %s %s to %s" % (pr, f, _s(o), _s(n)))
+    elif k.startswith("orch_report:"):
+        if old is None:
+            c.update(type="orch_report", milestone=True, broken=_orch_state(new) == "blocked",
+                     text="orchestrator report: %s" % _s(new, 240))
+        else:
+            c.update(type="orch_report", milestone=False, broken=False,
+                     text="orchestrator report line removed" if new is None else "orchestrator report line changed")
     elif k.startswith("limit:"):
         on, nn = _f(old), _f(new); c["type"] = "limit_change"
         if on is not None and nn is not None:
@@ -192,6 +220,7 @@ def _finished(x):
     t = x.get("type")
     if t == "job_done": return True
     if t == "job_verdict": return _vfinished(str(x.get("new") or "").lower())
+    if t == "orch_report": return _orch_state(x.get("new")) == "finished"
     return False
 def _due(now, c):
     if c.get("due"): return True

@@ -56,6 +56,7 @@ DEFAULTS = {
     "max_results_chars": 3000,
     "session_key": "",
     "wake_note": "",
+    "orch_report": "C:/Users/skyla/Documents/HermesVault/03-NOTES/HERMES-ORCH-REPORT.md",
     "results": "",
     "inbox_dir": "",
     "watcher_state": "",
@@ -543,9 +544,13 @@ class WakeNoteAdapter:
         except Exception:
             return ""
 
-    def _put(self, note, dt):
-        res = self.module.save_note(self.path, note, now=dt, tz=self.tz)
-        return bool(getattr(res, "ok", False)), getattr(res, "reason", "") or "ok"
+    def _put(self, note, dt):  # re-read disk first so edits made during a wake survive
+        try:
+            fn = getattr(self.module, "save_note_merging", None) or self.module.save_note
+            res = fn(self.path, note, now=dt, tz=self.tz)
+            return bool(getattr(res, "ok", False)), getattr(res, "reason", "") or "ok"
+        except Exception as exc:
+            return False, f"write_failed: {exc}"
 
     def record_wake(self, note, ts, reason, changes, checked=0, spoke=False, quiet=False, entry=False):
         if note is None or self.module is None or not self.path:
@@ -576,7 +581,12 @@ class WakeNoteAdapter:
 # --------------------------------------------------------------------------- #
 
 class FileNudgeSource:
-    """Polls the handoff inbox and RESULTS headings.
+    """Scan the handoff inbox, RESULTS-FOR-HERMES.md and job status files for changes.
+
+    Events fire for a new inbox file, a new '## ' results heading, a job state change
+    inside an existing results section (state/verdict) and a jobdir status state or loops
+    change, so a state-only change is acted on instead of missed. First sight of a job or
+    jobdir only records its baseline and does not fire.
 
     The poll loop runs every nudge_poll_seconds (2 s) inside the main chat process.
     The RESULTS file headings are cached against (mtime_ns, size) so an unchanged
@@ -587,11 +597,16 @@ class FileNudgeSource:
     tick can share (mtime_ns, size) and be missed; inbox is never cached for that reason.
     """
 
-    def __init__(self, inbox_dir="", results_path=""):
+    def __init__(self, inbox_dir="", results_path="", jobs_dir=""):
         self.inbox_dir = inbox_dir
         self.results_path = results_path
+        self.jobs_dir = jobs_dir
         self.inbox_seen = set()
         self.results_seen = set()
+        self.results_sig = {}
+        self.jobdir_sig = {}
+        self.result_seq = 0
+        self.sig_primed = False
         self.primed = False
         self._head_sig = None
         self._head_cache = None
@@ -605,28 +620,144 @@ class FileNudgeSource:
         except OSError:
             return []
 
-    def _headings(self):
+    def _results_text(self):
+        """RESULTS-FOR-HERMES.md text cached against (mtime_ns, size); one read per change."""
         if not self.results_path:
-            return []
+            return ""
         try:
             st = os.stat(self.results_path)
             sig = (st.st_mtime_ns, st.st_size)
         except OSError:
-            self._head_sig, self._head_cache = None, ()
-            return []
+            self._head_sig, self._head_cache = None, None
+            return ""
         if sig == self._head_sig and self._head_cache is not None:
-            return list(self._head_cache)
-        heads = _headings_of(_read_text(self.results_path))
-        self._head_sig, self._head_cache = sig, tuple(heads)
-        return list(heads)
+            return self._head_cache
+        text = _read_text(self.results_path)
+        self._head_sig, self._head_cache = sig, text
+        return text
+
+    def _headings(self):
+        return [ln[3:].strip() for ln in self._results_text().splitlines() if ln.startswith("## ")]
+
+    def _states(self):
+        try:
+            import wake_signals as _WS
+            return _WS.job_states(self._results_text())
+        except Exception:
+            return {}
+
+    def _jobdirs(self):
+        jd = self.jobs_dir
+        if not jd or not Path(jd).is_dir():
+            return {}
+        try:
+            dirs = sorted(p for p in Path(jd).iterdir() if p.is_dir())
+        except OSError:
+            return {}
+        cache = getattr(self, "_jobdir_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._jobdir_cache = cache
+        UNREAD = object()
+
+        def sig_of(path):
+            try:
+                st = os.stat(path)
+                return (st.st_mtime_ns, st.st_size)
+            except OSError:
+                return None
+
+        def read_status(sp):
+            try:
+                txt = Path(sp).read_text(encoding="utf-8-sig")
+            except OSError:
+                return UNREAD
+            if not txt.strip():
+                return {}
+            try:
+                data = json.loads(txt)
+            except Exception:
+                return UNREAD
+            return data if isinstance(data, dict) else {}
+
+        def read_progress(pm):
+            try:
+                return Path(pm).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return UNREAD
+
+        out, seen = {}, set()
+        for d in dirs:
+            key = str(d)
+            seen.add(key)
+            sp = d / "status.json"
+            pm = d / "progress.md"
+            sig = (sig_of(sp), sig_of(pm))
+            hit = cache.get(key)
+            if hit is not None and hit[0] == sig:
+                jid, entry = hit[1], hit[2]
+            else:
+                data = read_status(sp) if sig[0] is not None else {}
+                pmtext = read_progress(pm) if sig[1] is not None else ""
+                if data is UNREAD or pmtext is UNREAD:
+                    # An existing file could not be read or parsed right now (for example a Windows
+                    # sharing violation): keep the previous entry as the baseline and do not cache the
+                    # failed read, so the next poll re-reads with the same signature.
+                    if hit is not None:
+                        out[hit[1]] = dict(hit[2]) if hit[2] else {}
+                    continue
+                if not data and not pmtext:
+                    cache[key] = (sig, "", None)
+                    continue
+                jid = str(data.get("id") or d.name)[:80]
+                state = str(data.get("state") or data.get("status") or "").strip().lower()[:24]
+                if not state and pmtext:
+                    m = re.search(r"\b(?:state|status)\s*[:=]\s*([a-z_][a-z_-]{0,23})", pmtext, re.I)
+                    state = m.group(1).lower() if m else ""
+                loops = ""
+                if data.get("loops") is not None:
+                    loops = "%s/%s" % (data.get("loops"), data.get("loops_total", data.get("loops")))
+                entry = {"state": state, "loops": loops}
+                cache[key] = (sig, jid, entry)
+            if entry is None:
+                continue
+            out[jid] = dict(entry)
+        for stale in [k for k in list(cache) if k not in seen]:
+            cache.pop(stale, None)
+        return out
 
     def prime(self):
         self.inbox_seen = set(self._inbox_names())
         self.results_seen = set(self._headings())
+        self.results_sig = self._states()
+        self.jobdir_sig = self._jobdirs()
+        self.sig_primed = True
         self.primed = True
 
+    def _state_changes(self, kind, prev, cur, fields, label):
+        events = []
+        if not self.sig_primed:
+            return events  # migrated old state: baseline silently, no burst
+        for key in sorted(cur):
+            if key not in prev:
+                continue  # first sight is a new job (heading/new-job event), not a state change
+            old, new = prev.get(key) or {}, cur[key]
+            parts = []
+            for f in fields:
+                a, b = old.get(f) or "", new.get(f) or ""
+                if a != b:
+                    parts.append("%s %s->%s" % (f, a or "(none)", b or "(none)"))
+            if not parts:
+                continue
+            chip = "; ".join(parts)
+            self.result_seq += 1
+            tag = "%s:%s:%s" % (kind, key[:60], chip.replace(" ", "")[:50])
+            events.append({"id": "%s#%d" % (tag, self.result_seq),
+                           "detail": "%s %s %s" % (label, key[:60], chip), "kind": kind})
+        return events
+
     def poll(self):
-        """New files or new '## ' result headings become events; unchanged rescan is silent."""
+        """New files/headings or job state changes become events; unchanged rescan is silent."""
         if not self.primed:
             self.prime()
             return []
@@ -636,11 +767,20 @@ class FileNudgeSource:
             if name not in self.inbox_seen:
                 events.append({"id": f"handoff:{name}", "detail": name, "kind": "handoff"})
         self.inbox_seen = set(names)
-        headings = self._headings()
-        for heading in headings:
+        heads = self._headings()
+        for heading in heads:
             if heading and heading not in self.results_seen:
                 events.append({"id": f"result:{heading[:80]}", "detail": heading[:120], "kind": "result"})
-        self.results_seen = set(headings)
+        self.results_seen = set(heads)
+        states = self._states()
+        events += self._state_changes("result_state", self.results_sig, states,
+                                      ("state", "verdict"), "result")
+        self.results_sig = states
+        jdirs = self._jobdirs()
+        events += self._state_changes("jobdir_state", self.jobdir_sig, jdirs,
+                                      ("state", "loops"), "job")
+        self.jobdir_sig = jdirs
+        self.sig_primed = True
         return events
 
 
@@ -751,7 +891,8 @@ class WakeEngine:
         self.tz = _tz(self.cfg.get("note_tz_offset", -8))
         self.filter = SmartFilter()
         self.guard = WakeGuard(window_seconds=self.interval, clock=clock)
-        self.nudges = FileNudgeSource(self.cfg.get("inbox_dir", ""), self.cfg.get("results", ""))
+        self.nudges = FileNudgeSource(self.cfg.get("inbox_dir", ""), self.cfg.get("results", ""),
+                                      self.cfg.get("jobs_dir") or self.cfg.get("results_dir") or "")
         self.notes = WakeNoteAdapter(note_module, self.cfg.get("wake_note", ""),
                                      self.cfg.get("note_tz_offset", -8))
         self.pending = []
@@ -765,6 +906,7 @@ class WakeEngine:
         self.history = []
         self.had_state, self.restart_pending = False, False
         self.turn_active, self.turn_active_since = False, None
+        self.hyper_state = {}
         self._load_state()
 
     def set_turn_active(self, active, now=None):
@@ -791,11 +933,18 @@ class WakeEngine:
         self.last_note_hash = st.get("last_note_hash") or ""
         self.baseline_done = bool(st.get("baseline_done"))
         if isinstance(st.get("nudges"), dict):
-            self.nudges.inbox_seen = set(st["nudges"].get("inbox_seen") or [])
-            self.nudges.results_seen = set(st["nudges"].get("results_seen") or [])
-            self.nudges.primed = bool(st["nudges"].get("primed"))
+            nd = st["nudges"]
+            self.nudges.inbox_seen = set(nd.get("inbox_seen") or [])
+            self.nudges.results_seen = set(nd.get("results_seen") or [])
+            self.nudges.results_sig = dict(nd.get("results_sig") or {})
+            self.nudges.jobdir_sig = dict(nd.get("jobdir_sig") or {})
+            self.nudges.result_seq = int(nd.get("result_seq") or 0)
+            self.nudges.sig_primed = bool(nd.get("sig_primed"))
+            self.nudges.primed = bool(nd.get("primed"))
         if st.get("last_timer_check") is not None:
             self.last_timer_check = st["last_timer_check"]
+        if isinstance(st.get("hyper_active"), dict):
+            self.hyper_state = st["hyper_active"]
 
     def _save_state(self):
         if not self.state_path:
@@ -811,10 +960,15 @@ class WakeEngine:
                 "nudges": {
                     "inbox_seen": sorted(self.nudges.inbox_seen),
                     "results_seen": sorted(self.nudges.results_seen),
+                    "results_sig": self.nudges.results_sig,
+                    "jobdir_sig": self.nudges.jobdir_sig,
+                    "result_seq": self.nudges.result_seq,
+                    "sig_primed": self.nudges.sig_primed,
                     "primed": self.nudges.primed,
                 },
                 "sink_calls": self.sink_calls,
                 "restart_pending": self.restart_pending,
+                "hyper_active": self.hyper_state,
             }
             self.state_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
         except OSError:
@@ -961,6 +1115,8 @@ class WakeEngine:
         scan_wake = bool(dec and dec.get("wake"))
         scan_exempt = (dec or {}).get("exempt") if scan_wake else None
         scan_summary = str((dec or {}).get("summary") or "")
+        hres = self._hyper_tick(snap, note, now)  # 2-minute hyper wake: act first, then report
+        hyper_line = str((hres or {}).get("report") or "")
 
         # quiet hours: timer suppressed unless exempt (finished report / due item / broken)
         if in_quiet_hours(now, self.cfg["quiet_start_hour"], self.cfg["quiet_end_hour"]):
@@ -976,9 +1132,11 @@ class WakeEngine:
                 tags.append("quiet_exemption:finished_report")
             if scan_exempt == "due" and "quiet_exemption:due_item" not in tags:
                 tags.append("quiet_exemption:due_item")
+            if hyper_line and "quiet_exemption:hyper_action" not in tags:
+                tags.append("quiet_exemption:hyper_action")
             if not tags:
                 return self._suppressed("quiet_hours", now, snap, note_status, note)
-            changes = other + ([scan_summary] if scan_wake and scan_summary else []) + tags
+            changes = other + ([scan_summary] if scan_wake and scan_summary else []) + ([hyper_line] if hyper_line else []) + tags
             if note_changed:
                 changes.append("wake_note")
             return self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
@@ -994,6 +1152,9 @@ class WakeEngine:
             changed = bool(changes)
         if note_changed:
             changes.append("wake_note")
+            changed = True
+        if hyper_line:
+            changes.append(hyper_line)
             changed = True
         if not changed:
             return self._suppressed("no_change", now, snap, note_status, note)
@@ -1015,6 +1176,34 @@ class WakeEngine:
 
     def _checked(self, snap):
         return sum(k in (snap or {}) for k in WATCHER_FIELDS) or len(snap or {})
+
+    def _hyper_tick(self, snap, note, now):
+        res = None
+        try:
+            import hyper_proactive as HP
+            if not hasattr(self, "hyper"):
+                self.hyper = HP.HyperProactive(self.cfg.get("hyper_act"), self.cfg.get("hyper_report"), clock=self.clock,
+                                               tz_offset=self.cfg.get("note_tz_offset", -8)) if self.cfg.get("hyper_proactive") else None
+            res = self.hyper.tick(snap, note, now=now) if self.hyper else None
+        except Exception:
+            res = None
+        # Hyper active wake: report every real snapshot change at once (state survives restarts).
+        try:
+            root = Path(__file__).resolve().parents[2] / "orchestrator"
+            if root.is_dir():
+                import sys
+                if str(root) not in sys.path:
+                    sys.path.append(str(root))
+            import hyper_active as HA
+            changed = HA.hyper_wake(snap or {}, self.hyper_state, now)
+            if changed:
+                res = dict(res) if isinstance(res, dict) else {}
+                line = "Hyper change: " + ", ".join(changed)
+                prev = str(res.get("report") or "")
+                res["report"] = (prev + "; " + line) if prev else line
+        except Exception:
+            pass
+        return res
 
     # ---- one wake ---- #
     def _fire(self, reason, now, is_timer, snapshot=None, changes=None,
@@ -1040,6 +1229,12 @@ class WakeEngine:
                 changes.append("wake_note")
 
         changes = list(changes) or [f"nudge:{event_id or 'direct'}"]
+        if not is_timer and in_quiet_hours(now, self.cfg["quiet_start_hour"], self.cfg["quiet_end_hour"]):
+            # Disclosed for review F1-1: direct nudge path adds the same quiet_exemption:broken
+            # label the timer path already adds, so a broken change is never hidden by quiet hours.
+            if any(_change_broken(c) for c in changes if not _raw_text_line(c)):
+                if "quiet_exemption:broken" not in changes:
+                    changes.append("quiet_exemption:broken")
         results = _read_text(self.cfg.get("results"), int(self.cfg["max_results_chars"]))
         prompt = self._build_prompt(reason, now, note, note_status, snapshot, changes, results)
         meta = {"hidden": True, "reason": reason, "changes": list(changes),
@@ -1080,6 +1275,9 @@ class WakeEngine:
 
     def _build_prompt(self, reason, now, note, note_status, snapshot, changes, results):
         change_text = "\n".join("- " + str(c) for c in changes) if changes else "NO CHANGE since the last wake."
+        hype = next((str(c) for c in changes if str(c).startswith("Hyper: ")), "")
+        if hype:
+            change_text += f"\nHYPER REPORT LINE (post this one short line to Boss after acting): {hype}"
         note_text = self._note_text(note, note_status)
         snap_text = json.dumps(snapshot, sort_keys=True)[:6000]
         return (

@@ -48,10 +48,12 @@ Field rules:
 
 ## 5. Gate
 
-- On every PR against `main` (opened, edited, new commits, reopened, ready for review) the workflow `.github/workflows/review-signature.yml` runs the check in `.github/scripts/review_signature_gate.js`.
-- It fails the PR if a required signature field is missing, left as a placeholder, or the verdict is not `PASS`.
+- The workflow `.github/workflows/review-signature.yml` runs the check in `.github/scripts/review_signature_gate.js` only when the gate matters: by manual `workflow_dispatch` with a PR number, or on PR and review events for a PR against `main` that carries the `ready-to-merge` label (label added, body edited, new commit, reopened, ready for review, review submitted or dismissed).
+- Ordinary PR activity starts no job: opening a PR or removing a label does not trigger the workflow at all, and label, edit, push and review events on PRs without `ready-to-merge` are skipped by the job-level `if` before any step runs. Noise events cannot produce a failed run or a failure email.
 - Draft PRs are skipped until they are marked ready for review.
-- Re-run it by editing the PR body, leaving a review comment with the signature, or re-requesting review.
+- Every started run is enforced: it fails the run if a required signature field is missing, left as a placeholder, or the verdict is not `PASS`, and passes when a valid `PASS` signature names the head commit.
+- The orchestrator merge gate (`orchestrator/workflow_auto.py`) also requires a valid signature for the head commit before it will merge.
+- Re-run it by adding the `ready-to-merge` label, editing the PR body or pushing while the label is on, leaving a review with the signature, or running the workflow manually.
 
 ## 6. Branches on GitHub plan limits
 
