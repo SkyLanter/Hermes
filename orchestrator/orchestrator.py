@@ -999,8 +999,6 @@ SOUL RULE (Boss 12/24): SOUL.md is locked. Never edit, overwrite, rewrite, appen
 
 No overthinking or looping. The completion contract appended below says what proof is required.
 """
-    if b.get("avoid_device"):  # proactive-v2: retry hint written by the brain
-        text = text.replace("difficulty: hard\n", f"difficulty: hard\navoid_device: {b['avoid_device']}\n", 1)
     return fleet_text(text, root)
 
 

@@ -10,18 +10,16 @@ Routing (config.json, all values editable live):
   * The head NUC 1 (device "nuc"/"nuc1", or any device marked head) is NEVER selected: it coordinates only.
   * Worker utilization: every ready queued job is launched to the least-loaded eligible device whose LIVE RAM
     reading is under the single 92% gate and which has fewer than max_jobs running (hard cap 14). There is no
-    RAM reserve and no projected/pending RAM added to the reading: room is judged on the real reading only.
-  * Pieces are dispatched one at a time; after each launch that device's RAM is read again. When no device has
-    room, a short bounded wait loop re-reads memory so the next piece leaves the moment room opens.
+    RAM reserve, no pre-estimate, no projected/pending RAM and no avoid lock: room is judged on the real live
+    reading only, and the 92% RAM gate (RAM_GATE_MAX) is the only RAM threshold.
+  * Pieces are dispatched one at a time; after each launch that device's RAM is read again before the next
+    launch decision. When no device has room, a short bounded wait loop re-reads memory so the next piece
+    leaves the moment room opens.
   * The main loop never sits idle while queued work exists: with queued pieces it yields only poll_queued_s
     (default 0.05 s) between ticks, so the next piece launches the moment capacity frees. With running work
     only it polls at poll_busy_s. Only a truly empty queue backs off, from poll_idle_min_s up to poll_s.
-  * Soft avoid marks (avoid_device header or repeated failures) only reorder workers and expire (8 min); an
-    expired or stale mark is cleared and never holds a job. A single failure never avoids a worker.
-  * Pending entries from a worker report are pruned by evidence, never by age alone: a name is dropped when
-    the piece finished, was cancelled or died (router job state, latest attempt state, or the worker report
-    job entry has a terminal state or exit code), or when no router job owns the name. A pending name for a
-    still-running job is held (no duplicate dispatch) however long the worker legitimately holds it.
+  * An avoid_device header or past failures never mark or reorder a worker; a worker is eligible purely on
+    its fresh live RAM reading.
   * If no device has room, the job stays queued; one full device never blocks a later job from another device.
 Results: C:\AI\shared\jobs\<id>\ (brief.md, status.json, result.md, output.txt, usage.json, review.md).
 Failures / lost / offline devices: re-queued up to max_retries (2). A dead dispatch (worker ended failed,
@@ -49,17 +47,12 @@ LOG = BASE / "dispatcher.log"
 PY_REMOTE = r"C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe"
 WORKER = r"C:\AI\device-router\worker.py"
 # Hard safety ceilings. Config may make these stricter, never looser.
-RAM_GATE_MAX = 92.0        # the ONLY RAM gate: no job is launched at or above this live RAM percent
+RAM_GATE_MAX = 92.0        # the ONLY RAM gate/reserve constant: no job is launched at or above this live RAM percent
 MAX_JOBS_PER_DEVICE = 14   # hard cap of concurrent jobs on one worker
-AVOID_MARK_S = 480.0       # soft avoid mark: 8 minutes, never blocks all routing
-AVOID_AFTER_FAILURES = 3   # only repeated failures add a soft avoid mark; one failure never does
 DISPATCH_WAIT_S = 0.25     # short wait between live RAM re-checks when all workers are full
 DISPATCH_WAIT_MAX_S = 5.0  # cap on the wait loop per tick
 POLL_QUEUED_S = 0.05       # tiny yield between ticks while queued work exists (never a poll sleep)
 POLL_IDLE_MIN_S = 0.25     # first backoff step when the queue is truly empty (ramps up to poll_s)
-PENDING_TTL_S = 300.0      # kept for config compatibility; pending names are pruned by evidence, not age
-PENDING_DEAD_STATES = {"done", "failed", "cancelled", "superseded", "ready-for-qa", "review-failed",
-                       "dropped", "parked", "needs-fix", "blocked"}
 FORBIDDEN_DEVICES = {"scar", "acer"}  # never selected, even if a config enables them
 # The head NUC 1 device coordinates only and never takes a dispatched job.
 HEAD_DEVICES = {"nuc", "nuc1", "nuc-1", "nuc_1", "head"}
@@ -70,7 +63,6 @@ DEFAULT_CFG = {
     "enabled": True, "poll_s": 5, "poll_busy_s": 1, "settle_s": 20,
     "dispatch_wait_s": DISPATCH_WAIT_S, "dispatch_wait_max_s": DISPATCH_WAIT_MAX_S,
     "poll_queued_s": POLL_QUEUED_S, "poll_idle_min_s": POLL_IDLE_MIN_S,
-    "avoid_mark_s": AVOID_MARK_S, "avoid_after_failures": AVOID_AFTER_FAILURES, "pending_ttl_s": PENDING_TTL_S,
     "devices": {
         "nuc": {"local": True, "ram_gate_pct": 92, "max_jobs": None, "head": True},
         "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None},
@@ -289,7 +281,6 @@ NEEDS_FIX_EXIT = 1
 NEEDS_FIX_KINDS = ("dispatch", "review", "check")
 NEEDS_FIX_CONFIRM_S = 30.0    # grace after a dead-dispatch signature so a lagging result pull is not final
 SELFREVIEW_WAIT_S = 120.0     # grace for result.md to appear before a missing self-score is a failed check
-NEEDS_FIX_COOLDOWN_S = 480.0  # soft avoid after a dead dispatch, so one dead gateway cannot drain the queue
 
 
 def _exit_code(v):
@@ -437,11 +428,6 @@ class D:
         self.reports = {}
         self.down_since = {}
         self.last_status_post = 0
-        self.avoided = st.get("avoided", {})
-        self.pending_seen = {}          # (device, pending key) -> first seen; dropped when the name leaves the report
-        self.pending_logged = set()     # (device, pending key) already logged as stale
-        self.device_failures = {}
-        self.prune_avoided()
         for j in self.jobs.values():
             if "counted_attempts" not in j:
                 # Crash/timeout attempts only; review fix loops do not count toward max_attempts.
@@ -479,88 +465,7 @@ class D:
                 pass
 
     def save(self):
-        sj(STATEF, {"jobs": self.jobs, "last_launch": self.last_launch, "avoided": self.avoided_map()})
-
-    # ---- soft avoid marks (8 min): prefer another worker, fall back when nothing else has room ----
-    def avoided_map(self):
-        m = getattr(self, "avoided", None)
-        if not isinstance(m, dict):
-            m = {}
-            self.avoided = m
-        return m
-
-    def prune_avoided(self, now=None):
-        """Drop every expired/stale avoid mark so an old mark can never hold a worker."""
-        m = self.avoided_map()
-        cur = time.time() if now is None else now
-        stale = []
-        for k, until in list(m.items()):
-            try:
-                if float(until) <= cur:
-                    stale.append(k)
-            except Exception:
-                stale.append(k)
-        for k in stale:
-            m.pop(k, None)
-            log(f"AVOID-CLEAR {k} (expired)")
-        return stale
-
-    def mark_avoid(self, name, seconds=None, why=""):
-        """Add a soft avoid mark on a worker for `seconds` (default 8 minutes). Never blocks all routing."""
-        if not name:
-            return None
-        s = AVOID_MARK_S if seconds is None else float(seconds)
-        until = time.time() + max(0.0, s)
-        if until <= time.time():
-            self.avoided_map().pop(str(name).lower(), None)
-            return None
-        self.avoided_map()[str(name).lower()] = until
-        log(f"AVOID {name} for {int(max(0.0, s))}s ({why or 'mark'}) until {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(until))}")
-        return until
-
-    def clear_avoid(self, name):
-        if self.avoided_map().pop(str(name).lower(), None) is not None:
-            log(f"AVOID-CLEAR {name}")
-
-    def is_avoided(self, name, now=None):
-        """True only while the soft avoid mark on this worker has not expired."""
-        m = self.avoided_map()
-        key = str(name).lower()
-        try:
-            until = float(m.get(key) or 0)
-        except Exception:
-            until = 0.0
-        if until <= 0:
-            m.pop(key, None)
-            return False
-        cur = time.time() if now is None else now
-        if cur >= until:
-            m.pop(key, None)
-            return False
-        return True
-
-    def note_device_failure(self, c, name, why=""):
-        """Count consecutive job failures per worker. One failure never avoids a worker; repeated ones get
-        a short soft avoid mark that still falls back to that worker when it is the only one with room."""
-        if not name:
-            return 0
-        if not isinstance(getattr(self, "device_failures", None), dict):
-            self.device_failures = {}
-        n = int(self.device_failures.get(str(name).lower(), 0)) + 1
-        self.device_failures[str(name).lower()] = n
-        limit = int(c.get("avoid_after_failures", AVOID_AFTER_FAILURES))
-        if limit > 0 and n >= limit:
-            self.mark_avoid(name, c.get("avoid_mark_s", AVOID_MARK_S), f"{n} consecutive failures ({why})".strip())
-            self.device_failures[str(name).lower()] = 0
-        return n
-
-    def note_device_ok(self, name):
-        """A successful launch or completion clears the failure streak and any soft avoid mark."""
-        if name:
-            if not isinstance(getattr(self, "device_failures", None), dict):
-                self.device_failures = {}
-            self.device_failures[str(name).lower()] = 0
-            self.clear_avoid(name)
+        sj(STATEF, {"jobs": self.jobs, "last_launch": self.last_launch})
 
     def jstatus(self, j):
         sj(SHARED / j["id"] / "status.json", {k: v for k, v in j.items() if k != "brief_path"})
@@ -615,18 +520,12 @@ class D:
 
     def mark_needs_fix(self, c, j, state, exit_code, why=None):
         """Fail fast on a dead dispatch: state needs-fix on the first dead attempt, no retry.
-        The device gets a soft avoid mark so a dead gateway does not take the next queued job."""
+        No avoid mark: routing always uses the fresh live RAM reading under the 92% gate only."""
         code = _exit_code(exit_code)
         reason = ("dead dispatch: worker ended %s exit %s with no output (gateway down signature); "
                   "marked needs-fix, not retried" % (state or "failed", exit_code))
         if why:
             reason += "; " + str(why)
-        dev = j.get("device")
-        if dev:
-            try:
-                self.mark_avoid(dev, NEEDS_FIX_COOLDOWN_S, "dead dispatch (gateway down signature)")
-            except Exception as e:
-                log(f"AVOID-ERR {dev}: {e!r}")
         self._set_needs_fix(c, j, reason, "dispatch", {"exit": code},
                             notice=f"[device-router] NEEDS-FIX {j.get('title')} on {str(j.get('device')).upper()}: "
                                    f"dead dispatch (exit {exit_code}, no output, gateway down signature); not retrying")
@@ -836,8 +735,7 @@ class D:
             if not ok:
                 continue
             running = sum(1 for x in self.jobs.values() if x["state"] == "running" and x.get("device") == name)
-            # Soft avoid: a marked worker sorts after every unmarked worker that has room (fallback only).
-            key = (1 if self.is_avoided(name) else 0, running, pos)
+            key = (running, pos)
             if best is None or key < best[0]:
                 best = (key, name)
         return best[1] if best else None
@@ -896,7 +794,6 @@ class D:
                              "ram": (self.reports.get(name) or {}).get("ram"),
                              "counted_attempt": j.get("counted_attempts"), "review_loop": review_launch})
         self.last_launch[name] = time.time()
-        self.note_device_ok(name)
         self.jstatus(j); self.save()
         log(f"START {j['id']} on {name} (key {key}, difficulty {j['difficulty']}, RAM {(self.reports.get(name) or {}).get('ram')}%, "
             f"counted_attempt={j.get('counted_attempts')}, review_loop={review_launch})")
@@ -927,85 +824,35 @@ class D:
         else:
             j["state"] = "queued"
             j["review_loop_pending"] = False
-            self.note_device_failure(c, j.get("device"), why)
             log(f"REQUEUE {j['id']} ({why}) retry {j['retries']} counted_attempts={counted}/{cap}")
         self.jstatus(j)
 
-    # ---- pending names: pruned by evidence, never by age alone ------------------------------------------
-    def _pending_is_stale(self, name, key, rep=None):
-        """True when the piece behind a worker report pending name finished, died, was cancelled, or no
-        router job owns the name. A still-running job's latest attempt is never stale on age alone."""
+    def pending_holds(self, name, key, rep):
+        """True when a pending name in a worker report belongs to a still-running attempt for this
+        key, so the job is not requeued into a duplicate dispatch. The router's own latest attempt
+        for the key decides; a terminal latest attempt is dead evidence and not a hold. Pending
+        names never project RAM and never affect can_take/pick; routing stays on the live RAM
+        reading under the 92% gate."""
         key = str(key or "").strip()
         if not key:
-            return True
+            return False
         owner = None
         for j in self.jobs.values():
             keys = [j.get("key")] + [a.get("key") for a in (j.get("attempts") or [])]
             if key in [k for k in keys if k]:
                 owner = j
                 break
-        if owner is None:
-            return True  # orphan: no router job owns this pending name, nothing it could hold
-        if owner.get("state") in PENDING_DEAD_STATES:
-            return True
-        # Key reuse: only the latest attempt with this key decides. A dead latest attempt drops the
-        # name even when the job is still marked running on that key (dead evidence the piece ended);
-        # an old attempt's key is stale while the job retries under a newer key.
+        if owner is None or owner.get("state") != "running" or owner.get("key") != key:
+            return False
+        dead = {"done", "failed", "cancelled", "superseded", "ready-for-qa", "review-failed",
+                "dropped", "parked", "needs-fix", "blocked"}
         last = None
         for a in (owner.get("attempts") or []):
             if a.get("key") == key:
                 last = a
-        current_key = owner.get("state") == "running" and key == owner.get("key")
-        if last is not None and last.get("state") in PENDING_DEAD_STATES:
-            return True
-        if not (current_key and last is not None and last.get("state") not in PENDING_DEAD_STATES):
-            # A running retry with a reused key keeps its protection even if the worker report still
-            # carries an older terminal entry for that key.
-            rep = rep if rep is not None else (self.reports.get(name) or {})
-            js = ((rep.get("jobs") or {}) if isinstance(rep, dict) else {}).get(key)
-            if isinstance(js, dict) and (js.get("state") in PENDING_DEAD_STATES or js.get("exit") is not None):
-                return True
-        return False
-
-    def live_pending(self, name, rep=None):
-        """Pending names from a worker report that are still live. A name is dropped only on evidence:
-        its piece is finished, cancelled or dead, or no router job owns it. A pending name for a
-        still-running job is kept however long the worker holds it, so a valid hold is never requeued
-        into a duplicate dispatch. Room is always judged on the fresh RAM reading only."""
-        rep = rep if rep is not None else (self.reports.get(name) or {})
-        raw = rep.get("pending") or []
-        if not isinstance(raw, list):
-            raw = []
-        now = time.time()
-        seen_map = getattr(self, "pending_seen", None)
-        if not isinstance(seen_map, dict):
-            seen_map = {}
-            self.pending_seen = seen_map
-        logged = getattr(self, "pending_logged", None)
-        if not isinstance(logged, set):
-            logged = set()
-            self.pending_logged = logged
-        live, raw_pairs = [], set()
-        for item in raw:
-            key = str(item)
-            pair = (name, key)
-            raw_pairs.add(pair)
-            if self._pending_is_stale(name, key, rep):
-                seen_map.pop(pair, None)
-                if pair not in logged:
-                    logged.add(pair)
-                    log(f"PENDING-DROP {name} {key} (piece finished, dead, cancelled or unowned)")
-                continue
-            live.append(key)
-            seen_map.setdefault(pair, now)
-            logged.discard(pair)
-        # Remember only names that left the worker report entirely; a stale name still in the report
-        # stays in pending_logged so the next poll does not log it again.
-        for pair in [p for p in list(seen_map) if isinstance(p, tuple) and p[0] == name and p not in raw_pairs]:
-            seen_map.pop(pair, None)
-        for pair in [p for p in list(logged) if isinstance(p, tuple) and p[0] == name and p not in raw_pairs]:
-            logged.discard(pair)
-        return live
+        if last is not None:
+            return last.get("state") not in dead
+        return True
 
     def collect(self, c):
         for j in list(self.jobs.values()):
@@ -1024,11 +871,10 @@ class D:
             if js is None:
                 if PAUSED.exists():
                     continue
-                if j["key"] in self.live_pending(name, rep):
+                pending = rep.get("pending")
+                if (isinstance(pending, list) and j["key"] in pending
+                        and self.pending_holds(name, j["key"], rep)):
                     continue
-                # The pending name is gone or dead, but the worker report has no job entry for the
-                # key yet: keep the 120 s started-at guard so a fresh launch's report lag cannot
-                # requeue a piece the worker just started. After the guard the job is requeued.
                 if time.time() - j["started"] > 120:
                     self.requeue(c, j, "job vanished on worker")
                 continue
@@ -1350,16 +1196,16 @@ class D:
     def dispatch_ready(self, c):
         """Dispatch queued pieces to whichever worker has room, using the live RAM reading and the 92% gate.
 
-        Never adds pending/projected RAM and never subtracts a reserve. After each launch the worker's RAM is
-        read again before the next piece. When no worker has room, a short bounded wait re-reads memory so the
-        next piece leaves the moment room opens instead of sitting queued. Soft avoid marks only reorder workers.
+        Never adds pending/projected RAM, never subtracts a reserve and never applies an avoid lock. After each
+        launch the worker's RAM is read again before the next launch decision: only a real live reading at or
+        above the 92% gate stops new launches. When no worker has room, a short bounded wait re-reads memory so
+        the next piece leaves the moment room opens instead of sitting queued.
         """
         wait_s = max(0.0, float(c.get("dispatch_wait_s", DISPATCH_WAIT_S)))
         wait_max = max(0.0, float(c.get("dispatch_wait_max_s", DISPATCH_WAIT_MAX_S)))
         deadline = time.monotonic() + wait_max
         launches = 0
         while True:
-            self.prune_avoided()
             queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
                             key=lambda x: x.get("queued_at", 0))
             if not queued:
@@ -1389,7 +1235,6 @@ class D:
 
     def tick(self):
         c = cfg()
-        self.prune_avoided()
         self.refresh_reports(c)
         paused = PAUSED.exists()
         if not paused:

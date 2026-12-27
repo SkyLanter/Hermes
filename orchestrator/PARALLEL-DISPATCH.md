@@ -42,6 +42,37 @@ machines. Workers (`nuc2`, `nuc3`) keep the parallel pick behaviour:
 least-loaded eligible worker, fresh RAM reading after every launch, 92%
 ceiling, 14 jobs per worker cap.
 
+## RAM gate rework (W-20261226-154312-2a1573): 92% live reading only
+
+The device-router RAM gate is now driven only by a fresh live RAM reading taken
+after each individual launch, checked against the single `RAM_GATE_MAX = 92.0`
+threshold. Removed from `device-router/dispatcher.py`:
+
+- the soft avoid marks and the avoid lock (`avoided` state, `mark_avoid`,
+  `is_avoided`, `prune_avoided`, `avoided_map`, `note_device_failure`,
+  `note_device_ok`, `avoid_mark_s`, `avoid_after_failures`); a past failure or an
+  `avoid_device` header never marks or reorders a worker;
+- the age-based pending hold and the `pending_ttl_s` config key; a pending name
+  never projects RAM and never affects routing (can_take/pick), while a pending
+  name for a still-running attempt still blocks requeue so a live piece is not
+  dispatched twice;
+- there is no pre-estimate and no RAM reserve: a worker is eligible on its
+  fresh live reading under 92% and nothing softer.
+
+- There is no avoid cooldown after a dead dispatch. Residual risk, accepted for
+  this live-reading-only gate: a worker whose gateway is down but whose worker
+  report still shows a healthy worker and low RAM stays eligible, and because
+  each dead dispatch fails fast to needs-fix with no retry, repeated jobs can be
+  used up on that worker until an operator fixes the gateway or the report goes
+  offline. Avoid marks are not used to hide this; the mitigation is the live
+  worker report (`worker_alive`, fresh RAM reading) and operator action.
+
+`orchestrator/orchestrator.py` no longer writes an `avoid_device` header into
+retry briefs. Tests in `device-router/tests/test_parallel_dispatch.py` assert
+the removed paths are gone, failures never lock a worker out, an `avoid_device`
+header never diverts a job, and a post-launch 93% reading stops further launches
+in the same tick.
+
 ## Tests
 
     python -B -m unittest discover -s orchestrator/tests -p "test_*.py" -v
