@@ -174,6 +174,14 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
         return "not priority"
     if pr.get("state") != "OPEN" or pr.get("isDraft") or pr.get("merged"):
         return "not ready"
+    if pr.get("baseRefName") != "main":
+        return "not main"
+    files = pr.get("files")
+    if not isinstance(files, list) or not files:
+        return "no files"
+    for f in files:
+        if str((f.get("path") if isinstance(f, dict) else f) or "").replace("\\", "/").split("/")[-1].lower() == "soul.md":
+            return "soul"
     if rec.get("status") == "merged" and rec.get("sha") and rec.get("sha") == pr.get("headRefOid"):
         return "already merged"
     if not review_passed(sig or {}, pr.get("headRefOid")):
@@ -182,7 +190,7 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
     # The approval names the exact head sha Boss approved, so new commits need a fresh OK.
     if pr.get("boss_ok") is not True or str(pr.get("boss_ok_sha") or "").lower() != str(pr.get("headRefOid") or "").lower():
         return "no boss ok"
-    if checks is None or not checks or any(c.get("conclusion") != "SUCCESS" for c in checks):
+    if checks is None or not checks or any(not isinstance(c, dict) or str(c.get("conclusion") or "").upper() != "SUCCESS" for c in checks):
         return "checks red"
     if rec.get("sha") == pr.get("headRefOid") and rec.get("status") == "error":
         if _int(rec.get("attempts"), 0) >= MERGE_MAX_ATTEMPTS:
@@ -278,15 +286,20 @@ def relaunch_blocked(plans, st, launch, get_plan, now=None):
     return launched
 
 
-def run_tick(prs, plans, sigs, st, ops, checks_for=None, now=None):
+def run_tick(prs, plans, sigs, st, ops, checks_for=None, now=None, report=None):
     """Run one workflow automation tick: review, then safe merge, then relaunch. Never raises."""
-    def safe(fn):
+    def safe(fn, name):
         try:
             return fn()
-        except Exception:
+        except Exception as e:
+            if report:
+                try:
+                    report(f"WORKFLOW {name} ERROR {type(e).__name__}")
+                except Exception:
+                    pass
             return []
     return {
-        "reviewed": safe(lambda: auto_review(prs, st, ops.review, now, sigs)),
-        "merged": safe(lambda: auto_merge(prs, sigs, st, ops, checks_for, now)),
-        "relaunched": safe(lambda: relaunch_blocked(plans, st, ops.relaunch, ops.get_plan, now)),
+        "reviewed": safe(lambda: auto_review(prs, st, ops.review, now, sigs), "review"),
+        "merged": safe(lambda: auto_merge(prs, sigs, st, ops, checks_for, now), "merge"),
+        "relaunched": safe(lambda: relaunch_blocked(plans, st, ops.relaunch, ops.get_plan, now), "relaunch"),
     }
