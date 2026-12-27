@@ -1546,6 +1546,131 @@ class FixerGuardAndState(unittest.TestCase):
             self.assertEqual(git(repo, "rev-parse", "HEAD"), old_sha)
             self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
 
+    def _fake_gh_factory(self, git, repo):
+        def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            if "headRefName" in args:
+                return "fixbranch\n"
+            if "headRefOid" in args:
+                return git(repo, "rev-parse", "HEAD") + "\n"
+            return "diff --git a/a b/a\n"
+        return fake_gh
+
+    def test_gitignore_edit_exposing_preexisting_env_keeps_env_restored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, repo, remote, git, old_sha = self._repo(tmp, gitignore=".env\n")
+            (repo / ".env").write_text("LOCAL=1\n", encoding="utf-8")
+            fixer = root / "drop_ignore.py"
+            fixer.write_text("open('.gitignore', 'w').write('')\n", encoding="utf-8")
+            template = '"%s" "%s"' % (
+                sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+            adapters = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+            with mock.patch.object(review_loop, "_gh", side_effect=self._fake_gh_factory(git, repo)):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.apply_fix("deepseek-1214", 7, old_sha, ("bug",), 1)
+            self.assertIn("protected path", str(ctx.exception))
+            self.assertEqual(git(repo, "rev-parse", "HEAD"), old_sha)
+            self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
+            self.assertTrue((repo / ".env").exists())
+            self.assertEqual((repo / ".env").read_text(encoding="utf-8"), "LOCAL=1\n")
+
+    def test_fixer_force_adds_and_commits_preexisting_env_keeps_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, repo, remote, git, old_sha = self._repo(tmp, gitignore=".env\n")
+            (repo / ".env").write_text("LOCAL=1\n", encoding="utf-8")
+            fixer = root / "force_add.py"
+            fixer.write_text(
+                "import subprocess\n"
+                "subprocess.run(['git', 'add', '-f', '.env'], check=True)\n"
+                "subprocess.run(['git', 'commit', '-m', 'force env'], check=True)\n",
+                encoding="utf-8")
+            template = '"%s" "%s"' % (
+                sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+            adapters = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+            with mock.patch.object(review_loop, "_gh", side_effect=self._fake_gh_factory(git, repo)):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.apply_fix("deepseek-1214", 7, old_sha, ("leak",), 1)
+            self.assertIn("protected path", str(ctx.exception))
+            self.assertEqual(git(repo, "rev-parse", "HEAD"), old_sha)
+            self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
+            self.assertEqual((repo / ".env").read_text(encoding="utf-8"), "LOCAL=1\n")
+
+    def test_fixer_changes_env_and_soul_both_handled_and_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, repo, remote, git, _ = self._repo(tmp, gitignore=".env\n")
+            (repo / "SOUL.md").write_text("original soul\n", encoding="utf-8")
+            (repo / ".env").write_text("LOCAL=1\n", encoding="utf-8")
+            git(repo, "add", "SOUL.md")
+            git(repo, "commit", "-m", "soul")
+            old_sha = git(repo, "rev-parse", "HEAD")
+            git(repo, "push", "origin", "fixbranch")
+            fixer = root / "both.py"
+            fixer.write_text(
+                "open('SOUL.md', 'w').write('hacked\\n')\n"
+                "open('.env', 'w').write('CHANGED=1\\n')\n",
+                encoding="utf-8")
+            template = '"%s" "%s"' % (
+                sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+            adapters = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+            with mock.patch.object(review_loop, "_gh", side_effect=self._fake_gh_factory(git, repo)):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.apply_fix("deepseek-1214", 7, old_sha, ("bug",), 1)
+            msg = str(ctx.exception)
+            self.assertIn("protected path", msg)
+            self.assertIn("SOUL.md", msg)
+            self.assertIn(".env", msg)
+            self.assertIn("preexisting protected file", msg)
+            self.assertEqual(git(repo, "rev-parse", "HEAD"), old_sha)
+            self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
+            self.assertEqual((repo / "SOUL.md").read_text(encoding="utf-8"), "original soul\n")
+            self.assertEqual((repo / ".env").read_text(encoding="utf-8"), "LOCAL=1\n")
+
+    def test_protected_file_under_ignored_directory_is_seen(self):
+        for action, body in (("create", "import os\nos.makedirs('secretdir', exist_ok=True)\nopen('secretdir/.env', 'w').write('secret\\n')\n"),
+                             ("modify", "open('secretdir/.env', 'w').write('CHANGED=1\\n')\n")):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
+                root, repo, remote, git, old_sha = self._repo(tmp, gitignore="secretdir/\n")
+                if action == "modify":
+                    (repo / "secretdir").mkdir()
+                    (repo / "secretdir" / ".env").write_text("LOCAL=1\n", encoding="utf-8")
+                fixer = root / "ignored_dir_fixer.py"
+                fixer.write_text(body, encoding="utf-8")
+                template = '"%s" "%s"' % (
+                    sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+                adapters = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+                with mock.patch.object(review_loop, "_gh", side_effect=self._fake_gh_factory(git, repo)):
+                    with self.assertRaises(review_loop.LoopError) as ctx:
+                        adapters.apply_fix("deepseek-1214", 7, old_sha, ("bug",), 1)
+                if action == "create":
+                    self.assertIn("protected path", str(ctx.exception))
+                    self.assertFalse((repo / "secretdir" / ".env").exists())
+                else:
+                    self.assertIn("preexisting protected file", str(ctx.exception))
+                    self.assertEqual((repo / "secretdir" / ".env").read_text(encoding="utf-8"),
+                                     "LOCAL=1\n")
+                self.assertEqual(git(repo, "rev-parse", "HEAD"), old_sha)
+                self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
+
+    def test_fixer_commits_protected_file_under_non_ascii_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, repo, remote, git, old_sha = self._repo(tmp)
+            fixer = root / "unicode_commit.py"
+            fixer.write_text(
+                "import os, subprocess\n"
+                "os.makedirs('d\\u00e9', exist_ok=True)\n"
+                "open('d\\u00e9/.env', 'w').write('secret\\n')\n"
+                "subprocess.run(['git', 'add', '-A'], check=True)\n"
+                "subprocess.run(['git', 'commit', '-m', 'leak'], check=True)\n",
+                encoding="utf-8")
+            template = '"%s" "%s"' % (
+                sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+            adapters = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+            with mock.patch.object(review_loop, "_gh", side_effect=self._fake_gh_factory(git, repo)):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.apply_fix("deepseek-1214", 7, old_sha, ("leak",), 1)
+            self.assertIn("protected path", str(ctx.exception))
+            self.assertEqual(git(repo, "rev-parse", "HEAD"), old_sha)
+            self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
+
     def test_default_state_file_works_in_linked_worktree(self):
         with tempfile.TemporaryDirectory() as tmp:
             root, repo, remote, git, old_sha = self._repo(tmp)

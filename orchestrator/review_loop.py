@@ -500,6 +500,29 @@ def protected_paths(status_lines: Iterable[str]) -> list:
     return hits
 
 
+def _status_paths_z(text: str) -> list:
+    """Paths from `git status --porcelain -z` (rename entries give both names)."""
+    fields = str(text or "").split("\0")
+    paths = []
+    i = 0
+    while i < len(fields):
+        entry = fields[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        code = entry[:2]
+        paths.append(entry[3:])
+        if ("R" in code or "C" in code) and i < len(fields) and fields[i]:
+            paths.append(fields[i])
+            i += 1
+    return paths
+
+
+def _z_paths(text: str) -> list:
+    """Paths from a NUL-separated `--name-only -z` git output."""
+    return [p for p in str(text or "").split("\0") if p]
+
+
 class LiveAdapters:
     """Real adapters: gh CLI for PR state/merge, command templates for review and fix."""
 
@@ -634,20 +657,21 @@ class LiveAdapters:
         if live_head != sha:
             raise LoopError("PR #%d head moved from %s to %s before fix"
                             % (pr, sha[:12], (live_head or "unknown")[:12]))
-        before_status = _run(["git", "status", "--porcelain", "--untracked-files=all"],
+        before_status = _run(["git", "status", "--porcelain", "--untracked-files=all", "-z"],
                              self.repo_dir, timeout=60)
         if before_status.returncode != 0:
             raise LoopError("git status failed: %s" % before_status.stderr.strip()[:200])
-        if before_status.stdout.strip():
+        if _status_paths_z(before_status.stdout):
             raise LoopError("working tree is not clean before fix: %s"
-                            % before_status.stdout.strip()[:200])
-        ignored_before = _run(["git", "status", "--porcelain", "--ignored=matching",
-                               "--untracked-files=all"],
+                            % before_status.stdout.replace("\0", " ").strip()[:200])
+        ignored_before = _run(["git", "status", "--porcelain", "--ignored=traditional",
+                               "--untracked-files=all", "-z"],
                               self.repo_dir, timeout=60)
         if ignored_before.returncode != 0:
             raise LoopError("git status --ignored failed: %s"
                             % ignored_before.stderr.strip()[:200])
-        ignored_hits_before = set(protected_paths(ignored_before.stdout.splitlines()))
+        ignored_hits_before = set(p for p in _status_paths_z(ignored_before.stdout)
+                                  if _is_protected(p))
         root_path = Path(self.repo_dir).resolve()
         ignored_backups: dict = {}
         for rel in sorted(ignored_hits_before):
@@ -657,12 +681,36 @@ class LiveAdapters:
             except OSError:
                 ignored_backups[rel] = None
 
+        def _restore_ignored():
+            restored, failed = [], []
+            for rel, before in sorted(ignored_backups.items()):
+                target = (root_path / rel).resolve()
+                try:
+                    now = target.read_bytes() if target.is_file() else None
+                except OSError:
+                    now = None
+                if now == before:
+                    continue
+                if before is None or root_path not in target.parents:
+                    failed.append(rel)
+                    continue
+                try:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(before)
+                    restored.append(rel)
+                except OSError:
+                    failed.append(rel)
+            return restored, failed
+
         def _revert(paths):
             reset = _run(["git", "reset", "--hard", sha], self.repo_dir, timeout=120)
             clean = _run(["git", "clean", "-fd"], self.repo_dir, timeout=120)
-            root = Path(self.repo_dir).resolve()
+            root = root_path
             removed, kept = [], []
             for rel in paths:
+                if rel in ignored_backups:
+                    kept.append(rel)  # preexisting ignored file: never unlink, restored below
+                    continue
                 target = (root / rel).resolve()
                 tracked = _run(["git", "cat-file", "-e", "%s:%s" % (sha, rel)],
                                self.repo_dir, timeout=60)
@@ -674,10 +722,15 @@ class LiveAdapters:
                         kept.append(rel)
                 else:
                     kept.append(rel)
+            restored_ignored, failed_ignored = _restore_ignored()
             ok_reset = reset.returncode == 0 and clean.returncode == 0
             detail = ("checkout reset to %s" % sha[:12]) if ok_reset else (
                 "checkout reset FAILED (reset rc=%d, clean rc=%d); local state needs a manual "
                 "reset to %s" % (reset.returncode, clean.returncode, sha[:12]))
+            if restored_ignored or failed_ignored:
+                detail += ("; preexisting ignored files restored: %s; manual restore needed: %s"
+                           % (", ".join(restored_ignored) or "none",
+                              ", ".join(failed_ignored) or "none"))
             return detail, removed, kept
 
         suffix = "\nFindings from %s on %s:\n%s\n" % (
@@ -704,28 +757,29 @@ class LiveAdapters:
                                     % (proc.returncode,
                                        proc.stderr.strip()[:300] or "no stderr"))
         # Protected-path guard runs on every fixer exit path, including failure and timeout.
-        status = _run(["git", "status", "--porcelain", "--untracked-files=all"],
+        status = _run(["git", "status", "--porcelain", "--untracked-files=all", "-z"],
                       self.repo_dir, timeout=60)
         if status.returncode != 0:
             raise LoopError("git status failed: %s" % status.stderr.strip()[:200])
-        touched = protected_paths(status.stdout.splitlines())
-        ignored = _run(["git", "status", "--porcelain", "--ignored=matching",
-                        "--untracked-files=all"],
+        touched = [p for p in _status_paths_z(status.stdout) if _is_protected(p)]
+        ignored = _run(["git", "status", "--porcelain", "--ignored=traditional",
+                        "--untracked-files=all", "-z"],
                        self.repo_dir, timeout=60)
         if ignored.returncode != 0:
             raise LoopError("git status --ignored failed: %s"
                             % ignored.stderr.strip()[:200])
-        touched += [p for p in protected_paths(ignored.stdout.splitlines())
-                    if p not in touched and p not in ignored_hits_before]
+        touched += [p for p in _status_paths_z(ignored.stdout)
+                    if _is_protected(p) and p not in touched and p not in ignored_hits_before]
         after = _run(["git", "rev-parse", "HEAD"], self.repo_dir, timeout=60)
         after_sha = after.stdout.strip() if after.returncode == 0 else ""
         if after_sha and after_sha != sha:
-            committed = _run(["git", "log", "--format=", "--name-only", "--no-renames", "-m",
+            committed = _run(["git", "log", "--format=", "--name-only", "--no-renames", "-m", "-z",
                               "%s..%s" % (sha, after_sha)],
                              self.repo_dir, timeout=60)
             if committed.returncode != 0:
                 raise LoopError("git log failed: %s" % committed.stderr.strip()[:200])
-            touched += [p for p in committed.stdout.splitlines() if _is_protected(p)]
+            touched += [p for p in _z_paths(committed.stdout) if _is_protected(p)]
+        touched = list(dict.fromkeys(touched))
         changed_ignored = []
         for rel, before in ignored_backups.items():
             target = (root_path / rel).resolve()
@@ -735,32 +789,26 @@ class LiveAdapters:
                 after_bytes = None
             if after_bytes != before:
                 changed_ignored.append(rel)
-        if changed_ignored:
-            restored_ignored, failed_ignored = [], []
-            for rel in changed_ignored:
-                before = ignored_backups.get(rel)
-                target = (root_path / rel).resolve()
-                if before is None or root_path not in target.parents:
-                    failed_ignored.append(rel)
-                    continue
-                try:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(before)
-                    restored_ignored.append(rel)
-                except OSError:
-                    failed_ignored.append(rel)
-            raise LoopError("fixer modified or deleted preexisting protected file(s): %s "
-                            "(restored: %s; manual restore needed: %s; fixer result: %s)"
-                            % (", ".join(changed_ignored),
-                               ", ".join(restored_ignored) or "none",
-                               ", ".join(failed_ignored) or "none",
-                               str(fixer_error) if fixer_error else "exited 0"))
-        if touched:
-            detail, removed, kept = _revert(touched)
-            raise LoopError("fixer touched protected path(s): %s (%s; untracked protected files "
-                            "removed: %s; tracked protected files restored from %s: %s; "
-                            "fixer result: %s)"
-                            % (", ".join(touched), detail, ", ".join(removed) or "none",
+        if touched or changed_ignored:
+            if touched:
+                detail, removed, kept = _revert(touched)
+            else:
+                detail = "no tracked or untracked protected path touched"
+                removed, kept = [], []
+                restored_ignored, failed_ignored = _restore_ignored()
+                if restored_ignored or failed_ignored:
+                    detail += ("; preexisting ignored files restored: %s; manual restore needed: %s"
+                               % (", ".join(restored_ignored) or "none",
+                                  ", ".join(failed_ignored) or "none"))
+            parts = []
+            if touched:
+                parts.append("fixer touched protected path(s): %s" % ", ".join(touched))
+            if changed_ignored:
+                parts.append("fixer modified or deleted preexisting protected file(s): %s"
+                             % ", ".join(changed_ignored))
+            raise LoopError("%s (%s; untracked protected files removed: %s; tracked protected "
+                            "files restored from %s: %s; fixer result: %s)"
+                            % ("; ".join(parts), detail, ", ".join(removed) or "none",
                                sha[:12], ", ".join(kept) or "none",
                                str(fixer_error) if fixer_error else "exited 0"))
         if fixer_error is not None:
@@ -770,15 +818,15 @@ class LiveAdapters:
             raise LoopError("PR #%d head moved from %s to %s during the fix "
                             "(the fixer may have pushed on its own)"
                             % (pr, sha[:12], (live_after_fixer or "unknown")[:12]))
-        if status.stdout.strip():
+        if _status_paths_z(status.stdout):
             added = _run(["git", "add", "-A"], self.repo_dir, timeout=120)
             if added.returncode != 0:
                 raise LoopError("git add failed: %s" % added.stderr.strip()[:200])
-            staged = _run(["git", "diff", "--cached", "--name-only", "--no-renames"],
+            staged = _run(["git", "diff", "--cached", "--name-only", "--no-renames", "-z"],
                           self.repo_dir, timeout=60)
             if staged.returncode != 0:
                 raise LoopError("git diff --cached failed: %s" % staged.stderr.strip()[:200])
-            staged_hits = [p for p in staged.stdout.splitlines() if _is_protected(p)]
+            staged_hits = [p for p in _z_paths(staged.stdout) if _is_protected(p)]
             if staged_hits:
                 detail, removed, kept = _revert(staged_hits)
                 raise LoopError("fixer staged protected path(s): %s (%s; untracked protected "
