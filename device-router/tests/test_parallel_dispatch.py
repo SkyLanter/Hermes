@@ -795,6 +795,42 @@ class TestDispatcherParallel(unittest.TestCase):
             self.assertNotIn("BATCH-PASS", logf.read_text(encoding="utf-8"),
                              "default one-at-a-time mode must not run the batch path")
 
+    def test_66_failed_supersede_kill_is_retried_history_recorded_once(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}})
+        j = mkjob("j1")
+        j["key"] = "j1__a0"
+        env = DispEnv()
+        self.addCleanup(env.restore)
+        rep = FakeReports({"nuc2": 50})
+        d = env.install(cfg, [j], rep)
+        d.live_pid = lambda job: 4242
+        kills = {"n": 0}
+        pushes = {"n": 0}
+
+        def fake_kill(dev, pid):
+            kills["n"] += 1
+            if kills["n"] == 1:
+                raise RuntimeError("ssh down")
+            return True
+
+        def push(name, dev, key, src):
+            pushes["n"] += 1
+            if pushes["n"] == 1:
+                return False
+            env.pushes.append((name, key))
+            return True
+
+        env.patch("kill_pid", fake_kill)
+        env.patch("push_brief", push)
+        d.tick()
+        self.assertEqual(len(env.running()), 0, "first push failed, job stays queued")
+        d.tick()
+        self.assertEqual(len(env.running()), 1, "job launches on the next tick")
+        self.assertEqual(kills["n"], 2, "a failed kill is retried on the next launch attempt")
+        sup = [h for h in d.jobs["j1"]["history"] if h.get("event") == "superseded"]
+        self.assertEqual(len(sup), 1, "superseded history recorded once")
+        self.assertEqual(d.jobs["j1"].get("superseded_key"), "j1__a0")
+
 
 
 # ======================================================================================

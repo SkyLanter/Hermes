@@ -981,8 +981,11 @@ class D:
         old_key = j.get("key")
         attempt_total = old_attempt + 1
         new_key = f"{j['id']}__a{attempt_total}"
-        if old_key and j.get("state") != "running" and old_key != new_key:
-            # Retry replaces: kill any still-live previous attempt and mark it superseded in status.json.
+        need_kill = bool(old_key and j.get("state") != "running" and old_key != new_key)
+        need_record = need_kill and j.get("superseded_key") != old_key
+        if need_kill:
+            # Retry replaces: kill any still-live previous attempt. The kill is retried on every launch
+            # while the old key is being replaced, even if a previous kill failed.
             try:
                 old_j = dict(j); old_j["key"] = old_key
                 pid = self.live_pid(old_j)
@@ -990,6 +993,9 @@ class D:
                     kill_pid(c.get("devices", {}).get(j.get("device"), {}), pid)
             except Exception as e:
                 log(f"SUPERSEDE-KILL-ERR {j['id']}: {e!r}")
+        if need_record:
+            # Mark it superseded in status.json and history once per old key.
+            j["superseded_key"] = old_key
             self.mark_attempt(j, old_key, "superseded", {"reason": "replaced by new attempt", "ended": time.time()})
             j["history"].append({"t": time.time(), "event": "superseded", "key": old_key, "why": "replaced by new attempt"})
             self.jstatus(j)
