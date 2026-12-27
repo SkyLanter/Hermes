@@ -10,7 +10,7 @@ pass in parallel instead of one piece every few seconds, and keep launching whil
   14-job per-worker cap, the head guard, and Scar/Acer refusal) and sends the whole batch through
   `launch_batch()` in one concurrent pass.
 - `launch_batch()` runs every brief push (`push_brief`, the SSH/scp pair per piece) in parallel threads
-  (ThreadPoolExecutor, cap 32) so the batch costs one push latency instead of N. Successful pushes are committed
+  (ThreadPoolExecutor, cap 32, at most 6 concurrent pushes per worker to stay under OpenSSH MaxStartups 10) so the batch costs one push latency instead of N. Successful pushes are committed one by one with a per-item error guard (a commit error marks the piece running and the rest still commit)
   as running jobs,  failed pushes leave their job queued, drop that worker's reading so it is re-read before reuse, and wait
   for the next tick (never retried in a tight loop inside the same tick). START notifications also fan out in parallel instead of one blocking `hermes send` after another.
 - No RAM projection, no pending projection, no reserve: the batch uses the real reading already taken, and
@@ -21,6 +21,8 @@ pass in parallel instead of one piece every few seconds, and keep launching whil
   re-reads RAM so the next batch leaves as soon as room opens).
 - `launch()` keeps its old single-job behavior by sharing `_prepare_launch()` and `_commit_launch()` with the
   batch path. `refresh_reports()` reads all devices in parallel too (one thread per device).
+
+- `_batch_failed` is reset at the top of `launch_batch()`, before the early return when nothing was prepared.
 
 ## Tests added/updated (device-router/tests/test_parallel_dispatch.py)
 
@@ -38,7 +40,7 @@ Run:
 
     python device-router/tests/test_parallel_dispatch.py
 
-Run-log proof for this piece: `run_batch_launch.log` (scenario A: 28 pieces across nuc2 + nuc3 in one pass
+Run-log proof for this piece (captured in the job work folder, not committed; scenario A: 28 pieces across nuc2 + nuc3 in one pass
 (28 concurrent pushes with 0.15s simulated SSH latency finish in under 1s, versus 4.2s one by one), then
 readings 93%/94% stop launches; scenario B: nuc3 at 95% at tick start,
 batch 1 fills nuc2 with 14, re-read shows nuc3 at 60%, batch 2 launches 6 in the same tick).

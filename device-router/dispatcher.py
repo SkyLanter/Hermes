@@ -30,7 +30,7 @@ and the job is never left waiting open in needs-review. Kill switch: config.json
 or the file C:\AI\device-router\STOP (running jobs finish, nothing new starts).
 Model choice is NOT made here: every machine runs the same refusal-router plugin (synced), OpenKodo first.
 """
-import ctypes, json, os, re, shutil, sqlite3, subprocess, sys, time
+import ctypes, json, os, re, shutil, sqlite3, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -51,6 +51,7 @@ WORKER = r"C:\AI\device-router\worker.py"
 RAM_GATE_MAX = 92.0        # the ONLY RAM gate/reserve constant: no job is launched at or above this live RAM percent
 MAX_JOBS_PER_DEVICE = 14   # hard cap of concurrent jobs on one worker
 DISPATCH_WAIT_S = 0.25     # short wait between live RAM re-checks when all workers are full
+MAX_PUSH_PER_DEVICE = 6    # concurrent brief pushes per worker: below OpenSSH MaxStartups default 10
 DISPATCH_WAIT_MAX_S = 5.0  # cap on the wait loop per tick
 POLL_QUEUED_S = 0.05       # tiny yield between ticks while queued work exists (never a poll sleep)
 POLL_IDLE_MIN_S = 0.25     # first backoff step when the queue is truly empty (ramps up to poll_s)
@@ -951,11 +952,14 @@ class D:
     def launch_batch(self, c, assignments):
         """Launch every piece in `assignments` [(job, device)] in ONE concurrent pass.
 
-        All brief pushes run in parallel threads (one SSH/scp pair per piece, none sequential), then each
-        successful push is committed, then the START notifications go out in parallel. No per-piece sleep or
-        RAM read happens here: the caller re-reads live RAM once per worker after the whole batch returns.
+        All brief pushes run in parallel threads (one SSH/scp pair per piece, none sequential, at most
+        MAX_PUSH_PER_DEVICE at once per worker so OpenSSH MaxStartups 10 is not flooded), then each
+        successful push is committed on its own (one commit error never blocks the rest), then the START
+        notifications go out in parallel. No per-piece sleep or RAM read happens here: the caller re-reads
+        live RAM once per worker after the whole batch returns.
         Returns the number of pieces launched.
         """
+        self._batch_failed = []  # reset first: an early return must never leave the previous batch's ids
         items = []
         for j, name in assignments:
             prep = self._prepare_launch(c, j, name)
@@ -973,16 +977,33 @@ class D:
                 log(f"PUSH-ERR {j.get('id')} -> {name}: {e!r}")
                 return False
 
+        sems = {}
+        for _j, name, _dev, _prep in items:
+            sems.setdefault(name, threading.Semaphore(MAX_PUSH_PER_DEVICE))
+
+        def _bounded_push(it):
+            with sems[it[1]]:
+                return _push(it)
+
         if len(items) == 1:
             oks = [_push(items[0])]
         else:
             with ThreadPoolExecutor(max_workers=min(len(items), 32)) as ex:
-                oks = list(ex.map(_push, items))
+                oks = list(ex.map(_bounded_push, items))
         launched = []
         failed = []
         for (j, name, dev, prep), ok in zip(items, oks):
             if ok:
-                self._commit_launch(c, j, name, prep, notify=False)
+                try:
+                    self._commit_launch(c, j, name, prep, notify=False)
+                except Exception as e:
+                    # The brief is already on the worker. Never leave the job queued for a second dispatch:
+                    # mark it running in memory, log the commit error, and keep committing the rest.
+                    log(f"COMMIT-ERR {j.get('id')} -> {name}: {e!r}")
+                    j.update({"state": "running", "device": name, "key": prep["key"],
+                              "started": time.time(), "last_progress": time.time()})
+                    j.pop("stalled", None)
+                    j.pop("stall_flagged", None)
                 launched.append((j, name))
             else:
                 self.reports.pop(name, None)

@@ -645,6 +645,58 @@ class TestDispatcherParallel(unittest.TestCase):
         self.assertIn("nuc2", logtxt.split("BATCH-PASS")[-1])
         self.assertIn("nuc3", logtxt.split("BATCH-PASS")[-1])
 
+    def test_60_at_most_six_concurrent_pushes_per_worker(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}}, dispatch_wait_max_s=0.1)
+        jobs = [mkjob("j%02d" % i, queued_at=1000 + i) for i in range(14)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50})
+        lock = threading.Lock()
+        state = {"now": 0, "max": 0}
+
+        def slow_push(name, dev, key, src):
+            with lock:
+                state["now"] += 1
+                state["max"] = max(state["max"], state["now"])
+            time.sleep(0.05)
+            with lock:
+                state["now"] -= 1
+            env.pushes.append((name, key))
+            return True
+
+        env.patch("push_brief", slow_push)
+        d.tick()
+        self.assertEqual(len(env.running("nuc2")), 14)
+        self.assertLessEqual(state["max"], disp.MAX_PUSH_PER_DEVICE,
+                             "per-worker push concurrency must stay under OpenSSH MaxStartups 10 (saw %d)" % state["max"])
+        self.assertGreaterEqual(state["max"], 2, "pushes still run concurrently up to the per-worker cap")
+
+    def test_61_commit_error_is_isolated_and_piece_never_redispatched(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}}, dispatch_wait_max_s=0.1)
+        jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(4)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50})
+        real_commit = d._commit_launch
+
+        def bad_commit(j, name, prep, notify=True):
+            if j["id"] == "j1":
+                raise RuntimeError("disk full in jstatus")
+            return real_commit(j, name, prep, notify=notify)
+
+        d._commit_launch = bad_commit
+        d.tick()
+        self.assertEqual(d.jobs["j1"]["state"], "running",
+                         "a commit error after a delivered brief must leave the piece running, not queued")
+        for jid in ("j0", "j2", "j3"):
+            self.assertEqual(d.jobs[jid]["state"], "running", "the other commits still happen")
+        pushed_before = len(env.pushes)
+        d.tick()
+        self.assertEqual(len(env.pushes), pushed_before, "the piece whose commit raised is never pushed twice")
+
+    def test_62_batch_failed_reset_even_when_nothing_is_prepared(self):
+        cfg = make_cfg(DEV2, dispatch_wait_max_s=0.1)
+        env, d, rep = self.make(cfg, [], {"nuc2": 50, "nuc3": 50})
+        d._batch_failed = ["stale-id"]
+        d.launch_batch(cfg, [({"id": "ghost", "state": "queued"}, "scar")])  # forbidden device: nothing prepared
+        self.assertEqual(d._batch_failed, [], "early return must not leave the previous batch's failed ids")
+
     def test_59_no_per_piece_wait_constant_or_sleep_in_dispatch_ready(self):
         src = inspect.getsource(disp.D.dispatch_ready)
         self.assertNotIn("time.sleep(5", src)
