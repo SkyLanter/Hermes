@@ -117,7 +117,7 @@ class ParseTests(unittest.TestCase):
     def test_short_sha_is_not_a_sha_line(self):
         p = reviewers.parse_verdict("REVIEWED-SHA: 25c22122\nVERDICT: PASS\nFINDINGS: none\n", SHA)
         self.assertEqual(p["verdict"], "INVALID")
-        self.assertEqual(p["reason"], "missing-sha")
+        self.assertEqual(p["reason"], "malformed-sha")
 
     def test_conflicting_verdicts_invalid(self):
         p = reviewers.parse_verdict(f"VERDICT: PASS\nVERDICT: FAIL\nREVIEWED-SHA: {SHA}\n"
@@ -185,6 +185,30 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(p["verdict"], "INVALID")
         self.assertEqual(p["reason"], "missing-findings")
 
+    def test_malformed_sha_line_invalid(self):
+        p = reviewers.parse_verdict(f"REVIEWED-SHA: {SHA}\nSHA: short\nVERDICT: PASS\n"
+                                    "FINDINGS: none\n", SHA)
+        self.assertEqual(p["verdict"], "INVALID")
+        self.assertEqual(p["reason"], "malformed-sha")
+
+    def test_out_of_order_findings_then_verdict_invalid(self):
+        # findings "none", then PASS, then a real problem: must never pass
+        p = reviewers.parse_verdict(f"REVIEWED-SHA: {SHA}\nFINDINGS: none\nVERDICT: PASS\n"
+                                    "1. real bug\n", SHA)
+        self.assertEqual(p["verdict"], "INVALID")
+        self.assertEqual(p["reason"], "out-of-order")
+
+    def test_out_of_order_verdict_before_sha_invalid(self):
+        p = reviewers.parse_verdict(f"VERDICT: PASS\nREVIEWED-SHA: {SHA}\nFINDINGS: none\n", SHA)
+        self.assertEqual(p["verdict"], "INVALID")
+        self.assertEqual(p["reason"], "out-of-order")
+
+    def test_marker_after_findings_invalid(self):
+        p = reviewers.parse_verdict(f"REVIEWED-SHA: {SHA}\nVERDICT: FAIL\n"
+                                    "FINDINGS: 1. bug\nVERDICT: PASS\n", SHA)
+        self.assertEqual(p["verdict"], "INVALID")
+        self.assertFalse(p["valid"])
+
 
 class DiffTests(unittest.TestCase):
     def test_build_diff_exact_range(self):
@@ -212,6 +236,15 @@ class DiffTests(unittest.TestCase):
         with self.assertRaises(reviewers.ReviewError):
             reviewers.build_diff("C:/repo", SHA, runner=FakeRunner(stdout=big))
 
+    def test_guard_diff_rejects_empty_and_oversized(self):
+        with self.assertRaises(reviewers.ReviewError):
+            reviewers._guard_diff("")
+        with self.assertRaises(reviewers.ReviewError):
+            reviewers._guard_diff("   \n")
+        with self.assertRaises(reviewers.ReviewError):
+            reviewers._guard_diff("x" * (reviewers.DIFF_CAP + 1))
+        self.assertEqual(reviewers._guard_diff(DIFF), DIFF)
+
 
 DS_KW = dict(cli="/usr/bin/hermes", which=lambda n: "/usr/bin/hermes", exists=lambda p: True)
 
@@ -227,10 +260,15 @@ class DeepSeekTests(unittest.TestCase):
         runner = FakeRunner(stdout=(pass_text() + "\nsession_id: local-x\n").encode(), on_call=on_call)
         res = reviewers.run_deepseek_review("C:/repo", SHA, DIFF, runner=runner, **DS_KW)
         argv = runner.calls[0]["argv"]
-        self.assertEqual(argv[:9], ["/usr/bin/hermes", "chat", "-Q", "--provider",
-                                    "custom:openkodo", "-m", "deepseek-v4.1-flash-1214", "-t", ""])
-        self.assertEqual(argv[9], "--query-file")
+        self.assertEqual(argv[:11], ["/usr/bin/hermes", "chat", "-Q", "--provider",
+                                     "custom:openkodo", "-m", "deepseek-v4.1-flash-1214",
+                                     "-t", "todo", "--ignore-rules", "--query-file"])
         self.assertIn(SHA, seen["prompt"])
+        # trusted header with the exact sha sits above the dashed line, diff below it
+        head, _, body = seen["prompt"].partition("-" * 64)
+        self.assertIn(f"HEAD SHA: {SHA}", head)
+        self.assertIn(f"DIFF RANGE: git diff origin/main...{SHA}", head)
+        self.assertIn("+print('hi')", body)
         self.assertIn(f"git diff origin/main...{SHA}", seen["prompt"])
         self.assertIn("+print('hi')", seen["prompt"])
         self.assertEqual(res["verdict"], "PASS")
@@ -293,6 +331,21 @@ class DeepSeekTests(unittest.TestCase):
         self.assertEqual(res["verdict"], "ERROR")
         self.assertIn("git diff origin/main...", res["error"])
 
+    def test_supplied_empty_diff_is_error(self):
+        runner = FakeRunner(stdout=pass_text().encode())
+        res = reviewers.run_deepseek_review("C:/repo", SHA, "", runner=runner, **DS_KW)
+        self.assertEqual(res["verdict"], "ERROR")
+        self.assertIn("empty", res["error"])
+        self.assertEqual(runner.calls, [])
+
+    def test_supplied_oversized_diff_is_error(self):
+        runner = FakeRunner(stdout=pass_text().encode())
+        res = reviewers.run_deepseek_review("C:/repo", SHA, "x" * (reviewers.DIFF_CAP + 1),
+                                            runner=runner, **DS_KW)
+        self.assertEqual(res["verdict"], "ERROR")
+        self.assertIn("too large", res["error"])
+        self.assertEqual(runner.calls, [])
+
 
 class OpusTests(unittest.TestCase):
     def test_invocation_shape_plan_mode_and_parse(self):
@@ -308,7 +361,7 @@ class OpusTests(unittest.TestCase):
         argv = seen["argv"]
         self.assertEqual(argv[0], "C:/bin/claude.exe")
         self.assertIn("-p", argv)
-        self.assertEqual(argv[argv.index("--model") + 1], "opus")
+        self.assertEqual(argv[argv.index("--model") + 1], "claude-opus-5-6")
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "plan")
         self.assertEqual(argv[argv.index("--tools") + 1], "")
         self.assertIn("--strict-mcp-config", argv)
@@ -341,6 +394,38 @@ class OpusTests(unittest.TestCase):
                                         which=lambda n: None, exists=lambda p: False)
         self.assertEqual(res["verdict"], "ERROR")
         self.assertIn("Claude CLI not found", res["error"])
+
+    def test_supplied_empty_diff_is_error(self):
+        runner = FakeRunner(stdout=pass_text().encode())
+        res = reviewers.run_opus_review("C:/repo", SHA, "", runner=runner,
+                                        cli="claude", exists=lambda p: True)
+        self.assertEqual(res["verdict"], "ERROR")
+        self.assertIn("empty", res["error"])
+        self.assertEqual(runner.calls, [])
+
+    def test_supplied_oversized_diff_is_error(self):
+        runner = FakeRunner(stdout=pass_text().encode())
+        res = reviewers.run_opus_review("C:/repo", SHA, "x" * (reviewers.DIFF_CAP + 1),
+                                        runner=runner, cli="claude", exists=lambda p: True)
+        self.assertEqual(res["verdict"], "ERROR")
+        self.assertIn("too large", res["error"])
+        self.assertEqual(runner.calls, [])
+
+    def test_model_override_names_reviewer_from_model(self):
+        runner = FakeRunner(stdout=pass_text().encode())
+        res = reviewers.run_opus_review("C:/repo", SHA, DIFF, model="claude-opus-4-5",
+                                        runner=runner, cli="claude", exists=lambda p: True)
+        self.assertEqual(res["verdict"], "PASS")
+        self.assertEqual(res["model"], "claude-opus-4-5")
+        self.assertEqual(res["reviewer"], "opus-4.5")
+        argv = runner.calls[0]["argv"]
+        self.assertEqual(argv[argv.index("--model") + 1], "claude-opus-4-5")
+
+    def test_non_opus_model_rejected(self):
+        res = reviewers.run_opus_review("C:/repo", SHA, DIFF, model="sonnet",
+                                        cli="claude", exists=lambda p: True)
+        self.assertEqual(res["verdict"], "ERROR")
+        self.assertIn("not an Opus model", res["error"])
 
     def test_nonzero_exit_is_error(self):
         runner = FakeRunner(stdout=b"", stderr=b"invalid model name", returncode=1)
