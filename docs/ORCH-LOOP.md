@@ -31,7 +31,7 @@ ticks the orchestrator itself.
   removing the marker takes effect on the next tick, no restart), `--manager-timeout` is
   always passed, and `--manager-cmd` and `--vault` are passed when the loop was given
   them. A crash or hang in a tick (timeout 900 s) never takes the loop down, and the
-  existing orchestrator OS lock keeps only one tick active at a time.
+  orchestrator lease lock keeps only one tick active at a time (see Lock recovery below).
 - Heartbeat: `orchestrator/orch-loop-heartbeat.json` (`pid`, `updated`, `state`, `ticks`,
   `last_tick_rc`, `last_trigger`) is rewritten every 0.8 s and also while a tick runs, so
   the watchdog can tell a busy loop from a dead one.
@@ -54,6 +54,29 @@ Boss's OK).
 
 If the watchdog task itself is disabled or the machine policy blocks it, re-enable the
 old minute tick: `Enable-ScheduledTask -TaskName HermesOrchTick`.
+
+## Lock recovery
+
+`orchestrator/orchestrator.lock` is a JSON lease (`pid`, `host`, `token`, `started`,
+`heartbeat`) instead of a bare OS byte lock. A tick takes it with an atomic create, refreshes
+the heartbeat every `LOCK_HEARTBEAT_S` (5 s) while it runs, and deletes the file on release
+only if the token is still its own. A tick that finds the lease held by a live, fresh owner
+still logs `another orchestrator run holds the lock` and exits 0, so there is only ONE
+orchestrator tick at a time.
+
+A stale lease never blocks dispatch: when the recorded owner pid is gone (a dead or killed
+tick, or an old lock file kept open by an inherited handle) or its heartbeat is older than
+`LOCK_STALE_S` (90 s, a hung holder that stopped refreshing), the waiting tick replaces the
+lease with its own, logs `recovered stale orchestrator lock (<reason>) and took over`, and
+continues its normal work (process_inbox, advance, write_summary, send_reports). Two waiters
+that recover at the same moment are settled by reading the record back: only the tick whose
+token survived runs. A legacy empty lock file is respected while its mtime is fresh and
+recovered once it is older than `LOCK_STALE_S`. Both thresholds can be overridden with
+`ORCH_LOCK_STALE_S` and `ORCH_LOCK_HEARTBEAT_S` (tests use short values).
+
+Why not the old OS byte lock: on Windows a byte lock stays held while any process still has
+the file open (for example a child that inherited the handle), so a dead owner could block
+every later tick forever, which is why a fresh root worked while the old one stalled.
 
 ## Install (orchestrator host, NUC 1, elevated PowerShell, Boss-approved manual step)
 
@@ -129,3 +152,6 @@ watchdog respawns a dead loop.
 | watchdog task period | 1 minute | `install-orch-loop.ps1` |
 | measured handoff wake latency | 0.61 s last run (varies) | `tests/test_orch_loop.py` proof line |
 | handoff latency gate | < 15 s | `test_new_handoff_planned_within_15s` |
+| lock heartbeat interval | 5 s | `orchestrator.py` `LOCK_HEARTBEAT_S` |
+| lock stale limit | 90 s | `orchestrator.py` `LOCK_STALE_S` |
+| lock recovery tests | 10 tests | `tests/test_orchestrator_lock_recovery.py` |

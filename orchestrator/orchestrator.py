@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 r"""The ONE orchestrator (manager, not a worker). v4 TEST COPY (host-agnostic placement + mismatch detection).
 
-One run: take the OS lock, read the inbox, ask a DeepSeek V4.1 Flash 1214 manager how many subagents
+One run: take the lease lock (stale-holder recovery), read the inbox, ask a DeepSeek V4.1 Flash 1214 manager how many subagents
 each instruction needs, save the plan, write the briefs, collect states + verify result.md content, then exit.
 Placement on NUC 2 / NUC 3 belongs to the device router; the orchestrator never picks a device.
 
 Live mode needs BOTH --live-queue and <root>/ALLOW-LIVE-QUEUE. Without it everything stays under <root>.
 """
-import argparse, datetime, fnmatch, hashlib, importlib.util, json, os, re, subprocess, sys, time
+import argparse, datetime, fnmatch, hashlib, importlib.util, json, os, re, socket, subprocess, sys, threading, time, uuid
 from pathlib import Path
 
 LIVE_QUEUE = Path(r"C:\AI\shared\jobs\queue")
@@ -637,21 +637,220 @@ def add_event(root: Path, wid: str, state: str, note: str = ""):
         f.write(json.dumps({"at": now_s(), "work_id": wid, "state": state, "note": note[:300]}) + "\n")
 
 
-def acquire_lock(path: Path):
-    """OS byte lock: released by Windows when the process dies, so there is no stale-lock guessing."""
-    fh = open(path, "a+")
+# ---- orchestrator lease lock with stale-holder recovery ----
+# An OS byte lock on Windows stays held while any process still has the lock file open
+# (for example a child that inherited the handle), so a dead or hung owner can block every
+# later tick forever. The lock is therefore a small JSON lease: the holder refreshes a
+# heartbeat while it runs, and a waiter takes the lease over when the recorded owner pid is
+# gone or its heartbeat is older than LOCK_STALE_S. A live, fresh holder is still respected,
+# so there is still only ONE orchestrator tick at a time.
+LOCK_STALE_S = float(os.environ.get("ORCH_LOCK_STALE_S", "90"))  # heartbeat silence that marks a lease stale
+LOCK_HEARTBEAT_S = float(os.environ.get("ORCH_LOCK_HEARTBEAT_S", "5"))
+
+
+def _lock_pid_alive(pid) -> bool:
+    """True when pid is a running process. Unknown or unreadable ownership counts as alive."""
     try:
-        fh.seek(0)
-        if os.name == "nt":
-            import msvcrt
-            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                # 87 = ERROR_INVALID_PARAMETER: the PID is gone. Access denied means an unknown live holder.
+                return ctypes.get_last_error() != 87
+            try:
+                code = wintypes.DWORD()
+                ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+                return bool(ok) and code.value == 259  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
     except OSError:
-        fh.close()
+        return True
+
+
+def _lease_read(path: Path):
+    """The lease record, or None when missing, empty, legacy or unreadable."""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
         return None
-    return fh
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _lease_write(path: Path, info: dict):
+    """Replace the lease record atomically when possible, in place when a stale holder holds the file open."""
+    text = json.dumps(info)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            with open(path, "r+", encoding="utf-8") as fh:
+                fh.seek(0)
+                fh.write(text)
+                fh.truncate()
+                fh.flush()
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _lease_create(path: Path, info: dict) -> bool:
+    """Atomically create the lease file. False when it already exists."""
+    try:
+        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False
+    except OSError as e:
+        if getattr(e, "errno", None) == 17:  # EEXIST (Windows errno for a file that exists)
+            return False
+        raise
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(info))
+    return True
+
+
+def _lease_stale(path: Path, info, now: float):
+    """(stale, reason): a lease is stale when its owner pid is gone or its heartbeat is too old."""
+    if info is None:
+        # Legacy or half-written lock file: only its age can be judged.
+        try:
+            age = now - path.stat().st_mtime
+        except OSError:
+            return True, "lock file vanished"
+        if age > LOCK_STALE_S:
+            return True, f"lock file has no owner record and is {age:.0f}s old"
+        return False, ""
+    pid = info.get("pid")
+    host = str(info.get("host") or "")
+    if not host or host.lower() == socket.gethostname().lower():
+        if not _lock_pid_alive(pid):
+            return True, f"owner pid {pid} is not running"
+    try:
+        beat = float(info.get("heartbeat") or info.get("started") or 0)
+    except (TypeError, ValueError):
+        beat = 0.0
+    age = now - beat
+    if age > LOCK_STALE_S:
+        return True, f"owner pid {pid} heartbeat is {age:.0f}s old"
+    return False, ""
+
+
+class _LeaseLock:
+    """Held lease: refreshes its heartbeat in the background and releases only its own record."""
+
+    def __init__(self, path: Path, token: str):
+        self.path = Path(path)
+        self.token = token
+        self.lost = False
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._beat, name="orchestrator-lock-heartbeat", daemon=True)
+        self._thread.start()
+
+    def _beat(self):
+        while not self._stop.wait(LOCK_HEARTBEAT_S):
+            try:
+                cur = _lease_read(self.path)
+                if not cur or cur.get("token") != self.token:
+                    self.lost = True  # another tick recovered the lease; stop writing over it
+                    return
+                info = dict(cur)
+                info["heartbeat"] = time.time()
+                _lease_write(self.path, info)
+                back = _lease_read(self.path)
+                if not back or back.get("token") != self.token:
+                    self.lost = True
+                    return
+            except OSError:
+                pass
+
+    def close(self):
+        self._stop.set()
+        if self._thread.is_alive() and self._thread is not threading.current_thread():
+            self._thread.join(timeout=1.0)
+        try:
+            cur = _lease_read(self.path)
+            if cur and cur.get("token") == self.token:
+                self.path.unlink()
+        except OSError:
+            pass
+
+
+def acquire_lock(path: Path, log=None):
+    """Take the orchestrator lease. Returns a handle, or None while a live fresh holder has it.
+
+    A stale lease (owner pid gone, or heartbeat older than LOCK_STALE_S) is recovered: the
+    waiting tick replaces the record with its own and proceeds. Two waiters recovering at the
+    same moment are settled by reading the record back: only the one whose token survives runs.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if log is None:
+        def log(msg, _p=path):
+            try:
+                with (_p.parent / "orchestrator.log").open("a", encoding="utf-8") as fh:
+                    fh.write(f"{now_s()} {msg}\n")
+            except OSError:
+                pass
+            try:
+                print(msg)
+            except OSError:
+                pass
+    token = f"{os.getpid()}-{uuid.uuid4().hex}"
+    for _ in range(4):
+        now = time.time()
+        info = {"pid": os.getpid(), "host": socket.gethostname(), "token": token,
+                "started": now, "heartbeat": now}
+        if _lease_create(path, info):
+            return _LeaseLock(path, token)
+        if not path.exists():
+            continue  # released between create and read: try again
+        current = _lease_read(path)
+        stale, reason = _lease_stale(path, current, time.time())
+        if not stale:
+            return None
+        try:
+            _lease_write(path, info)
+        except OSError as e:
+            if log is not None:
+                log(f"could not recover stale orchestrator lock ({reason}): {type(e).__name__}: {e}")
+            return None
+        back = _lease_read(path) or {}
+        if back.get("token") == token:
+            if log is not None:
+                log(f"recovered stale orchestrator lock ({reason}) and took over")
+            return _LeaseLock(path, token)
+        return None  # another waiter won the recovery race
+    return None
 
 
 def extract_plan(text: str):
