@@ -20,6 +20,12 @@ opus_review (Opus 5.6 through the Claude Code CLI on the SAME head SHA)
 merge (gated) -> done -> report
 ```
 
+## Report review order
+
+Every report is predone first, then reviewed by DeepSeek 1214, then by Sonnet 5.6, in
+that order on the same head SHA (`orchestrator/report_review_order.py`; see
+`docs/REPORT-REVIEW-ORDER.md`). Out-of-order reviews are rejected.
+
 ## Same-SHA rule
 
 A PASS only counts for the exact commit SHA that was reviewed. Every review result
