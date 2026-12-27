@@ -867,14 +867,16 @@ class D:
             return True  # orphan: no router job owns this pending name, nothing it could hold
         if owner.get("state") in PENDING_DEAD_STATES:
             return True
-        # Key reuse: only the latest attempt with this key decides; a running retry must stay protected.
+        # Key reuse: only the latest attempt with this key decides. A running retry keeps its
+        # protection only for the job's current key; an old attempt's key is stale while it retries.
         last = None
         for a in (owner.get("attempts") or []):
             if a.get("key") == key:
                 last = a
-        if last is not None and last.get("state") in PENDING_DEAD_STATES and owner.get("state") != "running":
+        current_key = owner.get("state") == "running" and key == owner.get("key")
+        if last is not None and last.get("state") in PENDING_DEAD_STATES and not current_key:
             return True
-        if not (owner.get("state") == "running" and last is not None and last.get("state") not in PENDING_DEAD_STATES):
+        if not (current_key and last is not None and last.get("state") not in PENDING_DEAD_STATES):
             # A running retry with a reused key keeps its protection even if the worker report still
             # carries an older terminal entry for that key.
             rep = rep if rep is not None else (self.reports.get(name) or {})
@@ -1222,7 +1224,6 @@ class D:
                 self.reports.pop(name, None)
             else:
                 self.down_since.pop(name, None)
-                rep["pending"] = self.live_pending(name, rep)
                 self.reports[name] = rep
 
     def has_live_worker(self, c):
@@ -1269,7 +1270,6 @@ class D:
                     placed = True
                     rep = report(name, c["devices"].get(name, {}))  # fresh reading right after the launch
                     if rep:
-                        rep["pending"] = self.live_pending(name, rep)
                         self.reports[name] = rep
                     else:
                         self.reports.pop(name, None)

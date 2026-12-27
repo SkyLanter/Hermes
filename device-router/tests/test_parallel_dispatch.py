@@ -558,17 +558,32 @@ class TestDispatcherParallel(unittest.TestCase):
     def test_52g_stale_pending_name_logged_once_across_polls_and_collect(self):
         done = mkjob("j-done")
         done.update({"key": "k-done", "state": "done"})
-        env, d, _ = self.make(make_cfg(DEV2), [done], {"nuc2": 50, "nuc3": 50})
+        run = mkjob("j-run")
+        run.update({"key": "k-run", "state": "running", "device": "nuc2", "attempt": 1,
+                    "started": time.time() - 30})
+        env, d, _ = self.make(make_cfg(DEV2), [done, run], {"nuc2": 50, "nuc3": 50})
         logs = []
         env.patch("log", logs.append)
-        d.reports = {"nuc2": self._rep(["k-done", "k-done2"]), "nuc3": self._rep([])}
-        for _ in range(3):
+        for _ in range(3):  # raw worker report each poll, as refresh_reports stores it unpruned
+            d.reports = {"nuc2": self._rep(["k-done", "k-run", "k-done2"]), "nuc3": self._rep([])}
             d.live_pending("nuc2")
-        d.reports["nuc2"]["pending"] = d.live_pending("nuc2")  # pruned list as refresh_reports stores it
-        d.collect(make_cfg(DEV2))
+            d.collect(make_cfg(DEV2))
         drops = [x for x in logs if "PENDING-DROP" in x]
         self.assertEqual(len(drops), 2, "one PENDING-DROP per stale name, not per poll: %r" % drops)
         self.assertTrue(any("k-done " in x for x in drops) and any("k-done2 " in x for x in drops))
+        self.assertEqual(d.reports["nuc2"]["pending"], ["k-done", "k-run", "k-done2"],
+                         "stored report keeps the raw pending list so collect never clears the marker")
+
+    def test_52h_old_attempt_key_pending_is_stale_while_job_retries_on_new_key(self):
+        j = mkjob("j1")
+        j.update({"state": "running", "device": "nuc2", "key": "j1__a2", "attempt": 2, "counted_attempts": 2,
+                  "started": time.time() - 30, "attempts": [
+                      {"key": "j1__a1", "state": "failed", "exit": 1},
+                      {"key": "j1__a2", "state": "running"}]})
+        env, d, _ = self.make(make_cfg(DEV2), [j], {"nuc2": 50, "nuc3": 50})
+        d.reports = {"nuc2": self._rep(["j1__a1", "j1__a2"]), "nuc3": self._rep([])}
+        self.assertEqual(d.live_pending("nuc2"), ["j1__a2"],
+                         "the failed attempt's key is stale; only the current key is held")
 
     def test_52e_pruned_pending_list_is_stable_across_polls(self):
         done = mkjob("j-done")
