@@ -248,6 +248,12 @@ def run(plan_file, settings_file, out_file, runner=subprocess.run, check_cli=Non
                 approved = False  # any no sends the diff back for a fix round and re-review
             body = {"status": "ok" if approved or len(votes) == len(reviewers) else "error", "approved": approved,
                     "verdicts": verdicts}
+            if body["status"] == "error":
+                errs = [f"{name}: {str(v.get('text', '')).strip()[:240]}"
+                        for name, v in verdicts.items() if v.get("verdict") == "error"]
+                if errs:
+                    # Gate reads top-level "why" to raise a blocker signal; never leave it empty.
+                    body["why"] = "; ".join(errs)[:600]
             if body["status"] == "ok":
                 body["text"] = "\n\n".join(texts) + "\n" + ("REVIEW: PASS" if approved else "REVIEW: FIX")
     except Exception as e:

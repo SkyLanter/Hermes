@@ -1042,6 +1042,9 @@ class OpusClaudeCliOnly(Base):
 
         body = review_runner.run(pf, sf, out, runner=runner, check_cli=False)
         self.assertEqual(body["status"], "error")
+        self.assertIn("why", body, "runner error must carry top-level why for the gate blocker signal")
+        self.assertIn("process crashed before answering", body["why"])
+        self.assertIn("Claude CLI failed", body["why"])
         v = body["verdicts"]["opus-5.6"]
         self.assertEqual(v["verdict"], "error")
         self.assertIn("Claude CLI failed", v["text"])
@@ -1049,6 +1052,18 @@ class OpusClaudeCliOnly(Base):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][0], CLAUDE)
         self.assertFalse(any("openkodo" in a.lower() for a in calls[0]))
+
+    def test_prefixed_and_alias_claude_ids_stay_locked_to_claude_cli(self):
+        import reviewer_slot
+        for model in ("anthropic/claude-opus-5.6", "opus-latest", "openkodo/opus-5.6"):
+            with self.assertRaises(ValueError, msg=model):
+                reviewer_slot.reviewers_of({"reviewers": [
+                    {"name": "opus-5.6", "provider": "custom:openkodo", "model": model, "cli": "hermes"}]})
+            self.assertFalse(reviewer_slot.model_fits(model, "custom:openkodo"), model)
+        rs = reviewer_slot.reviewers_of({"reviewers": [
+            {"name": "opus-5.6", "provider": "claude-cli", "model": "anthropic/claude-opus-5.6",
+             "cli": reviewer_slot.CLAUDE_EXE}]})
+        self.assertEqual(rs[0]["provider"], "claude-cli")
 
     def test_claude_cli_usage_limit_queues_and_never_falls_back(self):
         import review_runner
