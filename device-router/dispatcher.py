@@ -133,6 +133,9 @@ SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
 
 
 def report(name, dev):
+    dev = dev if isinstance(dev, dict) else {}
+    if not dev.get("local") and not dev.get("ssh"):
+        return None  # malformed device entry without an ssh target
     if dev.get("local"):
         rc, out, err = run([sys.executable, WORKER, "--report"], 30)
     else:
@@ -160,6 +163,9 @@ def push_brief(name, dev, key, src):
 
 
 def pull_results(name, dev, key, dest):
+    dev = dev if isinstance(dev, dict) else {}
+    if not dev.get("local") and not dev.get("ssh"):
+        return
     dest.mkdir(parents=True, exist_ok=True)
     files = ["output.txt", "result.md", "usage.json", "err.log"]
     if dev.get("local"):
@@ -1348,6 +1354,10 @@ class D:
 
     # ---- main loop ----------------------------------------------------------------------------------------
     def refresh_reports(self, c):
+        for name in list(self.reports):
+            if name not in c["devices"]:
+                self.reports.pop(name, None)
+                self.down_since.setdefault(name, time.time())
         for name, dev in c["devices"].items():
             if not isinstance(dev, dict):
                 self.reports.pop(name, None)

@@ -771,7 +771,39 @@ class TestHeadGuardNUC1NeverTakesAJob(unittest.TestCase):
         self.assertFalse(ok)
         ok, why = d.can_take(cfg, "str")
         self.assertFalse(ok)
+        cfg["devices"]["nossh"] = {}
+        self.assertIsNone(env.orig["report"]("nossh", {"ram_gate_pct": 92}),
+                          "report() with no ssh target must return None, not raise KeyError")
+        disp.pull_results("nossh", {"ram_gate_pct": 92}, "k1", env.tmp / "nodest")
+        self.assertFalse((env.tmp / "nodest").exists(), "pull_results() with no ssh target does nothing")
         d.tick()  # a malformed device entry must not crash the tick
+
+    def test_61_removed_device_with_stale_running_report_requeues(self):
+        devices = {"nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None},
+                   "nuc3": {"ssh": "nuc3", "ram_gate_pct": 92, "max_jobs": None}}
+        j = mkjob("j1")
+        j.update({"state": "running", "device": "nuc3", "key": "k1", "attempt": 1,
+                  "counted_attempts": 1, "started": time.time() - 5,
+                  "attempts": [{"key": "k1", "state": "running"}]})
+        env, d, cfg, rep = self.make(devices, [j], {"nuc2": 50, "nuc3": 50})
+        d.down_since = {}
+        d.reports["nuc3"]["jobs"] = {"k1": {"state": "running"}}
+        del cfg["devices"]["nuc3"]
+        d.refresh_reports(cfg)
+        self.assertNotIn("nuc3", d.reports, "removed device loses its stale report")
+        self.assertIn("nuc3", d.down_since)
+        d.down_since["nuc3"] = time.time() - 600
+        d.collect(cfg)
+        self.assertEqual(j["state"], "queued", "running job on a removed device requeues after offline_requeue_s")
+        # stale report says failed while router thinks it is running: collect must not raise
+        j.update({"state": "running", "device": "nuc3", "key": "k2", "attempt": 1,
+                  "counted_attempts": 1, "started": time.time() - 5,
+                  "attempts": [{"key": "k2", "state": "running"}]})
+        d.reports["nuc3"] = {"at": time.time() + 5, "ram": 50, "worker_alive": True,
+                             "jobs": {"k2": {"state": "failed", "exit": 1}}}
+        d.refresh_reports(cfg)
+        self.assertNotIn("nuc3", d.reports)
+        d.collect(cfg)  # no KeyError from pull_results on a removed/empty device entry
 
 
 if __name__ == "__main__":
