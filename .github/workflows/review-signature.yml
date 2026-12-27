@@ -1,13 +1,16 @@
 name: PR review-signature gate
 
-# Advisory on ordinary pull_request activity: an unreviewed or draft PR never
-# fails here and never sends a failure email. The check is enforced (fails)
-# only when asked: a manual workflow_dispatch run, or when the PR carries the
-# 'ready-to-merge' label (the merge gate).
+# The signature matters only at the merge gate. A run starts only when there
+# is something to enforce: a manual workflow_dispatch with a PR number, or an
+# event on a PR against main that carries the 'ready-to-merge' label.
+# Ordinary PR activity (opening a PR, pushing to or editing an unlabeled PR,
+# reviews, other label changes) never starts a job, so the gate cannot mail a
+# failure notice on noise triggers. The job-level 'if' skips label/review
+# events for PRs that are not ready to merge before any job runs.
 
 on:
   pull_request:
-    types: [opened, edited, synchronize, reopened, ready_for_review, labeled, unlabeled]
+    types: [labeled, edited, synchronize, reopened, ready_for_review]
     branches: [main]
   pull_request_review:
     types: [submitted, edited, dismissed]
@@ -29,6 +32,10 @@ concurrency:
 jobs:
   review-signature:
     name: review signature present
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.base.ref == 'main' &&
+      contains(github.event.pull_request.labels.*.name, 'ready-to-merge'))
     runs-on: ubuntu-latest
     steps:
       - name: Check out base branch gate script
@@ -43,7 +50,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.inputs.pr_number }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
           GATE_EVENT_NAME: ${{ github.event_name }}
-          GATE_MODE: ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ready-to-merge'))) && 'enforce' || 'advisory' }}
+          GATE_MODE: ${{ (github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'ready-to-merge')) && 'enforce' || 'advisory' }}
         run: |
           set +e
           node .github/scripts/review_signature_gate.js

@@ -48,12 +48,12 @@ Field rules:
 
 ## 5. Gate
 
-- On PR activity against `main` (opened, edited, new commits, reopened, ready for review, label changes), on review submissions, on the `ready-to-merge` label, and by manual `workflow_dispatch`, the workflow `.github/workflows/review-signature.yml` runs the check in `.github/scripts/review_signature_gate.js`.
-- Ordinary PR events are advisory: an unreviewed or draft PR with no signature yet exits 0 with a note, so it never fails and never sends a failure email.
+- The workflow `.github/workflows/review-signature.yml` runs the check in `.github/scripts/review_signature_gate.js` only when the gate matters: by manual `workflow_dispatch` with a PR number, or on PR and review events for a PR against `main` that carries the `ready-to-merge` label (label added, body edited, new commit, reopened, ready for review, review submitted or dismissed).
+- Ordinary PR activity starts no job: opening a PR or removing a label does not trigger the workflow at all, and label, edit, push and review events on PRs without `ready-to-merge` are skipped by the job-level `if` before any step runs. Noise events cannot produce a failed run or a failure email.
 - Draft PRs are skipped until they are marked ready for review.
-- The gate is enforced only when asked: when the PR carries the `ready-to-merge` label, or when the workflow is run manually with `workflow_dispatch` and a PR number. It fails the run if a required signature field is missing, left as a placeholder, or the verdict is not `PASS`, and passes when a valid `PASS` signature names the head commit.
+- Every started run is enforced: it fails the run if a required signature field is missing, left as a placeholder, or the verdict is not `PASS`, and passes when a valid `PASS` signature names the head commit.
 - The orchestrator merge gate (`orchestrator/workflow_auto.py`) also requires a valid signature for the head commit before it will merge.
-- Re-run it by editing the PR body, leaving a review comment with the signature, adding the `ready-to-merge` label, or running the workflow manually.
+- Re-run it by adding the `ready-to-merge` label, editing the PR body or pushing while the label is on, leaving a review with the signature, or running the workflow manually.
 
 ## 6. Branches on GitHub plan limits
 
