@@ -1014,27 +1014,19 @@ class D:
             log(f"REQUEUE {j['id']} ({why}) retry {j['retries']} counted_attempts={counted}/{cap}")
         self.jstatus(j)
 
-    def pending_holds(self, name, key, rep):
-        """True when a pending name in a worker report belongs to a still-running attempt for this
-        key, so the job is not requeued into a duplicate dispatch. The router's own latest attempt
-        for the key decides; a terminal latest attempt is dead evidence and not a hold. Pending
-        names never project RAM and never affect can_take/pick; routing stays on the live RAM
-        reading under the 92% gate."""
-        key = str(key or "").strip()
-        if not key:
-            return False
-        owner = None
-        for j in self.jobs.values():
-            keys = [j.get("key")] + [a.get("key") for a in (j.get("attempts") or [])]
-            if key in [k for k in keys if k]:
-                owner = j
-                break
-        if owner is None or owner.get("state") != "running" or owner.get("key") != key:
+    def pending_holds(self, j):
+        """True when job j still has a live attempt for its current key, so a pending name in a
+        worker report is a real hold and the job is not requeued into a duplicate dispatch. The
+        router's own latest attempt for j["key"] decides; a terminal latest attempt is dead
+        evidence and not a hold. Pending names never project RAM and never affect can_take/pick;
+        routing stays on the live RAM reading under the 92% gate."""
+        key = str(j.get("key") or "").strip()
+        if not key or j.get("state") != "running":
             return False
         dead = {"done", "failed", "cancelled", "superseded", "ready-for-qa", "review-failed",
                 "dropped", "parked", "needs-fix", "blocked"}
         last = None
-        for a in (owner.get("attempts") or []):
+        for a in (j.get("attempts") or []):
             if a.get("key") == key:
                 last = a
         if last is not None:
@@ -1060,7 +1052,7 @@ class D:
                     continue
                 pending = rep.get("pending")
                 if (isinstance(pending, list) and j["key"] in pending
-                        and self.pending_holds(name, j["key"], rep)):
+                        and self.pending_holds(j)):
                     continue
                 if time.time() - j["started"] > 120:
                     self.requeue(c, j, "job vanished on worker")

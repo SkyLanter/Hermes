@@ -52,7 +52,7 @@ threshold. Removed from `device-router/dispatcher.py`:
   `is_avoided`, `prune_avoided`, `avoided_map`, `note_device_failure`,
   `note_device_ok`, `avoid_mark_s`, `avoid_after_failures`); a past failure or an
   `avoid_device` header never marks or reorders a worker;
-- the age-based pending hold and the `pending_ttl_s` config key; a pending name
+- the pending-name pruning and logging state and the unused `pending_ttl_s` key; a pending name
   never projects RAM and never affects routing (can_take/pick), while a pending
   name for a still-running attempt still blocks requeue so a live piece is not
   dispatched twice;
@@ -64,8 +64,12 @@ threshold. Removed from `device-router/dispatcher.py`:
   report still shows a healthy worker and low RAM stays eligible, and because
   each dead dispatch fails fast to needs-fix with no retry, repeated jobs can be
   used up on that worker until an operator fixes the gateway or the report goes
-  offline. Avoid marks are not used to hide this; the mitigation is the live
-  worker report (`worker_alive`, fresh RAM reading) and operator action.
+  offline. Because `pick()` prefers the worker with the fewest running jobs and
+  each dead dispatch frees its slot after about 30 s, the dead worker tends to be
+  chosen over a busy healthy one and can push much of the queue to needs-fix.
+  Avoid marks are not used to hide this; the mitigation is the live worker
+  report (`worker_alive`, fresh RAM reading) and operator action: disable the
+  device (`"disabled": true`) as soon as dead-dispatch NEEDS-FIX notices repeat.
 
 `orchestrator/orchestrator.py` no longer writes an `avoid_device` header into
 retry briefs. Tests in `device-router/tests/test_parallel_dispatch.py` assert
@@ -78,10 +82,10 @@ in the same tick.
     python -B -m unittest discover -s orchestrator/tests -p "test_*.py" -v
     python device-router/tests/test_parallel_dispatch.py
 
-The orchestrator suite has 20 tests; the dispatcher suite has 24 parallel
-tests plus 11 head-guard and forbidden-device tests for NUC 1 rejection,
-Scar/Acer refusal (can_take, pick and direct launch), default config worker
-targets and worker acceptance (35 total), stdlib only.
+The orchestrator suite has 28 tests; the dispatcher suite has 47 tests
+covering parallel dispatch, pending-name handling, avoid-lock removal, NUC 1
+head-guard rejection, Scar/Acer refusal (can_take, pick and direct launch),
+default config worker targets and worker acceptance, stdlib only.
 
 `DEFAULT_CFG` marks `nuc` as `head` and routes `balance_devices` and
 `difficulty_map` to workers `nuc2` and `nuc3`, so a missing or partial

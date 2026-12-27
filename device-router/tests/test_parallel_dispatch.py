@@ -529,18 +529,18 @@ class TestDispatcherParallel(unittest.TestCase):
         env, d, _ = self.make(cfg, [j], {"nuc2": 50, "nuc3": 50})
         rep = {"at": time.time() + 5, "ram": 50, "worker_alive": True,
                "jobs": {"k1": {"state": "failed", "exit": 1}}, "pending": ["k1"]}
-        self.assertTrue(d.pending_holds("nuc2", "k1", rep),
+        self.assertTrue(d.pending_holds(j),
                         "newer running attempt on the key wins over an old report entry")
         j["attempts"][-1]["state"] = "failed"
-        self.assertFalse(d.pending_holds("nuc2", "k1", rep),
+        self.assertFalse(d.pending_holds(j),
                          "terminal latest attempt is dead evidence, not a hold")
         d.reports = {"nuc2": {"at": time.time() + 5, "ram": 50, "worker_alive": True, "jobs": {},
-                              "pending": "not-a-list"},
+                              "pending": "xk1x"},
                      "nuc3": {"at": time.time() + 5, "ram": 50, "worker_alive": True, "jobs": {}, "pending": []}}
         j["attempts"][-1]["state"] = "running"
         d.collect(cfg)
         self.assertEqual(j["state"], "queued",
-                         "non-list pending value is ignored (no crash, no substring match), guard requeues")
+                         "non-list pending string containing the key is ignored by the list guard, guard requeues")
 
     def test_53_dispatch_wait_rechecks_live_ram_and_launches_as_room_opens(self):
         cfg = make_cfg(DEV2, dispatch_wait_s=0.01, dispatch_wait_max_s=1.0)
