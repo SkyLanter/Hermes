@@ -1,0 +1,329 @@
+<#
+.SYNOPSIS
+Non-elevated startup, readiness check and unhealthy-gateway/intake recovery for a device-router worker host.
+
+.DESCRIPTION
+A worker host (NUC 2 / NUC 3) accepts dispatched work only when both are healthy:
+  * Hermes gateway: gateway_state.json fresh and "running", pid alive, HTTP /api/status 200, pid NOT elevated
+  * device-router worker intake: worker.pid alive (NOT elevated), heartbeat.json fresh, inbox present
+
+Modes:
+  Check  - report readiness only, never change anything (safe on a live host)
+  Repair - only fix what is unhealthy (clear stale lock/pid files, restart non-elevated)
+  Start  - check, then repair if needed (used by the logon startup task)
+
+Safety:
+  * Refuses to run Start/Repair from an elevated token (exit 3, ELEVATED-REFUSED).
+  * Never launches with -Verb RunAs / runas. Every child inherits this normal user token.
+  * Never clears a lock or pid file whose owner pid is still alive.
+
+Exit: 0 ready, 1 unhealthy after the run, 3 refused (elevated).
+#>
+param(
+  [ValidateSet('Check', 'Repair', 'Start')]
+  [string]$Mode = 'Check',
+  [string]$RouterDir = 'C:\AI\device-router',
+  [string]$HermesHome = 'C:\hermes\home',
+  [string]$PythonExe = 'C:\Users\skyla\AppData\Local\Programs\Python\Python314\pythonw.exe',
+  [string]$WorkerScript = '',
+  [string[]]$WorkerScriptArgs = @(),
+  [string]$GatewayLauncher = '',
+  [string[]]$GatewayLauncherArgs = @(),
+  [string]$GatewayUrl = '',
+  [int]$GatewayPort = 9120,
+  [int]$TimeoutSec = 25,
+  [int]$StaleSec = 90,
+  [switch]$SkipHttp,
+  [switch]$Json
+)
+
+$ErrorActionPreference = 'Stop'
+
+if (-not ('Tok' -as [type])) {
+  Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class Tok {
+  [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport("advapi32.dll", SetLastError=true)] static extern bool OpenProcessToken(IntPtr proc, uint access, out IntPtr token);
+  [DllImport("advapi32.dll", SetLastError=true)] static extern bool GetTokenInformation(IntPtr token, int infoClass, out uint info, int len, out int retLen);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  // 1 = elevated, 0 = normal user, -1 = could not read token
+  public static int Elevation(int pid) {
+    IntPtr h = OpenProcess(0x1000, false, pid);
+    if (h == IntPtr.Zero) return -1;
+    try {
+      IntPtr t;
+      if (!OpenProcessToken(h, 0x0008, out t)) return -1;
+      try {
+        uint v; int r;
+        if (!GetTokenInformation(t, 20, out v, 4, out r)) return -1;
+        return (int)v;
+      } finally { CloseHandle(t); }
+    } finally { CloseHandle(h); }
+  }
+}
+"@
+}
+
+function Get-IsElevated {
+  $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $p = New-Object Security.Principal.WindowsPrincipal($id)
+  return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Get-PidAlive([int]$ProcessId) {
+  if ($ProcessId -le 0) { return $false }
+  try { return [bool](Get-Process -Id $ProcessId -ErrorAction Stop) } catch { return $false }
+}
+
+function Get-ProcessElevated([int]$ProcessId) {
+  try {
+    $e = [Tok]::Elevation($ProcessId)
+    if ($e -eq 0) { return $false }
+    if ($e -eq 1) { return $true }
+  } catch {}
+  return $null
+}
+
+function Read-JsonFile([string]$Path) {
+  try {
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    return (Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json)
+  } catch { return $null }
+}
+
+function Get-FileAgeSeconds([string]$Path) {
+  try {
+    $m = (Get-Item -LiteralPath $Path -ErrorAction Stop).LastWriteTimeUtc
+    return [math]::Round(((Get-Date).ToUniversalTime() - $m).TotalSeconds, 1)
+  } catch { return $null }
+}
+
+function Test-GatewayHttp {
+  if ($SkipHttp) { return @{ ok = $true; probed = $false; url = 'skipped' } }
+  $urls = New-Object System.Collections.Generic.List[string]
+  if ($GatewayUrl) {
+    $urls.Add($GatewayUrl)
+  } else {
+    $urls.Add("http://127.0.0.1:$GatewayPort/api/status")
+    $ts = 'C:\Program Files\Tailscale\tailscale.exe'
+    if (Test-Path -LiteralPath $ts) {
+      try {
+        $ip = (& $ts ip -4 2>$null | Select-Object -First 1)
+        if ($ip) {
+          $ip = $ip.Trim()
+          if ($ip -match '^\d+\.') { $urls.Add("http://${ip}:$GatewayPort/api/status") }
+        }
+      } catch {}
+    }
+  }
+  foreach ($u in $urls) {
+    try {
+      $r = Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
+      if ([int]$r.StatusCode -eq 200) { return @{ ok = $true; probed = $true; url = $u } }
+    } catch {}
+  }
+  return @{ ok = $false; probed = $true; url = ($urls -join ',') }
+}
+
+function Get-GatewayStatus {
+  $reasons = New-Object System.Collections.Generic.List[string]
+  $statePath = Join-Path $HermesHome 'gateway_state.json'
+  $pidPath = Join-Path $HermesHome 'gateway.pid'
+  $lockPath = Join-Path $HermesHome 'gateway.lock'
+  $state = Read-JsonFile $statePath
+  $pidFile = Read-JsonFile $pidPath
+  $procId = 0
+  if ($state -and $state.pid) { try { $procId = [int]$state.pid } catch { $procId = 0 } }
+  if (-not $procId -and $pidFile -and $pidFile.pid) { try { $procId = [int]$pidFile.pid } catch { $procId = 0 } }
+  $alive = Get-PidAlive $procId
+  $elevated = $null
+  if ($procId -le 0) { $reasons.Add('gateway_no_pid') }
+  elseif (-not $alive) { $reasons.Add("gateway_pid_dead:$procId") }
+  else {
+    $elevated = Get-ProcessElevated $procId
+    if ($elevated -eq $true) { $reasons.Add("gateway_elevated:$procId") }
+  }
+  $age = $null
+  if (-not $state) { $reasons.Add('gateway_state_missing') }
+  else {
+    $gs = [string]$state.gateway_state
+    if ($gs.ToLower() -ne 'running') { $reasons.Add("gateway_state_not_running:$gs") }
+    if (-not $state.updated_at) { $reasons.Add('gateway_state_no_timestamp') }
+    else {
+      try {
+        $ut = [datetimeoffset]::Parse([string]$state.updated_at).UtcDateTime
+        $age = [math]::Round(((Get-Date).ToUniversalTime() - $ut).TotalSeconds, 1)
+        if ($age -gt $StaleSec) { $reasons.Add("gateway_state_stale:${age}s") }
+      } catch { $reasons.Add('gateway_state_bad_timestamp') }
+    }
+  }
+  $http = Test-GatewayHttp
+  if ($http.probed -and -not $http.ok) { $reasons.Add('gateway_http_unreachable') }
+  $staleLock = $null
+  if (Test-Path -LiteralPath $lockPath) {
+    $lockData = Read-JsonFile $lockPath
+    $lockPid = 0
+    if ($lockData -and $lockData.pid) { try { $lockPid = [int]$lockData.pid } catch { $lockPid = 0 } }
+    if ($lockPid -le 0) {
+      try { $lockPid = [int](Get-Content -LiteralPath $lockPath -Raw -ErrorAction Stop).Trim() } catch { $lockPid = 0 }
+    }
+    if ($lockPid -le 0 -or -not (Get-PidAlive $lockPid)) { $staleLock = $lockPath }
+  }
+  return @{
+    ok = ($reasons.Count -eq 0); reasons = @($reasons); pid = $procId; pid_alive = $alive;
+    elevated = $elevated; state_age_s = $age; http = $http; stale_lock = $staleLock
+  }
+}
+
+function Get-WorkerStatus {
+  $reasons = New-Object System.Collections.Generic.List[string]
+  $pidPath = Join-Path $RouterDir 'worker.pid'
+  $hbPath = Join-Path $RouterDir 'heartbeat.json'
+  $inboxPath = Join-Path $RouterDir 'inbox'
+  $procId = 0
+  if (-not (Test-Path -LiteralPath $pidPath)) { $reasons.Add('worker_no_pid') }
+  else {
+    $rawPid = [string](Get-Content -LiteralPath $pidPath -Raw -ErrorAction SilentlyContinue)
+    try {
+      $trimPid = $rawPid.Trim()
+      if ($trimPid.StartsWith('{')) {
+        $pj = $trimPid | ConvertFrom-Json
+        $procId = [int]$pj.pid
+      } else { $procId = [int]$trimPid }
+    } catch { $procId = 0 }
+    if ($procId -le 0) { $reasons.Add('worker_pid_unreadable') }
+    elseif (-not (Get-PidAlive $procId)) { $reasons.Add("worker_pid_dead:$procId") }
+  }
+  $alive = Get-PidAlive $procId
+  $elevated = $null
+  if ($alive) {
+    $elevated = Get-ProcessElevated $procId
+    if ($elevated -eq $true) { $reasons.Add("worker_elevated:$procId") }
+  }
+  $stalePidfile = [bool]((Test-Path -LiteralPath $pidPath) -and -not $alive)
+  $hbAge = $null
+  if (-not (Test-Path -LiteralPath $hbPath)) { $reasons.Add('worker_heartbeat_missing') }
+  else {
+    $hbAge = Get-FileAgeSeconds $hbPath
+    if ($hbAge -ne $null -and $hbAge -gt $StaleSec) { $reasons.Add("worker_heartbeat_stale:${hbAge}s") }
+  }
+  if (-not (Test-Path -LiteralPath $inboxPath -PathType Container)) { $reasons.Add('worker_inbox_missing') }
+  return @{
+    ok = ($reasons.Count -eq 0); reasons = @($reasons); pid = $procId; pid_alive = $alive;
+    elevated = $elevated; heartbeat_age_s = $hbAge; stale_pidfile = $stalePidfile
+  }
+}
+
+function Get-GatewayLaunch {
+  if ($GatewayLauncher) { return @{ exe = $GatewayLauncher; args = @($GatewayLauncherArgs) } }
+  $vbsCandidates = @(
+    (Join-Path $env:LOCALAPPDATA 'hermes\gateway-service\Hermes_Gateway.vbs'),
+    (Join-Path $HermesHome 'gateway-service\Hermes_Gateway.vbs')
+  )
+  foreach ($v in $vbsCandidates) {
+    if ($v -and (Test-Path -LiteralPath $v)) {
+      return @{ exe = 'wscript.exe'; args = @('//B', '//Nologo', $v) }
+    }
+  }
+  $hermes = 'C:\hermes\payload\bin\hermes.exe'
+  if (Test-Path -LiteralPath $hermes) { return @{ exe = $hermes; args = @('gateway', 'run') } }
+  return $null
+}
+
+function Stop-OwnedProcess([int]$ProcessId) {
+  if ($ProcessId -gt 0 -and (Get-PidAlive $ProcessId)) {
+    try { Stop-Process -Id $ProcessId -Force -ErrorAction Stop } catch {}
+  }
+}
+
+function Start-GatewayNonElevated {
+  $launch = Get-GatewayLaunch
+  if (-not $launch) { return @{ started = $false; error = 'gateway_launcher_missing' } }
+  try {
+    $p = Start-Process -FilePath $launch.exe -ArgumentList $launch.args -WorkingDirectory $HermesHome -WindowStyle Hidden -PassThru
+    return @{ started = $true; pid = $p.Id; exe = $launch.exe; elevated_verb = $false }
+  } catch {
+    return @{ started = $false; error = [string]$_.Exception.Message }
+  }
+}
+
+function Start-WorkerNonElevated {
+  $script = $WorkerScript
+  if (-not $script) { $script = Join-Path $RouterDir 'worker.py' }
+  if (-not (Test-Path -LiteralPath $script)) { return @{ started = $false; error = "worker_script_missing:$script" } }
+  try {
+    $argList = @($script) + @($WorkerScriptArgs)
+    $p = Start-Process -FilePath $PythonExe -ArgumentList $argList -WorkingDirectory $RouterDir -WindowStyle Hidden -PassThru
+    return @{ started = $true; pid = $p.Id; exe = $PythonExe; args = $argList; elevated_verb = $false }
+  } catch {
+    return @{ started = $false; error = [string]$_.Exception.Message }
+  }
+}
+
+$isElevated = Get-IsElevated
+if ($isElevated -and $Mode -ne 'Check') {
+  $refusal = @{
+    ok = $false; host = $env:COMPUTERNAME; mode = $Mode; elevated = $true;
+    error = 'ELEVATED-REFUSED'; reasons = @('refusing to start or repair worker services from an elevated token')
+  }
+  if ($Json) { $refusal | ConvertTo-Json -Depth 6 } else { Write-Output 'ELEVATED-REFUSED' }
+  exit 3
+}
+
+$actions = New-Object System.Collections.Generic.List[string]
+$gw = Get-GatewayStatus
+$wk = Get-WorkerStatus
+
+if ($Mode -ne 'Check') {
+  if ($gw.stale_lock) {
+    Remove-Item -LiteralPath $gw.stale_lock -Force -ErrorAction SilentlyContinue
+    $actions.Add("removed_stale_lock:$($gw.stale_lock)")
+  }
+  if (-not $gw.ok) {
+    if ($gw.pid -gt 0 -and $gw.pid_alive) {
+      Stop-OwnedProcess $gw.pid
+      $actions.Add("stopped_unhealthy_gateway:$($gw.pid)")
+    }
+    $res = Start-GatewayNonElevated
+    if ($res.started) { $actions.Add("started_gateway_non_elevated:pid=$($res.pid)") }
+    else { $actions.Add("start_gateway_failed:$($res.error)") }
+  }
+  if ($wk.stale_pidfile) {
+    Remove-Item -LiteralPath (Join-Path $RouterDir 'worker.pid') -Force -ErrorAction SilentlyContinue
+    $actions.Add('removed_stale_worker_pid')
+  }
+  if (-not $wk.ok) {
+    if ($wk.pid -gt 0 -and $wk.pid_alive) {
+      Stop-OwnedProcess $wk.pid
+      $actions.Add("stopped_unhealthy_worker:$($wk.pid)")
+    }
+    $res = Start-WorkerNonElevated
+    if ($res.started) { $actions.Add("started_worker_non_elevated:pid=$($res.pid)") }
+    else { $actions.Add("start_worker_failed:$($res.error)") }
+  }
+  if ($actions.Count -gt 0 -and $Mode -in @('Repair', 'Start')) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    do {
+      Start-Sleep -Milliseconds 600
+      $gw = Get-GatewayStatus
+      $wk = Get-WorkerStatus
+      if ($gw.ok -and $wk.ok) { break }
+    } while ((Get-Date) -lt $deadline)
+  }
+}
+
+$result = @{
+  ok = [bool]($gw.ok -and $wk.ok);
+  host = $env:COMPUTERNAME; mode = $Mode; elevated = $isElevated; at = (Get-Date).ToString('o');
+  gateway = $gw; worker = $wk; actions = @($actions)
+}
+if ($Json) { $result | ConvertTo-Json -Depth 6 }
+else {
+  $line = if ($result.ok) { 'READY' } else { 'UNHEALTHY' }
+  Write-Output ("$line gateway=" + ($(if ($gw.ok) { 'ok' } else { $gw.reasons -join ',' })) +
+                " worker=" + ($(if ($wk.ok) { 'ok' } else { $wk.reasons -join ',' })))
+  foreach ($a in $actions) { Write-Output ("action: $a") }
+}
+if ($result.ok) { exit 0 } else { exit 1 }
