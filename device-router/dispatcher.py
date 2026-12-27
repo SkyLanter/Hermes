@@ -6,9 +6,12 @@ dropped on any machine reaches the NUC). Optional header lines at the very top o
     review: yes | no             (Hermes self-review gate, pass = self-score >= 9; default yes for hard, no for easy)
     notify: yes | no             (Slack start/result posts in #retard-hermes; default yes)
 Routing (config.json, all values editable live):
-  * Filesystem routing by config.json devices. Scar and Acer are NEVER selected (hard-coded), whatever the config says.
+  * Filesystem routing by config.json devices. Scar and Acer are NEVER selected and never contacted for
+    reports (hard-coded, matched on device key, ssh alias and hostname including FQDN forms), whatever the
+    config says.
   * The head NUC 1 (device "nuc"/"nuc1", or any device marked head) is NEVER selected: it coordinates only.
-  * Worker utilization: every ready queued job is launched to the least-loaded eligible device whose LIVE RAM
+  * Worker utilization: every ready queued job is launched to the least-loaded eligible device (equal-load
+    ties rotate round-robin, least recent launch first, never pinned to the primary name) whose LIVE RAM
     reading is under the single 92% gate and which has fewer than max_jobs running (hard cap 14). There is no
     RAM reserve, no pre-estimate, no projected/pending RAM and no avoid lock: room is judged on the real live
     reading only, and the 92% RAM gate (RAM_GATE_MAX) is the only RAM threshold.
@@ -33,7 +36,7 @@ and the job is never left waiting open in needs-review. Kill switch: config.json
 or the file C:\AI\device-router\STOP (running jobs finish, nothing new starts).
 Model choice is NOT made here: every machine runs the same refusal-router plugin (synced), OpenKodo first.
 """
-import ctypes, json, os, re, shutil, sqlite3, subprocess, sys, threading, time
+import ctypes, json, math, os, re, shutil, sqlite3, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -59,6 +62,22 @@ DISPATCH_WAIT_MAX_S = 5.0  # cap on the wait loop per tick
 POLL_QUEUED_S = 0.05       # tiny yield between ticks while queued work exists (never a poll sleep)
 POLL_IDLE_MIN_S = 0.25     # first backoff step when the queue is truly empty (ramps up to poll_s)
 FORBIDDEN_DEVICES = {"scar", "acer"}  # never selected, even if a config enables them
+
+
+def is_forbidden(name, dev=None):
+    """True for Scar or Acer (the only two forbidden devices), matched on the device key, its
+    ssh alias or its hostname, including FQDN/suffix forms like scar.lan, scar-pc or Acer. Never
+    selected, never contacted by the router, even if a config enables them under another key."""
+    dev = dev or {}
+
+    def hit(n):
+        n = str(n or "").strip().lower()
+        if not n:
+            return False
+        compact = re.sub(r"[\s_]+", "-", n)
+        return bool(re.match(r"^(scar|acer)($|[.\-_])", compact))
+
+    return any(hit(n) for n in (name, dev.get("ssh"), dev.get("hostname")))
 # The head NUC 1 device coordinates only and never takes a dispatched job.
 HEAD_DEVICES = {"nuc", "nuc1", "nuc-1", "nuc_1", "head"}
 for _d in (QUEUE, BASE / "inbox", DROPPED):
@@ -889,7 +908,7 @@ class D:
 
     def can_take(self, c, name):
         dev = c["devices"].get(name)
-        if str(name).lower() in FORBIDDEN_DEVICES or str((dev or {}).get("ssh", "")).lower() in FORBIDDEN_DEVICES:
+        if is_forbidden(name, dev):
             return False, "forbidden device"
         if self.is_head(name, dev):
             return False, "head device (NUC 1 never takes jobs)"
@@ -906,8 +925,14 @@ class D:
         # The single 92% gate from the real live RAM reading only. Per-device config gates and any
         # reserve/projection math are ignored so no worker is idled by a stale safety margin.
         gate = RAM_GATE_MAX
-        if rep["ram"] >= gate:
-            return False, f"RAM {rep['ram']}% >= {gate}%"
+        try:
+            ram = float(rep.get("ram"))
+        except (TypeError, ValueError):
+            return False, "RAM reading missing or invalid"  # never crash the tick or guess room
+        if not math.isfinite(ram):
+            return False, f"RAM reading invalid ({rep.get('ram')!r})"  # NaN must not pass the gate
+        if ram >= gate:
+            return False, f"RAM {ram}% >= {gate}%"
         mj = self._job_cap(c, name)
         running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
         if running >= mj:
@@ -927,7 +952,9 @@ class D:
             if not ok:
                 continue
             running = sum(1 for x in self.jobs.values() if x["state"] == "running" and x.get("device") == name)
-            key = (running, pos)
+            # Least-loaded first; equal load rotates round-robin by least-recent launch instead of
+            # always pinning ties to the primary machine.
+            key = (running, float(self.last_launch.get(name, 0) or 0), pos)
             if best is None or key < best[0]:
                 best = (key, name)
         return best[1] if best else None
@@ -946,7 +973,8 @@ class D:
             running = sum(1 for x in self.jobs.values() if x["state"] == "running" and x.get("device") == name) + int(extra.get(name, 0))
             if running >= self._job_cap(c, name):
                 continue
-            key = (running, pos)
+            # Same tie-break as pick(): round-robin by least-recent launch on equal load.
+            key = (running, float(self.last_launch.get(name, 0) or 0), pos)
             if best is None or key < best[0]:
                 best = (key, name)
         return best[1] if best else None
@@ -961,7 +989,7 @@ class D:
     def _prepare_launch(self, c, j, name):
         """Validate and prepare one launch (checks, retry supersede, key). No push, no state=running yet."""
         dev = c["devices"].get(name)
-        if str(name).lower() in FORBIDDEN_DEVICES or str((dev or {}).get("ssh", "")).lower() in FORBIDDEN_DEVICES:
+        if is_forbidden(name, dev):
             log(f"LAUNCH-REFUSED forbidden device {name} for {j.get('id')}")
             return None
         if self.is_head(name, dev):
@@ -1502,7 +1530,8 @@ class D:
     # ---- main loop ----------------------------------------------------------------------------------------
     def refresh_reports(self, c, names=None):
         """Read live worker reports in parallel (one thread per device, never sequential SSH)."""
-        names = list(names) if names is not None else [n for n, d in c["devices"].items() if not d.get("disabled")]
+        names = list(names) if names is not None else [n for n, d in c["devices"].items()
+                                                        if not d.get("disabled") and not is_forbidden(n, d)]
 
         def _one(name):
             return name, report(name, c["devices"].get(name, {}))
@@ -1528,7 +1557,7 @@ class D:
             if not (rep or {}).get("worker_alive"):
                 continue
             dev = c.get("devices", {}).get(name) or {}
-            if str(name).lower() in FORBIDDEN_DEVICES or self.is_head(name, dev) or dev.get("disabled"):
+            if is_forbidden(name, dev) or self.is_head(name, dev) or dev.get("disabled"):
                 continue
             mj = self._job_cap(c, name)
             running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
@@ -1660,7 +1689,7 @@ class D:
             except Exception as e:
                 log(f"REVIEW-ERR {e!r}")
         # dashboard
-        lines = {n: (f"{r['ram']}% RAM, {sum(1 for j in self.jobs.values() if j['state']=='running' and j.get('device')==n)} jobs"
+        lines = {n: (f"{r.get('ram', '?')}% RAM, {sum(1 for j in self.jobs.values() if j['state']=='running' and j.get('device')==n)} jobs"
                      if (r := self.reports.get(n)) else "offline") for n in c["devices"]}
         q = sum(1 for j in self.jobs.values() if j["state"] == "queued")
         sj(SHARED / "device-router-status.json", {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "enabled": active,

@@ -947,6 +947,86 @@ class TestHeadGuardNUC1NeverTakesAJob(unittest.TestCase):
             self.assertTrue(set(disp.DEFAULT_CFG["difficulty_map"][diff]) & set(eligible))
 
 
+# ======================================================================================
+# Selection audit (o-9efc1da76662-p1s2r1): round-robin tie-break, bad RAM readings,
+# forbidden Scar/Acer aliases, no contact with forbidden devices
+# ======================================================================================
+class TestSelectionAudit(unittest.TestCase):
+    def make(self, cfg, jobs, rams):
+        env = DispEnv()
+        self.addCleanup(env.restore)
+        rep = FakeReports(rams)
+        d = env.install(cfg, jobs, rep)
+        return env, d, rep
+
+    def _reps(self, rams):
+        return {n: {"at": time.time() + 5, "ram": r, "worker_alive": True, "jobs": {}, "pending": []}
+                for n, r in rams.items()}
+
+    def test_70_equal_load_ties_rotate_round_robin_between_workers(self):
+        cfg = make_cfg(DEV2)
+        env, d, rep = self.make(cfg, [mkjob("j1")], {"nuc2": 50, "nuc3": 50})
+        d.reports = self._reps({"nuc2": 50, "nuc3": 50})
+        j1 = d.jobs["j1"]
+        first = d.pick(cfg, j1)
+        self.assertIn(first, ("nuc2", "nuc3"))
+        d.last_launch[first] = time.time()
+        second = d.pick(cfg, j1)
+        self.assertNotEqual(second, first, "equal-load picks must rotate between NUC2 and NUC3")
+        d.last_launch[second] = time.time() + 0.01
+        third = d.pick(cfg, j1)
+        self.assertEqual(third, first, "round robin must rotate back to the first worker")
+
+    def test_71_missing_ram_reading_skips_device_without_crashing(self):
+        cfg = make_cfg(DEV2)
+        env, d, rep = self.make(cfg, [mkjob("j1")], {"nuc2": 50, "nuc3": 50})
+
+        def malformed_report(name, dev):
+            r = {"at": time.time() + 5, "worker_alive": True, "jobs": {}, "pending": []}
+            if name == "nuc3":
+                r["ram"] = 50
+            return r  # nuc2 report has no ram field
+
+        env.patch("report", malformed_report)
+        d.reports = {n: malformed_report(n, {}) for n in ("nuc2", "nuc3")}
+        ok, why = d.can_take(cfg, "nuc2")
+        self.assertFalse(ok)
+        self.assertEqual(d.pick(cfg, d.jobs["j1"]), "nuc3")
+        d.tick()
+        self.assertEqual([j["device"] for j in env.running()], ["nuc3"])
+
+    def test_72_nan_and_garbled_ram_never_pass_the_92_gate(self):
+        cfg = make_cfg(DEV2)
+        env, d, rep = self.make(cfg, [], {"nuc2": 50, "nuc3": 50})
+        for bad in (float("nan"), float("-inf"), "n/a", None):
+            d.reports = self._reps({"nuc2": bad})
+            ok, why = d.can_take(cfg, "nuc2")
+            self.assertFalse(ok, "ram=%r must not pass the 92%% gate" % (bad,))
+
+    def test_73_forbidden_scar_acer_aliases_refused(self):
+        devices = {"x": {"ssh": "scar.lan", "max_jobs": None},
+                   "y": {"ssh": "otherbox", "hostname": "Acer", "max_jobs": None},
+                   "z": {"ssh": "scar-pc", "max_jobs": None},
+                   "nuc2": {"local": True, "max_jobs": None}}
+        cfg = make_cfg(devices)
+        env, d, rep = self.make(cfg, [], {"nuc2": 50})
+        d.reports = self._reps({"x": 10, "y": 10, "z": 10, "nuc2": 50})
+        for n in ("x", "y", "z"):
+            ok, why = d.can_take(cfg, n)
+            self.assertFalse(ok, n)
+            self.assertEqual(why, "forbidden device")
+
+    def test_74_refresh_reports_never_contacts_forbidden_devices(self):
+        devices = copy.deepcopy(disp.DEFAULT_CFG["devices"])
+        cfg = make_cfg(devices)
+        env, d, rep = self.make(cfg, [], {n: 50 for n in devices})
+        d.tick()
+        self.assertNotIn("scar", rep.calls)
+        self.assertNotIn("acer", rep.calls)
+        self.assertIn("nuc2", rep.calls)
+        self.assertIn("nuc3", rep.calls)
+
+
 if __name__ == "__main__":
     print("dispatcher copy:", STAGED)
     print("dispatcher.py bytes:", (STAGED / "device-router" / "dispatcher.py").stat().st_size)
