@@ -335,6 +335,18 @@ def _load_state(path: Path):
     return doc, None
 
 
+def _win32_procs():
+    """kernel32 with explicit 64-bit handle types (a default c_int restype truncates HANDLE)."""
+    k32 = ctypes.windll.kernel32
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    k32.GetExitCodeProcess.restype = ctypes.c_int
+    k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    k32.CloseHandle.restype = ctypes.c_int
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    return k32
+
+
 def _pid_alive(pid) -> bool:
     try:
         pid = int(pid)
@@ -346,7 +358,7 @@ def _pid_alive(pid) -> bool:
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
         try:
-            k32 = ctypes.windll.kernel32
+            k32 = _win32_procs()
             handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
             if not handle:
                 return False
