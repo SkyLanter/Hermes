@@ -242,6 +242,14 @@ def run_watch(root, *, tick_interval=None, watch_poll=None, sweep_interval=None,
         print(line, flush=True)
 
     log = log or default_log
+    # A leftover stop file from a past run would end this watcher at once, so clear it at start.
+    stop_path = od / "inbox_watch.stop"
+    try:
+        if stop_path.exists():
+            stop_path.unlink()
+            log(f"removed stale stop file {stop_path.name}")
+    except OSError:
+        pass
     lock = acquire_instance_lock(od / "inbox_watch.lock")
     if lock is None:
         log("another inbox watcher holds the lock; exiting")

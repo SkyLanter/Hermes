@@ -1732,6 +1732,9 @@ def tick_once(root: Path, *, live_queue: bool = False, manager_cmd=None, manager
         def log(msg):
             with (od / "orchestrator.log").open("a", encoding="utf-8") as fh:
                 fh.write(f"{now_s()} {msg}\n")
+    if proactive_on(root):
+        log("REFUSED tick_once: ALLOW-PROACTIVE is on; the proactive brain needs its own tick loop")
+        return 2
     qr = resolve_queue(root, live_queue, log)
     if qr is None:
         return 2
@@ -1786,19 +1789,10 @@ def main():
             fh.write(f"{now_s()} {msg}\n")
         print(msg)
 
-    if a.live_queue:
-        if not (root / "ALLOW-LIVE-QUEUE").exists():
-            log("REFUSED live queue: ALLOW-LIVE-QUEUE marker missing")
-            return 2
-        queue, results_root = LIVE_QUEUE, LIVE_SHARED
-    else:
-        if (root / "ALLOW-LIVE-QUEUE").exists():
-            log("REFUSED: root is switched live, run with --live-queue")
-            return 2
-        queue, results_root = root / "test-queue", root / "test-results"
-        if any(x in (root, *root.parents) for x in (LIVE_SHARED.resolve(), OLD_RUNNERS.resolve())):
-            log("REFUSED: test root is inside a live job tree")
-            return 2
+    qr = resolve_queue(root, a.live_queue, log)
+    if qr is None:
+        return 2
+    queue, results_root = qr
     queue.mkdir(parents=True, exist_ok=True)
     if a.watch:
         # Fast path: sub-second inbox watch plus a reconciliation sweep every tick interval (~1 s).

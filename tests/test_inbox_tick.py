@@ -46,6 +46,9 @@ finally:
         else:
             sys.modules[_n] = _old
 import inbox_tick  # noqa: E402
+# Never leave the stub directory ahead of real modules for sibling tests in the same process.
+while str(STUBS) in sys.path:
+    sys.path.remove(str(STUBS))
 
 ENV = {"PYTHONPATH": str(STUBS)}
 WID = "W-20261226-120000-abcdef"
@@ -296,6 +299,82 @@ class InboxTickTests(unittest.TestCase):
         self.assertFalse(due)
         self.assertIsNotNone(soonest)
         self.assertGreater(soonest, time.time() + 20)
+
+    # 7. test isolation: stubs do not shadow real modules for sibling tests
+    def test_does_not_leave_stubs_on_sys_path(self):
+        self.assertNotIn(str(STUBS), sys.path)
+        import review_runner
+        self.assertNotIn("tests/stubs", Path(review_runner.__file__).as_posix().replace("\\", "/"))
+
+    # 8. stale stop file is cleared at watcher start
+    def test_stale_stop_file_is_removed_on_start(self):
+        root = self.make_root()
+        od = root / "orchestrator"
+        mgr, _counter = self.make_manager(root)
+        (od / "inbox_watch.stop").write_text("stop\n", encoding="utf-8")
+        msgs = []
+        rc = inbox_tick.run_watch(root, manager_cmd=mgr, env=ENV, log=msgs.append, max_seconds=0.2)
+        self.assertEqual(rc, 0)
+        self.assertFalse((od / "inbox_watch.stop").exists())
+        self.assertTrue(any("removed stale stop file" in m for m in msgs), msgs)
+
+    # 9. tick_once refuses a proactive root
+    def test_tick_once_refuses_proactive_root(self):
+        root = self.make_root()
+        (root / "ALLOW-PROACTIVE").write_text("on\n", encoding="utf-8")
+        msgs = []
+        rc = orchestrator.tick_once(root, log=msgs.append)
+        self.assertEqual(rc, 2)
+        self.assertTrue(any("REFUSED tick_once" in m for m in msgs), msgs)
+
+    # 10. watch mode refuses a proactive root
+    def test_watch_mode_refuses_proactive_root(self):
+        from unittest import mock
+        root = self.make_root()
+        (root / "ALLOW-PROACTIVE").write_text("on\n", encoding="utf-8")
+        with mock.patch.object(sys, "argv", ["orchestrator.py", "--root", str(root), "--watch"]):
+            rc = orchestrator.main()
+        self.assertEqual(rc, 2)
+
+    # 11. tick_once refuses a live or misplaced root
+    def test_tick_once_refuses_live_and_misplaced_root(self):
+        root = self.make_root()
+        msgs = []
+        # live_queue without the marker is refused
+        rc = orchestrator.tick_once(root, live_queue=True, log=msgs.append)
+        self.assertEqual(rc, 2)
+        # marker present but called as test root is refused
+        (root / "ALLOW-LIVE-QUEUE").write_text("on\n", encoding="utf-8")
+        rc = orchestrator.tick_once(root, live_queue=False, log=msgs.append)
+        self.assertEqual(rc, 2)
+
+    # 12. on_plan still fires after the claim/try-finally path
+    def test_on_plan_called_after_claim_path(self):
+        root = self.make_root()
+        od = root / "orchestrator"
+        mgr, counter = self.make_manager(root)
+        self.write_handoff(od)
+        calls = []
+        orchestrator.process_inbox(root, mgr, 20, noop, on_plan=lambda: calls.append(1))
+        self.assertEqual(len(self.calls(counter)), 1)
+        self.assertEqual(calls, [1])
+        self.assertTrue((root / "orchestrator" / "plans" / f"{WID}.json").exists())
+
+    # 13. rejected handoff still queues its report
+    def test_rejected_handoff_queues_report(self):
+        root = self.make_root()
+        od = root / "orchestrator"
+        mgr, _counter = self.make_manager(root)
+        (od / "notify.json").write_text("{}", encoding="utf-8")
+        bad = od / "inbox" / "bad.json"
+        bad.write_text(json.dumps({"id": "not-an-id!", "to": "orchestrator",
+                                   "goal": "x", "report_to_main": True, "label": "bad one"}),
+                       encoding="utf-8")
+        orchestrator.process_inbox(root, mgr, 20, noop)
+        reports = list((od / "reports").glob("*.json"))
+        self.assertTrue(reports, "rejected handoff did not queue a report")
+        body = json.loads(reports[0].read_text(encoding="utf-8"))
+        self.assertEqual(body.get("state"), "rejected")
 
 
 if __name__ == "__main__":
