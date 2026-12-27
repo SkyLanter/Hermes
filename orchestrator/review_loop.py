@@ -181,7 +181,13 @@ def _as_fix(value: Any, findings: Sequence[str]) -> FixOutcome:
 
 def _as_merge(value: Any, head_sha: str) -> MergeOutcome:
     if isinstance(value, MergeOutcome):
-        return value
+        if not value.merged:
+            return value
+        if not value.sha or not _is_hex_sha(value.sha):
+            return MergeOutcome(False, None,
+                                "merge outcome reported %r, not a verified 40 hex commit SHA"
+                                % (value.sha,))
+        return MergeOutcome(True, str(value.sha).strip().lower(), value.reason)
     if value is True:
         return MergeOutcome(False, None,
                             "merge step returned bare True with no verified merged commit SHA")
@@ -429,7 +435,17 @@ class LiveAdapters:
         return sha or None
 
     def _prompt(self, pr: int, sha: str, head: str, suffix: str = "") -> str:
-        diff = _gh(self.repo_dir, self.gh_repo, ["pr", "diff", str(pr)], timeout=120)
+        slug = _gh(self.repo_dir, self.gh_repo,
+                   ["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"]).strip()
+        base = _gh(self.repo_dir, self.gh_repo,
+                   ["pr", "view", str(pr), "--json", "baseRefName",
+                    "-q", ".baseRefName"]).strip()
+        if not slug or "/" not in slug or not base:
+            raise LoopError("could not resolve repo/base to fetch the diff for PR #%d at %s"
+                            % (pr, sha[:12]))
+        diff = _gh(self.repo_dir, self.gh_repo,
+                   ["api", "repos/%s/compare/%s...%s" % (slug, base, sha),
+                    "-H", "Accept: application/vnd.github.diff"], timeout=120)
         if len(diff) > DIFF_CAP:
             raise LoopError("PR #%d diff is %d bytes, over the %d byte review cap; "
                             "refusing to review a truncated diff"
@@ -564,18 +580,30 @@ class LiveAdapters:
                 raise LoopError("git diff failed: %s" % committed.stderr.strip()[:200])
             touched += [p for p in committed.stdout.splitlines() if _is_protected(p)]
         if touched:
-            _run(["git", "reset", "--hard", sha], self.repo_dir, timeout=120)
-            _run(["git", "clean", "-fd"], self.repo_dir, timeout=120)
+            reset = _run(["git", "reset", "--hard", sha], self.repo_dir, timeout=120)
+            clean = _run(["git", "clean", "-fd"], self.repo_dir, timeout=120)
             root = Path(self.repo_dir).resolve()
+            removed, kept = [], []
             for rel in touched:
                 target = (root / rel).resolve()
-                if root in target.parents and target.is_file():
+                tracked = _run(["git", "cat-file", "-e", "%s:%s" % (sha, rel)],
+                               self.repo_dir, timeout=60)
+                if tracked.returncode != 0 and root in target.parents and target.is_file():
                     try:
                         target.unlink()
+                        removed.append(rel)
                     except OSError:
-                        pass
-            raise LoopError("fixer touched protected path(s): %s (local checkout reset to %s, "
-                            "protected files removed)" % (", ".join(touched), sha[:12]))
+                        kept.append(rel)
+                else:
+                    kept.append(rel)
+            ok_reset = reset.returncode == 0 and clean.returncode == 0
+            detail = ("checkout reset to %s" % sha[:12]) if ok_reset else (
+                "checkout reset FAILED (reset rc=%d, clean rc=%d); local state needs a manual "
+                "reset to %s" % (reset.returncode, clean.returncode, sha[:12]))
+            raise LoopError("fixer touched protected path(s): %s (%s; untracked protected files "
+                            "removed: %s; tracked protected files restored from %s: %s)"
+                            % (", ".join(touched), detail, ", ".join(removed) or "none",
+                               sha[:12], ", ".join(kept) or "none"))
         live_after_fixer = (self.resolve_head(pr) or "").strip()
         if live_after_fixer != sha:
             raise LoopError("PR #%d head moved from %s to %s during the fix "

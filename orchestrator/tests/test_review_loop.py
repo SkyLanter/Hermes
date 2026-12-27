@@ -43,6 +43,17 @@ DEEPSEEK = "deepseek-1214"
 OPUS = "opus-5.6"
 
 
+def gh_for_review(diff_text="diff\n"):
+    """Fake gh: repo slug and PR base resolve, diff/compare calls return diff_text."""
+    def fake_gh(repo_dir, gh_repo, args, timeout=90):
+        if "nameWithOwner" in args:
+            return "SkyLanter/Hermes\n"
+        if "baseRefName" in args:
+            return "main\n"
+        return diff_text
+    return fake_gh
+
+
 class Harness:
     """Scripted adapters that record every call in order."""
 
@@ -465,7 +476,7 @@ class LiveAdapterTests(unittest.TestCase):
                 return SimpleNamespace(returncode=0, stdout="", stderr="")
             return SimpleNamespace(returncode=3, stdout="", stderr="limiter")
 
-        with mock.patch.object(review_loop, "_gh", return_value="diff\n"):
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
             with mock.patch.object(review_loop, "_run", side_effect=fake_run):
                 with self.assertRaises(review_loop.LoopError) as ctx:
                     adapters.run_reviewer("opus-5.6", 12, SHA1, 2)
@@ -485,7 +496,7 @@ class LiveAdapterTests(unittest.TestCase):
                 return SimpleNamespace(returncode=0, stdout="", stderr="")
             return SimpleNamespace(returncode=0, stdout="REVIEW: PASS\n", stderr="")
 
-        with mock.patch.object(review_loop, "_gh", return_value="diff\n"):
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
             with mock.patch.object(review_loop, "_run", side_effect=fake_run):
                 with self.assertRaises(review_loop.LoopError) as ctx:
                     adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
@@ -495,7 +506,7 @@ class LiveAdapterTests(unittest.TestCase):
         adapters = review_loop.LiveAdapters(".")
         adapters.resolve_head = lambda pr: SHA1
         big = "x" * (review_loop.DIFF_CAP + 1)
-        with mock.patch.object(review_loop, "_gh", return_value=big):
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review(big)):
             with mock.patch.object(review_loop, "_run") as run:
                 with self.assertRaises(review_loop.LoopError) as ctx:
                     adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
@@ -505,7 +516,7 @@ class LiveAdapterTests(unittest.TestCase):
     def test_run_reviewer_without_verdict_line_blocks(self):
         adapters = review_loop.LiveAdapters(".")
         adapters.resolve_head = lambda pr: SHA1
-        with mock.patch.object(review_loop, "_gh", return_value="diff\n"):
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
             with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
                     returncode=0, stdout="looks fine to me\n", stderr="")):
                 with self.assertRaises(review_loop.LoopError):
@@ -520,7 +531,7 @@ class LiveAdapterTests(unittest.TestCase):
                 return SimpleNamespace(returncode=0, stdout=SHA2 + "\n", stderr="")
             return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-        with mock.patch.object(review_loop, "_gh", return_value="diff\n"):
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
             with mock.patch.object(review_loop, "_run", side_effect=fake_run):
                 with self.assertRaises(review_loop.LoopError) as ctx:
                     adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
@@ -541,11 +552,95 @@ class LiveAdapterTests(unittest.TestCase):
                 return SimpleNamespace(returncode=0, stdout=SHA1 + "\n", stderr="")
             return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-        with mock.patch.object(review_loop, "_gh", return_value="diff\n"):
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
             with mock.patch.object(review_loop, "_run", side_effect=fake_run):
                 with self.assertRaises(review_loop.LoopError) as ctx:
                     adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
         self.assertIn("while fetching the diff", str(ctx.exception))
+
+    def test_prompt_fetches_diff_pinned_to_sha(self):
+        calls = []
+        adapters = review_loop.LiveAdapters(".")
+        adapters.resolve_head = lambda pr: SHA1
+
+        def spy_gh(repo_dir, gh_repo, args, timeout=90):
+            calls.append(list(args))
+            if "nameWithOwner" in args:
+                return "SkyLanter/Hermes\n"
+            if "baseRefName" in args:
+                return "main\n"
+            return "diff --git a/x b/x\n"
+
+        def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            if argv[:2] == ["git", "rev-parse"]:
+                return SimpleNamespace(returncode=0, stdout=SHA1 + "\n", stderr="")
+            if argv[:2] == ["git", "status"]:
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            return SimpleNamespace(returncode=0, stdout="REVIEW: PASS\n", stderr="")
+
+        with mock.patch.object(review_loop, "_gh", side_effect=spy_gh):
+            with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+                out = adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
+        self.assertEqual(out.verdict, PASS)
+        compare = [c for c in calls if c and c[0] == "api"]
+        self.assertEqual(len(compare), 1)
+        self.assertIn("repos/SkyLanter/Hermes/compare/main...%s" % SHA1, compare[0])
+        self.assertFalse(any(c[:2] == ["pr", "diff"] for c in calls))
+
+    def test_merge_outcome_non_hex_is_rejected(self):
+        out = review_loop._as_merge(MergeOutcome(True, "not-a-sha"), SHA1)
+        self.assertFalse(out.merged)
+        self.assertIsNone(out.sha)
+        self.assertIn("40 hex", out.reason)
+        out = review_loop._as_merge(MergeOutcome(True, SHA_MERGED), SHA1)
+        self.assertTrue(out.merged)
+        self.assertEqual(out.sha, SHA_MERGED)
+
+    def test_apply_fix_restores_tracked_soul_md_and_blocks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            remote = root / "remote.git"
+            repo.mkdir()
+
+            def git(cwd, *args):
+                res = subprocess.run(["git", *args], cwd=str(cwd),
+                                     capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                return res.stdout.strip()
+
+            git(root, "init", "--bare", str(remote))
+            git(repo, "init", "-b", "fixbranch")
+            git(repo, "config", "user.email", "test@example.com")
+            git(repo, "config", "user.name", "Test")
+            (repo / "SOUL.md").write_text("original soul\n", encoding="utf-8")
+            git(repo, "add", "SOUL.md")
+            git(repo, "commit", "-m", "base")
+            old_sha = git(repo, "rev-parse", "HEAD")
+            git(repo, "remote", "add", "origin", str(remote))
+            git(repo, "push", "-u", "origin", "fixbranch")
+            fixer = root / "soul_fixer.py"
+            fixer.write_text("open('SOUL.md', 'w').write('hacked\\n')\n", encoding="utf-8")
+            template = '"%s" "%s"' % (
+                sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+
+            def fake_gh(repo_dir, gh_repo, args, timeout=90):
+                if "headRefName" in args:
+                    return "fixbranch\n"
+                if "headRefOid" in args:
+                    return old_sha + "\n"
+                return "diff --git a/a b/a\n"
+
+            adapters = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.apply_fix("deepseek-1214", 7, old_sha, ("edit soul",), 1)
+            self.assertIn("protected path", str(ctx.exception))
+            self.assertEqual(git(repo, "rev-parse", "HEAD"), old_sha)
+            self.assertEqual(git(repo, "status", "--porcelain"), "")
+            self.assertTrue((repo / "SOUL.md").exists())
+            self.assertEqual((repo / "SOUL.md").read_text(encoding="utf-8"), "original soul\n")
+            self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
 
     def test_run_reviewer_moved_head_blocks(self):
         adapters = review_loop.LiveAdapters(".")
