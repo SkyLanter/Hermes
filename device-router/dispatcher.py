@@ -952,10 +952,11 @@ class D:
     def launch_batch(self, c, assignments):
         """Launch every piece in `assignments` [(job, device)] in ONE concurrent pass.
 
-        All brief pushes run in parallel threads (one SSH/scp pair per piece, none sequential, at most
-        MAX_PUSH_PER_DEVICE at once per worker so OpenSSH MaxStartups 10 is not flooded), then each
+        All brief pushes run in parallel threads (each push runs its scp then ssh step sequentially; at
+        most MAX_PUSH_PER_DEVICE at once per worker so OpenSSH MaxStartups 10 is not flooded), then each
         successful push is committed on its own (one commit error never blocks the rest), then the START
-        notifications go out in parallel. No per-piece sleep or RAM read happens here: the caller re-reads
+        notifications are sent one at a time after the commits, never from concurrent threads (slack()
+        shares session/retry state). No per-piece sleep or RAM read happens here: the caller re-reads
         live RAM once per worker after the whole batch returns.
         Returns the number of pieces launched.
         """
