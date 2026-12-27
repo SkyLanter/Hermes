@@ -895,6 +895,8 @@ class D:
             return False, "forbidden device"
         if self.is_head(name, dev):
             return False, "head device (NUC 1 never takes jobs)"
+        if isinstance(dev, dict) and not dev.get("local") and not dev.get("ssh"):
+            return False, "malformed device"
         if not dev or dev.get("disabled"):
             return False, "disabled"
         rep = self.reports.get(name)
@@ -1363,6 +1365,10 @@ class D:
                 self.reports.pop(name, None)
                 self.down_since.setdefault(name, time.time())
                 continue  # malformed device entry: never probe, let running jobs time out
+            if not dev.get("local") and not dev.get("ssh"):
+                self.reports.pop(name, None)
+                self.down_since.setdefault(name, time.time())
+                continue  # malformed device entry with no ssh target: drop any stale report
             running = any(j.get("state") == "running" and j.get("device") == name
                           for j in self.jobs.values())
             if dev.get("disabled") and not running:

@@ -774,6 +774,11 @@ class TestHeadGuardNUC1NeverTakesAJob(unittest.TestCase):
         cfg["devices"]["nossh"] = {}
         self.assertIsNone(env.orig["report"]("nossh", {"ram_gate_pct": 92}),
                           "report() with no ssh target must return None, not raise KeyError")
+        d.reports["nossh"] = {"at": time.time() + 5, "ram": 5, "worker_alive": True, "jobs": {}}
+        d.refresh_reports(cfg)
+        self.assertNotIn("nossh", d.reports, "a no-ssh device loses any stale report")
+        self.assertIn("nossh", d.down_since)
+        self.assertFalse(d.can_take(cfg, "nossh")[0], "a no-ssh dict device is malformed for can_take")
         disp.pull_results("nossh", {"ram_gate_pct": 92}, "k1", env.tmp / "nodest")
         self.assertFalse((env.tmp / "nodest").exists(), "pull_results() with no ssh target does nothing")
         d.tick()  # a malformed device entry must not crash the tick
