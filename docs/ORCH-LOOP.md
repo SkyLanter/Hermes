@@ -22,7 +22,7 @@ ticks the orchestrator itself.
   a handoff that lands while a tick is running (new or changed entry) wakes the next tick
   right after it instead of waiting for the idle interval, while the handoff the tick just
   moved out of the inbox is a removal and does not cause a second empty wake tick. Measured
-  in the test: a handoff was planned 0.56 s after landing.
+  in the test: a handoff was planned 0.61 s after landing.
 - Idle tick: even with an empty inbox it runs a tick every `--idle-interval` seconds
   (default 8, clamped to 5..10), so queued work, finished pieces and reports advance
   without waiting for a minute. It also runs one tick immediately at startup.
