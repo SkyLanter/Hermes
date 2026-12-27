@@ -17,6 +17,13 @@ job_profile is refused (CONFIG-FAIL log, no new starts, inbox briefs stay queued
 default profile = Retarded Hermes). Dry run: worker.py --print-cmd <brief.md> [--config worker.json].
 Stop: create C:\AI\device-router\WORKER-STOP (no new jobs start; running ones finish).
 
+Lifecycle (job end): each launched job process is put in a Windows Job Object (kill-on-close) so every
+descendant (node/python/browser/bash) is terminated when the job ends, even if the root exited first. The
+worker then records cleanup + ram_at_end in state/<key>.json; adopted jobs from a previous worker get an
+exact-folder sweep (never a key-substring match); stale 'running' states whose process is gone are
+reconciled to 'lost' on startup; a failed launch returns the brief to the inbox instead of stranding it;
+one failing job finalizer cannot kill the loop.
+
 Heartbeat / stall guard: a running job gets a heartbeat file (C:\AI\jobs-local\<key>\heartbeat)
 created at start and refreshed roughly every minute while the job is producing progress (new or
 changed files in its job folder / work tree). A wedged or silent job stops refreshing it, so the
@@ -40,8 +47,9 @@ JOBS = Path(r"C:\AI\jobs-local")
 SHARED = Path(r"C:\AI\shared\jobs")
 LOG = BASE / "worker.log"
 CFG = BASE / "worker.json"
-for _d in (INBOX, STATE, JOBS, WRITER):
-    _d.mkdir(parents=True, exist_ok=True)
+if os.name == "nt":
+    for _d in (INBOX, STATE, JOBS, WRITER):
+        _d.mkdir(parents=True, exist_ok=True)
 
 HB_NAME = "heartbeat"
 HB_SCAN_EVERY = 15.0
@@ -98,6 +106,123 @@ def save_json(p: Path, data) -> None:
     tmp = p.with_name(p.name + ".tmp")
     tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
     os.replace(tmp, p)
+
+
+# ---- job process containment: every job's child tree must die when the job ends ---------------------------
+# [lifecycle] A Windows job object (kill-on-close) groups the launched hermes process and ALL its descendants
+# (node, python, browser, bash ...). When the job ends the handle is terminated+closed, so no orphaned child
+# survives the job and RAM is released even if the root process already exited before the worker noticed.
+CREATE_FLAGS = 0x08000000 | 0x00000200 | 0x01000000  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB
+BREAKAWAY_FLAG = 0x01000000
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+JOB_OBJECT_EXTENDED_LIMIT_INFO = 9
+JOB_HANDLES: dict = {}  # key -> Windows job object handle
+
+
+class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong),
+                ("PerJobUserTimeLimit", ctypes.c_longlong),
+                ("LimitFlags", ctypes.c_ulong),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", ctypes.c_ulong),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", ctypes.c_ulong),
+                ("SchedulingClass", ctypes.c_ulong)]
+
+
+class _IO_COUNTERS(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_ulonglong) for n in ("ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                                                   "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+
+class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+
+def spawn_job_process(cmd, cwd, env, stdout=None, stderr=None):
+    """Popen a job process, falling back without CREATE_BREAKAWAY_FROM_JOB when the worker itself runs
+    inside a job that forbids breakaway (WinError 5 Access is denied), instead of failing every launch."""
+    try:
+        return subprocess.Popen(cmd, cwd=cwd, env=env, stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL,
+                                creationflags=CREATE_FLAGS)
+    except PermissionError:
+        return subprocess.Popen(cmd, cwd=cwd, env=env, stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL,
+                                creationflags=CREATE_FLAGS & ~BREAKAWAY_FLAG)
+
+
+def create_process_job(pid) -> int:
+    """Create a kill-on-close job object and assign process pid to it. Returns the handle (int) or 0."""
+    if os.name != "nt":
+        return 0
+    hjob = 0
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.CreateJobObjectW.restype = ctypes.c_void_p
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        k32.SetInformationJobObject.restype = ctypes.c_int
+        k32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
+        k32.AssignProcessToJobObject.restype = ctypes.c_int
+        k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        hjob = k32.CreateJobObjectW(None, None)
+        if not hjob:
+            return 0
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not k32.SetInformationJobObject(hjob, JOB_OBJECT_EXTENDED_LIMIT_INFO, ctypes.byref(info), ctypes.sizeof(info)):
+            k32.CloseHandle(ctypes.c_void_p(hjob))
+            return 0
+        hproc = k32.OpenProcess(0x0100 | 0x0001, False, int(pid))  # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+        if not hproc:
+            k32.CloseHandle(ctypes.c_void_p(hjob))
+            return 0
+        ok = k32.AssignProcessToJobObject(ctypes.c_void_p(hjob), hproc)
+        k32.CloseHandle(hproc)
+        if not ok:
+            k32.CloseHandle(ctypes.c_void_p(hjob))
+            return 0
+        return int(hjob)
+    except Exception:
+        try:
+            if hjob:
+                ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(hjob))
+        except Exception:
+            pass
+        return 0
+
+
+def close_process_job(key: str) -> bool:
+    """Terminate every process still in the job's group and release the handle."""
+    h = JOB_HANDLES.pop(key, None)
+    if not h:
+        return False
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.TerminateJobObject(ctypes.c_void_p(h), 1)
+        k32.CloseHandle(ctypes.c_void_p(h))
+        return True
+    except Exception:
+        return False
+
+
+def attach_process_job(key: str, pid) -> bool:
+    """Put pid (and every child it spawns) into this key's job object; replaces any previous handle."""
+    close_process_job(key)
+    h = create_process_job(pid)
+    if h:
+        JOB_HANDLES[key] = h
+        return True
+    return False
 
 
 # ---- [B7y] swarm planner handoff + shared child outputs ----------------------------------------------------
@@ -1224,9 +1349,11 @@ def _b5_hold_after_reject(key: str, s: dict) -> bool:
         tries = int(s.get("reasoning_retry") or 0)
         if tries < B5_MAX_REASONING_RETRIES and scar_busy(meta.get("cfg") or {}) is False:
             out = open(d / "output.txt", "ab"); err = open(d / "err.log", "ab")
-            p2 = subprocess.Popen(cmd, cwd=meta["cwd"], env=meta["env"], stdout=out, stderr=err,
-                                  stdin=subprocess.DEVNULL, creationflags=0x08000000 | 0x00000200 | 0x01000000)
-            out.close(); err.close()
+            try:
+                p2 = spawn_job_process(cmd, meta["cwd"], meta["env"], stdout=out, stderr=err)
+            finally:
+                out.close(); err.close()
+            attach_process_job(key, p2.pid)
             RUNNING[key] = p2
             s.update({"state": "running", "pid": p2.pid, "reasoning_retry": tries + 1})
             save_json(STATE / f"{key}.json", s)
@@ -1433,12 +1560,45 @@ def start_job(key: str, brief: Path, cfg: dict) -> bool:
             except Exception:
                 pass
             return False
-    out = open(d / "output.txt", "wb"); err = open(d / "err.log", "wb")
-    p = subprocess.Popen(cmd, cwd=str(d / "work"), env=env, stdout=out, stderr=err, stdin=subprocess.DEVNULL,
-                         creationflags=0x08000000 | 0x00000200 | 0x01000000)  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
-    out.close(); err.close()
-    save_json(STATE / f"{key}.json", {"state": "running", "pid": p.pid, "started": time.time(), "ram_at_start": ram_pct(),
-                                      "worker_pid": os.getpid(), "profile": profile})
+    out = err = None
+    try:
+        out = open(d / "output.txt", "wb"); err = open(d / "err.log", "wb")
+        p = spawn_job_process(cmd, str(d / "work"), env, stdout=out, stderr=err)
+    except Exception as e:
+        # [lifecycle] launch failed before any process existed: put the brief back in the inbox so the
+        # job is retried instead of being stranded in its job folder with no state file.
+        log(f"START-LAUNCH-FAIL {key}: {type(e).__name__}: {e}; brief returned to inbox")
+        try:
+            if dst_brief.exists() and not brief.exists():
+                shutil.move(str(dst_brief), str(brief))
+        except Exception:
+            pass
+        return False
+    finally:
+        for fh in (out, err):
+            try:
+                if fh:
+                    fh.close()
+            except Exception:
+                pass
+    try:
+        job_attached = attach_process_job(key, p.pid)
+        save_json(STATE / f"{key}.json", {"state": "running", "pid": p.pid, "started": time.time(), "ram_at_start": ram_pct(),
+                                          "worker_pid": os.getpid(), "profile": profile, "job_object": job_attached})
+    except Exception as e:
+        # never leave a launched process behind with no state file: kill it and requeue the brief
+        log(f"START-STATE-FAIL {key}: {type(e).__name__}: {e}; killing process and returning brief to inbox")
+        try:
+            close_process_job(key)
+            p.kill()
+        except Exception:
+            pass
+        try:
+            if dst_brief.exists() and not brief.exists():
+                shutil.move(str(dst_brief), str(brief))
+        except Exception:
+            pass
+        return False
     init_heartbeat(key)
     RUNNING[key] = p
     RUNNING_META[key] = {"cfg": cfg, "cmd": cmd, "cwd": str(d / "work"), "env": env, "d": d, "profile": profile}  # [B5] fallback retry
@@ -1491,120 +1651,241 @@ def print_cmd(argv: list) -> int:
     return 0
 
 
-def reap_job_python(key: str) -> None:
-    """Kill python processes left behind by a finished job of this key (Boss Dec 27: NUC3 RAM leak)."""
+def reap_job_python(key: str) -> int:
+    """Fallback sweep for jobs the worker did not launch itself (adopted after a restart) or where the
+    job object could not be attached: kill processes whose command line points at THIS job's folder.
+    Exact folder-token match (with trailing separator), never a key substring: ending job__a1 must
+    never kill a sibling job__a10 process. Returns the number of processes stopped."""
     try:
-        ps = ("$ErrorActionPreference='SilentlyContinue'; "
-              "Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe'\" | "
-              "Where-Object { $_.CommandLine -like '*jobs-local*' -and $_.CommandLine -like '*" + key + "*' } | "
-              "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }")
-        subprocess.run(["powershell", "-NoProfile", "-Command", ps], timeout=60)
+        if os.name != "nt":
+            return 0
+        m1 = str(JOBS / key) + os.sep
+        m2 = m1.replace("\\", "/")
+        # $PID excludes this PowerShell process itself: its own command line carries the marker text.
+        ps = ("$ErrorActionPreference='SilentlyContinue'; $me=$PID; "
+              "$m1='" + m1.replace("'", "''") + "'; $m2='" + m2.replace("'", "''") + "'; "
+              "$procs=@(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $me -and $_.CommandLine -and "
+              "($_.CommandLine.IndexOf($m1,[StringComparison]::OrdinalIgnoreCase) -ge 0 -or "
+              "$_.CommandLine.IndexOf($m2,[StringComparison]::OrdinalIgnoreCase) -ge 0) }); "
+              "$n=$procs.Count; foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force }; "
+              "Write-Output $n")
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=20)
+        try:
+            return int((r.stdout or "").strip().splitlines()[-1] or 0)
+        except Exception:
+            return 0
+    except Exception:
+        return 0
+
+
+def cleanup_job_processes(key: str, pid=None, sweep=None) -> dict:
+    """Release every child process of a finished job and record what was cleaned. The job object covers
+    jobs this worker launched (instant, whole tree); the exact-path sweep is the fallback for adopted
+    jobs or when attach failed."""
+    job_closed = close_process_job(key)
+    if sweep is None:
+        sweep = not job_closed
+    swept = reap_job_python(key) if sweep else 0
+    return {"job_object": job_closed, "swept": swept}
+
+
+def finalize_running_job(key: str, rc) -> None:
+    """A launched job process exited: handle reasoning hold/retry, kill leftover children, record state."""
+    s = load_json(STATE / f"{key}.json", {})
+    if rc != 0 and _b5_hold_after_reject(key, s):
+        return
+    if rc != 0 and s.get("state") == "held":
+        cleanup = cleanup_job_processes(key, s.get("pid"))
+        s.update({"cleanup": cleanup, "ram_at_end": ram_pct()})
+        save_json(STATE / f"{key}.json", s)
+        RUNNING.pop(key, None)
+        RUNNING_META.pop(key, None)
+        forget_heartbeat(key)
+        log(f"HELD {key} cleanup={cleanup} ram={s.get('ram_at_end')}%")
+        return
+    cleanup = cleanup_job_processes(key, s.get("pid"))
+    RUNNING.pop(key, None)
+    RUNNING_META.pop(key, None)
+    forget_heartbeat(key)
+    s.update({"state": "done" if rc == 0 else "failed", "exit": rc, "ended": time.time(),
+              "cleanup": cleanup, "ram_at_end": ram_pct()})
+    try:
+        finish_swarm_io(key, s)  # [B7y] publish planner swarm.json / collect child outputs to the shared folder
+    except Exception as e:
+        log(f"SWARM-IO-ERR {key}: {type(e).__name__}: {e}")
+    save_json(STATE / f"{key}.json", s)
+    log(f"END {key} exit={rc} cleanup={cleanup} ram={s.get('ram_at_end')}%")
+    _ctx196b_write_long_usage(key, s)  # [ctx196b] long-brief jobs: usage.json from state.db
+    try:
+        title_job_sessions(key, load_json(CFG, {}).get("hermes_home", r"C:\hermes\home"), float(s.get("started") or time.time()))
     except Exception:
         pass
+
+
+def finalize_adopted_job(key: str, pid) -> None:
+    """An adopted job's process is gone: clean up its leftover child tree, record state, release RAM."""
+    s = load_json(STATE / f"{key}.json", {})
+    cleanup = cleanup_job_processes(key, pid, sweep=True)
+    ADOPTED.pop(key, None)
+    forget_heartbeat(key)
+    s.update({"state": "done", "exit": s.get("exit"), "ended": time.time(), "adopted": True,
+              "cleanup": cleanup, "ram_at_end": ram_pct()})
+    try:
+        finish_swarm_io(key, s)  # [B7y] same handoff/collection for an adopted job
+    except Exception as e:
+        log(f"SWARM-IO-ERR {key}: {type(e).__name__}: {e}")
+    save_json(STATE / f"{key}.json", s)
+    log(f"END {key} (adopted, exit unknown) cleanup={cleanup} ram={s.get('ram_at_end')}%")
+    _ctx196b_write_long_usage(key, s)  # [ctx196b] long-brief jobs: usage.json from state.db
+    try:
+        title_job_sessions(key, load_json(CFG, {}).get("hermes_home", r"C:\hermes\home"), float(s.get("started") or time.time()))
+    except Exception:
+        pass
+
+
+def reconcile_dead_states() -> list:
+    """Worker restart reconciliation: a state file left 'running' by a dead worker whose job pid is also
+    gone is persisted as 'lost' on disk (report() only said lost in memory) and its leftover children
+    are swept, so the job never sits in 'running' forever and its RAM is released."""
+    fixed = []
+    for f in STATE.glob("*.json"):
+        s = load_json(f, {})
+        if not isinstance(s, dict) or s.get("state") != "running":
+            continue
+        pid = s.get("pid")
+        if pid_alive(pid):
+            continue
+        key = f.stem
+        cleanup = cleanup_job_processes(key, pid, sweep=True)
+        s.update({"state": "lost", "ended": s.get("ended") or time.time(),
+                  "error": s.get("error") or "job process exited while the worker was down; result not recorded",
+                  "cleanup": cleanup, "ram_at_end": ram_pct()})
+        save_json(f, s)
+        forget_heartbeat(key)
+        log(f"LOST {key} pid={pid}: process gone before adoption cleanup={cleanup}")
+        fixed.append(key)
+    return fixed
+
+
+def poll_running() -> None:
+    for key, p in list(RUNNING.items()):
+        try:
+            rc = p.poll()
+            if rc is not None:
+                finalize_running_job(key, rc)
+        except Exception as e:
+            log(f"FINALIZE-ERR {key}: {type(e).__name__}: {e}")
+
+
+def poll_adopted() -> None:
+    for key, pid in list(ADOPTED.items()):
+        try:
+            if not pid_alive(pid):
+                finalize_adopted_job(key, pid)
+        except Exception as e:
+            log(f"ADOPT-FINALIZE-ERR {key}: {type(e).__name__}: {e}")
+
+
+_CFG_OK = None
+
+
+def run_cycle() -> None:
+    """One worker loop pass. Any error is logged and the loop keeps running (no silent worker death)."""
+    global _CFG_OK
+    cfg = load_json(CFG, {})
+    try:
+        resolve_job_profile(cfg)
+        if _CFG_OK is False:
+            log("CONFIG-OK job_profile restored")
+        _CFG_OK = True
+    except Exception as e:
+        # F3-3: refuse to run new jobs without a named profile; keep reaping running jobs, leave inbox queued
+        if _CFG_OK is not False:
+            log(f"CONFIG-FAIL {e}; no new jobs will start until job_profile is set")
+        _CFG_OK = False
+    cfg_ok = _CFG_OK
+    try:
+        save_json(BASE / "heartbeat.json", {**busy_fields(cfg), "at": time.time(), "pid": os.getpid(), "ram": ram_pct(), "running": len(RUNNING) + len(ADOPTED)})
+    except Exception:
+        pass
+    try:
+        maintain_heartbeats()
+    except Exception:
+        pass
+    poll_running()
+    poll_adopted()
+    if cfg_ok and not (BASE / "WORKER-STOP").exists() and cfg.get("hermes_cmd"):
+        try:
+            briefs = sorted(INBOX.glob("*.md"), key=lambda f: f.stat().st_mtime)
+        except OSError as e:
+            log(f"INBOX-ERR {type(e).__name__}: {e}")
+            briefs = []
+        for b in briefs:
+            _hs = load_json(STATE / f"{b.stem}.json", {})
+            if isinstance(_hs, dict) and _hs.get("state") == "held" and float(_hs.get("retry_after") or 0) > time.time():
+                continue  # [R1-B B4] held (max reasoning unavailable): retry only after the backoff
+            try:
+                if start_job(b.stem, b, cfg) is False:
+                    break
+            except HoldJob as e:
+                # [R1-B B4] classification/reasoning requirement cannot be met: brief stays queued, nothing marked failed
+                if time.time() - _B5_HOLD_LOGGED.get(b.stem, 0) > 60:
+                    log(f"REASONING-HOLD {b.stem}: {e}; brief stays queued")
+                    _B5_HOLD_LOGGED[b.stem] = time.time()
+                break
+            except ValueError as e:
+                # F3-3 profile refusal: never mark the job failed or delete its brief; leave it queued
+                log(f"CONFIG-FAIL {b.stem}: {e}; brief stays queued")
+                break
+            except Exception as e:
+                log(f"START-FAIL {b.stem}: {e!r}")
+                save_json(STATE / f"{b.stem}.json", {"state": "failed", "exit": -1, "error": repr(e)[:300], "ended": time.time()})
+                try:
+                    b.unlink()
+                except Exception:
+                    pass
+
+
+_LAST_CLEAN = 0.0
+
+
+def cleanup_old_job_folders() -> None:
+    global _LAST_CLEAN
+    if time.time() - _LAST_CLEAN <= 3600:
+        return
+    _LAST_CLEAN = time.time()
+    for f in STATE.glob("*.json"):
+        try:
+            if time.time() - f.stat().st_mtime > 3 * 86400:
+                if f.stem in RUNNING or f.stem in ADOPTED:
+                    continue  # never delete a live job's state or folder
+                f.unlink()
+                shutil.rmtree(JOBS / f.stem, ignore_errors=True)
+        except Exception:
+            pass
 
 
 def loop() -> None:
     log("worker started pid=%d" % os.getpid())
     for f in STATE.glob("*.json"):
         s = load_json(f, {})
-        if s.get("state") == "running" and pid_alive(s.get("pid", 0)):
+        if isinstance(s, dict) and s.get("state") == "running" and pid_alive(s.get("pid", 0)):
             ADOPTED[f.stem] = s.get("pid"); s["worker_pid"] = os.getpid(); save_json(f, s)
             init_heartbeat(f.stem, age_from_activity=True)
             log(f"ADOPT {f.stem} pid={s.get('pid')}")
-    last_clean = 0.0
-    cfg_ok = None
+    try:
+        reconcile_dead_states()
+    except Exception as e:
+        log(f"RECONCILE-ERR {type(e).__name__}: {e}")
     while True:
-        cfg = load_json(CFG, {})
         try:
-            resolve_job_profile(cfg)
-            if cfg_ok is False:
-                log("CONFIG-OK job_profile restored")
-            cfg_ok = True
+            run_cycle()
         except Exception as e:
-            # F3-3: refuse to run new jobs without a named profile; keep reaping running jobs, leave inbox queued
-            if cfg_ok is not False:
-                log(f"CONFIG-FAIL {e}; no new jobs will start until job_profile is set")
-            cfg_ok = False
+            log(f"LOOP-ERR {type(e).__name__}: {e}")
         try:
-            save_json(BASE / "heartbeat.json", {**busy_fields(cfg), "at": time.time(), "pid": os.getpid(), "ram": ram_pct(), "running": len(RUNNING) + len(ADOPTED)})
+            cleanup_old_job_folders()
         except Exception:
             pass
-        try:
-            maintain_heartbeats()
-        except Exception:
-            pass
-        for key, p in list(RUNNING.items()):
-            rc = p.poll()
-            if rc is not None:
-                s = load_json(STATE / f"{key}.json", {})
-                # [R1-B B4] provider rejected reasoning_effort -> retry WITH --reasoning max, then HOLD; never strip max
-                if rc != 0 and _b5_hold_after_reject(key, s):
-                    continue
-                if rc != 0 and s.get("state") == "held":
-                    RUNNING.pop(key, None)
-                    RUNNING_META.pop(key, None)
-                    forget_heartbeat(key)
-                    continue
-                s.update({"state": "done" if rc == 0 else "failed", "exit": rc, "ended": time.time()})
-                finish_swarm_io(key, s)  # [B7y] publish planner swarm.json / collect child outputs to the shared folder
-                save_json(STATE / f"{key}.json", s)
-                RUNNING.pop(key, None)
-                RUNNING_META.pop(key, None)
-                forget_heartbeat(key)
-                log(f"END {key} exit={rc}")
-                reap_job_python(key)
-                _ctx196b_write_long_usage(key, s)  # [ctx196b] long-brief jobs: usage.json from state.db
-                try:
-                    title_job_sessions(key, load_json(CFG, {}).get("hermes_home", r"C:\hermes\home"), float(s.get("started") or time.time()))
-                except Exception:
-                    pass
-        for key, pid in list(ADOPTED.items()):
-            if not pid_alive(pid):
-                s = load_json(STATE / f"{key}.json", {})
-                s.update({"state": "done", "exit": None, "ended": time.time()})
-                finish_swarm_io(key, s)  # [B7y] same handoff/collection for an adopted job
-                save_json(STATE / f"{key}.json", s)
-                ADOPTED.pop(key, None)
-                forget_heartbeat(key)
-                log(f"END {key} (adopted, exit unknown)")
-                _ctx196b_write_long_usage(key, s)  # [ctx196b] long-brief jobs: usage.json from state.db
-                try:
-                    title_job_sessions(key, load_json(CFG, {}).get("hermes_home", r"C:\hermes\home"), float(s.get("started") or time.time()))
-                except Exception:
-                    pass
-        if cfg_ok and not (BASE / "WORKER-STOP").exists() and cfg.get("hermes_cmd"):
-            for b in sorted(INBOX.glob("*.md"), key=lambda f: f.stat().st_mtime):
-                _hs = load_json(STATE / f"{b.stem}.json", {})
-                if isinstance(_hs, dict) and _hs.get("state") == "held" and float(_hs.get("retry_after") or 0) > time.time():
-                    continue  # [R1-B B4] held (max reasoning unavailable): retry only after the backoff
-                try:
-                    if start_job(b.stem, b, cfg) is False:
-                        break
-                except HoldJob as e:
-                    # [R1-B B4] classification/reasoning requirement cannot be met: brief stays queued, nothing marked failed
-                    if time.time() - _B5_HOLD_LOGGED.get(b.stem, 0) > 60:
-                        log(f"REASONING-HOLD {b.stem}: {e}; brief stays queued")
-                        _B5_HOLD_LOGGED[b.stem] = time.time()
-                    break
-                except ValueError as e:
-                    # F3-3 profile refusal: never mark the job failed or delete its brief; leave it queued
-                    log(f"CONFIG-FAIL {b.stem}: {e}; brief stays queued")
-                    break
-                except Exception as e:
-                    log(f"START-FAIL {b.stem}: {e!r}")
-                    save_json(STATE / f"{b.stem}.json", {"state": "failed", "exit": -1, "error": repr(e)[:300], "ended": time.time()})
-                    try:
-                        b.unlink()
-                    except Exception:
-                        pass
-        if time.time() - last_clean > 3600:
-            last_clean = time.time()
-            for f in STATE.glob("*.json"):
-                try:
-                    if time.time() - f.stat().st_mtime > 3 * 86400:
-                        f.unlink(); shutil.rmtree(JOBS / f.stem, ignore_errors=True)
-                except Exception:
-                    pass
         time.sleep(3)
 
 
