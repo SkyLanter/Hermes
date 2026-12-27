@@ -700,6 +700,10 @@ class TestDispatcherParallel(unittest.TestCase):
         self.assertEqual(row.get("state"), "running",
                          "the commit-error bookkeeping is persisted, so a restart cannot re-dispatch j1")
         self.assertEqual(row.get("counted_attempts"), 1)
+        self.assertTrue(any("START" in s and "j1" in s or "j1" in s for s in env.slacks),
+                        "the START notice is still sent for the piece whose commit raised")
+        self.assertEqual(sum(1 for s in env.slacks if "START" in s), 4,
+                         "every pushed piece, including the commit-error fallback, gets one START notice")
 
     def test_64_single_launch_slack_error_is_logged_and_pass_completes(self):
         cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}}, dispatch_wait_max_s=0.1)

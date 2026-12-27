@@ -1002,6 +1002,8 @@ class D:
                 except Exception as e:
                     # The brief is already on the worker. Do the same bookkeeping in a guarded way and
                     # persist it, so a restart can never leave the job queued for a second dispatch.
+                    # The START notice is emitted after the loop for every pushed piece (this fallback
+                    # is still added to `launched`), so an operator still sees the piece start.
                     log(f"COMMIT-ERR {j.get('id')} -> {name}: {e!r}")
                     try:
                         j["attempt"] = prep["attempt"]

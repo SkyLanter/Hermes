@@ -43,7 +43,7 @@ pass in parallel instead of one piece every few seconds, and keep launching whil
 - 58: the dispatcher log carries one combined `BATCH-PASS launched N/M` line naming both workers (START notices are sent one at a time: slack() is not called from threads).
 - 59: dispatch_ready has no per-piece sleep and no "one piece at a time" break.
 - 60: at most MAX_PUSH_PER_DEVICE = 6 concurrent pushes per worker (below OpenSSH MaxStartups 10).
-- 61: a commit error is isolated per item, the piece stays running, the bookkeeping is persisted and it is never pushed twice.
+- 61: a commit error is isolated per item, the piece stays running, the bookkeeping is persisted and it is never pushed twice; every pushed piece, including the commit-error fallback, still gets its START notice.
 - 62: _batch_failed is reset at the top of launch_batch even when nothing was prepared.
 - 63: all-refused prepares or only-failed-pushes return at once (no 5 s deadline spin).
 - 64: a START notice that raises slack() on a one-piece batch is logged as SLACK-ERR and the pass still completes its refresh.
