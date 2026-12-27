@@ -41,7 +41,7 @@ SHA2 = "2" * 40
 SHA3 = "3" * 40
 SHA_MERGED = "9" * 40
 DEEPSEEK = "deepseek-1214"
-OPUS = "opus-5.6"
+SONNET = "sonnet-5.6"
 
 
 def gh_for_review(diff_text="diff\n"):
@@ -86,6 +86,10 @@ class Harness:
         self.events.append(("resolve", pr))
         return self.head
 
+    def run_predone(self, pr, sha, round_no):
+        self.events.append(("predone", pr, sha, round_no))
+        return review_loop.PredoneOutcome(True, "ready")
+
     def run_reviewer(self, reviewer, pr, sha, round_no):
         self.events.append(("review", reviewer, sha, round_no))
         spec = self.reviews.get(sha, {}).get(reviewer, PASS)
@@ -122,6 +126,7 @@ class Harness:
             run_reviewer=self.run_reviewer,
             apply_fix=self.apply_fix,
             merge=self.merge,
+            run_predone=self.run_predone,
             max_fix_rounds=self.max_fix_rounds,
             write_report=self.write_report,
         )
@@ -130,7 +135,7 @@ class Harness:
 class PassFirstTry(unittest.TestCase):
     def test_pass_first_try_merges_with_two_rounds(self):
         h = Harness({
-            SHA1: {DEEPSEEK: PASS, OPUS: PASS},
+            SHA1: {DEEPSEEK: PASS, SONNET: PASS},
         }, merge_result=SHA_MERGED)
         res = h.loop(pr=12).run()
         self.assertEqual(res.status, "merged")
@@ -142,7 +147,7 @@ class PassFirstTry(unittest.TestCase):
         reviews = [e for e in h.events if e[0] == "review"]
         self.assertEqual(reviews, [
             ("review", DEEPSEEK, SHA1, 1),
-            ("review", OPUS, SHA1, 2),
+            ("review", SONNET, SHA1, 2),
         ])
         self.assertEqual(h.merges, [(12, SHA1)])
         self.assertEqual(h.fixes, [])
@@ -151,7 +156,7 @@ class PassFirstTry(unittest.TestCase):
 
 class HeadMoveBetweenReviewers(unittest.TestCase):
     def test_head_move_after_reviewer_one_pass_blocks(self):
-        h = Harness({SHA1: {DEEPSEEK: PASS, OPUS: PASS}}, merge_result=SHA_MERGED)
+        h = Harness({SHA1: {DEEPSEEK: PASS, SONNET: PASS}}, merge_result=SHA_MERGED)
         inner = h.run_reviewer
 
         def moving_reviewer(reviewer, pr, sha, round_no):
@@ -183,7 +188,7 @@ class FailThenPass(unittest.TestCase):
     def test_first_reviewer_fail_fix_then_pass(self):
         h = Harness({
             SHA1: {DEEPSEEK: ReviewOutcome(FAIL, ("bug one", "bug two"))},
-            SHA2: {DEEPSEEK: "REVIEW: PASS", OPUS: "REVIEW: PASS"},
+            SHA2: {DEEPSEEK: "REVIEW: PASS", SONNET: "REVIEW: PASS"},
         }, merge_result=SHA2)
         res = h.loop(pr=13).run()
         self.assertEqual(res.status, "merged")
@@ -200,7 +205,7 @@ class FailThenPass(unittest.TestCase):
         self.assertEqual(reviews, [
             ("review", DEEPSEEK, SHA1, 1),
             ("review", DEEPSEEK, SHA2, 2),
-            ("review", OPUS, SHA2, 3),
+            ("review", SONNET, SHA2, 3),
         ])
         self.assertEqual(h.merges, [(13, SHA2)])
         self.assertIn("fix round 1: deepseek-1214 fixed 2 findings on 111111111111, new head 222222222222",
@@ -208,10 +213,10 @@ class FailThenPass(unittest.TestCase):
 
 
 class SecondReviewerFailThenPass(unittest.TestCase):
-    def test_opus_fail_fix_then_both_pass_on_new_sha(self):
+    def test_sonnet_fail_fix_then_both_pass_on_new_sha(self):
         h = Harness({
-            SHA1: {DEEPSEEK: PASS, OPUS: ReviewOutcome(FAIL, ("typo in message",))},
-            SHA2: {DEEPSEEK: PASS, OPUS: PASS},
+            SHA1: {DEEPSEEK: PASS, SONNET: ReviewOutcome(FAIL, ("typo in message",))},
+            SHA2: {DEEPSEEK: PASS, SONNET: PASS},
         }, merge_result=SHA2)
         res = h.loop(pr=14).run()
         self.assertEqual(res.status, "merged")
@@ -223,12 +228,12 @@ class SecondReviewerFailThenPass(unittest.TestCase):
         reviews = [e for e in h.events if e[0] == "review"]
         self.assertEqual(reviews, [
             ("review", DEEPSEEK, SHA1, 1),
-            ("review", OPUS, SHA1, 2),
+            ("review", SONNET, SHA1, 2),
             ("review", DEEPSEEK, SHA2, 3),
-            ("review", OPUS, SHA2, 4),
+            ("review", SONNET, SHA2, 4),
         ])
         self.assertEqual(len(h.fixes), 1)
-        self.assertEqual(h.fixes[0]["reviewer"], OPUS)
+        self.assertEqual(h.fixes[0]["reviewer"], SONNET)
         self.assertEqual(h.fixes[0]["findings"], ("typo in message",))
         self.assertEqual(h.merges, [(14, SHA2)])
         # Both reviewers passed on the same final head SHA before merge.
@@ -240,8 +245,8 @@ class BothPassMerge(unittest.TestCase):
     def test_merge_waits_for_both_pass_on_same_final_sha(self):
         h = Harness({
             SHA1: {DEEPSEEK: ReviewOutcome(FAIL, ("missing test",))},
-            SHA2: {DEEPSEEK: PASS, OPUS: ReviewOutcome(FAIL, ("bad edge case",))},
-            SHA3: {DEEPSEEK: PASS, OPUS: PASS},
+            SHA2: {DEEPSEEK: PASS, SONNET: ReviewOutcome(FAIL, ("bad edge case",))},
+            SHA3: {DEEPSEEK: PASS, SONNET: PASS},
         }, merge_result=SHA_MERGED)
         res = h.loop(pr=20).run()
         self.assertEqual(res.status, "merged")
@@ -256,20 +261,20 @@ class BothPassMerge(unittest.TestCase):
         before = h.events[:merge_index]
         self.assertEqual([e for e in before if e[0] == "review"][-2:], [
             ("review", DEEPSEEK, SHA3, 4),
-            ("review", OPUS, SHA3, 5),
+            ("review", SONNET, SHA3, 5),
         ])
         self.assertEqual(len(h.fixes), 2)
         self.assertEqual(h.report_lines, [res.report_line])
 
     def test_merge_adapter_can_report_squash_commit_sha(self):
-        h = Harness({SHA1: {DEEPSEEK: PASS, OPUS: PASS}}, merge_result=MergeOutcome(True, SHA_MERGED))
+        h = Harness({SHA1: {DEEPSEEK: PASS, SONNET: PASS}}, merge_result=MergeOutcome(True, SHA_MERGED))
         res = h.loop(pr=21).run()
         self.assertEqual(res.status, "merged")
         self.assertEqual(res.sha, SHA_MERGED)
         self.assertTrue(res.report_line.endswith("sha=" + SHA_MERGED))
 
     def test_merge_failure_blocks_honestly(self):
-        h = Harness({SHA1: {DEEPSEEK: PASS, OPUS: PASS}},
+        h = Harness({SHA1: {DEEPSEEK: PASS, SONNET: PASS}},
                     merge_result=MergeOutcome(False, None, "checks not green"))
         res = h.loop(pr=22).run()
         self.assertEqual(res.status, "failed")
@@ -278,7 +283,7 @@ class BothPassMerge(unittest.TestCase):
         self.assertEqual(h.report_lines, [])
 
     def test_report_write_failure_still_returns_merged(self):
-        h = Harness({SHA1: {DEEPSEEK: PASS, OPUS: PASS}}, merge_result=SHA_MERGED)
+        h = Harness({SHA1: {DEEPSEEK: PASS, SONNET: PASS}}, merge_result=SHA_MERGED)
 
         def boom(line):
             raise OSError("disk full")
@@ -303,7 +308,7 @@ class CapsAndErrors(unittest.TestCase):
         self.assertIn("1 fix rounds", res.report_line)
 
     def test_missing_head_sha_blocks(self):
-        h = Harness({SHA1: {DEEPSEEK: PASS, OPUS: PASS}})
+        h = Harness({SHA1: {DEEPSEEK: PASS, SONNET: PASS}})
         h.head = ""
         res = h.loop(pr=31).run()
         self.assertEqual(res.status, "failed")
@@ -323,7 +328,7 @@ class CapsAndErrors(unittest.TestCase):
     def test_fixer_returning_no_sha_resolves_new_head(self):
         h = Harness({
             SHA1: {DEEPSEEK: ReviewOutcome(FAIL, ("one",))},
-            SHA2: {DEEPSEEK: PASS, OPUS: PASS},
+            SHA2: {DEEPSEEK: PASS, SONNET: PASS},
         }, merge_result=SHA2)
         original_fix = h.apply_fix
 
@@ -340,6 +345,7 @@ class CapsAndErrors(unittest.TestCase):
     def test_empty_reviewers_rejected(self):
         with self.assertRaises(ValueError):
             ReviewLoop(1, lambda p: SHA1, lambda *a: PASS, lambda *a: None, lambda *a: None,
+                       run_predone=lambda *a: review_loop.PredoneOutcome(True, "ready"),
                        reviewers=())
 
 
@@ -422,7 +428,7 @@ class CliContract(unittest.TestCase):
         self.assertIn('-t ""', args.reviewer_cmd_1)
         self.assertIn("-m deepseek-v4.1-flash-1214", args.reviewer_cmd_1)
         self.assertIn('--tools ""', args.reviewer_cmd_2)
-        self.assertIn("--model claude-opus-5-6", args.reviewer_cmd_2)
+        self.assertIn("--model claude-sonnet-5-6", args.reviewer_cmd_2)
         self.assertNotIn('--tools ""', args.reviewer_cmd_1.replace('-t ""', ""))
         self.assertNotIn('-t ""', args.fix_cmd)
 
@@ -433,6 +439,7 @@ class CliContract(unittest.TestCase):
 
             resolve_head = staticmethod(lambda pr: SHA1)
             run_reviewer = staticmethod(lambda *a: "REVIEW: PASS")
+            run_predone = staticmethod(lambda *a: review_loop.PredoneOutcome(True, "ready"))
             apply_fix = staticmethod(lambda *a: FixOutcome(SHA1))
             merge = staticmethod(lambda pr, sha: MergeOutcome(True, SHA_MERGED))
 
@@ -463,6 +470,7 @@ class CliContract(unittest.TestCase):
 
             resolve_head = staticmethod(lambda pr: None)
             run_reviewer = staticmethod(lambda *a: "REVIEW: PASS")
+            run_predone = staticmethod(lambda *a: review_loop.PredoneOutcome(True, "ready"))
             apply_fix = staticmethod(lambda *a: None)
             merge = staticmethod(lambda *a: MergeOutcome(False, None, "no"))
 
@@ -540,7 +548,7 @@ class LiveAdapterTests(unittest.TestCase):
         with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
             with mock.patch.object(review_loop, "_run", side_effect=fake_run):
                 with self.assertRaises(review_loop.LoopError) as ctx:
-                    adapters.run_reviewer("opus-5.6", 12, SHA1, 2)
+                    adapters.run_reviewer("sonnet-5.6", 12, SHA1, 2)
         self.assertIn("exited 3", str(ctx.exception))
 
     def test_run_reviewer_tree_mutation_blocks(self):
@@ -1029,7 +1037,8 @@ class LiveAdapterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             review_loop.ReviewLoop(pr=1, resolve_head=h.resolve_head,
                                    run_reviewer=h.run_reviewer, apply_fix=h.apply_fix,
-                                   merge=h.merge, reviewers=(DEEPSEEK,))
+                                   merge=h.merge, run_predone=h.run_predone,
+                                   reviewers=(DEEPSEEK,))
 
     def test_boss_ok_prefix_shorter_than_full_sha_blocks(self):
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1[:12])
@@ -1813,12 +1822,13 @@ class FixerGuardAndState(unittest.TestCase):
                     run_reviewer=harness.run_reviewer,
                     apply_fix=harness.apply_fix,
                     merge=harness.merge,
+                    run_predone=harness.run_predone,
                     max_fix_rounds=3,
                     write_report=harness.write_report,
                     state_file=state_file,
                 )
 
-            h1 = Harness({SHA1: {DEEPSEEK: FAIL, OPUS: PASS}},
+            h1 = Harness({SHA1: {DEEPSEEK: FAIL, SONNET: PASS}},
                          merge_result=MergeOutcome(False, None, "awaiting Boss OK"))
             r1 = make_loop(h1).run()
             self.assertEqual(r1.status, "failed")
