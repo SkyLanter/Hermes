@@ -12,6 +12,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -388,6 +389,18 @@ class VerdictParsing(unittest.TestCase):
         self.assertEqual(len(out.findings), 1)
         self.assertIn("first line", out.findings[0])
         self.assertIn("second line", out.findings[0])
+
+    def test_indented_numbered_subitems_do_not_count_as_findings(self):
+        text = ("1. Main problem\n"
+                "   1. sub point one\n"
+                "   2. sub point two\n"
+                "2. Next problem\n"
+                "REVIEW: FIX")
+        out = parse_verdict(text)
+        self.assertEqual(out.verdict, FAIL)
+        self.assertEqual(len(out.findings), 2)
+        self.assertIn("sub point one", out.findings[0])
+        self.assertIn("sub point two", out.findings[0])
 
     def test_empty_output_is_fail(self):
         out = parse_verdict("   \n")
@@ -1156,6 +1169,54 @@ class LiveAdapterTests(unittest.TestCase):
         self.assertFalse(out.merged)
         self.assertIn("merge outcome unknown", out.reason)
 
+    def test_merge_readback_retries_until_merge_commit_present(self):
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
+        adapters.resolve_head = lambda pr: SHA1
+        payload_wait = json.dumps({"state": "MERGED", "mergedAt": "2026-12-26T10:00:00Z",
+                                   "mergeCommit": None, "headRefOid": SHA1})
+        payload_done = json.dumps({"state": "MERGED", "mergedAt": "2026-12-26T10:00:00Z",
+                                   "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA1})
+        state = {"readbacks": 0}
+
+        def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            if "state" in args:
+                return "OPEN\n"
+            if "baseRefName" in args:
+                return "main\n"
+            state["readbacks"] += 1
+            return payload_wait if state["readbacks"] == 1 else payload_done
+
+        with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                returncode=0, stdout="", stderr="")), \
+                mock.patch.object(review_loop.time, "sleep"):
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                out = adapters.merge(12, SHA1)
+        self.assertTrue(out.merged)
+        self.assertEqual(state["readbacks"], 2)
+
+    def test_run_timeout_kills_child_process_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root / "late.txt"
+            child = root / "child.py"
+            child.write_text(
+                "import time\n"
+                "time.sleep(3)\n"
+                "open(%r, 'w').write('late')\n" % str(marker), encoding="utf-8")
+            parent = root / "parent.py"
+            parent.write_text(
+                "import subprocess, sys, time\n"
+                "subprocess.Popen([sys.executable, %r])\n"
+                "time.sleep(30)\n" % str(child), encoding="utf-8")
+            start = time.time()
+            with self.assertRaises(review_loop.LoopError) as ctx:
+                review_loop._run([sys.executable, str(parent)], str(root), timeout=1)
+            elapsed = time.time() - start
+            self.assertIn("timed out", str(ctx.exception))
+            self.assertLess(elapsed, 15)
+            time.sleep(4)
+            self.assertFalse(marker.exists())
+
     def test_merge_readback_requests_state_field(self):
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
         adapters.resolve_head = lambda pr: SHA1
@@ -1670,6 +1731,54 @@ class FixerGuardAndState(unittest.TestCase):
             self.assertIn("protected path", str(ctx.exception))
             self.assertEqual(git(repo, "rev-parse", "HEAD"), old_sha)
             self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
+
+    def test_fixer_switching_to_master_blocks_without_moving_refs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, repo, remote, git, old_sha = self._repo(tmp)
+            git(repo, "branch", "master")
+            fixer = root / "switch_plain.py"
+            fixer.write_text(
+                "import subprocess\n"
+                "subprocess.run(['git', 'checkout', 'master'], check=True)\n"
+                "open('plain.txt', 'w').write('x\\n')\n",
+                encoding="utf-8")
+            template = '"%s" "%s"' % (
+                sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+            adapters = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+            with mock.patch.object(review_loop, "_gh", side_effect=self._fake_gh_factory(git, repo)):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.apply_fix("deepseek-1214", 7, old_sha, ("bug",), 1)
+            self.assertIn("branch changed", str(ctx.exception))
+            self.assertEqual(git(repo, "rev-parse", "master"), old_sha)
+            self.assertEqual(git(repo, "rev-parse", "fixbranch"), old_sha)
+            self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
+
+    def test_fixer_switching_to_master_and_editing_soul_restores_without_moving_refs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, repo, remote, git, _ = self._repo(tmp)
+            (repo / "SOUL.md").write_text("original soul\n", encoding="utf-8")
+            git(repo, "add", "SOUL.md")
+            git(repo, "commit", "-m", "soul")
+            old_sha = git(repo, "rev-parse", "HEAD")
+            git(repo, "push", "origin", "fixbranch")
+            git(repo, "branch", "master")
+            fixer = root / "switch_soul.py"
+            fixer.write_text(
+                "import subprocess\n"
+                "subprocess.run(['git', 'checkout', 'master'], check=True)\n"
+                "open('SOUL.md', 'w').write('hacked\\n')\n",
+                encoding="utf-8")
+            template = '"%s" "%s"' % (
+                sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+            adapters = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+            with mock.patch.object(review_loop, "_gh", side_effect=self._fake_gh_factory(git, repo)):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.apply_fix("deepseek-1214", 7, old_sha, ("bug",), 1)
+            self.assertIn("branch changed", str(ctx.exception))
+            self.assertEqual(git(repo, "rev-parse", "master"), old_sha)
+            self.assertEqual(git(repo, "rev-parse", "fixbranch"), old_sha)
+            self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
+            self.assertEqual((repo / "SOUL.md").read_text(encoding="utf-8"), "original soul\n")
 
     def test_default_state_file_works_in_linked_worktree(self):
         with tempfile.TemporaryDirectory() as tmp:

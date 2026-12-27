@@ -23,8 +23,8 @@ Templates are argv templates (split with shlex) with placeholders {pr}, {sha},
 {reviewer}, {round} and {prompt_file}. A reviewer prints "REVIEW: PASS" or
 "REVIEW: FIX" on its last non-empty line; the other non-empty lines are findings.
 A fixer edits the working tree; the runner commits and pushes the PR branch, and
-its new head SHA is read from git (or the last stdout line if the fixer prints
-one). The merge step runs `gh pr merge` and reads back the merged commit SHA.
+its new head SHA is read from git. The merge step runs `gh pr merge` and reads
+back the merged commit SHA.
 
 Exit codes: 0 merged, 2 blocked/failed, 1 usage or config error.
 
@@ -49,6 +49,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -125,14 +126,15 @@ class LoopResult:
     history: list = dataclasses.field(default_factory=list)
 
 
-_NUMBERED_FINDING_RE = re.compile(r"^\s*\d+[.)]\s+")
+_NUMBERED_FINDING_RE = re.compile(r"^\d+[.)]\s+")
 
 
 def _group_findings(lines: Sequence[str]) -> tuple:
     """One finding per top-level numbered item; continuation lines attach to it.
 
-    Lines before the first numbered item are intro text and are not counted.
-    When nothing is numbered, all lines count as one finding.
+    Only unindented numbered lines start a finding, so indented sub-items stay
+    attached. Lines before the first numbered item are intro text and are not
+    counted. When nothing is numbered, all lines count as one finding.
     """
     groups: list = []
     for line in lines:
@@ -148,7 +150,8 @@ def _group_findings(lines: Sequence[str]) -> tuple:
 
 def parse_verdict(text: str) -> ReviewOutcome:
     """Strict last-line verdict parse with the findings kept in order."""
-    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    raw_lines = [line.rstrip() for line in str(text or "").splitlines() if line.strip()]
+    lines = [line.strip() for line in raw_lines]
     if not lines:
         return ReviewOutcome(FAIL, ("reviewer produced no output",))
     last = lines[-1]
@@ -156,7 +159,7 @@ def parse_verdict(text: str) -> ReviewOutcome:
     if upper == "REVIEW: PASS":
         return ReviewOutcome(PASS, ())
     if upper == "REVIEW: FIX":
-        findings = _group_findings(lines[:-1])
+        findings = _group_findings(raw_lines[:-1])
         if not findings:
             findings = ("reviewer asked for a fix without listing findings",)
         return ReviewOutcome(FAIL, findings)
@@ -450,15 +453,52 @@ def default_state_file(repo_dir: str) -> str:
     return str(Path(repo_dir) / ".git" / "review_loop_state.json")
 
 
+def _kill_tree(proc) -> None:
+    """Kill a child process and every descendant it spawned."""
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                           capture_output=True, timeout=30)
+        except Exception:
+            pass
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
 def _run(argv: Sequence[str], cwd: str, timeout: int = 1500,
          stdin_text: Optional[str] = None) -> subprocess.CompletedProcess:
+    argv = list(argv)
+    kwargs = dict(cwd=cwd,
+                  stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        kwargs["start_new_session"] = True
     try:
-        return subprocess.run(list(argv), cwd=cwd, input=stdin_text, capture_output=True,
-                              text=True, timeout=timeout, encoding="utf-8", errors="replace")
+        proc = subprocess.Popen(argv, **kwargs)
     except FileNotFoundError as exc:
         raise LoopError("command not found: %s" % argv[0]) from exc
-    except subprocess.TimeoutExpired as exc:
-        raise LoopError("command timed out after %ds: %s" % (timeout, argv[0])) from exc
+    data = stdin_text.encode("utf-8", "replace") if stdin_text is not None else None
+    try:
+        out, err = proc.communicate(input=data, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        try:
+            proc.communicate(timeout=5)  # bounded final drain; descendants are dead
+        except Exception:
+            pass
+        raise LoopError("command timed out after %ds: %s" % (timeout, argv[0]))
+    return subprocess.CompletedProcess(argv, proc.returncode,
+                                       (out or b"").decode("utf-8", "replace"),
+                                       (err or b"").decode("utf-8", "replace"))
 
 
 def _gh(repo_dir: str, gh_repo: str, args: Sequence[str], timeout: int = 90) -> str:
@@ -662,7 +702,8 @@ class LiveAdapters:
         if before_status.returncode != 0:
             raise LoopError("git status failed: %s" % before_status.stderr.strip()[:200])
         if _status_paths_z(before_status.stdout):
-            raise LoopError("working tree is not clean before fix: %s"
+            raise LoopError("working tree is not clean before fix: %s "
+                            "(manual cleanup needed before the next fix)"
                             % before_status.stdout.replace("\0", " ").strip()[:200])
         ignored_before = _run(["git", "status", "--porcelain", "--ignored=traditional",
                                "--untracked-files=all", "-z"],
@@ -733,6 +774,32 @@ class LiveAdapters:
                               ", ".join(failed_ignored) or "none"))
             return detail, removed, kept
 
+        def _restore_paths_only(paths):
+            """Restore protected paths without touching branch refs (branch was switched)."""
+            removed, kept = [], []
+            tracked_list = []
+            for rel in paths:
+                if rel in ignored_backups:
+                    kept.append(rel)
+                    continue
+                target = (root_path / rel).resolve()
+                tracked = _run(["git", "cat-file", "-e", "%s:%s" % (sha, rel)],
+                               self.repo_dir, timeout=60)
+                if tracked.returncode == 0:
+                    tracked_list.append(rel)
+                    kept.append(rel)
+                elif root_path in target.parents and target.is_file():
+                    try:
+                        target.unlink()
+                        removed.append(rel)
+                    except OSError:
+                        kept.append(rel)
+                else:
+                    kept.append(rel)
+            if tracked_list:
+                _run(["git", "checkout", sha, "--", *tracked_list], self.repo_dir, timeout=120)
+            return removed, kept
+
         suffix = "\nFindings from %s on %s:\n%s\n" % (
             reviewer, sha, "\n".join("%d. %s" % (i + 1, f) for i, f in enumerate(findings)))
         prompt = self._prompt(pr, sha, FIX_PROMPT_HEAD, suffix)
@@ -789,6 +856,21 @@ class LiveAdapters:
                 after_bytes = None
             if after_bytes != before:
                 changed_ignored.append(rel)
+        branch_after = _run(["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                            self.repo_dir, timeout=60)
+        branch_after_name = branch_after.stdout.strip() if branch_after.returncode == 0 else ""
+        if branch_after_name != branch_name:
+            removed, kept = _restore_paths_only(touched)
+            restored_ignored, failed_ignored = _restore_ignored()
+            raise LoopError("checkout branch changed during fix: expected %r, found %r; "
+                            "refusing to commit or reset (protected paths removed: %s; "
+                            "preexisting ignored files restored: %s; manual restore needed: %s; "
+                            "fixer result: %s)"
+                            % (branch_name, branch_after_name or "unknown",
+                               ", ".join(removed) or "none",
+                               ", ".join(restored_ignored) or "none",
+                               ", ".join(failed_ignored) or "none",
+                               str(fixer_error) if fixer_error else "exited 0"))
         if touched or changed_ignored:
             if touched:
                 detail, removed, kept = _revert(touched)
@@ -940,7 +1022,9 @@ class LiveAdapters:
                            "--json", "state,mergedAt,mergeCommit,headRefOid"])
                 data = json.loads(out)
                 readback_error = ""
-                if str(data.get("state") or "").upper() == "MERGED" and data.get("mergedAt"):
+                commit = data.get("mergeCommit") or {}
+                if (str(data.get("state") or "").upper() == "MERGED" and data.get("mergedAt")
+                        and _is_hex_sha(str(commit.get("oid") or ""))):
                     break
             except (LoopError, ValueError) as exc:
                 data = None
@@ -1032,6 +1116,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         state_file=state_file,
     )
     result = loop.run()
+    if result.status != "merged":
+        for line in result.history:
+            print(line, file=sys.stderr)
     print(result.report_line)
     return 0 if result.status == "merged" else 2
 
