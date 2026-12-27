@@ -184,7 +184,10 @@ def _as_merge(value: Any, head_sha: str) -> MergeOutcome:
         if not merged:
             return MergeOutcome(False, None,
                                 reason or "merge step did not report merged=True")
-        return MergeOutcome(True, str(sha).strip() if sha else head_sha, reason)
+        merged_sha = str(sha).strip() if sha else ""
+        if not merged_sha:
+            return MergeOutcome(False, None, reason or "merge reported merged=True with no merged SHA")
+        return MergeOutcome(True, merged_sha, reason)
     raise TypeError("unsupported merge result: %r" % (value,))
 
 
@@ -378,7 +381,7 @@ class LiveAdapters:
 
     def _write_prompt(self, text: str) -> str:
         handle = tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md",
-                                             delete=False, dir=self.repo_dir)
+                                             delete=False, dir=tempfile.gettempdir())
         try:
             handle.write(text)
         finally:
@@ -389,6 +392,10 @@ class LiveAdapters:
         template = self.reviewer_cmds.get(reviewer)
         if not template:
             raise LoopError("no reviewer command for %s" % reviewer)
+        live = (self.resolve_head(pr) or "").strip()
+        if live != sha:
+            raise LoopError("PR #%d head moved from %s to %s before review by %s"
+                            % (pr, sha[:12], (live or "unknown")[:12], reviewer))
         prompt = self._prompt(pr, sha, PROMPT_HEAD)
         prompt_file = self._write_prompt(prompt)
         try:
@@ -402,13 +409,27 @@ class LiveAdapters:
             except OSError:
                 pass
         if proc.returncode != 0:
-            return ReviewOutcome(FAIL, ("reviewer %s exited %d: %s"
-                                        % (reviewer, proc.returncode,
-                                           proc.stderr.strip()[:300] or "no stderr"),))
+            raise LoopError("reviewer %s exited %d: %s"
+                            % (reviewer, proc.returncode,
+                               proc.stderr.strip()[:300] or "no stderr"))
+        lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+        if not lines or lines[-1].upper() not in ("REVIEW: PASS", "REVIEW: FIX"):
+            raise LoopError("reviewer %s produced no REVIEW: PASS or REVIEW: FIX last line"
+                            % reviewer)
         return parse_verdict(proc.stdout)
 
     def apply_fix(self, reviewer: str, pr: int, sha: str, findings: Sequence[str],
                   round_no: int) -> FixOutcome:
+        branch = _run(["git", "rev-parse", "--abbrev-ref", "HEAD"], self.repo_dir, timeout=60)
+        branch_name = branch.stdout.strip() if branch.returncode == 0 else ""
+        if not branch_name or branch_name in ("HEAD", "main", "master"):
+            raise LoopError("refusing to push from branch %r" % branch_name)
+        pr_branch = _gh(self.repo_dir, self.gh_repo,
+                        ["pr", "view", str(pr), "--json", "headRefName",
+                         "-q", ".headRefName"]).strip()
+        if pr_branch != branch_name:
+            raise LoopError("checkout branch %r is not PR #%d head branch %r"
+                            % (branch_name, pr, pr_branch))
         suffix = "\nFindings from %s on %s:\n%s\n" % (
             reviewer, sha, "\n".join("%d. %s" % (i + 1, f) for i, f in enumerate(findings)))
         prompt = self._prompt(pr, sha, FIX_PROMPT_HEAD, suffix)
@@ -439,22 +460,16 @@ class LiveAdapters:
         head = _run(["git", "rev-parse", "HEAD"], self.repo_dir, timeout=60)
         if head.returncode != 0:
             raise LoopError("git rev-parse HEAD failed: %s" % head.stderr.strip()[:200])
-        before = head.stdout.strip()
-        branch = _run(["git", "rev-parse", "--abbrev-ref", "HEAD"], self.repo_dir, timeout=60)
-        branch_name = branch.stdout.strip() if branch.returncode == 0 else ""
-        if not branch_name or branch_name in ("HEAD", "main", "master"):
-            raise LoopError("refusing to push from branch %r" % branch_name)
+        new_sha = head.stdout.strip()
         push = _run(["git", "push", "origin", branch_name], self.repo_dir, timeout=300)
         if push.returncode != 0:
             raise LoopError("git push failed: %s" % push.stderr.strip()[:300])
-        last = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-        printed_sha = last[-1] if last and len(last[-1]) >= 7 and all(
-            ch in "0123456789abcdefABCDEF" for ch in last[-1]) else ""
-        new_sha = printed_sha or before
-        if new_sha == sha:
-            # Push may have moved the ref through a hook; resolve the live head.
-            new_sha = self.resolve_head(pr) or new_sha
-        return FixOutcome(sha=new_sha, findings_fixed=len(findings))
+        live = (self.resolve_head(pr) or "").strip()
+        if live != new_sha:
+            raise LoopError("PR #%d head after push is %s, expected %s"
+                            % (pr, (live or "unknown")[:12], new_sha[:12]))
+        fixed = len(findings) if new_sha != sha else 0
+        return FixOutcome(sha=new_sha, findings_fixed=fixed)
 
     def merge(self, pr: int, sha: str) -> MergeOutcome:
         # Boss OK gate: never merge without Boss naming this exact head SHA (or a prefix of it).
@@ -464,6 +479,11 @@ class LiveAdapters:
             return MergeOutcome(False, None,
                                 "merge blocked: Boss OK naming this head SHA is required "
                                 "(--boss-ok-sha <sha> or REVIEW_LOOP_BOSS_OK_SHA)")
+        live = (self.resolve_head(pr) or "").strip()
+        if live != sha:
+            return MergeOutcome(False, None,
+                                "merge blocked: PR #%d head moved to %s since reviewers passed on %s"
+                                % (pr, (live or "unknown")[:12], sha[:12]))
         argv = _fill(self.merge_cmd, {"pr": pr, "sha": sha})
         if self.gh_repo and self.merge_cmd == DEFAULT_MERGE_CMD:
             argv += ["--repo", self.gh_repo]
@@ -481,8 +501,10 @@ class LiveAdapters:
         if not data.get("mergedAt"):
             return MergeOutcome(False, None, "PR is not merged after the merge command")
         commit = data.get("mergeCommit") or {}
-        merged_sha = str(commit.get("oid") or data.get("headRefOid") or "").strip()
-        return MergeOutcome(bool(merged_sha), merged_sha or None, "")
+        merged_sha = str(commit.get("oid") or "").strip()
+        if not merged_sha:
+            return MergeOutcome(False, None, "merge reported no merged commit SHA")
+        return MergeOutcome(True, merged_sha, "")
 
 
 def build_parser() -> argparse.ArgumentParser:

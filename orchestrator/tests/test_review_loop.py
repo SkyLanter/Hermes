@@ -396,9 +396,11 @@ class LiveAdapterTests(unittest.TestCase):
             return SimpleNamespace(returncode=0,
                                    stdout="1. missing test\n2. crash\nREVIEW: FIX\n", stderr="")
 
+        adapters = review_loop.LiveAdapters(".")
+        adapters.resolve_head = lambda pr: SHA1
         with mock.patch.object(review_loop, "_gh", return_value="diff --git a/x b/x\n"):
             with mock.patch.object(review_loop, "_run", side_effect=fake_run):
-                out = review_loop.LiveAdapters(".").run_reviewer("deepseek-1214", 12, SHA1, 1)
+                out = adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
         self.assertEqual(out.verdict, FAIL)
         self.assertEqual(out.findings, ("1. missing test", "2. crash"))
         self.assertIn("REVIEW: PASS or REVIEW: FIX", captured["prompt"])
@@ -407,29 +409,64 @@ class LiveAdapterTests(unittest.TestCase):
         self.assertTrue(captured["existed"])
         self.assertFalse(Path(captured["argv"][-1]).exists())
         self.assertIsNone(captured["stdin"])
+        self.assertNotEqual(Path(captured["argv"][-1]).resolve().parent,
+                            Path.cwd().resolve())
 
-    def test_run_reviewer_nonzero_exit_is_fail(self):
+    def test_run_reviewer_nonzero_exit_blocks(self):
+        adapters = review_loop.LiveAdapters(".")
+        adapters.resolve_head = lambda pr: SHA1
         with mock.patch.object(review_loop, "_gh", return_value="diff\n"):
             with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
                     returncode=3, stdout="", stderr="limiter")):
-                out = review_loop.LiveAdapters(".").run_reviewer("opus-5.6", 12, SHA1, 2)
-        self.assertEqual(out.verdict, FAIL)
-        self.assertIn("exited 3", out.findings[0])
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.run_reviewer("opus-5.6", 12, SHA1, 2)
+        self.assertIn("exited 3", str(ctx.exception))
+
+    def test_run_reviewer_without_verdict_line_blocks(self):
+        adapters = review_loop.LiveAdapters(".")
+        adapters.resolve_head = lambda pr: SHA1
+        with mock.patch.object(review_loop, "_gh", return_value="diff\n"):
+            with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                    returncode=0, stdout="looks fine to me\n", stderr="")):
+                with self.assertRaises(review_loop.LoopError):
+                    adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
+
+    def test_run_reviewer_moved_head_blocks(self):
+        adapters = review_loop.LiveAdapters(".")
+        adapters.resolve_head = lambda pr: SHA2
+        with mock.patch.object(review_loop, "_run") as run:
+            with self.assertRaises(review_loop.LoopError) as ctx:
+                adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
+        self.assertIn("head moved", str(ctx.exception))
+        run.assert_not_called()
 
     def test_merge_reads_merged_commit_sha(self):
         payload = json.dumps({"mergedAt": "2026-12-26T10:00:00Z",
                               "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA1})
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
+        adapters.resolve_head = lambda pr: SHA1
         with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
                 returncode=0, stdout="", stderr="")):
             with mock.patch.object(review_loop, "_gh", return_value=payload):
-                out = review_loop.LiveAdapters(".", boss_ok_sha=SHA1).merge(12, SHA1)
+                out = adapters.merge(12, SHA1)
         self.assertTrue(out.merged)
         self.assertEqual(out.sha, SHA_MERGED)
 
+    def test_merge_blocked_when_head_moved(self):
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
+        adapters.resolve_head = lambda pr: SHA2
+        with mock.patch.object(review_loop, "_run") as run:
+            out = adapters.merge(12, SHA1)
+        self.assertFalse(out.merged)
+        self.assertIn("head moved", out.reason)
+        run.assert_not_called()
+
     def test_merge_failure_returns_reason(self):
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
+        adapters.resolve_head = lambda pr: SHA1
         with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
                 returncode=1, stdout="", stderr="checks are red")):
-            out = review_loop.LiveAdapters(".", boss_ok_sha=SHA1).merge(12, SHA1)
+            out = adapters.merge(12, SHA1)
         self.assertFalse(out.merged)
         self.assertIn("checks are red", out.reason)
 
@@ -458,6 +495,9 @@ class LiveAdapterTests(unittest.TestCase):
         out = review_loop._as_merge({"merged": True, "sha": SHA_MERGED}, SHA1)
         self.assertTrue(out.merged)
         self.assertEqual(out.sha, SHA_MERGED)
+        out = review_loop._as_merge({"merged": True}, SHA1)
+        self.assertFalse(out.merged)
+        self.assertIsNone(out.sha)
 
     def test_apply_fix_commits_pushes_and_returns_new_head(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -486,8 +526,15 @@ class LiveAdapterTests(unittest.TestCase):
             fixer.write_text("open('fixed.txt', 'w').write('fixed\\n')\n", encoding="utf-8")
             template = '"%s" "%s"' % (
                 sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+            def fake_gh(repo_dir, gh_repo, args, timeout=90):
+                if "headRefName" in args:
+                    return "fixbranch\n"
+                if "headRefOid" in args:
+                    return git(repo, "rev-parse", "HEAD") + "\n"
+                return "diff --git a/a b/a\n"
+
             adapters = review_loop.LiveAdapters(str(repo), fix_cmd=template)
-            with mock.patch.object(review_loop, "_gh", return_value="diff --git a/a b/a\n"):
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
                 out = adapters.apply_fix("deepseek-1214", 7, old_sha, ("bug one",), 1)
             self.assertIsNotNone(out.sha)
             self.assertNotEqual(out.sha, old_sha)
@@ -495,6 +542,22 @@ class LiveAdapterTests(unittest.TestCase):
             self.assertEqual(out.findings_fixed, 1)
             self.assertEqual(git(remote, "rev-parse", "fixbranch"), out.sha)
             self.assertEqual(git(repo, "show", out.sha + ":fixed.txt"), "fixed")
+
+            noop = root / "noop.py"
+            noop.write_text("pass\n", encoding="utf-8")
+            noop_template = '"%s" "%s"' % (
+                sys.executable.replace("\\", "/"), str(noop).replace("\\", "/"))
+            adapters2 = review_loop.LiveAdapters(str(repo), fix_cmd=noop_template)
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                out2 = adapters2.apply_fix("deepseek-1214", 7, out.sha, ("bug two",), 2)
+            self.assertEqual(out2.sha, out.sha)
+            self.assertEqual(out2.findings_fixed, 0)
+
+            adapters3 = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+            with mock.patch.object(review_loop, "_gh", side_effect=lambda *a, **k: "not-fixbranch\n"):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters3.apply_fix("deepseek-1214", 7, out.sha, ("bug three",), 3)
+            self.assertIn("not PR #7 head branch", str(ctx.exception))
 
 
 if __name__ == "__main__":
