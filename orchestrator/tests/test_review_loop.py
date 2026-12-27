@@ -925,6 +925,42 @@ class LiveAdapterTests(unittest.TestCase):
         self.assertIn("not OPEN", out.reason)
         run.assert_not_called()
 
+    def test_merge_readback_requests_state_field(self):
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
+        adapters.resolve_head = lambda pr: SHA1
+        calls = []
+        payload = json.dumps({"state": "MERGED", "mergedAt": "2026-12-26T10:00:00Z",
+                              "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA1})
+
+        def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            calls.append(list(args))
+            if "state" in args:
+                return "OPEN\n"
+            if "baseRefName" in args:
+                return "main\n"
+            return payload
+
+        with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                returncode=0, stdout="", stderr="")):
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                out = adapters.merge(12, SHA1)
+        self.assertTrue(out.merged)
+        readbacks = [c for c in calls if "mergedAt,mergeCommit,headRefOid" in " ".join(c)]
+        self.assertEqual(len(readbacks), 1)
+        self.assertIn("state", " ".join(readbacks[0]))
+
+    def test_merge_blocked_when_readback_has_no_state(self):
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
+        adapters.resolve_head = lambda pr: SHA1
+        payload = json.dumps({"mergedAt": "2026-12-26T10:00:00Z",
+                              "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA1})
+        with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                returncode=0, stdout="", stderr="")):
+            with mock.patch.object(review_loop, "_gh", side_effect=gh_merge_fake(payload=payload)):
+                out = adapters.merge(12, SHA1)
+        self.assertFalse(out.merged)
+        self.assertIn("not MERGED", out.reason)
+
     def test_merge_blocked_when_base_is_empty(self):
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
         adapters.resolve_head = lambda pr: SHA1

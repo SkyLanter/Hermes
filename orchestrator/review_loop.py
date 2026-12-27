@@ -720,7 +720,7 @@ class LiveAdapters:
             return MergeOutcome(False, None, "merge command exited %d: %s"
                                 % (proc.returncode, proc.stderr.strip()[:300]))
         out = _gh(self.repo_dir, self.gh_repo,
-                  ["pr", "view", str(pr), "--json", "mergedAt,mergeCommit,headRefOid"])
+                  ["pr", "view", str(pr), "--json", "state,mergedAt,mergeCommit,headRefOid"])
         import json
         try:
             data = json.loads(out)
