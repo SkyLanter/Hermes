@@ -42,6 +42,27 @@ machines. Workers (`nuc2`, `nuc3`) keep the parallel pick behaviour:
 least-loaded eligible worker, fresh RAM reading after every launch, 92%
 ceiling, 14 jobs per worker cap.
 
+## RAM gate rework (W-20261226-154312-2a1573): 92% live reading only
+
+The device-router RAM gate is now driven only by a fresh live RAM reading taken
+after each individual launch, checked against the single `RAM_GATE_MAX = 92.0`
+threshold. Removed from `device-router/dispatcher.py`:
+
+- the soft avoid marks and the avoid lock (`avoided` state, `mark_avoid`,
+  `is_avoided`, `prune_avoided`, `avoided_map`, `note_device_failure`,
+  `note_device_ok`, `avoid_mark_s`, `avoid_after_failures`); a past failure or an
+  `avoid_device` header never marks or reorders a worker;
+- the stale pending hold and `pending_ttl_s` config key; a pending name in a
+  worker report no longer holds a job or adds projected RAM;
+- there is no pre-estimate and no RAM reserve: a worker is eligible on its
+  fresh live reading under 92% and nothing softer.
+
+`orchestrator/orchestrator.py` no longer writes an `avoid_device` header into
+retry briefs. Tests in `device-router/tests/test_parallel_dispatch.py` assert
+the removed paths are gone, failures never lock a worker out, an `avoid_device`
+header never diverts a job, and a post-launch 93% reading stops further launches
+in the same tick.
+
 ## Tests
 
     python -B -m unittest discover -s orchestrator/tests -p "test_*.py" -v

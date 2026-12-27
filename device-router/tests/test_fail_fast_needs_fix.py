@@ -119,8 +119,6 @@ class DispEnv:
         d.reports = {}
         d.down_since = {}
         d.last_status_post = 0
-        d.avoided = {}
-        d.device_failures = {}
         d.dead_pending = {}
         d.selfreview_wait = {}
         d.review = lambda c: None
@@ -226,7 +224,7 @@ class TestFailFast(unittest.TestCase):
         self.assertEqual(j["state"], "queued", "output showed up inside the grace, so it is a normal failure requeue")
         self.assertNotIn("needs_fix", j)
 
-    def test_dead_dispatch_adds_soft_avoid_on_the_device(self):
+    def test_dead_dispatch_does_not_add_an_avoid_mark(self):
         j = running_job("j-avoid")
         env, d = self.make([j])
         cfg = make_cfg()
@@ -234,7 +232,8 @@ class TestFailFast(unittest.TestCase):
         d.dead_pending[j["id"]] = time.time() - 60
         d.collect(cfg)
         self.assertEqual(j["state"], "needs-fix")
-        self.assertTrue(d.is_avoided("nuc2"), "a dead dispatch softly avoids its device for the cooldown")
+        self.assertFalse(hasattr(d, "mark_avoid"), "no avoid mark path: routing uses the live RAM reading only")
+        self.assertFalse(hasattr(d, "avoided"))
 
     def test_second_collect_does_not_burn_another_attempt(self):
         j = running_job("j-dead2")
