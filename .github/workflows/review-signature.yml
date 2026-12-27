@@ -1,14 +1,30 @@
 name: PR review-signature gate
 
+# Advisory on ordinary pull_request activity: an unreviewed or draft PR never
+# fails here and never sends a failure email. The check is enforced (fails)
+# only when asked: a manual workflow_dispatch run, or when the PR carries the
+# 'ready-to-merge' label (the merge gate).
+
 on:
   pull_request:
-    types: [opened, edited, synchronize, reopened, ready_for_review]
+    types: [opened, edited, synchronize, reopened, ready_for_review, labeled, unlabeled]
     branches: [main]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "PR number to check in enforce (merge gate) mode"
+        required: true
 
 permissions:
   contents: read
   pull-requests: read
   issues: read
+
+concurrency:
+  group: review-signature-${{ github.event.pull_request.number || github.event.inputs.pr_number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   review-signature:
@@ -18,12 +34,24 @@ jobs:
       - name: Check out base branch gate script
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
           persist-credentials: false
       - name: Check PR body and comments for a review signature
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.inputs.pr_number }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
-        run: node .github/scripts/review_signature_gate.js
+          GATE_EVENT_NAME: ${{ github.event_name }}
+          GATE_MODE: ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ready-to-merge'))) && 'enforce' || 'advisory' }}
+        run: |
+          set +e
+          node .github/scripts/review_signature_gate.js
+          code=$?
+          set -e
+          if [ "$code" -eq 0 ]; then exit 0; fi
+          if [ "$code" -eq 1 ] && [ "$GATE_MODE" != "enforce" ]; then
+            echo "Advisory run: review signature not present yet; not failing this event."
+            exit 0
+          fi
+          exit "$code"

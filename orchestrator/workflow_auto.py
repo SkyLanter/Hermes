@@ -107,7 +107,10 @@ def review_passed(sig, sha):
         return False
     if str(sig.get("verdict", "")).strip().upper() != "PASS":
         return False
-    return str(sig.get("commit", "")).strip().lower() == str(sha).lower()
+    # Accept the full head sha or a 7+ char prefix, same rule as the GitHub gate script.
+    commit = str(sig.get("commit", "")).strip().lower()
+    head = str(sha).strip().lower()
+    return len(commit) >= 7 and (head.startswith(commit) or commit.startswith(head))
 
 
 def auto_review(prs, st, go, now=None, done=None, active=None):

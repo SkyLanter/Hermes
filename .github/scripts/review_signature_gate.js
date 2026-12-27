@@ -136,6 +136,36 @@ function analyse({ body, reviews = [], comments = [], headSha = '' }) {
   return { ok, reasons, fields, where, verdict };
 }
 
+const ENFORCE_LABELS = ['ready-to-merge'];
+
+// Enforce only when asked: a manual workflow_dispatch, or a PR that carries the
+// ready-to-merge label. Every other run is advisory and never fails a PR.
+function isEnforced({ mode, labels, eventName } = {}) {
+  if (String(mode || '').toLowerCase() === 'enforce') return true;
+  if (String(eventName || '').toLowerCase() === 'workflow_dispatch') return true;
+  const names = (labels || []).map((l) => String(typeof l === 'string' ? l : (l && l.name) || '').trim().toLowerCase());
+  return names.some((n) => ENFORCE_LABELS.includes(n));
+}
+
+function decide({ pr = {}, body = '', reviews = [], comments = [], mode = 'advisory', eventName = '' } = {}) {
+  const labels = Array.isArray(pr.labels) ? pr.labels : [];
+  if (pr.draft) {
+    return { exitCode: 0, ok: false, skipped: true, enforce: false, message: 'PR is a draft; review-signature gate skipped until ready for review.' };
+  }
+  const enforce = isEnforced({ mode, labels, eventName });
+  const res = analyse({ body: body || pr.body || '', reviews, comments, headSha: pr.head && pr.head.sha });
+  if (res.ok) {
+    return { exitCode: 0, ok: true, skipped: false, enforce, result: res,
+             message: 'Review signature OK (verdict PASS, signed off by ' + res.fields.signed_off + ').' };
+  }
+  if (!enforce) {
+    return { exitCode: 0, ok: false, skipped: false, enforce: false, result: res,
+             message: 'Advisory: no valid review signature yet; not failing this run (gate enforces only on workflow_dispatch or the ready-to-merge label).' };
+  }
+  return { exitCode: 1, ok: false, skipped: false, enforce: true, result: res,
+           message: 'Review signature gate FAILED: missing, placeholder or non-PASS review signature.' };
+}
+
 function selfTest() {
   const sha = 'a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0';
   const good = ['Reviewer: Neon', 'Model: Opus 4.5', 'Commit reviewed: ' + sha.slice(0, 12), 'Date (PT): 2026-12-26 02:10 PT', 'Verdict: PASS', 'Signed-off: Neon'].join('\n');
@@ -164,8 +194,27 @@ function selfTest() {
       console.log('SELFTEST ok   ' + name + ' -> ' + (got ? 'PASS' : 'FAIL: ' + res.reasons.join('; ')));
     }
   }
+  const triggerCases = [
+    ['advisory pull_request opened no signature', { eventName: 'pull_request', mode: 'advisory', pr: { number: 1, draft: false, labels: [], head: { sha } } }, 0, false],
+    ['advisory pull_request synchronize no signature', { eventName: 'pull_request', mode: 'advisory', pr: { number: 1, draft: false, labels: [], head: { sha } } }, 0, false],
+    ['draft PR with ready-to-merge label skipped', { eventName: 'pull_request', mode: 'advisory', pr: { number: 1, draft: true, labels: ['ready-to-merge'], head: { sha } } }, 0, false],
+    ['ready-to-merge label enforces, no signature fails', { eventName: 'pull_request', mode: 'advisory', pr: { number: 1, draft: false, labels: ['ready-to-merge'], head: { sha } } }, 1, true],
+    ['workflow_dispatch enforces, no signature fails', { eventName: 'workflow_dispatch', mode: 'enforce', pr: { number: 1, draft: false, labels: [], head: { sha } } }, 1, true],
+    ['enforce with valid signature passes', { eventName: 'workflow_dispatch', mode: 'enforce', pr: { number: 1, draft: false, labels: [], head: { sha } }, body: good }, 0, true],
+    ['advisory with valid signature passes', { eventName: 'pull_request', mode: 'advisory', pr: { number: 1, draft: false, labels: [], head: { sha } }, body: good }, 0, false],
+  ];
+  for (const [name, input, wantCode, wantEnforce] of triggerCases) {
+    const d = decide(input);
+    if (d.exitCode !== wantCode || d.enforce !== wantEnforce) {
+      bad++;
+      console.log('SELFTEST FAIL ' + name + ' want exit=' + wantCode + ' enforce=' + wantEnforce + ' got exit=' + d.exitCode + ' enforce=' + d.enforce);
+    } else {
+      console.log('SELFTEST ok   ' + name + ' -> exit ' + d.exitCode + (d.enforce ? ' (enforce)' : ' (advisory)'));
+    }
+  }
+  const total = cases.length + triggerCases.length;
   if (bad) { console.error('self-test failures: ' + bad); process.exit(1); }
-  console.log('gate self-test: ' + cases.length + ' cases passed');
+  console.log('gate self-test: ' + total + ' cases passed');
   process.exit(0);
 }
 
@@ -207,7 +256,7 @@ async function main() {
     console.log('PR #' + num + ' is a draft; review-signature gate skipped until ready for review.');
     process.exit(0);
   }
-  const base = 'https://api.github.com/repos/' + repo;
+  const base = (process.env.GATE_API_URL || 'https://api.github.com') + '/repos/' + repo;
   const pr = await api(base + '/pulls/' + num);
   if (pr.draft) {
     console.log('PR #' + num + ' is a draft; review-signature gate skipped until ready for review.');
@@ -217,20 +266,25 @@ async function main() {
   const comments = await fetchAll(base + '/issues/' + num + '/comments');
   reviews.sort((a, b) => String(a.submitted_at || '').localeCompare(String(b.submitted_at || '')));
   comments.sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
-  const res = analyse({ body: pr.body || '', reviews, comments, headSha: pr.head && pr.head.sha });
-  console.log('PR #' + num + ' head ' + String(pr.head && pr.head.sha).slice(0, 12));
+  const decision = decide({
+    pr, body: pr.body || '', reviews, comments,
+    mode: process.env.GATE_MODE || 'advisory',
+    eventName: process.env.GATE_EVENT_NAME || '',
+  });
+  const res = decision.result || { fields: {}, where: {}, reasons: [] };
+  console.log('PR #' + num + ' head ' + String(pr.head && pr.head.sha).slice(0, 12) + ' mode ' + (decision.enforce ? 'enforce' : 'advisory'));
   for (const k of Object.keys(res.fields)) console.log('  ' + k + ': ' + res.fields[k] + '  [' + res.where[k] + ']');
-  if (res.ok) {
-    console.log('Review signature OK (verdict PASS, signed off by ' + res.fields.signed_off + ').');
+  if (decision.exitCode === 0) {
+    console.log(decision.message);
     process.exit(0);
   }
   console.error('Review signature gate FAILED for PR #' + num + ':');
   for (const r of res.reasons) console.error('  - ' + r);
-  console.error('Fill the Review signature section in the PR body (see docs/PR-FLOW.md) or post it in a review comment, then edit or re-run.');
+  console.error('Fill the Review signature section in the PR body (see docs/PR-FLOW.md) or post it in a review comment, then add the ready-to-merge label or run the workflow manually.');
   process.exit(1);
 }
 
 if (require.main === module) {
   main().catch((err) => { console.error('gate error: ' + (err && err.message ? err.message : err)); process.exit(2); });
 }
-module.exports = { analyse, parseFields, isPlaceholder, validDate };
+module.exports = { analyse, parseFields, isPlaceholder, validDate, isEnforced, decide };
