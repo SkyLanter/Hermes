@@ -149,6 +149,13 @@ def gate_decision(ram_pct, mem_free_gb=None, ram_total_gb=None,
     if ram >= gate_pct:
         return False, f"RAM {ram}% >= {gate_pct}%"
     free = _num(mem_free_gb)
+    if free is None and mem_free_gb is not None and not isinstance(mem_free_gb, bool):
+        try:
+            raw = float(mem_free_gb)
+            if math.isfinite(raw) and raw < 0:
+                free = 0.0  # a corrupt negative free reading must never skip the reserve
+        except (TypeError, ValueError):
+            pass
     total = _num(ram_total_gb)
     if free is None and total is not None:
         free = total * max(0.0, 100.0 - ram) / 100.0

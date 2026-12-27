@@ -84,6 +84,12 @@ class TestReserveBoundary(unittest.TestCase):
             ok, why = rg.gate_decision(50.0, mem_free_gb=free)
             self.assertTrue(ok, "free %s GB must allow: %s" % (free, why))
 
+    def test_negative_free_blocks(self):
+        for free in (-1.0, -0.01):
+            ok, why = rg.gate_decision(50.0, mem_free_gb=free)
+            self.assertFalse(ok, "negative free %s must block" % free)
+            self.assertIn("reserve", why)
+
     def test_missing_free_without_total_uses_percent_only(self):
         ok, _ = rg.gate_decision(50.0, mem_free_gb=None, ram_total_gb=None)
         self.assertTrue(ok)
@@ -164,7 +170,9 @@ class TestRealMemory(unittest.TestCase):
         for k in ("ram", "ram_total_gb", "mem_free_gb", "ram_total_bytes", "mem_free_bytes"):
             self.assertIn(k, f)
         self.assertTrue(0.0 <= f["ram"] <= 100.0)
-        self.assertEqual(rg.gate_from_report(f)[0], f["ram"] < 92.0 and f["mem_free_gb"] >= 1.2 - 1e-9)
+        self.assertEqual(rg.gate_from_report(f)[0],
+                         rg.gate_decision(f["ram"], f["mem_free_gb"], f["ram_total_gb"])[0],
+                         "report fields and the gate math agree on the same reading")
 
 
 class TestDispatcherIntegration(unittest.TestCase):
