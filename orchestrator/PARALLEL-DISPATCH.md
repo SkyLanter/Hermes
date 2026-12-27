@@ -88,7 +88,7 @@ in the same tick.
 The orchestrator suite runs from the command above (244 tests on main
 7e4bd3e; one pre-existing main failure in
 `test_pr_review_loop.LiveAdapterTests.test_review_cleans_prompt_dir_when_command_fails`,
-unrelated to this PR). The dispatcher suite has 48 tests covering parallel
+unrelated to this PR). The dispatcher suite has 49 tests covering parallel
 dispatch, pending-name handling, avoid-lock removal, NUC 1 head-guard
 rejection, Scar/Acer refusal (can_take, pick and direct launch), default config
 worker targets and worker acceptance, stdlib only.

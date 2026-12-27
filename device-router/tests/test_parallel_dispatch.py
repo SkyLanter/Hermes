@@ -728,16 +728,50 @@ class TestHeadGuardNUC1NeverTakesAJob(unittest.TestCase):
                   "counted_attempts": 1, "started": time.time() - 5,
                   "attempts": [{"key": "k1", "state": "running"}]})
         env, d, cfg, rep = self.make(devices, [j], {"nuc2": 50, "nuc3": 50})
+
+        def fake_pull(name, dev, key, dest):
+            dest.mkdir(parents=True, exist_ok=True)
+            (dest / "output.txt").write_text("finished output", encoding="utf-8")
+            return True
+
+        env.patch("pull_results", fake_pull)
         cfg["devices"]["nuc2"]["disabled"] = True
         rep.calls.clear()
         d.refresh_reports(cfg)
         self.assertIn("nuc2", rep.calls, "disabled device with a running job must still be probed")
         self.assertIn("nuc2", d.reports)
         self.assertFalse(d.can_take(cfg, "nuc2")[0], "a disabled device still takes no new work")
-        j["state"] = "done"
+        d.reports["nuc2"]["jobs"] = {"k1": {"state": "done", "exit": 0}}
+        d.collect(cfg)
+        self.assertEqual(j["state"], "done", "collect() finishes the running job on a disabled device")
         rep.calls.clear()
         d.refresh_reports(cfg)
         self.assertNotIn("nuc2", rep.calls, "disabled device with no running jobs is not probed")
+
+    def test_60_removed_or_malformed_device_requeues_and_tick_survives(self):
+        devices = {"nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None},
+                   "nuc3": {"ssh": "nuc3", "ram_gate_pct": 92, "max_jobs": None}}
+        j = mkjob("j1")
+        j.update({"state": "running", "device": "gone", "key": "k1", "attempt": 1,
+                  "counted_attempts": 1, "started": time.time() - 5,
+                  "attempts": [{"key": "k1", "state": "running"}]})
+        env, d, cfg, rep = self.make(devices, [j], {"nuc2": 50, "nuc3": 50})
+        d.down_since = {}
+        d.collect(cfg)
+        self.assertIn("gone", d.down_since, "a device missing from config starts the offline clock once")
+        first = d.down_since["gone"]
+        d.collect(cfg)
+        self.assertEqual(d.down_since["gone"], first, "the offline clock must not restart every tick")
+        d.down_since["gone"] = time.time() - 600
+        d.collect(cfg)
+        self.assertEqual(j["state"], "queued", "running job on a removed device requeues after offline_requeue_s")
+        cfg["devices"]["bad"] = None
+        cfg["devices"]["str"] = "nuc2"
+        ok, why = d.can_take(cfg, "bad")
+        self.assertFalse(ok)
+        ok, why = d.can_take(cfg, "str")
+        self.assertFalse(ok)
+        d.tick()  # a malformed device entry must not crash the tick
 
 
 if __name__ == "__main__":

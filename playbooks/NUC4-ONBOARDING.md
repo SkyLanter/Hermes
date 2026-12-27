@@ -21,7 +21,7 @@ NUC 4 is the next worker beside NUC 2 and NUC 3. Hermes onboards it with the sta
 - Background jobs stay silent (local / log only). No "Cronjob Response" chat posts.
 
 ## Live baseline checked on NUC 1 (Dec 25, 2026)
-- `C:\AI\device-router\config.json`: devices are `nuc` (head, local), `scar` (disabled), `acer` (disabled), `nuc2` and `nuc3` (`ram_gate_pct` 92, `max_jobs` null, `reserve_gb` 1.2). `balance_devices`, `difficulty_map`, and `overflow_order` list only `nuc2` and `nuc3`. No `nuc4` yet. No SSH alias `nuc4` yet.
+- `C:\AI\device-router\config.json`: devices are `nuc` (head, local), `scar` (disabled), `acer` (disabled), `nuc2` and `nuc3` (`ram_gate_pct` 92, `max_jobs` null; `reserve_gb` is a legacy key the router ignores). `balance_devices`, `difficulty_map`, and `overflow_order` list only `nuc2` and `nuc3`. No `nuc4` yet. No SSH alias `nuc4` yet.
 - Live orchestrator still names workers nuc2 and nuc3 in code. `C:\AI\orchestrator\workers.json` is not live yet. The dynamic registry is the staged To-Do #2 design: a node gets work only when `role: worker` and `state: ready`, and the file is re-read every tick.
 - Until that registry is live, the router config is what actually sends jobs. Registration therefore updates both `workers.json` and `device-router\config.json`, and it adds NUC 4 to the router lists only when every gate passed.
 - SSH aliases on NUC 1 today: `acer`, `scar`, `nuc2`, `nuc3`.
@@ -59,7 +59,7 @@ A missing remote value is PLACEHOLDER, not PASS. PLACEHOLDER means NUC 4 is not 
 
 ## Registration (idempotent, staged unless Boss approved live)
 - `workers.json`: add `{"id":"nuc4","name":"NUC 4","ssh":"nuc4","role":"worker","state":"planned"}` if missing. If the file is missing, seed `nuc2` and `nuc3` as ready and `nuc4` as planned.
-- Only when every gate PASSed: set `nuc4` to `state: ready`, and add `devices.nuc4` = `{"ssh":"nuc4","ram_gate_pct":92,"max_jobs":null,"reserve_gb":1.2}`. Also add `nuc4` once to `difficulty_map.hard`, `difficulty_map.easy`, `overflow_order.hard`, `overflow_order.easy`, and `balance_devices`.
+- Only when every gate PASSed: set `nuc4` to `state: ready`, and add `devices.nuc4` = `{"ssh":"nuc4","ram_gate_pct":92,"max_jobs":null}`. Also add `nuc4` once to `difficulty_map.hard`, `difficulty_map.easy`, `overflow_order.hard`, `overflow_order.easy`, and `balance_devices`.
 - If any gate failed or is still a placeholder: leave `nuc4` planned (or absent from the router) and do not put it in the rotation.
 - Never change `devices.scar` or `devices.acer`. They stay disabled.
 - Never write SOUL.md.

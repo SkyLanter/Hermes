@@ -428,7 +428,7 @@ Never restart, reboot, stop or kill a bot, gateway, service, scheduled task or P
 ### 7.1 The machines
 | Machine | What it is | Jobs? | Notes |
 |---|---|---|---|
-| NUC 1 (computer name NUC) | Head: main Hermes, Boss's chat, orchestrator, router dispatcher, Slack gateway | **No.** Runs no subagents itself | Router gate 88% RAM, reserve 1.5 GB |
+| NUC 1 (computer name NUC) | Head: main Hermes, Boss's chat, orchestrator, router dispatcher, Slack gateway | **No.** Runs no subagents itself | Head: the router always refuses it, so no RAM gate applies |
 | NUC 2 | Worker, high RAM and swarm capacity | Yes | Router gate: fresh live RAM under 92%, max 14 running jobs, no RAM reserve |
 | NUC 3 | Worker, high RAM and swarm capacity | Yes | Router gate: fresh live RAM under 92%, max 14 running jobs, no RAM reserve |
 | NUC 4 | Plug-in slot, tracked only once ready | Not until ready | Never receives jobs until ready |

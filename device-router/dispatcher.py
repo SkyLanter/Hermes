@@ -883,6 +883,8 @@ class D:
 
     def can_take(self, c, name):
         dev = c["devices"].get(name)
+        if dev is not None and not isinstance(dev, dict):
+            return False, "malformed device"
         if str(name).lower() in FORBIDDEN_DEVICES or str((dev or {}).get("ssh", "")).lower() in FORBIDDEN_DEVICES:
             return False, "forbidden device"
         if self.is_head(name, dev):
@@ -1347,6 +1349,10 @@ class D:
     # ---- main loop ----------------------------------------------------------------------------------------
     def refresh_reports(self, c):
         for name, dev in c["devices"].items():
+            if not isinstance(dev, dict):
+                self.reports.pop(name, None)
+                self.down_since.setdefault(name, time.time())
+                continue  # malformed device entry: never probe, let running jobs time out
             running = any(j.get("state") == "running" and j.get("device") == name
                           for j in self.jobs.values())
             if dev.get("disabled") and not running:
