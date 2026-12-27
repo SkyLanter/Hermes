@@ -81,6 +81,7 @@ class HostWireTest(unittest.TestCase):
 
     def test_wake_restricted_label_and_transient_killed(self):
         self.assertTrue(h.wf.is_restricted_host("scar.local"))
+        self.assertTrue(h.wf.is_restricted_host("nuc-1.local"))
         self.assertFalse(h.wf.is_restricted_host("nuc2"))
         self.assertEqual(h.dispatch_open([{"id": "A"}], [{"host": "192.168.1.5", "name": "scar"}],
                                          lambda w: 1, lambda host, i: None), [])
@@ -88,6 +89,138 @@ class HostWireTest(unittest.TestCase):
                                          lambda w: 1, lambda host, i: None), [("nuc2", "A")])
         self.assertFalse(h.wf.relaunch_block_reason(
             {"work_id": "W-1", "state": "blocked", "note": "killed by Boss"}, {}, 100) is None)
+
+    def test_dispatch_start_error_is_logged(self):
+        logs = []
+        q = [{"id": "A"}]
+        h.dispatch_open(q, [{"host": "nuc2"}], lambda w: 1,
+                        lambda host, i: (_ for _ in ()).throw(RuntimeError("spawn")), log=logs.append)
+        self.assertEqual(logs, ["DISPATCH ERROR nuc2 RuntimeError"])
+        self.assertEqual(q, [{"id": "A"}])
+
+    def test_manager_route_fastest_then_429_failover(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "orchestrator").mkdir()
+            (root / "orchestrator" / "providers.json").write_text(json.dumps([
+                {"name": "fast", "flag": "custom:fast", "latency_ms": 50},
+                {"name": "slow", "flag": "custom:slow", "latency_ms": 500}]), encoding="utf-8")
+            seen = []
+            cmd = ["hermes", "chat", "--provider", "custom:orig", "-m", "x"]
+
+            def run(c):
+                seen.append(c[c.index("--provider") + 1])
+                if c[c.index("--provider") + 1] == "custom:fast":
+                    raise hw.RateLimited("429")
+                return b"planned"
+
+            used, out = hw.manager_route(root, cmd, run, now=100)
+            self.assertEqual((used, out), ("slow", b"planned"))
+            self.assertEqual(seen, ["custom:fast", "custom:slow"])
+            saved = json.loads((root / "orchestrator" / "hyper-state.json").read_text())
+            self.assertEqual(saved["route"]["cooldown"]["fast"], 160)
+            # Next call skips the cooling fast provider; cooled provider comes back after 60s.
+            used2, _ = hw.manager_route(root, cmd, lambda c: b"ok", now=130)
+            self.assertEqual(used2, "slow")
+            used3, _ = hw.manager_route(root, cmd, lambda c: b"ok", now=160)
+            self.assertEqual(used3, "fast")
+
+    def test_host_ops_review_done_and_active(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, od, q, res = Path(d), Path(d) / "od", Path(d) / "q", Path(d) / "res"
+            for p in (od, q, res):
+                p.mkdir()
+            ops = hw.HostOps(od, q, {}, results_root=res)
+            sha = "a" * 40
+            job = res / "pr-review-20-aaaaaaaa"
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running"}), encoding="utf-8")
+            self.assertTrue(ops.review_active(20, sha))
+            self.assertFalse(ops.review_done(20, sha))
+            (job / "done.json").write_text("{}", encoding="utf-8")
+            self.assertTrue(ops.review_done(20, sha))
+            self.assertFalse(ops.review_active(20, sha))
+            # A PASS signature for this sha also marks the review done.
+            sig = {"reviewer": "r", "model": "opus", "date": "2026-12-26 10:00",
+                   "verdict": "PASS", "signed_off": "r", "commit": sha}
+            (od / "review-signatures.json").write_text(json.dumps({"21": sig}), encoding="utf-8")
+            self.assertTrue(ops.review_done(21, sha))
+            self.assertFalse(ops.review_done(21, "b" * 40))
+
+    def test_completed_review_is_not_requested_again(self):
+        w = h.wf
+        calls = []
+
+        class Ops:
+            def review(self, n, s):
+                calls.append((n, s))
+            def review_done(self, n, s):
+                return True
+
+        st = {}
+        out = w.auto_review([{"number": 20, "state": "OPEN", "isDraft": False, "headRefOid": "a" * 40}],
+                            st, Ops().review, now=100, done=Ops().review_done)
+        self.assertEqual(out, [])
+        out = w.auto_review([{"number": 20, "state": "OPEN", "isDraft": False, "headRefOid": "a" * 40}],
+                            st, Ops().review, now=100 + 7200, done=Ops().review_done)
+        self.assertEqual(out, [])
+        self.assertEqual(calls, [])
+        self.assertEqual(st["reviews"]["20"]["status"], "done")
+
+    def test_advance_calls_host_tick(self):
+        import os
+        import types
+        orch_dir = Path(__file__).resolve().parents[1] / "orchestrator"
+        src = Path(os.environ.get("ORCH_SRC_DIR", str(orch_dir)))
+        if str(src) not in sys.path:
+            sys.path.insert(0, str(src))
+        added = []
+        if "review_gate" not in sys.modules:
+            g = types.ModuleType("review_gate")
+            g.load_settings = lambda p: {}
+            g.collect = lambda *a, **k: None
+            g.sticky = lambda plan: False
+            g.reason = lambda plan: ""
+            g.tick = lambda plan, cfg, slot_busy=False, refuse=None, start_review=None: "done"
+            g.filter_reports = lambda plan, reports, cfg, name: reports
+            g.result_tag = lambda plan, cfg: "result"
+            g.status_line = lambda plan: ""
+            sys.modules["review_gate"] = g
+            added.append("review_gate")
+        if "review_runner" not in sys.modules:
+            r = types.ModuleType("review_runner")
+            r.busy = lambda d: False
+            r.unsupported = lambda rv: ""
+            r.launch = lambda od, pl, folders: None
+            sys.modules["review_runner"] = r
+            added.append("review_runner")
+        was = sys.modules.pop("orchestrator", None)
+        import orchestrator
+        for name in added:
+            sys.modules.pop(name, None)
+        if was is None:
+            sys.modules.pop("orchestrator", None)
+        else:
+            sys.modules["orchestrator"] = was
+        with tempfile.TemporaryDirectory() as d:
+            root, od, q, res = Path(d), Path(d) / "orchestrator", Path(d) / "queue", Path(d) / "results"
+            (od / "plans").mkdir(parents=True)
+            od.mkdir(exist_ok=True)
+            q.mkdir()
+            res.mkdir()
+            pf = od / "plans" / "W-9.json"
+            pf.write_text(json.dumps({"work_id": "W-9", "state": "blocked", "note": "worker timed out",
+                                      "briefs": [], "count": 1}), encoding="utf-8")
+            logs = []
+            orchestrator.advance(root, q, res, logs.append, None)
+            self.assertTrue((od / "hyper-state.json").exists())
+            plan = json.loads(pf.read_text())
+            self.assertEqual(plan["state"], "running")
+            plan["state"] = "done"
+            pf.write_text(json.dumps(plan), encoding="utf-8")
+            logs2 = []
+            orchestrator.advance(root, q, res, logs2.append, None)
+            self.assertIn("HYPER CHANGE plans", logs2)
 
 
 if __name__ == "__main__":

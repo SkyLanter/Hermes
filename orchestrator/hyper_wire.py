@@ -6,11 +6,12 @@ drive one hyper-active tick:
   logged at once as "HYPER CHANGE <key>" (state kept in orchestrator/hyper-state.json).
 - dispatch: the live dispatch path (hyper_proactive.dispatch_ready) writes briefs through
   hyper_active.dispatch_open.
-- routing: providers from orchestrator/providers.json (name, latency_ms, limited), fastest
-  healthy first, 429 failover and cooldown; `call` is the host provider caller when one is given.
+- routing: providers from orchestrator/providers.json (name, flag, latency_ms, limited), fastest
+  healthy first, 429 failover and cooldown. ask_manager() calls the manager LLM through
+  hyper_wire.manager_route() -> hyper_active.route_call, using the provider flag for each call.
 - workflow: workflow_auto.run_tick with real adapters: review drops a review brief in the
-  live queue (device-router launches it), merge and checks use the gh CLI, relaunch flips a
-  blocked plan back to running on disk, get_plan reads the plan file back.
+  live queue (device-router launches it), merge and checks use the gh CLI pinned to the repo,
+  relaunch flips a blocked plan back to running on disk, get_plan reads the plan file back.
 """
 import json
 import os
@@ -18,6 +19,13 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
+
+REPO = "SkyLanter/Hermes"
+
+
+class RateLimited(Exception):
+    """A provider answered 429 / usage limit; route_call parks it and tries the next provider."""
+    status_code = 429
 
 
 def _read_json(path, default=None):
@@ -38,18 +46,45 @@ def _write_json(path, obj):
 class HostOps:
     """Real adapters for workflow_auto: gh CLI for PRs, plan files for relaunch."""
 
-    def __init__(self, od, queue, plan_files, log=lambda m: None, timeout=45):
+    def __init__(self, od, queue, plan_files, log=lambda m: None, timeout=45, results_root=None):
         self.od, self.queue, self.plan_files = Path(od), Path(queue), plan_files
         self.log, self.timeout = log, timeout
+        self.results_root = Path(results_root) if results_root else None
 
     def _gh(self, *args):
         exe = shutil.which("gh")
         if not exe:
             raise RuntimeError("gh CLI not found")
-        p = subprocess.run([exe, *args], capture_output=True, text=True, timeout=self.timeout)
+        # pin the repo so the call never depends on the working directory
+        cmd = [exe, *args[:2], "--repo", REPO, *args[2:]] if len(args) >= 2 and args[0] == "pr" else [exe, *args]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=self.timeout)
         if p.returncode != 0:
             raise RuntimeError((p.stderr or p.stdout or "gh failed").strip()[:300])
         return p.stdout
+
+    def _review_dir(self, number, sha):
+        if not self.results_root:
+            return None
+        return self.results_root / f"pr-review-{number}-{str(sha)[:8]}"
+
+    def review_done(self, number, sha):
+        sigs = _read_json(self.od / "review-signatures.json", {}) or {}
+        try:
+            import workflow_auto as wf
+            if wf.review_passed(sigs.get(str(number)) or {}, sha):
+                return True
+        except Exception:
+            pass
+        d = self._review_dir(number, sha)
+        return bool(d is not None and (d / "done.json").exists())
+
+    def review_active(self, number, sha):
+        d = self._review_dir(number, sha)
+        if d is None or (d / "done.json").exists():
+            return False
+        status = _read_json(d / "status.json", {}) or {}
+        state = str(status.get("state") or "").lower()
+        return state in ("", "queued", "running", "pending")
 
     def review(self, number, sha):
         f = self.queue / f"pr-review-{number}-{str(sha)[:8]}.md"
@@ -98,6 +133,49 @@ class HostOps:
         return _read_json(path, {}) if path else {}
 
 
+def manager_providers(root, cmd):
+    """Providers for the manager call: orchestrator/providers.json, else the command's own --provider."""
+    rows = _read_json(Path(root) / "orchestrator" / "providers.json", None)
+    if isinstance(rows, list) and rows:
+        return [r for r in rows if isinstance(r, dict) and r.get("name")]
+    flag = ""
+    for i, c in enumerate(cmd or []):
+        if c == "--provider" and i + 1 < len(cmd):
+            flag = cmd[i + 1]
+    return [{"name": flag or "default", "flag": flag, "latency_ms": 0}]
+
+
+def manager_route(root, cmd, run, now=None):
+    """Call the manager LLM through hyper_active.route_call: fastest healthy first, 429 failover.
+
+    run(cmd_list) performs the call and raises RateLimited on a 429/usage limit. Returns
+    (provider_name, result), or (None, None) when every provider is limited or cooling down.
+    """
+    import hyper_active as HA
+    sp = Path(root) / "orchestrator" / "hyper-state.json"
+    st = _read_json(sp, {}) or {}
+    route_st = st.setdefault("route", {}) if isinstance(st, dict) else {}
+    provs = manager_providers(root, cmd)
+    flags = {str(p["name"]): str(p.get("flag") or "") for p in provs}
+
+    def call(name):
+        c2 = list(cmd or [])
+        flag = flags.get(name, "")
+        if flag:
+            for i, x in enumerate(c2):
+                if x == "--provider" and i + 1 < len(c2):
+                    c2[i + 1] = flag
+        return run(c2)
+
+    res = HA.route_call(provs, route_st, time.time() if now is None else now, call)
+    try:
+        st["route"] = route_st
+        _write_json(sp, st)
+    except Exception:
+        pass
+    return res
+
+
 def host_tick(root, queue, results_root=None, log=lambda m: None, now=None, call=None):
     """One hyper-active tick from the live orchestrator files; never raises."""
     try:
@@ -136,7 +214,7 @@ def host_tick(root, queue, results_root=None, log=lambda m: None, now=None, call
             "prs": {str(pr.get("number")): {"state": pr.get("state"), "draft": bool(pr.get("isDraft")),
                                            "head": pr.get("headRefOid")} for pr in prs},
         }
-        ops = HostOps(od, qdir, plan_files, log)
+        ops = HostOps(od, qdir, plan_files, log, results_root=results_root)
         res = HA.hyper_tick(
             snap, st.setdefault("wake", {}), now, [], [], lambda _w: 0, lambda _h, _i: None,
             provs, st.setdefault("route", {}), call, prs=prs, plans=plans, sigs=sigs,

@@ -168,7 +168,7 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
     # one slot at a time, avoid marks ignored, restricted hosts refused.
     import hyper_active
     started = hyper_active.dispatch_open(
-        items, [{"host": w} for w in (workers or ["queue"])], lambda _w: room[0], _start)
+        items, [{"host": w} for w in (workers or ["queue"])], lambda _w: room[0], _start, log=log)
     return [stem for _host, stem in started]
 
 

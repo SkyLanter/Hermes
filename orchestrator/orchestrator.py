@@ -619,12 +619,23 @@ def ask_manager(root: Path, ins: dict, recent: str, cmd: list, timeout: int):
         try:
             menv = dict(os.environ)
             menv["HERMES_HOME"] = r"C:\hermes\home"  # manager always uses the head profile, even when a test profile (hermes-tune) called the handoff
-            r = subprocess.run([c.replace("{prompt_file}", str(pf)) for c in cmd], capture_output=True,
-                               timeout=timeout, stdin=subprocess.DEVNULL, env=menv,
-                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            if r.returncode != 0:
-                raise ValueError(f"manager exit {r.returncode}")
-            return validate(extract_plan(r.stdout.decode("utf-8", "replace")))
+
+            def _run_manager(c2):
+                rr = subprocess.run([c.replace("{prompt_file}", str(pf)) for c in c2], capture_output=True,
+                                    timeout=timeout, stdin=subprocess.DEVNULL, env=menv,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                if rr.returncode != 0:
+                    text = ((rr.stdout or b"") + (rr.stderr or b"")).decode("utf-8", "replace").lower()
+                    if "429" in text or "rate limit" in text or "usage limit" in text:
+                        raise hyper_wire.RateLimited("manager provider limited")
+                    raise ValueError(f"manager exit {rr.returncode}")
+                return rr.stdout
+
+            # Hyper active routing: fastest healthy provider first, 429 fails over at once (no stall).
+            used, out = hyper_wire.manager_route(root, cmd, _run_manager)
+            if used is None:
+                raise ValueError("all manager providers rate limited (429)")
+            return validate(extract_plan(out.decode("utf-8", "replace")))
         except (OSError, ValueError, subprocess.TimeoutExpired) as e:
             last = f"{type(e).__name__}: {e}"
             error = f"\nYour previous answer was rejected: {last}"

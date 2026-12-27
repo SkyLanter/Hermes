@@ -64,7 +64,7 @@ def hyper_wake(snap, st, now, report=lambda msg: None):
     return changed
 
 
-def dispatch_open(queue, workers, room, start):
+def dispatch_open(queue, workers, room, start, log=None):
     """Start queued items while workers have room. Ignore any avoid mark.
 
     If start() raises, the item goes back to the front of the queue and that worker is skipped
@@ -87,7 +87,9 @@ def dispatch_open(queue, workers, room, start):
             item = queue[0]
             try:
                 start(host, item)
-            except Exception:
+            except Exception as exc:
+                if log:
+                    log(f"DISPATCH ERROR {host} {type(exc).__name__}")
                 break
             queue.pop(0)
             started.append((host, item.get("id") or item.get("stem")))
