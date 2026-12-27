@@ -104,12 +104,21 @@ Write-Output "OLD $OldTask args: $oldArgs"
 Write-Output "NEW loop args: $common"
 
 # 1. Startup launcher for the self-looping process (replace last, keep old task intact on error).
+# VBScript needs doubled quotes inside a string literal, so build an args variable from $common.
+$vbsCommon = $common -replace '"', '""'
 $vbs = @"
 Set sh = CreateObject("WScript.Shell")
-sh.Run """$Python"" ""$loopScript"" $common", 0, False
+py = "$Python"
+script = "$loopScript"
+args = "$vbsCommon"
+sh.Run """" & py & """ """ & script & """ " & args, 0, False
 "@
 try {
     Set-Content -Path $vbsPath -Value $vbs -Encoding ASCII
+    $rendered = Get-Content -Raw -Path $vbsPath
+    if ($rendered -notmatch '(?m)^args = ".*"$' -or $rendered -notmatch 'sh\.Run """" & py') {
+        throw "rendered autostart vbs failed the quote check"
+    }
     Write-Output "OK wrote $vbsPath"
 
     # 2. Watchdog fallback: every minute, no-op while the loop heartbeat is fresh.
@@ -117,9 +126,19 @@ try {
     $trigger = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(1)) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 20) -Hidden
-    Register-ScheduledTask -TaskName $TaskFallback -Action $action -Trigger $trigger -Settings $settings `
-        -Description 'Fallback watchdog for the orchestrator loop: exits when the loop heartbeat is fresh, otherwise runs one tick and restarts the loop.' `
-        -Force | Out-Null
+    $regArgs = @{
+        TaskName = $TaskFallback; Action = $action; Trigger = $trigger; Settings = $settings
+        Description = 'Fallback watchdog for the orchestrator loop: exits when the loop heartbeat is fresh, otherwise runs one tick and restarts the loop.'
+        Force = $true
+    }
+    if ($old -and $old.Principal -and $old.Principal.UserId) {
+        $regArgs.Principal = New-ScheduledTaskPrincipal -UserId $old.Principal.UserId `
+            -LogonType $old.Principal.LogonType -RunLevel $old.Principal.RunLevel
+        Write-Output "OK fallback principal carried over: user=$($old.Principal.UserId) logon=$($old.Principal.LogonType) runlevel=$($old.Principal.RunLevel)"
+    } else {
+        Write-Output 'NOTE no old task principal to carry over; fallback registered for the current user'
+    }
+    Register-ScheduledTask @regArgs | Out-Null
     Write-Output "OK registered $TaskFallback (every 1 minute, fallback only)"
 
     # 3. Prove the replacement exists before touching the old task.
@@ -127,6 +146,7 @@ try {
     Write-Output "STATE $TaskFallback=$($t.State)"
     $compile = & ($Python -replace 'pythonw\.exe$', 'python.exe') -c "import py_compile,sys; py_compile.compile(sys.argv[1], doraise=True); print('py ok')" $loopScript 2>&1
     Write-Output "CHECK orch_loop.py: $compile"
+    if ($LASTEXITCODE -ne 0) { throw "orch_loop.py failed py_compile (exit $LASTEXITCODE): $compile" }
 } catch {
     # Roll back the half-made replacement; the old tick task was never disabled.
     Remove-Item -Force -ErrorAction SilentlyContinue $vbsPath
