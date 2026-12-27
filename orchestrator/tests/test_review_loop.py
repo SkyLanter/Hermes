@@ -1899,6 +1899,10 @@ class HardeningTests(unittest.TestCase):
         with self.assertRaises(review_loop.LoopError):
             review_loop._fill("tool {missing}", {"pr": 1})
 
+    def test_fill_keeps_embedded_quotes(self):
+        argv = review_loop._fill('tool --opt="a b" --x="y" {sha}', {"sha": "s"})
+        self.assertEqual(argv, ["tool", "--opt=a b", "--x=y", "s"])
+
     @unittest.skipUnless(os.name == "nt", "windows backslash template split")
     def test_fill_keeps_windows_backslash_path(self):
         argv = review_loop._fill('tool "C:\\tools\\claude.exe" --sha {sha}', {"sha": "s"})
@@ -1962,6 +1966,114 @@ class HardeningTests(unittest.TestCase):
                 with self.assertRaises(review_loop.LoopError) as ctx:
                     adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
         self.assertIn("changed the checkout during review", str(ctx.exception))
+
+    def test_reviewer_git_state_detects_status_code_change(self):
+        adapters = review_loop.LiveAdapters(".")
+        adapters.resolve_head = lambda pr: SHA1
+        calls = {"status": 0}
+
+        def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            if argv[:2] == ["git", "rev-parse"]:
+                return SimpleNamespace(returncode=0, stdout=SHA1 + "\n", stderr="")
+            if argv[:2] == ["git", "status"]:
+                calls["status"] += 1
+                out = " M a.txt\0" if calls["status"] == 1 else " D a.txt\0"
+                return SimpleNamespace(returncode=0, stdout=out, stderr="")
+            return SimpleNamespace(returncode=0, stdout="REVIEW: PASS\n", stderr="")
+
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
+            with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
+        self.assertIn("changed the checkout during review", str(ctx.exception))
+
+    def test_reviewer_ignored_file_content_change_blocks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".env").write_text("A=1\n", encoding="utf-8")
+            adapters = review_loop.LiveAdapters(tmp)
+            adapters.resolve_head = lambda pr: SHA1
+
+            def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+                if argv[:2] == ["git", "rev-parse"]:
+                    return SimpleNamespace(returncode=0, stdout=SHA1 + "\n", stderr="")
+                if argv[:2] == ["git", "status"]:
+                    return SimpleNamespace(returncode=0, stdout="!! .env\0", stderr="")
+                (Path(tmp) / ".env").write_text("CHANGED\n", encoding="utf-8")
+                return SimpleNamespace(returncode=0, stdout="REVIEW: PASS\n", stderr="")
+
+            with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
+                with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+                    with self.assertRaises(review_loop.LoopError) as ctx:
+                        adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
+        self.assertIn("changed the checkout during review", str(ctx.exception))
+
+    _repo = FixerGuardAndState._repo
+
+    def test_preexisting_ignored_symlink_rejected_before_fixer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, repo, remote, git, old_sha = self._repo(tmp, gitignore=".env\n")
+            outside = root / "outside.txt"
+            outside.write_text("OUT\n", encoding="utf-8")
+            try:
+                os.symlink(str(outside), str(repo / ".env"))
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks not available on this host")
+            marker = root / "ran.txt"
+            fixer = root / "fixer.py"
+            fixer.write_text("open(%r, 'w').write('x')\n"
+                             % str(marker).replace("\\", "/"), encoding="utf-8")
+            template = '"%s" "%s"' % (
+                sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+
+            def fake_gh(repo_dir, gh_repo, args, timeout=90):
+                if "headRefName" in args:
+                    return "fixbranch\n"
+                if "headRefOid" in args:
+                    return git(repo, "rev-parse", "HEAD") + "\n"
+                return "diff --git a/a b/a\n"
+
+            adapters = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.apply_fix("deepseek-1214", 7, old_sha, ("bug",), 1)
+            self.assertIn("cannot safely guard", str(ctx.exception))
+            self.assertFalse(marker.exists())
+            self.assertTrue((repo / ".env").is_symlink())
+
+    def test_fixer_replacing_ignored_env_with_symlink_restores_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, repo, remote, git, old_sha = self._repo(tmp, gitignore=".env\n")
+            (repo / ".env").write_text("LOCAL=1\n", encoding="utf-8")
+            outside = root / "outside.txt"
+            outside.write_text("OUT\n", encoding="utf-8")
+            try:
+                os.symlink(str(outside), str(root / "probe_link"))
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks not available on this host")
+            (root / "probe_link").unlink()
+            fixer = root / "swap_env.py"
+            fixer.write_text(
+                "import os\nos.remove('.env')\nos.symlink(%r, '.env')\n"
+                % str(outside).replace("\\", "/"), encoding="utf-8")
+            template = '"%s" "%s"' % (
+                sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+
+            def fake_gh(repo_dir, gh_repo, args, timeout=90):
+                if "headRefName" in args:
+                    return "fixbranch\n"
+                if "headRefOid" in args:
+                    return git(repo, "rev-parse", "HEAD") + "\n"
+                return "diff --git a/a b/a\n"
+
+            adapters = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.apply_fix("deepseek-1214", 7, old_sha, ("bug",), 1)
+            self.assertIn("preexisting protected file", str(ctx.exception))
+            self.assertFalse((repo / ".env").is_symlink())
+            self.assertEqual((repo / ".env").read_text(encoding="utf-8"), "LOCAL=1\n")
+            self.assertEqual(outside.read_text(encoding="utf-8"), "OUT\n")
+            self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
 
     def test_merge_rejects_malformed_readback_oid(self):
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
