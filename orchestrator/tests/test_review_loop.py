@@ -559,6 +559,12 @@ class LiveAdapterTests(unittest.TestCase):
                     adapters3.apply_fix("deepseek-1214", 7, out.sha, ("bug three",), 3)
             self.assertIn("not PR #7 head branch", str(ctx.exception))
 
+            adapters4 = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters4.apply_fix("deepseek-1214", 7, SHA1, ("bug four",), 4)
+            self.assertIn("not the reviewed SHA", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

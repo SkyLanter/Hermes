@@ -430,6 +430,15 @@ class LiveAdapters:
         if pr_branch != branch_name:
             raise LoopError("checkout branch %r is not PR #%d head branch %r"
                             % (branch_name, pr, pr_branch))
+        local = _run(["git", "rev-parse", "HEAD"], self.repo_dir, timeout=60)
+        local_sha = local.stdout.strip() if local.returncode == 0 else ""
+        if local_sha != sha:
+            raise LoopError("checkout HEAD %s is not the reviewed SHA %s"
+                            % ((local_sha or "unknown")[:12], sha[:12]))
+        live_head = (self.resolve_head(pr) or "").strip()
+        if live_head != sha:
+            raise LoopError("PR #%d head moved from %s to %s before fix"
+                            % (pr, sha[:12], (live_head or "unknown")[:12]))
         suffix = "\nFindings from %s on %s:\n%s\n" % (
             reviewer, sha, "\n".join("%d. %s" % (i + 1, f) for i, f in enumerate(findings)))
         prompt = self._prompt(pr, sha, FIX_PROMPT_HEAD, suffix)
