@@ -700,7 +700,7 @@ class TestDispatcherParallel(unittest.TestCase):
         self.assertEqual(row.get("state"), "running",
                          "the commit-error bookkeeping is persisted, so a restart cannot re-dispatch j1")
         self.assertEqual(row.get("counted_attempts"), 1)
-        self.assertTrue(any("START" in s and "j1" in s or "j1" in s for s in env.slacks),
+        self.assertTrue(any("START" in s and "j1" in s for s in env.slacks),
                         "the START notice is still sent for the piece whose commit raised")
         self.assertEqual(sum(1 for s in env.slacks if "START" in s), 4,
                          "every pushed piece, including the commit-error fallback, gets one START notice")
