@@ -213,13 +213,18 @@ def lookup_head_sha(repo: str, number: int) -> str:
     return sha if SHA_RE.fullmatch(sha) else ""
 
 
-def lookup_pr_info(repo: str, number: int) -> dict:
-    """{sha, branch, labels} for a PR via gh; {} when it cannot be read."""
+def lookup_pr_info(repo: str, number: int):
+    """{sha, branch, labels} for a PR via gh; None when the lookup failed."""
     out = _gh_pr_view(repo, number, "headRefOid,headRefName,labels",
                       "{sha: .headRefOid, branch: .headRefName, labels: [.labels[].name]}")
-    doc = _read_json(out) if out else None
+    if not out:
+        return None
+    try:
+        doc = json.loads(out)
+    except ValueError:
+        return None
     if not isinstance(doc, dict):
-        return {}
+        return None
     sha = str(doc.get("sha") or "").strip().lower()
     labels = doc.get("labels") if isinstance(doc.get("labels"), list) else []
     return {"sha": sha if SHA_RE.fullmatch(sha) else "",
@@ -318,11 +323,12 @@ def _pid_alive(pid) -> bool:
 # timeout and records the exit code beside the log, so a detached launch can
 # still tell a good exit from a failed or timed-out one on a later tick.
 _LAUNCH_WRAPPER = (
-    "import json, os, subprocess, sys, time\n"
+    "import json, os, signal, subprocess, sys, time\n"
     "res, argv, timeout = sys.argv[1], json.loads(sys.argv[2]), float(sys.argv[3])\n"
     "rc, timed_out = 97, False\n"
     "try:\n"
-    "    proc = subprocess.Popen(argv)\n"
+    "    kw = {'start_new_session': True} if os.name != 'nt' else {}\n"
+    "    proc = subprocess.Popen(argv, **kw)\n"
     "    try:\n"
     "        rc = proc.wait(timeout=timeout)\n"
     "    except subprocess.TimeoutExpired:\n"
@@ -333,7 +339,7 @@ _LAUNCH_WRAPPER = (
     "                subprocess.run(['taskkill', '/PID', str(proc.pid), '/T', '/F'],\n"
     "                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)\n"
     "            else:\n"
-    "                proc.kill()\n"
+    "                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)\n"
     "        except Exception:\n"
     "            pass\n"
     "        try:\n"
@@ -406,8 +412,10 @@ def trigger_review_loop(pr, *, repo_dir=None, state_root=None, roster=None, conf
     Returns {pr, repo, sha, triggered, ok, reason, engine, argv, rc, pid, log}. A
     launch is claimed in the state file before the process starts. A head is
     skipped while its process is alive and once its exit code is final (0 or 2);
-    a launch error, a stale claim, a non-final exit code or a failed head-sha
-    lookup is retried on later calls or tick() calls, up to max_attempts.
+    a launch error, a stale claim, a non-final exit code or a failed head-sha or
+    priority-info lookup is recorded as pending and retried by tick() calls, up
+    to max_attempts. A successful info lookup that does not match the roster
+    clears any pending record for that PR.
     """
     roster = roster if isinstance(roster, dict) and "priority_prs" in roster else load_roster()
     config = config if isinstance(config, dict) and "loop_cli" in config else load_config()
@@ -425,11 +433,39 @@ def trigger_review_loop(pr, *, repo_dir=None, state_root=None, roster=None, conf
     if event and event not in (config.get("events") or []):
         base["reason"] = f"event ignored: {event}"
         return base
+    at = time.time() if now is None else now
+    spath = _state_path(state_root, config)
+    state, err = _load_state(spath)
+    if state is None:
+        base["reason"] = f"state unreadable: {err}"
+        if log:
+            log(f"REVIEW-HOOK pr #{number} {event}: state file {spath} unreadable ({err}); not launching")
+        return base
+    pk = pending_key(repo, number) if number is not None else None
+
+    def _note_pending(reason: str) -> None:
+        prev_p = state["pending"].get(pk) if pk and isinstance(state["pending"].get(pk), dict) else {}
+        state["pending"][pk] = {"pr": number, "repo": repo, "event": event,
+                                "lookup_attempts": int(prev_p.get("lookup_attempts") or 0) + 1,
+                                "at": at, "reason": reason}
+        _save_state(spath, state)
+
+    def _clear_pending() -> None:
+        if pk and pk in state["pending"]:
+            state["pending"].pop(pk, None)
+            _save_state(spath, state)
+
     pr_view = pr if isinstance(pr, dict) else {}
-    priority = is_priority_pr(pr_view, roster)
     info = None
+    priority = is_priority_pr(pr_view, roster)
     if not priority and number is not None and not _has_branch_or_labels(pr_view):
         info = (info_lookup or lookup_pr_info)(repo, number)
+        if info is None:
+            _note_pending("info lookup failed")
+            base["reason"] = "info lookup failed"
+            if log:
+                log(f"REVIEW-HOOK pr #{number} {event}: gh priority info lookup failed for {repo}; will retry")
+            return base
         if info:
             pr_view = dict(pr_view)
             if info.get("sha"):
@@ -439,41 +475,33 @@ def trigger_review_loop(pr, *, repo_dir=None, state_root=None, roster=None, conf
             if info.get("labels"):
                 pr_view["labels"] = info["labels"]
             priority = is_priority_pr(pr_view, roster)
-    if not priority:
+        if not priority:
+            _clear_pending()
+            base["reason"] = "not priority"
+            return base
+    elif not priority:
         base["reason"] = "not priority"
         return base
-    at = time.time() if now is None else now
-    spath = _state_path(state_root, config)
-    sha = pr_sha(pr_view) or ((info or {}).get("sha") or "") or (sha_lookup or lookup_head_sha)(repo, number)
+    sha = pr_sha(pr_view) or (info or {}).get("sha") or ""
+    if not sha:
+        sha = (sha_lookup or lookup_head_sha)(repo, number)
     sha = str(sha or "").strip().lower()
     if not SHA_RE.fullmatch(sha):
+        _note_pending("no head sha")
         base["reason"] = "no head sha"
-        state, err = _load_state(spath)
-        if state is not None and number is not None:
-            pk = pending_key(repo, number)
-            prev_p = state["pending"].get(pk) if isinstance(state["pending"].get(pk), dict) else {}
-            state["pending"][pk] = {"pr": number, "repo": repo, "event": event,
-                                    "lookup_attempts": int(prev_p.get("lookup_attempts") or 0) + 1, "at": at}
-            _save_state(spath, state)
         if log:
             log(f"REVIEW-HOOK pr #{number} {event}: no head sha for {repo}; skipping")
         return base
     base["sha"] = sha
     argv, engine = resolve_loop_command(config, repo_dir, number, repo, python=python)
     if not argv:
+        _note_pending("no loop cli available")
         base["reason"] = "no loop cli available"
         if log:
             log(f"REVIEW-HOOK pr #{number} {event} sha={sha[:12]}: no loop cli available in {repo_dir}")
         return base
     base["engine"], base["argv"] = engine, argv
-    state, err = _load_state(spath)
-    if state is None:
-        base["reason"] = f"state unreadable: {err}"
-        if log:
-            log(f"REVIEW-HOOK pr #{number} {event}: state file {spath} unreadable ({err}); not launching")
-        return base
-    if number is not None:
-        state["pending"].pop(pending_key(repo, number), None)
+    _clear_pending()
     key = state_key(repo, number, sha)
     prev = state["triggered"].get(key) if isinstance(state["triggered"].get(key), dict) else None
     attempts = int(prev.get("attempts") or 0) if prev else 0

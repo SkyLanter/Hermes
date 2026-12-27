@@ -260,6 +260,124 @@ class TriggerTests(Base):
         self.assertEqual(r["reason"], "event ignored: chat")
         self.assertEqual(launch.calls, [])
 
+    def test_real_entry_lookup_pr_info_real_parser(self):
+        class P:
+            returncode = 0
+            stdout = json.dumps({"sha": SHA, "branch": "parallel-launch", "labels": ["prio"]})
+            stderr = ""
+        saved = hook.subprocess.run
+        seen = []
+
+        def fake_run(argv, **kw):
+            seen.append(argv)
+            return P()
+
+        hook.subprocess.run = fake_run
+        try:
+            info = hook.lookup_pr_info("skylanter/hermes", 99)
+        finally:
+            hook.subprocess.run = saved
+        self.assertEqual(info, {"sha": SHA, "branch": "parallel-launch", "labels": ["prio"]})
+        self.assertIn("headRefOid,headRefName,labels", seen[0])
+
+        class Bad(P):
+            returncode = 1
+            stdout = ""
+
+        class Garbled(P):
+            stdout = "not json"
+        hook.subprocess.run = lambda argv, **kw: Bad()
+        try:
+            self.assertIsNone(hook.lookup_pr_info("skylanter/hermes", 99))
+        finally:
+            hook.subprocess.run = lambda argv, **kw: Garbled()
+            try:
+                self.assertIsNone(hook.lookup_pr_info("skylanter/hermes", 99))
+            finally:
+                hook.subprocess.run = saved
+
+    def test_real_entry_parallel_stream_triggers_with_real_lookup_parser(self):
+        class P:
+            returncode = 0
+            stdout = json.dumps({"sha": SHA, "branch": "parallel-launch", "labels": []})
+            stderr = ""
+        launch = Launcher()
+        saved = hook.subprocess.run
+        hook.subprocess.run = lambda argv, **kw: P()
+        try:
+            r = hook.on_pr_opened(self.state_root, self.entry(99), repo_dir=self.root,
+                                  roster=self.roster, config=self.config, launcher=launch)
+        finally:
+            hook.subprocess.run = saved
+        self.assertTrue(r["triggered"])
+        self.assertEqual(r["sha"], SHA)
+        self.assertEqual(len(launch.calls), 1)
+
+    def test_info_lookup_failure_logs_and_records_pending(self):
+        launch = Launcher()
+        logs = []
+        r = hook.on_pr_opened(self.state_root, self.entry(99), repo_dir=self.root, roster=self.roster,
+                              config=self.config, launcher=launch, info_lookup=lambda repo, n: None,
+                              log=logs.append)
+        self.assertFalse(r["triggered"])
+        self.assertEqual(r["reason"], "info lookup failed")
+        st = self.state()
+        pk = hook.pending_key("skylanter/hermes", 99)
+        self.assertEqual(st["pending"][pk]["reason"], "info lookup failed")
+        self.assertEqual(st["pending"][pk]["lookup_attempts"], 1)
+        self.assertTrue(any("info lookup failed" in line for line in logs))
+        # tick retries the lookup and launches once it succeeds
+        out = hook.tick(self.state_root, repo_dir=self.root, roster=self.roster, config=self.config,
+                        launcher=launch, now=2_000_000_000,
+                        info_lookup=lambda repo, n: {"sha": SHA, "branch": "parallel-launch", "labels": []})
+        self.assertEqual(len(out["pending"]), 1)
+        self.assertTrue(out["pending"][0]["triggered"])
+        self.assertNotIn(pk, self.state()["pending"])
+        self.assertEqual(len(launch.calls), 1)
+
+    def test_successful_info_lookup_nonmatch_clears_pending(self):
+        launch = Launcher()
+        hook.on_pr_opened(self.state_root, self.entry(99), repo_dir=self.root, roster=self.roster,
+                          config=self.config, launcher=launch, info_lookup=lambda repo, n: None)
+        pk = hook.pending_key("skylanter/hermes", 99)
+        self.assertIn(pk, self.state()["pending"])
+        r = hook.on_pr_opened(self.state_root, self.entry(99), repo_dir=self.root, roster=self.roster,
+                              config=self.config, launcher=launch,
+                              info_lookup=lambda repo, n: {"sha": SHA, "branch": "feature/other", "labels": []})
+        self.assertFalse(r["triggered"])
+        self.assertEqual(r["reason"], "not priority")
+        self.assertNotIn(pk, self.state()["pending"])
+        self.assertEqual(launch.calls, [])
+
+    def test_pending_with_no_cli_backs_off_and_stops_calling_gh(self):
+        (self.root / "orchestrator" / "review_loop.py").unlink()
+        launch = Launcher()
+        r = hook.on_pr_opened(self.state_root, self.pr(13), repo_dir=self.root, roster=self.roster,
+                              config=self.config, launcher=launch, now=1000)
+        self.assertEqual(r["reason"], "no loop cli available")
+        pk = hook.pending_key("skylanter/hermes", 13)
+        self.assertEqual(self.state()["pending"][pk]["lookup_attempts"], 1)
+        lookups = []
+
+        def sha_lookup(repo, n):
+            lookups.append((repo, n))
+            return SHA
+
+        # before the backoff window: no lookup at all
+        hook.tick(self.state_root, repo_dir=self.root, roster=self.roster, config=self.config,
+                  launcher=launch, now=1030, retry_backoff_s=60, sha_lookup=sha_lookup)
+        self.assertEqual(lookups, [])
+        # after the window: one lookup, still no CLI -> pending updated, backoff restarts
+        hook.tick(self.state_root, repo_dir=self.root, roster=self.roster, config=self.config,
+                  launcher=launch, now=1061, retry_backoff_s=60, sha_lookup=sha_lookup)
+        self.assertEqual(len(lookups), 1)
+        self.assertEqual(self.state()["pending"][pk]["lookup_attempts"], 2)
+        # immediate next tick: no new lookup
+        hook.tick(self.state_root, repo_dir=self.root, roster=self.roster, config=self.config,
+                  launcher=launch, now=1062, retry_backoff_s=60, sha_lookup=sha_lookup)
+        self.assertEqual(len(lookups), 1)
+        self.assertEqual(launch.calls, [])
+
     def test_repo_full_name_override_cannot_leave_roster_repo(self):
         launch = Launcher()
         r = hook.on_pr_opened(self.state_root, self.pr(26), repo_dir=self.root, roster=self.roster,
