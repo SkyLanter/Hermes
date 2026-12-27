@@ -17,5 +17,6 @@
     }
   ],
   "loop_state": "C:/AI/orchestrator/state/pr-review-loop.json",
-  "timeout_s": 1800
+  "timeout_s": 1800,
+  "retry_backoff_s": 60
 }

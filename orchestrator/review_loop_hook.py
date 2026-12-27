@@ -4,25 +4,33 @@
 Owns the wiring only. The loop runner and reviewers live in other files
 (orchestrator/review_loop.py or orchestrator/pr_review_loop_cli.py); this module
 decides whether a PR is priority, calls that CLI once per PR head, and records
-what it called.
+what it called. It never merges anything; the merge policy lives in the loop
+engine (engine contract: exit 0 progressing/ok, 2 blocked, 3 deferred).
 
-Called by the orchestrator's PR-opened path and post-job (job done) path, with no
-human ask:
+Called by the orchestrator's PR-opened path, post-job (job done) path and on
+every advance() tick:
 
     review_loop_hook.on_pr_opened(root, pr)
     review_loop_hook.on_job_done(root, plan)
+    review_loop_hook.tick(root)                      # retries, per tick, with backoff
 
 Roster: orchestrator/priority_review_roster.json
 Config: orchestrator/priority_review_workflow.json
 
-The loop CLI is launched detached (Popen, output to a log file beside the state
-file) so advance() never waits on a review loop. A claim is written to the state
-file before launch, so a crash between claim and launch never runs the loop twice
-for the same head, and the same head is skipped while its process is alive. A PR
-entry from the orchestrator has no head sha, so the head sha is looked up with gh
-when missing; if the lookup fails the event is logged and nothing is triggered.
-A launch error or a stale claim (process gone) is retried on later events, up to
-MAX_LAUNCH_ATTEMPTS per head.
+The loop CLI is launched detached (Popen of a small wrapper, output to a log
+file per repo/PR/sha/attempt beside the state file) so advance() never waits on
+a review loop. The wrapper enforces timeout_s, kills the child on timeout and
+writes the exit code to <log>.result.json. A claim is written to the state file
+before launch. A head is skipped while its process is alive and once its exit
+code is final (0 or 2); a launch error, a stale claim (process gone), a
+non-final exit code or a failed head-sha lookup is retried on later tick() calls
+with exponential backoff, up to MAX_LAUNCH_ATTEMPTS per head.
+
+A real orchestrator entry from collect_signals is {num, repo, title, detail}: it
+has no head sha, branch or labels. The head sha is looked up with gh; for a PR
+in the roster repo that is not matched by number, headRefName and labels are
+looked up too so the named stream can match. A failed lookup is logged and
+nothing is launched.
 
 CLI:
     python orchestrator/review_loop_hook.py --event pr_opened --pr 26 --sha <sha> --title "..." --branch "..."
@@ -48,10 +56,12 @@ CONFIG_PATH = HERE / "priority_review_workflow.json"
 STATE_SCHEMA = "hermes-review-hook-state/1"
 ROSTER_SCHEMA = "hermes-priority-review-roster/1"
 CONFIG_SCHEMA = "hermes-priority-review-workflow/1"
-OK_RC = (0, 2, 3)  # runner: 0 merged, 2 blocked; engine CLI: 3 deferred
+FINAL_RC = (0, 2)      # engine CLI: 0 progressing/ok, 2 blocked; both final for this head
+DEFERRED_RC = 3        # engine CLI: 3 deferred; retried on a later tick
 MAX_LAUNCH_ATTEMPTS = 3
+DEFAULT_RETRY_BACKOFF_S = 60
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-SHA_LOOKUP_TIMEOUT_S = 30
+LOOKUP_TIMEOUT_S = 30
 
 
 def _read_json(path, default=None):
@@ -74,6 +84,10 @@ def _atomic_write(path: Path, text: str) -> None:
         except OSError:
             pass
         raise
+
+
+def _save_state(path: Path, state: dict) -> None:
+    _atomic_write(path, json.dumps(state, indent=2, sort_keys=True) + "\n")
 
 
 def load_roster(path=None) -> dict:
@@ -102,6 +116,7 @@ def load_config(path=None) -> dict:
     doc.setdefault("enabled", True)
     doc.setdefault("state_file", "orchestrator/review_loop_hook_state.json")
     doc.setdefault("timeout_s", 1800)
+    doc.setdefault("retry_backoff_s", DEFAULT_RETRY_BACKOFF_S)
     doc.setdefault("loop_state", "")
     base = p.parent
     doc["roster_path"] = str((base / doc["roster"]).resolve()) if doc.get("roster") else None
@@ -154,6 +169,10 @@ def pr_repo(pr) -> str:
     return text if re.fullmatch(r"[^/\s]+/[^/\s]+", text) else ""
 
 
+def _has_branch_or_labels(pr) -> bool:
+    return bool(pr.get("headRefName") or pr.get("branch") or _labels(pr))
+
+
 def is_priority_pr(pr, roster=None) -> bool:
     """True when the PR is in the roster repo and its number is listed or it
     belongs to a named priority stream (exact branch, branch prefix or label)."""
@@ -174,23 +193,46 @@ def is_priority_pr(pr, roster=None) -> bool:
     return False
 
 
-def lookup_head_sha(repo: str, number: int) -> str:
-    """Head SHA of a PR via gh, or '' when it cannot be read or is malformed."""
+def _gh_pr_view(repo: str, number: int, fields: str, jq: str):
     try:
         proc = subprocess.run(
-            ["gh", "pr", "view", str(int(number)), "-R", str(repo), "--json", "headRefOid",
-             "--jq", ".headRefOid"],
-            capture_output=True, text=True, timeout=SHA_LOOKUP_TIMEOUT_S)
+            ["gh", "pr", "view", str(int(number)), "-R", str(repo), "--json", fields, "--jq", jq],
+            capture_output=True, text=True, timeout=LOOKUP_TIMEOUT_S)
     except Exception:
-        return ""
+        return None
     if getattr(proc, "returncode", 1) != 0:
-        return ""
-    sha = (getattr(proc, "stdout", "") or "").strip().lower()
+        return None
+    out = (getattr(proc, "stdout", "") or "").strip()
+    return out or None
+
+
+def lookup_head_sha(repo: str, number: int) -> str:
+    """Head SHA of a PR via gh, or '' when it cannot be read or is malformed."""
+    out = _gh_pr_view(repo, number, "headRefOid", ".headRefOid")
+    sha = (out or "").strip().lower()
     return sha if SHA_RE.fullmatch(sha) else ""
+
+
+def lookup_pr_info(repo: str, number: int) -> dict:
+    """{sha, branch, labels} for a PR via gh; {} when it cannot be read."""
+    out = _gh_pr_view(repo, number, "headRefOid,headRefName,labels",
+                      "{sha: .headRefOid, branch: .headRefName, labels: [.labels[].name]}")
+    doc = _read_json(out) if out else None
+    if not isinstance(doc, dict):
+        return {}
+    sha = str(doc.get("sha") or "").strip().lower()
+    labels = doc.get("labels") if isinstance(doc.get("labels"), list) else []
+    return {"sha": sha if SHA_RE.fullmatch(sha) else "",
+            "branch": str(doc.get("branch") or "").strip(),
+            "labels": [str(x) for x in labels]}
 
 
 def state_key(repo: str, number: int, sha: str) -> str:
     return f"{str(repo).lower()}#{number}@{str(sha).lower()}"
+
+
+def pending_key(repo: str, number: int) -> str:
+    return f"{str(repo).lower()}#{number}"
 
 
 def resolve_loop_command(config, repo_dir: Path, pr: int, repo: str, python: str = None):
@@ -226,13 +268,15 @@ def _load_state(path: Path):
     """(state dict, None) or (None, reason) when the file exists but cannot be trusted."""
     p = Path(path)
     if not p.exists():
-        return {"schema": STATE_SCHEMA, "triggered": {}}, None
+        return {"schema": STATE_SCHEMA, "triggered": {}, "pending": {}}, None
     try:
         doc = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         return None, f"{type(exc).__name__}: {exc}"
     if not isinstance(doc, dict) or doc.get("schema") != STATE_SCHEMA or not isinstance(doc.get("triggered"), dict):
         return None, "wrong state schema"
+    if not isinstance(doc.get("pending"), dict):
+        doc["pending"] = {}
     return doc, None
 
 
@@ -270,17 +314,33 @@ def _pid_alive(pid) -> bool:
         return False
 
 
-# Runs the loop CLI as a child and records its exit code beside the log, so a
-# detached launch can still tell a good exit from a failed one on a later tick.
+# Runs the loop CLI as a child, enforces the timeout, kills the child on
+# timeout and records the exit code beside the log, so a detached launch can
+# still tell a good exit from a failed or timed-out one on a later tick.
 _LAUNCH_WRAPPER = (
     "import json, subprocess, sys, time\n"
-    "res, argv = sys.argv[1], json.loads(sys.argv[2])\n"
+    "res, argv, timeout = sys.argv[1], json.loads(sys.argv[2]), float(sys.argv[3])\n"
+    "rc, timed_out = 97, False\n"
     "try:\n"
-    "    rc = subprocess.run(argv).returncode\n"
+    "    proc = subprocess.Popen(argv)\n"
+    "    try:\n"
+    "        rc = proc.wait(timeout=timeout)\n"
+    "    except subprocess.TimeoutExpired:\n"
+    "        timed_out = True\n"
+    "        rc = 124\n"
+    "        try:\n"
+    "            proc.kill()\n"
+    "        except Exception:\n"
+    "            pass\n"
+    "        try:\n"
+    "            proc.wait(timeout=10)\n"
+    "        except Exception:\n"
+    "            pass\n"
     "except Exception:\n"
     "    rc = 97\n"
     "try:\n"
-    "    open(res, 'w', encoding='utf-8').write(json.dumps({'rc': rc, 'ended_at': time.time()}))\n"
+    "    open(res, 'w', encoding='utf-8').write(json.dumps("
+    "{'rc': rc, 'timed_out': timed_out, 'ended_at': time.time()}))\n"
     "except OSError:\n"
     "    pass\n"
     "sys.exit(0)\n"
@@ -291,7 +351,7 @@ def launch_result_path(log_path: str) -> str:
     return str(log_path) + ".result.json"
 
 
-def _launch_detached(argv, cwd: str, log_path: str) -> dict:
+def _launch_detached(argv, cwd: str, log_path: str, timeout_s=None) -> dict:
     """Start argv detached through the exit-code wrapper, output to log_path, return at once."""
     lp = Path(log_path)
     lp.parent.mkdir(parents=True, exist_ok=True)
@@ -306,11 +366,13 @@ def _launch_detached(argv, cwd: str, log_path: str) -> dict:
         kw["creationflags"] = flags
     else:
         kw["start_new_session"] = True
+    timeout = float(timeout_s if timeout_s is not None else 1800)
     with open(lp, "a", encoding="utf-8") as fh:
-        fh.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} launch: {argv}\n")
+        fh.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} launch: {argv} timeout={timeout}\n")
         fh.flush()
         kw["stdout"] = fh
-        proc = subprocess.Popen([sys.executable, "-c", _LAUNCH_WRAPPER, res_path, json.dumps(list(argv))], **kw)
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _LAUNCH_WRAPPER, res_path, json.dumps(list(argv)), str(timeout)], **kw)
     return {"pid": proc.pid, "rc": None, "log": str(lp)}
 
 
@@ -326,16 +388,22 @@ def _read_launch_result(log_path) -> dict | None:
     return None
 
 
+def _result_path_for(spath: Path, repo: str, number: int, sha: str, attempts: int) -> Path:
+    slug = re.sub(r"[^a-z0-9]+", "_", str(repo).lower()).strip("_") or "repo"
+    return spath.parent / "review_loop_logs" / f"{slug}-pr{number}-{sha[:12]}-a{attempts}.log"
+
+
 def trigger_review_loop(pr, *, repo_dir=None, state_root=None, roster=None, config=None,
-                        event="pr_opened", launcher=None, sha_lookup=None, now=None, log=None,
-                        repo_full_name="", python=None, max_attempts=MAX_LAUNCH_ATTEMPTS) -> dict:
+                        event="pr_opened", launcher=None, sha_lookup=None, info_lookup=None,
+                        now=None, log=None, repo_full_name="", python=None,
+                        max_attempts=MAX_LAUNCH_ATTEMPTS) -> dict:
     """Call the loop CLI for this PR when it is priority and this head was not seen.
 
     Returns {pr, repo, sha, triggered, ok, reason, engine, argv, rc, pid, log}. A
-    launch is claimed in the state file before the process starts; a second call
-    for the same repo, PR and head is skipped while its process is alive or after
-    max_attempts. A failed launch or a claim whose process is gone is retried on a
-    later event (bounded by max_attempts).
+    launch is claimed in the state file before the process starts. A head is
+    skipped while its process is alive and once its exit code is final (0 or 2);
+    a launch error, a stale claim, a non-final exit code or a failed head-sha
+    lookup is retried on later calls or tick() calls, up to max_attempts.
     """
     roster = roster if isinstance(roster, dict) and "priority_prs" in roster else load_roster()
     config = config if isinstance(config, dict) and "loop_cli" in config else load_config()
@@ -347,16 +415,42 @@ def trigger_review_loop(pr, *, repo_dir=None, state_root=None, roster=None, conf
     if not config.get("enabled", True):
         base["reason"] = "disabled"
         return base
-    if not is_priority_pr(pr, roster):
+    if not roster.get("repo") or repo != str(roster["repo"]).lower():
         base["reason"] = "not priority"
         return base
     if event and event not in (config.get("events") or []):
         base["reason"] = f"event ignored: {event}"
         return base
-    sha = pr_sha(pr) or (sha_lookup or lookup_head_sha)(repo, number)
+    pr_view = pr if isinstance(pr, dict) else {}
+    priority = is_priority_pr(pr_view, roster)
+    info = None
+    if not priority and number is not None and not _has_branch_or_labels(pr_view):
+        info = (info_lookup or lookup_pr_info)(repo, number)
+        if info:
+            pr_view = dict(pr_view)
+            if info.get("sha"):
+                pr_view["headRefOid"] = info["sha"]
+            if info.get("branch"):
+                pr_view["headRefName"] = info["branch"]
+            if info.get("labels"):
+                pr_view["labels"] = info["labels"]
+            priority = is_priority_pr(pr_view, roster)
+    if not priority:
+        base["reason"] = "not priority"
+        return base
+    at = time.time() if now is None else now
+    spath = _state_path(state_root, config)
+    sha = pr_sha(pr_view) or ((info or {}).get("sha") or "") or (sha_lookup or lookup_head_sha)(repo, number)
     sha = str(sha or "").strip().lower()
     if not SHA_RE.fullmatch(sha):
         base["reason"] = "no head sha"
+        state, err = _load_state(spath)
+        if state is not None and number is not None:
+            pk = pending_key(repo, number)
+            prev_p = state["pending"].get(pk) if isinstance(state["pending"].get(pk), dict) else {}
+            state["pending"][pk] = {"pr": number, "repo": repo, "event": event,
+                                    "lookup_attempts": int(prev_p.get("lookup_attempts") or 0) + 1, "at": at}
+            _save_state(spath, state)
         if log:
             log(f"REVIEW-HOOK pr #{number} {event}: no head sha for {repo}; skipping")
         return base
@@ -368,33 +462,34 @@ def trigger_review_loop(pr, *, repo_dir=None, state_root=None, roster=None, conf
             log(f"REVIEW-HOOK pr #{number} {event} sha={sha[:12]}: no loop cli available in {repo_dir}")
         return base
     base["engine"], base["argv"] = engine, argv
-    spath = _state_path(state_root, config)
     state, err = _load_state(spath)
     if state is None:
         base["reason"] = f"state unreadable: {err}"
         if log:
             log(f"REVIEW-HOOK pr #{number} {event}: state file {spath} unreadable ({err}); not launching")
         return base
+    if number is not None:
+        state["pending"].pop(pending_key(repo, number), None)
     key = state_key(repo, number, sha)
     prev = state["triggered"].get(key) if isinstance(state["triggered"].get(key), dict) else None
     attempts = int(prev.get("attempts") or 0) if prev else 0
     if prev:
-        status = prev.get("status")
         outcome = _read_launch_result(prev.get("log"))
         if outcome is not None:
             rc = outcome["rc"]
             prev.update(status="finished", rc=rc)
-            state["triggered"][key] = prev
-            _atomic_write(spath, json.dumps(state, indent=2, sort_keys=True) + "\n")
-            base["rc"] = rc
-            if rc in OK_RC:
+            if rc in FINAL_RC:
+                _save_state(spath, state)
+                base["rc"] = rc
                 base["reason"] = "already triggered"
                 base.update(ok=True, pid=prev.get("pid"), log=prev.get("log"))
                 return base
             if attempts >= int(max_attempts):
+                _save_state(spath, state)
+                base["rc"] = rc
                 base["reason"] = f"retries exhausted (last rc {rc})"
                 return base
-        elif status == "started" and _pid_alive(prev.get("pid")):
+        elif prev.get("status") == "started" and _pid_alive(prev.get("pid")):
             base["reason"] = "already triggered"
             base.update(ok=True, rc=0, pid=prev.get("pid"), log=prev.get("log"))
             return base
@@ -402,14 +497,15 @@ def trigger_review_loop(pr, *, repo_dir=None, state_root=None, roster=None, conf
             base["reason"] = "retries exhausted"
             return base
     attempts += 1
-    at = time.time() if now is None else now
-    log_path = str(spath.parent / "review_loop_hook.log")
+    log_path = str(_result_path_for(spath, repo, number, sha, attempts))
+    Path(log_path).parent.mkdir(parents=True, exist_ok=True)
     rec = {"pr": number, "repo": repo, "sha": sha, "event": event, "engine": engine, "argv": argv,
-           "status": "claim", "attempts": attempts, "at": at}
+           "status": "claim", "attempts": attempts, "at": at, "log": log_path}
     state["triggered"][key] = rec
-    _atomic_write(spath, json.dumps(state, indent=2, sort_keys=True) + "\n")
+    _save_state(spath, state)
     try:
-        res = (launcher or _launch_detached)(argv, cwd=str(repo_dir), log_path=log_path)
+        res = (launcher or _launch_detached)(argv, cwd=str(repo_dir), log_path=log_path,
+                                             timeout_s=int(config.get("timeout_s") or 1800))
         pid = int(res.get("pid")) if res.get("pid") else None
         rc = res.get("rc")
         rec.update(status="started", pid=pid, rc=rc, log=res.get("log") or log_path, started_at=at)
@@ -419,11 +515,70 @@ def trigger_review_loop(pr, *, repo_dir=None, state_root=None, roster=None, conf
         rec.update(status="launch_error", error=f"{type(exc).__name__}: {exc}", log=log_path)
         base.update(triggered=False, ok=False, reason=f"error: {type(exc).__name__}: {exc}", log=log_path)
     state["triggered"][key] = rec
-    _atomic_write(spath, json.dumps(state, indent=2, sort_keys=True) + "\n")
+    _save_state(spath, state)
     if log:
         log(f"REVIEW-HOOK pr #{number} {event} sha={sha[:12]} engine={engine} "
             f"status={rec['status']} attempts={attempts} reason={base['reason']}")
     return base
+
+
+def tick(root, *, repo_dir=None, roster=None, config=None, launcher=None, info_lookup=None,
+         sha_lookup=None, now=None, log=None, max_attempts=MAX_LAUNCH_ATTEMPTS,
+         retry_backoff_s=None) -> dict:
+    """Per-tick sweep: retry failed/stale/non-final heads and pending sha lookups.
+
+    Backoff after attempt N is retry_backoff_s * 2^(N-1); a record is retried on
+    the first tick at or after its last attempt plus that wait, up to max_attempts.
+    """
+    roster = roster if isinstance(roster, dict) and "priority_prs" in roster else load_roster()
+    config = config if isinstance(config, dict) and "loop_cli" in config else load_config()
+    now = time.time() if now is None else now
+    cfg_backoff = config.get("retry_backoff_s")
+    backoff = float(retry_backoff_s if retry_backoff_s is not None
+                    else (DEFAULT_RETRY_BACKOFF_S if cfg_backoff is None else cfg_backoff))
+    spath = _state_path(root, config)
+    state, err = _load_state(spath)
+    out = {"retried": [], "pending": []}
+    if state is None:
+        if log:
+            log(f"REVIEW-HOOK tick: state file {spath} unreadable ({err}); not retrying")
+        return out
+    for rec in list(state["triggered"].values()):
+        if not isinstance(rec, dict) or not rec.get("sha"):
+            continue
+        outcome = _read_launch_result(rec.get("log"))
+        if outcome is not None and outcome["rc"] in FINAL_RC:
+            continue
+        if outcome is None and rec.get("status") == "started" and _pid_alive(rec.get("pid")):
+            continue
+        attempts = int(rec.get("attempts") or 1)
+        if attempts >= int(max_attempts):
+            continue
+        last = rec.get("started_at") or rec.get("at") or 0
+        if (now - float(last)) < backoff * (2 ** (attempts - 1)):
+            continue
+        pr = {"number": rec.get("pr"), "repo": rec.get("repo"), "headRefOid": rec.get("sha")}
+        res = trigger_review_loop(pr, state_root=root, repo_dir=repo_dir, roster=roster, config=config,
+                                  event=rec.get("event") or "job_done", launcher=launcher,
+                                  sha_lookup=sha_lookup, now=now, log=log, max_attempts=max_attempts)
+        if res.get("triggered") or "relaunch" in str(res.get("reason")):
+            out["retried"].append(res)
+    for pk, prec in list(state["pending"].items()):
+        if not isinstance(prec, dict) or prec.get("pr") is None:
+            continue
+        lookups = int(prec.get("lookup_attempts") or 1)
+        if lookups >= int(max_attempts):
+            continue
+        if (now - float(prec.get("at") or 0)) < backoff * (2 ** (lookups - 1)):
+            continue
+        pr = {"number": prec.get("pr"), "repo": prec.get("repo")}
+        res = trigger_review_loop(pr, state_root=root, repo_dir=repo_dir, roster=roster, config=config,
+                                  event=prec.get("event") or "job_done", launcher=launcher,
+                                  info_lookup=info_lookup, sha_lookup=sha_lookup, now=now, log=log,
+                                  max_attempts=max_attempts)
+        if res.get("triggered"):
+            out["pending"].append(res)
+    return out
 
 
 def on_pr_opened(root, pr, *, repo_dir=None, **kw) -> dict:
@@ -453,6 +608,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--state-root", default="", help="root holding orchestrator state (default: repo dir)")
     p.add_argument("--roster", default="")
     p.add_argument("--config", default="")
+    p.add_argument("--tick", action="store_true", help="run the retry sweep instead of an event")
     return p
 
 
@@ -466,6 +622,9 @@ def main(argv=None) -> int:
         return 1
     repo_dir = Path(a.repo_dir).resolve() if a.repo_dir else HERE.parent
     root = Path(a.state_root).resolve() if a.state_root else repo_dir
+    if a.tick:
+        print(json.dumps({"ok": True, "result": tick(root, repo_dir=repo_dir, roster=roster, config=config)}))
+        return 0
     if a.event == "job_done":
         try:
             plan = json.loads(Path(a.plan_file).read_text(encoding="utf-8")) if a.plan_file else {"opened_prs": []}
@@ -479,9 +638,9 @@ def main(argv=None) -> int:
     if not a.pr:
         print(json.dumps({"ok": False, "error": "--pr is required for pr_opened"}))
         return 1
-    pr = {"number": a.pr, "headRefOid": a.sha, "title": a.title, "headRefName": a.branch}
-    res = on_pr_opened(root, pr, repo_dir=repo_dir, roster=roster, config=config,
-                       repo_full_name=a.repo_full_name)
+    pr = {"number": a.pr, "headRefOid": a.sha, "title": a.title, "headRefName": a.branch,
+          "repo": a.repo_full_name}
+    res = on_pr_opened(root, pr, repo_dir=repo_dir, roster=roster, config=config)
     print(json.dumps({"ok": True, "result": res}))
     return 0
 

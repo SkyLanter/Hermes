@@ -1638,6 +1638,12 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
             except Exception as e:
                 log(f"REVIEW-HOOK job_done failed for {plan.get('work_id')}: {type(e).__name__}: {e}")
 
+    # Priority review loop: retry failed or stale launches on every tick (with backoff).
+    try:
+        review_loop_hook.tick(root, log=log)
+    except Exception as e:
+        log(f"REVIEW-HOOK tick failed: {type(e).__name__}: {e}")
+
     # Hyper active host tick: wake report, provider order and auto workflow over the live files.
     hyper_wire.host_tick(root, queue, results_root, log=log, now=time.time())
     return queued_total
