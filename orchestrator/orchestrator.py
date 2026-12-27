@@ -29,7 +29,9 @@ BAD = {"failed", "cancelled", "dropped", "parked", "review-failed", "needs-retar
 KINDS = ("game-design", "game-build", "game-polish", "game-packaging", "writing", "research", "coding", "review")
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 
-VERDICT_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?verdict(?:\*\*)?\s*:\s*(PASS|FAIL)\b(.*)$")
+VERDICT_RE = re.compile(
+    r"(?im)^\s*(?:#{1,6}\s*)?(?:[-*]\s*)?(?:\*\*)?verdict(?:\*\*)?\s*:?\s*(?:\*\*)?\s*(PASS|FAIL)\b(.*)$"
+)
 HEADING_FAIL_RE = re.compile(r"(?i)^#+\s+.*\b(fail|failed)\b")
 SUMMARY_FAIL_RE = re.compile(
     r"(?i)\b(check|test|verdict|gate|verification|agreement|qa|outcome|status)\s+(fail|failed)\b"
@@ -38,6 +40,45 @@ SUMMARY_FAIL_RE = re.compile(
 NON_SUMMARY_HEADING_RE = re.compile(
     r"(?i)^#+\s+(loop|loops|loop table|verification|verify|numbers ledger|number ledger|open items|open problems)\b"
 )
+# Plain section labels without markdown heading marks ("Loop table:", "Open problems:", "**Verification:**").
+PLAIN_SECTION_RE = re.compile(r"(?i)^(?:\*\*)?([A-Za-z][A-Za-z0-9 _/()-]{0,60}?)(?:\*\*)?\s*:\s*$")
+NON_SUMMARY_LABEL_RE = re.compile(
+    r"(?i)^(loop|loops|loop table|verification|verify|numbers ledger|number ledger|open items|open problems)\b"
+)
+# Failure-intent parsing: zero counts mean success, not failure ("FAILED 0", "failures=0", "0 failed").
+_ZERO_FAIL_COUNT_RE = re.compile(
+    r"(?i)\b(?:fail|fails|failed|failing|failure|failures)\s*[:=\-\u2013\u2014]?\s*0\b"
+    r"|\b0\s+(?:fail|fails|failed|failing|failure|failures)\b"
+    r"|\b0\s*(?:/|of)\s*\d+\s*(?:(?:checks?|tests?|pieces?|subjobs?|jobs?|items?)\s+)?(?:fail|fails|failed|failure|failures)\b"
+    r"|\b(?:zero|no)\s+(?:fail|fails|failed|failure|failures|failed\s+tests?|test\s+failures?)\b"
+)
+_PAREN_COUNTS_RE = re.compile(
+    r"(?i)\b(?:failed|fail|fails|failure|failures)\s*\(\s*((?:(?:failures?|errors?|skipped?)\s*[:=]?\s*\d+\s*,?\s*)+)\)"
+)
+_FAIL_TOKEN_RE = re.compile(r"(?i)\b(?:fail|failed)\b")
+
+
+def _strip_zero_failure_counts(line: str) -> str:
+    """Remove zero-failure count phrases so they cannot be read as a failure."""
+    def paren(m):
+        nums = re.findall(r"\d+", m.group(1))
+        return "" if nums and all(int(n) == 0 for n in nums) else m.group(0)
+    line = _PAREN_COUNTS_RE.sub(paren, line)
+    return _ZERO_FAIL_COUNT_RE.sub(" ", line)
+
+
+def _heading_reports_failure(line: str) -> bool:
+    """A heading reports failure only when a real failure word remains after zero counts are dropped."""
+    cleaned = _strip_zero_failure_counts(line)
+    return bool(_FAIL_TOKEN_RE.search(cleaned))
+
+
+def _line_reports_failure(line: str) -> bool:
+    """A body line reports failure only on explicit failure wording; zero counts and result headings pass."""
+    cleaned = _strip_zero_failure_counts(line)
+    if not cleaned.strip():
+        return False
+    return bool(SUMMARY_FAIL_RE.search(cleaned) or re.search(r"\bFAILED\b", cleaned))
 # Placement wording (v4.1). Only EXPLICIT pins count: a machine name on its own is just a mention.
 # W2 / W1 / WALL name worker machines (NUC 2, NUC 3, NUC 4, nuc-2, nuc2, worker-3 ...).
 # pre-proactive v1 recognized only 2 and 3; now any worker number except 1 (registry decides who is eligible).
@@ -722,17 +763,28 @@ def check_result_content(folder: Path, device: str = "", cache=None):
     has_pass = any(m.group(1).upper() == "PASS" for m in matches)
 
     in_non_summary = False
+    in_plain_section = False
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
             continue
         if line.startswith("#"):
-            if HEADING_FAIL_RE.search(line):
+            if _heading_reports_failure(line):
                 return False, f"result.md heading reports failure: {line[:140]}"
             in_non_summary = bool(NON_SUMMARY_HEADING_RE.search(line))
+            in_plain_section = False
             continue
+        label = PLAIN_SECTION_RE.match(line)
+        if label:
+            if NON_SUMMARY_LABEL_RE.search(label.group(1)):
+                in_non_summary = True
+                in_plain_section = True
+                continue
+            if in_plain_section:
+                in_non_summary = False
+                in_plain_section = False
         if not in_non_summary:
-            if SUMMARY_FAIL_RE.search(line) or re.search(r"\bFAILED\b", line):
+            if _line_reports_failure(line):
                 return False, f"result.md reports a failed check: {line[:140]}"
 
     bf = folder / "brief.md"
@@ -1261,75 +1313,81 @@ def _all_reports(plan: dict):
 # ---- end smart milestone filter ----
 
 
-# ---- hn-test report sender (Sonnet j52 design, connection from proven probe) ----
+# ---- report-to-vault sender: blocked and finished notices go to the Obsidian note, never to chat ----
+DEFAULT_REPORT_NOTE = Path(r"C:/Users/skyla/Documents/HermesVault/03-NOTES/HERMES-ORCH-REPORT.md")
+PT = datetime.timezone(datetime.timedelta(hours=-8))
+REPORT_STATES = {"done": "finished", "already-done": "finished", "finished": "finished",
+                 "blocked": "blocked", "rejected": "blocked", "failed": "blocked"}
+
+
+def report_note_path(od: Path, override=None):
+    """Vault note that receives the plain report lines. Override, then od/report-note.txt, then the vault path."""
+    if override:
+        return Path(override)
+    p = od / "report-note.txt"
+    if p.exists():
+        return Path(p.read_text(encoding="utf-8-sig").strip())
+    return DEFAULT_REPORT_NOTE
+
+
+def report_line(wid: str, state: str, reason: str = "", when=None) -> str:
+    """One plain line: '<time> PT | <plan id> | blocked|finished | <short reason>'. Empty for other states."""
+    label = REPORT_STATES.get(str(state or "").strip().lower())
+    if not label:
+        return ""
+    ts = when or datetime.datetime.now(PT)
+    if isinstance(ts, (int, float)):
+        ts = datetime.datetime.fromtimestamp(ts, PT)
+    elif ts.tzinfo is not None:
+        ts = ts.astimezone(PT)
+    short = _one_line(reason, 160)
+    return f"{ts.strftime('%Y-%m-%d %H:%M PT')} | {_one_line(wid, 80)} | {label} | {short}".rstrip(" |")
+
+
+def append_report_note(note: Path, line: str) -> bool:
+    """Append one line to the note; create the folder and file when missing."""
+    if not line:
+        return False
+    note.parent.mkdir(parents=True, exist_ok=True)
+    with note.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write(line + "\n")
+    return True
+
+
 def report_since(od: Path):
-    """When reporting was switched on. None means off."""
-    conf, mark = od / "notify.json", od / "notify-since.txt"
-    if not conf.exists():
-        mark.unlink(missing_ok=True)
-        return None
+    """When reporting to the vault note was switched on. The marker is kept across runs."""
+    mark = od / "report-since.txt"
     if not mark.exists():
-        atomic_write(mark, str(conf.stat().st_mtime))
+        atomic_write(mark, str(time.time()))
     return float(mark.read_text(encoding="utf-8"))
 
 
-REPORT_WAIT_LIMIT = 2 * 60 * 60  # seconds of observed waiting for a reply
+def queue_report(od: Path, wid: str, state: str, label, occurrence=0, kind=None, event="", asked=False, job="",
+                 note=None):
+    """Append one blocked or finished notice to the vault note. True if a new line was written.
 
-
-def queue_report(od: Path, wid: str, state: str, label, occurrence=0, kind=None, event="", asked=False, job=""):
-    """Queue one report for a real milestone. True if a new file was written.
-
-    A filter error is raised to the caller (which logs it) and nothing is queued.
+    No chat notify payload is ever written: dedupe keys live in od/report-lines-seen.json.
     """
     dec = should_wake(wid, state=state, occurrence=occurrence, kind=kind, event=event, asked=asked)
     if not dec["wake"]:
         return False
-    box = od / "reports"
-    box.mkdir(exist_ok=True)
-    item = box / (hashlib.sha256(dec["key"].encode()).hexdigest()[:32] + ".json")
-    if item.exists():
+    line = report_line(wid, state, label or job or "")
+    if not line:
         return False
-    body = {"work_id": wid, "state": state, "occurrence": int(occurrence or 0), "kind": dec["kind"],
-            "label": _one_line(label, TEXT_LIMIT), "finished_at": now_s()}
-    if job:
-        body["job"] = _one_line(job, 120)
-    if event:
-        body["event"] = event
-    atomic_write(item, json.dumps(body))
+    key = hashlib.sha256(dec["key"].encode()).hexdigest()[:32]
+    seen_path = od / "report-lines-seen.json"
+    seen = read_json(seen_path, []) or []
+    if key in seen:
+        return False
+    if not append_report_note(report_note_path(od, note), line):
+        return False
+    seen.append(key)
+    atomic_write(seen_path, json.dumps(seen))
     return True
 
 
-RETRY_MAX_DELAY = 6 * 60 * 60
-
-
-def load_ping():
-    """progress_ping.py from beside this file: the one gate every message to Boss passes."""
-    spec = importlib.util.spec_from_file_location("progress_ping", Path(__file__).with_name("progress_ping.py"))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def retry_later(item: Path, why: str, log):
-    """A failed or refused send is kept and tried again with growing pauses; it is never written off."""
-    path = item.with_suffix(".retry")
-    tries = int((read_json(path, {}) or {}).get("tries") or 0) + 1
-    delay = min(60 * 2 ** (tries - 1), RETRY_MAX_DELAY)
-    atomic_write(path, json.dumps({"tries": tries, "at": time.time(), "next_at": time.time() + delay, "why": why}))
-    log(f"REPORT kept for retry {item.name}: try {tries}, next in {delay}s: {why}")
-
-
-def due(item: Path, conf: Path) -> bool:
-    w = read_json(item.with_suffix(".retry"))
-    if not w:
-        return True
-    # A changed notify.json or ALLOW-LIVE-CHAT may have fixed the cause: try again at once.
-    changed = max((f.stat().st_mtime for f in (conf, conf.with_name("ALLOW-LIVE-CHAT")) if f.exists()), default=0)
-    return time.time() >= float(w.get("next_at", 0)) or changed > float(w.get("at", 0))
-
-
-def send_reports(root: Path, log, cache=None):
-    """Never raises: reporting must not break the orchestrator."""
+def send_reports(root: Path, log, cache=None, note=None):
+    """Never raises: reporting must not break the orchestrator. Appends to the vault note only."""
     try:
         try:
             hyper_proactive.emit_merged_reports(root / "orchestrator", root / "orchestrator" / "prs.json", log)
@@ -1337,8 +1395,6 @@ def send_reports(root: Path, log, cache=None):
             pass
         od = root / "orchestrator"
         since = report_since(od)
-        if since is None:
-            return
         review_cfg = review_settings(od, cache)
         for p in sorted((od / "plans").glob("*.json")):
             try:
@@ -1349,80 +1405,9 @@ def send_reports(root: Path, log, cache=None):
                 new = bool(made) and datetime.datetime.fromisoformat(made).timestamp() >= int(since)  # decided_at has whole seconds
                 if new or plan.get("report_to_main"):
                     for report in plan_reports(plan, review_cfg):
-                        queue_report(od, plan["work_id"], asked=bool(plan.get("report_to_main")), **report)
+                        queue_report(od, plan["work_id"], asked=bool(plan.get("report_to_main")), note=note, **report)
             except Exception as e:
-                log(f"REPORT not queued for {p.name}: {type(e).__name__}: {e}")
-        conf = od / "notify.json"
-        cfg = read_json(conf)
-        if not isinstance(cfg, dict):
-            log("REPORT OFF: notify.json cannot be read")
-            return
-        box = od / "reports"
-        if not box.exists():
-            return
-        ping = load_ping()  # if it cannot load, reports stay queued
-        pings = str(od / "pings.json")
-        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("HERMES_")}
-        stop_at = time.time() + 60
-        queued = []
-        for item in box.glob("*.json"):
-            body = read_json(item, {}) or {}
-            queued.append((body.get("kind") not in URGENT_KINDS, item.stat().st_mtime_ns, item.name, item, body))
-        waiting_lane = False  # an earlier send is unconfirmed: only urgent reports may pass it
-        for routine, _, _, item, body in sorted(queued, key=lambda q: q[:3]):
-            sent, failed = item.with_suffix(".sent"), item.with_suffix(".failed")
-            # An older ".failed" marker stands, except a refusal, which a config fix can cure.
-            if sent.exists() or (failed.exists() and not failed.read_text(encoding="utf-8").startswith("refused")):
-                continue
-            if (routine and waiting_lane) or not due(item, conf):
-                continue
-            if time.time() > stop_at:
-                break
-            waiting = item.with_suffix(".waiting")
-            job, kind, text = body.get("work_id"), body.get("kind"), body.get("label")
-            if not waiting.exists():  # already submitted ones only need their delivery confirmed
-                gate = ping.progress_ping(job, kind, text, state_path=pings)
-                if gate["action"] == "hold":
-                    continue
-                if gate["action"] != "send":
-                    atomic_write(sent, f"{now_s()} not sent: {gate['reason']}")
-                    log(f"REPORT suppressed {item.name}: {gate['reason']}")
-                    continue
-            try:
-                r = subprocess.run([cfg.get("python") or sys.executable,
-                                    str(Path(__file__).with_name("tell_hermes.py")),
-                                    str(conf), str(item)],
-                                   capture_output=True, timeout=60, stdin=subprocess.DEVNULL, env=env,
-                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                code = r.returncode
-                said = (r.stdout.decode("utf-8", "replace").strip() or r.stderr.decode("utf-8", "replace").strip())[-300:]
-            except (OSError, subprocess.TimeoutExpired) as e:
-                code, said = 11, type(e).__name__
-            last = said.splitlines()[-1] if said else ""
-            if not last.startswith("pending waiting"):
-                log(f"REPORT ({code}) {item.name}: {said}")
-            if code == 0:
-                atomic_write(sent, now_s())
-                ping.record_ping(job, kind, text, state_path=pings)
-                for leftover in (waiting, failed, item.with_suffix(".retry")):
-                    leftover.unlink(missing_ok=True)
-            elif code == 11:
-                waiting_lane = True
-                if last.startswith("pending"):
-                    w = read_json(waiting, {}) or {}
-                    now = time.time()
-                    total = float(w.get("total", 0)) + max(0.0, min(now - float(w.get("last", now)), 60.0))
-                    if total > REPORT_WAIT_LIMIT:
-                        waiting.unlink(missing_ok=True)
-                        retry_later(item, f"no successful reply after {int(total)}s", log)
-                    else:
-                        atomic_write(waiting, json.dumps({"total": total, "last": now}))
-            else:
-                waiting.unlink(missing_ok=True)
-                if code == 12:  # the turn itself failed: the next try needs a fresh message id
-                    body["resend"] = int(body.get("resend") or 0) + 1
-                    atomic_write(item, json.dumps(body))
-                retry_later(item, last or f"exit {code}", log)
+                log(f"REPORT not appended for {p.name}: {type(e).__name__}: {e}")
     except Exception as e:
         try:
             log(f"REPORT step failed: {type(e).__name__}: {e}")
