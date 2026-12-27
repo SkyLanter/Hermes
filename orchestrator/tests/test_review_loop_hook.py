@@ -44,7 +44,7 @@ class Base(unittest.TestCase):
         self.roster = hook.load_roster()
         self.config = hook.load_config()
         self.state_root = self.root / "jobroot"
-        self.no_info = lambda repo, n: {}
+        self.no_info = lambda repo, n: {"sha": "", "branch": "", "labels": []}
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -750,6 +750,297 @@ class OrchestratorIntegrationTests(Base):
             hook.lookup_pr_info = saved
         self.assertFalse(r["triggered"])
         self.assertEqual(r["reason"], "not priority")
+
+
+class LookupAndPendingTests(Base):
+    def test_lookup_pr_info_parses_real_gh_json_text(self):
+        saved = hook._gh_pr_view
+        hook._gh_pr_view = lambda repo, n, fields, jq: json.dumps(
+            {"sha": SHA, "branch": "parallel-launch/step-2", "labels": ["parallel-launch", "ci"]})
+        try:
+            info = hook.lookup_pr_info("SkyLanter/Hermes", 99)
+        finally:
+            hook._gh_pr_view = saved
+        self.assertEqual(info, {"sha": SHA, "branch": "parallel-launch/step-2",
+                                "labels": ["parallel-launch", "ci"]})
+
+    def test_lookup_pr_info_malformed_json_is_failed_lookup(self):
+        saved = hook._gh_pr_view
+        hook._gh_pr_view = lambda repo, n, fields, jq: "{not json"
+        try:
+            self.assertEqual(hook.lookup_pr_info("SkyLanter/Hermes", 99), {})
+            self.assertIsNone(hook.lookup_pr_info_checked("SkyLanter/Hermes", 99))
+        finally:
+            hook._gh_pr_view = saved
+
+    def test_lookup_pr_info_failed_gh_keeps_empty_dict_and_checked_is_none(self):
+        saved = hook._gh_pr_view
+        hook._gh_pr_view = lambda repo, n, fields, jq: None
+        try:
+            self.assertEqual(hook.lookup_pr_info("SkyLanter/Hermes", 99), {})
+            self.assertIsNone(hook.lookup_pr_info_checked("SkyLanter/Hermes", 99))
+        finally:
+            hook._gh_pr_view = saved
+
+    def test_real_entry_named_stream_through_real_lookup_pr_info(self):
+        launch = Launcher()
+        saved = hook._gh_pr_view
+        hook._gh_pr_view = lambda repo, n, fields, jq: json.dumps(
+            {"sha": SHA, "branch": "parallel-launch", "labels": []})
+        try:
+            r = hook.on_pr_opened(self.state_root, self.entry(99), repo_dir=self.root,
+                                  roster=self.roster, config=self.config, launcher=launch)
+        finally:
+            hook._gh_pr_view = saved
+        self.assertTrue(r["triggered"])
+        self.assertEqual(r["sha"], SHA)
+        self.assertEqual(len(launch.calls), 1)
+
+    def test_failed_priority_lookup_records_pending_and_retries(self):
+        launch = Launcher()
+        logs = []
+        r = hook.on_pr_opened(self.state_root, self.entry(99), repo_dir=self.root, roster=self.roster,
+                              config=self.config, launcher=launch, info_lookup=lambda repo, n: None,
+                              now=100, log=logs.append)
+        self.assertFalse(r["triggered"])
+        self.assertEqual(r["reason"], "priority lookup failed")
+        self.assertEqual(launch.calls, [])
+        rec = self.state()["pending"][hook.pending_key("skylanter/hermes", 99)]
+        self.assertEqual((rec["lookup_attempts"], rec["at"]), (1, 100))
+        self.assertTrue(any("lookup failed" in line for line in logs))
+        out = hook.tick(self.state_root, repo_dir=self.root, roster=self.roster, config=self.config,
+                        launcher=launch, now=160, retry_backoff_s=60,
+                        info_lookup=lambda repo, n: {"sha": SHA, "branch": "parallel-launch", "labels": []})
+        self.assertEqual(len(out["pending"]), 1)
+        self.assertTrue(out["pending"][0]["triggered"])
+        self.assertEqual(self.state()["pending"], {})
+        self.assertEqual(len(launch.calls), 1)
+
+    def test_lookup_pr_info_failure_through_trigger_is_pending(self):
+        saved = hook._gh_pr_view
+        hook._gh_pr_view = lambda repo, n, fields, jq: None
+        launch = Launcher()
+        try:
+            r = hook.on_pr_opened(self.state_root, self.entry(99), repo_dir=self.root, roster=self.roster,
+                                  config=self.config, launcher=launch, now=100)
+        finally:
+            hook._gh_pr_view = saved
+        self.assertEqual(r["reason"], "priority lookup failed")
+        self.assertEqual(launch.calls, [])
+        self.assertEqual(self.state()["pending"][hook.pending_key("skylanter/hermes", 99)]["lookup_attempts"], 1)
+
+    def test_failed_lookup_then_success_not_priority_clears_pending(self):
+        launch = Launcher()
+        hook.on_pr_opened(self.state_root, self.entry(99), repo_dir=self.root, roster=self.roster,
+                          config=self.config, launcher=launch, info_lookup=lambda r, n: None, now=100)
+        self.assertIn(hook.pending_key("skylanter/hermes", 99), self.state()["pending"])
+        out = hook.tick(self.state_root, repo_dir=self.root, roster=self.roster, config=self.config,
+                        launcher=launch, now=160, retry_backoff_s=60,
+                        info_lookup=lambda r, n: {"sha": SHA, "branch": "feature/other", "labels": []})
+        self.assertEqual(out["pending"], [])
+        self.assertEqual(self.state()["pending"], {})
+        calls = []
+        out2 = hook.tick(self.state_root, repo_dir=self.root, roster=self.roster, config=self.config,
+                         launcher=launch, now=10000, retry_backoff_s=60,
+                         info_lookup=lambda r, n: calls.append(n) or self.no_info(r, n))
+        self.assertEqual(out2["pending"], [])
+        self.assertEqual(calls, [])
+        self.assertEqual(launch.calls, [])
+
+    def test_failed_priority_lookup_exception_is_retried_not_fatal(self):
+        launch = Launcher()
+        def boom(repo, n):
+            raise OSError("gh missing")
+        r = hook.on_pr_opened(self.state_root, self.entry(99), repo_dir=self.root, roster=self.roster,
+                              config=self.config, launcher=launch, info_lookup=boom, now=100)
+        self.assertEqual(r["reason"], "priority lookup failed")
+        self.assertEqual(self.state()["pending"][hook.pending_key("skylanter/hermes", 99)]["lookup_attempts"], 1)
+
+    def test_missing_cli_records_pending_with_time_and_attempts(self):
+        (self.root / "orchestrator" / "review_loop.py").unlink()
+        launch = Launcher()
+        r = hook.on_pr_opened(self.state_root, self.entry(26), repo_dir=self.root, roster=self.roster,
+                              config=self.config, launcher=launch, now=50)
+        self.assertEqual(r["reason"], "no loop cli available")
+        rec = self.state()["pending"][hook.pending_key("skylanter/hermes", 26)]
+        self.assertEqual((rec["lookup_attempts"], rec["at"]), (1, 50))
+        hook.on_pr_opened(self.state_root, self.entry(26), repo_dir=self.root, roster=self.roster,
+                          config=self.config, launcher=launch, now=80)
+        rec = self.state()["pending"][hook.pending_key("skylanter/hermes", 26)]
+        self.assertEqual((rec["lookup_attempts"], rec["at"]), (2, 80))
+
+    def test_missing_cli_retried_by_tick_once_cli_appears(self):
+        (self.root / "orchestrator" / "review_loop.py").unlink()
+        launch = Launcher()
+        hook.on_pr_opened(self.state_root, self.entry(26), repo_dir=self.root, roster=self.roster,
+                          config=self.config, launcher=launch, now=50)
+        self.assertEqual(launch.calls, [])
+        (self.root / "orchestrator" / "review_loop.py").write_text("# stub\n", encoding="utf-8")
+        out = hook.tick(self.state_root, repo_dir=self.root, roster=self.roster, config=self.config,
+                        launcher=launch, now=110, retry_backoff_s=60)
+        self.assertEqual(len(out["pending"]), 1)
+        self.assertTrue(out["pending"][0]["triggered"])
+        self.assertEqual(len(launch.calls), 1)
+        self.assertEqual(self.state()["pending"], {})
+
+
+    def test_missing_cli_pending_keeps_sha_title_branch_for_retry(self):
+        (self.root / "orchestrator" / "review_loop.py").unlink()
+        launch = Launcher()
+        pr = self.pr(77, SHA, headRefName="parallel-launch", title="priority stream PR")
+        hook.on_pr_opened(self.state_root, pr, repo_dir=self.root, roster=self.roster,
+                          config=self.config, launcher=launch, now=40)
+        rec = self.state()["pending"][hook.pending_key("skylanter/hermes", 77)]
+        self.assertEqual((rec["title"], rec["headRefName"]), ("priority stream PR", "parallel-launch"))
+        self.assertNotIn("sha", rec)
+        (self.root / "orchestrator" / "review_loop.py").write_text("# stub\n", encoding="utf-8")
+        lookups = []
+        out = hook.tick(self.state_root, repo_dir=self.root, roster=self.roster, config=self.config,
+                        launcher=launch, now=100, retry_backoff_s=60,
+                        sha_lookup=lambda r, n: SHA,
+                        info_lookup=lambda r, n: lookups.append(n) or
+                        {"sha": SHA, "branch": "parallel-launch", "labels": []})
+        self.assertEqual(len(out["pending"]), 1)
+        self.assertEqual(lookups, [77])
+        self.assertEqual(out["pending"][0]["sha"], SHA)
+        self.assertEqual(self.state()["triggered"][hook.state_key("skylanter/hermes", 77, SHA)]["sha"], SHA)
+
+    def test_pending_retry_rereads_moved_head_for_pr_matched_by_number(self):
+        (self.root / "orchestrator" / "review_loop.py").unlink()
+        launch = Launcher()
+        hook.on_pr_opened(self.state_root, self.pr(26, SHA), repo_dir=self.root, roster=self.roster,
+                          config=self.config, launcher=launch, now=40)
+        self.assertNotIn("sha", self.state()["pending"][hook.pending_key("skylanter/hermes", 26)])
+        (self.root / "orchestrator" / "review_loop.py").write_text("# stub\n", encoding="utf-8")
+        out = hook.tick(self.state_root, repo_dir=self.root, roster=self.roster, config=self.config,
+                        launcher=launch, now=100, retry_backoff_s=60,
+                        sha_lookup=lambda r, n: SHA2)
+        self.assertEqual(len(out["pending"]), 1)
+        self.assertEqual(out["pending"][0]["sha"], SHA2)
+        st = self.state()
+        self.assertIn(hook.state_key("skylanter/hermes", 26, SHA2), st["triggered"])
+        self.assertNotIn(hook.state_key("skylanter/hermes", 26, SHA), st["triggered"])
+
+    def test_no_head_sha_event_drops_stale_saved_sha_in_pending(self):
+        sk = self.state_root / STATE_REL
+        sk.parent.mkdir(parents=True, exist_ok=True)
+        pk = hook.pending_key("skylanter/hermes", 26)
+        st = {"schema": hook.STATE_SCHEMA, "triggered": {},
+              "pending": {pk: {"pr": 26, "repo": "skylanter/hermes", "event": "pr_opened",
+                                "lookup_attempts": 1, "at": 1, "sha": SHA, "reason": "no loop cli available"}}}
+        sk.write_text(json.dumps(st), encoding="utf-8")
+        launch = Launcher()
+        hook.on_pr_opened(self.state_root, self.entry(26), repo_dir=self.root, roster=self.roster,
+                          config=self.config, launcher=launch, sha_lookup=lambda r, n: "", now=200)
+        rec = self.state()["pending"][pk]
+        self.assertNotIn("sha", rec)
+        self.assertEqual(rec["reason"], "no head sha")
+        out = hook.tick(self.state_root, repo_dir=self.root, roster=self.roster, config=self.config,
+                        launcher=launch, now=400, retry_backoff_s=60,
+                        sha_lookup=lambda r, n: SHA2)
+        self.assertEqual(len(out["pending"]), 1)
+        self.assertEqual(out["pending"][0]["sha"], SHA2)
+        self.assertEqual(self.state()["pending"], {})
+
+    def test_pending_retry_rereads_labels_and_does_not_use_stale_match(self):
+        (self.root / "orchestrator" / "review_loop.py").unlink()
+        launch = Launcher()
+        hook.on_pr_opened(self.state_root, self.pr(77, SHA, headRefName="parallel-launch", title="t"),
+                          repo_dir=self.root, roster=self.roster, config=self.config,
+                          launcher=launch, now=40)
+        self.assertIn(hook.pending_key("skylanter/hermes", 77), self.state()["pending"])
+        (self.root / "orchestrator" / "review_loop.py").write_text("# stub\n", encoding="utf-8")
+        out = hook.tick(self.state_root, repo_dir=self.root, roster=self.roster, config=self.config,
+                        launcher=launch, now=100, retry_backoff_s=60,
+                        info_lookup=lambda r, n: {"sha": SHA, "branch": "feature/other", "labels": []})
+        self.assertEqual(out["pending"], [])
+        self.assertEqual(launch.calls, [])
+        self.assertEqual(self.state()["pending"], {})
+
+    def test_no_head_sha_pending_with_branch_recovers_via_fresh_lookup(self):
+        launch = Launcher()
+        hook.on_pr_opened(self.state_root, self.pr(77, "", headRefName="parallel-launch", title="t"),
+                          repo_dir=self.root, roster=self.roster, config=self.config,
+                          launcher=launch, sha_lookup=lambda r, n: "", now=40)
+        rec = self.state()["pending"][hook.pending_key("skylanter/hermes", 77)]
+        self.assertEqual(rec["reason"], "no head sha")
+        out = hook.tick(self.state_root, repo_dir=self.root, roster=self.roster, config=self.config,
+                        launcher=launch, now=100, retry_backoff_s=60,
+                        sha_lookup=lambda r, n: "",
+                        info_lookup=lambda r, n: {"sha": SHA, "branch": "parallel-launch", "labels": []})
+        self.assertEqual(len(out["pending"]), 1)
+        self.assertEqual(out["pending"][0]["sha"], SHA)
+        self.assertEqual(self.state()["pending"], {})
+
+    def test_pending_retry_suppressed_before_backoff(self):
+        (self.root / "orchestrator" / "review_loop.py").unlink()
+        launch = Launcher()
+        hook.on_pr_opened(self.state_root, self.entry(26), repo_dir=self.root, roster=self.roster,
+                          config=self.config, launcher=launch, now=50)
+        calls = []
+        def info(repo, n):
+            calls.append(n)
+            return {}
+        out = hook.tick(self.state_root, repo_dir=self.root, roster=self.roster, config=self.config,
+                        launcher=launch, now=60, retry_backoff_s=60, info_lookup=info)
+        self.assertEqual(out["pending"], [])
+        self.assertEqual(calls, [])
+        self.assertEqual(launch.calls, [])
+
+    def test_failed_pending_retry_increments_attempts_and_stays_pending(self):
+        launch = Launcher()
+        hook.on_pr_opened(self.state_root, self.entry(99), repo_dir=self.root, roster=self.roster,
+                          config=self.config, launcher=launch, info_lookup=lambda r, n: None, now=100)
+        out = hook.tick(self.state_root, repo_dir=self.root, roster=self.roster, config=self.config,
+                        launcher=launch, now=160, retry_backoff_s=60, info_lookup=lambda r, n: None)
+        self.assertEqual(out["pending"], [])
+        rec = self.state()["pending"][hook.pending_key("skylanter/hermes", 99)]
+        self.assertEqual((rec["lookup_attempts"], rec["at"]), (2, 160))
+        self.assertEqual(launch.calls, [])
+
+    def test_pending_retries_stop_at_max_attempts(self):
+        launch = Launcher()
+        hook.on_pr_opened(self.state_root, self.entry(99), repo_dir=self.root, roster=self.roster,
+                          config=self.config, launcher=launch, info_lookup=lambda r, n: None,
+                          now=100, max_attempts=2)
+        self.assertEqual(self.state()["pending"][hook.pending_key("skylanter/hermes", 99)]["lookup_attempts"], 1)
+        hook.tick(self.state_root, repo_dir=self.root, roster=self.roster, config=self.config,
+                  launcher=launch, now=160, retry_backoff_s=60, info_lookup=lambda r, n: None, max_attempts=2)
+        calls = []
+        out = hook.tick(self.state_root, repo_dir=self.root, roster=self.roster, config=self.config,
+                        launcher=launch, now=100000, retry_backoff_s=60, max_attempts=2,
+                        info_lookup=lambda r, n: calls.append(n) or {"sha": SHA, "branch": "parallel-launch", "labels": []})
+        self.assertEqual(out["pending"], [])
+        self.assertEqual(calls, [])
+        self.assertEqual(launch.calls, [])
+        self.assertEqual(self.state()["pending"][hook.pending_key("skylanter/hermes", 99)]["lookup_attempts"], 2)
+
+    def test_corrupt_state_on_failed_lookup_does_not_crash(self):
+        (self.state_root / STATE_REL).parent.mkdir(parents=True, exist_ok=True)
+        (self.state_root / STATE_REL).write_text("{broken", encoding="utf-8")
+        launch = Launcher()
+        r = hook.on_pr_opened(self.state_root, self.entry(99), repo_dir=self.root, roster=self.roster,
+                              config=self.config, launcher=launch, info_lookup=lambda r, n: None, now=100)
+        self.assertFalse(r["triggered"])
+        self.assertEqual(r["reason"], "priority lookup failed")
+        self.assertEqual(launch.calls, [])
+        self.assertEqual((self.state_root / STATE_REL).read_text(encoding="utf-8"), "{broken")
+
+    def test_pending_record_keeps_existing_extra_fields(self):
+        (self.root / "orchestrator" / "review_loop.py").unlink()
+        hook.on_pr_opened(self.state_root, self.entry(26), repo_dir=self.root, roster=self.roster,
+                          config=self.config, launcher=Launcher(), now=100)
+        st = self.state()
+        pk = hook.pending_key("skylanter/hermes", 26)
+        st["pending"][pk]["detail"] = "keep me"
+        st["pending"][pk]["labels"] = ["parallel-launch"]
+        (self.state_root / STATE_REL).write_text(json.dumps(st), encoding="utf-8")
+        hook.on_pr_opened(self.state_root, self.entry(26), repo_dir=self.root, roster=self.roster,
+                          config=self.config, launcher=Launcher(), now=200)
+        rec = self.state()["pending"][pk]
+        self.assertEqual((rec["detail"], rec["labels"], rec["lookup_attempts"], rec["at"],
+                          rec["reason"], rec["title"]),
+                         ("keep me", ["parallel-launch"], 2, 200, "no loop cli available", "fix"))
 
 
 class WiringTests(unittest.TestCase):
