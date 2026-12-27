@@ -21,9 +21,9 @@ CLI:
 Templates are argv templates (split with shlex) with placeholders {pr}, {sha},
 {reviewer}, {round} and {prompt_file}. A reviewer prints "REVIEW: PASS" or
 "REVIEW: FIX" on its last non-empty line; the other non-empty lines are findings.
-A fixer edits, commits and pushes the PR branch; its new head SHA is read from
-git (or the last stdout line if it prints one). The merge step runs `gh pr merge`
-and reads back the merged commit SHA.
+A fixer edits the working tree; the runner commits and pushes the PR branch, and
+its new head SHA is read from git (or the last stdout line if the fixer prints
+one). The merge step runs `gh pr merge` and reads back the merged commit SHA.
 
 Exit codes: 0 merged, 2 blocked/failed, 1 usage or config error.
 
@@ -178,11 +178,12 @@ def _as_merge(value: Any, head_sha: str) -> MergeOutcome:
         sha = value.strip()
         return MergeOutcome(bool(sha), sha or None, "" if sha else "empty merged SHA")
     if isinstance(value, Mapping):
-        merged = bool(value.get("merged", value.get("ok", True)))
+        merged = value.get("merged") is True or value.get("ok") is True
         sha = value.get("sha") or value.get("merged_sha") or value.get("merge_commit")
-        reason = str(value.get("reason") or "")
+        reason = str(value.get("reason") or value.get("error") or value.get("message") or "")
         if not merged:
-            return MergeOutcome(False, None, reason or "merge step reported failure")
+            return MergeOutcome(False, None,
+                                reason or "merge step did not report merged=True")
         return MergeOutcome(True, str(sha).strip() if sha else head_sha, reason)
     raise TypeError("unsupported merge result: %r" % (value,))
 

@@ -9,6 +9,7 @@ merge, plus the fix-round cap, verdict parsing, the CLI parser and the report fi
 """
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -445,6 +446,55 @@ class LiveAdapterTests(unittest.TestCase):
         self.assertFalse(out.merged)
         self.assertIn("Boss OK", out.reason)
         run.assert_not_called()
+
+    def test_merge_mapping_without_explicit_merged_key_blocks(self):
+        out = review_loop._as_merge({"error": "rate limited"}, SHA1)
+        self.assertFalse(out.merged)
+        self.assertIsNone(out.sha)
+        self.assertIn("rate limited", out.reason)
+        out = review_loop._as_merge({"message": "HTTP 500"}, SHA1)
+        self.assertFalse(out.merged)
+        self.assertIn("HTTP 500", out.reason)
+        out = review_loop._as_merge({"merged": True, "sha": SHA_MERGED}, SHA1)
+        self.assertTrue(out.merged)
+        self.assertEqual(out.sha, SHA_MERGED)
+
+    def test_apply_fix_commits_pushes_and_returns_new_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            remote = root / "remote.git"
+            repo.mkdir()
+
+            def git(cwd, *args):
+                res = subprocess.run(["git", *args], cwd=str(cwd),
+                                     capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                return res.stdout.strip()
+
+            git(root, "init", "--bare", str(remote))
+            git(repo, "init", "-b", "fixbranch")
+            git(repo, "config", "user.email", "test@example.com")
+            git(repo, "config", "user.name", "Test")
+            (repo / "a.txt").write_text("one\n", encoding="utf-8")
+            git(repo, "add", "a.txt")
+            git(repo, "commit", "-m", "base")
+            old_sha = git(repo, "rev-parse", "HEAD")
+            git(repo, "remote", "add", "origin", str(remote))
+            git(repo, "push", "-u", "origin", "fixbranch")
+            fixer = root / "fixer.py"
+            fixer.write_text("open('fixed.txt', 'w').write('fixed\\n')\n", encoding="utf-8")
+            template = '"%s" "%s"' % (
+                sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+            adapters = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+            with mock.patch.object(review_loop, "_gh", return_value="diff --git a/a b/a\n"):
+                out = adapters.apply_fix("deepseek-1214", 7, old_sha, ("bug one",), 1)
+            self.assertIsNotNone(out.sha)
+            self.assertNotEqual(out.sha, old_sha)
+            self.assertEqual(out.sha, git(repo, "rev-parse", "HEAD"))
+            self.assertEqual(out.findings_fixed, 1)
+            self.assertEqual(git(remote, "rev-parse", "fixbranch"), out.sha)
+            self.assertEqual(git(repo, "show", out.sha + ":fixed.txt"), "fixed")
 
 
 if __name__ == "__main__":
