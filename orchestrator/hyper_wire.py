@@ -148,6 +148,13 @@ class HostOps:
         path = self.plan_files.get(str(work_id))
         return _read_json(path, {}) if path else {}
 
+    def save_plan(self, work_id, plan):
+        """Persist a plan record (terminal failure marker) back to its plan file."""
+        path = self.plan_files.get(str(work_id))
+        if path is None:
+            raise RuntimeError(f"no plan file for {work_id}")
+        _write_json(path, plan)
+
 
 def manager_providers(root, cmd):
     """Providers for the manager call: orchestrator/providers.json, else the command's own --provider."""

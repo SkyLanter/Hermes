@@ -81,7 +81,8 @@ DEFAULT_CFG = {
     "difficulty_map": {"hard": ["nuc2", "nuc3"], "easy": ["nuc2", "nuc3"]},
     "hard_keywords": ["game", "phaser", "code", "coding", "build", "playwright", "fix", "bug", "deploy", "app",
                       "script", "refactor", "test", "website", "heavy"],
-    "max_retries": 2, "max_attempts": 2, "stall_flag_min": 45, "stall_kill_min": 90, "heartbeat_s": 60, "offline_requeue_s": 90, "job_timeout_min": 240,
+    "max_retries": 2, "max_attempts": 2, "max_launch_retries": 3, "launch_retry_cooldown_s": 30,
+    "stall_flag_min": 45, "stall_kill_min": 90, "heartbeat_s": 60, "offline_requeue_s": 90, "job_timeout_min": 240,
     "slack": {"enabled": True, "target": "slack:C0CQTK01328", "progress_min": 10, "status_min": 30},
     "review": {"enabled": True, "mode": "hermes-self", "pass_score": 9, "min_loops": 5, "max_loops": 2},
 }
@@ -649,14 +650,66 @@ class D:
                             notice=f"[device-router] NEEDS-FIX {j.get('title')} on {str(j.get('device')).upper()}: "
                                    f"{kind} failed ({why}); not retrying")
 
-    def fail_job(self, c, j, why):
+    def _set_terminal_failure(self, c, j, reason, kind, info=None, notice=None):
+        """Bounded retry cap reached: write one clear terminal failure record and stop retrying."""
+        now = time.time()
         j["state"] = "failed"
-        j["reason"] = why
-        j["ended"] = time.time()
-        j["history"].append({"t": time.time(), "event": "failed", "why": why, "device": j.get("device")})
-        log(f"FAILED {j['id']} ({why})")
-        notify_thread(c, f"[device-router] FAILED {j['title']}: {why}", j)
+        j["reason"] = reason
+        j["ended"] = now
+        rec = {"kind": kind, "reason": reason, "at": now, "device": j.get("device")}
+        rec["tries"] = int((info or {}).get("tries", j.get("retries", 0)) or 0)
+        if info:
+            rec.update(info)
+        j["terminal_failure"] = rec
+        j["history"].append({"t": now, "event": "terminal-failure", "kind": kind, "why": reason,
+                             "device": j.get("device"), "key": j.get("key")})
+        last_state = None
+        for a in (j.get("attempts") or []):
+            if a.get("key") == j.get("key"):
+                last_state = a.get("state")
+        keep = last_state if last_state in ("timed-out", "stalled", "blocked") else "failed"
+        self.mark_attempt(j, j.get("key"), keep, {"ended": now, "reason": reason})
+        log(f"TERMINAL-FAILURE {j['id']} on {str(j.get('device')).upper()} kind={kind}: {reason}")
+        notify_thread(c, notice or f"[device-router] FAILED {j['title']}: {reason}", j)
         self.jstatus(j)
+
+    def record_launch_failure(self, c, j, name, why="push failed"):
+        """Count one failed launch (push/ssh). Reroute to another worker while retries remain;
+        at the bounded cap write a terminal failure report and stop that job from spinning."""
+        now = time.time()
+        n = int(j.get("launch_failures", 0)) + 1
+        j["launch_failures"] = n
+        j["launch_last_error"] = str(why)[:200]
+        failed_devs = j.setdefault("launch_failed_devices", [])
+        if name and name not in failed_devs:
+            failed_devs.append(name)
+        cooldown = max(0.0, float(c.get("launch_retry_cooldown_s", 30)))
+        j["launch_retry_at"] = now + cooldown
+        j["history"].append({"t": now, "event": "launch-failed", "device": name, "try": n,
+                             "why": j["launch_last_error"]})
+        cap = max(1, int(c.get("max_launch_retries", 3)))
+        log(f"LAUNCH-FAILED {j['id']} -> {name} try {n}/{cap}: {j['launch_last_error']}")
+        if n >= cap:
+            self._set_terminal_failure(
+                c, j, f"launch failed on {name} after {n} tries: {j['launch_last_error']}",
+                "launch", {"tries": n, "device": name, "last_error": j["launch_last_error"]})
+            return False
+        j["state"] = "queued"  # retry on another worker when available
+        self.jstatus(j)
+        return True
+
+    @staticmethod
+    def launch_ready(j, now=None):
+        """True when a queued job is past its launch retry cooldown."""
+        now = time.time() if now is None else float(now)
+        try:
+            return float(j.get("launch_retry_at") or 0) <= now
+        except (TypeError, ValueError):
+            return True
+
+    def fail_job(self, c, j, why):
+        self._set_terminal_failure(c, j, why, "attempts",
+                                   {"tries": int(j.get("counted_attempts", 0) or 0)})
 
     def cancel_job(self, c, j, new_state, reason, notify=True):
         """Cancel a queued or running job: kill its process first, mark state in status.json + history."""
@@ -914,42 +967,64 @@ class D:
             return False, f"max_jobs {mj}"
         return True, "ok"
 
-    def pick(self, c, j):
+    def _prefer_reroute(self, j, order, exclude=()):
+        """Order candidate devices for a job: skip failed/this-tick-excluded workers first, then
+        fall back to a worker that failed an earlier launch (bounded by launch retries)."""
+        failed = set(j.get("launch_failed_devices") or [])
+        ex = set(exclude or ())
+        primary = [n for n in order if n not in ex and n not in failed]
+        fallback = [n for n in order if n not in ex and n in failed]
+        return primary, fallback
+
+    def pick(self, c, j, exclude=()):
         """-> device name, or None (wait). Eligible device with the fewest running jobs; a device that
-        needs a fresh reading is skipped, not treated as the end of the queue. The head NUC 1 is never picked."""
+        needs a fresh reading is skipped, not treated as the end of the queue. The head NUC 1 is never picked.
+        After a failed launch, another eligible worker is preferred (reroute); the failed worker stays a
+        fallback for when it is the only one with room."""
         order = []
         for n in [c.get("primary")] + list(c.get("balance_devices") or []) + list(c.get("difficulty_map", {}).get(j["difficulty"], [])):
             if n and n not in order:
                 order.append(n)
-        best = None
-        for pos, name in enumerate(order):
-            ok, why = self.can_take(c, name)
-            if not ok:
-                continue
-            running = sum(1 for x in self.jobs.values() if x["state"] == "running" and x.get("device") == name)
-            key = (running, pos)
-            if best is None or key < best[0]:
-                best = (key, name)
-        return best[1] if best else None
+        primary, fallback = self._prefer_reroute(j, order, exclude)
+
+        def best_of(names):
+            best = None
+            for name in names:
+                ok, why = self.can_take(c, name)
+                if not ok:
+                    continue
+                running = sum(1 for x in self.jobs.values() if x["state"] == "running" and x.get("device") == name)
+                key = (running, order.index(name))
+                if best is None or key < best[0]:
+                    best = (key, name)
+            return best[1] if best else None
+
+        return best_of(primary) or best_of(fallback)
 
     def _pick_in_batch(self, c, j, extra):
-        """Same choice as pick(), counting pieces already assigned in the batch (`extra` per worker)."""
+        """Same choice as pick(), counting pieces already assigned in the batch (`extra` per worker),
+        and preferring a worker that has not failed a launch for this job."""
         order = []
         for n in [c.get("primary")] + list(c.get("balance_devices") or []) + list(c.get("difficulty_map", {}).get(j["difficulty"], [])):
             if n and n not in order:
                 order.append(n)
-        best = None
-        for pos, name in enumerate(order):
-            ok, why = self.can_take(c, name)
-            if not ok:
-                continue
-            running = sum(1 for x in self.jobs.values() if x["state"] == "running" and x.get("device") == name) + int(extra.get(name, 0))
-            if running >= self._job_cap(c, name):
-                continue
-            key = (running, pos)
-            if best is None or key < best[0]:
-                best = (key, name)
-        return best[1] if best else None
+        primary, fallback = self._prefer_reroute(j, order)
+
+        def best_of(names):
+            best = None
+            for name in names:
+                ok, why = self.can_take(c, name)
+                if not ok:
+                    continue
+                running = sum(1 for x in self.jobs.values() if x["state"] == "running" and x.get("device") == name) + int(extra.get(name, 0))
+                if running >= self._job_cap(c, name):
+                    continue
+                key = (running, order.index(name))
+                if best is None or key < best[0]:
+                    best = (key, name)
+            return best[1] if best else None
+
+        return best_of(primary) or best_of(fallback)
 
     # ---- launch / collect ---------------------------------------------------------------------------------
     def _job_cap(self, c, name):
@@ -1025,8 +1100,14 @@ class D:
         prep = self._prepare_launch(c, j, name)
         if not prep:
             return False
-        if not push_brief(name, dev, prep["key"], SHARED / j["id"] / "brief.md"):
+        try:
+            ok = bool(push_brief(name, dev, prep["key"], SHARED / j["id"] / "brief.md"))
+        except Exception as e:
+            log(f"PUSH-ERR {j.get('id')} -> {name}: {e!r}")
+            ok = False
+        if not ok:
             self.reports.pop(name, None)
+            self.record_launch_failure(c, j, name, "push failed")
             return False
         self._commit_launch(c, j, name, prep)
         return True
@@ -1112,6 +1193,7 @@ class D:
                 self.reports.pop(name, None)
                 failed.append(j["id"])
                 failed_devs.add(name)
+                self.record_launch_failure(c, j, name, "push failed")
         self._batch_failed = failed
         self._batch_failed_devices = sorted(failed_devs)
         if launched:
@@ -1151,12 +1233,9 @@ class D:
         cap = int(c.get("max_attempts", 2))
         counted = int(j.get("counted_attempts", 0))
         if counted >= cap:
-            j["state"] = "failed"
-            j["reason"] = why
-            j["ended"] = time.time()
-            j["history"].append({"t": time.time(), "event": "failed", "why": why, "device": j.get("device")})
-            log(f"FAILED {j['id']} ({why}), max attempts ({cap}) reached")
-            notify_thread(c, f"[device-router] FAILED {j['title']} on {str(j.get('device')).upper()}: {why} (max {cap} attempts reached)", j)
+            self._set_terminal_failure(
+                c, j, f"{why}; max attempts ({cap}) reached", "attempts",
+                {"tries": counted, "max_attempts": cap})
         else:
             j["state"] = "queued"
             j["review_loop_pending"] = False
@@ -1276,7 +1355,12 @@ class D:
                     self.requeue(c, j, f"stalled (no activity for {max(1, int(round(idle / 60)))} min)")
                     continue
                 if now - j["started"] > c["job_timeout_min"] * 60:
-                    kill_pid(dev, js.get("pid"))
+                    pid = js.get("pid")
+                    kill_pid(dev, pid)
+                    j["history"].append({"t": now, "event": "timeout", "device": name, "key": j["key"],
+                                         "pid": pid, "elapsed_s": int(now - j["started"])})
+                    self.mark_attempt(j, j["key"], "timed-out", {"reason": "timeout", "ended": now})
+                    log(f"TIMEOUT {j['id']} on {name} key={j['key']} pid={pid} after {int(now - j['started'])}s - killing and requeueing")
                     self.requeue(c, j, "timeout")
                 elif now - j.get("last_progress", 0) > c["slack"].get("progress_min", 10) * 60:
                     j["last_progress"] = now
@@ -1547,25 +1631,36 @@ class D:
         wait_max = max(0.0, float(c.get("dispatch_wait_max_s", DISPATCH_WAIT_MAX_S)))
         deadline = time.monotonic() + wait_max
         launches = 0
+        tried = {}  # job id -> workers whose launch already failed this tick (bounded reroute)
         while True:
-            queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
+            now = time.time()
+            queued = sorted([x for x in self.jobs.values()
+                             if x["state"] == "queued" and self.launch_ready(x, now)
+                             and len(tried.get(x["id"], ())) < max(1, len(c.get("devices", {})))],
                             key=lambda x: x.get("queued_at", 0))
             if not queued:
                 return launches
             placed = False
             for j in queued:
-                name = self.pick(c, j)
-                if not name:
+                if j["state"] != "queued":
                     continue
-                if self.launch(c, j, name):
-                    launches += 1
-                    placed = True
-                    rep = report(name, c["devices"].get(name, {}))  # fresh reading right after the launch
-                    if rep:
-                        self.reports[name] = rep
-                    else:
-                        self.reports.pop(name, None)
-                    break  # one piece per launch when batching is off; next pass re-checks live RAM
+                tset = tried.setdefault(j["id"], set())
+                while j["state"] == "queued" and len(tset) < max(1, len(c.get("devices", {}))):
+                    name = self.pick(c, j, exclude=tset)
+                    if not name:
+                        break
+                    if self.launch(c, j, name):
+                        launches += 1
+                        placed = True
+                        rep = report(name, c["devices"].get(name, {}))  # fresh reading right after the launch
+                        if rep:
+                            self.reports[name] = rep
+                        else:
+                            self.reports.pop(name, None)
+                        break  # one piece per launch when batching is off; next pass re-checks live RAM
+                    tset.add(name)  # failed launch: try another worker for this job at once (reroute)
+                if placed:
+                    break
             if placed:
                 continue
             if time.monotonic() >= deadline:
@@ -1596,7 +1691,8 @@ class D:
         launches = 0
         failed_ids = set()
         while True:
-            queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
+            queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"
+                             and self.launch_ready(x)],
                             key=lambda x: x.get("queued_at", 0))
             if not queued:
                 return launches

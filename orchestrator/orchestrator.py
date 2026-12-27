@@ -20,6 +20,7 @@ import review_loop_hook  # Auto-start the review loop for priority PRs (workflow
 import planner_speed  # Batch planner reads, short inbox backoff, tick timing (beside this file)
 import hyper_proactive  # hyper proactive round 2 (orchestrator side)
 import hyper_wire  # hyper active host loop wiring (PR #20): wake, routing order, workflow tick
+import recovery  # automatic failure recovery: stale lock/claim cleanup, terminal failure records
 DEFAULT_MANAGER = ["hermes", "chat", "-Q", "--provider", "custom:vercel", "-m", MODEL, "--reasoning", "max", "--reasoning", "max",
                    "--query-file", "{prompt_file}"]
 MAX_SUBAGENTS = 28  # 14 jobs per worker x 2 workers (NUC 2 + NUC 3); excess briefs wait in the queue until a worker has room
@@ -2078,6 +2079,18 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
                     continue
                 n = int(b.get("retry_count") or 0)
                 if n >= max_retries:
+                    if not b.get("terminal_failure"):
+                        reason = _retry_reason(states.get(stem), why)
+                        rec = recovery.terminal_failure(
+                            "piece-retries",
+                            f"{stem}: {reason}; retry cap ({max_retries}) reached", n, last_error=reason,
+                            at=time.time())
+                        rec["stem"] = stem
+                        b["terminal_failure"] = rec
+                        plan.setdefault("terminal_failures", []).append(rec)
+                        plan["terminal_failure"] = rec
+                        log(f"RECOVERY terminal failure {plan.get('work_id')}/{stem}: {reason} "
+                            f"(retry cap {max_retries} reached)")
                     continue  # retry cap reached: the piece stays a real problem
                 new_n = n + 1
                 base_stem = b.get("base_stem") or stem
@@ -2245,6 +2258,11 @@ def tick_once(root: Path, *, live_queue: bool = False, manager_cmd=None, manager
         def log(msg):
             with (od / "orchestrator.log").open("a", encoding="utf-8") as fh:
                 fh.write(f"{now_s()} {msg}\n")
+    # Clear claim/lock files left by a crashed run so a dead holder can never block this tick.
+    try:
+        recovery.clear_stale_locks(od, log=log)
+    except Exception:
+        pass
     if proactive_on(root):
         log("REFUSED tick_once: ALLOW-PROACTIVE is on; the proactive brain needs its own tick loop")
         return 2
@@ -2301,6 +2319,12 @@ def main():
         with (od / "orchestrator.log").open("a", encoding="utf-8") as fh:
             fh.write(f"{now_s()} {msg}\n")
         print(msg)
+
+    # Clear claim/lock files left by a crashed run before taking the OS lock or reading the inbox.
+    try:
+        recovery.clear_stale_locks(od, log=log)
+    except Exception:
+        pass
 
     qr = resolve_queue(root, a.live_queue, log)
     if qr is None:
