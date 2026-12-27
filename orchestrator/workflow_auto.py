@@ -32,7 +32,8 @@ def is_restricted_host(host):
     key = host_key(host)
     if key in RESTRICTED_HOSTS:
         return True
-    if key.startswith(("nuc1", "mainnuc", "scar", "acer")):
+    if any(key.startswith(r) and (len(key) == len(r) or not key[len(r)].isdigit())
+           for r in ("nuc1", "mainnuc", "scar", "acer")):
         return True
     text = str(host or "").lower()
     parts = [p for p in re.split(r"[^a-z0-9]+", text) if p]

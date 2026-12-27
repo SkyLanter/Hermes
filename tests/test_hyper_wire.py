@@ -79,6 +79,40 @@ class HostWireTest(unittest.TestCase):
             self.assertEqual(r["provider_order"], ["fast", "slow"])
             self.assertIsNone(r["route_error"])
 
+    def test_host_tick_review_flow_end_to_end(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, od, q, res = Path(d), Path(d) / "orchestrator", Path(d) / "queue", Path(d) / "results"
+            od.mkdir()
+            (od / "plans").mkdir()
+            q.mkdir()
+            res.mkdir()
+            sha, sha2 = "a" * 40, "b" * 40
+            prs = od / "prs.json"
+            prs.write_text(json.dumps([{"number": 20, "state": "OPEN", "isDraft": False, "headRefOid": sha}]),
+                           encoding="utf-8")
+            brief = q / "pr-review-20-aaaaaaaa.md"
+            # 1. New priority PR, no job folder: exactly one review brief is written.
+            hw.host_tick(root, q, results_root=res, now=100)
+            self.assertTrue(brief.exists())
+            hw.host_tick(root, q, results_root=res, now=200)
+            self.assertEqual(sorted(x.name for x in q.glob("*.md")), ["pr-review-20-aaaaaaaa.md"])
+            # 2. Router picked the brief up and the job is running: no requeue after 7200s.
+            brief.unlink()
+            job = res / "20261226-180000-pr-review-20-aaaaaaaa"
+            job.mkdir()
+            (job / "status.json").write_text(json.dumps({"state": "running"}), encoding="utf-8")
+            hw.host_tick(root, q, results_root=res, now=100 + 7200)
+            self.assertEqual(list(q.glob("*.md")), [])
+            # 3. done.json marks the review done and no brief is written.
+            (job / "done.json").write_text("{}", encoding="utf-8")
+            hw.host_tick(root, q, results_root=res, now=100 + 7300)
+            self.assertEqual(list(q.glob("*.md")), [])
+            # 4. A new head sha gets a new brief.
+            prs.write_text(json.dumps([{"number": 20, "state": "OPEN", "isDraft": False, "headRefOid": sha2}]),
+                           encoding="utf-8")
+            hw.host_tick(root, q, results_root=res, now=100 + 7400)
+            self.assertEqual(sorted(x.name for x in q.glob("*.md")), ["pr-review-20-bbbbbbbb.md"])
+
     def test_wake_restricted_label_and_transient_killed(self):
         self.assertTrue(h.wf.is_restricted_host("scar.local"))
         self.assertTrue(h.wf.is_restricted_host("nuc-1.local"))
@@ -132,7 +166,15 @@ class HostWireTest(unittest.TestCase):
                 p.mkdir()
             ops = hw.HostOps(od, q, {}, results_root=res)
             sha = "a" * 40
-            job = res / "pr-review-20-aaaaaaaa"
+            # No job folder and no queued brief: not active (a new review must be requested).
+            self.assertFalse(ops.review_active(20, sha))
+            self.assertFalse(ops.review_done(20, sha))
+            # Brief still in the queue: active.
+            (q / "pr-review-20-aaaaaaaa.md").write_text("brief", encoding="utf-8")
+            self.assertTrue(ops.review_active(20, sha))
+            (q / "pr-review-20-aaaaaaaa.md").unlink()
+            # Router-style job folder: timestamp prefix, stem suffix.
+            job = res / "20261226-180000-pr-review-20-aaaaaaaa"
             job.mkdir()
             (job / "status.json").write_text(json.dumps({"state": "running"}), encoding="utf-8")
             self.assertTrue(ops.review_active(20, sha))

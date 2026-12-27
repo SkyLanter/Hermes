@@ -155,6 +155,8 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
              if eligible(b) and not b.get("queued") and not b.get("relaunch_exhausted")
              and float(b.get("not_before", 0) or 0) <= now]
 
+    queued = []
+
     def _start(host, b):
         target = Path(queue) / (b["stem"] + ".md")
         if not target.exists():
@@ -163,13 +165,14 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
                 log(f"QUEUED {b['stem']} (room {room[0]}/{room_limit})")
         b["queued"] = True
         room[0] -= 1
+        queued.append(b["stem"])
 
     # The live dispatch path runs through hyper_active.dispatch_open: one item at a time,
     # one slot at a time, avoid marks ignored, restricted hosts refused.
     import hyper_active
-    started = hyper_active.dispatch_open(
+    hyper_active.dispatch_open(
         items, [{"host": w} for w in (workers or ["queue"])], lambda _w: room[0], _start, log=log)
-    return [stem for _host, stem in started]
+    return queued
 
 
 # ---- 4. auto-relaunch failed pieces ----

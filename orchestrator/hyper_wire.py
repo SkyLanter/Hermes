@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 REPO = "SkyLanter/Hermes"
+REVIEW_ACTIVE_MAX_S = 6 * 3600  # a review job with no status update for 6h is stale, not active
 
 
 class RateLimited(Exception):
@@ -63,9 +64,15 @@ class HostOps:
         return p.stdout
 
     def _review_dir(self, number, sha):
-        if not self.results_root:
+        if not self.results_root or not self.results_root.is_dir():
             return None
-        return self.results_root / f"pr-review-{number}-{str(sha)[:8]}"
+        stem = f"pr-review-{number}-{str(sha)[:8]}"
+        hits = sorted((d for d in self.results_root.iterdir()
+                       if d.is_dir() and d.name.endswith("-" + stem)), key=lambda d: d.name)
+        return hits[-1] if hits else None
+
+    def _review_queued(self, number, sha):
+        return (self.queue / f"pr-review-{number}-{str(sha)[:8]}.md").exists()
 
     def review_done(self, number, sha):
         sigs = _read_json(self.od / "review-signatures.json", {}) or {}
@@ -79,12 +86,21 @@ class HostOps:
         return bool(d is not None and (d / "done.json").exists())
 
     def review_active(self, number, sha):
+        if self._review_queued(number, sha):
+            return True  # brief still waiting in the device-router queue
         d = self._review_dir(number, sha)
         if d is None or (d / "done.json").exists():
             return False
-        status = _read_json(d / "status.json", {}) or {}
+        status_path = d / "status.json"
+        status = _read_json(status_path, {}) or {}
         state = str(status.get("state") or "").lower()
-        return state in ("", "queued", "running", "pending")
+        if state not in ("", "queued", "running", "pending"):
+            return False
+        try:
+            age = time.time() - status_path.stat().st_mtime
+        except OSError:
+            return False
+        return age < REVIEW_ACTIVE_MAX_S  # a dead job is not active forever
 
     def review(self, number, sha):
         f = self.queue / f"pr-review-{number}-{str(sha)[:8]}.md"
@@ -136,13 +152,24 @@ class HostOps:
 def manager_providers(root, cmd):
     """Providers for the manager call: orchestrator/providers.json, else the command's own --provider."""
     rows = _read_json(Path(root) / "orchestrator" / "providers.json", None)
-    if isinstance(rows, list) and rows:
-        return [r for r in rows if isinstance(r, dict) and r.get("name")]
+    good = [r for r in (rows if isinstance(rows, list) else [])
+            if isinstance(r, dict) and r.get("name") and r.get("flag")]
+    if good:
+        return good
     flag = ""
     for i, c in enumerate(cmd or []):
         if c == "--provider" and i + 1 < len(cmd):
             flag = cmd[i + 1]
     return [{"name": flag or "default", "flag": flag, "latency_ms": 0}]
+
+
+def _save_section(path, key, value):
+    """Update only one section of the shared state file so another writer's sections are kept."""
+    st = _read_json(path, {})
+    if not isinstance(st, dict):
+        st = {}
+    st[key] = value
+    _write_json(path, st)
 
 
 def manager_route(root, cmd, run, now=None):
@@ -167,13 +194,13 @@ def manager_route(root, cmd, run, now=None):
                     c2[i + 1] = flag
         return run(c2)
 
-    res = HA.route_call(provs, route_st, time.time() if now is None else now, call)
     try:
-        st["route"] = route_st
-        _write_json(sp, st)
-    except Exception:
-        pass
-    return res
+        return HA.route_call(provs, route_st, time.time() if now is None else now, call)
+    finally:
+        try:
+            _save_section(sp, "route", route_st)  # keep any 429 cooldown even when a later call raises
+        except Exception:
+            pass
 
 
 def host_tick(root, queue, results_root=None, log=lambda m: None, now=None, call=None):
@@ -220,7 +247,16 @@ def host_tick(root, queue, results_root=None, log=lambda m: None, now=None, call
             provs, st.setdefault("route", {}), call, prs=prs, plans=plans, sigs=sigs,
             wf_ops=ops, checks_for=ops.checks_for, wf_state=st.setdefault("workflow", {}),
             report=lambda m: log("HYPER " + str(m)))
-        _write_json(state_path, st)
+        try:
+            fresh = _read_json(state_path, {})
+            if not isinstance(fresh, dict):
+                fresh = {}
+            for key in ("wake", "route", "workflow"):
+                if key in st:
+                    fresh[key] = st[key]
+            _write_json(state_path, fresh)
+        except Exception:
+            pass
         return res
     except Exception as exc:
         try:

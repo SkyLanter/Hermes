@@ -626,7 +626,8 @@ def ask_manager(root: Path, ins: dict, recent: str, cmd: list, timeout: int):
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 if rr.returncode != 0:
                     text = ((rr.stdout or b"") + (rr.stderr or b"")).decode("utf-8", "replace").lower()
-                    if "429" in text or "rate limit" in text or "usage limit" in text:
+                    if re.search(r"(http|status|code|error)[^\n]{0,20}\b429\b|\b429\b[^\n]{0,20}(too many|rate)|"
+                                 r"rate limit|usage limit|too many requests", text):
                         raise hyper_wire.RateLimited("manager provider limited")
                     raise ValueError(f"manager exit {rr.returncode}")
                 return rr.stdout
