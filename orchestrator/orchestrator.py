@@ -1711,6 +1711,7 @@ def send_reports(root: Path, log, cache=None, note=None):
 
 
 CLAIM_STALE_S = 1800  # a claim older than this is from a crashed run and may be reclaimed
+QUEUE_LOST_GRACE_S = 30.0  # a brief marked queued with no queue file and no job folder is re-queued after this
 
 
 def _win_pid_gone(error: int) -> bool:
@@ -1847,7 +1848,14 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None):
                 except Exception as e:
                     log(f"REPORT not queued for {f.name}: {type(e).__name__}: {e}")
                 continue
-            if not (od / "plans" / f"{wid}.json").exists():
+            plan_path = od / "plans" / f"{wid}.json"
+            old_plan = read_json(plan_path, {}) or {}
+            # A manager outage leaves an empty blocked placeholder plan. If the same handoff is
+            # dropped again it must be replanned instead of being silently discarded as "planned".
+            placeholder = (isinstance(old_plan, dict) and not old_plan.get("briefs")
+                           and old_plan.get("state") == "blocked"
+                           and str(old_plan.get("note") or "").startswith("manager could not plan it"))
+            if not plan_path.exists() or placeholder:
                 mark = od / "inbox" / (f.name + ".retry")  # proactive-v2: keep a handoff through a manager outage
                 wait = read_json(mark, {}) or {}
                 if proactive_on(root) and time.time() < float(wait.get("next_at", 0)):
@@ -2088,6 +2096,7 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
                     {"from": stem, "to": new_stem, "retry": new_n, "reason": reason, "at": now_s()})
                 b["base_stem"], b["stem"] = base_stem, new_stem
                 b["queued"], b["retry_count"], b["retry_reason"] = False, new_n, reason
+                b["queued_at"] = 0
                 b["not_before"] = _now() + delay
                 rec = {"at": now_s(), "from": stem, "stem": new_stem, "retry": new_n, "action": "scheduled",
                        "reason": reason, "next_in_s": delay}
@@ -2120,9 +2129,21 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
         else:
             # Hyper proactive: per-piece gate, queue only as many pieces as free worker slots.
             # A brief whose folder already exists has run (or is running): never queue twice.
+            now_q = _now()
             for b in plan["briefs"]:
-                if folders.get(b["stem"]) is not None and not passed.get(b["stem"]):
+                stem_q = b["stem"]
+                if passed.get(stem_q):
+                    continue
+                if folders.get(stem_q) is not None:
                     b["queued"] = True
+                elif b.get("queued") and not (queue / (stem_q + ".md")).exists():
+                    # The queue file vanished without a job folder being created (router crash, lost
+                    # file, state reset): without this the piece stays "queued" forever and is never
+                    # dispatched again. Wait a short grace so a just-written brief is never duplicated.
+                    age = now_q - float(b.get("queued_at") or 0)
+                    if age >= QUEUE_LOST_GRACE_S:
+                        b["queued"], b["queued_at"] = False, 0
+                        log(f"QUEUE RECOVER {stem_q}: brief missing from queue and no job folder; requeueing")
             def _write_brief(b, target, _folders=folders, _passed=passed, _cache=cache, _plan=plan):
                 deps = dep_stems(_plan, b)
                 earlier = inline_results([_folders[s] for s in deps if _passed.get(s) and _folders.get(s)], cache=_cache)

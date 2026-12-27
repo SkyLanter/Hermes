@@ -164,6 +164,7 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
             if log:
                 log(f"QUEUED {b['stem']} (room {room[0]}/{room_limit})")
         b["queued"] = True
+        b["queued_at"] = now
         room[0] -= 1
         queued.append(b["stem"])
 
@@ -197,6 +198,7 @@ def plan_relaunches(plan: dict, states: dict, *, max_relaunches: int = MAX_RELAU
         b["relaunches"] = n + 1
         b["stem"] = f"{base}-r{n + 1}"
         b["queued"] = False
+        b["queued_at"] = 0
         b["not_before"] = (now + backoff_s) if backoff_s else 0
         b["relaunch_of"] = old
         note = f"\nPrevious attempt {old} ended {st}. Fix the cause and pass every check."
