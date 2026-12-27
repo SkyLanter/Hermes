@@ -40,7 +40,8 @@ that goes with updating the rule flag and prompt text; the code and docs here do
   worker takes no more pieces until a later fresh reading drops below 92% (the existing bounded wait loop
   re-reads RAM so the next batch leaves as soon as room opens).
 - `launch()` keeps its old single-job behavior by sharing `_prepare_launch()` and `_commit_launch()` with the
-  batch path. `refresh_reports()` reads all devices in parallel too (one thread per device).
+  batch path. `refresh_reports()` reads all devices in parallel too (one thread per device); that is the only
+  change the default one-at-a-time mode sees.
 
 - `_batch_failed` is reset at the top of `launch_batch()`, before the early return when nothing was prepared.
 
@@ -58,8 +59,10 @@ that goes with updating the rule flag and prompt text; the code and docs here do
 - 62: _batch_failed is reset at the top of launch_batch even when nothing was prepared.
 - 63: all-refused prepares or only-failed-pushes return at once (no 5 s deadline spin).
 - 64: a START notice that raises slack() on a one-piece batch is logged as SLACK-ERR and the pass still completes its refresh.
-- 23 and 27 updated to the batch contract: one reading after the batch; a reading at 93% after a batch stops
-  further launches (20 queued -> 14 launched, 6 stay queued).
+- 23 and 27 updated to the batch contract: one reading after the batch (23); 27: 20 queued, reading after
+  the batch 93%, 14 launched and 6 stay queued. Note: the hard 14-job cap alone would also keep the 6
+  queued, so test 27 does not isolate the post-batch 92% gate; the gate on a fresh reading is proven by
+  can_take and the one-at-a-time test_55 (post-launch read 93% stops further launches).
 - 65: DEFAULT_CFG ships batch_launch False; with batch_launch False the dispatcher reads RAM after every
   launch (one at a time) and never logs BATCH-PASS. `test_55_keeps_spawning_while_post_launch_reading_stays_under_92`
   runs with batch_launch False for the same reason; every other batch test in this file runs with
