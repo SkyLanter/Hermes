@@ -15,7 +15,7 @@ SIG = ("Reviewer: r1\nModel: opus\nCommit reviewed: {sha}\nDate (PT): 2026-12-26
 
 def pr(n=12, sha=SHA, **k):
     d = {"number": n, "state": "OPEN", "isDraft": False, "headRefOid": sha,
-         "boss_ok": True, "boss_ok_sha": sha}
+         "baseRefName": "main", "files": ["orchestrator/x.py"], "boss_ok": True, "boss_ok_sha": sha}
     d.update(k)
     return d
 
@@ -25,7 +25,7 @@ def sig(sha=SHA):
 
 
 def plan(wid="W-1", **k):
-    d = {"work_id": wid, "state": "blocked", "note": "worker timed out"}
+    d = {"work_id": wid, "state": "blocked", "note": "worker timed out", "host": "nuc2"}
     d.update(k)
     return d
 
@@ -180,7 +180,7 @@ class WFTests(unittest.TestCase):
     def test_run_tick(self):
         o, st = Ops(), {}
         r = RT([pr(20)], [plan()], {"20": sig()}, st, o, GO, now=100)
-        self.assertEqual(r, {"reviewed": [20], "merged": [20], "relaunched": ["W-1"]})
+        self.assertEqual(r, {"reviewed": [], "merged": [20], "relaunched": ["W-1"]})
 
     def test_lint(self):
         root = Path(__file__).resolve().parents[1]
@@ -282,7 +282,7 @@ class HyperTests(unittest.TestCase):
         A(r["started"], [("nuc2", "A")])
         A(r["provider_order"], ["fast", "slow"])
         A(r["routed"], ("fast", "ok"))
-        A(r["workflow"], {"reviewed": [20], "merged": [20], "relaunched": ["W-1"]})
+        A(r["workflow"], {"reviewed": [], "merged": [20], "relaunched": ["W-1"]})
         A(r["priority_merge_set"], (6, 12, 13, 15, 17, 18, 20))
 
     def test_integration_tick_runs_workflow_by_default(self):
@@ -290,7 +290,7 @@ class HyperTests(unittest.TestCase):
         r = HT({"jobs": 2}, {"sig": {"jobs": "x"}}, 100, [{"id": "A"}], [{"host": "nuc2"}], lambda x: 1,
                lambda host, i: None, [{"name": "fast", "latency_ms": 10}], {}, lambda n: "ok",
                prs=[pr(20)], plans=[plan()], sigs={"20": sig()}, wf_ops=o, checks_for=GO)
-        self.assertEqual(r["workflow"], {"reviewed": [20], "merged": [20], "relaunched": ["W-1"]})
+        self.assertEqual(r["workflow"], {"reviewed": [], "merged": [20], "relaunched": ["W-1"]})
 
     def test_tick_survives_bad_state_and_workflow_error(self):
         msgs = []

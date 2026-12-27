@@ -20,7 +20,8 @@ REVIEW_RUNNING_TIMEOUT_S = 1800
 REVIEW_RETRY_COOLDOWN_S = 300
 REVIEW_MAX_ATTEMPTS = 3
 MERGE_MAX_ATTEMPTS = 3
-RESTRICTED_HOSTS = frozenset({"nuc1", "mainnuc", "main", "scar", "acer"})
+RESTRICTED_HOSTS = frozenset({"nuc1", "mainnuc", "main", "scar", "acer", "retard"})
+IDENTITY_FIELDS = ("host", "name", "device", "target", "worker", "machine")
 
 
 def host_key(host):
@@ -29,6 +30,18 @@ def host_key(host):
 
 def is_restricted_host(host):
     return host_key(host) in RESTRICTED_HOSTS
+
+
+_ALLOWED_HOST = re.compile(r"^nuc[23](?:lan|local|home|worker)?$")
+
+
+def host_allowed(host):  # allowlist: NUC 2 / NUC 3 workers only, optional known suffix
+    return bool(_ALLOWED_HOST.match(host_key(host)))
+
+
+def code_hosts_ok(obj):  # at least one identity field, every one of them permitted
+    ids = [obj.get(k) for k in IDENTITY_FIELDS if obj.get(k) not in (None, "")]
+    return bool(ids) and all(host_allowed(x) for x in ids)
 
 
 def _num(value, default=0.0):
@@ -90,6 +103,16 @@ def parse_signature(text):
     return out
 
 
+def verdict_at_head(sig, sha):
+    """A completed verdict (PASS or FIX) for this head sha, or None."""
+    if not isinstance(sig, dict) or not sha or not all(_ok(sig.get(k)) for k, _ in FIELDS):
+        return None
+    if str(sig.get("commit", "")).strip().lower() != str(sha).lower():
+        return None
+    v = str(sig.get("verdict", "")).strip().upper()
+    return v if v in ("PASS", "FIX") else None
+
+
 def review_passed(sig, sha):
     """True only when every signature field is filled, the verdict is PASS and it names this head sha."""
     if not isinstance(sig, dict) or not sha:
@@ -101,11 +124,9 @@ def review_passed(sig, sha):
     return str(sig.get("commit", "")).strip().lower() == str(sha).lower()
 
 
-def auto_review(prs, st, go, now=None):
+def auto_review(prs, st, go, now=None, sigs=None):
     """Start a review for each open, non-draft priority PR whose head changed since the last review.
-
-    A review stuck in "running" for longer than REVIEW_RUNNING_TIMEOUT_S may be queued again.
-    """
+    A signed head is skipped; "running" is saved before go() so sync completion is not overwritten."""
     now = _nw(now)
     reviews = st.setdefault("reviews", {})
     queued = []
@@ -114,17 +135,19 @@ def auto_review(prs, st, go, now=None):
             continue
         number = pr.get("number")
         sha = pr.get("headRefOid") or ""
-        rec = reviews.get(str(number)) or {}
-        if not isinstance(rec, dict):
-            rec = {}
         if number not in PRIORITY_PRS:
             continue
         if pr.get("state") != "OPEN" or pr.get("isDraft") or not sha:
             continue
+        if verdict_at_head((sigs or {}).get(str(number)) or {}, sha):
+            continue
+        rec = reviews.get(str(number)) or {}
+        if not isinstance(rec, dict):
+            rec = {}
         same = rec.get("sha") == sha
         attempts = _int(rec.get("attempts"), 0) if same else 0
         if same:
-            if rec.get("status") in ("done", "pass", "fix"):
+            if rec.get("status") in ("done", "pass", "fix", "merged"):
                 continue
             if attempts >= REVIEW_MAX_ATTEMPTS:
                 continue
@@ -133,12 +156,13 @@ def auto_review(prs, st, go, now=None):
             if rec.get("status") == "error" and now - _num(rec.get("at"), now) < REVIEW_RETRY_COOLDOWN_S:
                 continue
         attempts += 1
+        reviews[str(number)] = {"sha": sha, "status": "running", "at": now, "attempts": attempts}
         try:
             go(number, sha)
-            reviews[str(number)] = {"sha": sha, "status": "running", "at": now, "attempts": attempts}
-            queued.append(number)
         except Exception:
             reviews[str(number)] = {"sha": sha, "status": "error", "at": now, "attempts": attempts}
+            continue
+        queued.append(number)  # go() may replace the record: keep its result
     return queued
 
 
@@ -212,8 +236,8 @@ def relaunch_block_reason(plan, rec, now=None):
     reviewer = plan.get("reviewer")
     if (isinstance(reviewer, dict) and reviewer.get("status") == "exhausted") or "review" in str(plan.get("hold") or "").lower():
         return "review"
-    if any(is_restricted_host(plan.get(k)) for k in ("host", "device", "target", "worker", "machine")):
-        return "restricted host"
+    if not code_hosts_ok(plan):
+        return "host not permitted"
     note = str(plan.get("note") or plan.get("blocked_reason") or "")
     if STICKY.search(note) or not TRANSIENT.search(note):
         return "not transient"
@@ -255,9 +279,14 @@ def relaunch_blocked(plans, st, launch, get_plan, now=None):
 
 
 def run_tick(prs, plans, sigs, st, ops, checks_for=None, now=None):
-    """Run one workflow automation tick: review, then safe merge, then relaunch."""
+    """Run one workflow automation tick: review, then safe merge, then relaunch. Never raises."""
+    def safe(fn):
+        try:
+            return fn()
+        except Exception:
+            return []
     return {
-        "reviewed": auto_review(prs, st, ops.review, now),
-        "merged": auto_merge(prs, sigs, st, ops, checks_for, now),
-        "relaunched": relaunch_blocked(plans, st, ops.relaunch, ops.get_plan, now),
+        "reviewed": safe(lambda: auto_review(prs, st, ops.review, now, sigs)),
+        "merged": safe(lambda: auto_merge(prs, sigs, st, ops, checks_for, now)),
+        "relaunched": safe(lambda: relaunch_blocked(plans, st, ops.relaunch, ops.get_plan, now)),
     }
