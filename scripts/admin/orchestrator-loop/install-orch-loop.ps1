@@ -25,7 +25,6 @@ param(
     [string]$Vault = '',
     [int]$ManagerTimeout = 300,
     [string]$ManagerCmd = '',
-    [switch]$LiveQueue,
     [switch]$Remove
 )
 
@@ -98,7 +97,6 @@ $oldRoot = Get-ArgValue $oldArgs '--root'
 $oldManagerCmd = Get-ArgValue $oldArgs '--manager-cmd'
 $oldTimeout = Get-ArgValue $oldArgs '--manager-timeout'
 $oldVault = Get-ArgValue $oldArgs '--vault'
-$oldLive = $oldArgs -match '(?i)(?:^|\s)--live-queue(?:\s|$)'
 
 if (-not $PSBoundParameters.ContainsKey('Root') -and $oldRoot) { $Root = $oldRoot }
 if (-not $PSBoundParameters.ContainsKey('ManagerCmd') -and -not $ManagerCmd -and $oldManagerCmd) { $ManagerCmd = $oldManagerCmd }
@@ -107,7 +105,6 @@ if (-not $PSBoundParameters.ContainsKey('ManagerTimeout') -and $oldTimeout) {
     if ([int]::TryParse($oldTimeout, [ref]$parsed) -and $parsed -gt 0) { $ManagerTimeout = $parsed }
 }
 if (-not $PSBoundParameters.ContainsKey('Vault') -and -not $Vault -and $oldVault) { $Vault = $oldVault }
-if ($oldLive) { $LiveQueue = $true }
 
 $orchestratorDir = Join-Path $Root 'orchestrator'
 $loopScript = Join-Path $orchestratorDir 'orch_loop.py'
@@ -127,9 +124,10 @@ if (-not (Test-Path $Python)) { throw "python not found: $Python" }
 if ($IdleSeconds -lt 5) { $IdleSeconds = 5 }
 if ($IdleSeconds -gt 10) { $IdleSeconds = 10 }
 
+# --live-queue is NOT baked in here: orch_loop.py reads ALLOW-LIVE-QUEUE from the root on
+# every tick, so creating or removing the marker takes effect on the next tick with no restart.
 $common = "--root `"$Root`" --idle-interval $([int]$IdleSeconds) --manager-timeout $ManagerTimeout"
 if ($ManagerCmd) { $common += " --manager-cmd `"$($ManagerCmd -replace '"', '\"')`"" }
-if ($LiveQueue -or (Test-Path (Join-Path $Root 'ALLOW-LIVE-QUEUE'))) { $common += ' --live-queue' }
 if ($Vault) { $common += " --vault `"$Vault`"" }
 
 Write-Output "OLD $OldTask args: $oldArgs"
