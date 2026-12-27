@@ -77,6 +77,30 @@ class WFFixTests(unittest.TestCase):
         A(w.relaunch_blocked([plan(host="nuc-2")], {}, Ops().relaunch, Ops().get_plan, now=100), ["W-1"])
         A(w.relaunch_blocked([plan(host="nuc3", device="scar")], {}, Ops().relaunch, Ops().get_plan, now=100), [])
 
+    def test_relaunch_host_reasons_and_plan_name_is_not_a_host(self):
+        # Missing identity field and disallowed host are distinct, testable reasons.
+        self.assertEqual(w.relaunch_block_reason(plan(host=None), {}, now=100), "host missing")
+        self.assertEqual(w.relaunch_block_reason(plan(host=""), {}, now=100), "host missing")
+        self.assertEqual(w.relaunch_block_reason(plan(host="scar"), {}, now=100), "host not permitted")
+        # A plan title in "name" is not treated as a host identity field.
+        p = plan(host="nuc2", name="W-20261226-190056-o-9beeb3b1b937 job title")
+        self.assertEqual(w.relaunch_blocked([p], {}, Ops().relaunch, Ops().get_plan, now=100), ["W-1"])
+
+    def test_auto_review_int_keyed_sigs_skips_signed_head(self):
+        o = Ops()
+        self.assertEqual(w.auto_review([pr(12)], {}, o.review, now=100, sigs={12: sig()}), [])
+        self.assertEqual(o.calls, [])
+
+    def test_auto_review_go_error_records_error_once(self):
+        st = {}
+        def boom(n, s):
+            st["reviews"][str(n)] = {"sha": s, "status": "partial"}
+            raise RuntimeError("dispatch failed")
+        self.assertEqual(w.auto_review([pr(12)], st, boom, now=100), [])
+        self.assertEqual(st["reviews"]["12"], {"sha": SHA, "status": "error", "at": 100, "attempts": 1})
+        # Within the retry cooldown the error head is not queued again.
+        self.assertEqual(w.auto_review([pr(12)], st, Ops().review, now=150), [])
+
 
 if __name__ == "__main__":
     unittest.main()

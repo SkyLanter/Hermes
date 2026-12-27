@@ -21,7 +21,8 @@ REVIEW_RETRY_COOLDOWN_S = 300
 REVIEW_MAX_ATTEMPTS = 3
 MERGE_MAX_ATTEMPTS = 3
 RESTRICTED_HOSTS = frozenset({"nuc1", "mainnuc", "main", "scar", "acer", "retard"})
-IDENTITY_FIELDS = ("host", "name", "device", "target", "worker", "machine")
+# Plan "name" is a plan title, not a host, so it is not an identity field.
+IDENTITY_FIELDS = ("host", "device", "target", "worker", "machine")
 
 
 def host_key(host):
@@ -48,8 +49,12 @@ def host_allowed(host):  # allowlist: NUC 2 / NUC 3 workers only, optional known
     return bool(_ALLOWED_HOST.match(host_key(host)))
 
 
+def identity_values(obj):  # present host identity fields on a plan
+    return [obj.get(k) for k in IDENTITY_FIELDS if obj.get(k) not in (None, "")]
+
+
 def code_hosts_ok(obj):  # at least one identity field, every one of them permitted
-    ids = [obj.get(k) for k in IDENTITY_FIELDS if obj.get(k) not in (None, "")]
+    ids = identity_values(obj)
     return bool(ids) and all(host_allowed(x) for x in ids)
 
 
@@ -157,7 +162,10 @@ def auto_review(prs, st, go, now=None, done=None, active=None, sigs=None):
             continue
         if pr.get("state") != "OPEN" or pr.get("isDraft") or not sha:
             continue
-        if verdict_at_head((sigs or {}).get(str(number)) or {}, sha):
+        sig = (sigs or {}).get(str(number))
+        if sig is None:
+            sig = (sigs or {}).get(number)  # callers key signatures by PR number or its string
+        if verdict_at_head(sig or {}, sha):
             continue
         rec = reviews.get(str(number)) or {}
         if not isinstance(rec, dict):
@@ -274,6 +282,8 @@ def relaunch_block_reason(plan, rec, now=None):
     reviewer = plan.get("reviewer")
     if (isinstance(reviewer, dict) and reviewer.get("status") == "exhausted") or "review" in str(plan.get("hold") or "").lower():
         return "review"
+    if not identity_values(plan):
+        return "host missing"
     if not code_hosts_ok(plan):
         return "host not permitted"
     note = str(plan.get("note") or plan.get("blocked_reason") or "")
