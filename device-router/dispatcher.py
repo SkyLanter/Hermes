@@ -31,6 +31,7 @@ or the file C:\AI\device-router\STOP (running jobs finish, nothing new starts).
 Model choice is NOT made here: every machine runs the same refusal-router plugin (synced), OpenKodo first.
 """
 import ctypes, json, os, re, shutil, sqlite3, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 # Env overrides exist so tests can point every path at a temp folder; production leaves them unset.
@@ -824,8 +825,7 @@ class D:
         gate = RAM_GATE_MAX
         if rep["ram"] >= gate:
             return False, f"RAM {rep['ram']}% >= {gate}%"
-        mj = dev.get("max_jobs")
-        mj = MAX_JOBS_PER_DEVICE if mj is None else min(int(mj), MAX_JOBS_PER_DEVICE)
+        mj = self._job_cap(c, name)
         running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
         if running >= mj:
             return False, f"max_jobs {mj}"
@@ -849,27 +849,52 @@ class D:
                 best = (key, name)
         return best[1] if best else None
 
+    def _pick_in_batch(self, c, j, extra):
+        """Same choice as pick(), counting pieces already assigned in the batch (`extra` per worker)."""
+        order = []
+        for n in [c.get("primary")] + list(c.get("balance_devices") or []) + list(c.get("difficulty_map", {}).get(j["difficulty"], [])):
+            if n and n not in order:
+                order.append(n)
+        best = None
+        for pos, name in enumerate(order):
+            ok, why = self.can_take(c, name)
+            if not ok:
+                continue
+            running = sum(1 for x in self.jobs.values() if x["state"] == "running" and x.get("device") == name) + int(extra.get(name, 0))
+            if running >= self._job_cap(c, name):
+                continue
+            key = (1 if self.is_avoided(name) else 0, running, pos)
+            if best is None or key < best[0]:
+                best = (key, name)
+        return best[1] if best else None
+
     # ---- launch / collect ---------------------------------------------------------------------------------
-    def launch(self, c, j, name):
-        dev = c["devices"][name]
+    def _job_cap(self, c, name):
+        """Hard job cap for a worker: config max_jobs clamped to MAX_JOBS_PER_DEVICE (14)."""
+        dev = c.get("devices", {}).get(name) or {}
+        mj = dev.get("max_jobs")
+        return MAX_JOBS_PER_DEVICE if mj is None else min(int(mj), MAX_JOBS_PER_DEVICE)
+
+    def _prepare_launch(self, c, j, name):
+        """Validate and prepare one launch (checks, retry supersede, key). No push, no state=running yet."""
+        dev = c["devices"].get(name)
         if str(name).lower() in FORBIDDEN_DEVICES or str((dev or {}).get("ssh", "")).lower() in FORBIDDEN_DEVICES:
             log(f"LAUNCH-REFUSED forbidden device {name} for {j.get('id')}")
-            return False
+            return None
         if self.is_head(name, dev):
             log(f"LAUNCH-REFUSED head device {name} for {j.get('id')}")
-            return False
+            return None
         if j.get("state") == "dropped" or (SHARED / j["id"] / "DROPPED.md").exists():
             j["state"] = "dropped"
             self.jstatus(j)
-            return False
+            return None
         review_launch = bool(j.get("review_loop_pending"))
         cap = int(c.get("max_attempts", 2))
         old_attempt = int(j.get("attempt", 0))
         old_counted = int(j.get("counted_attempts", 0))
-        old_review_flag = bool(j.get("review_loop_pending"))
         if not review_launch and old_counted >= cap:
             self.fail_job(c, j, f"max attempts ({cap}) reached")
-            return False
+            return None
         old_key = j.get("key")
         attempt_total = old_attempt + 1
         new_key = f"{j['id']}__a{attempt_total}"
@@ -885,15 +910,18 @@ class D:
             self.mark_attempt(j, old_key, "superseded", {"reason": "replaced by new attempt", "ended": time.time()})
             j["history"].append({"t": time.time(), "event": "superseded", "key": old_key, "why": "replaced by new attempt"})
             self.jstatus(j)
-        if not push_brief(name, dev, new_key, SHARED / j["id"] / "brief.md"):
-            self.reports.pop(name, None)
-            return False
-        j["attempt"] = attempt_total
+        return {"key": new_key, "attempt": attempt_total, "old_counted": old_counted,
+                "review_launch": review_launch}
+
+    def _commit_launch(self, c, j, name, prep, notify=True):
+        """After a successful brief push: mark the job running and record the launch."""
+        key = prep["key"]
+        review_launch = prep["review_launch"]
+        j["attempt"] = prep["attempt"]
         if review_launch:
             j["review_loop_pending"] = False
         else:
-            j["counted_attempts"] = old_counted + 1
-        key = new_key
+            j["counted_attempts"] = prep["old_counted"] + 1
         j.update({"state": "running", "device": name, "key": key, "started": time.time(), "last_progress": time.time()})
         j.pop("stalled", None)
         j.pop("stall_flagged", None)
@@ -906,8 +934,79 @@ class D:
         self.jstatus(j); self.save()
         log(f"START {j['id']} on {name} (key {key}, difficulty {j['difficulty']}, RAM {(self.reports.get(name) or {}).get('ram')}%, "
             f"counted_attempt={j.get('counted_attempts')}, review_loop={review_launch})")
-        slack(c, f"[device-router] START {j['title']} on {name.upper()} ({j['difficulty']}, attempt {j.get('counted_attempts')})", j)
+        if notify:
+            slack(c, f"[device-router] START {j['title']} on {name.upper()} ({j['difficulty']}, attempt {j.get('counted_attempts')})", j)
+
+    def launch(self, c, j, name):
+        dev = c["devices"].get(name) or {}
+        prep = self._prepare_launch(c, j, name)
+        if not prep:
+            return False
+        if not push_brief(name, dev, prep["key"], SHARED / j["id"] / "brief.md"):
+            self.reports.pop(name, None)
+            return False
+        self._commit_launch(c, j, name, prep)
         return True
+
+    def launch_batch(self, c, assignments):
+        """Launch every piece in `assignments` [(job, device)] in ONE concurrent pass.
+
+        All brief pushes run in parallel threads (one SSH/scp pair per piece, none sequential), then each
+        successful push is committed, then the START notifications go out in parallel. No per-piece sleep or
+        RAM read happens here: the caller re-reads live RAM once per worker after the whole batch returns.
+        Returns the number of pieces launched.
+        """
+        items = []
+        for j, name in assignments:
+            prep = self._prepare_launch(c, j, name)
+            if prep:
+                items.append((j, name, c["devices"].get(name) or {}, prep))
+        if not items:
+            return 0
+        t0 = time.monotonic()
+
+        def _push(it):
+            j, name, dev, prep = it
+            try:
+                return bool(push_brief(name, dev, prep["key"], SHARED / j["id"] / "brief.md"))
+            except Exception as e:
+                log(f"PUSH-ERR {j.get('id')} -> {name}: {e!r}")
+                return False
+
+        if len(items) == 1:
+            oks = [_push(items[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=min(len(items), 32)) as ex:
+                oks = list(ex.map(_push, items))
+        launched = []
+        failed = []
+        for (j, name, dev, prep), ok in zip(items, oks):
+            if ok:
+                self._commit_launch(c, j, name, prep, notify=False)
+                launched.append((j, name))
+            else:
+                self.reports.pop(name, None)
+                failed.append(j["id"])
+        self._batch_failed = failed
+        if launched:
+            if len(launched) == 1:
+                j, name = launched[0]
+                slack(c, f"[device-router] START {j['title']} on {name.upper()} ({j['difficulty']}, attempt {j.get('counted_attempts')})", j)
+            else:
+                def _notify(item):
+                    j, name = item
+                    try:
+                        slack(c, f"[device-router] START {j['title']} on {name.upper()} ({j['difficulty']}, attempt {j.get('counted_attempts')})", j)
+                    except Exception as e:
+                        log(f"SLACK-ERR {j.get('id')}: {e!r}")
+                with ThreadPoolExecutor(max_workers=min(len(launched), 32)) as ex:
+                    list(ex.map(_notify, launched))
+        by_dev = {}
+        for _j, name in launched:
+            by_dev[name] = by_dev.get(name, 0) + 1
+        log(f"BATCH-PASS launched {len(launched)}/{len(items)} in {int((time.monotonic() - t0) * 1000)}ms "
+            f"concurrent across {by_dev or 'no worker'}")
+        return len(launched)
 
     def requeue(self, c, j, why):
         if PAUSED.exists():
@@ -1273,17 +1372,26 @@ class D:
                                              "pass_score": pass_score, "min_loops": min_loops})
 
     # ---- main loop ----------------------------------------------------------------------------------------
-    def refresh_reports(self, c):
-        for name, dev in c["devices"].items():
-            if dev.get("disabled"):
-                continue
-            rep = report(name, dev)
+    def refresh_reports(self, c, names=None):
+        """Read live worker reports in parallel (one thread per device, never sequential SSH)."""
+        names = list(names) if names is not None else [n for n, d in c["devices"].items() if not d.get("disabled")]
+
+        def _one(name):
+            return name, report(name, c["devices"].get(name, {}))
+
+        if len(names) <= 1:
+            got = [_one(n) for n in names]
+        else:
+            with ThreadPoolExecutor(max_workers=len(names)) as ex:
+                got = list(ex.map(_one, names))
+        for name, rep in got:
             if rep is None:
                 self.down_since.setdefault(name, time.time())
                 self.reports.pop(name, None)
             else:
                 self.down_since.pop(name, None)
                 self.reports[name] = rep
+        return got
 
     def has_live_worker(self, c):
         """True when a worker that may take a job is alive AND under its max_jobs cap, so waiting for
@@ -1294,8 +1402,7 @@ class D:
             dev = c.get("devices", {}).get(name) or {}
             if str(name).lower() in FORBIDDEN_DEVICES or self.is_head(name, dev) or dev.get("disabled"):
                 continue
-            mj = dev.get("max_jobs")
-            mj = MAX_JOBS_PER_DEVICE if mj is None else min(int(mj), MAX_JOBS_PER_DEVICE)
+            mj = self._job_cap(c, name)
             running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
             if running >= mj:
                 continue
@@ -1314,27 +1421,34 @@ class D:
         wait_max = max(0.0, float(c.get("dispatch_wait_max_s", DISPATCH_WAIT_MAX_S)))
         deadline = time.monotonic() + wait_max
         launches = 0
+        failed_ids = set()
         while True:
             queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
                             key=lambda x: x.get("queued_at", 0))
             if not queued:
                 return launches
-            placed = False
+            # Batch every eligible queued piece for each worker in this pass (no RAM projection: use the live
+            # reading we have, respecting only the hard 14-job cap and the 92% gate already checked by can_take).
+            assignments = []
+            extra = {}
             for j in queued:
-                name = self.pick(c, j)
+                if j["id"] in failed_ids:
+                    continue  # a push that already failed this tick waits for the next tick, no tight retry
+                name = self._pick_in_batch(c, j, extra)
                 if not name:
                     continue
-                if self.launch(c, j, name):
-                    launches += 1
-                    placed = True
-                    rep = report(name, c["devices"].get(name, {}))  # fresh reading right after the launch
-                    if rep:
-                        self.reports[name] = rep
-                    else:
-                        self.reports.pop(name, None)
-                    break  # one piece at a time; next pass re-checks live RAM before sending another
-            if placed:
-                continue
+                assignments.append((j, name))
+                extra[name] = extra.get(name, 0) + 1
+            if assignments:
+                n = self.launch_batch(c, assignments)
+                launches += n
+                failed_ids.update(getattr(self, "_batch_failed", []) or [])
+                if n:
+                    # One fresh real RAM reading per worker after the whole batch (parallel), never per piece.
+                    self.refresh_reports(c, sorted(set(name for _j, name in assignments)))
+                    continue
+                if getattr(self, "_batch_failed", None):
+                    return launches  # push failure, not RAM: let the next tick retry
             if time.monotonic() >= deadline:
                 return launches
             if wait_s <= 0 or not self.has_live_worker(c):
