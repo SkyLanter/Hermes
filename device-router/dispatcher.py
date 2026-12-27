@@ -275,6 +275,9 @@ def notify_thread(c, text, job=None):
 NEEDS_FIX_STATE = "needs-fix"
 NEEDS_FIX_EXIT = 1
 NEEDS_FIX_KINDS = ("dispatch", "review", "check")
+NEEDS_FIX_CONFIRM_S = 30.0    # grace after a dead-dispatch signature so a lagging result pull is not final
+SELFREVIEW_WAIT_S = 120.0     # grace for result.md to appear before a missing self-score is a failed check
+NEEDS_FIX_COOLDOWN_S = 480.0  # soft avoid after a dead dispatch, so one dead gateway cannot drain the queue
 
 
 def _exit_code(v):
@@ -598,12 +601,19 @@ class D:
         self.jstatus(j)
 
     def mark_needs_fix(self, c, j, state, exit_code, why=None):
-        """Fail fast on a dead dispatch: state needs-fix on the first dead attempt, no retry."""
+        """Fail fast on a dead dispatch: state needs-fix on the first dead attempt, no retry.
+        The device gets a soft avoid mark so a dead gateway does not take the next queued job."""
         code = _exit_code(exit_code)
         reason = ("dead dispatch: worker ended %s exit %s with no output (gateway down signature); "
                   "marked needs-fix, not retried" % (state or "failed", exit_code))
         if why:
             reason += "; " + str(why)
+        dev = j.get("device")
+        if dev:
+            try:
+                self.mark_avoid(dev, NEEDS_FIX_COOLDOWN_S, "dead dispatch (gateway down signature)")
+            except Exception as e:
+                log(f"AVOID-ERR {dev}: {e!r}")
         self._set_needs_fix(c, j, reason, "dispatch", {"exit": code},
                             notice=f"[device-router] NEEDS-FIX {j.get('title')} on {str(j.get('device')).upper()}: "
                                    f"dead dispatch (exit {exit_code}, no output, gateway down signature); not retrying")
@@ -1026,8 +1036,19 @@ class D:
                          + (" - waiting for Hermes self-review" if j["review"] else "") + f"\nResult: C:\\AI\\shared\\jobs\\{j['id']}", j)
                 self.jstatus(j)
             elif is_dead_dispatch(st, js.get("exit"), out):
-                # Fail fast: the gateway-down signature gets state needs-fix on the first dead attempt.
-                # The old path requeued this and burned a second ~5 minute dead attempt before failing.
+                # Fail fast: the gateway-down signature gets state needs-fix on the first dead attempt,
+                # but only after a short grace so a lagging or failed result pull is not treated as final.
+                pending = getattr(self, "dead_pending", None)
+                if not isinstance(pending, dict):
+                    pending = {}
+                    self.dead_pending = pending
+                first = pending.setdefault(j["id"], time.time())
+                grace = float(c.get("dead_confirm_s", NEEDS_FIX_CONFIRM_S))
+                if time.time() - first < grace:
+                    log(f"DEAD-CONFIRM-WAIT {j['id']} on {name}: exit {js.get('exit')} no output yet; "
+                        f"re-pulling results for {int(grace)}s before needs-fix")
+                    continue
+                pending.pop(j["id"], None)
                 self.mark_needs_fix(c, j, st, js.get("exit"))
             else:
                 self.mark_attempt(j, j["key"], "failed", {"exit": js.get("exit"), "ended": time.time()})
@@ -1090,6 +1111,8 @@ class D:
         self.save()
 
     def apply_review(self, c, rc_cfg, j, d, reviewer, out):
+        if int((rc_cfg or {}).get("max_loops", 0) or 0) > 0:
+            log("REVIEW-CONFIG max_loops is not used: fail-fast needs-fix has no fix loop")
         score = int(re.findall(r"SCORE:\s*(\d+)", out)[-1])
         (d / "review.md").write_text(f"Reviewer: {reviewer}\n\n{out}", encoding="utf-8")
         j["history"].append({"t": time.time(), "event": "review", "reviewer": reviewer, "score": score})
@@ -1158,16 +1181,35 @@ class D:
         rc_cfg = c.get("review") or {}
         if not rc_cfg.get("enabled"):
             return
+        if int(rc_cfg.get("max_loops", 0) or 0) > 0:
+            log("REVIEW-CONFIG max_loops is not used: fail-fast needs-fix has no fix loop")
         pass_score = float(rc_cfg.get("pass_score", 9))
         min_loops = int(rc_cfg.get("min_loops", 5))
         for j in [x for x in self.jobs.values() if x["state"] == "needs-review"]:
             d = SHARED / j["id"]
             score, loops, note = self.self_review(d)
             if score is None:
-                # Failed check: a finished job with no self-score never sits open in needs-review.
+                # Grace first: a missing result or self-score can be a lagging copy. Only after the wait
+                # is a finished job with no self-score a failed check, and it never sits open in needs-review.
+                waits = getattr(self, "selfreview_wait", None)
+                if not isinstance(waits, dict):
+                    waits = {}
+                    self.selfreview_wait = waits
+                first = waits.setdefault(j["id"], time.time())
+                wait = float(rc_cfg.get("selfreview_wait_s", SELFREVIEW_WAIT_S))
+                if time.time() - first < wait:
+                    msg = f"waiting for Hermes self-score in result.md ({note or 'no self-score found'})"
+                    if j.get("review_note") != msg:
+                        j["review_note"] = msg
+                        log(f"SELF-REVIEW-WAIT {j['id']}: {note}; grace {int(wait)}s before needs-fix")
+                        self.jstatus(j)
+                    continue
+                waits.pop(j["id"], None)
                 self.mark_needs_fix_review(c, j, note or "no self-score found", kind="check",
                                            info={"reviewer": "hermes-self"})
                 continue
+            if isinstance(getattr(self, "selfreview_wait", None), dict):
+                self.selfreview_wait.pop(j["id"], None)
             loops_ok = loops is None or loops >= min_loops
             ok = score >= pass_score and loops_ok
             (d / "review.md").write_text(

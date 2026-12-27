@@ -119,6 +119,10 @@ class DispEnv:
         d.reports = {}
         d.down_since = {}
         d.last_status_post = 0
+        d.avoided = {}
+        d.device_failures = {}
+        d.dead_pending = {}
+        d.selfreview_wait = {}
         d.review = lambda c: None
         self.d = d
         return d
@@ -139,6 +143,7 @@ def make_cfg():
     c["difficulty_map"] = {"hard": ["nuc2", "nuc3"], "easy": ["nuc2", "nuc3"]}
     c["slack"] = dict(c["slack"], enabled=False)
     c["review"] = dict(c["review"], enabled=False)
+    c["dead_confirm_s"] = 0
     return c
 
 
@@ -195,6 +200,42 @@ class TestFailFast(unittest.TestCase):
         self.assertIn("gateway down signature", st["reason"])
         self.assertEqual(st["needs_fix"]["exit"], 1)
 
+    def test_dead_dispatch_waits_for_grace_before_needs_fix(self):
+        j = running_job("j-grace")
+        env, d = self.make([j])
+        cfg = make_cfg()
+        cfg["dead_confirm_s"] = 30
+        d.collect(cfg)
+        self.assertEqual(j["state"], "running", "first sight of the dead signature waits for the pull grace")
+        self.assertEqual(j["retries"], 0, "no requeue during the grace either")
+        d.dead_pending[j["id"]] = time.time() - 60
+        d.collect(cfg)
+        self.assertEqual(j["state"], "needs-fix")
+
+    def test_dead_dispatch_grace_recovers_when_output_appears(self):
+        j = running_job("j-late")
+        env, d = self.make([j])
+        cfg = make_cfg()
+        cfg["dead_confirm_s"] = 30
+        d.collect(cfg)
+        self.assertEqual(j["state"], "running")
+        out = env.tmp / "shared" / "j-late" / "output.txt"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text("work happened\n", encoding="utf-8")
+        d.collect(cfg)
+        self.assertEqual(j["state"], "queued", "output showed up inside the grace, so it is a normal failure requeue")
+        self.assertNotIn("needs_fix", j)
+
+    def test_dead_dispatch_adds_soft_avoid_on_the_device(self):
+        j = running_job("j-avoid")
+        env, d = self.make([j])
+        cfg = make_cfg()
+        cfg["dead_confirm_s"] = 0
+        d.dead_pending[j["id"]] = time.time() - 60
+        d.collect(cfg)
+        self.assertEqual(j["state"], "needs-fix")
+        self.assertTrue(d.is_avoided("nuc2"), "a dead dispatch softly avoids its device for the cooldown")
+
     def test_second_collect_does_not_burn_another_attempt(self):
         j = running_job("j-dead2")
         env, d = self.make([j])
@@ -240,7 +281,8 @@ class TestReviewFailFast(unittest.TestCase):
         env = DispEnv()
         self.addCleanup(env.restore)
         cfg = make_cfg()
-        cfg["review"] = dict(cfg["review"], enabled=True, pass_score=9, min_loops=5, max_loops=2)
+        cfg["review"] = dict(cfg["review"], enabled=True, pass_score=9, min_loops=5, max_loops=2,
+                             selfreview_wait_s=0)
         j = running_job("j-rev", state=state, review=True)
         d = env.install(cfg, [j])
         folder = env.tmp / "shared" / "j-rev"
@@ -311,6 +353,17 @@ class TestReviewFailFast(unittest.TestCase):
 
     def test_missing_result_marks_needs_fix_check(self):
         env, d, cfg, j, folder = self.make(None)
+        disp.D.review(d, cfg)
+        self.assertEqual(j["state"], "needs-fix")
+        self.assertEqual(j["needs_fix"]["kind"], "check")
+
+    def test_missing_self_score_waits_for_grace_then_marks_needs_fix(self):
+        env, d, cfg, j, folder = self.make("all good, no score here\n")
+        cfg["review"] = dict(cfg["review"], enabled=True, selfreview_wait_s=120)
+        disp.D.review(d, cfg)
+        self.assertEqual(j["state"], "needs-review", "a lagging result.md copy gets a grace, not an instant fail")
+        self.assertIn("waiting for Hermes self-score", j.get("review_note", ""))
+        d.selfreview_wait[j["id"]] = time.time() - 300
         disp.D.review(d, cfg)
         self.assertEqual(j["state"], "needs-fix")
         self.assertEqual(j["needs_fix"]["kind"], "check")
