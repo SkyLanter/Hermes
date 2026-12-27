@@ -429,6 +429,112 @@ def _stage_of(text):
     return ""
 
 
+SYNCTHING_TMP_PREFIX = "~syncthing~"   # Syncthing writes incoming files under this temp name and renames on finish
+SYNCTHING_TMP_SUFFIX = ".tmp"
+QUEUE_SETTLE_S = 3.0                 # a queue file younger than this may still be syncing/being written
+QUEUE_TMP_STALE_S = 60.0             # recovered Syncthing temp brief must be at least this old (sync is over)
+TMP_RENAME_BACKOFF_S = 300.0         # after a failed rename, stop treating that temp brief as queued work this long
+_TMP_RENAME_FAILS = {}               # str(path) -> (mtime, failed_at) for temps whose os.replace failed
+
+
+def _brief_text(p):
+    """UTF-8 text of a brief file, or '' when the file is empty or a zero-filled Syncthing placeholder."""
+    try:
+        raw = p.read_bytes()
+    except OSError:
+        return ""
+    if not raw or b"\x00" in raw:
+        return ""  # empty/zero-filled placeholder or a preallocated file with a NUL tail: not a complete brief
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""  # binary/half-synced garbage is not a brief
+
+
+def syncthing_tmp_recoverable(p, now=None):
+    """Read-only check: True when p is an aged, non-empty Syncthing temp brief ready to be renamed.
+
+    Shares every check with finalize_syncthing_tmp (name shape, age, real UTF-8 text, target not taken)
+    so has_queued_work counts only temp briefs that can actually be recovered, never dead placeholders.
+    """
+    name = p.name
+    if not (name.startswith(SYNCTHING_TMP_PREFIX) and name.endswith(SYNCTHING_TMP_SUFFIX)):
+        return False
+    inner = name[len(SYNCTHING_TMP_PREFIX):-len(SYNCTHING_TMP_SUFFIX)]
+    if not inner.lower().endswith(".md"):
+        return False
+    now = time.time() if now is None else now
+    try:
+        if not p.is_file():
+            return False
+        st = p.stat()
+    except OSError:
+        return False
+    if now - st.st_mtime < QUEUE_TMP_STALE_S:
+        return False  # still being synced
+    failed = _TMP_RENAME_FAILS.get(str(p))
+    if failed and failed[0] == st.st_mtime and now - failed[1] < TMP_RENAME_BACKOFF_S:
+        return False  # rename keeps failing (for example the file is locked): do not fast-poll for it
+    if not _brief_text(p).strip():
+        return False  # zero-filled/empty placeholder: not a brief, leave it alone
+    if p.with_name(inner).exists():
+        return False  # never overwrite a brief already in the queue
+    return True
+
+
+def finalize_syncthing_tmp(p, now=None):
+    """Recover a complete Syncthing temp brief (``~syncthing~<name>.md.tmp``) to its real ``<name>.md``.
+
+    Syncthing receives a file as ``~syncthing~<name>.md.tmp`` and renames it after the sync completes. A sync
+    that dies mid-transfer leaves the temp file behind (often all NUL bytes); intake only globs ``*.md`` so a
+    real brief stuck under the temp name was never seen. This renames an aged temp file that holds real brief
+    text to ``<name>.md`` in the same folder and returns the new path. Incomplete/NUL temp files and any temp
+    file still being written are left untouched (never deleted). Returns None when nothing was recovered.
+    """
+    if not syncthing_tmp_recoverable(p, now=now):
+        return None
+    name = p.name
+    inner = name[len(SYNCTHING_TMP_PREFIX):-len(SYNCTHING_TMP_SUFFIX)]
+    target = p.with_name(inner)
+    try:
+        os.replace(p, target)
+    except OSError:
+        try:
+            mt = p.stat().st_mtime
+        except OSError:
+            mt = None
+        _TMP_RENAME_FAILS[str(p)] = (mt, time.time())
+        return None
+    _TMP_RENAME_FAILS.pop(str(p), None)
+    log(f"QUEUE-RECOVERED {name} -> {target.name}")
+    return target
+
+
+def queued_brief_files(now=None):
+    """Queue briefs ready for intake: plain ``*.md`` files plus recovered Syncthing temp briefs, oldest first."""
+    now = time.time() if now is None else now
+    files = {}
+    for p in QUEUE.glob("*.md"):
+        try:
+            if p.is_file():
+                files[p] = p.stat().st_mtime
+        except OSError:
+            pass
+    for p in QUEUE.glob(SYNCTHING_TMP_PREFIX + "*"):
+        try:
+            if not p.is_file():
+                continue
+        except OSError:
+            continue
+        final = finalize_syncthing_tmp(p, now=now)
+        if final is not None:
+            try:
+                files[final] = final.stat().st_mtime
+            except OSError:
+                pass
+    return sorted(files, key=lambda x: files[x])
+
+
 class D:
     def __init__(self):
         st = lj(STATEF, {})
@@ -734,9 +840,12 @@ class D:
     def intake(self, c):
         if PAUSED.exists():
             return  # Boss pause: leave queue files untouched, start nothing
-        for f in sorted(QUEUE.glob("*.md"), key=lambda x: x.stat().st_mtime):
-            if time.time() - f.stat().st_mtime < 3:
-                continue  # still being written / synced
+        for f in queued_brief_files():
+            try:
+                if time.time() - f.stat().st_mtime < QUEUE_SETTLE_S:
+                    continue  # still being written / synced
+            except OSError:
+                continue
             jid = time.strftime("%Y%m%d-%H%M%S-") + re.sub(r"[^A-Za-z0-9_-]", "-", f.stem)[:40]
             d = SHARED / jid
             d.mkdir(parents=True, exist_ok=True)
@@ -1428,7 +1537,9 @@ class D:
 
 def has_queued_work(jobs):
     """True when any piece is queued or a brief file is waiting in the queue folder."""
-    return any(j.get("state") == "queued" for j in jobs) or any(QUEUE.glob("*.md"))
+    return (any(j.get("state") == "queued" for j in jobs) or any(QUEUE.glob("*.md"))
+            or any(syncthing_tmp_recoverable(p)
+                   for p in QUEUE.glob(SYNCTHING_TMP_PREFIX + "*")))
 
 
 def loop_delay(c, queued, running, idle_streak=0):
