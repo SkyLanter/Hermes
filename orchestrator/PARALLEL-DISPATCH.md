@@ -85,8 +85,8 @@ in the same tick.
     python -B -m unittest discover -s orchestrator/tests -p "test_*.py" -v
     python device-router/tests/test_parallel_dispatch.py
 
-The orchestrator suite runs from the command above (244 tests on main
-7e4bd3e; one pre-existing main failure in
+The orchestrator suite runs from the command above (one pre-existing main
+failure in
 `test_pr_review_loop.LiveAdapterTests.test_review_cleans_prompt_dir_when_command_fails`,
 unrelated to this PR). The dispatcher suite has 50 tests covering parallel
 dispatch, pending-name handling, avoid-lock removal, NUC 1 head-guard
