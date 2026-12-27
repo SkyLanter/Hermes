@@ -16,6 +16,7 @@ OLD_RUNNERS = Path(r"C:\hermes\home\jobs")   # parallel-runner.ps1 starts jobs o
 MODEL = "deepseek-v4.1-flash-1214"
 FAST_PLANNER = True  # batched per-tick reads and one results scan; tests flip it off to compare against the old path
 import review_gate, review_runner  # Reviewer slot, beside this file
+import review_loop_hook  # Auto-start the review loop for priority PRs (workflow wiring)
 import planner_speed  # Batch planner reads, short inbox backoff, tick timing (beside this file)
 import hyper_proactive  # hyper proactive round 2 (orchestrator side)
 import hyper_wire  # hyper active host loop wiring (PR #20): wake, routing order, workflow tick
@@ -1568,10 +1569,16 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
             else:
                 passed[stem] = False
 
+        prs_before = len(plan.get("opened_prs") or [])
         try:
             collect_signals(plan, folders, states, log, cache=cache)
         except Exception as e:  # reading signals must never stop the work itself
             log(f"SIGNALS not read for {plan.get('work_id')}: {type(e).__name__}: {e}")
+        for new_pr in (plan.get("opened_prs") or [])[prs_before:]:  # PR-opened path: auto-start review loop
+            try:
+                review_loop_hook.on_pr_opened(root, new_pr, log=log)
+            except Exception as e:
+                log(f"REVIEW-HOOK pr_opened failed for {plan.get('work_id')}: {type(e).__name__}: {e}")
 
         # hyper proactive: failed pieces are relaunched at once with a fresh attempt stem
         # (never relaunch a plan that is on hold or has a sticky reviewer block)
@@ -1625,6 +1632,11 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
         plan["results"] = [str(folders[s] / "result.md") for s, ok in passed.items() if ok and folders[s]]
         plan["failed_results"] = [str(folders[s] / "result.md") for s in content_bad if folders[s] and (folders[s] / "result.md").exists()]
         save_plan(root, plan, old=prev, cache=cache)
+        if new_state == "done" and prev.get("state") != "done":  # post-job path: auto-start review loop
+            try:
+                review_loop_hook.on_job_done(root, plan, log=log)
+            except Exception as e:
+                log(f"REVIEW-HOOK job_done failed for {plan.get('work_id')}: {type(e).__name__}: {e}")
 
     # Hyper active host tick: wake report, provider order and auto workflow over the live files.
     hyper_wire.host_tick(root, queue, results_root, log=log, now=time.time())

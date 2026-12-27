@@ -1,0 +1,6 @@
+{
+  "schema": "hermes-priority-review-roster/1",
+  "repo": "SkyLanter/Hermes",
+  "priority_prs": [12, 13, 20, 24, 25, 26, 27, 28],
+  "named_streams": ["parallel-launch"]
+}
