@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Worker start breakaway tests (Windows job object reproduction + launcher checks).
+
+Run from the repo root:
+    python device-router/tests/test_worker_breakaway.py
+
+On Windows the job-object tests create a real job object that does not allow
+breakaway (what a Task Scheduler Limited task gives the worker), then prove:
+  A. the legacy raw Popen with CREATE_BREAKAWAY_FROM_JOB fails with WinError 5
+     (the windows_breakaway_unavailable cause), and
+  B. worker_launch.spawn_worker_child() falls back to a same-job spawn and the
+     child process runs to completion.
+On non-Windows hosts the real job-object tests skip; the flag/fallback unit tests
+and the launcher file checks still run.
+"""
+import json
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+sys.path.insert(0, str(REPO / "device-router"))
+
+import worker_launch  # noqa: E402
+
+WIN = sys.platform == "win32"
+
+PROBE = r"""
+import ctypes, json, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+import worker_launch
+k = ctypes.WinDLL("kernel32", use_last_error=True)
+k.GetCurrentProcess.restype = ctypes.c_void_p
+k.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+k.CreateJobObjectW.restype = ctypes.c_void_p
+k.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+k.AssignProcessToJobObject.restype = ctypes.c_int
+job = k.CreateJobObjectW(None, None)
+assigned = k.AssignProcessToJobObject(job, k.GetCurrentProcess())
+if not assigned:
+    raise SystemExit("AssignProcessToJobObject failed: %d" % ctypes.get_last_error())
+mode = sys.argv[2]
+out = {"job_assigned": bool(assigned)}
+if mode == "legacy":
+    try:
+        subprocess.Popen([sys.executable, "-c", "print(1)"], stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, creationflags=0x08000000 | 0x200 | 0x01000000)
+        out["legacy"] = "spawned"
+    except OSError as exc:
+        out["legacy"] = "error"
+        out["winerror"] = getattr(exc, "winerror", None)
+elif mode == "fixed":
+    proc, spawn_mode = worker_launch.spawn_worker_child(
+        [sys.executable, "-c", "print('child-ok')"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    so, se = proc.communicate(timeout=30)
+    out["spawn_mode"] = spawn_mode
+    out["returncode"] = proc.returncode
+    out["stdout"] = so.decode("utf-8", "replace").strip()
+    out["stderr"] = se.decode("utf-8", "replace").strip()
+print(json.dumps(out))
+"""
+
+
+def run_probe(mode):
+    res = subprocess.run([sys.executable, "-c", PROBE, str(REPO / "device-router"), mode],
+                         capture_output=True, text=True, timeout=60)
+    if res.returncode != 0:
+        raise AssertionError("probe failed: rc=%s stderr=%s" % (res.returncode, res.stderr[-800:]))
+    return json.loads(res.stdout.strip().splitlines()[-1])
+
+
+class LegacyBreakawayFailure(unittest.TestCase):
+    @unittest.skipUnless(WIN, "Windows job objects only")
+    def test_legacy_popen_with_breakaway_fails_inside_task_job(self):
+        out = run_probe("legacy")
+        self.assertTrue(out["job_assigned"])
+        self.assertEqual(out["legacy"], "error")
+        self.assertEqual(out["winerror"], 5)
+
+
+class FixedSpawnInsideTaskJob(unittest.TestCase):
+    @unittest.skipUnless(WIN, "Windows job objects only")
+    def test_spawn_worker_child_falls_back_and_child_runs(self):
+        out = run_probe("fixed")
+        self.assertTrue(out["job_assigned"])
+        self.assertEqual(out["spawn_mode"], "in_job")
+        self.assertEqual(out["returncode"], 0)
+        self.assertEqual(out["stdout"], "child-ok")
+
+
+class SpawnFlagLogic(unittest.TestCase):
+    def test_prefers_breakaway_when_allowed(self):
+        calls = []
+
+        def fake(argv, **kwargs):
+            calls.append(kwargs)
+            return "PROC"
+
+        proc, mode = worker_launch.spawn_worker_child(
+            ["hermes"], popen=fake, platform="win32", cwd="work")
+        self.assertEqual((proc, mode), ("PROC", "breakaway"))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["creationflags"], worker_launch.WORKER_SPAWN_FLAGS)
+        self.assertEqual(calls[0]["cwd"], "work")
+
+    def test_retries_without_breakaway_on_winerror_5(self):
+        calls = []
+
+        def fake(argv, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                err = OSError(13, "Access is denied")
+                err.winerror = 5
+                raise err
+            return "PROC"
+
+        proc, mode = worker_launch.spawn_worker_child(
+            ["hermes"], popen=fake, platform="win32", cwd="work")
+        self.assertEqual((proc, mode), ("PROC", "in_job"))
+        self.assertEqual(calls[0]["creationflags"], worker_launch.WORKER_SPAWN_FLAGS)
+        self.assertEqual(calls[1]["creationflags"], worker_launch.WORKER_SPAWN_FLAGS_NO_BREAKAWAY)
+        self.assertEqual(calls[1]["cwd"], "work")
+
+    def test_other_spawn_errors_are_not_retried(self):
+        calls = []
+
+        def fake(argv, **kwargs):
+            calls.append(kwargs)
+            err = OSError(13, "not found")
+            err.winerror = 2
+            raise err
+
+        with self.assertRaises(OSError):
+            worker_launch.spawn_worker_child(["hermes"], popen=fake, platform="win32")
+        self.assertEqual(len(calls), 1)
+
+    def test_non_windows_spawn_has_no_creationflags(self):
+        calls = []
+
+        def fake(argv, **kwargs):
+            calls.append(kwargs)
+            return "PROC"
+
+        proc, mode = worker_launch.spawn_worker_child(["hermes"], popen=fake, platform="linux")
+        self.assertEqual((proc, mode), ("PROC", "breakaway"))
+        self.assertNotIn("creationflags", calls[0])
+
+
+class StartPathFiles(unittest.TestCase):
+    def test_startup_vbs_is_non_elevated_interactive_launch(self):
+        text = (REPO / "scripts" / "admin" / "startup-vbs" / "AI-device-router-worker.vbs").read_text(encoding="utf-8")
+        low = text.lower()
+        self.assertNotIn("runas", low)
+        self.assertIn("shellexecute", low)
+        self.assertIn('"open"', low)
+        self.assertIn("pythonw.exe", text)
+        self.assertIn("worker.py", text)
+
+    def test_installer_replaces_scheduled_task_autostart_with_startup_launcher(self):
+        text = (REPO / "scripts" / "admin" / "worker-start" / "install-worker-start.ps1").read_text(encoding="utf-8")
+        self.assertIn("HermesWorkerLimited", text)
+        self.assertIn("HermesWorkerDesk", text)
+        self.assertIn("Unregister-ScheduledTask", text)
+        self.assertIn("AI-device-router-worker.vbs", text)
+        self.assertNotIn("New-ScheduledTaskAction", text)
+        self.assertNotIn("Register-ScheduledTask", text)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
