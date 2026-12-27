@@ -50,6 +50,9 @@ DEFAULTS = dict(E.DEFAULTS, **{
     "limits_opencode": "C:/hermes/home/cache/opencode-limit.txt",
     "collector_bin": str(_PKG_DIR / "collector" / "wake-collector.exe"),
     "nudge_cooldown_seconds": 30, "turn_active_seconds": 45, "interval_seconds": 120, "hyper_proactive": True,
+    # 2-minute wake: read the wake playbook, check results/board/queue, act, then stay silent when nothing changed.
+    "wake_act_every_wake": True,
+    "wake_playbook": "C:/Users/skyla/Documents/HermesVault/03-NOTES/HERMES-WAKE-PLAYBOOK.md",
 })
 
 

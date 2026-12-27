@@ -75,6 +75,7 @@ DEFAULTS = {
     "collector_config": "",
     "collector_timeout_s": 15,
     "nudge_cooldown_seconds": 0, "turn_active_seconds": 30,
+    "wake_act_every_wake": False, "wake_playbook": "", "wake_act": None,
 }
 
 
@@ -907,6 +908,7 @@ class WakeEngine:
         self.had_state, self.restart_pending = False, False
         self.turn_active, self.turn_active_since = False, None
         self.hyper_state = {}
+        self.last_act = None
         self._load_state()
 
     def set_turn_active(self, active, now=None):
@@ -1181,9 +1183,11 @@ class WakeEngine:
         res = None
         try:
             import hyper_proactive as HP
+            wake_act_on = bool(self.cfg.get("wake_act_every_wake", self.cfg.get("hyper_proactive", False)))
             if not hasattr(self, "hyper"):
+                # wake_act supersedes the older HyperProactive checks when it is on (no double report lines)
                 self.hyper = HP.HyperProactive(self.cfg.get("hyper_act"), self.cfg.get("hyper_report"), clock=self.clock,
-                                               tz_offset=self.cfg.get("note_tz_offset", -8)) if self.cfg.get("hyper_proactive") else None
+                                               tz_offset=self.cfg.get("note_tz_offset", -8)) if (self.cfg.get("hyper_proactive") and not wake_act_on) else None
             res = self.hyper.tick(snap, note, now=now) if self.hyper else None
         except Exception:
             res = None
@@ -1203,6 +1207,26 @@ class WakeEngine:
                 res["report"] = (prev + "; " + line) if prev else line
         except Exception:
             pass
+        # Wake act: every 2-minute wake reads the playbook, checks results/board/queue and acts.
+        act = None
+        if self.cfg.get("wake_act_every_wake", self.cfg.get("hyper_proactive", False)):
+            try:
+                if not hasattr(self, "wake_actor"):
+                    import wake_act as WA
+                    act_fn = self.cfg.get("wake_act") or self.cfg.get("hyper_act")
+                    pb = self.cfg.get("wake_playbook")
+                    self.wake_actor = WA.WakeActor(
+                        act=act_fn, playbook_paths=pb, results_path=self.cfg.get("results", ""),
+                        board_path=self.cfg.get("jobs_md", ""), inbox_dir=self.cfg.get("inbox_dir", ""),
+                        tz_offset=self.cfg.get("note_tz_offset", -8))
+                act = self.wake_actor.tick(snap, note, now=now)
+            except Exception:
+                act = None
+        self.last_act = act
+        if act and act.get("report"):
+            res = dict(res) if isinstance(res, dict) else {}
+            prev = str(res.get("report") or "")
+            res["report"] = (prev + "; " + act["report"]) if prev else act["report"]
         return res
 
     # ---- one wake ---- #
@@ -1280,6 +1304,22 @@ class WakeEngine:
             change_text += f"\nHYPER REPORT LINE (post this one short line to Boss after acting): {hype}"
         note_text = self._note_text(note, note_status)
         snap_text = json.dumps(snapshot, sort_keys=True)[:6000]
+        la = self.last_act if isinstance(self.last_act, dict) else {}
+        pb = la.get("playbook") if isinstance(la.get("playbook"), dict) else {}
+        act = la.get("action") if isinstance(la.get("action"), dict) else {}
+        if not pb:  # every wake carries the playbook, including a nudge before the first 2-minute tick
+            try:
+                import wake_act as _WA
+                pb = _WA.WakeActor(playbook_paths=self.cfg.get("wake_playbook")).read_playbook()
+            except Exception:
+                pb = {}
+        playbook_text = (f"5) WAKE PLAYBOOK ({pb.get('path') or 'not found'}):\n"
+                         f"{pb.get('excerpt') or '(playbook missing: read the vault playbook if you can)'}\n\n")
+        act_lines = ("ACT FIRST ON THIS WAKE: read the wake playbook, check the results, the job board "
+                     "and the queue, and take the next real action (retry, relaunch, dispatch, fix).\n")
+        if act:
+            act_lines += (f"ACT NOW: {la.get('instruction') or (str(act.get('kind')) + ' ' + str(act.get('target')))}"
+                          f" - {act.get('why', '')}\n")
         return (
             f"{WAKE_PREFIX}hidden {reason} {fmt_pt(now)}]\n"
             "You are waking inside your main chat session. This wake is hidden: no user or system "
@@ -1290,11 +1330,14 @@ class WakeEngine:
             "3) WHAT CHANGED:\n"
             f"{change_text}\n\n"
             f"4) LATEST JOB RESULTS ({self.cfg.get('results') or 'not configured'}):\n{results or '(none)'}\n\n"
+            f"{playbook_text}"
             "Do now: scan the above (read files only if you need more), then keep the Priority Todos, "
             "Task Details, Background Info and Last Session Notes sections of the wake note up to date "
             "(keep Boss's priorities and all task details).\n"
-            "Then speak in your own words to the user ONLY if something changed or a todo is due. "
-            f"If nothing is worth telling, reply exactly {SILENT} and nothing else.\n"
+            f"{act_lines}"
+            "Then message Boss in your own words ONLY on a real event (a real change, a job finished "
+            "or blocked, or an action that changed something), one short plain line. "
+            f"If nothing real happened, reply exactly {SILENT} and nothing else.\n"
 
         )
 

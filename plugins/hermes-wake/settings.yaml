@@ -27,3 +27,8 @@ limits_opencode: "C:/hermes/home/cache/opencode-limit.txt"
 collector_bin: "C:/hermes/home/profiles/<profile>/plugins/hermes-wake/collector/wake-collector.exe"
 collector_config: ""
 collector_timeout_s: 15
+
+# 2-minute wake acts every wake: read the playbook, check results/board/queue, take the next real
+# action (retry, relaunch, dispatch, fix), and message Boss only on a real event.
+wake_act_every_wake: true
+wake_playbook: "C:/Users/skyla/Documents/HermesVault/03-NOTES/HERMES-WAKE-PLAYBOOK.md"
