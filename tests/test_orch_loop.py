@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Tests for the self-looping orchestrator tick (orchestrator/orch_loop.py).
+
+Run: python -m unittest tests.test_orch_loop -v
+
+Proves:
+- a new handoff dropped into orchestrator/inbox is planned in under 15 seconds by the
+  running loop (real subprocesses: orch_loop.py -> orchestrator.py with a stub manager);
+- the loop still ticks every --idle-interval seconds when the inbox is quiet;
+- the heartbeat file is written and loop_status() reports alive for a fresh pid;
+- the watchdog fallback does nothing while the loop heartbeat is fresh, and runs one tick
+  itself (planning a waiting handoff) when the loop is dead;
+- a second loop instance exits at once because the first holds orch-loop.lock.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+ORCH_DIR = ROOT / "orchestrator"
+STUBS = Path(__file__).resolve().parent / "planner_stubs"
+LOOP = ORCH_DIR / "orch_loop.py"
+if str(ORCH_DIR) not in sys.path:
+    sys.path.insert(0, str(ORCH_DIR))
+
+import orch_loop  # noqa: E402
+
+DECISION = {"subagents": [{"piece": "do the thing", "done_means": "thing verified",
+                           "kind": "coding", "phase": 1}], "reason": "one piece"}
+
+
+def manager_cmd():
+    code = "import json; print(json.dumps(" + repr(DECISION) + "))"
+    return json.dumps([sys.executable, "-c", code])
+
+
+def handoff(wid="W-20261226-160000-a1b2c3", goal="loop e2e goal"):
+    return {"id": wid, "to": "orchestrator", "goal": goal, "label": "loop-e2e", "kind": "coding"}
+
+
+class LoopCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="orch-loop-"))
+        self.root = self.tmp / "root"
+        self.od = self.root / "orchestrator"
+        for d in ("inbox", "plans", "processed"):
+            (self.od / d).mkdir(parents=True)
+        self.procs = []
+        self.extra_pids = []
+
+    def kill_pid(self, pid):
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=10)
+        else:
+            try:
+                os.kill(pid, 15)
+            except OSError:
+                pass
+
+    def tearDown(self):
+        for p in self.procs:
+            try:
+                p.kill()
+                p.wait(timeout=5)
+            except Exception:
+                pass
+        for pid in self.extra_pids:
+            try:
+                self.kill_pid(pid)
+            except Exception:
+                pass
+        time.sleep(0.3)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def env(self):
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(STUBS)
+        return env
+
+    def loop_cmd(self, *extra):
+        return [sys.executable, str(LOOP), "--root", str(self.root),
+                "--manager-cmd", manager_cmd(), "--manager-timeout", "30",
+                "--watch-poll", "0.15", "--debounce", "0.1", *extra]
+
+    def start_loop(self, *extra):
+        p = subprocess.Popen(self.loop_cmd(*extra), stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, env=self.env())
+        self.procs.append(p)
+        return p
+
+    def wait_heartbeat(self, timeout=10.0):
+        hb = self.od / "orch-loop-heartbeat.json"
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            info = orch_loop.read_json(hb, None)
+            if isinstance(info, dict) and info.get("pid"):
+                return info
+            time.sleep(0.05)
+        self.fail("loop heartbeat file never appeared")
+
+    def wait_for(self, pred, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if pred():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def drop_handoff(self, body):
+        target = self.od / "inbox" / (body["id"] + ".json")
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(body), encoding="utf-8")
+        os.replace(tmp, target)
+        return target
+
+    def log_text(self):
+        p = self.od / "orch-loop.log"
+        return p.read_text(encoding="utf-8") if p.exists() else ""
+
+
+class WatchTests(LoopCase):
+    def test_inbox_signature_changes_on_new_and_modified_file(self):
+        inbox = self.od / "inbox"
+        sig0 = orch_loop.inbox_signature(inbox)
+        f = inbox / "a.json"
+        f.write_text("{}", encoding="utf-8")
+        sig1 = orch_loop.inbox_signature(inbox)
+        self.assertNotEqual(sig0, sig1)
+        (inbox / "ignored.txt").write_text("x", encoding="utf-8")
+        self.assertEqual(sig1, orch_loop.inbox_signature(inbox))
+        f.write_text("{\"x\": 1}", encoding="utf-8")
+        self.assertNotEqual(sig1, orch_loop.inbox_signature(inbox))
+
+    def test_pid_alive(self):
+        self.assertTrue(orch_loop.pid_alive(os.getpid()))
+        self.assertFalse(orch_loop.pid_alive(999999))
+
+    def test_tick_command_passes_live_queue_when_root_is_live(self):
+        args = orch_loop.parse_args(["--root", str(self.root)])
+        self.assertNotIn("--live-queue", orch_loop.tick_command(args, self.root))
+        (self.root / "ALLOW-LIVE-QUEUE").write_text("live\n", encoding="utf-8")
+        self.assertIn("--live-queue", orch_loop.tick_command(args, self.root))
+
+    def test_idle_interval_clamped_to_5_10(self):
+        self.assertEqual(orch_loop.parse_args(["--root", ".", "--idle-interval", "1"]).idle_interval, 5.0)
+        self.assertEqual(orch_loop.parse_args(["--root", ".", "--idle-interval", "60"]).idle_interval, 10.0)
+        self.assertEqual(orch_loop.parse_args(["--root", "."]).idle_interval, 8.0)
+
+
+class EndToEndTests(LoopCase):
+    def test_new_handoff_planned_within_15s(self):
+        self.start_loop("--idle-interval", "10")
+        hb = self.wait_heartbeat()
+        self.assertEqual(hb["pid"], self.procs[0].pid)
+        # wait for the startup tick to finish so the next tick is the inbox wake, not startup
+        self.assertTrue(self.wait_for(lambda: (orch_loop.read_json(self.od / "orch-loop-heartbeat.json", {}) or {}).get("ticks", 0) >= 1, 10.0))
+        body = handoff()
+        t0 = time.monotonic()
+        self.drop_handoff(body)
+        plan_file = self.od / "plans" / (body["id"] + ".json")
+        ok = self.wait_for(lambda: plan_file.exists() and (self.od / "processed" / (body["id"] + ".json")).exists(), 15.0)
+        elapsed = time.monotonic() - t0
+        self.assertTrue(ok, f"handoff not planned within 15s; log:\n{self.log_text()}")
+        self.assertLess(elapsed, 15.0)
+        # well inside the old 60 s scheduled-task wait
+        self.assertLess(elapsed, 10.0)
+        plan = json.loads(plan_file.read_text(encoding="utf-8"))
+        self.assertEqual(plan["count"], 1)
+        stem = plan["briefs"][0]["stem"]
+        self.assertTrue((self.root / "test-queue" / (stem + ".md")).exists())
+        self.assertTrue(self.wait_for(lambda: "LOOP wake tick" in self.log_text(), 3.0), self.log_text())
+        hb2 = orch_loop.read_json(self.od / "orch-loop-heartbeat.json")
+        self.assertGreaterEqual(hb2["ticks"], 1)
+        self.assertEqual(hb2["last_tick_rc"], 0)
+        print(f"\n[proof] new handoff planned in {elapsed:.2f}s")
+
+    def test_idle_tick_runs_without_any_handoff(self):
+        self.start_loop("--idle-interval", "5")
+        self.wait_heartbeat()
+        got = self.wait_for(lambda: "LOOP idle tick" in self.log_text(), 20.0)
+        self.assertTrue(got, f"no idle tick without a handoff; log:\n{self.log_text()}")
+        timing = json.loads((self.od / "tick-timing.json").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(timing["ticks"], 2)
+
+    def test_second_loop_exits_while_first_holds_lock(self):
+        first = self.start_loop("--idle-interval", "10")
+        self.wait_heartbeat()
+        t0 = time.monotonic()
+        second = subprocess.run(self.loop_cmd("--idle-interval", "10"), capture_output=True,
+                                text=True, timeout=10, env=self.env())
+        self.assertEqual(second.returncode, 0, second.stderr[-500:])
+        self.assertLess(time.monotonic() - t0, 5.0)
+        self.assertIn("another loop holds orch-loop.lock", self.log_text())
+        self.assertIsNone(first.poll())
+
+
+class WatchdogTests(LoopCase):
+    def run_watchdog(self, *extra):
+        return subprocess.run(self.loop_cmd("--watchdog", *extra), capture_output=True,
+                              text=True, timeout=60, env=self.env())
+
+    def test_watchdog_noop_while_loop_heartbeat_fresh_and_pid_alive(self):
+        orch_loop.atomic_write(self.od / "orch-loop-heartbeat.json", json.dumps(
+            {"pid": os.getpid(), "updated": time.time(), "state": "watching", "idle_interval_s": 8}))
+        r = self.run_watchdog("--no-respawn")
+        self.assertEqual(r.returncode, 0, r.stderr[-500:])
+        self.assertIn("loop alive", self.log_text())
+        self.assertFalse((self.od / "tick-timing.json").exists())
+
+    def test_watchdog_ticks_and_plans_when_loop_is_dead(self):
+        orch_loop.atomic_write(self.od / "orch-loop-heartbeat.json", json.dumps(
+            {"pid": 999999, "updated": time.time() - 120, "state": "ticking", "idle_interval_s": 8}))
+        body = handoff("W-20261226-160001-b2c3d4", "watchdog fallback goal")
+        self.drop_handoff(body)
+        r = self.run_watchdog("--no-respawn")
+        self.assertEqual(r.returncode, 0, r.stderr[-500:])
+        self.assertIn("loop not running", self.log_text())
+        self.assertTrue((self.od / "plans" / (body["id"] + ".json")).exists())
+        self.assertTrue((self.od / "processed" / (body["id"] + ".json")).exists())
+
+    def test_watchdog_respawns_loop_when_dead(self):
+        r = self.run_watchdog()
+        self.assertEqual(r.returncode, 0, r.stderr[-500:])
+        self.assertIn("spawned fresh loop", self.log_text())
+
+        def fresh_loop_pid():
+            hb = orch_loop.read_json(self.od / "orch-loop-heartbeat.json", None)
+            if isinstance(hb, dict) and hb.get("pid") and orch_loop.pid_alive(hb["pid"]):
+                age = time.time() - float(hb.get("updated", 0))
+                if age < 5:
+                    return hb["pid"]
+            return None
+
+        pid = None
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and pid is None:
+            pid = fresh_loop_pid()
+            time.sleep(0.05)
+        self.assertTrue(pid, f"respawned loop never wrote a fresh heartbeat; log:\n{self.log_text()}")
+        self.extra_pids.append(pid)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
