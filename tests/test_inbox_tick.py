@@ -14,7 +14,7 @@ Pinned contract:
   still picks up the handoff within about the shortened tick interval (and at startup);
 - safe shutdown: stop flag ends the loop quickly, the watcher singleton lock is released.
 """
-import json, os, sys, tempfile, threading, time, unittest
+import importlib.util, json, os, sys, tempfile, threading, time, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,8 +24,28 @@ for p in (str(ORCH_DIR), str(STUBS)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+
+def _load_stub(name):
+    spec = importlib.util.spec_from_file_location(name, STUBS / (name + ".py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# Load orchestrator with the test-only review stubs, then restore sys.modules so this module
+# never shadows the real review_runner/review_gate for sibling test modules in the same run.
+_saved = {n: sys.modules.get(n) for n in ("review_gate", "review_runner")}
+sys.modules["review_gate"] = _load_stub("review_gate")
+sys.modules["review_runner"] = _load_stub("review_runner")
+try:
+    import orchestrator  # noqa: E402
+finally:
+    for _n, _old in _saved.items():
+        if _old is None:
+            sys.modules.pop(_n, None)
+        else:
+            sys.modules[_n] = _old
 import inbox_tick  # noqa: E402
-import orchestrator  # noqa: E402
 
 ENV = {"PYTHONPATH": str(STUBS)}
 WID = "W-20261226-120000-abcdef"
