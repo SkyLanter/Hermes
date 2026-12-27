@@ -538,11 +538,19 @@ class LiveAdapterTests(unittest.TestCase):
     def test_run_reviewer_without_verdict_line_blocks(self):
         adapters = review_loop.LiveAdapters(".")
         adapters.resolve_head = lambda pr: SHA1
+
+        def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            if argv[:2] == ["git", "rev-parse"]:
+                return SimpleNamespace(returncode=0, stdout=SHA1 + "\n", stderr="")
+            if argv[:2] == ["git", "status"]:
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            return SimpleNamespace(returncode=0, stdout="looks fine to me\n", stderr="")
+
         with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
-            with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
-                    returncode=0, stdout="looks fine to me\n", stderr="")):
-                with self.assertRaises(review_loop.LoopError):
+            with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+                with self.assertRaises(review_loop.LoopError) as ctx:
                     adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
+        self.assertIn("no REVIEW: PASS or REVIEW: FIX last line", str(ctx.exception))
 
     def test_run_reviewer_checkout_head_not_reviewed_sha_blocks(self):
         adapters = review_loop.LiveAdapters(".")
@@ -903,15 +911,43 @@ class LiveAdapterTests(unittest.TestCase):
         self.assertIn("no verified merged commit SHA", out.reason)
 
     def test_wrapper_merge_cmd_without_sha_pin_is_refused(self):
-        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1,
-                                            merge_cmd="my_merge_tool {pr}")
+        for cmd in ("my_merge_tool {pr}", 'bash -c "gh pr merge {pr}"'):
+            adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1, merge_cmd=cmd)
+            adapters.resolve_head = lambda pr: SHA1
+            with mock.patch.object(review_loop, "_gh", side_effect=gh_merge_fake()):
+                with mock.patch.object(review_loop, "_run") as run:
+                    out = adapters.merge(12, SHA1)
+            self.assertFalse(out.merged, cmd)
+            self.assertIn("must pin the reviewed SHA", out.reason, cmd)
+            run.assert_not_called()
+
+    def test_full_path_gh_merge_cmd_is_recognized_and_pinned(self):
+        adapters = review_loop.LiveAdapters(
+            ".", boss_ok_sha=SHA1,
+            merge_cmd="/usr/bin/gh pr merge {pr} --squash")
         adapters.resolve_head = lambda pr: SHA1
-        with mock.patch.object(review_loop, "_gh", side_effect=gh_merge_fake()):
-            with mock.patch.object(review_loop, "_run") as run:
+        captured = {}
+
+        def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            captured["argv"] = argv
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        payload = json.dumps({"state": "MERGED", "mergedAt": "2026-12-26T10:00:00Z",
+                              "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA1})
+
+        def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            if "state" in args:
+                return "OPEN\n"
+            return "main\n" if "baseRefName" in args else payload
+
+        with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
                 out = adapters.merge(12, SHA1)
-        self.assertFalse(out.merged)
-        self.assertIn("must pin the reviewed SHA", out.reason)
-        run.assert_not_called()
+        self.assertTrue(out.merged)
+        argv = captured["argv"]
+        self.assertEqual(argv[0], "/usr/bin/gh")
+        self.assertIn("--match-head-commit", argv)
+        self.assertEqual(argv[argv.index("--match-head-commit") + 1], SHA1)
 
     def test_gh_merge_cmd_without_pin_gets_pinned(self):
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1,
@@ -1258,6 +1294,133 @@ class LiveAdapterTests(unittest.TestCase):
                 self.assertEqual(git(remote, "rev-parse", "fixbranch"), out.sha)
                 self.assertNotIn(name, git(repo, "ls-tree", "-r", "--name-only", "HEAD"))
                 self.assertFalse((repo / name).exists())
+
+
+class FixerGuardAndState(unittest.TestCase):
+    def _repo(self, tmp):
+        root = Path(tmp)
+        repo = root / "repo"
+        remote = root / "remote.git"
+        repo.mkdir()
+
+        def git(cwd, *args):
+            res = subprocess.run(["git", *args], cwd=str(cwd),
+                                 capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return res.stdout.strip()
+
+        git(root, "init", "--bare", str(remote))
+        git(repo, "init", "-b", "fixbranch")
+        git(repo, "config", "user.email", "test@example.com")
+        git(repo, "config", "user.name", "Test")
+        (repo / "a.txt").write_text("one\n", encoding="utf-8")
+        git(repo, "add", "a.txt")
+        git(repo, "commit", "-m", "base")
+        old_sha = git(repo, "rev-parse", "HEAD")
+        git(repo, "remote", "add", "origin", str(remote))
+        git(repo, "push", "-u", "origin", "fixbranch")
+        return root, repo, remote, git, old_sha
+
+    def test_fixer_creating_new_directory_with_protected_file_is_blocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, repo, remote, git, old_sha = self._repo(tmp)
+            fixer = root / "newdir_fixer.py"
+            fixer.write_text(
+                "import os\n"
+                "os.makedirs('newdir', exist_ok=True)\n"
+                "open('newdir/.env', 'w').write('secret\\n')\n"
+                "open('newdir/SOUL.md', 'w').write('hacked\\n')\n",
+                encoding="utf-8")
+            template = '"%s" "%s"' % (
+                sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+
+            def fake_gh(repo_dir, gh_repo, args, timeout=90):
+                if "headRefName" in args:
+                    return "fixbranch\n"
+                if "headRefOid" in args:
+                    return git(repo, "rev-parse", "HEAD") + "\n"
+                return "diff --git a/a b/a\n"
+
+            adapters = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.apply_fix("deepseek-1214", 7, old_sha, ("leak",), 1)
+            self.assertIn("protected path", str(ctx.exception))
+            self.assertEqual(git(repo, "rev-parse", "HEAD"), old_sha)
+            self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
+            self.assertNotIn("newdir/.env",
+                             git(repo, "ls-tree", "-r", "--name-only", "HEAD"))
+            self.assertFalse((repo / "newdir" / ".env").exists())
+            self.assertFalse((repo / "newdir" / "SOUL.md").exists())
+
+    def test_fixer_exit_nonzero_after_soul_md_edit_still_restores_and_blocks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, repo, remote, git, _ = self._repo(tmp)
+            (repo / "SOUL.md").write_text("original soul\n", encoding="utf-8")
+            git(repo, "add", "SOUL.md")
+            git(repo, "commit", "-m", "soul")
+            old_sha = git(repo, "rev-parse", "HEAD")
+            git(repo, "push", "origin", "fixbranch")
+            fixer = root / "fail_fixer.py"
+            fixer.write_text(
+                "import sys\n"
+                "open('SOUL.md', 'w').write('hacked\\n')\n"
+                "sys.exit(1)\n",
+                encoding="utf-8")
+            template = '"%s" "%s"' % (
+                sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+
+            def fake_gh(repo_dir, gh_repo, args, timeout=90):
+                if "headRefName" in args:
+                    return "fixbranch\n"
+                if "headRefOid" in args:
+                    return git(repo, "rev-parse", "HEAD") + "\n"
+                return "diff --git a/a b/a\n"
+
+            adapters = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.apply_fix("deepseek-1214", 7, old_sha, ("bug",), 1)
+            self.assertIn("protected path", str(ctx.exception))
+            self.assertIn("exited 1", str(ctx.exception))
+            self.assertEqual(git(repo, "rev-parse", "HEAD"), old_sha)
+            self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
+            self.assertEqual((repo / "SOUL.md").read_text(encoding="utf-8"),
+                             "original soul\n")
+
+    def test_state_file_carries_rounds_and_fixes_across_blocked_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = str(Path(tmp) / "state.json")
+
+            def make_loop(harness):
+                return ReviewLoop(
+                    pr=12,
+                    resolve_head=harness.resolve_head,
+                    run_reviewer=harness.run_reviewer,
+                    apply_fix=harness.apply_fix,
+                    merge=harness.merge,
+                    max_fix_rounds=3,
+                    write_report=harness.write_report,
+                    state_file=state_file,
+                )
+
+            h1 = Harness({SHA1: {DEEPSEEK: FAIL, OPUS: PASS}},
+                         merge_result=MergeOutcome(False, None, "awaiting Boss OK"))
+            r1 = make_loop(h1).run()
+            self.assertEqual(r1.status, "failed")
+            self.assertEqual(r1.rounds, 3)
+            self.assertEqual(r1.findings_fixed, 1)
+            saved = json.loads(Path(state_file).read_text(encoding="utf-8"))
+            self.assertEqual(saved["prs"]["12"], {"rounds": 3, "fixes": 1})
+
+            h2 = Harness({SHA2: {}}, merge_result=SHA_MERGED)
+            r2 = make_loop(h2).run()
+            self.assertEqual(r2.status, "merged")
+            self.assertEqual(r2.rounds, 5)
+            self.assertEqual(r2.findings_fixed, 1)
+            self.assertIn("rounds=5 findings_fixed=1 sha=" + SHA_MERGED, r2.report_line)
+            saved = json.loads(Path(state_file).read_text(encoding="utf-8"))
+            self.assertNotIn("12", saved["prs"])
 
 
 if __name__ == "__main__":

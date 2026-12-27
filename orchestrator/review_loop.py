@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import json
 import os
 import shlex
 import subprocess
@@ -232,6 +233,7 @@ class ReviewLoop:
         max_fix_rounds: int = 3,
         reviewers: Sequence[str] = REVIEWERS,
         write_report: Optional[Callable[[str], None]] = None,
+        state_file: Optional[str] = None,
     ) -> None:
         self.pr = int(pr)
         self.resolve_head = resolve_head
@@ -243,6 +245,7 @@ class ReviewLoop:
         if len(self.reviewers) < 2:
             raise ValueError("both reviewers are required; a single reviewer never merges")
         self.write_report = write_report
+        self.state_file = state_file
 
     def _failed(self, sha: Optional[str], rounds: int, fixes: int, line: str,
                 history: list) -> LoopResult:
@@ -251,9 +254,19 @@ class ReviewLoop:
 
     def run(self) -> LoopResult:
         history: list = []
-        rounds = 0
-        fixes = 0
+        state = load_state(self.state_file)
+        prior = state["prs"].get(str(self.pr)) or {}
+        try:
+            rounds = int(prior.get("rounds") or 0)
+            fixes = int(prior.get("fixes") or 0)
+        except (TypeError, ValueError):
+            rounds, fixes = 0, 0
         fix_rounds = 0
+
+        def remember():
+            if self.state_file:
+                state["prs"][str(self.pr)] = {"rounds": rounds, "fixes": fixes}
+                save_state(self.state_file, state)
         try:
             sha = (self.resolve_head(self.pr) or "").strip() or None
         except Exception as exc:  # adapter failure never raises out of the loop
@@ -268,6 +281,7 @@ class ReviewLoop:
         while True:
             name = self.reviewers[index]
             rounds += 1
+            remember()
             try:
                 outcome = _as_review(self.run_reviewer(name, self.pr, sha, rounds))
             except Exception as exc:
@@ -305,6 +319,9 @@ class ReviewLoop:
                     line = "PR #%d merged: rounds=%d findings_fixed=%d sha=%s" % (
                         self.pr, rounds, fixes, merged.sha)
                     history.append(line)
+                    if self.state_file:
+                        state["prs"].pop(str(self.pr), None)
+                        save_state(self.state_file, state)
                     if self.write_report:
                         try:
                             self.write_report(line)
@@ -331,6 +348,7 @@ class ReviewLoop:
                                     % (self.pr, fix_rounds, exc), history)
             fixed_count = len(findings) if fix.findings_fixed is None else fix.findings_fixed
             fixes += max(0, int(fixed_count))
+            remember()
             new_sha = (fix.sha or "").strip() or None
             if not new_sha:
                 try:
@@ -365,6 +383,33 @@ def report_appender(path: Optional[str]) -> Optional[Callable[[str], None]]:
             handle.write(line + "\n")
 
     return _append
+
+
+def load_state(path: Optional[str]) -> dict:
+    """Per-PR counters persisted across runs (rounds, findings_fixed so far)."""
+    if not path:
+        return {"prs": {}}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        if isinstance(data, dict) and isinstance(data.get("prs"), dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"prs": {}}
+
+
+def save_state(path: Optional[str], data: dict) -> None:
+    if not path:
+        return
+    try:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + ".tmp")
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(str(tmp), str(target))
+    except OSError:
+        pass
 
 
 def _run(argv: Sequence[str], cwd: str, timeout: int = 1500,
@@ -551,40 +596,75 @@ class LiveAdapters:
         if live_head != sha:
             raise LoopError("PR #%d head moved from %s to %s before fix"
                             % (pr, sha[:12], (live_head or "unknown")[:12]))
-        before_status = _run(["git", "status", "--porcelain"], self.repo_dir, timeout=60)
+        before_status = _run(["git", "status", "--porcelain", "--untracked-files=all"],
+                             self.repo_dir, timeout=60)
         if before_status.returncode != 0:
             raise LoopError("git status failed: %s" % before_status.stderr.strip()[:200])
         if before_status.stdout.strip():
             raise LoopError("working tree is not clean before fix: %s"
                             % before_status.stdout.strip()[:200])
-        ignored_before = _run(["git", "status", "--porcelain", "--ignored=matching"],
+        ignored_before = _run(["git", "status", "--porcelain", "--ignored=matching",
+                               "--untracked-files=all"],
                               self.repo_dir, timeout=60)
         if ignored_before.returncode != 0:
             raise LoopError("git status --ignored failed: %s"
                             % ignored_before.stderr.strip()[:200])
         ignored_hits_before = set(protected_paths(ignored_before.stdout.splitlines()))
+
+        def _revert(paths):
+            reset = _run(["git", "reset", "--hard", sha], self.repo_dir, timeout=120)
+            clean = _run(["git", "clean", "-fd"], self.repo_dir, timeout=120)
+            root = Path(self.repo_dir).resolve()
+            removed, kept = [], []
+            for rel in paths:
+                target = (root / rel).resolve()
+                tracked = _run(["git", "cat-file", "-e", "%s:%s" % (sha, rel)],
+                               self.repo_dir, timeout=60)
+                if tracked.returncode != 0 and root in target.parents and target.is_file():
+                    try:
+                        target.unlink()
+                        removed.append(rel)
+                    except OSError:
+                        kept.append(rel)
+                else:
+                    kept.append(rel)
+            ok_reset = reset.returncode == 0 and clean.returncode == 0
+            detail = ("checkout reset to %s" % sha[:12]) if ok_reset else (
+                "checkout reset FAILED (reset rc=%d, clean rc=%d); local state needs a manual "
+                "reset to %s" % (reset.returncode, clean.returncode, sha[:12]))
+            return detail, removed, kept
+
         suffix = "\nFindings from %s on %s:\n%s\n" % (
             reviewer, sha, "\n".join("%d. %s" % (i + 1, f) for i, f in enumerate(findings)))
         prompt = self._prompt(pr, sha, FIX_PROMPT_HEAD, suffix)
         prompt_file = self._write_prompt(prompt)
+        fixer_error = None
+        proc = None
         try:
-            argv = _fill(self.fix_cmd, {"pr": pr, "sha": sha, "reviewer": reviewer,
-                                        "round": round_no, "prompt_file": prompt_file})
-            stdin_text = None if "{prompt_file}" in self.fix_cmd else prompt
-            proc = _run(argv, self.repo_dir, timeout=self.fix_timeout, stdin_text=stdin_text)
+            try:
+                argv = _fill(self.fix_cmd, {"pr": pr, "sha": sha, "reviewer": reviewer,
+                                            "round": round_no, "prompt_file": prompt_file})
+                stdin_text = None if "{prompt_file}" in self.fix_cmd else prompt
+                proc = _run(argv, self.repo_dir, timeout=self.fix_timeout, stdin_text=stdin_text)
+            except Exception as exc:  # timeout or launch failure: still guard the checkout below
+                fixer_error = exc
         finally:
             try:
                 os.unlink(prompt_file)
             except OSError:
                 pass
-        if proc.returncode != 0:
-            raise LoopError("fixer exited %d: %s"
-                            % (proc.returncode, proc.stderr.strip()[:300] or "no stderr"))
-        status = _run(["git", "status", "--porcelain"], self.repo_dir, timeout=60)
+        if fixer_error is None and proc is not None and proc.returncode != 0:
+            fixer_error = LoopError("fixer exited %d: %s"
+                                    % (proc.returncode,
+                                       proc.stderr.strip()[:300] or "no stderr"))
+        # Protected-path guard runs on every fixer exit path, including failure and timeout.
+        status = _run(["git", "status", "--porcelain", "--untracked-files=all"],
+                      self.repo_dir, timeout=60)
         if status.returncode != 0:
             raise LoopError("git status failed: %s" % status.stderr.strip()[:200])
         touched = protected_paths(status.stdout.splitlines())
-        ignored = _run(["git", "status", "--porcelain", "--ignored=matching"],
+        ignored = _run(["git", "status", "--porcelain", "--ignored=matching",
+                        "--untracked-files=all"],
                        self.repo_dir, timeout=60)
         if ignored.returncode != 0:
             raise LoopError("git status --ignored failed: %s"
@@ -601,42 +681,41 @@ class LiveAdapters:
                 raise LoopError("git diff failed: %s" % committed.stderr.strip()[:200])
             touched += [p for p in committed.stdout.splitlines() if _is_protected(p)]
         if touched:
-            reset = _run(["git", "reset", "--hard", sha], self.repo_dir, timeout=120)
-            clean = _run(["git", "clean", "-fd"], self.repo_dir, timeout=120)
-            root = Path(self.repo_dir).resolve()
-            removed, kept = [], []
-            for rel in touched:
-                target = (root / rel).resolve()
-                tracked = _run(["git", "cat-file", "-e", "%s:%s" % (sha, rel)],
-                               self.repo_dir, timeout=60)
-                if tracked.returncode != 0 and root in target.parents and target.is_file():
-                    try:
-                        target.unlink()
-                        removed.append(rel)
-                    except OSError:
-                        kept.append(rel)
-                else:
-                    kept.append(rel)
-            ok_reset = reset.returncode == 0 and clean.returncode == 0
-            detail = ("checkout reset to %s" % sha[:12]) if ok_reset else (
-                "checkout reset FAILED (reset rc=%d, clean rc=%d); local state needs a manual "
-                "reset to %s" % (reset.returncode, clean.returncode, sha[:12]))
+            detail, removed, kept = _revert(touched)
             raise LoopError("fixer touched protected path(s): %s (%s; untracked protected files "
-                            "removed: %s; tracked protected files restored from %s: %s)"
+                            "removed: %s; tracked protected files restored from %s: %s; "
+                            "fixer result: %s)"
                             % (", ".join(touched), detail, ", ".join(removed) or "none",
-                               sha[:12], ", ".join(kept) or "none"))
+                               sha[:12], ", ".join(kept) or "none",
+                               str(fixer_error) if fixer_error else "exited 0"))
+        if fixer_error is not None:
+            raise fixer_error
         live_after_fixer = (self.resolve_head(pr) or "").strip()
         if live_after_fixer != sha:
             raise LoopError("PR #%d head moved from %s to %s during the fix "
                             "(the fixer may have pushed on its own)"
                             % (pr, sha[:12], (live_after_fixer or "unknown")[:12]))
         if status.stdout.strip():
-            for git_args in (["git", "add", "-A"],
-                             ["git", "commit", "-m",
-                              "review_loop: fix round %d for PR #%d" % (round_no, pr)]):
-                res = _run(git_args, self.repo_dir, timeout=120)
-                if res.returncode != 0:
-                    raise LoopError("%s failed: %s" % (git_args[1], res.stderr.strip()[:200]))
+            added = _run(["git", "add", "-A"], self.repo_dir, timeout=120)
+            if added.returncode != 0:
+                raise LoopError("git add failed: %s" % added.stderr.strip()[:200])
+            staged = _run(["git", "diff", "--cached", "--name-only", "--no-renames"],
+                          self.repo_dir, timeout=60)
+            if staged.returncode != 0:
+                raise LoopError("git diff --cached failed: %s" % staged.stderr.strip()[:200])
+            staged_hits = [p for p in staged.stdout.splitlines() if _is_protected(p)]
+            if staged_hits:
+                detail, removed, kept = _revert(staged_hits)
+                raise LoopError("fixer staged protected path(s): %s (%s; untracked protected "
+                                "files removed: %s; tracked protected files restored from %s: %s)"
+                                % (", ".join(staged_hits), detail,
+                                   ", ".join(removed) or "none", sha[:12],
+                                   ", ".join(kept) or "none"))
+            res = _run(["git", "commit", "-m",
+                        "review_loop: fix round %d for PR #%d" % (round_no, pr)],
+                       self.repo_dir, timeout=120)
+            if res.returncode != 0:
+                raise LoopError("commit failed: %s" % res.stderr.strip()[:200])
         head = _run(["git", "rev-parse", "HEAD"], self.repo_dir, timeout=60)
         if head.returncode != 0:
             raise LoopError("git rev-parse HEAD failed: %s" % head.stderr.strip()[:200])
@@ -688,13 +767,17 @@ class LiveAdapters:
                                 "merge blocked: PR #%d base is %r, not main "
                                 "(an empty or unknown base never merges)" % (pr, base))
         template = self.merge_cmd
-        is_gh_template = ("gh " in template or template.startswith("gh")) and " merge" in template
-        if not is_gh_template and "{sha}" not in template:
+        try:
+            argv = _fill(template, {"pr": pr, "sha": sha})
+        except Exception as exc:
+            return MergeOutcome(False, None,
+                                "merge blocked: bad merge command template: %s" % exc)
+        exe = argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower() if argv else ""
+        is_gh_merge = exe in ("gh", "gh.exe") and "merge" in argv[1:]
+        if not is_gh_merge and "{sha}" not in template:
             return MergeOutcome(False, None,
                                 "merge blocked: merge command must pin the reviewed SHA "
-                                "(use --match-head-commit {sha})")
-        argv = _fill(template, {"pr": pr, "sha": sha})
-        is_gh_merge = ("gh" in argv[:1] or "gh.exe" in argv[:1]) and "merge" in argv
+                                "(use --match-head-commit {sha} or a gh pr merge command)")
         if is_gh_merge:
             pins = []
             for i, tok in enumerate(argv):
@@ -767,6 +850,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--boss-ok-sha", default=os.environ.get("REVIEW_LOOP_BOSS_OK_SHA", ""),
                         help="head SHA Boss approved for merge (required before any merge runs)")
     parser.add_argument("--report-file", default="", help="append the report line to this file")
+    parser.add_argument("--state-file",
+                        default=os.environ.get("REVIEW_LOOP_STATE_FILE", ""),
+                        help="JSON file for per-PR counters across runs "
+                             "(default: <repo>/.git/review_loop_state.json)")
     return parser
 
 
@@ -790,6 +877,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         merge_cmd=args.merge_cmd,
         boss_ok_sha=args.boss_ok_sha,
     )
+    state_file = args.state_file or str(Path(args.repo) / ".git" / "review_loop_state.json")
     loop = ReviewLoop(
         pr=args.pr,
         resolve_head=adapters.resolve_head,
@@ -798,6 +886,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         merge=adapters.merge,
         max_fix_rounds=args.max_fix_rounds,
         write_report=report_appender(args.report_file),
+        state_file=state_file,
     )
     result = loop.run()
     print(result.report_line)
