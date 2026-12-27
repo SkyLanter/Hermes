@@ -414,6 +414,59 @@ OPEN AND RECENT WORK:
 {error}"""
 
 
+# ---- Orchestrator rules (Boss, Dec 26, 2026) ----
+# Live config for the manager prompt, loaded from orchestrator-rules.json beside this file.
+# Source: Obsidian 01-RULES/PROACTIVE-PLAYBOOK.md, section "Orchestrator rules (Boss, Dec 26, 2026)".
+ORCH_RULES_PATH = Path(__file__).with_name("orchestrator-rules.json")
+DEFAULT_ORCH_RULES = {
+    "take_every_job": {"enabled": True, "never_leave_pieces_queued": True,
+        "prompt": "Take every upcoming job and process it: never leave pieces sitting queued. Plan every piece a job needs, never skip or drop a piece, and never report already_done unless OPEN AND RECENT WORK proves it."},
+    "real_ram_only": {"enabled": True, "per_job_ram_estimate": False, "ram_gate_pct": 92,
+        "dispatch_one_at_a_time": True,
+        "prompt": "No RAM estimate per job. Only the router checks the real current RAM against the 92% gate, then dispatches as room opens, one at a time."},
+    "gateway_preflight": {"enabled": True, "check_before_dispatch": True, "restart_if_down": True,
+        "skip_device_on_failure": True,
+        "prompt": "Before dispatching to NUC 2 or NUC 3, check the worker gateway. If it is down, restart it first and skip that device for that dispatch."},
+    "failed_piece_loop": {"enabled": True, "loop_back_to_workers": True, "tell_boss_after_tries": 2,
+        "never_leave_idle": True,
+        "prompt": "A failed or blocked piece goes straight back to the workers in a loop, never left idle. Tell Boss after 2 tries."},
+    "both_workers_busy": {"enabled": True, "keep_both_workers_busy": True,
+        "allow_idle_worker_while_pieces_wait": False,
+        "prompt": "Both workers must stay busy: no idle worker while pieces wait."},
+    "wake_always_acts": {"enabled": True, "always_act": True, "always_send_boss_one_line": True,
+        "silent_after_action": False,
+        "prompt": "The 2 minute wake always acts and always sends Boss one short line when it acted or saw something blocked. Never silent after an action."},
+    "test_proves_fix": {"enabled": True, "require_real_test": True,
+        "prompt": "A fix is done only when a real test proves it."},
+}
+
+
+def load_orch_rules(path: Path = None) -> dict:
+    """Read orchestrator-rules.json, filling any missing rule from the built-in defaults."""
+    rules = {k: dict(v) for k, v in DEFAULT_ORCH_RULES.items()}
+    try:
+        data = json.loads(Path(path or ORCH_RULES_PATH).read_text(encoding="utf-8-sig"))
+        loaded = data.get("rules") if isinstance(data, dict) else None
+        if isinstance(loaded, dict):
+            for key, val in loaded.items():
+                if isinstance(val, dict):
+                    rules[key] = {**rules.get(key, {}), **val}
+    except Exception:
+        pass
+    return rules
+
+
+ORCH_RULES = load_orch_rules()
+ORCH_RULES_PROMPT = "\n".join(
+    "- " + str(rule["prompt"]) for rule in ORCH_RULES.values()
+    if isinstance(rule, dict) and rule.get("enabled", True) and rule.get("prompt")
+)
+# Rules stay inside the single JSON plan the manager already answers with, so the full prompt
+# gains only a short rule block (no new output fields, no extra model call).
+PROMPT += ("\nORCHESTRATOR RULES (Boss, Dec 26, 2026): they override older planning habits.\n"
+           + ORCH_RULES_PROMPT + "\n")
+
+
 def now_s():
     return datetime.datetime.now().isoformat(timespec="seconds")
 
