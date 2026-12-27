@@ -1,0 +1,437 @@
+"""Unit tests for orchestrator/review_loop.py (automatic PR review-fix loop).
+
+Run from the repo root:
+    python -m unittest discover -s orchestrator/tests -p "test_review_loop.py" -v
+
+Both reviewers, the fixer and the merge step are mocked; no network or GitHub calls.
+Covers: PASS first try, FAIL then PASS, second reviewer FAIL then PASS, and both PASS
+merge, plus the fix-round cap, verdict parsing, the CLI parser and the report file.
+"""
+import io
+import json
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+ORCH = HERE.parent
+if str(ORCH) not in sys.path:
+    sys.path.insert(0, str(ORCH))
+
+import review_loop  # noqa: E402
+from review_loop import (  # noqa: E402
+    FAIL,
+    PASS,
+    FixOutcome,
+    LoopResult,
+    MergeOutcome,
+    ReviewLoop,
+    ReviewOutcome,
+    parse_verdict,
+)
+
+SHA1 = "1" * 40
+SHA2 = "2" * 40
+SHA3 = "3" * 40
+SHA_MERGED = "9" * 40
+DEEPSEEK = "deepseek-1214"
+OPUS = "opus-5.6"
+
+
+class Harness:
+    """Scripted adapters that record every call in order."""
+
+    def __init__(self, reviews, merge_result=SHA2, max_fix_rounds=3):
+        # reviews: dict sha -> dict reviewer -> ReviewOutcome or str verdict
+        self.reviews = reviews
+        self.merge_result = merge_result
+        self.max_fix_rounds = max_fix_rounds
+        self.head = next(iter(reviews))
+        self.events = []
+        self.report_lines = []
+        self.merges = []
+        self.fixes = []
+        self._next_sha = [SHA2, SHA3]
+        self._sha_sources = [SHA2, SHA3]
+
+    def resolve_head(self, pr):
+        self.events.append(("resolve", pr))
+        return self.head
+
+    def run_reviewer(self, reviewer, pr, sha, round_no):
+        self.events.append(("review", reviewer, sha, round_no))
+        spec = self.reviews.get(sha, {}).get(reviewer, PASS)
+        if callable(spec):
+            spec = spec(pr, sha, round_no)
+        if spec == PASS:
+            return "REVIEW: PASS"
+        if spec == FAIL:
+            return "REVIEW: FIX"
+        return spec
+
+    def apply_fix(self, reviewer, pr, sha, findings, fix_round):
+        self.events.append(("fix", reviewer, sha, tuple(findings), fix_round))
+        self.fixes.append({"reviewer": reviewer, "sha": sha, "findings": tuple(findings),
+                           "round": fix_round})
+        if self._sha_sources:
+            self.head = self._sha_sources.pop(0)
+        else:
+            self.head = self.head[:-1] + ("a" if self.head[-1] != "a" else "b")
+        return FixOutcome(sha=self.head, findings_fixed=len(findings))
+
+    def merge(self, pr, sha):
+        self.events.append(("merge", pr, sha))
+        self.merges.append((pr, sha))
+        return self.merge_result
+
+    def write_report(self, line):
+        self.report_lines.append(line)
+
+    def loop(self, pr=12):
+        return ReviewLoop(
+            pr=pr,
+            resolve_head=self.resolve_head,
+            run_reviewer=self.run_reviewer,
+            apply_fix=self.apply_fix,
+            merge=self.merge,
+            max_fix_rounds=self.max_fix_rounds,
+            write_report=self.write_report,
+        )
+
+
+class PassFirstTry(unittest.TestCase):
+    def test_pass_first_try_merges_with_two_rounds(self):
+        h = Harness({
+            SHA1: {DEEPSEEK: PASS, OPUS: PASS},
+        }, merge_result=SHA_MERGED)
+        res = h.loop(pr=12).run()
+        self.assertEqual(res.status, "merged")
+        self.assertEqual(res.rounds, 2)
+        self.assertEqual(res.findings_fixed, 0)
+        self.assertEqual(res.sha, SHA_MERGED)
+        self.assertEqual(res.report_line,
+                         "PR #12 merged: rounds=2 findings_fixed=0 sha=" + SHA_MERGED)
+        reviews = [e for e in h.events if e[0] == "review"]
+        self.assertEqual(reviews, [
+            ("review", DEEPSEEK, SHA1, 1),
+            ("review", OPUS, SHA1, 2),
+        ])
+        self.assertEqual(h.merges, [(12, SHA1)])
+        self.assertEqual(h.fixes, [])
+        self.assertEqual(h.report_lines, [res.report_line])
+
+
+class FailThenPass(unittest.TestCase):
+    def test_first_reviewer_fail_fix_then_pass(self):
+        h = Harness({
+            SHA1: {DEEPSEEK: ReviewOutcome(FAIL, ("bug one", "bug two"))},
+            SHA2: {DEEPSEEK: "REVIEW: PASS", OPUS: "REVIEW: PASS"},
+        }, merge_result=SHA2)
+        res = h.loop(pr=13).run()
+        self.assertEqual(res.status, "merged")
+        self.assertEqual(res.rounds, 3)
+        self.assertEqual(res.findings_fixed, 2)
+        self.assertEqual(res.sha, SHA2)
+        self.assertEqual(res.report_line,
+                         "PR #13 merged: rounds=3 findings_fixed=2 sha=" + SHA2)
+        self.assertEqual(len(h.fixes), 1)
+        self.assertEqual(h.fixes[0]["reviewer"], DEEPSEEK)
+        self.assertEqual(h.fixes[0]["sha"], SHA1)
+        self.assertEqual(h.fixes[0]["findings"], ("bug one", "bug two"))
+        reviews = [e for e in h.events if e[0] == "review"]
+        self.assertEqual(reviews, [
+            ("review", DEEPSEEK, SHA1, 1),
+            ("review", DEEPSEEK, SHA2, 2),
+            ("review", OPUS, SHA2, 3),
+        ])
+        self.assertEqual(h.merges, [(13, SHA2)])
+        self.assertIn("fix round 1: deepseek-1214 fixed 2 findings on 111111111111, new head 222222222222",
+                      res.history)
+
+
+class SecondReviewerFailThenPass(unittest.TestCase):
+    def test_opus_fail_fix_then_both_pass_on_new_sha(self):
+        h = Harness({
+            SHA1: {DEEPSEEK: PASS, OPUS: ReviewOutcome(FAIL, ("typo in message",))},
+            SHA2: {DEEPSEEK: PASS, OPUS: PASS},
+        }, merge_result=SHA2)
+        res = h.loop(pr=14).run()
+        self.assertEqual(res.status, "merged")
+        self.assertEqual(res.rounds, 4)
+        self.assertEqual(res.findings_fixed, 1)
+        self.assertEqual(res.sha, SHA2)
+        self.assertEqual(res.report_line,
+                         "PR #14 merged: rounds=4 findings_fixed=1 sha=" + SHA2)
+        reviews = [e for e in h.events if e[0] == "review"]
+        self.assertEqual(reviews, [
+            ("review", DEEPSEEK, SHA1, 1),
+            ("review", OPUS, SHA1, 2),
+            ("review", DEEPSEEK, SHA2, 3),
+            ("review", OPUS, SHA2, 4),
+        ])
+        self.assertEqual(len(h.fixes), 1)
+        self.assertEqual(h.fixes[0]["reviewer"], OPUS)
+        self.assertEqual(h.fixes[0]["findings"], ("typo in message",))
+        self.assertEqual(h.merges, [(14, SHA2)])
+        # Both reviewers passed on the same final head SHA before merge.
+        passed_sha = {e[2] for e in reviews[-2:]}
+        self.assertEqual(passed_sha, {SHA2})
+
+
+class BothPassMerge(unittest.TestCase):
+    def test_merge_waits_for_both_pass_on_same_final_sha(self):
+        h = Harness({
+            SHA1: {DEEPSEEK: ReviewOutcome(FAIL, ("missing test",))},
+            SHA2: {DEEPSEEK: PASS, OPUS: ReviewOutcome(FAIL, ("bad edge case",))},
+            SHA3: {DEEPSEEK: PASS, OPUS: PASS},
+        }, merge_result=SHA_MERGED)
+        res = h.loop(pr=20).run()
+        self.assertEqual(res.status, "merged")
+        self.assertEqual(res.rounds, 5)
+        self.assertEqual(res.findings_fixed, 2)
+        self.assertEqual(res.sha, SHA_MERGED)
+        self.assertEqual(res.report_line,
+                         "PR #20 merged: rounds=5 findings_fixed=2 sha=" + SHA_MERGED)
+        self.assertEqual(h.merges, [(20, SHA3)])
+        # No merge is attempted before the final PASS on SHA3.
+        merge_index = next(i for i, e in enumerate(h.events) if e[0] == "merge")
+        before = h.events[:merge_index]
+        self.assertEqual([e for e in before if e[0] == "review"][-2:], [
+            ("review", DEEPSEEK, SHA3, 4),
+            ("review", OPUS, SHA3, 5),
+        ])
+        self.assertEqual(len(h.fixes), 2)
+        self.assertEqual(h.report_lines, [res.report_line])
+
+    def test_merge_adapter_can_report_squash_commit_sha(self):
+        h = Harness({SHA1: {DEEPSEEK: PASS, OPUS: PASS}}, merge_result=MergeOutcome(True, SHA_MERGED))
+        res = h.loop(pr=21).run()
+        self.assertEqual(res.status, "merged")
+        self.assertEqual(res.sha, SHA_MERGED)
+        self.assertTrue(res.report_line.endswith("sha=" + SHA_MERGED))
+
+    def test_merge_failure_blocks_honestly(self):
+        h = Harness({SHA1: {DEEPSEEK: PASS, OPUS: PASS}},
+                    merge_result=MergeOutcome(False, None, "checks not green"))
+        res = h.loop(pr=22).run()
+        self.assertEqual(res.status, "failed")
+        self.assertIn("PR #22 blocked: merge failed", res.report_line)
+        self.assertIn("checks not green", res.report_line)
+        self.assertEqual(h.report_lines, [])
+
+
+class CapsAndErrors(unittest.TestCase):
+    def test_max_fix_rounds_exhausted_never_merges(self):
+        h = Harness({
+            SHA1: {DEEPSEEK: ReviewOutcome(FAIL, ("still broken",))},
+            SHA2: {DEEPSEEK: ReviewOutcome(FAIL, ("still broken",))},
+        }, max_fix_rounds=1)
+        res = h.loop(pr=30).run()
+        self.assertEqual(res.status, "failed")
+        self.assertEqual(len(h.fixes), 1)
+        self.assertEqual(h.merges, [])
+        self.assertIn("PR #30 blocked", res.report_line)
+        self.assertIn("1 fix rounds", res.report_line)
+
+    def test_missing_head_sha_blocks(self):
+        h = Harness({SHA1: {DEEPSEEK: PASS, OPUS: PASS}})
+        h.head = ""
+        res = h.loop(pr=31).run()
+        self.assertEqual(res.status, "failed")
+        self.assertIn("could not resolve head SHA", res.report_line)
+        self.assertEqual([e for e in h.events if e[0] == "review"], [])
+
+    def test_reviewer_exception_blocks_without_raising(self):
+        def boom(pr, sha, rnd):
+            raise RuntimeError("model unavailable")
+
+        h = Harness({SHA1: {DEEPSEEK: boom}})
+        res = h.loop(pr=32).run()
+        self.assertEqual(res.status, "failed")
+        self.assertIn("reviewer deepseek-1214 failed", res.report_line)
+        self.assertIn("model unavailable", res.report_line)
+
+    def test_fixer_returning_no_sha_resolves_new_head(self):
+        h = Harness({
+            SHA1: {DEEPSEEK: ReviewOutcome(FAIL, ("one",))},
+            SHA2: {DEEPSEEK: PASS, OPUS: PASS},
+        }, merge_result=SHA2)
+        original_fix = h.apply_fix
+
+        def fix_without_sha(reviewer, pr, sha, findings, fix_round):
+            original_fix(reviewer, pr, sha, findings, fix_round)
+            return None  # force resolve_head fallback
+
+        h.apply_fix = fix_without_sha
+        res = h.loop(pr=33).run()
+        self.assertEqual(res.status, "merged")
+        self.assertEqual(res.sha, SHA2)
+        self.assertEqual(res.rounds, 3)
+
+    def test_empty_reviewers_rejected(self):
+        with self.assertRaises(ValueError):
+            ReviewLoop(1, lambda p: SHA1, lambda *a: PASS, lambda *a: None, lambda *a: None,
+                       reviewers=())
+
+
+class VerdictParsing(unittest.TestCase):
+    def test_pass_on_last_line(self):
+        out = parse_verdict("looks fine\nREVIEW: PASS\n")
+        self.assertEqual(out.verdict, PASS)
+        self.assertEqual(out.findings, ())
+
+    def test_fix_keeps_numbered_findings(self):
+        out = parse_verdict("1. crash on empty input\n2. missing test\nREVIEW: FIX")
+        self.assertEqual(out.verdict, FAIL)
+        self.assertEqual(out.findings, ("1. crash on empty input", "2. missing test"))
+
+    def test_pass_word_inside_fix_is_never_pass(self):
+        out = parse_verdict("1. it does not PASS the check\nREVIEW: FIX\n\n")
+        self.assertEqual(out.verdict, FAIL)
+        self.assertEqual(len(out.findings), 1)
+
+    def test_missing_verdict_line_is_fail(self):
+        out = parse_verdict("I think it is fine")
+        self.assertEqual(out.verdict, FAIL)
+        self.assertTrue(any("no REVIEW:" in f for f in out.findings))
+
+    def test_empty_output_is_fail(self):
+        out = parse_verdict("   \n")
+        self.assertEqual(out.verdict, FAIL)
+        self.assertTrue(out.findings)
+
+
+class CliContract(unittest.TestCase):
+    def test_parser_defaults(self):
+        args = review_loop.build_parser().parse_args(["--pr", "12"])
+        self.assertEqual(args.pr, 12)
+        self.assertEqual(args.repo, ".")
+        self.assertEqual(args.max_fix_rounds, 3)
+        self.assertEqual(args.gh_repo, "")
+        self.assertIn("{prompt_file}", args.reviewer_cmd_1)
+        self.assertIn("claude", args.reviewer_cmd_2)
+
+    def test_main_runs_loop_prints_report_and_writes_file(self):
+        class FakeLive:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+            resolve_head = staticmethod(lambda pr: SHA1)
+            run_reviewer = staticmethod(lambda *a: "REVIEW: PASS")
+            apply_fix = staticmethod(lambda *a: FixOutcome(SHA1))
+            merge = staticmethod(lambda pr, sha: MergeOutcome(True, SHA_MERGED))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            report = str(Path(tmp) / "reports.jsonl")
+            buf = io.StringIO()
+            with mock.patch.object(review_loop, "LiveAdapters", FakeLive):
+                with redirect_stdout(buf):
+                    code = review_loop.main(["--pr", "12", "--repo", tmp,
+                                             "--report-file", report])
+            line = "PR #12 merged: rounds=2 findings_fixed=0 sha=" + SHA_MERGED
+            self.assertEqual(code, 0)
+            self.assertEqual(buf.getvalue().strip(), line)
+            self.assertEqual(Path(report).read_text(encoding="utf-8"), line + "\n")
+
+    def test_main_rejects_negative_rounds_and_bad_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(review_loop.main(["--pr", "1", "--max-fix-rounds", "-1",
+                                                   "--repo", tmp]), 1)
+                self.assertEqual(review_loop.main(["--pr", "1", "--repo",
+                                                   str(Path(tmp) / "missing")]), 1)
+
+    def test_main_blocked_exit_code_two(self):
+        class FakeLive:
+            def __init__(self, **kwargs):
+                pass
+
+            resolve_head = staticmethod(lambda pr: None)
+            run_reviewer = staticmethod(lambda *a: "REVIEW: PASS")
+            apply_fix = staticmethod(lambda *a: None)
+            merge = staticmethod(lambda *a: MergeOutcome(False, None, "no"))
+
+        buf = io.StringIO()
+        with mock.patch.object(review_loop, "LiveAdapters", FakeLive):
+            with redirect_stdout(buf):
+                code = review_loop.main(["--pr", "99", "--repo", "."])
+        self.assertEqual(code, 2)
+        self.assertIn("PR #99 blocked: could not resolve head SHA", buf.getvalue())
+
+    def test_main_bad_arguments_exit_one(self):
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(review_loop.main(["--pr", "not-a-number"]), 1)
+            self.assertEqual(review_loop.main([]), 1)
+
+
+class LiveAdapterTests(unittest.TestCase):
+    def test_fill_keeps_quoted_empty_and_spaces(self):
+        argv = review_loop._fill(
+            'claude -p --model opus --tools "" --prompt {prompt_file}',
+            {"prompt_file": "C:/a b/p.md"})
+        self.assertEqual(argv[-1], "C:/a b/p.md")
+        self.assertIn("", argv)
+        self.assertEqual(argv[0], "claude")
+
+    def test_resolve_head_reads_gh_output(self):
+        with mock.patch.object(review_loop, "_gh", return_value="abc123\n") as gh:
+            adapters = review_loop.LiveAdapters(".")
+            self.assertEqual(adapters.resolve_head(12), "abc123")
+        self.assertEqual(gh.call_args[0][2][:2], ["pr", "view"])
+
+    def test_run_reviewer_builds_prompt_and_parses_fix(self):
+        captured = {}
+
+        def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            captured["argv"] = argv
+            captured["stdin"] = stdin_text
+            prompt_path = Path(argv[-1])
+            captured["prompt"] = prompt_path.read_text(encoding="utf-8")
+            captured["existed"] = prompt_path.exists()
+            return SimpleNamespace(returncode=0,
+                                   stdout="1. missing test\n2. crash\nREVIEW: FIX\n", stderr="")
+
+        with mock.patch.object(review_loop, "_gh", return_value="diff --git a/x b/x\n"):
+            with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+                out = review_loop.LiveAdapters(".").run_reviewer("deepseek-1214", 12, SHA1, 1)
+        self.assertEqual(out.verdict, FAIL)
+        self.assertEqual(out.findings, ("1. missing test", "2. crash"))
+        self.assertIn("REVIEW: PASS or REVIEW: FIX", captured["prompt"])
+        self.assertIn("diff --git a/x b/x", captured["prompt"])
+        self.assertIn("PR #12 head SHA " + SHA1, captured["prompt"])
+        self.assertTrue(captured["existed"])
+        self.assertFalse(Path(captured["argv"][-1]).exists())
+        self.assertIsNone(captured["stdin"])
+
+    def test_run_reviewer_nonzero_exit_is_fail(self):
+        with mock.patch.object(review_loop, "_gh", return_value="diff\n"):
+            with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                    returncode=3, stdout="", stderr="limiter")):
+                out = review_loop.LiveAdapters(".").run_reviewer("opus-5.6", 12, SHA1, 2)
+        self.assertEqual(out.verdict, FAIL)
+        self.assertIn("exited 3", out.findings[0])
+
+    def test_merge_reads_merged_commit_sha(self):
+        payload = json.dumps({"mergedAt": "2026-12-26T10:00:00Z",
+                              "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA1})
+        with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                returncode=0, stdout="", stderr="")):
+            with mock.patch.object(review_loop, "_gh", return_value=payload):
+                out = review_loop.LiveAdapters(".").merge(12, SHA1)
+        self.assertTrue(out.merged)
+        self.assertEqual(out.sha, SHA_MERGED)
+
+    def test_merge_failure_returns_reason(self):
+        with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                returncode=1, stdout="", stderr="checks are red")):
+            out = review_loop.LiveAdapters(".").merge(12, SHA1)
+        self.assertFalse(out.merged)
+        self.assertIn("checks are red", out.reason)
+
+
+if __name__ == "__main__":
+    unittest.main()
