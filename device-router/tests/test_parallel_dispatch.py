@@ -86,6 +86,9 @@ def make_cfg(devices, **kw):
     c["difficulty_map"] = {"hard": names, "easy": names}
     c["slack"] = dict(c["slack"], enabled=False)
     c["review"] = dict(c["review"], enabled=False)
+    # This file covers the batch launch mode; the rule-compliant default (batch_launch off, one at a time)
+    # is covered by test_65 and by the same-pass and two-worker memory model test files.
+    c["batch_launch"] = True
     c.update(kw)
     return c
 
@@ -565,7 +568,8 @@ class TestDispatcherParallel(unittest.TestCase):
         self.assertEqual(len(env.running()), 8)
 
     def test_55_keeps_spawning_while_post_launch_reading_stays_under_92(self):
-        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}})
+        # One-at-a-time default mode (batch_launch off): a fresh RAM read after every launch.
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}}, batch_launch=False)
         jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(5)]
         # top of tick 50, then after launch 1 -> 60, launch 2 -> 70, launch 3 -> 93 (stop)
         env, d, rep = self.make(cfg, jobs, {"nuc2": [50, 60, 70, 93, 93, 93]})
@@ -771,6 +775,25 @@ class TestDispatcherParallel(unittest.TestCase):
         self.assertIn("launch_batch", src)
         self.assertIn("refresh_reports", src)
         self.assertNotIn("break  # one piece at a time", src)
+
+    def test_65_batch_launch_is_off_by_default_and_default_is_one_at_a_time(self):
+        # real_ram_only rule on main (dispatch_one_at_a_time = true): batching is opt-in only.
+        self.assertIs(disp.DEFAULT_CFG.get("batch_launch"), False,
+                      "DEFAULT_CFG must ship with batch_launch False so the rule is the default")
+        cfg = make_cfg(DEV2, batch_launch=False)
+        jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(3)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
+        d.tick()
+        self.assertEqual(len(env.running()), 3, "default mode still launches every piece that fits")
+        # One RAM reading per launch after the first launch (refresh_reports runs after every tick start
+        # and after every launch), never one per batch: 3 launches -> at least 3 post-launch reads.
+        self.assertGreaterEqual(rep.calls.count("nuc2") + rep.calls.count("nuc3"), 5,
+                                "one-at-a-time mode re-reads RAM after each launch, got %r" % (rep.calls,))
+        self.assertFalse(any("BATCH-PASS" in s for s in env.slacks))
+        logf = env.tmp / "base" / "dispatcher.log"
+        if logf.exists():
+            self.assertNotIn("BATCH-PASS", logf.read_text(encoding="utf-8"),
+                             "default one-at-a-time mode must not run the batch path")
 
 
 

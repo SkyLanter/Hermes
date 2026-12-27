@@ -1,11 +1,22 @@
-# Batch launch pass in device-router
+# Batch launch pass in device-router (opt-in)
 
-Piece o-20a2fc4a6c9f-p1s2 (W-20261226-154312-2a1573). Goal: the dispatcher must launch many queued pieces per
+Piece o-20a2fc4a6c9f-p1s2 (W-20261226-154312-2a1573). Goal: the dispatcher can launch many queued pieces per
 pass in parallel instead of one piece every few seconds, and keep launching while a real RAM reading is under 92%.
+
+## Off by default: the real_ram_only rule still wins
+
+The orchestrator rule on main (`orchestrator/orchestrator-rules.json`, `real_ram_only.dispatch_one_at_a_time =
+true`, prompt "dispatches as room opens, one at a time") describes the default behavior. This PR therefore ships
+batching as an opt-in config flag: `"batch_launch": true` in device-router/config.json (DEFAULT_CFG ships
+`batch_launch: false`). With the flag off or absent, `dispatch_ready()` takes the unchanged one-at-a-time path
+(`_dispatch_one_at_a_time`): one piece per launch, a fresh real RAM read after every launch, the 92% gate on
+that live reading, and the bounded wait loop when no worker has room. Turning the flag on is a Boss decision
+that goes with updating the rule flag and prompt text; the code and docs here do not change the rule file.
 
 ## What changed in device-router/dispatcher.py
 
-- `dispatch_ready()` no longer launches one piece at a time. Each pass builds assignments for every eligible
+- `dispatch_ready()` checks `c.get("batch_launch", False)`. Off (default): one piece at a time via
+  `_dispatch_one_at_a_time()` (same code main had). On: each pass builds assignments for every eligible
   queued piece across the eligible workers (respecting the live RAM reading under the 92% gate, the hard
   14-job per-worker cap, the head guard, and Scar/Acer refusal) and sends the whole batch through
   `launch_batch()` in one concurrent pass.
@@ -49,6 +60,10 @@ pass in parallel instead of one piece every few seconds, and keep launching whil
 - 64: a START notice that raises slack() on a one-piece batch is logged as SLACK-ERR and the pass still completes its refresh.
 - 23 and 27 updated to the batch contract: one reading after the batch; a reading at 93% after a batch stops
   further launches (20 queued -> 14 launched, 6 stay queued).
+- 65: DEFAULT_CFG ships batch_launch False; with batch_launch False the dispatcher reads RAM after every
+  launch (one at a time) and never logs BATCH-PASS. `test_55_keeps_spawning_while_post_launch_reading_stays_under_92`
+  runs with batch_launch False for the same reason; every other batch test in this file runs with
+  batch_launch True (make_cfg sets it).
 
 Run:
 
@@ -59,8 +74,9 @@ Run-log proof for this piece (captured in the job work folder, not committed; sc
 readings 93%/94% stop launches; scenario B: nuc3 at 95% at tick start,
 batch 1 fills nuc2 with 14, re-read shows nuc3 at 60%, batch 2 launches 6 in the same tick).
 
-Full file run: `Ran 64 tests in ...` / `OK` (tests 1 to 64, with 55 to 64 covering the batch
-pass; 61 checks the real commit path for the other items and the persisted fallback for the
-failing item; 57 also checks the failed worker's reading is dropped and not re-read in the same
-pass; 64 checks a slack error on a one-piece batch never escapes). The whole device-router/tests
-folder runs 83 tests, OK.
+Full file run: `Ran 58 tests in ...` / `OK` (tests 21 to 65; 55 to 64 cover the batch pass, 65 covers
+the rule-compliant default; 61 checks the real commit path for the other items and the persisted fallback
+for the failing item; 57 also checks the failed worker's reading is dropped and not re-read in the same
+pass; 64 checks a slack error on a one-piece batch never escapes). The whole device-router/tests folder
+runs 100 tests: 99 pass; test_same_pass_launch test_03 (no room: one RAM read per pass) is a known
+pre-existing failure on main, reproduced on a pristine main checkout.

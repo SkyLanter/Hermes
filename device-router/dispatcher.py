@@ -12,9 +12,12 @@ Routing (config.json, all values editable live):
     reading is under the single 92% gate and which has fewer than max_jobs running (hard cap 14). There is no
     RAM reserve, no pre-estimate, no projected/pending RAM and no avoid lock: room is judged on the real live
     reading only, and the 92% RAM gate (RAM_GATE_MAX) is the only RAM threshold.
-  * Pieces are dispatched one at a time; after each launch that device's RAM is read again before the next
-    launch decision. When no device has room, a short bounded wait loop re-reads memory so the next piece
-    leaves the moment room opens.
+  * Default dispatch is one piece at a time (config batch_launch false or absent, matching the real_ram_only
+    rule dispatch_one_at_a_time = true): after each launch that device's RAM is read again before the next
+    launch decision. With config "batch_launch": true each pass batches every eligible queued piece per
+    worker into ONE concurrent launch pass (all SSH pushes run in parallel, one RAM reading per worker after
+    the batch; a real reading still under 92% lets the next batch launch at once). When no device has room, a
+    short bounded wait loop re-reads memory so the next piece leaves the moment room opens.
   * The main loop never sits idle while queued work exists: with queued pieces it yields only poll_queued_s
     (default 0.05 s) between ticks, so the next piece launches the moment capacity frees. With running work
     only it polls at poll_busy_s. Only a truly empty queue backs off, from poll_idle_min_s up to poll_s.
@@ -65,6 +68,7 @@ DEFAULT_CFG = {
     "enabled": True, "poll_s": 5, "poll_busy_s": 1, "settle_s": 20,
     "dispatch_wait_s": DISPATCH_WAIT_S, "dispatch_wait_max_s": DISPATCH_WAIT_MAX_S,
     "poll_queued_s": POLL_QUEUED_S, "poll_idle_min_s": POLL_IDLE_MIN_S,
+    "batch_launch": False,  # default off: the real_ram_only rule (dispatch_one_at_a_time) is the default
     "devices": {
         "nuc": {"local": True, "ram_gate_pct": 92, "max_jobs": None, "head": True},
         "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None},
@@ -864,7 +868,7 @@ class D:
             running = sum(1 for x in self.jobs.values() if x["state"] == "running" and x.get("device") == name) + int(extra.get(name, 0))
             if running >= self._job_cap(c, name):
                 continue
-            key = (1 if self.is_avoided(name) else 0, running, pos)
+            key = (running, pos)
             if best is None or key < best[0]:
                 best = (key, name)
         return best[1] if best else None
@@ -1455,14 +1459,59 @@ class D:
             return True
         return False
 
+    def _dispatch_one_at_a_time(self, c):
+        """Default one-at-a-time dispatch (real_ram_only rule: dispatch_one_at_a_time = true).
+
+        After each launch the worker's RAM is read again before the next launch decision: only a real
+        live reading at or above the 92% gate stops new launches.
+        """
+        wait_s = max(0.0, float(c.get("dispatch_wait_s", DISPATCH_WAIT_S)))
+        wait_max = max(0.0, float(c.get("dispatch_wait_max_s", DISPATCH_WAIT_MAX_S)))
+        deadline = time.monotonic() + wait_max
+        launches = 0
+        while True:
+            queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
+                            key=lambda x: x.get("queued_at", 0))
+            if not queued:
+                return launches
+            placed = False
+            for j in queued:
+                name = self.pick(c, j)
+                if not name:
+                    continue
+                if self.launch(c, j, name):
+                    launches += 1
+                    placed = True
+                    rep = report(name, c["devices"].get(name, {}))  # fresh reading right after the launch
+                    if rep:
+                        self.reports[name] = rep
+                    else:
+                        self.reports.pop(name, None)
+                    break  # one piece per launch when batching is off; next pass re-checks live RAM
+            if placed:
+                continue
+            if time.monotonic() >= deadline:
+                return launches
+            if wait_s <= 0 or not self.has_live_worker(c):
+                return launches
+            time.sleep(wait_s)
+            self.refresh_reports(c)
+
     def dispatch_ready(self, c):
         """Dispatch queued pieces to whichever worker has room, using the live RAM reading and the 92% gate.
 
-        Never adds pending/projected RAM, never subtracts a reserve and never applies an avoid lock. After each
-        launch the worker's RAM is read again before the next launch decision: only a real live reading at or
-        above the 92% gate stops new launches. When no worker has room, a short bounded wait re-reads memory so
-        the next piece leaves the moment room opens instead of sitting queued.
+        Default (config batch_launch false or absent, matching the real_ram_only rule
+        dispatch_one_at_a_time = true): pieces are dispatched one at a time; after each launch that worker's
+        RAM is read again before the next launch decision, and only a real live reading at or above the 92%
+        gate stops new launches. With config batch_launch true: each pass batches every eligible queued
+        piece per worker into one concurrent launch_batch() (all pushes in parallel, one RAM reading per
+        worker after the batch); if the real reading is still under 92% the next batch launches at once.
+        Never adds pending/projected RAM, never subtracts a reserve and never applies an avoid lock. When no
+        worker has room, a short bounded wait re-reads memory so the next piece leaves the moment room opens
+        instead of sitting queued.
         """
+        if not c.get("batch_launch", False):
+            return self._dispatch_one_at_a_time(c)
         wait_s = max(0.0, float(c.get("dispatch_wait_s", DISPATCH_WAIT_S)))
         wait_max = max(0.0, float(c.get("dispatch_wait_max_s", DISPATCH_WAIT_MAX_S)))
         deadline = time.monotonic() + wait_max
