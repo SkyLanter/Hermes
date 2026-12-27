@@ -511,6 +511,42 @@ class LiveAdapterTests(unittest.TestCase):
                 with self.assertRaises(review_loop.LoopError):
                     adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
 
+    def test_run_reviewer_checkout_head_not_reviewed_sha_blocks(self):
+        adapters = review_loop.LiveAdapters(".")
+        adapters.resolve_head = lambda pr: SHA1
+
+        def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            if argv[:2] == ["git", "rev-parse"]:
+                return SimpleNamespace(returncode=0, stdout=SHA2 + "\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(review_loop, "_gh", return_value="diff\n"):
+            with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
+        self.assertIn("not the reviewed SHA", str(ctx.exception))
+
+    def test_run_reviewer_head_moved_while_fetching_diff_blocks(self):
+        adapters = review_loop.LiveAdapters(".")
+        state = {"n": 0}
+
+        def resolve(pr):
+            state["n"] += 1
+            return SHA1 if state["n"] == 1 else SHA2
+
+        adapters.resolve_head = resolve
+
+        def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            if argv[:2] == ["git", "rev-parse"]:
+                return SimpleNamespace(returncode=0, stdout=SHA1 + "\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(review_loop, "_gh", return_value="diff\n"):
+            with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
+        self.assertIn("while fetching the diff", str(ctx.exception))
+
     def test_run_reviewer_moved_head_blocks(self):
         adapters = review_loop.LiveAdapters(".")
         adapters.resolve_head = lambda pr: SHA2
@@ -581,9 +617,9 @@ class LiveAdapterTests(unittest.TestCase):
         self.assertIsNone(out.sha)
         self.assertIn("no verified merged commit SHA", out.reason)
 
-    def test_merge_cmd_without_sha_pin_is_refused(self):
+    def test_wrapper_merge_cmd_without_sha_pin_is_refused(self):
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1,
-                                            merge_cmd="gh pr merge {pr} --squash")
+                                            merge_cmd="my_merge_tool {pr}")
         adapters.resolve_head = lambda pr: SHA1
         with mock.patch.object(review_loop, "_gh", return_value="main\n"):
             with mock.patch.object(review_loop, "_run") as run:
@@ -591,6 +627,47 @@ class LiveAdapterTests(unittest.TestCase):
         self.assertFalse(out.merged)
         self.assertIn("must pin the reviewed SHA", out.reason)
         run.assert_not_called()
+
+    def test_gh_merge_cmd_without_pin_gets_pinned(self):
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1,
+                                            merge_cmd="gh pr merge {pr} --squash")
+        adapters.resolve_head = lambda pr: SHA1
+        captured = {}
+
+        def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            captured["argv"] = argv
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        payload = json.dumps({"mergedAt": "2026-12-26T10:00:00Z",
+                              "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA1})
+
+        def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            return "main\n" if "baseRefName" in args else payload
+
+        with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                out = adapters.merge(12, SHA1)
+        self.assertTrue(out.merged)
+        self.assertIn("--match-head-commit", captured["argv"])
+        self.assertEqual(captured["argv"][captured["argv"].index("--match-head-commit") + 1], SHA1)
+
+    def test_gh_merge_cmd_with_wrong_pin_is_refused(self):
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1,
+                                            merge_cmd="gh pr merge {pr} --match-head-commit main")
+        adapters.resolve_head = lambda pr: SHA1
+        with mock.patch.object(review_loop, "_gh", return_value="main\n"):
+            with mock.patch.object(review_loop, "_run") as run:
+                out = adapters.merge(12, SHA1)
+        self.assertFalse(out.merged)
+        self.assertIn("pins", out.reason)
+        run.assert_not_called()
+
+    def test_single_reviewer_rejected(self):
+        h = Harness({SHA1: {DEEPSEEK: PASS}})
+        with self.assertRaises(ValueError):
+            review_loop.ReviewLoop(pr=1, resolve_head=h.resolve_head,
+                                   run_reviewer=h.run_reviewer, apply_fix=h.apply_fix,
+                                   merge=h.merge, reviewers=(DEEPSEEK,))
 
     def test_boss_ok_prefix_shorter_than_full_sha_blocks(self):
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1[:12])
@@ -830,6 +907,7 @@ class LiveAdapterTests(unittest.TestCase):
                 self.assertEqual(git(repo, "rev-parse", "HEAD"), out.sha)
                 self.assertEqual(git(remote, "rev-parse", "fixbranch"), out.sha)
                 self.assertNotIn(name, git(repo, "ls-tree", "-r", "--name-only", "HEAD"))
+                self.assertFalse((repo / name).exists())
 
 
 if __name__ == "__main__":

@@ -28,6 +28,12 @@ one). The merge step runs `gh pr merge` and reads back the merged commit SHA.
 
 Exit codes: 0 merged, 2 blocked/failed, 1 usage or config error.
 
+Residual risk: the fixer runs as a full-tool agent in the checkout; the
+protected-path guard covers the checkout (tracked, untracked and ignored files)
+and the runner re-checks the remote head before pushing, so a fixer that edits
+SOUL.md or .env or pushes on its own is blocked, but the fixer is not otherwise
+sandboxed.
+
 Language note: Python on purpose (not Rust), because this runner sits beside the
 existing Python orchestrator (review_runner.py, reviewer_slot.py, workflow_auto.py)
 and reuses its gh CLI calls, reviewer command shapes and unittest style.
@@ -225,8 +231,8 @@ class ReviewLoop:
         self.merge = merge
         self.max_fix_rounds = max(0, int(max_fix_rounds))
         self.reviewers = tuple(reviewers)
-        if not self.reviewers:
-            raise ValueError("at least one reviewer is required")
+        if len(self.reviewers) < 2:
+            raise ValueError("both reviewers are required; a single reviewer never merges")
         self.write_report = write_report
 
     def _failed(self, sha: Optional[str], rounds: int, fixes: int, line: str,
@@ -560,8 +566,21 @@ class LiveAdapters:
         if touched:
             _run(["git", "reset", "--hard", sha], self.repo_dir, timeout=120)
             _run(["git", "clean", "-fd"], self.repo_dir, timeout=120)
-            raise LoopError("fixer touched protected path(s): %s (local checkout reset to %s)"
-                            % (", ".join(touched), sha[:12]))
+            root = Path(self.repo_dir).resolve()
+            for rel in touched:
+                target = (root / rel).resolve()
+                if root in target.parents and target.is_file():
+                    try:
+                        target.unlink()
+                    except OSError:
+                        pass
+            raise LoopError("fixer touched protected path(s): %s (local checkout reset to %s, "
+                            "protected files removed)" % (", ".join(touched), sha[:12]))
+        live_after_fixer = (self.resolve_head(pr) or "").strip()
+        if live_after_fixer != sha:
+            raise LoopError("PR #%d head moved from %s to %s during the fix "
+                            "(the fixer may have pushed on its own)"
+                            % (pr, sha[:12], (live_after_fixer or "unknown")[:12]))
         if status.stdout.strip():
             for git_args in (["git", "add", "-A"],
                              ["git", "commit", "-m",
@@ -590,7 +609,7 @@ class LiveAdapters:
         return FixOutcome(sha=new_sha, findings_fixed=fixed)
 
     def merge(self, pr: int, sha: str) -> MergeOutcome:
-        # Boss OK gate: never merge without Boss naming this exact head SHA (or a prefix of it).
+        # Boss OK gate: never merge without Boss naming this exact full 40 hex head SHA.
         ok = self.boss_ok_sha
         cur = str(sha or "").strip().lower()
         if not ok or not _is_hex_sha(ok) or cur != ok:
@@ -613,16 +632,39 @@ class LiveAdapters:
             return MergeOutcome(False, None,
                                 "merge blocked: PR #%d base is %r, not main "
                                 "(an empty or unknown base never merges)" % (pr, base))
-        if "{sha}" not in self.merge_cmd and "--match-head-commit" not in self.merge_cmd:
+        template = self.merge_cmd
+        is_gh_template = ("gh " in template or template.startswith("gh")) and " merge" in template
+        if not is_gh_template and "{sha}" not in template:
             return MergeOutcome(False, None,
                                 "merge blocked: merge command must pin the reviewed SHA "
-                                "(use the {sha} placeholder or --match-head-commit)")
-        argv = _fill(self.merge_cmd, {"pr": pr, "sha": sha})
+                                "(use --match-head-commit {sha})")
+        argv = _fill(template, {"pr": pr, "sha": sha})
         is_gh_merge = ("gh" in argv[:1] or "gh.exe" in argv[:1]) and "merge" in argv
-        if is_gh_merge and not any(
-                a == "--match-head-commit" or a.startswith("--match-head-commit=")
-                for a in argv):
-            argv += ["--match-head-commit", sha]
+        if is_gh_merge:
+            pin_index = None
+            for i, tok in enumerate(argv):
+                if tok == "--match-head-commit":
+                    pin_index = i
+                    break
+                if tok.startswith("--match-head-commit="):
+                    if tok.split("=", 1)[1].strip().lower() != sha.lower():
+                        return MergeOutcome(False, None,
+                                            "merge blocked: merge command pins %r, not the "
+                                            "reviewed SHA %s" % (tok, sha[:12]))
+                    pin_index = i
+                    break
+            if pin_index is None:
+                argv += ["--match-head-commit", sha]
+            elif argv[pin_index] == "--match-head-commit":
+                value = argv[pin_index + 1] if pin_index + 1 < len(argv) else ""
+                if value.strip().lower() != sha.lower():
+                    return MergeOutcome(False, None,
+                                        "merge blocked: merge command pins %r, not the "
+                                        "reviewed SHA %s" % (value, sha[:12]))
+        elif "--match-head-commit {sha}" not in template and "--match-head-commit={sha}" not in template:
+            return MergeOutcome(False, None,
+                                "merge blocked: merge command must pin the reviewed SHA "
+                                "with --match-head-commit {sha}")
         if self.gh_repo and self.merge_cmd == DEFAULT_MERGE_CMD:
             argv += ["--repo", self.gh_repo]
         proc = _run(argv, self.repo_dir, timeout=300)
