@@ -321,8 +321,16 @@ class TestDispatcherParallel(unittest.TestCase):
         self.assertLess(disp.DEFAULT_CFG["poll_busy_s"], disp.DEFAULT_CFG["poll_s"])
 
     def test_36_main_loop_uses_short_busy_sleep(self):
-        src = inspect.getsource(disp.main)
-        self.assertIn('c.get("poll_busy_s", 1) if busy else c.get("poll_s", 5)', src)
+        # Main delegates to run_loop + loop_delay: queued work gets a tiny yield, running-only work
+        # polls at poll_busy_s, and an empty queue backs off from poll_idle_min_s up to poll_s.
+        self.assertIn("run_loop(d)", inspect.getsource(disp.main))
+        self.assertIn("loop_delay(c, queued, running, idle_streak)", inspect.getsource(disp.run_loop))
+        c = dict(disp.DEFAULT_CFG)
+        self.assertEqual(disp.loop_delay(c, True, False), disp.DEFAULT_CFG["poll_queued_s"])
+        self.assertEqual(disp.loop_delay(c, False, True), disp.DEFAULT_CFG["poll_busy_s"])
+        self.assertEqual(disp.loop_delay(c, False, False), disp.DEFAULT_CFG["poll_idle_min_s"])
+        self.assertLess(disp.DEFAULT_CFG["poll_queued_s"], disp.DEFAULT_CFG["poll_busy_s"])
+        self.assertLess(disp.DEFAULT_CFG["poll_busy_s"], disp.DEFAULT_CFG["poll_s"])
 
     def test_37_ready_job_launches_on_the_very_first_tick_no_wait(self):
         cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}})
