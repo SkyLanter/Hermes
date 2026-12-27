@@ -5,17 +5,19 @@ name: PR review loop auto trigger
 # Opus 5.6 review on the same head SHA -> fix and re-review on FAIL -> gated
 # merge when both PASS. Contract: docs/PR-REVIEW-LOOP.md.
 #
-# Both jobs check out the trusted base branch (main), never the PR head, so
-# unreviewed PR code never runs beside the reviewer CLIs or their credentials;
-# the pull_request event payload and trigger artifact are treated as data only.
+# Both jobs run on GitHub-hosted ubuntu-latest only and check out the trusted base
+# branch (main), never the PR head; the pull_request event payload and trigger
+# artifact are treated as data only. No self-hosted reviewer runner is wired in
+# here, because a workflow file comes from the PR merge ref and a self-hosted
+# runner would execute PR-controlled YAML beside the reviewer CLIs.
 # Until the trigger script is in main the jobs emit a notice and defer.
 #
 # The `trigger` job always emits a hermes-pr-review-loop-trigger/1 record (artifact)
-# carrying the event PR plus the priority list. The `advance` job runs
-# orchestrator/pr_review_loop_cli.py tick on a runner that has the reviewer CLIs
-# (set repo variable PR_REVIEW_LOOP_RUNNER to a self-hosted label; default is
-# ubuntu-latest). Without the CLIs the trigger script exits 3 (deferred) and the
-# record stays for the orchestrator host tick; it never fakes a review.
+# carrying the event PR plus the priority list. The `advance` job tries
+# orchestrator/pr_review_loop_cli.py tick; on a hosted runner without the reviewer
+# CLIs the trigger script exits 3 (deferred) and the record stays for the
+# orchestrator host tick, which ticks from its own main checkout. It never fakes
+# a review.
 
 on:
   pull_request:
@@ -85,11 +87,10 @@ jobs:
   advance:
     name: advance review loop for this PR
     needs: trigger
-    # Set the repo variable PR_REVIEW_LOOP_RUNNER to a self-hosted runner label that
-    # has the DeepSeek and Opus CLIs to run the live tick here. Default: hosted runner,
-    # where the trigger script defers (exit 3) and the record stays for the host tick.
-    # The runner only ever executes code from main; the PR is data, never code.
-    runs-on: ${{ vars.PR_REVIEW_LOOP_RUNNER || 'ubuntu-latest' }}
+    # Always hosted ubuntu-latest: never a self-hosted runner beside the reviewer
+    # CLIs. Without them the trigger script defers (exit 3) and the saved record is
+    # consumed by the orchestrator host tick.
+    runs-on: ubuntu-latest
     steps:
       - name: Check out trusted main
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

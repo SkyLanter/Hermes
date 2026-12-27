@@ -302,7 +302,16 @@ def cmd_run(args) -> int:
         result.update(status="deferred", reason=why, trigger_saved=True)
         _write_result(args.out, result)
         return 3
-    prs = _prs_from((trigger.get("tick") or {}).get("prs") or trigger.get("prs"))
+    # The config on the executing host wins over the priority list snapshot taken
+    # at emit time (emit may run on a hosted runner where the config path is unreadable).
+    trigger_prs = _prs_from((trigger.get("tick") or {}).get("prs") or trigger.get("prs"))
+    event_pr = int((trigger.get("pr") or {}).get("number") or 0)
+    prs = list(trigger_prs)
+    cfg, warning = load_config(config_path)
+    if warning:
+        result["config_warning"] = warning
+    elif cfg.get("priority_prs") is not None:
+        prs = sorted(set(_prs_from(cfg.get("priority_prs"))) | ({event_pr} if event_pr else set()))
     argv = tick_argv(trigger.get("repo") or "", state, prs, config_path)
     argv[1] = str(cli_path)
     proc = subprocess.run(argv, cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace")

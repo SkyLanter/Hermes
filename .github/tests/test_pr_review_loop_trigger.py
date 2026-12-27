@@ -276,6 +276,31 @@ class RunTests(unittest.TestCase):
                             pr={"number": 77, "head_sha": "", "base": "", "draft": None, "verified": False})
         self.trig_path.write_text(json.dumps(self.trigger), encoding="utf-8")
 
+    def test_host_config_priority_wins_over_emit_snapshot(self):
+        root = self._make_fake_tree(self.dir / "bin")
+        cfg = self.dir / "host-cfg.json"
+        cfg.write_text(json.dumps({"priority_prs": [4, 5], "merge_policy": "auto"}), encoding="utf-8")
+        # Trigger record as if emit ran where the config was unreadable: default list + event PR.
+        self.trigger["tick"]["config"] = str(cfg)
+        self.trigger["config_warning"] = "config_not_found:" + str(cfg)
+        self.trig_path.write_text(json.dumps(self.trigger), encoding="utf-8")
+        code, res = self.run_cmd(root, path_env=str(self.dir / "bin"))
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ran"])
+        prs_arg = res["tick"]["argv"][res["tick"]["argv"].index("--prs") + 1]
+        self.assertEqual(prs_arg, "4,5,99")
+
+    def test_unreadable_host_config_keeps_trigger_prs_and_warns(self):
+        root = self._make_fake_tree(self.dir / "bin")
+        self.trigger["tick"]["config"] = str(self.dir / "nope.json")
+        self.trig_path.write_text(json.dumps(self.trigger), encoding="utf-8")
+        code, res = self.run_cmd(root, path_env=str(self.dir / "bin"))
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ran"])
+        self.assertTrue(res["config_warning"].startswith("config_not_found:"))
+        prs_arg = res["tick"]["argv"][res["tick"]["argv"].index("--prs") + 1]
+        self.assertEqual(prs_arg, "12,99")
+
     def test_dispatch_ineligible_pr_is_skipped_before_tick(self):
         self._dispatch_trigger()
         old = trig._gh_pr_view
