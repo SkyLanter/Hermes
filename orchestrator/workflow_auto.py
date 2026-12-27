@@ -28,7 +28,16 @@ def host_key(host):
 
 
 def is_restricted_host(host):
-    return host_key(host) in RESTRICTED_HOSTS
+    """True for NUC 1, the Scar and the Acer: exact name, a dotted/dashed label, or a form like nuc-1.local."""
+    key = host_key(host)
+    if key in RESTRICTED_HOSTS:
+        return True
+    if any(key.startswith(r) and (len(key) == len(r) or not key[len(r)].isdigit())
+           for r in ("nuc1", "mainnuc", "scar", "acer")):
+        return True
+    text = str(host or "").lower()
+    parts = [p for p in re.split(r"[^a-z0-9]+", text) if p]
+    return any(p in RESTRICTED_HOSTS for p in parts)
 
 
 def _num(value, default=0.0):
@@ -50,7 +59,7 @@ STICKY = re.compile(
     r"review (failed|error|still failing|could not run|said no|rejected)|"
     r"build (failed|error)|tests? (failed|error)|syntax error|compil(e|ation) (failed|error)")
 TRANSIENT = re.compile(
-    r"(?i)timed? ?out|worker (failed|lost|unreachable|disconnect\w*)|no result|killed|"
+    r"(?i)timed? ?out|worker (failed|lost|unreachable|disconnect\w*)|no result|"
     r"empty result|unreachable|connection (reset|refused)|network error")
 FIELDS = (
     ("reviewer", "reviewer"),
@@ -101,10 +110,12 @@ def review_passed(sig, sha):
     return str(sig.get("commit", "")).strip().lower() == str(sha).lower()
 
 
-def auto_review(prs, st, go, now=None):
+def auto_review(prs, st, go, now=None, done=None, active=None):
     """Start a review for each open, non-draft priority PR whose head changed since the last review.
 
-    A review stuck in "running" for longer than REVIEW_RUNNING_TIMEOUT_S may be queued again.
+    done(pr, sha) marks a review finished (signature or done.json present) and active(pr, sha)
+    marks one still in flight: neither is queued again. A review stuck in "running" for longer
+    than REVIEW_RUNNING_TIMEOUT_S may be queued again when the host has no active/done check.
     """
     now = _nw(now)
     reviews = st.setdefault("reviews", {})
@@ -123,6 +134,16 @@ def auto_review(prs, st, go, now=None):
             continue
         same = rec.get("sha") == sha
         attempts = _int(rec.get("attempts"), 0) if same else 0
+        try:
+            if done and done(number, sha):
+                reviews[str(number)] = {"sha": sha, "status": "done", "at": now, "attempts": attempts}
+                continue
+            if active and active(number, sha):
+                reviews[str(number)] = {"sha": sha, "status": "running",
+                                        "at": rec.get("at") or now, "attempts": max(attempts, 1)}
+                continue
+        except Exception:
+            pass
         if same:
             if rec.get("status") in ("done", "pass", "fix"):
                 continue
@@ -158,14 +179,20 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
     # The approval names the exact head sha Boss approved, so new commits need a fresh OK.
     if pr.get("boss_ok") is not True or str(pr.get("boss_ok_sha") or "").lower() != str(pr.get("headRefOid") or "").lower():
         return "no boss ok"
-    if checks is None or not checks or any(c.get("conclusion") != "SUCCESS" for c in checks):
-        return "checks red"
     if rec.get("sha") == pr.get("headRefOid") and rec.get("status") == "error":
         if _int(rec.get("attempts"), 0) >= MERGE_MAX_ATTEMPTS:
             return "merge limit"
         if now - _num(rec.get("at"), 0) < MERGE_RETRY_COOLDOWN_S:
             return "merge cooldown"
+    if checks is None or not checks or any(
+            not isinstance(c, dict) or c.get("conclusion") != "SUCCESS" for c in checks):
+        return "checks red"
     return None
+
+
+def _gate_reason(pr, rec, sig, now):
+    """Merge gate without checks, so checks are only fetched for a PR that could merge."""
+    return merge_block_reason(pr, rec, sig, [{"conclusion": "SUCCESS"}], now)
 
 
 def auto_merge(prs, sigs, st, gh, checks_for=None, now=None):
@@ -181,13 +208,16 @@ def auto_merge(prs, sigs, st, gh, checks_for=None, now=None):
         rec = merges.setdefault(str(number), {})
         if not isinstance(rec, dict):
             rec = merges[str(number)] = {}
+        sig = (sigs or {}).get(str(number))
+        if _gate_reason(pr, rec, sig, now):
+            continue
         checks = None
         if checks_for:
             try:
                 checks = checks_for(number, sha)
             except Exception:
                 checks = None  # a failed checks fetch blocks the merge, never raises
-        if merge_block_reason(pr, rec, (sigs or {}).get(str(number)), checks, now):
+        if merge_block_reason(pr, rec, sig, checks, now):
             continue
         attempts = _int(rec.get("attempts"), 0) + 1 if rec.get("sha") == sha else 1
         rec.update(sha=sha, attempts=attempts)
@@ -198,6 +228,7 @@ def auto_merge(prs, sigs, st, gh, checks_for=None, now=None):
                 raise RuntimeError("merge not confirmed")
             rec.update(status="merged", at=now)
             merged.append(number)
+            break  # one merge per tick: later PRs get checks re-read on the next pass
         except Exception:
             rec.update(status="error", at=now)
     return merged
@@ -256,8 +287,17 @@ def relaunch_blocked(plans, st, launch, get_plan, now=None):
 
 def run_tick(prs, plans, sigs, st, ops, checks_for=None, now=None):
     """Run one workflow automation tick: review, then safe merge, then relaunch."""
+    done_cb = getattr(ops, "review_done", None)
+    active_cb = getattr(ops, "review_active", None)
+
+    def _done(number, sha):
+        # A PASS signature for this head, a finished job, or a done record all count as reviewed.
+        if done_cb and done_cb(number, sha):
+            return True
+        return review_passed((sigs or {}).get(str(number)) or {}, sha)
+
     return {
-        "reviewed": auto_review(prs, st, ops.review, now),
+        "reviewed": auto_review(prs, st, ops.review, now, done=_done, active=active_cb),
         "merged": auto_merge(prs, sigs, st, ops, checks_for, now),
         "relaunched": relaunch_blocked(plans, st, ops.relaunch, ops.get_plan, now),
     }
