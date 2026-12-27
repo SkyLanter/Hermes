@@ -63,16 +63,25 @@ class CtxHost:
     def __init__(self, ctx):
         self.ctx = ctx
         self.refused = 0
+        self.last_error = ""
 
     def inject_hidden(self, text):
         key = getattr(self.ctx, "config", {}).get("session_key") or ""
         try:
             if key:
-                return bool(self.ctx.inject_message(text, session_key=key, hidden=True))
-            return bool(self.ctx.inject_message(text, hidden=True))
+                ok = bool(self.ctx.inject_message(text, session_key=key, hidden=True))
+            else:
+                ok = bool(self.ctx.inject_message(text, hidden=True))
         except TypeError:
+            # Core without the hidden seam: refuse cleanly and say why, so the engine can
+            # report delivery_failed and retry instead of treating the wake as delivered.
             self.refused += 1
+            self.last_error = "core inject_message does not accept hidden=True"
             return False
+        if not ok:
+            self.refused += 1
+            self.last_error = "host did not accept the hidden wake"
+        return ok
 
 
 def _load_cfg(ctx):
