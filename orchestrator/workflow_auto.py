@@ -130,7 +130,8 @@ def verdict_at_head(sig, sha):
     if len(commit) < 7 or not (head.startswith(commit) or commit.startswith(head)):
         return None
     v = str(sig.get("verdict", "")).strip().upper()
-    tag = re.split(r"[\s:]", v, maxsplit=1)[0]
+    m = re.match(r"[A-Z]+", v)
+    tag = m.group(0) if m else ""
     return tag if tag in ("PASS", "FAIL", "FIX") else None
 
 
@@ -222,9 +223,23 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
     files = pr.get("files")
     if not isinstance(files, list) or not files:
         return "no files"
+    changed = pr.get("changedFiles")
+    if changed is not None:
+        if _int(changed, -1) != len(files):
+            return "files incomplete"
+    elif len(files) >= 100:
+        return "files incomplete"
     for f in files:
-        path = str((f.get("path") if isinstance(f, dict) else f) or "")
-        if path.replace("\\", "/").split("/")[-1].lower() == "soul.md":
+        if isinstance(f, dict):
+            paths = [f.get("path"), f.get("filename"), f.get("previous_filename"), f.get("previousPath")]
+        elif isinstance(f, str):
+            paths = [f]
+        else:
+            return "bad files data"
+        paths = [p for p in paths if isinstance(p, str) and p.strip()]
+        if not paths:
+            return "bad files data"
+        if any(p.replace("\\", "/").split("/")[-1].lower() == "soul.md" for p in paths):
             return "protected file"
     if rec.get("status") == "merged" and rec.get("sha") and rec.get("sha") == pr.get("headRefOid"):
         return "already merged"
@@ -344,8 +359,11 @@ def relaunch_blocked(plans, st, launch, get_plan, now=None):
 
 def run_tick(prs, plans, sigs, st, ops, checks_for=None, now=None, report=None):
     """Run one workflow automation tick: review, then safe merge, then relaunch. Never raises."""
-    done_cb = getattr(ops, "review_done", None)
-    active_cb = getattr(ops, "review_active", None)
+    try:
+        done_cb = getattr(ops, "review_done", None)
+        active_cb = getattr(ops, "review_active", None)
+    except Exception:
+        done_cb = active_cb = None
 
     def _done(number, sha):
         # A PASS signature for this head, a finished job, or a done record all count as reviewed.

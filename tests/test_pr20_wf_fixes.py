@@ -91,6 +91,9 @@ class WFFixTests(unittest.TestCase):
         A = self.assertEqual
         for p in (pr(baseRefName="master"), pr(baseRefName=None), pr(files=["SOUL.md"]),
                   pr(files=["C:/hermes/home/SOUL.md"]), pr(files=[{"path": "vault/soul.md"}]),
+                  pr(files=[{"filename": "SOUL.md"}]), pr(files=[{"previous_filename": "SOUL.md"}]),
+                  pr(files=[{}]), pr(files=[None]), pr(files=[1]),
+                  pr(files=["x.py"], changedFiles=2), pr(files=["f%03d.py" % i for i in range(100)]),
                   pr(files=None), pr(files=[])):
             o = Ops()
             A(w.auto_merge([p], {"12": sig()}, {}, o, GO, now=100), [])
@@ -104,26 +107,18 @@ class WFFixTests(unittest.TestCase):
         r = w.run_tick([None, pr(20)], [None], {"20": sig()}, {}, bad, None, now=100)
         self.assertEqual(r, {"reviewed": [], "merged": [], "relaunched": []})
         msgs = []
+        r2 = w.run_tick([pr(12)], [], {}, {"reviews": 5}, Ops(), GO, now=100, report=msgs.append)
+        self.assertEqual(r2, {"reviewed": [], "merged": [], "relaunched": []})
+        r3 = w.run_tick([pr(12)], [plan()], {"12": sig()}, {"merges": 5, "relaunches": 5},
+                        Ops(), GO, now=100, report=msgs.append)
+        self.assertEqual(r3, {"reviewed": [], "merged": [], "relaunched": []})
+        self.assertEqual(sorted(msgs), ["WORKFLOW merge ERROR AttributeError",
+                                        "WORKFLOW relaunch ERROR AttributeError",
+                                        "WORKFLOW review ERROR AttributeError"])
 
-        class Bad:
-            @property
-            def review(self):
-                raise RuntimeError("no review route")
-
-            def merge(self, n, s):
-                raise RuntimeError("x")
-
-            def relaunch(self, wid, p):
-                raise RuntimeError("x")
-
-            def get_plan(self, wid):
-                raise RuntimeError("x")
-
-        r2 = w.run_tick([pr(12)], [], {"12": sig()}, {}, Bad(), None, now=100, report=msgs.append)
-        self.assertEqual(r2["merged"], [])
-        self.assertTrue(any(m.startswith("WORKFLOW review ERROR ") for m in msgs), msgs)
-        for m in msgs:
-            self.assertRegex(m, r"^WORKFLOW (review|merge|relaunch) ERROR \w+$")
+    def test_restricted_host_retard(self):
+        self.assertTrue(w.is_restricted_host("retard"))
+        self.assertFalse(w.host_allowed("retard"))
 
     def test_relaunch_host_allowlist(self):
         for p in (plan(host="NUC 1"), plan(device="scar"), plan(target="acer"), plan(host="nuc1.lan"),

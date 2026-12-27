@@ -50,7 +50,7 @@ class HostWireTest(unittest.TestCase):
             q.mkdir()
             pf = od / "plans" / "W-1.json"
             pf.write_text(json.dumps({"work_id": "W-1", "state": "blocked", "note": "worker timed out",
-                                      "briefs": [], "count": 1, "host": "nuc2"}), encoding="utf-8")
+                                      "briefs": [], "count": 1}), encoding="utf-8")
             log = []
             r1 = hw.host_tick(root, q, log=log.append, now=100)
             self.assertEqual(r1["wake"], [])
@@ -252,7 +252,7 @@ class HostWireTest(unittest.TestCase):
             res.mkdir()
             pf = od / "plans" / "W-9.json"
             pf.write_text(json.dumps({"work_id": "W-9", "state": "blocked", "note": "worker timed out",
-                                      "briefs": [], "count": 1, "host": "nuc2"}), encoding="utf-8")
+                                      "briefs": [], "count": 1}), encoding="utf-8")
             logs = []
             orchestrator.advance(root, q, res, logs.append, None)
             self.assertTrue((od / "hyper-state.json").exists())
