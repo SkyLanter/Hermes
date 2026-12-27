@@ -276,6 +276,17 @@ class BothPassMerge(unittest.TestCase):
         self.assertIn("checks not green", res.report_line)
         self.assertEqual(h.report_lines, [])
 
+    def test_report_write_failure_still_returns_merged(self):
+        h = Harness({SHA1: {DEEPSEEK: PASS, OPUS: PASS}}, merge_result=SHA_MERGED)
+
+        def boom(line):
+            raise OSError("disk full")
+
+        h.write_report = boom
+        res = h.loop(pr=23).run()
+        self.assertEqual(res.status, "merged")
+        self.assertEqual(res.sha, SHA_MERGED)
+
 
 class CapsAndErrors(unittest.TestCase):
     def test_max_fix_rounds_exhausted_never_merges(self):
@@ -676,6 +687,83 @@ class LiveAdapterTests(unittest.TestCase):
             self.assertEqual(slug.strip(), "SkyLanter/Hermes")
             self.assertEqual(argv[:4], ["gh", "repo", "view", "SkyLanter/Hermes"])
             self.assertNotIn("--repo", argv)
+
+    def test_run_reviewer_early_error_unlinks_prompt_file(self):
+        adapters = review_loop.LiveAdapters(".")
+        adapters.resolve_head = lambda pr: SHA1
+        created = {}
+        real_write = adapters._write_prompt
+
+        def spy_write(text):
+            path = real_write(text)
+            created["path"] = path
+            return path
+
+        adapters._write_prompt = spy_write
+
+        def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            if argv[:2] == ["git", "rev-parse"]:
+                return SimpleNamespace(returncode=0, stdout=SHA2 + "\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
+            with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
+        self.assertIn("not the reviewed SHA", str(ctx.exception))
+        self.assertIn("path", created)
+        self.assertFalse(Path(created["path"]).exists())
+
+    def test_custom_merge_cmd_with_gh_repo_appends_repo_flag(self):
+        adapters = review_loop.LiveAdapters(
+            ".", gh_repo="SkyLanter/Hermes", boss_ok_sha=SHA1,
+            merge_cmd="gh pr merge {pr} --squash --match-head-commit {sha}")
+        adapters.resolve_head = lambda pr: SHA1
+        captured = {}
+
+        def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            captured["argv"] = argv
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        payload = json.dumps({"state": "MERGED", "mergedAt": "2026-12-26T10:00:00Z",
+                              "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA1})
+
+        def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            if "state" in args:
+                return "OPEN\n"
+            return "main\n" if "baseRefName" in args else payload
+
+        with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                out = adapters.merge(12, SHA1)
+        self.assertTrue(out.merged)
+        argv = captured["argv"]
+        self.assertIn("--repo", argv)
+        self.assertEqual(argv[argv.index("--repo") + 1], "SkyLanter/Hermes")
+
+    def test_wrapper_merge_cmd_with_sha_placeholder_is_accepted(self):
+        adapters = review_loop.LiveAdapters(
+            ".", boss_ok_sha=SHA1, merge_cmd="my_merge_tool {pr} {sha}")
+        adapters.resolve_head = lambda pr: SHA1
+        captured = {}
+
+        def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            captured["argv"] = argv
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        payload = json.dumps({"state": "MERGED", "mergedAt": "2026-12-26T10:00:00Z",
+                              "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA1})
+
+        def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            if "state" in args:
+                return "OPEN\n"
+            return "main\n" if "baseRefName" in args else payload
+
+        with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                out = adapters.merge(12, SHA1)
+        self.assertTrue(out.merged)
+        self.assertEqual(captured["argv"], ["my_merge_tool", "12", SHA1])
 
     def test_preexisting_ignored_env_is_not_flagged_or_deleted(self):
         with tempfile.TemporaryDirectory() as tmp:

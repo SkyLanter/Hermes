@@ -306,7 +306,10 @@ class ReviewLoop:
                         self.pr, rounds, fixes, merged.sha)
                     history.append(line)
                     if self.write_report:
-                        self.write_report(line)
+                        try:
+                            self.write_report(line)
+                        except Exception:
+                            pass
                     return LoopResult(self.pr, "merged", merged.sha, rounds, fixes, line, history)
                 index += 1
                 continue
@@ -490,15 +493,15 @@ class LiveAdapters:
                             % (pr, sha[:12], (live or "unknown")[:12], reviewer))
         prompt = self._prompt(pr, sha, PROMPT_HEAD)
         prompt_file = self._write_prompt(prompt)
-        before_head, before_status = self._git_state()
-        if before_head != sha:
-            raise LoopError("checkout HEAD %s is not the reviewed SHA %s before review by %s"
-                            % ((before_head or "unknown")[:12], sha[:12], reviewer))
-        recheck = (self.resolve_head(pr) or "").strip()
-        if recheck != sha:
-            raise LoopError("PR #%d head moved from %s to %s while fetching the diff for %s"
-                            % (pr, sha[:12], (recheck or "unknown")[:12], reviewer))
         try:
+            before_head, before_status = self._git_state()
+            if before_head != sha:
+                raise LoopError("checkout HEAD %s is not the reviewed SHA %s before review by %s"
+                                % ((before_head or "unknown")[:12], sha[:12], reviewer))
+            recheck = (self.resolve_head(pr) or "").strip()
+            if recheck != sha:
+                raise LoopError("PR #%d head moved from %s to %s while fetching the diff for %s"
+                                % (pr, sha[:12], (recheck or "unknown")[:12], reviewer))
             argv = _fill(template, {"pr": pr, "sha": sha, "reviewer": reviewer,
                                     "round": round_no, "prompt_file": prompt_file})
             stdin_text = None if "{prompt_file}" in template else prompt
@@ -710,12 +713,10 @@ class LiveAdapters:
                                     "reviewed SHA %s" % (pins[0], sha[:12]))
             if not pins:
                 argv += ["--match-head-commit", sha]
-        elif "--match-head-commit {sha}" not in template and "--match-head-commit={sha}" not in template:
-            return MergeOutcome(False, None,
-                                "merge blocked: merge command must pin the reviewed SHA "
-                                "with --match-head-commit {sha}")
-        if self.gh_repo and self.merge_cmd == DEFAULT_MERGE_CMD:
-            argv += ["--repo", self.gh_repo]
+        if self.gh_repo and is_gh_merge:
+            has_repo = any(tok == "--repo" or tok.startswith("--repo=") for tok in argv)
+            if not has_repo:
+                argv += ["--repo", self.gh_repo]
         proc = _run(argv, self.repo_dir, timeout=300)
         if proc.returncode != 0:
             return MergeOutcome(False, None, "merge command exited %d: %s"
