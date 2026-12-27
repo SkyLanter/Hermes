@@ -81,6 +81,7 @@ jobs:
           python-version: "3.12"
       - name: Run dispatcher never-idle test
         run: python -m unittest tests/test_dispatcher_never_idle.py -v
+      # Job working directory is the repo root (no working-directory set), same as tests/test_dispatcher_never_idle.py above.
       - name: Run same-pass parallel launch proof test
         run: python device-router/tests/test_same_pass_parallel_launch.py -v
 
