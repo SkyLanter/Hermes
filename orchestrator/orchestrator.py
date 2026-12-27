@@ -622,7 +622,8 @@ def validate(plan):
             if not _owns_path(raw):
                 raise ValueError(f"owns entry must name a file or folder inside the job folder: {o!r}")
             owns.append(raw)
-        is_check = s.get("check") is True or str(s.get("kind") or "").lower() == "review"
+        is_check = s.get("check") is True or (s.get("check") is not False
+                                               and str(s.get("kind") or "").lower() == "review")
         out.append({"piece": piece, "done_means": done_means, "kind": kind, "phase": phase,
                     "needs": needs, "owns": owns, "check": is_check})
     if min(s["phase"] for s in out) != 1:
@@ -650,16 +651,49 @@ def _owns_path(p: str) -> str:
     return "/".join(x for x in s.split("/") if x not in ("", "."))
 
 
+def _owns_prefix(p: str) -> str:
+    """Folder prefix before the first wildcard segment of a canonical owned pattern."""
+    keep = []
+    for seg in p.split("/"):
+        if any(ch in seg for ch in "*?["):
+            break
+        keep.append(seg)
+    return "/".join(keep)
+
+
+def _is_glob(p: str) -> bool:
+    return any(ch in p for ch in "*?[")
+
+
 def owns_overlap(a: str, b: str) -> bool:
-    """True when two owned paths cannot belong to different pieces (same file or folder, parent/child, or glob)."""
+    """True when two owned paths cannot belong to different pieces (same file or folder, parent/child, or glob).
+
+    Glob patterns are compared conservatively: a pattern overlaps a concrete path it matches or whose folder
+    prefix is inside the pattern's static prefix (or contains it), and two patterns overlap when their static
+    prefixes meet or either has no static prefix (root-level glob). This can over-report, never under-report.
+    """
     a, b = _owns_path(a), _owns_path(b)
     if not a or not b:
         return True  # the job root overlaps every path
     if a == b or a.startswith(b + "/") or b.startswith(a + "/"):
         return True
-    if any(ch in a + b for ch in "*?["):
-        return fnmatch.fnmatch(a, b) or fnmatch.fnmatch(b, a)
-    return False
+    ga, gb = _is_glob(a), _is_glob(b)
+    if not ga and not gb:
+        return False
+    if ga and gb:
+        if fnmatch.fnmatch(a, b) or fnmatch.fnmatch(b, a):
+            return True
+        pa, pb = _owns_prefix(a), _owns_prefix(b)
+        if not pa or not pb:
+            return True
+        return pa == pb or pa.startswith(pb + "/") or pb.startswith(pa + "/")
+    pat, concrete = (a, b) if ga else (b, a)
+    if fnmatch.fnmatch(concrete, pat):
+        return True
+    pref = _owns_prefix(pat)
+    if not pref:
+        return True
+    return concrete == pref or concrete.startswith(pref + "/") or pref.startswith(concrete + "/")
 
 
 def split_check(plan: dict) -> dict:
@@ -879,7 +913,7 @@ GOAL (overall): {one(plan['goal'])}
 
 YOUR PIECE: {b['piece']}
 
-FILES YOU OWN: {', '.join(b.get('owns') or []) or '(no work files; write only your own result.md, progress.md and done.json)'}
+FILES YOU OWN: {', '.join(b.get('owns') or []) or 'not recorded; write only the files your piece requires'}
 
 CONTEXT: {one(plan.get('context')) or '(none given)'}
 Boss's words: {one(plan.get('boss_words')) or '(not recorded)'}

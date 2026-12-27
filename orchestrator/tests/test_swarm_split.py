@@ -124,6 +124,43 @@ class SplitGateTests(unittest.TestCase):
             self.run_ok(plan([work("a", ["src/[ab].py"]), work("b", ["src/a.py"]), check()]))
         self.assertIn("ownership overlap", str(cm.exception))
 
+    def test_glob_overlap_with_folder_or_other_glob_rejected(self):
+        for pa, pb in (("src/**/*.py", "src/parser/"),
+                       ("src/*/a.py", "src/parser/"),
+                       ("src/a*.py", "src/*b.py")):
+            with self.subTest(pa=pa, pb=pb):
+                with self.assertRaises(ValueError) as cm:
+                    self.run_ok(plan([work("a", [pa]), work("b", [pb]), check()]))
+                self.assertIn("ownership overlap", str(cm.exception))
+
+    def test_unrelated_glob_and_sibling_folders_do_not_overlap(self):
+        out = self.run_ok(plan([
+            work("a", ["src/parser/*.py"]),
+            work("b", ["tests/test_*.py"]),
+            check(owns=("qa/check/",)),
+        ]))
+        self.assertEqual(len(out["subagents"]), 3)
+        self.assertFalse(orch.owns_overlap("src/a*.py", "tests/README.md"))
+
+    def test_review_kind_with_explicit_check_false_is_a_work_piece(self):
+        p = plan([
+            {"piece": "peer review the notes file", "done_means": "notes", "kind": "review",
+             "phase": 1, "owns": ["docs/review.md"], "check": False},
+            work("write the notes file", ["docs/notes.md"]),
+            check(),
+        ])
+        out = self.run_ok(p)
+        self.assertFalse(out["subagents"][0]["check"])
+        self.assertTrue(out["subagents"][2]["check"])
+
+    def test_brief_text_without_owns_is_neutral(self):
+        p = {"work_id": "W-2", "goal": "g", "briefs": []}
+        b = {"stem": "s2", "kind": "coding", "piece": "old saved plan", "done_means": "d",
+             "phase": 1, "check": False}
+        txt = orch.brief_text(p, b, [])
+        self.assertIn("FILES YOU OWN: not recorded; write only the files your piece requires", txt)
+        self.assertNotIn("no work files", txt)
+
     def test_owns_overlap_treats_dot_as_job_root(self):
         self.assertTrue(orch.owns_overlap(".", "src/a.py"))
         self.assertTrue(orch.owns_overlap("src/a.py", "./"))
@@ -215,7 +252,7 @@ class SplitGateTests(unittest.TestCase):
         txt = orch.brief_text(p, b, [])
         self.assertIn("FILES YOU OWN: src/parser/, qa/check/", txt)
         b2 = {**b, "owns": []}
-        self.assertIn("FILES YOU OWN: (no work files", orch.brief_text(p, b2, []))
+        self.assertIn("FILES YOU OWN: not recorded; write only the files your piece requires", orch.brief_text(p, b2, []))
 
 
 class ManagerRetryTests(unittest.TestCase):

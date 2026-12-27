@@ -321,7 +321,9 @@ class EndToEndTests(LoopCase):
         plan = json.loads(plan_file.read_text(encoding="utf-8"))
         self.assertEqual(plan["count"], 2)
         stem = plan["briefs"][0]["stem"]
-        self.assertTrue((self.root / "test-queue" / (stem + ".md")).exists())
+        brief = self.root / "test-queue" / (stem + ".md")
+        self.assertTrue(brief.exists())
+        self.assertIn("FILES YOU OWN: thing.txt", brief.read_text(encoding="utf-8"))
         self.assertTrue(self.wait_for(lambda: "LOOP wake tick" in self.log_text(), 3.0), self.log_text())
         hb2 = orch_loop.read_json(self.od / "orch-loop-heartbeat.json")
         self.assertGreaterEqual(hb2["ticks"], 1)
