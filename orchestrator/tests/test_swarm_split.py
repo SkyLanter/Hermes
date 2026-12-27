@@ -101,6 +101,34 @@ class SplitGateTests(unittest.TestCase):
         out = self.run_ok(plan([work("a", ["src/parser/"]), work("b", ["src/router/"]), check()]))
         self.assertEqual(len(out["subagents"]), 3)
 
+    def test_owns_path_variants_normalize_to_same_file(self):
+        for v in ("./src/a.py", "src/./a.py", "src//a.py", "SRC\\a.py"):
+            with self.subTest(v=v):
+                with self.assertRaises(ValueError) as cm:
+                    self.run_ok(plan([work("a", ["src/a.py"]), work("b", [v]), check()]))
+                self.assertIn("ownership overlap", str(cm.exception))
+
+    def test_owns_root_absolute_and_parent_paths_rejected(self):
+        for bad in (".", "./", "/src/a.py", "C:/src/a.py", "src/../a.py", ".."):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    self.run_ok(plan([work("a", [bad]), work("b", ["src/b.py"]), check()]))
+
+    def test_empty_owns_on_a_piece_rejected(self):
+        with self.assertRaises(ValueError) as cm:
+            self.run_ok(plan([work("a", []), work("b", ["src/b.py"]), check()]))
+        self.assertIn("owns", str(cm.exception))
+
+    def test_bracket_glob_overlap_rejected(self):
+        with self.assertRaises(ValueError) as cm:
+            self.run_ok(plan([work("a", ["src/[ab].py"]), work("b", ["src/a.py"]), check()]))
+        self.assertIn("ownership overlap", str(cm.exception))
+
+    def test_owns_overlap_treats_dot_as_job_root(self):
+        self.assertTrue(orch.owns_overlap(".", "src/a.py"))
+        self.assertTrue(orch.owns_overlap("src/a.py", "./"))
+        self.assertFalse(orch.owns_overlap("src/a.py", "src/b.py"))
+
     def test_missing_check_piece_rejected(self):
         with self.assertRaises(ValueError) as cm:
             self.run_ok(plan([work("a", ["src/a.py"]), work("b", ["src/b.py"])]))

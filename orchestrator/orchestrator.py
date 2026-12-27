@@ -616,7 +616,12 @@ def validate(plan):
         for o in raw_owns:
             if not isinstance(o, str) or not o.strip():
                 raise ValueError("every entry in owns must be a non-empty path string")
-            owns.append(o.strip().replace("\\", "/"))
+            raw = o.strip().replace("\\", "/")
+            if raw.startswith("/") or re.match(r"^[a-z]:", raw.lower()) or ".." in raw.split("/"):
+                raise ValueError(f"owns entry must be a relative path inside the job folder: {o!r}")
+            if not _owns_path(raw):
+                raise ValueError(f"owns entry must name a file or folder inside the job folder: {o!r}")
+            owns.append(raw)
         is_check = s.get("check") is True or str(s.get("kind") or "").lower() == "review"
         out.append({"piece": piece, "done_means": done_means, "kind": kind, "phase": phase,
                     "needs": needs, "owns": owns, "check": is_check})
@@ -636,22 +641,23 @@ def validate(plan):
 
 
 def _owns_path(p: str) -> str:
-    s = str(p).strip().replace("\\", "/").lower()
-    s = re.sub(r"^(?:\./)+", "", s).rstrip("/")
+    """Canonical owned path: forward slashes, lowercase, no empty or '.' segments; '' means the job root."""
+    s = str(p).strip().replace("\\", "/").lower().rstrip("/")
     for suf in ("/**", "/*"):
         if s.endswith(suf):
             s = s[:-len(suf)]
-    return s
+            break
+    return "/".join(x for x in s.split("/") if x not in ("", "."))
 
 
 def owns_overlap(a: str, b: str) -> bool:
     """True when two owned paths cannot belong to different pieces (same file or folder, parent/child, or glob)."""
     a, b = _owns_path(a), _owns_path(b)
     if not a or not b:
-        return False
+        return True  # the job root overlaps every path
     if a == b or a.startswith(b + "/") or b.startswith(a + "/"):
         return True
-    if any(ch in a + b for ch in "*?"):
+    if any(ch in a + b for ch in "*?["):
         return fnmatch.fnmatch(a, b) or fnmatch.fnmatch(b, a)
     return False
 
@@ -661,6 +667,11 @@ def split_check(plan: dict) -> dict:
     if plan.get("already_done"):
         return plan
     out = plan["subagents"]
+    for p in out:
+        if not p.get("owns"):
+            raise ValueError(
+                "every piece must list the files or folders it writes in owns (the independent check piece "
+                "lists its own report folder, such as qa/check/)")
     work = [p for p in out if not p.get("check")]
     checks = [p for p in out if p.get("check")]
     if not work:
