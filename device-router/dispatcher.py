@@ -12,12 +12,16 @@ Routing (config.json, all values editable live):
     reading is under the single 92% gate and which has fewer than max_jobs running (hard cap 14). There is no
     RAM reserve, no pre-estimate, no projected/pending RAM and no avoid lock: room is judged on the real live
     reading only, and the 92% RAM gate (RAM_GATE_MAX) is the only RAM threshold.
-  * Default dispatch is one piece at a time (config batch_launch false or absent, matching the real_ram_only
-    rule dispatch_one_at_a_time = true): after each launch that device's RAM is read again before the next
-    launch decision. With config "batch_launch": true each pass batches every eligible queued piece per
-    worker into ONE concurrent launch pass (all SSH pushes run in parallel, one RAM reading per worker after
-    the batch; a real reading still under 92% lets the next batch launch at once). When no device has room, a
-    short bounded wait loop re-reads memory so the next piece leaves the moment room opens.
+  * Every fitting queued piece launches in ONE dispatcher pass across both eligible workers. Default
+    dispatch (config batch_launch false or absent) launches piece after piece in the same tick, reading
+    that device's live RAM again after each launch before the next launch decision. With config
+    "batch_launch": true each pass batches every eligible queued piece per worker into ONE concurrent
+    launch pass (all SSH pushes run in parallel, one RAM reading per worker after the batch; a real
+    reading still under 92% lets the next batch launch at once). When no device has room, a short bounded
+    wait loop re-reads memory so the next piece leaves the moment room opens.
+  * Failed brief pushes retry automatically (launch_retries, default 2 extra tries, short
+    launch_retry_delay_s pause). A piece whose push still fails after all retries stays queued (no
+    attempt counted, no tight loop in the same tick) and is retried on the next tick.
   * The main loop never sits idle while queued work exists: with queued pieces it yields only poll_queued_s
     (default 0.05 s) between ticks, so the next piece launches the moment capacity frees. With running work
     only it polls at poll_busy_s. Only a truly empty queue backs off, from poll_idle_min_s up to poll_s.
@@ -56,6 +60,8 @@ MAX_JOBS_PER_DEVICE = 14   # hard cap of concurrent jobs on one worker
 DISPATCH_WAIT_S = 0.25     # short wait between live RAM re-checks when all workers are full
 MAX_PUSH_PER_DEVICE = 6    # concurrent brief pushes per worker: below OpenSSH MaxStartups default 10
 DISPATCH_WAIT_MAX_S = 5.0  # cap on the wait loop per tick
+LAUNCH_RETRIES = 2         # extra automatic tries for a failed brief push (1 + 2 = 3 total tries)
+LAUNCH_RETRY_DELAY_S = 0.15  # short pause between push retries
 POLL_QUEUED_S = 0.05       # tiny yield between ticks while queued work exists (never a poll sleep)
 POLL_IDLE_MIN_S = 0.25     # first backoff step when the queue is truly empty (ramps up to poll_s)
 FORBIDDEN_DEVICES = {"scar", "acer"}  # never selected, even if a config enables them
@@ -69,6 +75,7 @@ DEFAULT_CFG = {
     "dispatch_wait_s": DISPATCH_WAIT_S, "dispatch_wait_max_s": DISPATCH_WAIT_MAX_S,
     "poll_queued_s": POLL_QUEUED_S, "poll_idle_min_s": POLL_IDLE_MIN_S,
     "batch_launch": False,  # default off: the real_ram_only rule (dispatch_one_at_a_time) is the default
+    "launch_retries": LAUNCH_RETRIES, "launch_retry_delay_s": LAUNCH_RETRY_DELAY_S,
     "devices": {
         "nuc": {"local": True, "ram_gate_pct": 92, "max_jobs": None, "head": True},
         "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None},
@@ -1020,12 +1027,44 @@ class D:
         if notify:
             slack(c, f"[device-router] START {j['title']} on {name.upper()} ({j['difficulty']}, attempt {j.get('counted_attempts')})", j)
 
+    def _push_with_retry(self, c, j, name, dev, key):
+        """Push one brief to a worker, retrying a failed push automatically (bounded, never tight).
+
+        Total tries = 1 + config launch_retries (default 2 -> 3 tries), with launch_retry_delay_s
+        between tries. A failed push never counts as an attempt (the piece never started); the job
+        stays queued and is retried again on the next tick if all tries fail.
+        """
+        tries = 1 + max(0, int(c.get("launch_retries", LAUNCH_RETRIES)))
+        delay = max(0.0, float(c.get("launch_retry_delay_s", LAUNCH_RETRY_DELAY_S)))
+        src = SHARED / j["id"] / "brief.md"
+        for n in range(1, tries + 1):
+            try:
+                ok = bool(push_brief(name, dev, key, src))
+            except Exception as e:
+                log(f"PUSH-ERR {j.get('id')} -> {name}: {e!r}")
+                ok = False
+            if ok:
+                if n > 1:
+                    j.setdefault("history", []).append({"t": time.time(), "event": "launch-retry-ok",
+                                                        "device": name, "try": n})
+                    log(f"LAUNCH-RETRY-OK {j['id']} -> {name} try {n}/{tries}")
+                return True
+            j["launch_tries"] = int(j.get("launch_tries", 0)) + 1
+            if n < tries:
+                log(f"LAUNCH-RETRY {j['id']} -> {name} try {n}/{tries} failed; retrying")
+                if delay:
+                    time.sleep(delay)
+        j.setdefault("history", []).append({"t": time.time(), "event": "launch-failed",
+                                            "device": name, "tries": tries})
+        log(f"LAUNCH-FAILED {j['id']} -> {name} after {tries} tries; job stays queued for next tick")
+        return False
+
     def launch(self, c, j, name):
         dev = c["devices"].get(name) or {}
         prep = self._prepare_launch(c, j, name)
         if not prep:
             return False
-        if not push_brief(name, dev, prep["key"], SHARED / j["id"] / "brief.md"):
+        if not self._push_with_retry(c, j, name, dev, prep["key"]):
             self.reports.pop(name, None)
             return False
         self._commit_launch(c, j, name, prep)
@@ -1056,7 +1095,7 @@ class D:
         def _push(it):
             j, name, dev, prep = it
             try:
-                return bool(push_brief(name, dev, prep["key"], SHARED / j["id"] / "brief.md"))
+                return self._push_with_retry(c, j, name, dev, prep["key"])
             except Exception as e:
                 log(f"PUSH-ERR {j.get('id')} -> {name}: {e!r}")
                 return False

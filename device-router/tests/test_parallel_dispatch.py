@@ -637,7 +637,8 @@ class TestDispatcherParallel(unittest.TestCase):
         self.assertEqual(len(env.running("nuc2")), 4, "the other four pieces in the batch still launch")
         self.assertEqual(d.jobs["j0"]["state"], "queued", "the piece whose push failed stays queued")
         self.assertEqual(d.jobs["j0"]["attempt"], 0, "a failed push never counts as an attempt")
-        self.assertEqual(tries["j0"], 1, "a failed push is not retried in a tight loop inside the same tick")
+        self.assertEqual(tries["j0"], 1 + disp.LAUNCH_RETRIES,
+                         "a failed push retries automatically up to the bounded launch_retries, then stops for this tick")
         self.assertNotIn("nuc2", d.reports,
                          "the failed worker's reading is dropped and not re-read inside this same pass")
 
