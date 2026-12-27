@@ -1,0 +1,200 @@
+# PR review loop engine (automatic review, fix, re-review, merge)
+
+`orchestrator/pr_review_loop.py` is a durable per-PR state machine and
+`orchestrator/pr_review_loop_cli.py` is the CLI plus the live adapters (gh, the
+existing reviewer CLIs via `review_runner.py`, a configurable fixer command, merge).
+The engine makes the loop below run without anyone asking:
+
+```
+open PR
+  |
+  v
+deepseek_review (DeepSeek 1214 on head SHA)
+  |  FAIL -> deepseek_fix (apply fixes, commit, push) -> deepseek_review on the NEW head SHA
+  |  PASS (same SHA)
+  v
+opus_review (Opus 5.6 through the Claude Code CLI on the SAME head SHA)
+  |  FAIL -> opus_fix (apply fixes, commit, push) -> deepseek_review on the NEW head SHA
+  |  PASS (same SHA as DeepSeek)
+  v
+merge (gated) -> done -> report
+```
+
+## Same-SHA rule
+
+A PASS only counts for the exact commit SHA that was reviewed. Every review result
+must name the SHA it was asked to review; a verdict naming any other SHA (or no SHA)
+is a stale review and is discarded (it counts toward `max_review_attempts`). Any push
+(by the fixer or by a person) moves the head SHA and invalidates both reviewers, so
+the loop restarts at `deepseek_review`. Opus only starts when DeepSeek has PASSed the
+current head SHA.
+
+## Stage and status
+
+Stages: `deepseek_review`, `deepseek_fix`, `opus_review`, `opus_fix`, `merge`, `done`,
+`blocked`.
+
+Status: `pending` (ready for the next step), `running` (an action is in flight, the
+lease is recorded), `waiting` (merge gate is waiting for draft off, checks green or
+Boss OK naming the head SHA), `done` (`merged` or `closed`), `blocked` (needs a human
+fix or `reset`).
+
+## Retry limits and merge gating
+
+| Knob | Default | Meaning |
+| --- | --- | --- |
+| `max_fix_rounds` | 3 | Fix pushes requested per reviewer over the PR's life. When reached, the next FAIL blocks the PR. |
+| `max_review_attempts` | 3 | Review calls per reviewer per SHA (errors, timeouts, stale verdicts). |
+| `max_fix_attempts` | 2 | Tries for the fixer to push a new commit for one FAIL verdict. |
+| `max_merge_attempts` | 3 | Merge calls that failed or were not confirmed. |
+| `stale_lease_s` | 1800 | A `running` lease older than this is treated as a crashed step and counts as one attempt. Fresh leases are skipped (`busy`). |
+| `merge_policy` | `boss_ok` | `boss_ok`: merge only when the PR body or a comment has a line `Boss OK: <sha>` naming the exact head SHA. `auto`: no Boss OK line needed (explicitly opt in for the priority PRs). |
+| `require_checks` | true | All status checks must be SUCCESS, SKIPPED or NEUTRAL and at least one check must exist. |
+| `priority_prs` | 12,13,15,20,24,25,26,27,28 | PR numbers the loop handles when `--prs` is not given. |
+| `repo` | `""` | `owner/name`, e.g. `SkyLanter/Hermes`. |
+| `reviewers` | from `orchestrator/reviewer.json` | deepseek and opus reviewer settings (provider, model, cli, ssh_host). |
+| `fix_commands` | `{}` | Per reviewer argv template for the fixer. Without one, a FAIL blocks with "fixer unavailable". |
+| `report_file` | `<state>.reports.jsonl` | Where `report` appends one JSON line per merged or blocked PR. |
+
+Merge is called only when all of these hold: PR open and not draft, DeepSeek PASS on
+the head SHA, Opus PASS on the same head SHA, DeepSeek SHA equals Opus SHA equals the
+current head SHA, checks green, Boss OK on that SHA (when policy is `boss_ok`), and
+merge attempts remain. A merge is confirmed by re-reading the PR; an unconfirmed merge
+counts as a failed attempt.
+
+## State file and resumability
+
+One JSON file, schema `hermes-pr-review-loop/1`:
+
+```json
+{
+  "schema": "hermes-pr-review-loop/1",
+  "version": 1,
+  "updated_at": "2026-12-26T00:00:00Z",
+  "prs": {
+    "12": {
+      "repo": "SkyLanter/Hermes", "number": 12, "title": "...",
+      "head_sha": "<sha>", "stage": "opus_review", "status": "pending",
+      "blocked_reason": null,
+      "deepseek": {"sha": "<sha>", "verdict": "pass", "attempts": 1, "fix_rounds": 0,
+                   "fix_attempts": 0, "notes": "", "last_error": null},
+      "opus": {"sha": null, "verdict": null, "attempts": 0, "fix_rounds": 0,
+               "fix_attempts": 0, "notes": "", "last_error": null},
+      "merge": {"attempts": 0, "last_error": null, "merged_sha": null},
+      "lease": null,
+      "reported": {"merged": false, "blocked": false},
+      "history": [{"at": "...", "stage": "...", "event": "...", "detail": "..."}],
+      "created_at": "...", "updated_at": "..."
+    }
+  }
+}
+```
+
+- The file is written atomically (tmp file, then replace) after every PR step and
+  before/after every adapter call (`lease`), so a crash or restart resumes at the
+  saved stage without repeating a finished review or fix.
+- A corrupt or wrong-schema state file raises `StateError` and is never overwritten.
+- A `running` lease still fresh makes the tick return `busy` for that PR (one worker
+  owns it); a lease older than `stale_lease_s` is cleared and counts as one attempt.
+- `history` is capped at the newest 200 entries per PR.
+- Merged or blocked PRs are reported once (`reported` flags); later ticks are no-ops.
+
+## Invocation contract
+
+Run from the repo root (Python 3.10+, `gh` authenticated on the orchestrator host):
+
+```
+python orchestrator/pr_review_loop_cli.py tick \
+    --repo SkyLanter/Hermes \
+    --state C:/AI/orchestrator/state/pr-review-loop.json \
+    [--config C:/AI/orchestrator/pr-review-loop.json] \
+    [--prs 12,13,15,20,24,25,26,27,28]
+
+python orchestrator/pr_review_loop_cli.py plan   --repo SkyLanter/Hermes [--prs ...]
+python orchestrator/pr_review_loop_cli.py status --state <state.json>
+python orchestrator/pr_review_loop_cli.py reset  --state <state.json> --pr 12
+```
+
+- `tick`: one step per listed PR. Run it on a loop (cron or orchestrator tick, every
+  1 to 5 minutes) until every PR is `done` or `blocked`. stdout is one JSON object
+  with `prs: [{number, stage, status, head_sha, blocked_reason, deepseek, opus, merge, step}]`
+  and `blocked: [numbers]`. Exit code 0 = no PR blocked, 2 = at least one PR blocked,
+  1 = usage, config, state or gh error (JSON `{"ok": false, "error": "..."}`).
+- `plan`: read-only. Lists which of the requested priority PRs are open and their
+  head SHAs; the repo workflow `.github/workflows/pr-review-loop.yml` calls this on
+  PR events and workflow_dispatch.
+- `status`: read-only view of the saved state.
+- `reset`: clears a blocked PR back to `deepseek_review` with fresh counters.
+
+The same loop is callable as a library (unit tests use this):
+
+```python
+from pr_review_loop import PrReviewLoop
+loop = PrReviewLoop(state_path, adapters, config, now=time.time)
+loop.tick([12, 13])          # returns {"ok": True, "prs": [...]}
+loop.status()                # read-only view
+loop.reset(12)               # manual unblock
+```
+
+Adapter object contract (methods the engine calls):
+
+| Method | Returns |
+| --- | --- |
+| `get_pr(number)` | `{number, title, state, isDraft, headRefOid, merged, checks: [{name, conclusion}], boss_ok, boss_ok_sha}` |
+| `review(reviewer, number, sha, pr)` | `{verdict: "pass"\|"fail"\|"error", sha: <reviewed sha>, detail, why}` |
+| `fix(reviewer, number, sha, notes, pr)` | `{pushed: bool, new_sha, error}` (raise `FixerUnavailable` if no fixer) |
+| `merge(number, sha, pr)` | `{merged: bool, merge_sha, error}` |
+| `report(payload)` | appended once per `merged` or `blocked` event |
+
+`LiveAdapters` in `pr_review_loop_cli.py` implements these with:
+
+- `gh pr view --json ... statusCheckRollup,body,comments`, where a line
+  `Boss OK: <sha>` (or `Boss approved: <sha>`) in the body or a comment is the OK.
+- `gh pr diff` plus `review_runner.command()` to run DeepSeek 1214 through
+  `hermes chat` and Opus 5.6 through the Claude Code CLI (`claude -p --model ...`),
+  prompt ending in `REVIEW: PASS` or `REVIEW: FIX`. The PR head is re-read after the
+  review; if it moved, the result is returned with the new SHA and discarded by the
+  same-SHA check.
+- A fixer argv template with `{repo}`, `{number}`, `{sha}`, `{reviewer}`,
+  `{notes_file}` placeholders, then reads the new head SHA to confirm a push.
+- `gh pr merge --squash --match-head-commit <sha>` followed by a PR read to confirm
+  `merged`.
+
+Example config (`C:/AI/orchestrator/pr-review-loop.json`):
+
+```json
+{
+  "repo": "SkyLanter/Hermes",
+  "merge_policy": "boss_ok",
+  "priority_prs": [12, 13, 15, 20, 24, 25, 26, 27, 28],
+  "fix_commands": {
+    "deepseek": ["python", "C:/AI/orchestrator/fix_pr.py", "--repo", "{repo}",
+                 "--pr", "{number}", "--sha", "{sha}", "--reviewer", "{reviewer}",
+                 "--notes-file", "{notes_file}"]
+  }
+}
+```
+
+## Wiring into the repo workflow
+
+`.github/workflows/pr-review-loop.yml` runs on PR open, synchronize, reopen and
+ready_for_review and on workflow_dispatch. It runs the engine unit tests and calls
+`pr_review_loop_cli.py plan` (read-only) so every new PR is seen by the loop. The
+live `tick` runs on the orchestrator host (it needs the local reviewer CLIs and a
+write `gh` token), from the orchestrator tick or a scheduled task, calling the same
+CLI.
+
+## Tests
+
+```
+python -m unittest discover -s orchestrator/tests -p "test_pr_review_loop.py" -v
+```
+
+42 tests cover: full PASS path on both reviewers and same SHA, DeepSeek FAIL then
+fix push then re-review, Opus FAIL then fix push returning to DeepSeek on the new
+SHA, stale/wrong-SHA verdict rejection, head change between reviews, every merge gate
+(draft, checks, Boss OK for the exact SHA, opus/deepseek SHA mismatch, auto policy),
+retry caps (fix rounds, fix attempts, review attempts, merge attempts), fixer
+unavailable, state persistence and resume, corrupt state, lease busy/expiry, closed
+and already-merged PRs, report-once, manual reset, multiple PRs, CLI
+contract helpers, and tick exit codes (0 progressing, 2 blocked, 1 usage error).

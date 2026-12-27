@@ -1,0 +1,719 @@
+"""Unit tests for the automatic PR review-fix loop engine (orchestrator/pr_review_loop.py).
+
+Run from the repo root:
+    python -m unittest discover -s orchestrator/tests -p "test_pr_review_loop.py" -v
+
+All reviewer, fixer, merge and PR data come from a scripted fake adapter, so the tests
+run offline on any host and exercise the real state machine and state persistence.
+"""
+import copy
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ORCH = HERE.parent
+if str(ORCH) not in sys.path:
+    sys.path.insert(0, str(ORCH))
+
+import pr_review_loop as eng  # noqa: E402
+
+SHA_A = "a" * 40
+SHA_B = "b" * 40
+SHA_C = "c" * 40
+SHA_D = "d" * 40
+
+
+def _pr(sha, number=12):
+    return {
+        "number": number, "title": "Test PR", "state": "OPEN", "isDraft": False,
+        "headRefOid": sha, "merged": False, "checks": [{"name": "ci", "conclusion": "SUCCESS"}],
+        "boss_ok": True, "boss_ok_sha": sha, "body": "",
+    }
+
+
+class FakeAdapters:
+    """Scripted adapters. Queue items are dicts, Exceptions (raised) or callables(fake, number, sha)."""
+
+    def __init__(self, sha=SHA_A, number=12):
+        self.prs = {number: _pr(sha, number)}
+        self.review_q = {"deepseek": [], "opus": []}
+        self.fix_q = {"deepseek": [], "opus": []}
+        self.merge_q = []
+        self.calls = []
+        self.report_calls = []
+
+    # script helpers
+    def pass_at(self, reviewer, sha=None):
+        item = {"verdict": "pass"}
+        if sha:
+            item["sha"] = sha
+        self.review_q[reviewer].append(item)
+
+    def fail_at(self, reviewer, sha=None, notes="fix these"):
+        item = {"verdict": "fail", "detail": notes}
+        if sha:
+            item["sha"] = sha
+        self.review_q[reviewer].append(item)
+
+    def push_to(self, new_sha, approve=True):
+        def _do(fake, number, sha):
+            fake.prs[number]["headRefOid"] = new_sha
+            if approve:
+                fake.prs[number]["boss_ok_sha"] = new_sha
+            return {"pushed": True, "new_sha": new_sha}
+        return _do
+
+    # adapter methods
+    def get_pr(self, number):
+        pr = self.prs.get(number)
+        return copy.deepcopy(pr) if pr else None
+
+    def review(self, reviewer, number, sha, pr):
+        self.calls.append(("review", reviewer, number, sha))
+        q = self.review_q[reviewer]
+        item = q.pop(0) if q else {"verdict": "error", "why": "no scripted review"}
+        if isinstance(item, Exception):
+            raise item
+        if callable(item):
+            item = item(self, number, sha)
+        out = dict(item)
+        out.setdefault("sha", sha)
+        return out
+
+    def fix(self, reviewer, number, sha, notes, pr):
+        self.calls.append(("fix", reviewer, number, sha, notes))
+        q = self.fix_q[reviewer]
+        item = q.pop(0) if q else {"pushed": False, "error": "no scripted fix"}
+        if isinstance(item, Exception):
+            raise item
+        if callable(item):
+            item = item(self, number, sha)
+        if isinstance(item, dict) and item.get("pushed") and item.get("new_sha"):
+            self.prs[number]["headRefOid"] = item["new_sha"]
+            if item.get("approve", True):
+                self.prs[number]["boss_ok_sha"] = item["new_sha"]
+        return dict(item)
+
+    def merge(self, number, sha, pr):
+        self.calls.append(("merge", number, sha))
+        item = self.merge_q.pop(0) if self.merge_q else {"merged": True, "merge_sha": sha}
+        if isinstance(item, Exception):
+            raise item
+        if item.get("merged"):
+            self.prs[number].update(state="MERGED", merged=True, mergedAt="2026-12-26T00:00:00Z",
+                                    headRefOid=item.get("merge_sha", sha))
+        return dict(item)
+
+    def report(self, payload):
+        self.report_calls.append(dict(payload))
+
+
+class LoopTestBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_path = Path(self.tmp.name) / "loop-state.json"
+        self.fake = FakeAdapters()
+        self.cfg = {"repo": "SkyLanter/Hermes", "priority_prs": [12]}
+        self.now = [1000.0]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def make_loop(self, **cfg_over):
+        cfg = dict(self.cfg)
+        cfg.update(cfg_over)
+        return eng.PrReviewLoop(self.state_path, self.fake, cfg, now=lambda: self.now[0])
+
+    def step(self, loop, number=12):
+        return loop.tick([number])["prs"][0]
+
+    def run_until(self, loop, number=12, max_ticks=12):
+        last = None
+        for _ in range(max_ticks):
+            last = self.step(loop, number)
+            if last["stage"] in ("done", "blocked"):
+                return last
+        self.fail(f"loop did not settle in {max_ticks} ticks: {last}")
+
+    def reviews(self, reviewer=None):
+        return [c for c in self.fake.calls if c[0] == "review" and (reviewer is None or c[1] == reviewer)]
+
+    def merges(self):
+        return [c for c in self.fake.calls if c[0] == "merge"]
+
+
+class HappyPathTests(LoopTestBase):
+    def test_pass_both_reviewers_same_sha_then_merge_and_report(self):
+        self.fake.pass_at("deepseek")
+        self.fake.pass_at("opus")
+        loop = self.make_loop()
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(res["status"], "done")
+        self.assertEqual(self.reviews("deepseek"), [("review", "deepseek", 12, SHA_A)])
+        self.assertEqual(self.reviews("opus"), [("review", "opus", 12, SHA_A)])
+        self.assertEqual(self.merges(), [("merge", 12, SHA_A)])
+        self.assertEqual(len(self.fake.report_calls), 1)
+        self.assertEqual(self.fake.report_calls[0]["event"], "merged")
+        self.assertEqual(self.fake.report_calls[0]["merged_sha"], SHA_A)
+
+    def test_deepseek_fail_fix_push_re_review_then_pass(self):
+        self.fake.fail_at("deepseek", notes="rename the helper")
+        self.fake.fix_q["deepseek"].append(self.fake.push_to(SHA_B))
+        self.fake.pass_at("deepseek")  # on SHA_B
+        self.fake.pass_at("opus")      # on SHA_B
+        loop = self.make_loop()
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(self.reviews("deepseek"), [
+            ("review", "deepseek", 12, SHA_A), ("review", "deepseek", 12, SHA_B)])
+        self.assertEqual(self.reviews("opus"), [("review", "opus", 12, SHA_B)])
+        fixes = [c for c in self.fake.calls if c[0] == "fix"]
+        self.assertEqual(len(fixes), 1)
+        self.assertEqual(fixes[0][1:4], ("deepseek", 12, SHA_A))
+        self.assertIn("rename the helper", fixes[0][4])
+        self.assertEqual(self.merges(), [("merge", 12, SHA_B)])
+        self.assertEqual(res["head_sha"], SHA_B)
+
+    def test_opus_fail_fix_pushes_new_sha_and_returns_to_deepseek(self):
+        self.fake.pass_at("deepseek")   # SHA_A
+        self.fake.fail_at("opus", notes="whoops")
+        self.fake.fix_q["opus"].append(self.fake.push_to(SHA_B))
+        self.fake.pass_at("deepseek")   # SHA_B
+        self.fake.pass_at("opus")       # SHA_B
+        loop = self.make_loop()
+        # tick 1: deepseek pass A; tick 2: opus fail A -> opus_fix; tick 3: fix pushes B -> deepseek_review
+        self.step(loop)  # deepseek pass
+        self.step(loop)  # opus fail -> opus_fix
+        self.assertEqual(loop.state["prs"]["12"]["stage"], "opus_fix")
+        self.step(loop)  # fix push B
+        rec = loop.state["prs"]["12"]
+        self.assertEqual(rec["stage"], "deepseek_review")
+        self.assertIsNone(rec["deepseek"]["verdict"])  # old PASS on SHA_A is invalidated
+        self.assertEqual(rec["deepseek"]["sha"], None)
+        self.assertEqual(rec["head_sha"], SHA_B)
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(self.reviews("deepseek"), [
+            ("review", "deepseek", 12, SHA_A), ("review", "deepseek", 12, SHA_B)])
+        self.assertEqual(self.reviews("opus"), [
+            ("review", "opus", 12, SHA_A), ("review", "opus", 12, SHA_B)])
+        self.assertEqual(self.merges(), [("merge", 12, SHA_B)])
+
+
+class SameShaTests(LoopTestBase):
+    def test_verdict_for_other_sha_is_stale_and_never_recorded(self):
+        self.fake.pass_at("deepseek", sha="f" * 40)
+        self.fake.pass_at("deepseek", sha=SHA_A)
+        self.fake.pass_at("opus")
+        loop = self.make_loop()
+        first = self.step(loop)
+        self.assertEqual(first["step"]["event"], "stale_review")
+        rec = loop.state["prs"]["12"]
+        self.assertIsNone(rec["deepseek"]["verdict"])
+        self.assertEqual(rec["stage"], "deepseek_review")
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(self.merges(), [("merge", 12, SHA_A)])
+
+    def test_head_change_before_opus_resets_and_rereviews_deepseek(self):
+        self.fake.pass_at("deepseek")  # SHA_A
+        loop = self.make_loop()
+        self.step(loop)
+        self.assertEqual(loop.state["prs"]["12"]["stage"], "opus_review")
+        self.fake.prs[12]["headRefOid"] = SHA_B
+        self.fake.prs[12]["boss_ok_sha"] = SHA_B
+        self.fake.pass_at("deepseek")  # SHA_B
+        self.fake.pass_at("opus")      # SHA_B
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(self.reviews("deepseek"), [
+            ("review", "deepseek", 12, SHA_A), ("review", "deepseek", 12, SHA_B)])
+        self.assertEqual(self.reviews("opus"), [("review", "opus", 12, SHA_B)])
+        self.assertEqual(self.merges(), [("merge", 12, SHA_B)])
+        events = [h["event"] for h in loop.state["prs"]["12"]["history"]]
+        self.assertIn("head_changed", events)
+
+    def test_merge_blocked_when_opus_pass_is_for_wrong_sha(self):
+        loop = self.make_loop()
+        rec = eng.new_record("SkyLanter/Hermes", 12)
+        rec["head_sha"] = SHA_A
+        rec["stage"] = "merge"
+        rec["deepseek"].update(sha=SHA_A, verdict="pass")
+        rec["opus"].update(sha=SHA_B, verdict="pass")
+        loop.state["prs"]["12"] = rec
+        self.fake.pass_at("deepseek")
+        res = self.step(loop)
+        self.assertEqual(res["step"]["event"], "merge_reroute")
+        self.assertEqual(self.merges(), [])
+        self.assertEqual(res["stage"], "deepseek_review")
+
+    def test_merge_blocked_when_deepseek_not_passed_on_head_sha(self):
+        loop = self.make_loop()
+        rec = eng.new_record("SkyLanter/Hermes", 12)
+        rec["head_sha"] = SHA_A
+        rec["stage"] = "merge"
+        rec["deepseek"].update(sha=SHA_B, verdict="pass")
+        rec["opus"].update(sha=SHA_A, verdict="pass")
+        loop.state["prs"]["12"] = rec
+        self.fake.pass_at("deepseek")
+        res = self.step(loop)
+        self.assertEqual(res["step"]["event"], "merge_reroute")
+        self.assertEqual(self.merges(), [])
+        self.assertEqual(res["stage"], "deepseek_review")
+
+    def test_stale_review_cap_blocks(self):
+        for _ in range(3):
+            self.fake.pass_at("deepseek", sha="e" * 40)
+        loop = self.make_loop()
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("stale review cap", res["blocked_reason"])
+        self.assertEqual(self.merges(), [])
+
+
+class MergeGatingTests(LoopTestBase):
+    def _advance_to_merge(self, loop):
+        self.fake.pass_at("deepseek")
+        self.fake.pass_at("opus")
+        self.step(loop)
+        self.step(loop)
+        rec = loop.state["prs"]["12"]
+        self.assertEqual(rec["stage"], "merge")
+        return rec
+
+    def test_draft_waits_and_does_not_merge(self):
+        self.fake.prs[12]["isDraft"] = True
+        loop = self.make_loop()
+        self._advance_to_merge(loop)
+        for _ in range(3):
+            res = self.step(loop)
+            self.assertEqual(res["status"], "waiting")
+            self.assertEqual(res["step"]["detail"], "draft")
+        self.assertEqual(self.merges(), [])
+        self.fake.prs[12]["isDraft"] = False
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(self.merges(), [("merge", 12, SHA_A)])
+
+    def test_red_or_missing_checks_wait(self):
+        loop = self.make_loop()
+        rec = self._advance_to_merge(loop)
+        self.fake.prs[12]["checks"] = [{"name": "ci", "conclusion": "FAILURE"}]
+        res = self.step(loop)
+        self.assertEqual(res["step"]["detail"], "checks not green")
+        self.fake.prs[12]["checks"] = []
+        res = self.step(loop)
+        self.assertEqual(res["step"]["detail"], "checks not green")
+        self.assertEqual(self.merges(), [])
+        self.assertEqual(rec["stage"], "merge")
+        self.fake.prs[12]["checks"] = [{"conclusion": "SUCCESS"}, {"conclusion": "SKIPPED"}]
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_boss_ok_required_for_same_sha(self):
+        loop = self.make_loop(merge_policy="boss_ok")
+        self._advance_to_merge(loop)
+        self.fake.prs[12]["boss_ok"] = False
+        res = self.step(loop)
+        self.assertEqual(res["step"]["detail"], "no boss ok on head sha")
+        self.fake.prs[12]["boss_ok"] = True
+        self.fake.prs[12]["boss_ok_sha"] = SHA_B
+        res = self.step(loop)
+        self.assertEqual(res["step"]["detail"], "no boss ok on head sha")
+        self.assertEqual(self.merges(), [])
+        self.fake.prs[12]["boss_ok_sha"] = SHA_A
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(self.merges(), [("merge", 12, SHA_A)])
+
+    def test_auto_policy_merges_without_boss_ok(self):
+        loop = self.make_loop(merge_policy="auto")
+        self._advance_to_merge(loop)
+        self.fake.prs[12]["boss_ok"] = False
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(self.merges(), [("merge", 12, SHA_A)])
+
+    def test_merge_failure_retried_then_cap_blocks(self):
+        loop = self.make_loop()
+        self._advance_to_merge(loop)
+        self.fake.merge_q = [RuntimeError("gh down"), {"merged": False, "error": "not confirmed"},
+                             {"merged": False, "error": "still not confirmed"}]
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("merge attempts cap", res["blocked_reason"])
+        self.assertEqual(len(self.merges()), 3)
+        self.assertEqual(len(self.fake.report_calls), 1)
+        self.assertEqual(self.fake.report_calls[0]["event"], "blocked")
+
+    def test_merge_failure_then_success(self):
+        loop = self.make_loop()
+        self._advance_to_merge(loop)
+        self.fake.merge_q = [{"merged": False, "error": "transient"}, {"merged": True}]
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(len(self.merges()), 2)
+
+
+class RetryCapTests(LoopTestBase):
+    def test_fix_rounds_cap_blocks_after_max_pushes(self):
+        loop = self.make_loop(max_fix_rounds=2, max_fix_attempts=2)
+        self.fake.review_q["deepseek"] = [
+            {"verdict": "fail", "detail": "still bad"},
+            {"verdict": "fail", "detail": "still bad"},
+            {"verdict": "fail", "detail": "still bad"},
+        ]
+        self.fake.fix_q["deepseek"] = [self.fake.push_to(SHA_B), self.fake.push_to(SHA_C)]
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("deepseek fix rounds cap (2)", res["blocked_reason"])
+        self.assertEqual(len([c for c in self.fake.calls if c[0] == "fix"]), 2)
+        self.assertEqual(len(self.reviews("deepseek")), 3)
+        self.assertEqual(self.merges(), [])
+
+    def test_fixer_failure_retried_then_cap_blocks(self):
+        loop = self.make_loop(max_fix_attempts=2)
+        self.fake.fail_at("deepseek")
+        self.fake.fix_q["deepseek"] = [
+            {"pushed": False, "error": "tests did not pass"},
+            {"pushed": False, "error": "tests did not pass"},
+        ]
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("deepseek fix attempts cap (2)", res["blocked_reason"])
+        self.assertEqual(len([c for c in self.fake.calls if c[0] == "fix"]), 2)
+        self.assertEqual(len(self.reviews("deepseek")), 1)
+
+    def test_fixer_unavailable_blocks_without_retry(self):
+        loop = self.make_loop()
+        self.fake.fail_at("deepseek")
+        self.fake.fix_q["deepseek"] = [eng.FixerUnavailable("no fix command configured for deepseek")]
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("fixer unavailable", res["blocked_reason"])
+        self.assertEqual(len([c for c in self.fake.calls if c[0] == "fix"]), 1)
+
+    def test_review_error_cap_blocks(self):
+        loop = self.make_loop(max_review_attempts=3)
+        self.fake.review_q["deepseek"] = [RuntimeError("cli crashed")] * 3
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("deepseek review attempts cap (3)", res["blocked_reason"])
+        self.assertEqual(len(self.reviews("deepseek")), 3)
+
+    def test_two_review_errors_then_pass_still_completes(self):
+        loop = self.make_loop(max_review_attempts=3)
+        self.fake.review_q["deepseek"] = [RuntimeError("once"), {"verdict": "error", "why": "twice"},
+                                          {"verdict": "pass"}]
+        self.fake.pass_at("opus")
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(len(self.reviews("deepseek")), 3)
+
+    def test_opus_fix_rounds_cap_blocks(self):
+        loop = self.make_loop(max_fix_rounds=1)
+        self.fake.review_q["deepseek"] = [{"verdict": "pass"}, {"verdict": "pass"}]
+        self.fake.review_q["opus"] = [
+            {"verdict": "fail", "detail": "bad"},
+            {"verdict": "fail", "detail": "still bad"},
+        ]
+        self.fake.fix_q["opus"] = [self.fake.push_to(SHA_B)]
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("opus fix rounds cap (1)", res["blocked_reason"])
+        self.assertEqual(len([c for c in self.fake.calls if c[0] == "fix" and c[1] == "opus"]), 1)
+        self.assertEqual(self.merges(), [])
+
+
+class PersistenceTests(LoopTestBase):
+    def test_state_file_written_and_resumed_without_repeating_review(self):
+        self.fake.pass_at("deepseek")
+        self.fake.pass_at("opus")
+        loop1 = self.make_loop()
+        self.step(loop1)
+        self.assertTrue(self.state_path.exists())
+        saved = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["schema"], eng.STATE_SCHEMA)
+        self.assertEqual(saved["prs"]["12"]["stage"], "opus_review")
+        self.assertEqual(saved["prs"]["12"]["deepseek"]["verdict"], "pass")
+        self.assertEqual(saved["prs"]["12"]["deepseek"]["sha"], SHA_A)
+        self.assertEqual(len(self.reviews("deepseek")), 1)
+
+        loop2 = self.make_loop()  # fresh engine, same file
+        res = self.run_until(loop2)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(len(self.reviews("deepseek")), 1)  # not re-run after resume
+        self.assertEqual(len(self.reviews("opus")), 1)
+        self.assertEqual(self.merges(), [("merge", 12, SHA_A)])
+
+    def test_counters_persist_across_restart(self):
+        loop1 = self.make_loop(max_review_attempts=3)
+        self.fake.review_q["deepseek"] = [RuntimeError("x"), RuntimeError("y")]
+        self.step(loop1)
+        self.step(loop1)
+        self.assertEqual(loop1.state["prs"]["12"]["deepseek"]["attempts"], 2)
+        loop2 = self.make_loop(max_review_attempts=3)
+        res = self.run_until(loop2)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("review attempts cap", res["blocked_reason"])
+        self.assertEqual(len(self.reviews("deepseek")), 3)
+
+    def test_corrupt_state_file_is_refused_and_not_overwritten(self):
+        self.state_path.write_text("{broken", encoding="utf-8")
+        with self.assertRaises(eng.StateError):
+            self.make_loop()
+        self.assertEqual(self.state_path.read_text(encoding="utf-8"), "{broken")
+
+    def test_wrong_schema_is_refused(self):
+        self.state_path.write_text(json.dumps({"schema": "something-else", "prs": {}}), encoding="utf-8")
+        with self.assertRaises(eng.StateError):
+            self.make_loop()
+
+    def test_stale_lease_is_skipped_then_recovered_after_timeout(self):
+        loop = self.make_loop(stale_lease_s=100)
+        rec = eng.new_record("SkyLanter/Hermes", 12)
+        rec["head_sha"] = SHA_A
+        rec["stage"] = "deepseek_review"
+        rec["status"] = "running"
+        rec["lease"] = {"stage": "deepseek_review", "sha": SHA_A, "at": 1000.0}
+        loop.state["prs"]["12"] = rec
+        self.fake.pass_at("deepseek")
+        res = self.step(loop)
+        self.assertEqual(res["step"]["event"], "busy")
+        self.assertEqual(self.reviews("deepseek"), [])
+        self.now[0] = 1200.0
+        self.fake.pass_at("opus")
+        res = self.step(loop)
+        self.assertEqual(res["step"]["event"], "deepseek_pass")
+        rec = loop.state["prs"]["12"]
+        self.assertEqual(rec["deepseek"]["attempts"], 2)  # 1 for crashed lease, 1 for the re-run
+        self.assertIn("lease_expired", [h["event"] for h in rec["history"]])
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_lease_expired_on_last_attempt_blocks(self):
+        loop = self.make_loop(stale_lease_s=100, max_review_attempts=1)
+        rec = eng.new_record("SkyLanter/Hermes", 12)
+        rec["head_sha"] = SHA_A
+        rec["stage"] = "deepseek_review"
+        rec["lease"] = {"stage": "deepseek_review", "sha": SHA_A, "at": 1000.0}
+        rec["deepseek"]["attempts"] = 0
+        loop.state["prs"]["12"] = rec
+        self.now[0] = 1200.0
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("review attempts cap (1)", res["blocked_reason"])
+        self.assertEqual(self.reviews("deepseek"), [])
+
+
+class LifecycleTests(LoopTestBase):
+    def test_closed_pr_is_done_closed_without_review(self):
+        self.fake.prs[12]["state"] = "CLOSED"
+        loop = self.make_loop()
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(res["status"], "closed")
+        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(self.fake.report_calls, [])
+
+    def test_already_merged_pr_reports_once(self):
+        self.fake.prs[12].update(state="MERGED", merged=True, mergedAt="2026-12-26T00:00:00Z")
+        loop = self.make_loop()
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(res["status"], "done")
+        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(len(self.fake.report_calls), 1)
+        self.step(loop)
+        self.assertEqual(len(self.fake.report_calls), 1)
+
+    def test_blocked_report_once_and_tick_noop(self):
+        loop = self.make_loop(max_review_attempts=1)
+        self.fake.review_q["deepseek"] = [RuntimeError("boom")]
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertEqual(len(self.reviews("deepseek")), 1)
+        self.step(loop)
+        self.step(loop)
+        self.assertEqual(len(self.reviews("deepseek")), 1)
+        self.assertEqual(len(self.fake.report_calls), 1)
+        self.assertEqual(self.fake.report_calls[0]["event"], "blocked")
+
+    def test_reset_unblocks_and_restarts_clean(self):
+        loop = self.make_loop(max_review_attempts=1)
+        self.fake.review_q["deepseek"] = [RuntimeError("boom")]
+        self.assertEqual(self.run_until(loop)["stage"], "blocked")
+        out = loop.reset(12)
+        self.assertEqual(out["stage"], "deepseek_review")
+        self.assertIsNone(out["blocked_reason"])
+        self.fake.pass_at("deepseek")
+        self.fake.pass_at("opus")
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(self.merges(), [("merge", 12, SHA_A)])
+        self.assertEqual(len(self.fake.report_calls), 2)  # blocked, then merged
+
+    def test_multiple_prs_are_independent(self):
+        self.fake.prs[13] = _pr(SHA_A, 13)
+        self.fake.pass_at("deepseek")
+        self.fake.pass_at("opus")
+        loop = self.make_loop(priority_prs=[12, 13])
+        # only PR 12 has a scripted pass; PR 13 errors and eventually blocks
+        res = loop.tick([12, 13])
+        by_num = {p["number"]: p for p in res["prs"]}
+        self.assertEqual(by_num[12]["stage"], "opus_review")
+        self.assertEqual(by_num[13]["stage"], "deepseek_review")
+        self.assertEqual(by_num[13]["deepseek"]["attempts"], 1)
+        rec13 = loop.state["prs"]["13"]
+        rec13["deepseek"]["attempts"] = 99
+        out = self.step(loop, 13)
+        self.assertEqual(out["stage"], "blocked")
+        # PR 12 is unaffected and can still finish
+        self.fake.pass_at("opus")
+        res = self.run_until(loop, 12)
+        self.assertEqual(res["stage"], "done")
+
+    def test_get_pr_missing_blocks(self):
+        self.fake.prs.clear()
+        loop = self.make_loop()
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("PR not found", res["blocked_reason"])
+
+    def test_tick_output_summary_fields(self):
+        self.fake.pass_at("deepseek")
+        loop = self.make_loop()
+        res = self.step(loop)
+        for key in ("number", "repo", "stage", "status", "head_sha", "blocked_reason",
+                    "deepseek", "opus", "merge", "step"):
+            self.assertIn(key, res)
+        self.assertEqual(res["repo"], "SkyLanter/Hermes")
+        self.assertEqual(res["deepseek"]["sha"], SHA_A)
+        self.assertEqual(res["deepseek"]["verdict"], "pass")
+
+
+class CliContractTests(LoopTestBase):
+    def setUp(self):
+        super().setUp()
+        import pr_review_loop_cli as cli
+        self.cli = cli
+
+    def test_default_config_reads_reviewer_json_names(self):
+        cfg = self.cli.default_config(ORCH)
+        self.assertIn("deepseek", cfg.get("reviewers", {}))
+        self.assertEqual(cfg["reviewers"]["deepseek"]["model"], "deepseek-v4.1-flash-1214")
+        self.assertEqual(cfg["merge_policy"], "boss_ok")
+        self.assertIn(12, cfg["priority_prs"])
+
+    def test_status_reads_saved_state(self):
+        self.fake.pass_at("deepseek")
+        loop = self.make_loop()
+        self.step(loop)
+        code = self.cli.main(["status", "--state", str(self.state_path)])
+        self.assertEqual(code, 0)
+
+    def test_reset_command_unblocks(self):
+        loop = self.make_loop(max_review_attempts=1)
+        self.fake.review_q["deepseek"] = [RuntimeError("boom")]
+        self.run_until(loop)
+        code = self.cli.main(["reset", "--state", str(self.state_path), "--pr", "12"])
+        self.assertEqual(code, 0)
+        saved = json.loads(self.state_path.read_text(encoding="utf-8"))["prs"]["12"]
+        self.assertEqual(saved["stage"], "deepseek_review")
+        self.assertIsNone(saved["blocked_reason"])
+
+    def test_status_missing_corrupt_state_exits_1(self):
+        self.state_path.write_text("not json", encoding="utf-8")
+        self.assertEqual(self.cli.main(["status", "--state", str(self.state_path)]), 1)
+
+    def test_merge_gate_reason_direct(self):
+        rec = eng.new_record("r", 1)
+        rec["head_sha"] = SHA_A
+        rec["deepseek"].update(sha=SHA_A, verdict="pass")
+        rec["opus"].update(sha=SHA_A, verdict="pass")
+        pr = _pr(SHA_A)
+        cfg = {"require_checks": True, "merge_policy": "boss_ok"}
+        self.assertIsNone(eng.merge_gate_reason(rec, pr, SHA_A, cfg))
+        self.assertEqual(eng.merge_gate_reason(rec, pr, SHA_B, cfg), "head sha mismatch")
+        rec["opus"]["sha"] = SHA_B
+        self.assertEqual(eng.merge_gate_reason(rec, pr, SHA_A, cfg), "no opus pass on head sha")
+        rec["opus"].update(sha=SHA_A, verdict="fail")
+        self.assertEqual(eng.merge_gate_reason(rec, pr, SHA_A, cfg), "no opus pass on head sha")
+        rec["opus"].update(sha=SHA_A, verdict="pass")
+        self.assertEqual(eng.merge_gate_reason(rec, pr, SHA_A, {"require_checks": True, "merge_policy": "weird"}),
+                         "unknown merge policy weird")
+
+
+class CliTickTests(unittest.TestCase):
+    def setUp(self):
+        import contextlib
+        import io
+        import pr_review_loop_cli as cli
+        from unittest import mock  # noqa: F401
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_path = Path(self.tmp.name) / "loop-state.json"
+        self.cli = cli
+        self.fake = FakeAdapters()
+        self.out = io.StringIO()
+        self.ctx = contextlib.redirect_stdout(self.out)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, argv, fake):
+        from unittest import mock
+        patcher = mock.patch.object(self.cli, "LiveAdapters", lambda repo, cfg: fake)
+        patcher.start()
+        try:
+            with self.ctx:
+                return self.cli.main(argv)
+        finally:
+            patcher.stop()
+
+    def test_tick_exit_0_when_progressing(self):
+        self.fake.pass_at("deepseek")
+        self.fake.pass_at("opus")
+        code = self.run_cli(["tick", "--repo", "SkyLanter/Hermes", "--state", str(self.state_path),
+                             "--prs", "12"], self.fake)
+        self.assertEqual(code, 0)
+        data = json.loads(self.out.getvalue())
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["blocked"], [])
+        self.assertEqual(data["prs"][0]["stage"], "opus_review")
+
+    def test_tick_exit_2_when_blocked(self):
+        self.fake.review_q["deepseek"] = [RuntimeError("x")] * 3
+        argv = ["tick", "--repo", "SkyLanter/Hermes", "--state", str(self.state_path), "--prs", "12"]
+        self.assertEqual(self.run_cli(argv, self.fake), 0)  # attempt 1
+        self.assertEqual(self.run_cli(argv, self.fake), 0)  # attempt 2
+        self.out.seek(0)
+        self.out.truncate(0)
+        self.assertEqual(self.run_cli(argv, self.fake), 2)  # attempt 3 hits the cap
+        data = json.loads(self.out.getvalue())
+        self.assertEqual(data["blocked"], [12])
+        self.assertIn("review attempts cap", data["prs"][0]["blocked_reason"])
+
+    def test_parse_prs_default_and_list(self):
+        cfg = {"priority_prs": [12, 13, 15]}
+        self.assertEqual(self.cli.parse_prs("", cfg), [12, 13, 15])
+        self.assertEqual(self.cli.parse_prs("15, 12,12", cfg), [12, 15])
+
+    def test_tick_without_repo_exits_1(self):
+        old = self.cli.default_config
+        try:
+            self.cli.default_config = lambda d: dict(eng.DEFAULT_CONFIG)
+            code = self.run_cli(["tick", "--state", str(self.state_path), "--prs", "12"], self.fake)
+        finally:
+            self.cli.default_config = old
+        self.assertEqual(code, 1)
+        self.assertIn("repo is required", json.loads(self.out.getvalue())["error"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

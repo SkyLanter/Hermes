@@ -1,0 +1,63 @@
+name: PR review loop (engine tests and plan)
+
+# Sees every new PR and runs the review-fix loop engine unit tests.
+# The live tick runs on the orchestrator host with the reviewer CLIs:
+#   python orchestrator/pr_review_loop_cli.py tick --repo SkyLanter/Hermes --state <state.json>
+# Contract: docs/PR-REVIEW-LOOP.md
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [main]
+  push:
+    branches-ignore:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      prs:
+        description: Comma separated PR numbers
+        required: false
+        default: "12,13,15,20,24,25,26,27,28"
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pr-review-loop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine-tests:
+    name: review loop engine tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Run PR review loop engine tests
+        run: python -m unittest discover -s orchestrator/tests -p "test_pr_review_loop.py" -v
+
+  plan:
+    name: plan open priority PRs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Plan priority PRs for the loop (read-only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LOOP_PRS: ${{ github.event.inputs.prs || '12,13,15,20,24,25,26,27,28' }}
+        run: python orchestrator/pr_review_loop_cli.py plan --repo "$GITHUB_REPOSITORY" --prs "$LOOP_PRS"
