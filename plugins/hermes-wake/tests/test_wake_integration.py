@@ -93,11 +93,18 @@ class PluginBase(unittest.TestCase):
             "fleet_md": str(self.dir / "FLEET.md"), "results_dir": str(self.dir / "jobs"),
             "limits_claude": str(self.dir / "claude.txt"),
             "limits_opencode": str(self.dir / "opencode.txt"), "collector_bin": "",
+            # wake actions are on in the plugin: keep every source and the outbox in the temp dir
+            "orch_report": str(self.dir / "ORCH.md"),
+            "proactive_playbook": str(self.dir / "PLAYBOOK.md"),
+            "dispatcher_log": str(self.dir / "dispatcher.log"),
+            "wake_action_outbox": str(self.dir / "wake-actions"),
         }
+        (self.dir / "PLAYBOOK.md").write_text("# Playbook\n", encoding="utf-8")
         (self.dir / "inbox").mkdir()
         (self.dir / "RESULTS.md").write_text("## W-1 done\n", encoding="utf-8")
         (self.dir / "WATCH.json").write_text(json.dumps({"prs": []}), encoding="utf-8")
-        (self.dir / "dev.json").write_text(json.dumps({"running": True, "devices": {}}), encoding="utf-8")
+        (self.dir / "dev.json").write_text(json.dumps(
+            {"running": True, "devices": {"nuc2": "10% RAM, 0 jobs", "nuc3": "10% RAM, 0 jobs"}}), encoding="utf-8")
         self.W = load_plugin()
         self.ctx = FakeCtx(str(self.dir / "state"), self.cfg)
 
@@ -208,22 +215,21 @@ class PluginEntryTest(PluginBase):
         self.assertTrue(self.ctx.unload, "on_unload must be registered")
         self.assertTrue(res["stop"].is_set() or res["thread"] is not None)
 
-    def test_8_simulated_wake_turn_emits_progress_message(self):
+    def test_8_clean_wake_prompt_stays_silent(self):
         res = self.start()
         self.ctx.hooks["pre_gateway_dispatch"][0](event=FakeEvent("status please"))
         r = res["engine"].poll(now=time.time() + 1)
         self.assertTrue(r["fired"])
         text, kw = self.ctx.injected[0]
         self.assertTrue(kw.get("hidden") is True)
-        self.assertIn("TELL BOSS NOW (required, do not wait to be asked)", text)
-        self.assertNotIn("If nothing is worth telling", text)
-        self.assertIn("Never reply [SILENT]", text)
+        self.assertNotIn("TELL BOSS NOW", text)
+        self.assertIn("ONLY if this wake fixed something or something broke", text)
+        self.assertIn("reply exactly [SILENT]", text)
         m = re.search(r"This wake fired because: (.+?)\.\n", text)
         self.assertTrue(m, "wake prompt must name the progress point")
-        reply = "Progress: " + m.group(1).strip()
-        self.assertNotIn("[SILENT]", reply)
         self.assertEqual(r["progress_line"], m.group(1).strip())
-        self.assertEqual(reply, "Progress: new activity")
+        self.assertEqual(r["progress_line"], "new activity")
+        self.assertIn("boss_line: (none)", text)  # clean wake: nothing to tell Boss
 
     def test_9_legacy_core_refusal_is_reported_as_delivery_failed(self):
         W = load_plugin()

@@ -120,7 +120,7 @@ JOBS.md flags, FLEET.md devices (the Updated line and volatile counters are nois
 and limit changes. Quiet hours exempt broken changes (`quiet_exemption:broken`) as well as
 finished reports and due items. Tests: 42 cases in `tests/test_wake_signals.py`.
 
-## Wake progress reporting to Boss without being asked
+## Wake actions and reporting to Boss
 
 The wake is event-driven: it tells Boss one short plain line only when the state changed since
 the last wake (a new problem, a fix started, something fixed, or an open PR reviewed, merged or
@@ -149,15 +149,17 @@ Every fired wake still must tell Boss something, even when he did not ask:
   line about what changed or what the wake did (a merge, a verdict, a block, queue movement),
   with no ids, paths, costs or lists. It also forbids `[SILENT]` on that turn, so the hidden
   wake turn cannot end on the silence token the gateway drops for machinery turns.
-- a refused or dropped sink no longer consumes the wake: `_fire` leaves the baseline and the
+
+Every wake acts (see `wake_actions.py`) and the wake note line records `acted: ...`:
+- the wake prompt names the progress point and asks for ONE short plain line to Boss only when the
+  wake fixed something or something broke (a restart counts); otherwise the reply is `[SILENT]`.- a refused or dropped sink no longer consumes the wake: `_fire` leaves the baseline and the
   nudge event pending (keeping the event's original kind), returns `suppressed: delivery_failed`
   with `delivery_error` and `retry_in`, and retries with a doubling backoff from
   `delivery_retry_seconds` (60 s, 120 s, 240 s, capped at 900 s). `CtxHost` records
   `last_error` and `refused` when a core lacks the hidden seam instead of treating the wake as
   delivered.
-- `tests/test_wake_progress.py` is a contract test: its simulated wake turn reads the
-  progress point from the prompt and echoes it, and the test asserts the prompt requires one
-  plain line, forbids `[SILENT]` on that turn, and emits the line.
+- `tests/test_wake_progress.py` is a contract test: its simulated wake turn sends the prompt's
+  `boss_line` when there is one and stays silent on a clean wake.
 
 ## Nudge poll cache caveat
 
