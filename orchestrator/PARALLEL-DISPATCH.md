@@ -57,6 +57,14 @@ threshold. Removed from `device-router/dispatcher.py`:
 - there is no pre-estimate and no RAM reserve: a worker is eligible on its
   fresh live reading under 92% and nothing softer.
 
+- There is no avoid cooldown after a dead dispatch. Residual risk, accepted for
+  this live-reading-only gate: a worker whose gateway is down but whose worker
+  report still shows a healthy worker and low RAM stays eligible, and because
+  each dead dispatch fails fast to needs-fix with no retry, repeated jobs can be
+  used up on that worker until an operator fixes the gateway or the report goes
+  offline. Avoid marks are not used to hide this; the mitigation is the live
+  worker report (`worker_alive`, fresh RAM reading) and operator action.
+
 `orchestrator/orchestrator.py` no longer writes an `avoid_device` header into
 retry briefs. Tests in `device-router/tests/test_parallel_dispatch.py` assert
 the removed paths are gone, failures never lock a worker out, an `avoid_device`

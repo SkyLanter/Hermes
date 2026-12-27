@@ -827,6 +827,34 @@ class D:
             log(f"REQUEUE {j['id']} ({why}) retry {j['retries']} counted_attempts={counted}/{cap}")
         self.jstatus(j)
 
+    def pending_holds(self, name, key, rep):
+        """True when a pending name in a worker report belongs to a still-running attempt for this
+        key, so the job is not requeued into a duplicate dispatch. Pending names never project RAM
+        and never affect can_take/pick; routing stays on the live RAM reading under the 92% gate."""
+        key = str(key or "").strip()
+        if not key:
+            return False
+        owner = None
+        for j in self.jobs.values():
+            keys = [j.get("key")] + [a.get("key") for a in (j.get("attempts") or [])]
+            if key in [k for k in keys if k]:
+                owner = j
+                break
+        if owner is None or owner.get("state") != "running" or owner.get("key") != key:
+            return False
+        dead = {"done", "failed", "cancelled", "superseded", "ready-for-qa", "review-failed",
+                "dropped", "parked", "needs-fix", "blocked"}
+        last = None
+        for a in (owner.get("attempts") or []):
+            if a.get("key") == key:
+                last = a
+        if last is not None and last.get("state") in dead:
+            return False
+        js = ((rep or {}).get("jobs") or {}).get(key)
+        if isinstance(js, dict) and (js.get("state") in dead or js.get("exit") is not None):
+            return False
+        return True
+
     def collect(self, c):
         for j in list(self.jobs.values()):
             if j["state"] != "running":
@@ -843,6 +871,8 @@ class D:
             js = rep["jobs"].get(j["key"])
             if js is None:
                 if PAUSED.exists():
+                    continue
+                if j["key"] in (rep.get("pending") or []) and self.pending_holds(name, j["key"], rep):
                     continue
                 if time.time() - j["started"] > 120:
                     self.requeue(c, j, "job vanished on worker")

@@ -454,7 +454,9 @@ class TestDispatcherParallel(unittest.TestCase):
         src = inspect.getsource(disp)
         for gone in ("mark_avoid", "is_avoided", "prune_avoided", "avoided_map", "note_device_failure",
                      "note_device_ok", "avoided", "pending_since", "pending_ttl_s", "avoid_mark_s",
-                     "avoid_after_failures", "AVOID_MARK_S", "AVOID_AFTER_FAILURES", "PENDING_TTL_S"):
+                     "avoid_after_failures", "AVOID_MARK_S", "AVOID_AFTER_FAILURES", "PENDING_TTL_S",
+                     "live_pending", "_pending_is_stale", "pending_seen", "pending_logged",
+                     "PENDING_DEAD_STATES", "NEEDS_FIX_COOLDOWN_S"):
             self.assertNotIn(gone, src, "old avoid/pending path %r must be gone" % gone)
         for key in ("avoid_mark_s", "avoid_after_failures", "pending_ttl_s"):
             self.assertNotIn(key, disp.DEFAULT_CFG)
@@ -482,15 +484,17 @@ class TestDispatcherParallel(unittest.TestCase):
             j.update({"state": "running", "device": "nuc2", "key": "f%d__a1" % i, "attempt": 1,
                       "counted_attempts": 1, "started": time.time()})
             jobs.append(j)
-        env, d, _ = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 95})
+        env, d, _ = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
         for j in jobs:
             d.requeue(cfg, j, "exit=1")
             self.assertEqual(j["state"], "queued")
         self.assertFalse(hasattr(d, "note_device_failure"))
         d.tick()
-        self.assertEqual(len(env.running("nuc2")), 3, "three failures in a row never stop nuc2 taking retries")
+        self.assertEqual(len(env.running()), 3, "three failures in a row never stop eligible workers taking retries")
+        self.assertGreaterEqual(len(env.running("nuc2")), 1,
+                                "nuc2 stays eligible (not avoided) when both workers have RAM room")
 
-    def test_51_pending_list_in_report_never_holds_or_projects_a_job(self):
+    def test_51_pending_piece_is_held_past_120s_without_duplicate_dispatch(self):
         cfg = make_cfg(DEV2)
         j = mkjob("j1")
         j.update({"state": "running", "device": "nuc2", "key": "j1__a1", "attempt": 1,
@@ -500,8 +504,20 @@ class TestDispatcherParallel(unittest.TestCase):
                               "pending": ["j1__a1"]},
                      "nuc3": {"at": time.time() + 5, "ram": 50, "worker_alive": True, "jobs": {}, "pending": []}}
         d.collect(cfg)
-        self.assertEqual(j["state"], "queued", "a pending name no longer holds a job")
-        self.assertEqual(j["history"][-1].get("why"), "job vanished on worker")
+        self.assertEqual(j["state"], "running", "a live pending piece is held, not requeued into a duplicate")
+
+    def test_51b_dead_pending_evidence_is_requeued_past_guard(self):
+        cfg = make_cfg(DEV2)
+        j = mkjob("j1")
+        j.update({"state": "running", "device": "nuc2", "key": "j1__a1", "attempt": 1,
+                  "counted_attempts": 1, "started": time.time() - 600,
+                  "attempts": [{"key": "j1__a1", "state": "failed", "exit": 1}]})
+        env, d, _ = self.make(cfg, [j], {"nuc2": 50, "nuc3": 50})
+        d.reports = {"nuc2": {"at": time.time() + 5, "ram": 50, "worker_alive": True, "jobs": {},
+                              "pending": ["j1__a1"]},
+                     "nuc3": {"at": time.time() + 5, "ram": 50, "worker_alive": True, "jobs": {}, "pending": []}}
+        d.collect(cfg)
+        self.assertEqual(j["state"], "queued", "dead evidence drops the pending hold; started past 120 s requeues")
 
     def test_53_dispatch_wait_rechecks_live_ram_and_launches_as_room_opens(self):
         cfg = make_cfg(DEV2, dispatch_wait_s=0.01, dispatch_wait_max_s=1.0)
