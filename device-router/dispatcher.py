@@ -13,6 +13,9 @@ Routing (config.json, all values editable live):
     RAM reserve and no projected/pending RAM added to the reading: room is judged on the real reading only.
   * Pieces are dispatched one at a time; after each launch that device's RAM is read again. When no device has
     room, a short bounded wait loop re-reads memory so the next piece leaves the moment room opens.
+  * The main loop never sits idle while queued work exists: with queued pieces it yields only poll_queued_s
+    (default 0.05 s) between ticks, so the next piece launches the moment capacity frees. With running work
+    only it polls at poll_busy_s. Only a truly empty queue backs off, from poll_idle_min_s up to poll_s.
   * Soft avoid marks (avoid_device header or repeated failures) only reorder workers and expire (8 min); an
     expired or stale mark is cleared and never holds a job. A single failure never avoids a worker.
   * Pending entries from a worker report expire after pending_ttl_s so a stale pending name cannot hold a job.
@@ -29,13 +32,14 @@ Model choice is NOT made here: every machine runs the same refusal-router plugin
 import ctypes, json, os, re, shutil, sqlite3, subprocess, sys, time
 from pathlib import Path
 
-BASE = Path(r"C:\AI\device-router")
-SHARED = Path(r"C:\AI\shared\jobs")
+# Env overrides exist so tests can point every path at a temp folder; production leaves them unset.
+BASE = Path(os.environ.get("DEVICE_ROUTER_BASE") or r"C:\AI\device-router")
+SHARED = Path(os.environ.get("DEVICE_ROUTER_SHARED") or r"C:\AI\shared\jobs")
 QUEUE = SHARED / "queue"
 DROPPED = SHARED / "dropped"
 PAUSED = SHARED / "PAUSED"
-JOBS_LOCAL = Path(r"C:\AI\jobs-local")
-HERMES_HOME = Path(r"C:\hermes\home")
+JOBS_LOCAL = Path(os.environ.get("DEVICE_ROUTER_JOBS_LOCAL") or r"C:\AI\jobs-local")
+HERMES_HOME = Path(os.environ.get("DEVICE_ROUTER_HERMES_HOME") or r"C:\hermes\home")
 CFGF = BASE / "config.json"
 STATEF = BASE / "dispatcher-state.json"
 LOG = BASE / "dispatcher.log"
@@ -48,6 +52,8 @@ AVOID_MARK_S = 480.0       # soft avoid mark: 8 minutes, never blocks all routin
 AVOID_AFTER_FAILURES = 3   # only repeated failures add a soft avoid mark; one failure never does
 DISPATCH_WAIT_S = 0.25     # short wait between live RAM re-checks when all workers are full
 DISPATCH_WAIT_MAX_S = 5.0  # cap on the wait loop per tick
+POLL_QUEUED_S = 0.05       # tiny yield between ticks while queued work exists (never a poll sleep)
+POLL_IDLE_MIN_S = 0.25     # first backoff step when the queue is truly empty (ramps up to poll_s)
 PENDING_TTL_S = 300.0      # a pending name older than this in worker reports is stale and ignored
 FORBIDDEN_DEVICES = {"scar", "acer"}  # never selected, even if a config enables them
 # The head NUC 1 device coordinates only and never takes a dispatched job.
@@ -58,6 +64,7 @@ for _d in (QUEUE, BASE / "inbox", DROPPED):
 DEFAULT_CFG = {
     "enabled": True, "poll_s": 5, "poll_busy_s": 1, "settle_s": 20,
     "dispatch_wait_s": DISPATCH_WAIT_S, "dispatch_wait_max_s": DISPATCH_WAIT_MAX_S,
+    "poll_queued_s": POLL_QUEUED_S, "poll_idle_min_s": POLL_IDLE_MIN_S,
     "avoid_mark_s": AVOID_MARK_S, "avoid_after_failures": AVOID_AFTER_FAILURES, "pending_ttl_s": PENDING_TTL_S,
     "devices": {
         "nuc": {"local": True, "ram_gate_pct": 92, "max_jobs": None, "head": True},
@@ -1345,6 +1352,50 @@ class D:
         return c
 
 
+def has_queued_work(jobs):
+    """True when any piece is queued or a brief file is waiting in the queue folder."""
+    return any(j.get("state") == "queued" for j in jobs) or any(QUEUE.glob("*.md"))
+
+
+def loop_delay(c, queued, running, idle_streak=0):
+    """Seconds to sleep after a dispatcher tick.
+
+    Queued work: only a tiny yield (poll_queued_s), so the loop is tight and the next piece launches as
+    soon as capacity is free. Running work but nothing queued: poll_busy_s. Truly empty: short backoff
+    starting at poll_idle_min_s, doubling each empty tick, capped at poll_s.
+    """
+    if queued:
+        return max(0.0, float(c.get("poll_queued_s", POLL_QUEUED_S)))
+    if running:
+        return max(0.0, float(c.get("poll_busy_s", 1)))
+    base = max(0.0, float(c.get("poll_idle_min_s", POLL_IDLE_MIN_S)))
+    cap = max(base, float(c.get("poll_s", 5)))
+    return min(cap, base * (2 ** min(max(0, int(idle_streak)), 16)))
+
+
+def run_loop(d, sleep=time.sleep, max_steps=None):
+    """Dispatcher main loop: tick, then sleep loop_delay(...). max_steps is for tests."""
+    idle_streak = 0
+    steps = 0
+    while max_steps is None or steps < max_steps:
+        try:
+            c = d.tick()
+        except Exception as e:
+            log(f"TICK-ERR {e!r}")
+            c = DEFAULT_CFG
+        # Kill switch (config disabled, STOP file or PAUSED): back off like an empty queue, never hot-loop.
+        active = c.get("enabled", True) and not (BASE / "STOP").exists() and not PAUSED.exists()
+        queued = active and has_queued_work(d.jobs.values())
+        running = active and any(j.get("state") == "running" for j in d.jobs.values())
+        delay = loop_delay(c, queued, running, idle_streak)
+        idle_streak = 0 if (queued or running) else idle_streak + 1
+        steps += 1
+        if max_steps is not None and steps >= max_steps:
+            break
+        sleep(delay)
+    return d
+
+
 def main():
     lock = BASE / "dispatcher.pid"
     old = lj(lock, {})
@@ -1357,14 +1408,7 @@ def main():
     sj(lock, {"pid": os.getpid()})
     d = D()
     log("dispatcher started pid=%d" % os.getpid())
-    while True:
-        try:
-            c = d.tick()
-        except Exception as e:
-            log(f"TICK-ERR {e!r}")
-            c = DEFAULT_CFG
-        busy = any(j["state"] == "queued" for j in d.jobs.values()) or any(QUEUE.glob("*.md"))
-        time.sleep(c.get("poll_busy_s", 1) if busy else c.get("poll_s", 5))
+    run_loop(d)
 
 
 if __name__ == "__main__":
