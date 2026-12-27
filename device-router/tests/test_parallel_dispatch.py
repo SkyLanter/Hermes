@@ -1178,6 +1178,40 @@ class TestConfigSanitize(unittest.TestCase):
                          [sys.executable, disp.WORKER, "--report"])
 
 
+    def test_64_head1_alias_and_role_refused(self):
+        env = DispEnv(); self.addCleanup(env.restore)
+        devices = {"head1": {"ssh": "head1", "ram_gate_pct": 92, "max_jobs": None},
+                   "athead1": {"ssh": "skyla@head1:22", "ram_gate_pct": 92, "max_jobs": None},
+                   "role1": {"ssh": "role1", "role": "head1", "ram_gate_pct": 92, "max_jobs": None},
+                   "headless": {"ssh": "headless", "ram_gate_pct": 92, "max_jobs": None},
+                   "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None}}
+        cfg = make_cfg(devices)
+        d = env.install(cfg, [], FakeReports({}))
+        live = {"worker_alive": True, "at": time.time() + 1, "ram": 10, "jobs": {}, "pending": []}
+        d.reports = {n: dict(live) for n in devices}
+        for name in ("head1", "athead1", "role1"):
+            ok, why = d.can_take(cfg, name)
+            self.assertFalse(ok, "%s names the head and must be refused" % name)
+            self.assertIn("head", why.lower())
+        self.assertTrue(d.can_take(cfg, "headless")[0], "headless is not a head alias")
+        self.assertTrue(d.can_take(cfg, "nuc2")[0])
+
+    def test_65_has_live_worker_skips_forbidden_head_and_local(self):
+        env = DispEnv(); self.addCleanup(env.restore)
+        devices = {"fast": {"ssh": "skyla@scar", "ram_gate_pct": 92, "max_jobs": None},
+                   "head1": {"ssh": "head1", "ram_gate_pct": 92, "max_jobs": None},
+                   "here": {"local": True, "ram_gate_pct": 92, "max_jobs": None},
+                   "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None}}
+        cfg = make_cfg(devices)
+        d = env.install(cfg, [], FakeReports({}))
+        live = {"worker_alive": True, "at": time.time() + 1, "ram": 10, "jobs": {}, "pending": []}
+        d.reports = {n: dict(live) for n in ("fast", "head1", "here")}
+        self.assertFalse(d.has_live_worker(cfg),
+                         "Scar alias, head alias and local devices must never count as a live worker")
+        d.reports["nuc2"] = dict(live)
+        self.assertTrue(d.has_live_worker(cfg))
+
+
 if __name__ == "__main__":
     print("dispatcher copy:", STAGED)
     print("dispatcher.py bytes:", (STAGED / "device-router" / "dispatcher.py").stat().st_size)

@@ -960,7 +960,7 @@ class D:
             # nuc1, nuc-1, nuc1.lan, nuc-1-pc; never nuc10 or nuc-10 (workers)
             if re.match(r"^nuc-?1($|[.-])", compact):
                 return True
-            return bool(re.match(r"^head($|[.-])", compact))  # head.nuc, head-1
+            return bool(re.match(r"^head($|[-._0-9])", compact))  # head.nuc, head-1, head1
 
         if any(alias(n) for n in (name, dev.get("ssh"), dev.get("hostname"))):
             return True
@@ -973,7 +973,7 @@ class D:
         if str(head_flag or "").strip().lower() in ("true", "yes", "on", "1", "head"):
             return True
         role = str(dev.get("role") or "").strip().lower()
-        return bool(re.match(r"^head($|[\s_\-/])", role))
+        return bool(re.match(r"^head($|[\s_\-/0-9])", role))
 
     def is_forbidden(self, name, dev=None):
         """True for Scar and Acer, by device name or ssh alias (user@, :port, FQDN, spaces, dash)."""
@@ -1643,7 +1643,7 @@ class D:
             if not (rep or {}).get("worker_alive"):
                 continue
             dev = c.get("devices", {}).get(name) or {}
-            if is_forbidden(name, dev) or self.is_head(name, dev) or dev.get("disabled"):
+            if is_forbidden(name, dev) or self.is_head(name, dev) or dev.get("local") or dev.get("disabled"):
                 continue
             mj = self._job_cap(c, name)
             running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
