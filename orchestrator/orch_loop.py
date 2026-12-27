@@ -239,11 +239,17 @@ def run_loop(root: Path, args, log, stop=None):
             if wake or due:
                 reason = "wake" if wake else ("startup" if ticks == 0 else "idle")
                 hb.write("ticking", force=True, last_trigger=reason)
+                sig_before_tick = cur
                 rc = run_tick(cmd, log, args.tick_timeout, hb)
                 ticks += 1
                 last_tick = time.time()
-                pending_since = None
-                sig = inbox_signature(inbox)
+                # Re-baseline on what the tick processed (files it moved out), but keep a wake pending
+                # when a new or modified *.json landed while the tick was running, so it is planned on
+                # the next wake instead of waiting for the idle interval.
+                sig_after = inbox_signature(inbox)
+                arriving = [e for e in sig_after if e not in sig_before_tick]
+                sig = sig_after
+                pending_since = time.time() if arriving else None
                 hb.write("watching", force=True, ticks=ticks, last_tick_finished=last_tick,
                          last_tick_rc=rc, last_trigger=reason)
                 log(f"LOOP {reason} tick #{ticks} rc={rc} at {time.strftime('%H:%M:%S')}")

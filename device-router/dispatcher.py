@@ -1280,21 +1280,36 @@ def loop_delay(c, queued, running, idle_streak=0):
     return min(cap, base * (2 ** min(max(0, int(idle_streak)), 16)))
 
 
-def run_loop(d, sleep=time.sleep, max_steps=None):
-    """Dispatcher main loop: tick, then sleep loop_delay(...). max_steps is for tests."""
+def run_loop(d, sleep=time.sleep, max_steps=None, no_progress_cap=60, no_progress_s=0.25):
+    """Dispatcher main loop: tick, then sleep loop_delay(...). max_steps is for tests.
+
+    Fast path: while queued work exists the loop yields only poll_queued_s (0.05 s). If that many
+    consecutive queued ticks (default 60, about 3 s) make no state change at all (for example a
+    queued piece that no device can take), the yield rises to no_progress_s (0.25 s) until a state
+    change happens, so an unplaceable queue cannot spin the tick at 20 per second for hours.
+    A live full worker is already covered by dispatch_ready's bounded 5 s wait loop.
+    """
     idle_streak = 0
+    no_progress = 0
     steps = 0
     while max_steps is None or steps < max_steps:
+        before = tuple(sorted((str(k), j.get("state"), j.get("started"))
+                              for k, j in d.jobs.items()))
         try:
             c = d.tick()
         except Exception as e:
             log(f"TICK-ERR {e!r}")
             c = DEFAULT_CFG
+        after = tuple(sorted((str(k), j.get("state"), j.get("started"))
+                             for k, j in d.jobs.items()))
         # Kill switch (config disabled, STOP file or PAUSED): back off like an empty queue, never hot-loop.
         active = c.get("enabled", True) and not (BASE / "STOP").exists() and not PAUSED.exists()
         queued = active and has_queued_work(d.jobs.values())
         running = active and any(j.get("state") == "running" for j in d.jobs.values())
         delay = loop_delay(c, queued, running, idle_streak)
+        no_progress = no_progress + 1 if (queued and after == before) else 0
+        if queued and no_progress > no_progress_cap:
+            delay = max(delay, no_progress_s)
         idle_streak = 0 if (queued or running) else idle_streak + 1
         steps += 1
         if max_steps is not None and steps >= max_steps:

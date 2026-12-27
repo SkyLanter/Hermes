@@ -246,5 +246,39 @@ class WatchdogTests(LoopCase):
         self.extra_pids.append(pid)
 
 
+class InTickArrivalTests(LoopCase):
+    def test_handoff_arriving_during_a_tick_triggers_wake(self):
+        """A new handoff that lands while a tick runs must wake the loop, not wait for idle."""
+        import threading
+        real_tick = orch_loop.run_tick
+        calls = []
+
+        def fake_tick(cmd, log, timeout, heartbeat=None):
+            calls.append(time.time())
+            if len(calls) == 1:
+                self.drop_handoff(handoff("W-20261226-160002-c3d4e5", "arrived during tick"))
+                time.sleep(0.05)
+            return 0
+
+        orch_loop.run_tick = fake_tick
+        try:
+            args = orch_loop.parse_args(["--root", str(self.root), "--idle-interval", "10",
+                                         "--watch-poll", "0.05", "--debounce", "0.05"])
+            stop = {"v": False}
+            logs = []
+            t = threading.Thread(target=lambda: orch_loop.run_loop(
+                self.root, args, lambda m: logs.append(m), stop=lambda: stop["v"]), daemon=True)
+            t.start()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and len(calls) < 2:
+                time.sleep(0.02)
+            stop["v"] = True
+            t.join(timeout=2.0)
+        finally:
+            orch_loop.run_tick = real_tick
+        self.assertGreaterEqual(len(calls), 2, logs)
+        self.assertTrue(any("LOOP wake tick" in m for m in logs), logs)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

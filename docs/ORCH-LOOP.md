@@ -15,9 +15,12 @@ ticks the orchestrator itself.
 
 ## Loop behavior
 
-- Inbox watch: reads `orchestrator/inbox` names, mtime and size every 0.4 s. A new or
-  changed `*.json` starts a tick after a 0.25 s debounce (so a half-written atomic file is
-  never read). Measured in the test: a handoff was planned **1.08 s** after landing.
+- Inbox watch: reads `orchestrator/inbox` names, mtime and size every 0.4 s (a stdlib
+  directory poll, not an OS change-notification handle). A new or changed `*.json` starts a
+  tick after a 0.25 s debounce (so a half-written atomic file is never read). Measured in
+  the test: a handoff was planned **1.08 s** after landing. A file that arrives while a tick
+  is already running leaves a wake pending, so it is planned on the next wake (about
+  debounce + watch poll) instead of waiting for the idle interval.
 - Idle tick: even with an empty inbox it runs a tick every `--idle-interval` seconds
   (default 8, clamped to 5..10), so queued work, finished pieces and reports advance
   without waiting for a minute. It also runs one tick immediately at startup.
@@ -50,10 +53,21 @@ old minute tick: `Enable-ScheduledTask -TaskName HermesOrchTick`.
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\admin\orchestrator-loop\install-orch-loop.ps1 -Root C:\AI\orchestrator-home
 ```
 
-The installer checks `orch_loop.py` and `orchestrator.py` exist, disables `HermesOrchTick`,
+The installer checks `orch_loop.py` and `orchestrator.py` exist, reads the old
+`HermesOrchTick` action arguments and carries over `--root`, `--manager-cmd`,
+`--manager-timeout`, `--vault` and `--live-queue` when present, prints both command lines,
 writes `Hermes_OrchLoop_Autostart.vbs` into the Startup folder, registers
-`HermesOrchLoopFallback` (every minute), then reads both back and prints their state.
+`HermesOrchLoopFallback` (every minute), and reads the task and a `py_compile` check back.
+Only after that succeeds does it disable `HermesOrchTick`; if any earlier step fails it
+rolls back the partial replacement and leaves the old tick enabled.
 `-Remove` undoes it and re-enables the old task. Idle interval is clamped to 5..10 s.
+
+## Live activation
+
+Merging to `main` is not activation. The installer must be run on the orchestrator host
+(NUC 1), which starts the loop at next logon or with `wscript <vbs>` and makes the watchdog
+task live. From a worker (NUC 2 or NUC 3) the live task and process cannot be changed or
+verified; record activation and the live check as a follow-up on NUC 1.
 
 ## Language rule
 
@@ -69,11 +83,11 @@ file watch is a stdlib directory scan, so there are no new third-party dependenc
 python -m unittest tests.test_orch_loop -v
 ```
 
-10 tests, all real subprocesses: new handoff planned in under 15 s (measured 1.08 s),
-idle tick fires with no handoff, second loop exits on the lock, watchdog no-op with a
-fresh heartbeat, watchdog runs a tick and plans a waiting handoff when the loop is dead,
-watchdog respawns a dead loop, inbox signature, pid check, live-queue pass-through, and
-the idle interval clamp 5..10.
+11 tests, all real subprocesses plus an in-process wake test: new handoff planned in under 15 s
+(measured 0.61 to 1.08 s), handoff arriving during a tick wakes the loop, idle tick fires with
+no handoff, second loop exits on the lock, watchdog no-op with a fresh heartbeat, watchdog runs
+a tick and plans a waiting handoff when the loop is dead, watchdog respawns a dead loop, inbox
+signature, pid check, live-queue pass-through, and the idle interval clamp 5..10.
 
 ## Numbers ledger
 
@@ -86,5 +100,5 @@ the idle interval clamp 5..10.
 | heartbeat stale limit (watchdog) | 30 s | `HEARTBEAT_MAX_AGE_S` |
 | tick timeout | 900 s | `TICK_TIMEOUT_S` / `--tick-timeout` |
 | watchdog task period | 1 minute | `install-orch-loop.ps1` |
-| measured handoff wake latency | 1.08 s | `tests/test_orch_loop.py` proof line |
+| measured handoff wake latency | 0.61 to 1.08 s | `tests/test_orch_loop.py` proof line on NUC2 |
 | handoff latency gate | < 15 s | `test_new_handoff_planned_within_15s` |
