@@ -92,7 +92,8 @@ f902016e7417ca457420b9059f66ec8ce65e19f992f6518b60d652728424c5ac    76636  plugi
 c5049fd502aa737be231c586deedd8deed134ad282fadc144e21b524096586bb    22253  review-signature/review_sig.py  | PR #4 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s4)
 cb92b0d040e1c6532ce0c120d2d432f90439715c3d2f79b007427a86e14fd37a    20355  review-signature/spec.md  | PR #4 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s4)
 7295e5832ad281640c3c65f0b26ee34cbcb820b379ad26e2516e2977f5113d2e    20934  review-signature/test_review_sig.py  | PR #4 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s4)
-a6d80e84846642e9c3eca54fbbbff15708ea0b960eaa73e81d41db73d77464fb     7143  rules/rules.md  | NUC3:Hermes/Memory/rules.md (Dec 26, reminder rule added)
+3f6540aa45e80790289839ccfddd4da3b871eb46a760a693c091831c13c3af44     2606  rules/HERMES-WAKE-PLAYBOOK.md  | PR #7 branch playbook/wake-dec26 (new file)
+40e4d27dfa6cabb0b2fba0e74ce64e2ad7cf66b2ecc84e91a6292e252bc99d2a     7309  rules/rules.md  | NUC3:Hermes/Memory/rules.md (Dec 26, reminder rule added)
 5675cacc31d4fdddadf731475858688323176543850760365a700bc5901b55ea      446  scripts/admin/admin-setup-hermes.ps1  | NUC3 live C:/AI/admin-setup-hermes.ps1 (Dec 25 admin fix)
 563c06f2e154b40fcdc1729fa984066bd1b34fbf7bcd59d97f7575724712150e      322  scripts/admin/startup-vbs/AI-device-router-worker.vbs  | NUC3 live Startup folder (Dec 25 elevated launcher)
 80e0a43a398d09151250f1be2089dde339dd76d3621ec98d169ee18c75f8b552      344  scripts/admin/startup-vbs/Hermes_web_autostart.vbs  | NUC3 live Startup folder (Dec 25 elevated launcher)
@@ -100,4 +101,4 @@ a6d80e84846642e9c3eca54fbbbff15708ea0b960eaa73e81d41db73d77464fb     7143  rules
 3b1c2a2b85a7523e3292438c269739f3eb0d8ef8cce842bfcd6b64bfc4560319    44507  tests/test_reviewer_slot_multi.py  | PR #2 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s2)
 bc96e523f7f56227aebbac3ff9e7d45bcc2d28f4640eb74f57d1ecef2d0e9cff     9912  vault/JOBS.md  | NUC2:Hermes/JOBS.md
 
-Total files: 99
+Total files: 100
