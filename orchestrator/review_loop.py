@@ -8,13 +8,15 @@ Loop for one PR:
   4. On PASS: Reviewer 2 (opus-5.6, Opus 5.6) reviews the same head SHA.
   5. On FAIL: apply or dispatch a fix, push, resolve the new head SHA, and start
      again from Reviewer 1 so both reviewers pass on the same head SHA.
-  6. Both PASS on the same SHA: merge the PR live and write one report line with
+  6. Both PASS on the same SHA, and Boss has named that SHA (--boss-ok-sha or
+     REVIEW_LOOP_BOSS_OK_SHA): merge the PR live and write one report line with
      the PR number, review rounds, findings fixed and the final merged SHA.
 
 CLI:
     python orchestrator/review_loop.py --pr <N> [--repo <path>] [--gh-repo <owner/name>]
         [--max-fix-rounds 3] [--reviewer-cmd-1 TEMPLATE] [--reviewer-cmd-2 TEMPLATE]
         [--fix-cmd TEMPLATE] [--merge-cmd TEMPLATE] [--report-file PATH]
+        --boss-ok-sha <sha>   (required before any merge runs; Boss's OK for that head SHA)
 
 Templates are argv templates (split with shlex) with placeholders {pr}, {sha},
 {reviewer}, {round} and {prompt_file}. A reviewer prints "REVIEW: PASS" or
@@ -347,7 +349,9 @@ class LiveAdapters:
     def __init__(self, repo_dir: str, gh_repo: str = "",
                  reviewer_cmds: Optional[Mapping[str, str]] = None,
                  fix_cmd: Optional[str] = None, merge_cmd: Optional[str] = None,
-                 review_timeout: int = 1500, fix_timeout: int = 1800) -> None:
+                 review_timeout: int = 1500, fix_timeout: int = 1800,
+                 boss_ok_sha: str = "") -> None:
+        self.boss_ok_sha = str(boss_ok_sha or "").strip().lower()
         self.repo_dir = repo_dir
         self.gh_repo = gh_repo or ""
         self.reviewer_cmds = dict(reviewer_cmds or {
@@ -452,6 +456,13 @@ class LiveAdapters:
         return FixOutcome(sha=new_sha, findings_fixed=len(findings))
 
     def merge(self, pr: int, sha: str) -> MergeOutcome:
+        # Boss OK gate: never merge without Boss naming this exact head SHA (or a prefix of it).
+        ok = self.boss_ok_sha
+        cur = str(sha or "").strip().lower()
+        if not ok or len(ok) < 7 or not cur.startswith(ok):
+            return MergeOutcome(False, None,
+                                "merge blocked: Boss OK naming this head SHA is required "
+                                "(--boss-ok-sha <sha> or REVIEW_LOOP_BOSS_OK_SHA)")
         argv = _fill(self.merge_cmd, {"pr": pr, "sha": sha})
         if self.gh_repo and self.merge_cmd == DEFAULT_MERGE_CMD:
             argv += ["--repo", self.gh_repo]
@@ -491,6 +502,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="argv template for the fixer")
     parser.add_argument("--merge-cmd", default=os.environ.get("REVIEW_LOOP_MERGE_CMD", DEFAULT_MERGE_CMD),
                         help="argv template for the merge step")
+    parser.add_argument("--boss-ok-sha", default=os.environ.get("REVIEW_LOOP_BOSS_OK_SHA", ""),
+                        help="head SHA Boss approved for merge (required before any merge runs)")
     parser.add_argument("--report-file", default="", help="append the report line to this file")
     return parser
 
@@ -513,6 +526,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         reviewer_cmds={REVIEWERS[0]: args.reviewer_cmd_1, REVIEWERS[1]: args.reviewer_cmd_2},
         fix_cmd=args.fix_cmd,
         merge_cmd=args.merge_cmd,
+        boss_ok_sha=args.boss_ok_sha,
     )
     loop = ReviewLoop(
         pr=args.pr,

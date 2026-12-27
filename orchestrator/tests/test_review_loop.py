@@ -421,16 +421,30 @@ class LiveAdapterTests(unittest.TestCase):
         with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
                 returncode=0, stdout="", stderr="")):
             with mock.patch.object(review_loop, "_gh", return_value=payload):
-                out = review_loop.LiveAdapters(".").merge(12, SHA1)
+                out = review_loop.LiveAdapters(".", boss_ok_sha=SHA1).merge(12, SHA1)
         self.assertTrue(out.merged)
         self.assertEqual(out.sha, SHA_MERGED)
 
     def test_merge_failure_returns_reason(self):
         with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
                 returncode=1, stdout="", stderr="checks are red")):
-            out = review_loop.LiveAdapters(".").merge(12, SHA1)
+            out = review_loop.LiveAdapters(".", boss_ok_sha=SHA1).merge(12, SHA1)
         self.assertFalse(out.merged)
         self.assertIn("checks are red", out.reason)
+
+    def test_merge_blocked_without_boss_ok_sha(self):
+        with mock.patch.object(review_loop, "_run") as run:
+            out = review_loop.LiveAdapters(".").merge(12, SHA1)
+        self.assertFalse(out.merged)
+        self.assertIn("Boss OK", out.reason)
+        run.assert_not_called()
+
+    def test_merge_blocked_when_boss_ok_sha_is_a_different_sha(self):
+        with mock.patch.object(review_loop, "_run") as run:
+            out = review_loop.LiveAdapters(".", boss_ok_sha=SHA2).merge(12, SHA1)
+        self.assertFalse(out.merged)
+        self.assertIn("Boss OK", out.reason)
+        run.assert_not_called()
 
 
 if __name__ == "__main__":
