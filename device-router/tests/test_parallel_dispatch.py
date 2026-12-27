@@ -519,6 +519,21 @@ class TestDispatcherParallel(unittest.TestCase):
         d.collect(cfg)
         self.assertEqual(j["state"], "queued", "dead evidence drops the pending hold; started past 120 s requeues")
 
+    def test_51c_running_retry_on_reused_key_stays_held_over_old_report_entry(self):
+        cfg = make_cfg(DEV2)
+        j = mkjob("j1")
+        j.update({"state": "running", "device": "nuc2", "key": "k1", "attempt": 2, "counted_attempts": 2,
+                  "started": time.time() - 600,
+                  "attempts": [{"key": "k1", "state": "failed", "exit": 1},
+                               {"key": "k1", "state": "running"}]})
+        env, d, _ = self.make(cfg, [j], {"nuc2": 50, "nuc3": 50})
+        d.reports = {"nuc2": {"at": time.time() + 5, "ram": 50, "worker_alive": True,
+                              "jobs": {"k1": {"state": "failed", "exit": 1}}, "pending": ["k1"]},
+                     "nuc3": {"at": time.time() + 5, "ram": 50, "worker_alive": True, "jobs": {}, "pending": []}}
+        d.collect(cfg)
+        self.assertEqual(j["state"], "running",
+                         "a newer running attempt on the same key stays held despite an old report entry")
+
     def test_53_dispatch_wait_rechecks_live_ram_and_launches_as_room_opens(self):
         cfg = make_cfg(DEV2, dispatch_wait_s=0.01, dispatch_wait_max_s=1.0)
         env, d, rep = self.make(cfg, [mkjob("j1")],

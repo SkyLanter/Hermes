@@ -52,8 +52,10 @@ threshold. Removed from `device-router/dispatcher.py`:
   `is_avoided`, `prune_avoided`, `avoided_map`, `note_device_failure`,
   `note_device_ok`, `avoid_mark_s`, `avoid_after_failures`); a past failure or an
   `avoid_device` header never marks or reorders a worker;
-- the stale pending hold and `pending_ttl_s` config key; a pending name in a
-  worker report no longer holds a job or adds projected RAM;
+- the age-based pending hold and the `pending_ttl_s` config key; a pending name
+  never projects RAM and never affects routing (can_take/pick), while a pending
+  name for a still-running attempt still blocks requeue so a live piece is not
+  dispatched twice;
 - there is no pre-estimate and no RAM reserve: a worker is eligible on its
   fresh live reading under 92% and nothing softer.
 

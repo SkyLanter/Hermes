@@ -848,8 +848,10 @@ class D:
         for a in (owner.get("attempts") or []):
             if a.get("key") == key:
                 last = a
-        if last is not None and last.get("state") in dead:
-            return False
+        # The router's own latest attempt for this key decides first: a newer running attempt
+        # (key reuse) stays held even when the worker report still carries an older terminal entry.
+        if last is not None:
+            return last.get("state") not in dead
         js = ((rep or {}).get("jobs") or {}).get(key)
         if isinstance(js, dict) and (js.get("state") in dead or js.get("exit") is not None):
             return False
