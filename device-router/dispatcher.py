@@ -81,7 +81,7 @@ DEFAULT_CFG = {
     "difficulty_map": {"hard": ["nuc2", "nuc3"], "easy": ["nuc2", "nuc3"]},
     "hard_keywords": ["game", "phaser", "code", "coding", "build", "playwright", "fix", "bug", "deploy", "app",
                       "script", "refactor", "test", "website", "heavy"],
-    "max_retries": 2, "max_attempts": 2, "stall_flag_min": 45, "stall_kill_min": 90, "heartbeat_s": 60, "offline_requeue_s": 90, "job_timeout_min": 240,
+    "max_retries": 2, "max_attempts": 2, "stall_flag_min": 45, "stall_kill_min": 90, "heartbeat_s": 60, "offline_requeue_s": 90, "offline_after_failed_polls": 3, "job_timeout_min": 240,
     "slack": {"enabled": True, "target": "slack:C0CQTK01328", "progress_min": 10, "status_min": 30},
     "review": {"enabled": True, "mode": "hermes-self", "pass_score": 9, "min_loops": 5, "max_loops": 2},
 }
@@ -138,17 +138,42 @@ def run(cmd, timeout=40, inp=None):
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
 
 
-def report(name, dev):
+REPORT_TIMEOUT_REMOTE_S = 60   # worker.py --report takes several seconds on a busy worker; 40 s timed out under load
+REPORT_TIMEOUT_LOCAL_S = 30
+REPORT_QUICK_RETRY_S = 10      # retry once only when the failed attempt returned fast (SSH hiccup), never double a long timeout
+
+
+def _report_once(name, dev, timeout):
     if dev.get("local"):
-        rc, out, err = run([sys.executable, WORKER, "--report"], 30)
+        rc, out, err = run([sys.executable, WORKER, "--report"], min(timeout, REPORT_TIMEOUT_LOCAL_S))
     else:
-        rc, out, err = run(SSH + [dev["ssh"], f"& '{PY_REMOTE}' {WORKER} --report"], 40)
+        rc, out, err = run(SSH + [dev["ssh"], f"& '{PY_REMOTE}' {WORKER} --report"], timeout)
     if rc != 0:
         return None
-    try:
-        rep = json.loads(out.strip().splitlines()[-1]); rep["at"] = time.time(); return rep
-    except Exception:
-        return None
+    # The report JSON is the last JSON-object line on stdout; ignore any noise lines (profiles, banners).
+    for line in reversed(out.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            rep = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(rep, dict):
+            rep["at"] = time.time()
+            return rep
+    return None
+
+
+def report(name, dev):
+    """One worker presence reading. A fast failed attempt (SSH handshake hiccup) is retried once."""
+    t0 = time.monotonic()
+    rep = _report_once(name, dev, REPORT_TIMEOUT_REMOTE_S)
+    if rep is not None:
+        return rep
+    if time.monotonic() - t0 <= REPORT_QUICK_RETRY_S:
+        return _report_once(name, dev, REPORT_TIMEOUT_REMOTE_S)
+    return None
 
 
 def push_brief(name, dev, key, src):
@@ -1512,11 +1537,20 @@ class D:
         else:
             with ThreadPoolExecutor(max_workers=len(names)) as ex:
                 got = list(ex.map(_one, names))
+        # A single slow or failed SSH poll must not flip a busy but healthy worker to offline: keep the
+        # last good report and only mark the device offline after offline_after_failed_polls failures in a row.
+        fails_all = getattr(self, "report_fails", None)
+        if fails_all is None:
+            fails_all = {}; self.report_fails = fails_all
+        max_fails = max(1, int(c.get("offline_after_failed_polls", 3) or 3))
         for name, rep in got:
             if rep is None:
+                fails_all[name] = fails_all.get(name, 0) + 1
                 self.down_since.setdefault(name, time.time())
-                self.reports.pop(name, None)
+                if fails_all[name] >= max_fails:
+                    self.reports.pop(name, None)
             else:
+                fails_all.pop(name, None)
                 self.down_since.pop(name, None)
                 self.reports[name] = rep
         return got
