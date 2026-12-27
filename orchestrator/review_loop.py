@@ -16,7 +16,8 @@ CLI:
     python orchestrator/review_loop.py --pr <N> [--repo <path>] [--gh-repo <owner/name>]
         [--max-fix-rounds 3] [--reviewer-cmd-1 TEMPLATE] [--reviewer-cmd-2 TEMPLATE]
         [--fix-cmd TEMPLATE] [--merge-cmd TEMPLATE] [--report-file PATH]
-        --boss-ok-sha <sha>   (required before any merge runs; Boss's OK for that head SHA)
+        --boss-ok-sha <sha>   (required before any merge runs; the full 40 hex head SHA Boss OKed,
+                               or REVIEW_LOOP_BOSS_OK_SHA; must equal the reviewed SHA exactly)
 
 Templates are argv templates (split with shlex) with placeholders {pr}, {sha},
 {reviewer}, {round} and {prompt_file}. A reviewer prints "REVIEW: PASS" or
@@ -132,12 +133,17 @@ def parse_verdict(text: str) -> ReviewOutcome:
     return ReviewOutcome(FAIL, findings)
 
 
+def _is_hex_sha(value: str) -> bool:
+    text = str(value or "").strip().lower()
+    return len(text) == 40 and all(ch in "0123456789abcdef" for ch in text)
+
+
 def _as_review(value: Any) -> ReviewOutcome:
     if isinstance(value, ReviewOutcome):
         return value
     if isinstance(value, Mapping):
         verdict = str(value.get("verdict") or value.get("status") or FAIL)
-        verdict = PASS if verdict.strip().upper() in ("PASS", "REVIEW: PASS", "OK") else FAIL
+        verdict = PASS if verdict.strip().upper() in ("PASS", "REVIEW: PASS") else FAIL
         raw = value.get("findings")
         if isinstance(raw, str):
             findings = tuple(line.strip() for line in raw.splitlines() if line.strip())
@@ -176,8 +182,11 @@ def _as_merge(value: Any, head_sha: str) -> MergeOutcome:
     if value is False or value is None:
         return MergeOutcome(False, None, "merge step returned no merged SHA")
     if isinstance(value, str):
-        sha = value.strip()
-        return MergeOutcome(bool(sha), sha or None, "" if sha else "empty merged SHA")
+        sha = value.strip().lower()
+        if _is_hex_sha(sha):
+            return MergeOutcome(True, sha)
+        return MergeOutcome(False, None,
+                            "merge step returned %r, not a verified 40 hex commit SHA" % value)
     if isinstance(value, Mapping):
         merged = value.get("merged") is True or value.get("ok") is True
         sha = value.get("sha") or value.get("merged_sha") or value.get("merge_commit")
@@ -188,6 +197,9 @@ def _as_merge(value: Any, head_sha: str) -> MergeOutcome:
         merged_sha = str(sha).strip() if sha else ""
         if not merged_sha:
             return MergeOutcome(False, None, reason or "merge reported merged=True with no merged SHA")
+        if not _is_hex_sha(merged_sha):
+            return MergeOutcome(False, None,
+                                "merge reported %r, not a verified 40 hex commit SHA" % merged_sha)
         return MergeOutcome(True, merged_sha, reason)
     raise TypeError("unsupported merge result: %r" % (value,))
 
@@ -313,6 +325,10 @@ class ReviewLoop:
                 return self._failed(sha, rounds, fixes,
                                     "PR #%d blocked: could not resolve head after fix" % self.pr,
                                     history)
+            if new_sha == sha:
+                return self._failed(sha, rounds, fixes,
+                                    "PR #%d blocked: fix round %d made no changes (head still %s)"
+                                    % (self.pr, fix_rounds, sha[:12]), history)
             history.append("fix round %d: %s fixed %d findings on %s, new head %s"
                            % (fix_rounds, name, int(fixed_count), sha[:12], new_sha[:12]))
             sha = new_sha
@@ -444,6 +460,13 @@ class LiveAdapters:
         prompt = self._prompt(pr, sha, PROMPT_HEAD)
         prompt_file = self._write_prompt(prompt)
         before_head, before_status = self._git_state()
+        if before_head != sha:
+            raise LoopError("checkout HEAD %s is not the reviewed SHA %s before review by %s"
+                            % ((before_head or "unknown")[:12], sha[:12], reviewer))
+        recheck = (self.resolve_head(pr) or "").strip()
+        if recheck != sha:
+            raise LoopError("PR #%d head moved from %s to %s while fetching the diff for %s"
+                            % (pr, sha[:12], (recheck or "unknown")[:12], reviewer))
         try:
             argv = _fill(template, {"pr": pr, "sha": sha, "reviewer": reviewer,
                                     "round": round_no, "prompt_file": prompt_file})
@@ -521,6 +544,11 @@ class LiveAdapters:
         if status.returncode != 0:
             raise LoopError("git status failed: %s" % status.stderr.strip()[:200])
         touched = protected_paths(status.stdout.splitlines())
+        ignored = _run(["git", "status", "--porcelain", "--ignored=matching"],
+                       self.repo_dir, timeout=60)
+        if ignored.returncode == 0:
+            touched += [p for p in protected_paths(ignored.stdout.splitlines())
+                        if p not in touched]
         after = _run(["git", "rev-parse", "HEAD"], self.repo_dir, timeout=60)
         after_sha = after.stdout.strip() if after.returncode == 0 else ""
         if after_sha and after_sha != sha:
@@ -530,7 +558,10 @@ class LiveAdapters:
                 raise LoopError("git diff failed: %s" % committed.stderr.strip()[:200])
             touched += [p for p in committed.stdout.splitlines() if _is_protected(p)]
         if touched:
-            raise LoopError("fixer touched protected path(s): %s" % ", ".join(touched))
+            _run(["git", "reset", "--hard", sha], self.repo_dir, timeout=120)
+            _run(["git", "clean", "-fd"], self.repo_dir, timeout=120)
+            raise LoopError("fixer touched protected path(s): %s (local checkout reset to %s)"
+                            % (", ".join(touched), sha[:12]))
         if status.stdout.strip():
             for git_args in (["git", "add", "-A"],
                              ["git", "commit", "-m",
@@ -562,10 +593,10 @@ class LiveAdapters:
         # Boss OK gate: never merge without Boss naming this exact head SHA (or a prefix of it).
         ok = self.boss_ok_sha
         cur = str(sha or "").strip().lower()
-        if not ok or len(ok) < 7 or not cur.startswith(ok):
+        if not ok or not _is_hex_sha(ok) or cur != ok:
             return MergeOutcome(False, None,
-                                "merge blocked: Boss OK naming this head SHA is required "
-                                "(--boss-ok-sha <sha> or REVIEW_LOOP_BOSS_OK_SHA)")
+                                "merge blocked: Boss OK naming this exact full head SHA is required "
+                                "(--boss-ok-sha <40 hex sha> or REVIEW_LOOP_BOSS_OK_SHA)")
         live = (self.resolve_head(pr) or "").strip()
         if live != sha:
             return MergeOutcome(False, None,
@@ -582,8 +613,13 @@ class LiveAdapters:
             return MergeOutcome(False, None,
                                 "merge blocked: PR #%d base is %r, not main "
                                 "(an empty or unknown base never merges)" % (pr, base))
+        if "{sha}" not in self.merge_cmd and "--match-head-commit" not in self.merge_cmd:
+            return MergeOutcome(False, None,
+                                "merge blocked: merge command must pin the reviewed SHA "
+                                "(use the {sha} placeholder or --match-head-commit)")
         argv = _fill(self.merge_cmd, {"pr": pr, "sha": sha})
-        if argv[:3] == ["gh", "pr", "merge"] and not any(
+        is_gh_merge = ("gh" in argv[:1] or "gh.exe" in argv[:1]) and "merge" in argv
+        if is_gh_merge and not any(
                 a == "--match-head-commit" or a.startswith("--match-head-commit=")
                 for a in argv):
             argv += ["--match-head-commit", sha]

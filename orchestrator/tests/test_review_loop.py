@@ -144,6 +144,18 @@ class HeadMoveBetweenReviewers(unittest.TestCase):
         self.assertEqual(h.merges, [])
 
 
+class NoChangeFixBlocks(unittest.TestCase):
+    def test_no_change_fix_blocks_instead_of_burning_rounds(self):
+        h = Harness({SHA1: {DEEPSEEK: FAIL}}, max_fix_rounds=3)
+        h.apply_fix = lambda reviewer, pr, sha, findings, fix_round: FixOutcome(sha=sha,
+                                                                               findings_fixed=0)
+        res = h.loop(pr=12).run()
+        self.assertEqual(res.status, "failed")
+        self.assertIn("made no changes", res.report_line)
+        self.assertEqual(h.merges, [])
+        self.assertEqual(len([e for e in h.events if e[0] == "review"]), 1)
+
+
 class FailThenPass(unittest.TestCase):
     def test_first_reviewer_fail_fix_then_pass(self):
         h = Harness({
@@ -336,6 +348,7 @@ class CliContract(unittest.TestCase):
         self.assertIn("--match-head-commit", args.merge_cmd)
         # reviewer 1 runs with tools disabled; reviewer 2 is pinned to the exact Opus 5.6 id
         self.assertIn('-t ""', args.reviewer_cmd_1)
+        self.assertIn("-m deepseek-v4.1-flash-1214", args.reviewer_cmd_1)
         self.assertIn('--tools ""', args.reviewer_cmd_2)
         self.assertIn("--model claude-opus-5-6", args.reviewer_cmd_2)
         self.assertNotIn('--tools ""', args.reviewer_cmd_1.replace('-t ""', ""))
@@ -446,6 +459,8 @@ class LiveAdapterTests(unittest.TestCase):
         adapters.resolve_head = lambda pr: SHA1
 
         def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            if argv[:2] == ["git", "rev-parse"]:
+                return SimpleNamespace(returncode=0, stdout=SHA1 + "\n", stderr="")
             if argv[0] == "git":
                 return SimpleNamespace(returncode=0, stdout="", stderr="")
             return SimpleNamespace(returncode=3, stdout="", stderr="limiter")
@@ -566,9 +581,38 @@ class LiveAdapterTests(unittest.TestCase):
         self.assertIsNone(out.sha)
         self.assertIn("no verified merged commit SHA", out.reason)
 
-    def test_custom_merge_cmd_without_match_head_commit_is_pinned(self):
+    def test_merge_cmd_without_sha_pin_is_refused(self):
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1,
                                             merge_cmd="gh pr merge {pr} --squash")
+        adapters.resolve_head = lambda pr: SHA1
+        with mock.patch.object(review_loop, "_gh", return_value="main\n"):
+            with mock.patch.object(review_loop, "_run") as run:
+                out = adapters.merge(12, SHA1)
+        self.assertFalse(out.merged)
+        self.assertIn("must pin the reviewed SHA", out.reason)
+        run.assert_not_called()
+
+    def test_boss_ok_prefix_shorter_than_full_sha_blocks(self):
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1[:12])
+        adapters.resolve_head = lambda pr: SHA1
+        with mock.patch.object(review_loop, "_run") as run:
+            out = adapters.merge(12, SHA1)
+        self.assertFalse(out.merged)
+        self.assertIn("full head SHA", out.reason)
+        run.assert_not_called()
+
+    def test_apply_fix_refuses_main_master_and_detached(self):
+        for branch in ("main", "master", "HEAD", ""):
+            adapters = review_loop.LiveAdapters(".")
+            with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                    returncode=0, stdout=branch + "\n", stderr="")):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.apply_fix("deepseek-1214", 12, SHA1, ("f",), 1)
+            self.assertIn("refusing to push from branch", str(ctx.exception))
+
+    def test_custom_merge_cmd_with_sha_flag_gets_match_head_commit(self):
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1,
+                                            merge_cmd="gh pr merge {pr} --squash --sha {sha}")
         adapters.resolve_head = lambda pr: SHA1
         captured = {}
 
@@ -620,6 +664,8 @@ class LiveAdapterTests(unittest.TestCase):
             self.assertFalse(review_loop._is_protected(path), path)
         hits = review_loop.protected_paths(["?? .env.local", "?? SOUL.md.bak", " M x.py"])
         self.assertEqual(sorted(hits), [".env.local", "SOUL.md.bak"])
+        ignored = review_loop.protected_paths(["!! .env.local", "!! node_modules/"])
+        self.assertEqual(ignored, [".env.local"])
 
     def test_as_review_bool_true_is_rejected(self):
         with self.assertRaises(TypeError):
@@ -751,7 +797,7 @@ class LiveAdapterTests(unittest.TestCase):
             self.assertIn("protected path", str(ctx.exception))
             self.assertEqual(git(repo, "rev-parse", "HEAD"), out.sha)
             self.assertEqual(git(remote, "rev-parse", "fixbranch"), out.sha)
-            (repo / "SOUL.md").unlink()
+            self.assertEqual(git(repo, "rev-parse", "HEAD"), out.sha)
 
             committer = root / "committer.py"
             committer.write_text(
@@ -784,7 +830,6 @@ class LiveAdapterTests(unittest.TestCase):
                 self.assertEqual(git(repo, "rev-parse", "HEAD"), out.sha)
                 self.assertEqual(git(remote, "rev-parse", "fixbranch"), out.sha)
                 self.assertNotIn(name, git(repo, "ls-tree", "-r", "--name-only", "HEAD"))
-                (repo / name).unlink()
 
 
 if __name__ == "__main__":
