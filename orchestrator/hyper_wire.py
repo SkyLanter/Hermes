@@ -22,6 +22,19 @@ from pathlib import Path
 
 REPO = "SkyLanter/Hermes"
 REVIEW_ACTIVE_MAX_S = 6 * 3600  # a review job with no status update for 6h is stale, not active
+WORKER_DOWN_WORDS = ("down", "offline", "error", "fail", "stopped", "dead", "unreachable", "missing")
+WORKER_UP_WORDS = ("% ram", "ready", "online", "ok")
+
+
+def worker_state(text):
+    """Stable worker state for the wake diff. RAM percent and job counts change every pass;
+    only up or down matters, so a worker that goes down or comes back is one real change."""
+    low = str(text or "").lower()
+    if any(w in low for w in WORKER_DOWN_WORDS):
+        return "down"
+    if any(w in low for w in WORKER_UP_WORDS):
+        return "up"
+    return " ".join(low.split())[:40] or "unknown"
 
 
 class RateLimited(Exception):
@@ -234,10 +247,13 @@ def host_tick(root, queue, results_root=None, log=lambda m: None, now=None, call
         provs = _read_json(od / "providers.json", []) or []
         qdir = Path(queue)
         qfiles = sorted(x.name for x in qdir.glob("*.md")) if qdir.is_dir() else []
+        ds = _read_json(qdir.parent / "device-router-status.json", {}) or {}
+        devs = ds.get("devices") if isinstance(ds, dict) and isinstance(ds.get("devices"), dict) else {}
         snap = {
             "plans": {str(pl.get("work_id") or pl.get("id")): {"state": pl.get("state"), "note": pl.get("note") or ""}
                       for pl in plans},
             "queue": qfiles,
+            "workers": {str(k): worker_state(v) for k, v in sorted(devs.items())},
             "prs": {str(pr.get("number")): {"state": pr.get("state"), "draft": bool(pr.get("isDraft")),
                                            "head": pr.get("headRefOid")} for pr in prs},
         }

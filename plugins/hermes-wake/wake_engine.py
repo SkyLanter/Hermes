@@ -235,7 +235,7 @@ WATCHER_FIELDS = (
 )
 
 DEFAULTS = {
-    "interval_seconds": 300,
+    "interval_seconds": 120,
     "nudge_poll_seconds": 2.0,
     "quiet_start_hour": 22,
     "quiet_end_hour": 7,
@@ -262,6 +262,8 @@ DEFAULTS = {
     "collector_bin": "",
     "collector_config": "",
     "collector_timeout_s": 15,
+    "orchestrator_dir": "",
+    "hyper_handoff": True,
     "nudge_cooldown_seconds": 0, "turn_active_seconds": 30,
 }
 
@@ -474,6 +476,12 @@ class WakeGuard:
         if self.last_wake_at is not None and (now - self.last_wake_at) < self.window_seconds:
             return "already_woke_this_window"
         return None
+
+    def retry_in(self, now):
+        """Seconds until the timer path is allowed again (0 when it is allowed now)."""
+        if self.last_wake_at is None:
+            return 0.0
+        return max(0.0, self.window_seconds - (float(now) - float(self.last_wake_at)))
 
     def record_wake(self, now):
         self.last_wake_at = float(now)
@@ -804,7 +812,10 @@ class FileNudgeSource:
             return []
         try:
             with os.scandir(self.inbox_dir) as it:
-                return sorted(e.name for e in it if e.is_file())
+                # Files written by this plugin's own hyper handoff never count as a new handoff
+                # nudge: acting must not wake the chat a second time for our own instruction.
+                return sorted(e.name for e in it if e.is_file()
+                              and not e.name.startswith("hyper-") and not e.name.endswith(".tmp"))
         except OSError:
             return []
 
@@ -1063,6 +1074,47 @@ def quiet_exemptions(note, snapshot, nudge_detail="", today=None):
 # engine
 # --------------------------------------------------------------------------- #
 
+def hyper_handoff_act(cfg):
+    """Default hyper action: hand one plain instruction to the orchestrator inbox.
+
+    The wake plugin never restarts a machine and never edits the live queue itself. Writing a
+    hermes-work-instruction/1 handoff into the orchestrator inbox is the supported action: the
+    orchestrator tick picks it up within seconds and relaunches, re-routes or dispatches.
+    Returns None when no inbox path is configured (the wake turn then states what is needed).
+    """
+    inbox = str((cfg or {}).get("inbox_dir") or "").strip()
+    if not inbox:
+        return None
+    goals = {
+        "fix": "Worker gateway {t} looks down or broken. Check it and bring it back without restarting any machine.",
+        "relaunch": "Job {t} looks blocked or failed. Check why and relaunch or re-route it now.",
+        "start_next_todo": "Nothing is running and work is waiting. Start the next open todo {t} now.",
+    }
+
+    def act(kind, target):
+        template = goals.get(str(kind))
+        if not template:
+            return False
+        d = Path(inbox)
+        d.mkdir(parents=True, exist_ok=True)
+        fp = hashlib.sha1((str(kind) + ":" + str(target)).encode("utf-8")).hexdigest()
+        now = datetime.now(timezone.utc)
+        wid = f"W-{now.astimezone(_tz((cfg or {}).get('note_tz_offset', -8))):%Y%m%d-%H%M%S}-{fp[:6]}"
+        path = d / ("hyper-" + wid + ".json")  # prefix: the wake nudge source skips our own files
+        if path.exists():
+            return True  # the same handoff is still waiting: never write it twice
+        ins = {"schema": "hermes-work-instruction/1", "id": wid, "from": "hermes-wake-hyper",
+               "to": "orchestrator", "created": now.isoformat(timespec="seconds"), "fingerprint": fp,
+               "idem_key": f"hyper-{kind}-{target}", "boss_words": "", "goal": template.format(t=str(target)),
+               "parts": [], "context": "sent by the 2-minute wake", "done_means": "", "priority": "high"}
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(ins, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+        return True
+
+    return act
+
+
 class WakeEngine:
     """One wake cycle. sink(prompt, meta) is the ONLY output path, hidden meta only."""
 
@@ -1099,6 +1151,7 @@ class WakeEngine:
         self._deferred_logged = set()
         self.hyper_state = {}
         self.last_report_marker = ""
+        self.hyper_handled = []
         self._load_state()
 
     def set_turn_active(self, active, now=None):
@@ -1138,6 +1191,8 @@ class WakeEngine:
         if isinstance(st.get("hyper_active"), dict):
             self.hyper_state = st["hyper_active"]
         self.last_report_marker = str(st.get("last_report_marker") or "")
+        if isinstance(st.get("hyper_handled"), list):
+            self.hyper_handled = [str(x) for x in (st.get("hyper_handled") or [])]
 
     def _save_state(self):
         if not self.state_path:
@@ -1163,6 +1218,7 @@ class WakeEngine:
                 "restart_pending": self.restart_pending,
                 "hyper_active": self.hyper_state,
                 "last_report_marker": self.last_report_marker,
+                "hyper_handled": self.hyper_handled,
             }
             self.state_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
         except OSError:
@@ -1321,7 +1377,13 @@ class WakeEngine:
         block = self.guard.timer_block(now)
         if block:
             # Keep filter and scan state uncommitted so the change fires once the guard frees up.
+            # Retry right when the window frees instead of a whole interval later: a nudge wake
+            # that landed inside the window must not skip the next 2-minute check.
+            wait = self.guard.retry_in(now)
+            self.last_timer_check = now - self.interval + min(self.interval, wait)
+            self._save_state()
             return {"fired": False, "reason": "timer", "suppressed": block, "changes": [],
+                    "retry_in_s": round(wait, 3),
                     "at": fmt_pt(now), "injected": False, "hidden": True, "sink_calls": self.sink_calls}
 
         snap = self._ensure_fields(self._collect_snapshot())
@@ -1396,20 +1458,46 @@ class WakeEngine:
     def _checked(self, snap):
         return sum(k in (snap or {}) for k in WATCHER_FIELDS) or len(snap or {})
 
+    def _orchestrator_dir(self):
+        """Folder holding hyper_active.py. Host-agnostic: config first, then the results parent."""
+        cfg = self.cfg
+        cands = [str(cfg.get("orchestrator_dir") or "").strip()]
+        results = str(cfg.get("results") or "").strip()
+        if results:
+            cands.append(str(Path(results).parent))
+        cands.append(str(Path(__file__).resolve().parents[2] / "orchestrator"))
+        for cand in cands:
+            if cand and (Path(cand) / "hyper_active.py").exists():
+                return Path(cand)
+        return None
+
     def _hyper_tick(self, snap, note, now):
         res = None
         try:
             import hyper_proactive as HP
             if not hasattr(self, "hyper"):
-                self.hyper = HP.HyperProactive(self.cfg.get("hyper_act"), self.cfg.get("hyper_report"), clock=self.clock,
-                                               tz_offset=self.cfg.get("note_tz_offset", -8)) if self.cfg.get("hyper_proactive") else None
+                act = self.cfg.get("hyper_act")
+                verbs = None
+                if act is None and self.cfg.get("hyper_handoff", True):
+                    act = hyper_handoff_act(self.cfg)
+                    if act is not None:
+                        verbs = {"fix": "handed gateway fix to the orchestrator for",
+                                 "relaunch": "handed relaunch to the orchestrator for",
+                                 "start_next_todo": "handed next todo to the orchestrator for"}
+                self.hyper = HP.HyperProactive(act, self.cfg.get("hyper_report"), clock=self.clock,
+                                               tz_offset=self.cfg.get("note_tz_offset", -8), verbs=verbs) if self.cfg.get("hyper_proactive") else None
+                if self.hyper is not None and self.hyper_handled:
+                    self.hyper.handled = set(self.hyper_handled)
             res = self.hyper.tick(snap, note, now=now) if self.hyper else None
+            if self.hyper is not None and isinstance(res, dict):
+                # Persist handled keys so a restart never re-acts or re-reports the same incident.
+                self.hyper_handled = sorted(self.hyper.handled)
         except Exception:
             res = None
         # Hyper active wake: report every real snapshot change at once (state survives restarts).
         try:
-            root = Path(__file__).resolve().parents[2] / "orchestrator"
-            if root.is_dir():
+            root = self._orchestrator_dir()
+            if root is not None:
                 import sys
                 if str(root) not in sys.path:
                     sys.path.append(str(root))
@@ -1552,7 +1640,8 @@ class WakeEngine:
         change_text = "\n".join("- " + str(c) for c in changes) if changes else "NO CHANGE since the last wake."
         hype = next((str(c) for c in changes if str(c).startswith("Hyper: ")), "")
         if hype:
-            change_text += f"\nHYPER REPORT LINE (post this one short line to Boss after acting): {hype}"
+            change_text += ("\nHYPER REPORT LINE (after you confirm the action was taken, post this one "
+                            f"short plain line to Boss): {hype}")
         note_text = self._note_text(note, note_status)
         snap_text = json.dumps(snapshot, sort_keys=True)[:6000]
         return (
@@ -1565,9 +1654,15 @@ class WakeEngine:
             "3) WHAT CHANGED:\n"
             f"{change_text}\n\n"
             f"4) LATEST JOB RESULTS ({self.cfg.get('results') or 'not configured'}):\n{results or '(none)'}\n\n"
-            "Do now: scan the above (read files only if you need more), then keep the Priority Todos, "
-            "Task Details, Background Info and Last Session Notes sections of the wake note up to date "
-            "(keep Boss's priorities and all task details).\n"
+            "Do now, on EVERY wake, even if nothing changed. Reading the snapshot above is NOT enough.\n"
+            "a) Read 01-RULES/PROACTIVE-PLAYBOOK.md.\n"
+            "b) Check all of these yourself, live: the queue, both workers (nuc2 and nuc3), open PRs and "
+            "failed or blocked pieces. Also check the todo list and goal progress.\n"
+            "c) If something is waiting, stuck or failed, ACT in this wake: relaunch the blocked piece, "
+            "re-route the work, dispatch the next item, or start the review. Reading or checking alone does not count.\n"
+            "d) Keep the Priority Todos, Task Details, Background Info and Last Session Notes sections of "
+            "the wake note up to date (keep Boss's priorities and all task details).\n"
+            "e) No spam: do not add extra lines. Follow step 5 below for the one required plain line to Boss.\n"
             "5) TELL BOSS NOW (required, do not wait to be asked):\n"
             f"- This wake fired because: {progress}.\n"
             + (f"- Open your reply with ONE short plain line to Boss about what changed or what you did "

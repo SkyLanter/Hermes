@@ -20,8 +20,8 @@ def watch(s):
          "prs": sorted({"#" + str(x).lstrip("#") for x in items if x not in (None, "")}),
          "queued": (s.get("router") or {}).get("queued", 0)}
 class HyperProactive:
- def __init__(self, act=None, report=None, interval_seconds=HYPER_INTERVAL_SECONDS, clock=None, tz_offset=-8):
-  self.act, self.report = act, report
+ def __init__(self, act=None, report=None, interval_seconds=HYPER_INTERVAL_SECONDS, clock=None, tz_offset=-8, verbs=None):
+  self.act, self.report, self.verbs = act, report, dict(verbs or {})
   self.clock = clock or (lambda: datetime.now(timezone.utc).timestamp())
   self.tz = timezone(timedelta(hours=float(tz_offset)))
   self.handled, self.pending = set(), []
@@ -56,6 +56,7 @@ class HyperProactive:
     if got: parts.append("needs " + verb + " " + ", ".join(got))
   else:
    for kind, verb in (("fix", "fixed"), ("relaunch", "relaunched"), ("start_next_todo", "started next todo")):
+    verb = self.verbs.get(kind, verb)
     got = [a["target"] + ("" if a["ok"] else " (failed)") for a in actions if a["kind"] == kind]
     if got: parts.append(verb + " " + ", ".join(got))
   clock = datetime.fromtimestamp(float(now), self.tz).strftime("%H:%M:%S PT")
