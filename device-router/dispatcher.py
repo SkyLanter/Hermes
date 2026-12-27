@@ -20,7 +20,9 @@ Routing (config.json, all values editable live):
 Results: C:\AI\shared\jobs\<id>\ (brief.md, status.json, result.md, output.txt, usage.json, review.md).
 Failures / lost / offline devices: re-queued up to max_retries (2). A dead dispatch (worker ended failed,
 exit 1, no output: gateway down signature) fails fast to state "needs-fix" on the first attempt, never
-retried. Kill switch: config.json "enabled": false
+retried. A failed review or failed check (self-review below the pass score, too few loops, or no self-score
+found in the finished result) also fails fast to state "needs-fix" in one step: no fix loop, no requeue,
+and the job is never left waiting open in needs-review. Kill switch: config.json "enabled": false
 or the file C:\AI\device-router\STOP (running jobs finish, nothing new starts).
 Model choice is NOT made here: every machine runs the same refusal-router plugin (synced), OpenKodo first.
 """
@@ -269,9 +271,10 @@ def notify_thread(c, text, job=None):
         log(f"SLACK-FAIL rc={rc} {err.strip()[:200]}")
 
 
-# ---- fail-fast for dead dispatches (gateway down signature) ----------------------------
+# ---- fail-fast to needs-fix (dead dispatch, failed review, failed check) ----------------
 NEEDS_FIX_STATE = "needs-fix"
 NEEDS_FIX_EXIT = 1
+NEEDS_FIX_KINDS = ("dispatch", "review", "check")
 
 
 def _exit_code(v):
@@ -576,25 +579,41 @@ class D:
         j["attempts"].append(a)
         return a
 
+    def _set_needs_fix(self, c, j, reason, kind, info=None, notice=None):
+        """One-step write to terminal state needs-fix: state, reason, history, attempt, notice, status.json."""
+        now = time.time()
+        j["state"] = NEEDS_FIX_STATE
+        j["reason"] = reason
+        payload = {"reason": reason, "kind": kind, "device": j.get("device"), "at": now}
+        if info:
+            payload.update(info)
+        j["needs_fix"] = payload
+        j["ended"] = now
+        j["history"].append({"t": now, "event": NEEDS_FIX_STATE, "kind": kind, "why": reason,
+                             "key": j.get("key"), "device": j.get("device")})
+        self.mark_attempt(j, j.get("key"), NEEDS_FIX_STATE, {"ended": now, "reason": reason})
+        log(f"NEEDS-FIX {j['id']} on {str(j.get('device')).upper()} key={j.get('key')}: {reason}")
+        notify_thread(c, notice or f"[device-router] NEEDS-FIX {j.get('title')} on {str(j.get('device')).upper()}: "
+                                   f"{reason}", j)
+        self.jstatus(j)
+
     def mark_needs_fix(self, c, j, state, exit_code, why=None):
         """Fail fast on a dead dispatch: state needs-fix on the first dead attempt, no retry."""
-        now = time.time()
         code = _exit_code(exit_code)
         reason = ("dead dispatch: worker ended %s exit %s with no output (gateway down signature); "
                   "marked needs-fix, not retried" % (state or "failed", exit_code))
         if why:
             reason += "; " + str(why)
-        j["state"] = NEEDS_FIX_STATE
-        j["reason"] = reason
-        j["needs_fix"] = {"reason": reason, "exit": code, "device": j.get("device"), "at": now}
-        j["ended"] = now
-        j["history"].append({"t": now, "event": NEEDS_FIX_STATE, "why": reason, "key": j.get("key"),
-                             "device": j.get("device")})
-        self.mark_attempt(j, j.get("key"), NEEDS_FIX_STATE, {"exit": code, "ended": now, "reason": reason})
-        log(f"NEEDS-FIX {j['id']} on {str(j.get('device')).upper()} key={j.get('key')}: {reason}")
-        notify_thread(c, f"[device-router] NEEDS-FIX {j.get('title')} on {str(j.get('device')).upper()}: "
-                         f"dead dispatch (exit {exit_code}, no output, gateway down signature); not retrying", j)
-        self.jstatus(j)
+        self._set_needs_fix(c, j, reason, "dispatch", {"exit": code},
+                            notice=f"[device-router] NEEDS-FIX {j.get('title')} on {str(j.get('device')).upper()}: "
+                                   f"dead dispatch (exit {exit_code}, no output, gateway down signature); not retrying")
+
+    def mark_needs_fix_review(self, c, j, why, kind="review", info=None):
+        """Fail fast on a failed review or failed check: one step to needs-fix, no fix loop, never waits open."""
+        reason = f"{kind} failed: {why}; marked needs-fix, not retried"
+        self._set_needs_fix(c, j, reason, kind, info,
+                            notice=f"[device-router] NEEDS-FIX {j.get('title')} on {str(j.get('device')).upper()}: "
+                                   f"{kind} failed ({why}); not retrying")
 
     def fail_job(self, c, j, why):
         j["state"] = "failed"
@@ -1078,7 +1097,6 @@ class D:
         j.pop("review_note", None)
         proto = self.is_prototype(j, d)
         pass_score = 7 if proto else int(rc_cfg.get("pass_score", 8))
-        max_loops = 0 if proto else int(rc_cfg.get("max_loops", 2))
         if score >= pass_score:
             j["state"] = "ready-for-qa"
             slack(c, f"[device-router] REVIEW PASS {j['title']}: {reviewer} {score}/10 - ready for Retard QA", j)
@@ -1090,20 +1108,9 @@ class D:
             self.drop_job(c, j, d, "dropped", reason,
                           f"[device-router] PROTOTYPE DROPPED {j['title']}: {reviewer} {score}/10 (needs 7) - concept dropped, no fix loop")
             return
-        if int(j.get("review_loops", 0)) < max_loops:
-            j["review_loops"] = int(j.get("review_loops", 0)) + 1
-            j["review_loop_pending"] = True
-            b = d / "brief.md"
-            b.write_text(b.read_text(encoding="utf-8") + f"\n\n## Review loop {j['review_loops']} ({reviewer} scored {score}/10). "
-                         "Fix everything in these notes, then rewrite result.md:\n\n" + out, encoding="utf-8")
-            j["state"] = "queued"
-            slack(c, f"[device-router] REVIEW {score}/10 {j['title']} - sent back to Hermes with {reviewer} notes (loop {j['review_loops']})", j)
-            log(f"REVIEW {j['id']} by {reviewer}: {score}/10 -> queued (fix loop {j['review_loops']}, not counted toward max_attempts)")
-            self.jstatus(j)
-            return
-        reason = f"{reviewer} {score}/10 after {j['review_loops']} fix loops"
-        self.drop_job(c, j, d, "parked", reason,
-                      f"[device-router] REVIEW FAIL {j['title']}: {score}/10 after {j['review_loops']} fix loops - parked, needs Retard")
+        # Fail fast: a failed review goes straight to needs-fix in one step, no fix loop and no parked wait.
+        self.mark_needs_fix_review(c, j, f"{reviewer} {score}/10 (needs {pass_score})", kind="review",
+                                   info={"reviewer": reviewer, "score": score, "pass_score": pass_score})
 
     def self_review(self, d):
         """Hermes self-review (Boss Dec 16 2026: Hermes reviews its own work on DeepSeek 1214; no Opus).
@@ -1153,44 +1160,39 @@ class D:
             return
         pass_score = float(rc_cfg.get("pass_score", 9))
         min_loops = int(rc_cfg.get("min_loops", 5))
-        max_loops = int(rc_cfg.get("max_loops", 2))
         for j in [x for x in self.jobs.values() if x["state"] == "needs-review"]:
             d = SHARED / j["id"]
             score, loops, note = self.self_review(d)
             if score is None:
-                msg = "waiting for Hermes self-score in result.md (Opus review removed)"
-                if j.get("review_note") != msg:
-                    j["review_note"] = msg
-                    log(f"SELF-REVIEW {j['id']}: {note}; left in needs-review")
-                    self.jstatus(j)
+                # Failed check: a finished job with no self-score never sits open in needs-review.
+                self.mark_needs_fix_review(c, j, note or "no self-score found", kind="check",
+                                           info={"reviewer": "hermes-self"})
                 continue
             loops_ok = loops is None or loops >= min_loops
+            ok = score >= pass_score and loops_ok
             (d / "review.md").write_text(
                 f"Reviewer: hermes-self (DeepSeek self-score)\n\nSelf-score: {score:g}/10\nLoops: {loops if loops is not None else 'not stated'}\n"
-                f"Pass rule: self-score >= {pass_score:g} and at least {min_loops} loops.\n", encoding="utf-8")
+                f"Pass rule: self-score >= {pass_score:g} and at least {min_loops} loops.\n"
+                f"Verdict: {'PASS' if ok else 'FAIL'}\n", encoding="utf-8")
             j["history"].append({"t": time.time(), "event": "review", "reviewer": "hermes-self", "score": score, "loops": loops})
             j["review_score"] = score
             j.pop("review_note", None)
-            if score >= pass_score and loops_ok:
+            if ok:
                 j["state"] = "ready-for-qa"
                 slack(c, f"[device-router] SELF-REVIEW PASS {j['title']}: Hermes self-score {score:g}/10 - ready for Retard QA", j)
                 log(f"SELF-REVIEW {j['id']}: {score:g}/10 loops={loops} -> ready-for-qa")
                 self.jstatus(j)
                 continue
-            why = f"self-score {score:g}/10" + ("" if loops_ok else f", only {loops} loops (<{min_loops})")
-            if int(j.get("review_loops", 0)) < max_loops:
-                j["review_loops"] = int(j.get("review_loops", 0)) + 1
-                j["review_loop_pending"] = True
-                b = d / "brief.md"
-                b.write_text(b.read_text(encoding="utf-8", errors="replace") + f"\n\n## Self-review loop {j['review_loops']} ({why}; needs >= {pass_score:g}/10 after >= {min_loops} loops). "
-                             "Re-test the real game (Playwright, 5 viewports, ads, console), fix what you find, and rewrite result.md with the new self-score and loop count.\n", encoding="utf-8")
-                j["state"] = "queued"
-                slack(c, f"[device-router] SELF-REVIEW {why} {j['title']} - sent back to Hermes (loop {j['review_loops']})", j)
-                log(f"SELF-REVIEW {j['id']}: {why} -> queued (fix loop {j['review_loops']})")
-                self.jstatus(j)
-                continue
-            self.drop_job(c, j, d, "parked", f"{why} after {j['review_loops']} fix loops",
-                          f"[device-router] SELF-REVIEW FAIL {j['title']}: {why} after {j['review_loops']} fix loops - parked, needs Retard")
+            parts = []
+            if score < pass_score:
+                parts.append(f"self-score {score:g}/10 below {pass_score:g}/10")
+            if not loops_ok:
+                parts.append(f"only {loops} loops (<{min_loops})")
+            why = ", ".join(parts) or "self-review failed"
+            # Fail fast: one step to needs-fix. No fix-loop requeue, no parked drop that waits on a person.
+            self.mark_needs_fix_review(c, j, why, kind="review",
+                                       info={"reviewer": "hermes-self", "score": score, "loops": loops,
+                                             "pass_score": pass_score, "min_loops": min_loops})
 
     # ---- main loop ----------------------------------------------------------------------------------------
     def refresh_reports(self, c):

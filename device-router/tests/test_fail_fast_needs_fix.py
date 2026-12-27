@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-fast needs-fix tests for dead dispatches (gateway down signature).
+"""Fail-fast needs-fix tests: dead dispatch, failed review and failed check paths.
 
 Run from the repo root:
     python device-router/tests/test_fail_fast_needs_fix.py
@@ -13,6 +13,13 @@ Stdlib unittest only. Covers:
   C. a second collect() does nothing (no second dead attempt is ever launched)
   D. non-signature failures (exit 2, or exit 1 with output) still requeue as before
   E. orchestrator: needs-fix is a BAD state; plan blocks at once with reason "piece N needs a fix"
+  F. dispatcher self-review fail (score below pass, too few loops): one step to needs-fix, no fix loop,
+     no requeue, no parked drop, no brief rewrite
+  G. dispatcher self-review check fail (no self-score found): needs-fix at once, never left open in
+     needs-review
+  H. external review fail (apply_review): needs-fix at once, no review loop, no drop
+  I. passing self-review still moves to ready-for-qa
+  J. orchestrator: a needs-fix piece is never auto-relaunched (no retry)
 """
 import copy
 import hashlib
@@ -55,6 +62,9 @@ disp = load_mod("staged_dispatcher_ff", STAGED / "device-router" / "dispatcher.p
 
 
 def _install_orch_stubs():
+    orch_dir = str(STAGED / "orchestrator")
+    if orch_dir not in sys.path:
+        sys.path.insert(0, orch_dir)
     rg = types.ModuleType("review_gate")
     rr = types.ModuleType("review_runner")
     rg.load_settings = lambda p: {}
@@ -223,10 +233,125 @@ class TestFailFast(unittest.TestCase):
         self.assertEqual(j["retries"], 1)
 
 
+class TestReviewFailFast(unittest.TestCase):
+    """A failed review or failed check lands the job row in needs-fix in one step."""
+
+    def make(self, result_md="Self-score: 6.5/10\nCompleted 2 loops\n", state="needs-review"):
+        env = DispEnv()
+        self.addCleanup(env.restore)
+        cfg = make_cfg()
+        cfg["review"] = dict(cfg["review"], enabled=True, pass_score=9, min_loops=5, max_loops=2)
+        j = running_job("j-rev", state=state, review=True)
+        d = env.install(cfg, [j])
+        folder = env.tmp / "shared" / "j-rev"
+        folder.mkdir(parents=True, exist_ok=True)
+        if result_md is not None:
+            (folder / "result.md").write_text(result_md, encoding="utf-8")
+        (folder / "brief.md").write_text("brief body\n", encoding="utf-8")
+        return env, d, cfg, j, folder
+
+    def test_failed_self_review_score_lands_in_needs_fix_one_step(self):
+        env, d, cfg, j, folder = self.make()
+        disp.D.review(d, cfg)
+        self.assertEqual(j["state"], "needs-fix")
+        self.assertEqual(j["needs_fix"]["kind"], "review")
+        self.assertEqual(j["needs_fix"]["reviewer"], "hermes-self")
+        self.assertEqual(j["needs_fix"]["score"], 6.5)
+        self.assertEqual(j["needs_fix"]["loops"], 2)
+        self.assertIn("self-score 6.5/10 below 9/10", j["reason"])
+        self.assertIn("only 2 loops (<5)", j["reason"])
+        self.assertIn("not retried", j["reason"])
+        self.assertEqual(j["retries"], 0)
+        self.assertEqual(int(j.get("review_loops", 0)), 0, "no fix loop is started")
+        self.assertFalse(j.get("review_loop_pending"), "never requeued for a fix loop")
+        self.assertEqual(folder.joinpath("brief.md").read_text(encoding="utf-8"), "brief body\n",
+                         "the brief is not rewritten with fix notes")
+        events = [h["event"] for h in j["history"]]
+        self.assertEqual(events, ["review", "needs-fix"])
+        self.assertEqual([a["state"] for a in j["attempts"]], ["needs-fix"])
+        self.assertFalse((env.tmp / "dropped").joinpath("j-rev.json").exists(), "not dropped or parked")
+        notices = [n["text"] for n in j.get("notices", [])]
+        self.assertTrue(any("NEEDS-FIX" in t and "review failed" in t and "not retrying" in t for t in notices), notices)
+        st = json.loads((folder / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(st["state"], "needs-fix")
+        self.assertEqual(st["needs_fix"]["kind"], "review")
+        self.assertIn("Verdict: FAIL", (folder / "review.md").read_text(encoding="utf-8"))
+        # One step: a second tick on the same jobs finds nothing in needs-review to retry.
+        disp.D.review(d, cfg)
+        self.assertEqual(j["state"], "needs-fix")
+        self.assertEqual(int(j.get("review_loops", 0)), 0)
+        self.assertEqual(len([h for h in j["history"] if h["event"] == "needs-fix"]), 1)
+        self.assertEqual([x["id"] for x in d.jobs.values() if x["state"] == "queued"], [])
+
+    def test_failed_self_review_loops_only_lands_in_needs_fix(self):
+        env, d, cfg, j, folder = self.make("Self-score: 9.5/10\nCompleted 2 loops\n")
+        disp.D.review(d, cfg)
+        self.assertEqual(j["state"], "needs-fix")
+        self.assertEqual(j["needs_fix"]["kind"], "review")
+        self.assertIn("only 2 loops (<5)", j["reason"])
+        self.assertNotIn("below 9/10", j["reason"])
+
+    def test_missing_self_score_marks_needs_fix_check_not_left_open(self):
+        env, d, cfg, j, folder = self.make("all good, no score here\n")
+        self.assertEqual(j["state"], "needs-review")
+        disp.D.review(d, cfg)
+        self.assertEqual(j["state"], "needs-fix")
+        self.assertEqual(j["needs_fix"]["kind"], "check")
+        self.assertIn("check failed", j["reason"])
+        self.assertIn("no self-score found", j["reason"])
+        self.assertIn("not retried", j["reason"])
+        self.assertEqual(j["retries"], 0)
+        self.assertEqual(int(j.get("review_loops", 0)), 0)
+        self.assertNotIn("review_note", j)
+        events = [h["event"] for h in j["history"]]
+        self.assertEqual(events, ["needs-fix"])
+        st = json.loads((folder / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(st["state"], "needs-fix")
+        self.assertEqual(st["needs_fix"]["kind"], "check")
+
+    def test_missing_result_marks_needs_fix_check(self):
+        env, d, cfg, j, folder = self.make(None)
+        disp.D.review(d, cfg)
+        self.assertEqual(j["state"], "needs-fix")
+        self.assertEqual(j["needs_fix"]["kind"], "check")
+
+    def test_passing_self_review_still_ready_for_qa(self):
+        env, d, cfg, j, folder = self.make("Self-score: 9.5/10\nCompleted 5 loops\n")
+        disp.D.review(d, cfg)
+        self.assertEqual(j["state"], "ready-for-qa")
+        self.assertNotIn("needs_fix", j)
+        self.assertIn("Verdict: PASS", (folder / "review.md").read_text(encoding="utf-8"))
+
+    def test_failed_external_review_lands_in_needs_fix_no_loop(self):
+        env, d, cfg, j, folder = self.make(state="needs-review")
+        cfg["review"] = dict(cfg["review"], max_loops=2)
+        d.apply_review(cfg, cfg["review"], j, folder, "box-reviewer", "SCORE: 6\nneeds work\n")
+        self.assertEqual(j["state"], "needs-fix")
+        self.assertEqual(j["needs_fix"]["kind"], "review")
+        self.assertEqual(j["needs_fix"]["reviewer"], "box-reviewer")
+        self.assertEqual(int(j.get("review_loops", 0)), 0)
+        self.assertFalse(j.get("review_loop_pending"))
+        self.assertIn("not retried", j["reason"])
+        self.assertEqual([h["event"] for h in j["history"]], ["review", "needs-fix"])
+        st = json.loads((folder / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(st["state"], "needs-fix")
+
+
 class TestOrchestratorNeedsFix(unittest.TestCase):
     def test_needs_fix_is_bad_state(self):
         self.assertIn("needs-fix", orch.BAD)
         self.assertEqual(orch.BAD_PHRASES["needs-fix"], "needs a fix")
+
+    def test_needs_fix_piece_is_not_relaunched(self):
+        self.assertNotIn("needs-fix", orch.hyper_proactive.BAD_STATES,
+                         "a needs-fix piece is marked for a fix, never auto-relaunched")
+        plan = {"briefs": [{"stem": "p1", "queued": True}]}
+        stuck = orch.hyper_proactive.plan_relaunches(plan, {"p1": "needs-fix"})
+        self.assertEqual(stuck, {})
+        self.assertEqual(plan["briefs"][0]["stem"], "p1")
+        self.assertNotIn("relaunches", plan["briefs"][0])
+        self.assertNotIn("relaunch_of", plan["briefs"][0])
+    
 
     def test_plan_blocks_on_first_needs_fix_and_report_reason_is_plain(self):
         tmp = Path(tempfile.mkdtemp(prefix="ff_orch_"))
