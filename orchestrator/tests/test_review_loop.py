@@ -315,6 +315,7 @@ class CliContract(unittest.TestCase):
         self.assertEqual(args.gh_repo, "")
         self.assertIn("{prompt_file}", args.reviewer_cmd_1)
         self.assertIn("claude", args.reviewer_cmd_2)
+        self.assertIn("--match-head-commit", args.merge_cmd)
 
     def test_main_runs_loop_prints_report_and_writes_file(self):
         class FakeLive:
@@ -452,6 +453,18 @@ class LiveAdapterTests(unittest.TestCase):
         self.assertTrue(out.merged)
         self.assertEqual(out.sha, SHA_MERGED)
 
+    def test_merge_blocked_when_merged_head_differs(self):
+        payload = json.dumps({"mergedAt": "2026-12-26T10:00:00Z",
+                              "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA2})
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
+        adapters.resolve_head = lambda pr: SHA1
+        with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                returncode=0, stdout="", stderr="")):
+            with mock.patch.object(review_loop, "_gh", return_value=payload):
+                out = adapters.merge(12, SHA1)
+        self.assertFalse(out.merged)
+        self.assertIn("not the reviewed SHA", out.reason)
+
     def test_merge_blocked_when_head_moved(self):
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
         adapters.resolve_head = lambda pr: SHA2
@@ -564,6 +577,27 @@ class LiveAdapterTests(unittest.TestCase):
                 with self.assertRaises(review_loop.LoopError) as ctx:
                     adapters4.apply_fix("deepseek-1214", 7, SHA1, ("bug four",), 4)
             self.assertIn("not the reviewed SHA", str(ctx.exception))
+
+            (repo / "dirty.txt").write_text("x\n", encoding="utf-8")
+            adapters5 = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters5.apply_fix("deepseek-1214", 7, out.sha, ("bug five",), 5)
+            self.assertIn("not clean before fix", str(ctx.exception))
+            (repo / "dirty.txt").unlink()
+
+            soul_fixer = root / "soul_fixer.py"
+            soul_fixer.write_text("open('SOUL.md', 'w').write('changed')\n", encoding="utf-8")
+            soul_template = '"%s" "%s"' % (
+                sys.executable.replace("\\", "/"), str(soul_fixer).replace("\\", "/"))
+            adapters6 = review_loop.LiveAdapters(str(repo), fix_cmd=soul_template)
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters6.apply_fix("deepseek-1214", 7, out.sha, ("bug six",), 6)
+            self.assertIn("protected path", str(ctx.exception))
+            self.assertEqual(git(repo, "rev-parse", "HEAD"), out.sha)
+            self.assertEqual(git(remote, "rev-parse", "fixbranch"), out.sha)
+            (repo / "SOUL.md").unlink()
 
 
 if __name__ == "__main__":

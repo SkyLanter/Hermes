@@ -74,7 +74,8 @@ DEFAULT_FIX_CMD = (
     "hermes chat -Q --provider custom:openkodo -m deepseek-v4.1-flash-1214 "
     "--query-file {prompt_file}"
 )
-DEFAULT_MERGE_CMD = "gh pr merge {pr} --squash"
+DEFAULT_MERGE_CMD = "gh pr merge {pr} --squash --match-head-commit {sha}"
+PROTECTED_BASENAMES = frozenset({"soul.md", ".env"})
 
 
 class LoopError(RuntimeError):
@@ -347,6 +348,20 @@ def _fill(template: str, values: Mapping[str, Any]) -> list:
     return [token.format(**values) for token in shlex.split(template)]
 
 
+def protected_paths(status_lines: Iterable[str]) -> list:
+    """Return porcelain paths that the runner must never commit (SOUL.md, .env)."""
+    hits = []
+    for line in status_lines:
+        path = line[3:].strip() if len(line) > 3 else ""
+        if " -> " in path:
+            path = path.split(" -> ")[-1].strip()
+        path = path.strip('"')
+        base = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if base in PROTECTED_BASENAMES:
+            hits.append(path)
+    return hits
+
+
 class LiveAdapters:
     """Real adapters: gh CLI for PR state/merge, command templates for review and fix."""
 
@@ -439,6 +454,12 @@ class LiveAdapters:
         if live_head != sha:
             raise LoopError("PR #%d head moved from %s to %s before fix"
                             % (pr, sha[:12], (live_head or "unknown")[:12]))
+        before_status = _run(["git", "status", "--porcelain"], self.repo_dir, timeout=60)
+        if before_status.returncode != 0:
+            raise LoopError("git status failed: %s" % before_status.stderr.strip()[:200])
+        if before_status.stdout.strip():
+            raise LoopError("working tree is not clean before fix: %s"
+                            % before_status.stdout.strip()[:200])
         suffix = "\nFindings from %s on %s:\n%s\n" % (
             reviewer, sha, "\n".join("%d. %s" % (i + 1, f) for i, f in enumerate(findings)))
         prompt = self._prompt(pr, sha, FIX_PROMPT_HEAD, suffix)
@@ -459,6 +480,9 @@ class LiveAdapters:
         status = _run(["git", "status", "--porcelain"], self.repo_dir, timeout=60)
         if status.returncode != 0:
             raise LoopError("git status failed: %s" % status.stderr.strip()[:200])
+        touched = protected_paths(status.stdout.splitlines())
+        if touched:
+            raise LoopError("fixer touched protected path(s): %s" % ", ".join(touched))
         if status.stdout.strip():
             for git_args in (["git", "add", "-A"],
                              ["git", "commit", "-m",
@@ -509,6 +533,11 @@ class LiveAdapters:
             raise LoopError("gh pr view returned invalid JSON") from exc
         if not data.get("mergedAt"):
             return MergeOutcome(False, None, "PR is not merged after the merge command")
+        merged_head = str(data.get("headRefOid") or "").strip()
+        if merged_head != sha:
+            return MergeOutcome(False, None,
+                                "PR #%d merged head %s is not the reviewed SHA %s"
+                                % (pr, (merged_head or "unknown")[:12], sha[:12]))
         commit = data.get("mergeCommit") or {}
         merged_sha = str(commit.get("oid") or "").strip()
         if not merged_sha:
