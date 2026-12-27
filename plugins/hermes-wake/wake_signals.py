@@ -28,6 +28,30 @@ def _hdr(hdr):
     if parts and parts[0].lower() in KNOWN_ST:
         hst = parts[0].lower(); rest = parts[1] if len(parts) > 1 else ""
     return hid[:80], hst, hp, rest.strip()[:60]
+def _sections(text):
+    """Split a results report into (heading, body) pairs on '## ' lines."""
+    out, k, buf = [], None, []
+    for ln in text.splitlines():
+        if ln.startswith("## "):
+            if k is not None: out.append((k, "\n".join(buf)))
+            k, buf = ln[3:].strip()[:120], []
+        elif k is not None: buf.append(ln)
+    if k is not None: out.append((k, "\n".join(buf)))
+    return out
+def job_states(text):
+    """Per '## ' section state fields: {job_id: {title, state, progress, verdict}}."""
+    out = {}
+    for hdr, b in _sections(text):
+        k, hst, hpg, title = _hdr(hdr)
+        st, vd, pg = ST.search(b), VD.search(b), None
+        for ln in b.splitlines():
+            if re.search(r"\b(?:state|status|progress|step)\b", ln, re.I):
+                pg = PG.search(ln)
+                if pg: break
+        out[k[:120]] = {"title": title, "state": hst or (st.group(1).strip().lower() if st else ""),
+                        "progress": hpg or (pg.group(0) if pg else ""),
+                        "verdict": re.sub(r"\s+", " ", vd.group(1).strip().lower())[:60] if vd else ""}
+    return out
 def _t(p):
     try: return Path(p).read_text(encoding="utf-8", errors="replace") if p else ""
     except OSError: return ""
@@ -35,26 +59,14 @@ def _j(p):
     try: return json.loads(Path(p).read_text(encoding="utf-8", errors="replace"))
     except (OSError, ValueError, TypeError): return {}
 def snapshot(c):
-    s, rt, k, buf, bl = {}, _t(c.get("results")), None, [], []
+    s, rt = {}, _t(c.get("results"))
     if rt:
         s["results:sha"] = hashlib.sha256(rt.encode("utf-8", "replace")).hexdigest()[:16]
-        for ln in rt.splitlines():
-            if ln.startswith("## "):
-                if k is not None: bl.append((k, "\n".join(buf)))
-                k, buf = ln[3:].strip()[:120], []
-            elif k is not None: buf.append(ln)
-        if k is not None: bl.append((k, "\n".join(buf)))
-        for hdr, b in bl:
-            k, hst, hpg, title = _hdr(hdr)
-            if title: s["job:%s:head" % k] = title
-            st, vd, pg = ST.search(b), VD.search(b), None
-            for ln in b.splitlines():
-                if re.search(r"\b(?:state|status|progress|step)\b", ln, re.I):
-                    pg = PG.search(ln)
-                    if pg: break
-            s["job:%s:state" % k] = hst or (st.group(1).strip().lower() if st else "")
-            s["job:%s:progress" % k] = hpg or (pg.group(0) if pg else "")
-            s["job:%s:verdict" % k] = re.sub(r"\s+", " ", vd.group(1).strip().lower())[:60] if vd else ""
+        for k, d in job_states(rt).items():
+            if d.get("title"): s["job:%s:head" % k] = d["title"]
+            s["job:%s:state" % k] = d["state"]
+            s["job:%s:progress" % k] = d["progress"]
+            s["job:%s:verdict" % k] = d["verdict"]
     for ln in _t(c.get("jobs_md")).splitlines():
         if not ln.strip().startswith("|"): continue
         cells = [x.strip() for x in ln.strip().strip("|").split("|")]
