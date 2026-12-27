@@ -162,6 +162,19 @@ class RunLoopTest(unittest.TestCase):
         self.mod.run_loop(d, sleep=sleep, max_steps=7)
         self.assertEqual(sleeps, [0.25, 0.5, 1.0, 2.0, 4.0, 5.0])
 
+    def test_queued_no_progress_backs_off_after_60_ticks(self):
+        d = FakeDispatcher(queued=1, slots=0)
+        sleeps = []
+
+        def sleep(s):
+            sleeps.append(s)
+            d.now += s
+
+        self.mod.run_loop(d, sleep=sleep, max_steps=80)
+        self.assertEqual(d.launches, [])
+        self.assertEqual(sleeps[:60], [0.05] * 60)
+        self.assertTrue(all(s == 0.25 for s in sleeps[60:]), sleeps[55:])
+
     def test_kill_switch_paused_backs_off_instead_of_hot_looping_queued_work(self):
         d = FakeDispatcher(queued=3)
         sleeps = []
