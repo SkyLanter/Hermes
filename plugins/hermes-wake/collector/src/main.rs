@@ -131,12 +131,10 @@ fn main() {
     };
     let now = now_override.unwrap_or_else(collect::now_unix);
     let cache_path = status_cache_path.as_ref().map(std::path::PathBuf::from);
-    let (snap, _cache_info) = status_cache::load_or_collect(
-        cache_path.as_deref(),
-        now,
-        cache_max_age,
-        |n| collect::collect(&cfg, n),
-    );
+    let (snap, _cache_info) =
+        status_cache::load_or_collect(cache_path.as_deref(), now, cache_max_age, |n| {
+            collect::collect(&cfg, n)
+        });
 
     if let Some(op) = &compare_path {
         match fs::read_to_string(op) {
@@ -144,7 +142,12 @@ fn main() {
                 Ok(prev) => {
                     let changed = collect::changed_fields(&prev, &snap);
                     if changed.is_empty() {
-                        println!("UNCHANGED stable_hash={}", snap.get("stable_hash").and_then(|x| x.as_str()).unwrap_or(""));
+                        println!(
+                            "UNCHANGED stable_hash={}",
+                            snap.get("stable_hash")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                        );
                     } else {
                         println!("CHANGED fields={}", changed.join(","));
                     }
