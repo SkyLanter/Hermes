@@ -40,8 +40,8 @@ DEFAULT_CONFIG = {
     "max_fix_attempts": 2,
     "max_merge_attempts": 3,
     "max_transient_errors": 5,
-    "stale_lease_s": 1800,
-    "lock_stale_s": 1800,
+    "stale_lease_s": 3600,  # above fix_timeout_s (1800); a lease covers one adapter call
+    "lock_stale_s": 7200,   # above review_timeout_s + fix_timeout_s (3300); refreshed each step
     "merge_policy": "boss_ok",  # Boss OK naming the exact head SHA is always required; "auto" is refused
     "require_checks": True,
     "priority_prs": [12, 13, 15, 20, 24, 25, 26, 27, 28],
@@ -120,6 +120,16 @@ class StateLock:
                 pass
             self.held = False
         return False
+
+    def refresh(self):
+        """Heartbeat: bump the lock timestamp so a long tick is never taken over as stale."""
+        if not self.held:
+            return
+        try:
+            self.path.write_text(json.dumps({"pid": self._pid, "at": float(self._clock())}),
+                                  encoding="utf-8")
+        except OSError:
+            pass
 
 
 def _iso(ts):
@@ -233,6 +243,7 @@ class PrReviewLoop:
             cfg.update(config)
         self.cfg = cfg
         self._clock = now
+        self._lock = None
         self.state = load_state(self.state_path)
 
     # -- clock / helpers -------------------------------------------------
@@ -245,6 +256,13 @@ class PrReviewLoop:
 
     def _save(self):
         save_state(self.state_path, self.state, now=self._t())
+
+    def _heartbeat(self, rec=None):
+        """Refresh the tick lock (and the running lease when given) before/after adapter calls."""
+        if self._lock is not None:
+            self._lock.refresh()
+        if rec is not None and rec.get("lease"):
+            rec["lease"]["at"] = self._t()
 
     def _history(self, rec, event, detail=""):
         rec["history"].append({"at": _iso(self._t()), "stage": rec["stage"], "event": event, "detail": str(detail)[:400]})
@@ -302,12 +320,14 @@ class PrReviewLoop:
     def tick(self, numbers):
         """Advance each listed PR by one step. Saves state after each PR. Never raises for a PR error."""
         try:
-            with StateLock(self.state_path, float(self.cfg.get("lock_stale_s") or 1800), self._t):
+            with StateLock(self.state_path, float(self.cfg.get("lock_stale_s") or 7200), self._t) as lock:
+                self._lock = lock
                 if self.state_path.exists():
                     # Re-read under the lock so a tick never races another writer with stale state.
                     self.state = load_state(self.state_path)
                 results = []
                 for raw in numbers:
+                    self._heartbeat()  # keep lock fresh across a multi-step tick
                     number = int(raw)
                     key = str(number)
                     rec = self.state["prs"].get(key)
@@ -336,31 +356,43 @@ class PrReviewLoop:
                     summaries.append(self._summary(rec, step))
             return {"ok": True, "busy": True, "detail": str(exc), "updated_at": _iso(self._t()),
                     "prs": summaries}
+        finally:
+            self._lock = None
 
     def status(self):
         return {"ok": True, "updated_at": self.state.get("updated_at"),
                 "prs": [self._summary(rec, None) for _, rec in sorted(self.state["prs"].items())]}
 
     def reset(self, number):
-        """Manual unblock: start the PR again from deepseek_review with fresh counters."""
+        """Manual unblock: start the PR again from deepseek_review with fresh counters.
+
+        Takes the same state lock as tick and re-reads the state under it, so a reset never
+        races a running tick.
+        """
         key = str(int(number))
-        rec = self.state["prs"].get(key)
-        if rec is None:
-            raise StateError(f"PR {key} is not in state")
-        rec["stage"] = "deepseek_review"
-        rec["status"] = "pending"
-        rec["blocked_reason"] = None
-        rec["lease"] = None
-        rec["head_sha"] = ""
-        rec["transient_errors"] = 0
-        rec["deepseek"] = _new_reviewer()
-        rec["opus"] = _new_reviewer()
-        rec["merge"] = {"attempts": 0, "last_error": None, "merged_sha": None}
-        rec["reported"] = {"merged": False, "blocked": False}
-        rec.pop("last_report_error", None)
-        self._history(rec, "manual_reset", key)
-        self._save()
-        return self._summary(rec, None)
+        try:
+            with StateLock(self.state_path, float(self.cfg.get("lock_stale_s") or 7200), self._t):
+                if self.state_path.exists():
+                    self.state = load_state(self.state_path)
+                rec = self.state["prs"].get(key)
+                if rec is None:
+                    raise StateError(f"PR {key} is not in state")
+                rec["stage"] = "deepseek_review"
+                rec["status"] = "pending"
+                rec["blocked_reason"] = None
+                rec["lease"] = None
+                rec["head_sha"] = ""
+                rec["transient_errors"] = 0
+                rec["deepseek"] = _new_reviewer()
+                rec["opus"] = _new_reviewer()
+                rec["merge"] = {"attempts": 0, "last_error": None, "merged_sha": None}
+                rec["reported"] = {"merged": False, "blocked": False}
+                rec.pop("last_report_error", None)
+                self._history(rec, "manual_reset", key)
+                self._save()
+                return self._summary(rec, None)
+        except LockBusy as exc:
+            raise StateError(f"PR {key} reset skipped: {exc}") from exc
 
     # -- state machine ---------------------------------------------------
     def _advance(self, rec, number):
@@ -463,10 +495,12 @@ class PrReviewLoop:
         rec["lease"] = {"stage": rec["stage"], "sha": sha, "at": self._t()}
         rec["status"] = "running"
         self._save()
+        self._heartbeat(rec)
         try:
             res = self._call("review", rv, number, sha, pr) or {}
         except Exception as exc:
             res = {"verdict": "error", "why": f"{type(exc).__name__}: {exc}"}
+        self._heartbeat(rec)
         rec["lease"] = None
         if not isinstance(res, dict):
             res = {"verdict": "error", "why": "review adapter returned no dict"}
@@ -514,6 +548,7 @@ class PrReviewLoop:
         rec["lease"] = {"stage": rec["stage"], "sha": sha, "at": self._t()}
         rec["status"] = "running"
         self._save()
+        self._heartbeat(rec)
         try:
             res = self._call("fix", rv, number, sha, r.get("notes") or "", pr) or {}
         except FixerUnavailable as exc:
@@ -521,6 +556,7 @@ class PrReviewLoop:
             return self._block(rec, f"{rv} fixer unavailable: {exc}")
         except Exception as exc:
             res = {"pushed": False, "error": f"{type(exc).__name__}: {exc}"}
+        self._heartbeat(rec)
         rec["lease"] = None
         if not isinstance(res, dict):
             res = {"pushed": False, "error": "fix adapter returned no dict"}
@@ -546,6 +582,8 @@ class PrReviewLoop:
         reason = merge_gate_reason(rec, pr, sha, cfg)
         if reason:
             self._history(rec, "merge_gate_blocked", reason)
+            if reason.startswith("unknown merge policy"):
+                return self._block(rec, f"config error: {reason}")
             if reason in MERGE_WAIT_REASONS:
                 rec["status"] = "waiting"
                 return {"event": "merge_wait", "detail": reason}
@@ -562,10 +600,12 @@ class PrReviewLoop:
         rec["lease"] = {"stage": "merge", "sha": sha, "at": self._t()}
         rec["status"] = "running"
         self._save()
+        self._heartbeat(rec)
         try:
             res = self._call("merge", number, sha, pr) or {}
         except Exception as exc:
             res = {"merged": False, "error": f"{type(exc).__name__}: {exc}"}
+        self._heartbeat(rec)
         rec["lease"] = None
         if not isinstance(res, dict):
             res = {"merged": False, "error": "merge adapter returned no dict"}

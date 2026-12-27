@@ -48,10 +48,10 @@ fix or `reset`).
 | `max_fix_attempts` | 2 | Tries for the fixer to push a new commit for one FAIL verdict. |
 | `max_merge_attempts` | 3 | Merge calls that failed or were not confirmed. |
 | `max_transient_errors` | 5 | Consecutive `get_pr` adapter errors before the PR blocks (retried while below the cap). |
-| `stale_lease_s` | 1800 | A `running` lease older than this is treated as a crashed step and counts as one attempt. Fresh leases are skipped (`busy`). |
-| `lock_stale_s` | 1800 | Age after which the tick's exclusive state lock file is treated as left by a crashed tick and taken over. |
+| `stale_lease_s` | 3600 | A `running` lease older than this (above `fix_timeout_s` 1800) is treated as a crashed step and counts as one attempt. Fresh leases are skipped (`busy`). |
+| `lock_stale_s` | 7200 | Age after which the tick's exclusive state lock file is treated as left by a crashed tick and taken over (above `review_timeout_s` + `fix_timeout_s` = 3300; the lock is refreshed as a heartbeat each step and around every adapter call). |
 | `boss_login` | `"SkyLanter"` | The only GitHub login whose PR body or comment `Boss OK: <sha>` line counts as Boss's OK. |
-| `merge_policy` | `boss_ok` | Boss OK naming the exact head SHA is required on every merge; any value other than `boss_ok` is refused (`unknown merge policy`) and never merges. |
+| `merge_policy` | `boss_ok` | Boss OK naming the exact head SHA is required on every merge; any value other than `boss_ok` blocks the PR at the merge gate (`unknown merge policy`) and never merges or re-reviews. |
 | `require_checks` | true | All status checks must be SUCCESS, SKIPPED or NEUTRAL and at least one check must exist. |
 | `priority_prs` | 12,13,15,20,24,25,26,27,28 | PR numbers the loop handles when `--prs` is not given. |
 | `repo` | `""` | `owner/name`, e.g. `SkyLanter/Hermes`. |
@@ -101,7 +101,9 @@ One JSON file, schema `hermes-pr-review-loop/1`:
   owns it); a lease older than `stale_lease_s` is cleared and counts as one attempt.
 - A whole tick holds an exclusive lock file `<state>.lock` (created with O_CREAT|O_EXCL).
   A second overlapping tick gets `busy` instead of racing; the state file is re-read under
-  the lock before advancing. A lock older than `lock_stale_s` is taken over once.
+  the lock before advancing. The lock timestamp is refreshed as a heartbeat before each PR
+  step and around every adapter call, and a lock older than `lock_stale_s` is taken over
+  once. `reset` takes the same lock and re-reads the state under it before saving.
 - `history` is capped at the newest 200 entries per PR.
 - Merged or blocked PRs are reported once (`reported` flags); a report whose adapter call
   failed is not marked reported and is retried on the next tick. Later ticks are no-ops once
@@ -207,13 +209,14 @@ CLI.
 python -m unittest discover -s orchestrator/tests -p "test_pr_review_loop.py" -v
 ```
 
-54 tests cover: full PASS path on both reviewers and same SHA, DeepSeek FAIL then
+58 tests cover: full PASS path on both reviewers and same SHA, DeepSeek FAIL then
 fix push then re-review, Opus FAIL then fix push returning to DeepSeek on the new
 SHA, stale/wrong-SHA verdict rejection, head change between reviews, every merge gate
 (draft, checks, Boss OK for the exact SHA, opus/deepseek SHA mismatch, refused auto
-policy), Boss OK author filtering, diff-cap refusal, fixer notes cleanup, state lock
-concurrency/stale-takeover and fresh-state read, retry caps (fix rounds, fix attempts,
-review attempts, merge attempts, transient get_pr errors), report retry after failure,
-fixer unavailable, state persistence and resume, corrupt state, lease busy/expiry, closed
-and already-merged PRs, report-once, manual reset, multiple PRs, CLI
-contract helpers, and tick exit codes (0 progressing, 2 blocked, 1 usage error).
+policy blocking cleanly), Boss OK author filtering, diff-cap refusal, prompt-dir and fixer
+notes cleanup, state lock concurrency/stale-takeover/heartbeat/reset and fresh-state read,
+retry caps (fix rounds, fix attempts, review attempts, merge attempts, transient get_pr
+errors), report retry after failure, fixer unavailable, state persistence and resume,
+corrupt state, lease busy/expiry, closed and already-merged PRs, report-once, manual
+reset, multiple PRs, CLI contract helpers, and tick exit codes (0 progressing, 2 blocked,
+1 usage error).

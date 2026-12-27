@@ -331,15 +331,30 @@ class MergeGatingTests(LoopTestBase):
         self.assertEqual(res["stage"], "done")
         self.assertEqual(self.merges(), [("merge", 12, SHA_A)])
 
-    def test_auto_policy_is_refused_and_never_merges_without_boss_ok(self):
+    def test_auto_policy_is_refused_and_blocks_without_merge(self):
         loop = self.make_loop(merge_policy="auto")
         self._advance_to_merge(loop)
         self.fake.prs[12]["boss_ok"] = False
         res = self.step(loop)
-        self.assertEqual(res["step"]["event"], "merge_reroute")
-        self.assertIn("unknown merge policy", res["step"]["detail"])
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("unknown merge policy", res["blocked_reason"])
         self.assertEqual(self.merges(), [])
-        self.assertNotEqual(res["stage"], "done")
+        self.assertEqual(self.reviews("deepseek"), [("review", "deepseek", 12, SHA_A)])
+        self.assertEqual(self.reviews("opus"), [("review", "opus", 12, SHA_A)])
+
+    def test_unknown_policy_blocks_on_first_tick_without_any_calls(self):
+        loop = self.make_loop(merge_policy="auto")
+        rec = eng.new_record("SkyLanter/Hermes", 12)
+        rec["head_sha"] = SHA_A
+        rec["stage"] = "merge"
+        rec["deepseek"].update(sha=SHA_A, verdict="pass")
+        rec["opus"].update(sha=SHA_A, verdict="pass")
+        loop.state["prs"]["12"] = rec
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("unknown merge policy", res["blocked_reason"])
+        self.assertEqual(self.merges(), [])
+        self.assertEqual(self.reviews(), [])
 
     def test_merge_failure_retried_then_cap_blocks(self):
         loop = self.make_loop()
@@ -405,6 +420,42 @@ class ConcurrencyTests(LoopTestBase):
         loop2.state["prs"].pop("12", None)  # stale in-memory view
         res = self.step(loop2)
         self.assertEqual(res["status"], "closed")
+
+    def test_lock_is_refreshed_between_pr_steps(self):
+        lock = Path(str(self.state_path) + ".lock")
+        self.fake.prs[13] = _pr(SHA_A, 13)
+        seen = {}
+
+        def deeps12(fake, number, sha):
+            self.now[0] = 1500.0
+            return {"verdict": "pass"}
+
+        def deeps13(fake, number, sha):
+            seen["at"] = json.loads(lock.read_text(encoding="utf-8"))["at"]
+            return {"verdict": "pass"}
+
+        self.fake.review_q["deepseek"] = [deeps12, deeps13]
+        loop = self.make_loop(priority_prs=[12, 13])
+        loop.tick([12, 13])
+        self.assertEqual(seen.get("at"), 1500.0)
+
+    def test_reset_takes_state_lock_and_rereads(self):
+        loop = self.make_loop(max_review_attempts=1)
+        self.fake.review_q["deepseek"] = [RuntimeError("boom")]
+        self.run_until(loop)
+        lock = Path(str(self.state_path) + ".lock")
+        lock.write_text(json.dumps({"pid": 999, "at": 1000.0}), encoding="utf-8")
+        with self.assertRaises(eng.StateError):
+            loop.reset(12)
+        self.assertEqual(json.loads(self.state_path.read_text(encoding="utf-8"))["prs"]["12"]["stage"], "blocked")
+        lock.unlink()
+        saved = json.loads(self.state_path.read_text(encoding="utf-8"))
+        saved["prs"]["12"]["blocked_reason"] = "edited elsewhere"
+        self.state_path.write_text(json.dumps(saved), encoding="utf-8")
+        out = loop.reset(12)
+        self.assertEqual(out["stage"], "deepseek_review")
+        self.assertIsNone(out["blocked_reason"])
+        self.assertFalse(lock.exists())
 
 
 class ReportRetryTests(LoopTestBase):
@@ -532,6 +583,18 @@ class LiveAdapterTests(unittest.TestCase):
         self.assertEqual(res["verdict"], "error")
         self.assertEqual(res["sha"], SHA_A)
         self.assertIn("over the", res["why"])
+
+    def test_review_cleans_prompt_dir_when_command_fails(self):
+        import tempfile as tf
+        ad = self.cli.LiveAdapters("SkyLanter/Hermes", {"reviewers": {
+            "opus": {"provider": "custom:openkodo", "model": "opus-5.6", "cli": "claude"}}})
+        before = set(Path(tf.gettempdir()).glob("prloop-*"))
+        from unittest import mock
+        with mock.patch.object(self.cli, "_gh", lambda args, timeout=90: "diff"):
+            with self.assertRaises(self.cli.AdapterError):
+                ad.review("opus", 42, SHA_A, {"title": "T", "body": ""})
+        after = set(Path(tf.gettempdir()).glob("prloop-*"))
+        self.assertEqual(after - before, set())
 
     def test_fix_removes_notes_dir(self):
         seen = {}

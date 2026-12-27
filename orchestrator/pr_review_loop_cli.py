@@ -167,19 +167,25 @@ class LiveAdapters:
         }
         try:
             import review_runner
-            prompt_file = Path(tempfile.mkdtemp(prefix="prloop-")) / f"{reviewer}-{number}-{sha[:10]}.prompt.md"
-            prompt_file.write_text(prompt, encoding="utf-8")
-            argv, stdin_text = review_runner.command(settings, prompt_file)
         except ImportError as exc:
             raise AdapterError("review_runner.py must sit beside this script") from exc
-        except ValueError as exc:
-            raise AdapterError(str(exc)) from exc
+        prompt_dir = None
+        prompt_file = None
         try:
+            prompt_dir = Path(tempfile.mkdtemp(prefix="prloop-"))
+            prompt_file = prompt_dir / f"{reviewer}-{number}-{sha[:10]}.prompt.md"
+            prompt_file.write_text(prompt, encoding="utf-8")
+            try:
+                argv, stdin_text = review_runner.command(settings, prompt_file)
+            except ValueError as exc:
+                raise AdapterError(str(exc)) from exc
             p = _run(argv, timeout=int(self.cfg.get("review_timeout_s", 1500)), stdin_text=stdin_text)
         finally:
             try:
-                prompt_file.unlink()
-                prompt_file.parent.rmdir()
+                if prompt_file is not None:
+                    prompt_file.unlink()
+                if prompt_dir is not None:
+                    prompt_dir.rmdir()
             except OSError:
                 pass
         head_now = str(self.get_pr(number).get("headRefOid") or "")
