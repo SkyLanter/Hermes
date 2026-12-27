@@ -125,3 +125,21 @@ finished reports and due items. Tests: 42 cases in `tests/test_wake_signals.py`.
 The RESULTS headings cache in `FileNudgeSource` keys on `(mtime_ns, size)`. A same-length
 rewrite that lands inside one filesystem timestamp tick could be missed; the inbox scan is
 deliberately not cached so a new handoff always fires on the next poll.
+
+## Actionable wake decision (2-min wake no longer always SILENT)
+
+Two causes made the 2-minute wake fire on noise and still reply `[SILENT]`:
+
+1. `_claude_limit` returned the raw limit file text when no line contained `5h`. The live
+   `claude-limit-nuc1.txt` is `key=value` (`five_hour_used=...`) with a `read_at_pt` stamp, so
+   every poll looked changed (`limits.claude.text`) and woke the chat on nothing.
+   Now semantic `key=value` fields are parsed and `read_at_*`/timestamp lines are dropped.
+2. `_build_prompt` never asked for an action, so the turn read the diff and answered `[SILENT]`.
+   `actionable_items(changes, snapshot, note, today)` classifies blocked/failed/stuck work,
+   offline devices, queued router work, inbox handoffs, new results and due todos.
+   When that list is non-empty the prompt shows `ACTIONABLE ITEMS` and requires a real action
+   first (then one plain line to Boss, and `Do NOT reply [SILENT]`). `meta["actionable"]` and
+   the result dict carry the same list. An unchanged tick (including a limit timestamp-only
+   rewrite) still returns `suppressed: no_change` with zero prompts.
+
+Tests: `tests/test_wake_actionable_silent.py` (6 cases; 5 fail on main before the fix).
