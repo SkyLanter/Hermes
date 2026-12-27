@@ -138,7 +138,8 @@ class DispEnv:
         d.down_since = {}
         d.last_status_post = 0
         d.avoided = {}
-        d.pending_since = {}
+        d.pending_seen = {}
+        d.pending_logged = set()
         d.device_failures = {}
         d.review = lambda c: None
         self.d = d
@@ -488,18 +489,80 @@ class TestDispatcherParallel(unittest.TestCase):
         d.note_device_failure(cfg, "nuc2", "exit=1")
         self.assertTrue(d.is_avoided("nuc2"))
 
-    def test_52_stale_pending_entry_expires_and_job_is_requeued(self):
+    def _rep(self, pending, ram=50, jobs=None):
+        return {"at": time.time() + 5, "ram": ram, "worker_alive": True,
+                "jobs": copy.deepcopy(jobs or {}), "pending": list(pending)}
+
+    def test_52_pending_entry_for_running_job_is_held_past_ttl_not_requeued(self):
+        # Opus 5.6 review: a pending name for a still-running piece that the worker legitimately
+        # holds past pending_ttl_s must NOT be requeued (that risks a duplicate dispatch).
         cfg = make_cfg(DEV2, pending_ttl_s=5)
         j = mkjob("j1")
         j.update({"state": "running", "device": "nuc2", "key": "j1__a1", "attempt": 1,
                   "counted_attempts": 1, "started": time.time() - 600})
         env, d, _ = self.make(cfg, [j], {"nuc2": 50, "nuc3": 50})
-        d.pending_since = {("nuc2", "j1__a1"): time.time() - 60}
-        d.reports = {"nuc2": {"at": time.time() + 5, "ram": 50, "worker_alive": True, "jobs": {}, "pending": ["j1__a1"]},
-                     "nuc3": {"at": time.time() + 5, "ram": 50, "worker_alive": True, "jobs": {}, "pending": []}}
+        d.pending_seen = {("nuc2", "j1__a1"): time.time() - 600}
+        d.reports = {"nuc2": self._rep(["j1__a1"]), "nuc3": self._rep([])}
         d.collect(cfg)
-        self.assertEqual(j["state"], "queued", "stale pending entry must not hold a job forever")
-        self.assertIn("stale pending", j["history"][-1].get("why", ""))
+        self.assertEqual(j["state"], "running", "age alone must never requeue a validly held piece")
+        self.assertEqual(d.live_pending("nuc2"), ["j1__a1"], "no dead evidence, so the pending name stays live")
+
+    def test_52b_pending_entry_for_dead_piece_is_dropped_and_job_requeued(self):
+        cfg = make_cfg(DEV2)
+        j = mkjob("j1")
+        j.update({"state": "running", "device": "nuc2", "key": "j1__a1", "attempt": 1,
+                  "counted_attempts": 1, "started": time.time() - 600})
+        env, d, _ = self.make(cfg, [j], {"nuc2": 50, "nuc3": 50})
+        # Worker report already shows the piece ended with an exit code: phantom pending, dead evidence.
+        d.reports = {"nuc2": self._rep(["j1__a1"], jobs={"j1__a1": {"state": "failed", "exit": 1}}),
+                     "nuc3": self._rep([])}
+        d.collect(cfg)
+        self.assertEqual(j["state"], "queued", "dead pending entry no longer holds the job")
+
+    def test_52c_pending_entry_for_finished_cancelled_or_orphan_piece_is_dropped(self):
+        done = mkjob("j-done")
+        done.update({"key": "k-done", "state": "done"})
+        cancel = mkjob("j-cancel")
+        cancel.update({"key": "k-cancel", "state": "cancelled"})
+        live = mkjob("j-live")
+        live.update({"key": "k-live", "state": "running", "device": "nuc2", "attempt": 1})
+        env, d, _ = self.make(make_cfg(DEV2), [done, cancel, live], {"nuc2": 50, "nuc3": 50})
+        d.reports = {"nuc2": self._rep(["k-done", "k-cancel", "k-orphan", "k-live"]),
+                     "nuc3": self._rep([])}
+        self.assertEqual(d.live_pending("nuc2"), ["k-live"],
+                         "finished, cancelled and unowned names are dropped; nothing holds on them")
+
+    def test_52d_dead_attempt_is_dropped_but_running_retry_with_same_key_stays_protected(self):
+        # Key reuse: the latest attempt with the key is the running one, so the pending name is live.
+        j = mkjob("j1")
+        j.update({"state": "running", "device": "nuc2", "key": "k1", "attempt": 2, "counted_attempts": 2,
+                  "started": time.time() - 30, "attempts": [
+                      {"key": "k1", "state": "failed", "exit": 1},
+                      {"key": "k1", "state": "running"}]})
+        env, d, _ = self.make(make_cfg(DEV2), [j], {"nuc2": 50, "nuc3": 50})
+        d.reports = {"nuc2": self._rep(["k1"]), "nuc3": self._rep([])}
+        self.assertEqual(d.live_pending("nuc2"), ["k1"], "a running retry must keep its pending protection")
+        j["state"] = "queued"
+        j["attempts"] = [{"key": "k1", "state": "failed", "exit": 1}]
+        self.assertEqual(d.live_pending("nuc2"), [], "a queued job after a dead attempt is not held pending")
+
+    def test_52f_can_take_and_pick_have_no_pending_projection_math(self):
+        src = inspect.getsource(disp.D.can_take) + inspect.getsource(disp.D.pick)
+        for banned in ("pending_pct", "projected"):
+            self.assertNotIn(banned, src.lower(), "projection term %r returned to can_take/pick" % banned)
+        full = Path(disp.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("pending_pct", full, "pending_pct projection math returned to dispatcher.py")
+
+    def test_52e_pruned_pending_list_is_stable_across_polls(self):
+        done = mkjob("j-done")
+        done.update({"key": "k-done", "state": "done"})
+        nxt = mkjob("j-next")
+        nxt.update({"key": "k-next", "state": "running", "device": "nuc2", "attempt": 1})
+        env, d, _ = self.make(make_cfg(DEV2), [done, nxt], {"nuc2": 50, "nuc3": 50})
+        d.reports = {"nuc2": self._rep(["k-done", "k-next"]), "nuc3": self._rep([])}
+        self.assertEqual(d.live_pending("nuc2"), ["k-next"])
+        self.assertEqual(d.live_pending("nuc2"), ["k-next"], "dropped name stays dropped on later polls")
+        self.assertNotIn(("nuc2", "k-done"), d.pending_seen)
 
     def test_53_dispatch_wait_rechecks_live_ram_and_launches_as_room_opens(self):
         cfg = make_cfg(DEV2, dispatch_wait_s=0.01, dispatch_wait_max_s=1.0)

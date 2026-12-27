@@ -15,7 +15,10 @@ Routing (config.json, all values editable live):
     room, a short bounded wait loop re-reads memory so the next piece leaves the moment room opens.
   * Soft avoid marks (avoid_device header or repeated failures) only reorder workers and expire (8 min); an
     expired or stale mark is cleared and never holds a job. A single failure never avoids a worker.
-  * Pending entries from a worker report expire after pending_ttl_s so a stale pending name cannot hold a job.
+  * Pending entries from a worker report are pruned by evidence, never by age alone: a name is dropped when
+    the piece finished, was cancelled or died (router job state, latest attempt state, or the worker report
+    job entry has a terminal state or exit code), or when no router job owns the name. A pending name for a
+    still-running job is held (no duplicate dispatch) however long the worker legitimately holds it.
   * If no device has room, the job stays queued; one full device never blocks a later job from another device.
 Results: C:\AI\shared\jobs\<id>\ (brief.md, status.json, result.md, output.txt, usage.json, review.md).
 Failures / lost / offline devices: re-queued up to max_retries (2). Kill switch: config.json "enabled": false
@@ -44,7 +47,9 @@ AVOID_MARK_S = 480.0       # soft avoid mark: 8 minutes, never blocks all routin
 AVOID_AFTER_FAILURES = 3   # only repeated failures add a soft avoid mark; one failure never does
 DISPATCH_WAIT_S = 0.25     # short wait between live RAM re-checks when all workers are full
 DISPATCH_WAIT_MAX_S = 5.0  # cap on the wait loop per tick
-PENDING_TTL_S = 300.0      # a pending name older than this in worker reports is stale and ignored
+PENDING_TTL_S = 300.0      # kept for config compatibility; pending names are pruned by evidence, not age
+PENDING_DEAD_STATES = {"done", "failed", "cancelled", "superseded", "ready-for-qa", "review-failed",
+                       "dropped", "parked", "needs-fix", "blocked"}
 FORBIDDEN_DEVICES = {"scar", "acer"}  # never selected, even if a config enables them
 # The head NUC 1 device coordinates only and never takes a dispatched job.
 HEAD_DEVICES = {"nuc", "nuc1", "nuc-1", "nuc_1", "head"}
@@ -395,7 +400,8 @@ class D:
         self.down_since = {}
         self.last_status_post = 0
         self.avoided = st.get("avoided", {})
-        self.pending_since = {}
+        self.pending_seen = {}          # (device, pending key) -> first seen; dropped when the name leaves the report
+        self.pending_logged = set()     # (device, pending key) already logged as stale
         self.device_failures = {}
         self.prune_avoided()
         for j in self.jobs.values():
@@ -844,6 +850,74 @@ class D:
             log(f"REQUEUE {j['id']} ({why}) retry {j['retries']} counted_attempts={counted}/{cap}")
         self.jstatus(j)
 
+    # ---- pending names: pruned by evidence, never by age alone ------------------------------------------
+    def _pending_is_stale(self, name, key, rep=None):
+        """True when the piece behind a worker report pending name finished, died, was cancelled, or no
+        router job owns the name. A still-running job's latest attempt is never stale on age alone."""
+        key = str(key or "").strip()
+        if not key:
+            return True
+        owner = None
+        for j in self.jobs.values():
+            keys = [j.get("key")] + [a.get("key") for a in (j.get("attempts") or [])]
+            if key in [k for k in keys if k]:
+                owner = j
+                break
+        if owner is None:
+            return True  # orphan: no router job owns this pending name, nothing it could hold
+        if owner.get("state") in PENDING_DEAD_STATES:
+            return True
+        # Key reuse: only the latest attempt with this key decides; a running retry must stay protected.
+        last = None
+        for a in (owner.get("attempts") or []):
+            if a.get("key") == key:
+                last = a
+        if last is not None and last.get("state") in PENDING_DEAD_STATES and owner.get("state") != "running":
+            return True
+        rep = rep if rep is not None else (self.reports.get(name) or {})
+        js = ((rep.get("jobs") or {}) if isinstance(rep, dict) else {}).get(key)
+        if isinstance(js, dict) and (js.get("state") in PENDING_DEAD_STATES or js.get("exit") is not None):
+            return True
+        return False
+
+    def live_pending(self, name, rep=None):
+        """Pending names from a worker report that are still live. A name is dropped only on evidence:
+        its piece is finished, cancelled or dead, or no router job owns it. A pending name for a
+        still-running job is kept however long the worker holds it, so a valid hold is never requeued
+        into a duplicate dispatch. Room is always judged on the fresh RAM reading only."""
+        rep = rep if rep is not None else (self.reports.get(name) or {})
+        raw = rep.get("pending") or []
+        if not isinstance(raw, list):
+            raw = []
+        now = time.time()
+        seen_map = getattr(self, "pending_seen", None)
+        if not isinstance(seen_map, dict):
+            seen_map = {}
+            self.pending_seen = seen_map
+        logged = getattr(self, "pending_logged", None)
+        if not isinstance(logged, set):
+            logged = set()
+            self.pending_logged = logged
+        live, live_pairs = [], set()
+        for item in raw:
+            key = str(item)
+            pair = (name, key)
+            if self._pending_is_stale(name, key, rep):
+                seen_map.pop(pair, None)
+                if pair not in logged:
+                    logged.add(pair)
+                    log(f"PENDING-DROP {name} {key} (piece finished, dead, cancelled or unowned)")
+                continue
+            live.append(key)
+            live_pairs.add(pair)
+            seen_map.setdefault(pair, now)
+            logged.discard(pair)
+        for pair in [p for p in list(seen_map) if isinstance(p, tuple) and p[0] == name and p not in live_pairs]:
+            seen_map.pop(pair, None)
+        for pair in [p for p in list(logged) if isinstance(p, tuple) and p[0] == name and p not in live_pairs]:
+            logged.discard(pair)
+        return live
+
     def collect(self, c):
         for j in list(self.jobs.values()):
             if j["state"] != "running":
@@ -861,19 +935,8 @@ class D:
             if js is None:
                 if PAUSED.exists():
                     continue
-                if j["key"] in rep.get("pending", []):
-                    # Pending names expire: a stale pending entry must never hold a job forever.
-                    if not isinstance(getattr(self, "pending_since", None), dict):
-                        self.pending_since = {}
-                    pkey = (name, j["key"])
-                    seen = self.pending_since.setdefault(pkey, time.time())
-                    if time.time() - seen <= float(c.get("pending_ttl_s", PENDING_TTL_S)):
-                        continue
-                    self.pending_since.pop(pkey, None)
-                    self.requeue(c, j, "stale pending on worker")
+                if j["key"] in self.live_pending(name, rep):
                     continue
-                if isinstance(getattr(self, "pending_since", None), dict):
-                    self.pending_since.pop((name, j["key"]), None)
                 if time.time() - j["started"] > 120:
                     self.requeue(c, j, "job vanished on worker")
                 continue
@@ -1154,6 +1217,7 @@ class D:
                 self.reports.pop(name, None)
             else:
                 self.down_since.pop(name, None)
+                rep["pending"] = self.live_pending(name, rep)
                 self.reports[name] = rep
 
     def has_live_worker(self, c):
@@ -1200,6 +1264,7 @@ class D:
                     placed = True
                     rep = report(name, c["devices"].get(name, {}))  # fresh reading right after the launch
                     if rep:
+                        rep["pending"] = self.live_pending(name, rep)
                         self.reports[name] = rep
                     else:
                         self.reports.pop(name, None)
