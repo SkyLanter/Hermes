@@ -81,6 +81,8 @@ jobs:
           python-version: "3.12"
       - name: Run dispatcher never-idle test
         run: python -m unittest tests/test_dispatcher_never_idle.py -v
+      - name: Run worker lifecycle tests
+        run: python device-router/tests/test_worker_lifecycle.py
 
   orchestrator-tests:
     name: python tests (orchestrator loop)
