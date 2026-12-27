@@ -634,6 +634,8 @@ class TestDispatcherParallel(unittest.TestCase):
         self.assertEqual(d.jobs["j0"]["state"], "queued", "the piece whose push failed stays queued")
         self.assertEqual(d.jobs["j0"]["attempt"], 0, "a failed push never counts as an attempt")
         self.assertEqual(tries["j0"], 1, "a failed push is not retried in a tight loop inside the same tick")
+        self.assertNotIn("nuc2", d.reports,
+                         "the failed worker's reading is dropped and not re-read inside this same pass")
 
     def test_58_batch_reports_one_combined_batch_line_in_log(self):
         cfg = make_cfg(DEV2, dispatch_wait_max_s=0.1)
@@ -674,16 +676,20 @@ class TestDispatcherParallel(unittest.TestCase):
         jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(4)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": 50})
         real_commit = d._commit_launch
+        committed = []
 
-        def bad_commit(j, name, prep, notify=True):
+        def bad_commit(c, j, name, prep, notify=True):
             if j["id"] == "j1":
                 raise RuntimeError("disk full in jstatus")
-            return real_commit(j, name, prep, notify=notify)
+            committed.append(j["id"])
+            return real_commit(c, j, name, prep, notify=notify)
 
         d._commit_launch = bad_commit
         d.tick()
         self.assertEqual(d.jobs["j1"]["state"], "running",
                          "a commit error after a delivered brief must leave the piece running, not queued")
+        self.assertEqual(sorted(committed), ["j0", "j2", "j3"],
+                         "the normal commit path ran for every other item in the batch")
         for jid in ("j0", "j2", "j3"):
             self.assertEqual(d.jobs[jid]["state"], "running", "the other commits still happen")
         pushed_before = len(env.pushes)

@@ -960,6 +960,7 @@ class D:
         Returns the number of pieces launched.
         """
         self._batch_failed = []  # reset first: an early return must never leave the previous batch's ids
+        self._batch_failed_devices = []
         items = []
         for j, name in assignments:
             prep = self._prepare_launch(c, j, name)
@@ -992,6 +993,7 @@ class D:
                 oks = list(ex.map(_bounded_push, items))
         launched = []
         failed = []
+        failed_devs = set()
         for (j, name, dev, prep), ok in zip(items, oks):
             if ok:
                 try:
@@ -1013,6 +1015,7 @@ class D:
                         j["history"].append({"t": time.time(), "event": "start", "device": name,
                                              "key": prep["key"], "commit_error": repr(e)[:120]})
                         self.last_launch[name] = time.time()
+                        self.jstatus(j)
                     except Exception as e2:
                         log(f"COMMIT-ERR bookkeeping failed for {j.get('id')}: {e2!r}")
                     try:
@@ -1023,7 +1026,9 @@ class D:
             else:
                 self.reports.pop(name, None)
                 failed.append(j["id"])
+                failed_devs.add(name)
         self._batch_failed = failed
+        self._batch_failed_devices = sorted(failed_devs)
         if launched:
             if len(launched) == 1:
                 j, name = launched[0]
@@ -1480,7 +1485,12 @@ class D:
                 failed_ids.update(getattr(self, "_batch_failed", []) or [])
                 if n:
                     # One fresh real RAM reading per worker after the whole batch (parallel), never per piece.
-                    self.refresh_reports(c, sorted(set(name for _j, name in assignments)))
+                    # A worker with a failed push already had its reading dropped; it is re-read on the next
+                    # wait pass or the next tick, never reused stale in this pass.
+                    failed_devs = set(getattr(self, "_batch_failed_devices", []) or [])
+                    names = sorted({name for _j, name in assignments if name not in failed_devs})
+                    if names:
+                        self.refresh_reports(c, names)
                     continue
                 if getattr(self, "_batch_failed", None):
                     return launches  # push failure, not RAM: let the next tick retry

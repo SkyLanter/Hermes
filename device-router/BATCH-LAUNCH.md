@@ -9,10 +9,19 @@ pass in parallel instead of one piece every few seconds, and keep launching whil
   queued piece across the eligible workers (respecting the live RAM reading under the 92% gate, the hard
   14-job per-worker cap, the head guard, and Scar/Acer refusal) and sends the whole batch through
   `launch_batch()` in one concurrent pass.
-- `launch_batch()` runs every brief push (`push_brief`, the SSH/scp pair per piece) in parallel threads
-  (ThreadPoolExecutor, cap 32, at most 6 concurrent pushes per worker to stay under OpenSSH MaxStartups 10) so the batch costs one push latency instead of N. Successful pushes are committed one by one with a per-item error guard (a commit error marks the piece running and the rest still commit)
-  as running jobs,  failed pushes leave their job queued, drop that worker's reading so it is re-read before reuse, and wait
-  for the next tick (never retried in a tight loop inside the same tick). START notifications also fan out in parallel instead of one blocking `hermes send` after another.
+- `launch_batch()` runs every brief push in parallel threads (ThreadPoolExecutor, cap 32, at most
+  MAX_PUSH_PER_DEVICE = 6 concurrent pushes per worker so OpenSSH MaxStartups 10 is not flooded) so
+  the batch costs one push latency instead of N. Each push runs `push_brief` sequentially inside
+  its own thread: scp the tmp brief, then one ssh move command, so a worker sees at most 6 open ssh
+  connections from pushes at once. Successful pushes are committed one by one through
+  `_commit_launch` with a per-item error guard: a commit error logs COMMIT-ERR, does the same
+  bookkeeping (attempt, counted_attempts, running state, history, last_launch), calls `jstatus`
+  and saves, so the piece stays running and is never re-dispatched, while the rest still commit.
+  A failed push leaves its job queued, drops that worker's reading, and excludes the worker from
+  the post-batch RAM refresh in the same pass (its reading is re-read on the next wait pass or the
+  next tick); the failed job itself is not retried in a tight loop inside the same tick. START
+  notifications are sent after the commits one at a time, never from concurrent threads (`slack()`
+  shares session/retry state); a failed notice is logged and never blocks the batch.
 - No RAM projection, no pending projection, no reserve: the batch uses the real reading already taken, and
   the worker's RAM is read once per worker after the whole batch (in parallel), never once per piece.
 - If the real reading after a batch is still under 92% (and the worker still has cap room with queued work
@@ -49,4 +58,7 @@ Run-log proof for this piece (captured in the job work folder, not committed; sc
 readings 93%/94% stop launches; scenario B: nuc3 at 95% at tick start,
 batch 1 fills nuc2 with 14, re-read shows nuc3 at 60%, batch 2 launches 6 in the same tick).
 
-Full file run: `Ran 54 tests in ...` / `OK` (tests 1 to 63, with 55 to 63 covering the batch pass).
+Full file run: `Ran 63 tests in ...` / `OK` (tests 1 to 63, with 55 to 63 covering the batch
+pass; 61 checks the real commit path for the other items and the persisted fallback for the
+failing item; 57 also checks the failed worker's reading is dropped and not re-read in the same
+pass). The whole device-router/tests folder runs 82 tests, OK.
