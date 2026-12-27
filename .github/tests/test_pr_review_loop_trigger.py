@@ -139,6 +139,36 @@ class EmitTests(unittest.TestCase):
         self.assertEqual(rec["prs"], [1, 2, 99])
         self.assertEqual(rec["merge_policy"], "auto")
 
+    def test_config_env_is_used_on_emit(self):
+        cfg = self.dir / "cfg.json"
+        cfg.write_text(json.dumps({"priority_prs": [4, 5], "merge_policy": "auto"}), encoding="utf-8")
+        code, rec = self.emit(pr_event(number=99), env={"PR_REVIEW_LOOP_CONFIG": str(cfg)})
+        self.assertEqual(code, 0)
+        self.assertEqual(rec["prs"], [4, 5, 99])
+        self.assertEqual(rec["merge_policy"], "auto")
+        self.assertNotIn("config_warning", rec)
+        argv = rec["tick"]["argv"]
+        self.assertEqual(argv[argv.index("--config") + 1], str(cfg))
+
+    def test_unreadable_config_records_warning_and_defaults(self):
+        code, rec = self.emit(pr_event(number=99), env={"PR_REVIEW_LOOP_CONFIG": str(self.dir / "missing.json")})
+        self.assertEqual(code, 0)
+        self.assertTrue(rec["config_warning"].startswith("config_not_found:"))
+        self.assertEqual(rec["merge_policy"], "boss_ok")
+        self.assertIn(99, rec["prs"])
+        bad = self.dir / "bad.json"
+        bad.write_text("{not json", encoding="utf-8")
+        code, rec = self.emit(pr_event(number=99), extra=["--config", str(bad)])
+        self.assertEqual(code, 0)
+        self.assertTrue(rec["config_warning"].startswith("config_unreadable:"))
+
+    def test_dispatch_record_marks_pr_fields_unverified(self):
+        code, rec = self.emit({"inputs": {"pr": "77"}})
+        self.assertEqual(code, 0)
+        self.assertIs(rec["pr"]["verified"], False)
+        self.assertEqual(rec["pr"]["base"], "")
+        self.assertIsNone(rec["pr"]["draft"])
+
     def test_state_env_is_used_in_tick_argv(self):
         code, rec = self.emit(pr_event(number=99), env={"PR_REVIEW_LOOP_STATE": "D:/state/loop.json"})
         self.assertEqual(code, 0)
@@ -223,6 +253,59 @@ class RunTests(unittest.TestCase):
         self.assertEqual(res["exit_code"], 0)
         prs_arg = res["tick"]["argv"][res["tick"]["argv"].index("--prs") + 1]
         self.assertEqual(prs_arg, "12,99")
+
+    def _make_fake_tree(self, bin_dir):
+        root = self.dir / "repo"
+        (root / "orchestrator").mkdir(parents=True)
+        fake_engine = (
+            "import json, sys\n"
+            "print(json.dumps({'ok': True, 'argv': sys.argv[1:], 'prs': []}))\n"
+        )
+        (root / "orchestrator" / "pr_review_loop_cli.py").write_text(fake_engine, encoding="utf-8")
+        bin_dir.mkdir()
+        for name in ("gh", "hermes", "claude"):
+            stub = bin_dir / name
+            stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            stub.chmod(0o755)
+            for ext in (".cmd", ".exe"):
+                (bin_dir / (name + ext)).write_text("@echo off\r\n", encoding="utf-8")
+        return root
+
+    def _dispatch_trigger(self):
+        self.trigger.update(event="workflow_dispatch",
+                            pr={"number": 77, "head_sha": "", "base": "", "draft": None, "verified": False})
+        self.trig_path.write_text(json.dumps(self.trigger), encoding="utf-8")
+
+    def test_dispatch_ineligible_pr_is_skipped_before_tick(self):
+        self._dispatch_trigger()
+        old = trig._gh_pr_view
+        self.addCleanup(setattr, trig, "_gh_pr_view", old)
+        cases = [
+            ({"state": "OPEN", "isDraft": True, "baseRefName": "main", "headRefOid": SHA1}, "draft"),
+            ({"state": "OPEN", "isDraft": False, "baseRefName": "feature", "headRefOid": SHA1}, "base_not_main:feature"),
+            ({"state": "CLOSED", "isDraft": False, "baseRefName": "main", "headRefOid": SHA1}, "pr_not_open:CLOSED"),
+            (None, "pr_lookup_failed"),
+        ]
+        for info, reason in cases:
+            trig._gh_pr_view = lambda repo, number, _info=info: _info
+            code, res = self.run_cmd(self.dir)
+            self.assertEqual(code, 0, reason)
+            self.assertEqual(res["status"], "skipped", reason)
+            self.assertEqual(res["reason"], reason)
+            self.assertFalse(res["ran"], reason)
+
+    def test_dispatch_eligible_pr_is_verified_then_runs(self):
+        root = self._make_fake_tree(self.dir / "bin")
+        self._dispatch_trigger()
+        old = trig._gh_pr_view
+        self.addCleanup(setattr, trig, "_gh_pr_view", old)
+        trig._gh_pr_view = lambda repo, number: {"number": number, "state": "OPEN", "isDraft": False,
+                                                  "baseRefName": "main", "headRefOid": SHA2,
+                                                  "title": "t", "url": "u"}
+        code, res = self.run_cmd(root, path_env=str(self.dir / "bin"))
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ran"])
+        self.assertEqual(res["pr"], 77)
 
     def test_skip_trigger_is_noop(self):
         self.trigger.update(skip=True, skip_reason="draft", prs=[])

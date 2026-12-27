@@ -8,7 +8,8 @@ Runs in CI (lint job, with PyYAML) and locally:
   * it is least-privilege (read only), has a concurrency group, and pins actions to
     full commit SHAs;
   * the trigger and advance jobs wire the trigger script (emit record -> artifact ->
-    run engine tick);
+    run engine tick), check out trusted main (never the PR head), and run every
+    script step with an explicit bash shell;
   * ci.yml runs these workflow tests and the repo lint.
 """
 from __future__ import annotations
@@ -129,6 +130,17 @@ class WorkflowValidationTests(unittest.TestCase):
         self.assertIn('"$code" -eq 3', joined)
         downloads = [s for s in steps(adv) if str(s.get("uses", "")).startswith("actions/download-artifact@")]
         self.assertEqual(len(downloads), 1)
+
+    def test_jobs_run_trusted_main_and_explicit_bash_shell(self):
+        wf = load_yaml(AUTO)
+        for job_name, job in jobs(wf).items():
+            checkouts = [s for s in steps(job) if str(s.get("uses", "")).startswith("actions/checkout@")]
+            self.assertEqual(len(checkouts), 1, job_name)
+            with_opts = checkouts[0].get("with") or {}
+            self.assertEqual(with_opts.get("ref"), "main", f"{job_name} must check out trusted main")
+            for step in steps(job):
+                if step.get("run"):
+                    self.assertEqual(step.get("shell"), "bash", f"{job_name}:{step.get('name')} needs shell: bash")
 
     def test_ci_runs_workflow_tests_and_lint(self):
         wf = load_yaml(CI)

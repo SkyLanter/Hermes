@@ -65,27 +65,34 @@ def _prs_from(value) -> list[int]:
     return out
 
 
-def load_priority(config_path: str | None, override: str | None) -> list[int]:
+def load_config(config_path: str | None) -> tuple[dict, str]:
+    """Read the loop config JSON. Returns (cfg, warning); a missing or unreadable
+    path yields ({}, warning) so the caller records why defaults were used."""
+    if not config_path:
+        return {}, ""
+    path = Path(config_path)
+    if not path.is_file():
+        return {}, f"config_not_found:{config_path}"
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {}, f"config_unreadable:{config_path}:{type(exc).__name__}"
+    if not isinstance(cfg, dict):
+        return {}, f"config_not_object:{config_path}"
+    return cfg, ""
+
+
+def load_priority(cfg: dict, override: str | None) -> list[int]:
     if override:
         return sorted(set(_prs_from(override)))
-    if config_path and Path(config_path).is_file():
-        try:
-            cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            cfg = {}
-        if isinstance(cfg, dict) and cfg.get("priority_prs") is not None:
-            return sorted(set(_prs_from(cfg.get("priority_prs"))))
+    if cfg.get("priority_prs") is not None:
+        return sorted(set(_prs_from(cfg.get("priority_prs"))))
     return list(DEFAULT_PRIORITY)
 
 
-def load_merge_policy(config_path: str | None) -> str:
-    if config_path and Path(config_path).is_file():
-        try:
-            cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            cfg = {}
-        if isinstance(cfg, dict) and cfg.get("merge_policy"):
-            return str(cfg["merge_policy"])
+def load_merge_policy(cfg: dict) -> str:
+    if cfg.get("merge_policy"):
+        return str(cfg["merge_policy"])
     return "boss_ok"
 
 
@@ -166,7 +173,10 @@ def build_trigger(event: dict, repo: str, priority: list[int], merge_policy: str
             record["skip_reason"] = "dispatch_missing_pr"
             record["prs"] = []
             return record
-        record["pr"] = {"number": number, "head_sha": "", "base": BASE_BRANCH, "draft": False, "title": "", "url": ""}
+        # The dispatch payload carries only the PR number. base/draft/head are
+        # unverified here and are looked up before the tick in cmd_run.
+        record["pr"] = {"number": number, "head_sha": "", "base": "", "draft": None,
+                        "title": "", "url": "", "verified": False}
         prs = sorted(set(priority) | {number})
 
     state = os.environ.get("PR_REVIEW_LOOP_STATE") or DEFAULT_STATE
@@ -197,13 +207,50 @@ def cmd_emit(args) -> int:
     if not event_path.is_file():
         raise ValueError("event payload not found (pass --event or GITHUB_EVENT_PATH)")
     event = json.loads(event_path.read_text(encoding="utf-8"))
-    priority = load_priority(args.config, args.priority)
-    record = build_trigger(event, args.repo, priority, load_merge_policy(args.config))
+    config_path = args.config or os.environ.get("PR_REVIEW_LOOP_CONFIG") or ""
+    cfg, warning = load_config(config_path)
+    priority = load_priority(cfg, args.priority)
+    record = build_trigger(event, args.repo, priority, load_merge_policy(cfg))
+    if warning:
+        record["config_warning"] = warning
     text = json.dumps(record, indent=2, sort_keys=True) + "\n"
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8", newline="\n")
     print(text, end="")
     return 0
+
+
+def _gh_pr_view(repo: str, number: int) -> dict | None:
+    """Look up a PR with gh (read only). Returns None when the lookup fails."""
+    try:
+        proc = subprocess.run(
+            ["gh", "pr", "view", str(number), "--repo", repo, "--json",
+             "number,state,isDraft,baseRefName,headRefOid,title,url"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        info = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    return info if isinstance(info, dict) else None
+
+
+def _dispatch_eligibility(trigger: dict, pr: dict) -> str:
+    """Reason the dispatch PR is not eligible, or '' when it is (main base, open, not draft)."""
+    if pr.get("base") != BASE_BRANCH:
+        return f"base_not_main:{pr.get('base')}"
+    if pr.get("draft"):
+        return "draft"
+    state = str(pr.get("state") or "")
+    if state and state != "OPEN":
+        return f"pr_not_open:{state}"
+    if not pr.get("head_sha"):
+        return "missing_head_sha"
+    return ""
 
 
 def cmd_run(args) -> int:
@@ -216,6 +263,30 @@ def cmd_run(args) -> int:
         result.update(status="skipped", reason=trigger.get("skip_reason"))
         _write_result(args.out, result)
         return 0
+    pr = trigger.get("pr") or {}
+    if trigger.get("event") == "workflow_dispatch" or pr.get("verified") is False:
+        # Dispatch carries only a PR number: verify base, draft and head before ticking.
+        info = _gh_pr_view(trigger.get("repo") or "", int(pr.get("number") or 0))
+        if not info:
+            result.update(status="skipped", reason="pr_lookup_failed")
+            _write_result(args.out, result)
+            return 0
+        pr.update(
+            head_sha=str(info.get("headRefOid") or ""),
+            base=str(info.get("baseRefName") or ""),
+            draft=bool(info.get("isDraft")),
+            state=str(info.get("state") or ""),
+            title=str(info.get("title") or ""),
+            url=str(info.get("url") or ""),
+            verified=True,
+        )
+        trigger["pr"] = pr
+        result["pr"] = pr.get("number")
+        reason = _dispatch_eligibility(trigger, pr)
+        if reason:
+            result.update(status="skipped", reason=reason)
+            _write_result(args.out, result)
+            return 0
     root = Path(args.repo_root).resolve() if args.repo_root else repo_root()
     cli_path = root / ENGINE_CLI
     if not cli_path.is_file():
