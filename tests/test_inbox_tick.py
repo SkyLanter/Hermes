@@ -360,6 +360,83 @@ class InboxTickTests(unittest.TestCase):
         self.assertEqual(calls, [1])
         self.assertTrue((root / "orchestrator" / "plans" / f"{WID}.json").exists())
 
+    # 12b. a second watcher never deletes a live stop request while another holds the lock
+    def test_stop_file_kept_when_lock_is_held(self):
+        root = self.make_root()
+        od = root / "orchestrator"
+        mgr, _counter = self.make_manager(root)
+        (od / "inbox_watch.stop").write_text("stop\n", encoding="utf-8")
+        held = inbox_tick.acquire_instance_lock(od / "inbox_watch.lock")
+        self.assertIsNotNone(held)
+        try:
+            rc = inbox_tick.run_watch(root, manager_cmd=mgr, env=ENV, log=noop, max_seconds=0.2)
+        finally:
+            held.close()
+        self.assertEqual(rc, 0)
+        self.assertTrue((od / "inbox_watch.stop").exists(), "second watcher deleted the live stop file")
+
+    # 12c. a claim held by a dead PID is reclaimed at once, not after CLAIM_STALE_S
+    def test_dead_holder_claim_recovered_immediately(self):
+        root = self.make_root()
+        od = root / "orchestrator"
+        mgr, counter = self.make_manager(root)
+        self.write_handoff(od)
+        f = od / "inbox" / f"{WID}.json"
+        claim = f.with_name(f.name + ".claim")
+        claim.write_text(f"999999 {time.time()}", encoding="ascii")
+        self.assertFalse(orchestrator._claim_holder_alive(claim))
+        got = orchestrator.claim_inbox_file(f)
+        self.assertIsNotNone(got, "a dead holder's fresh claim must be reclaimed at once")
+        got.unlink(missing_ok=True)
+        claim.write_text(f"999999 {time.time()}", encoding="ascii")
+        rc, _tail = inbox_tick.run_tick(root, manager_cmd=mgr, env=ENV, manager_timeout=20)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(self.calls(counter)), 1)
+        self.assertTrue(self.dispatched(root))
+
+    # 12d. in-process tick applies env, restores it, and enforces the timeout
+    def test_in_process_tick_applies_env_and_enforces_timeout(self):
+        from unittest import mock
+        root = self.make_root()
+        seen = {}
+        def fake_tick(*a, **k):
+            seen["v"] = os.environ.get("HERMES_INBOX_TICK_TEST")
+            return 0
+        with mock.patch.object(orchestrator, "tick_once", fake_tick):
+            rc, _tail = inbox_tick.run_tick(root, env={"HERMES_INBOX_TICK_TEST": "yes-1"}, timeout=5)
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen.get("v"), "yes-1")
+        self.assertIsNone(os.environ.get("HERMES_INBOX_TICK_TEST"))
+        def slow_tick(*a, **k):
+            time.sleep(1.0)
+            return 0
+        with mock.patch.object(orchestrator, "tick_once", slow_tick):
+            t0 = time.monotonic()
+            rc, tail = inbox_tick.run_tick(root, timeout=0.1)
+        self.assertEqual(rc, 124)
+        self.assertIn("timed out", tail)
+        self.assertLess(time.monotonic() - t0, 0.9)
+
+    # 12e. subprocess fallback path runs and its timeout branch returns 124
+    def test_subprocess_fallback_runs_and_times_out(self):
+        root = self.make_root()
+        od = root / "orchestrator"
+        mgr, counter = self.make_manager(root)
+        self.write_handoff(od)
+        rc, tail = inbox_tick.run_tick(root, manager_cmd=mgr, env=ENV, manager_timeout=20,
+                                       timeout=60, in_process=False)
+        self.assertEqual(rc, 0, tail)
+        self.assertTrue(self.dispatched(root))
+        self.assertEqual(len(self.calls(counter)), 1)
+        # timeout branch: kill the child when the cap is tiny
+        root2 = self.make_root()
+        od2 = root2 / "orchestrator"
+        self.write_handoff(od2)
+        rc2, tail2 = inbox_tick.run_tick(root2, manager_cmd=mgr, env=ENV, manager_timeout=20,
+                                         timeout=0.05, in_process=False)
+        self.assertEqual(rc2, 124)
+        self.assertIn("timed out", tail2)
+
     # 13. rejected handoff still queues its report
     def test_rejected_handoff_queues_report(self):
         root = self.make_root()

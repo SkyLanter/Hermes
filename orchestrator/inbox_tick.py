@@ -96,18 +96,54 @@ def acquire_instance_lock(path: Path):
     return fh
 
 
+_ENV_LOCK = threading.Lock()
+
+
+def _in_process_tick(root, live_queue, manager_cmd, manager_timeout, log, env):
+    """Run one in-process tick with env applied for the duration, restoring it afterwards."""
+    with _ENV_LOCK:
+        old = {}
+        try:
+            if env:
+                for k, v in env.items():
+                    k = str(k)
+                    old[k] = os.environ.get(k)
+                    os.environ[k] = str(v)
+            try:
+                import orchestrator as orch
+                code = orch.tick_once(root, live_queue=live_queue, manager_cmd=manager_cmd,
+                                      manager_timeout=int(manager_timeout or 300), log=log)
+                return int(code or 0), "in-process tick"
+            except Exception as e:
+                return 1, f"in-process tick failed: {type(e).__name__}: {e}"
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
 def run_tick(root: Path, *, manager_cmd=None, manager_timeout=None, live_queue=False,
              timeout: float = TICK_TIMEOUT_S, env=None, log=None, in_process=True):
-    """Run one orchestrator tick. In-process by default (fast); subprocess fallback available."""
+    """Run one orchestrator tick. In-process by default (fast); subprocess fallback available.
+
+    timeout bounds both paths: the in-process tick runs on a worker thread and returns 124 if it
+    is still running after `timeout` seconds (the thread is left to finish on its own); the
+    subprocess fallback is killed at `timeout`. env is applied to os.environ for the in-process
+    tick (restored afterwards) and to the child environment for the subprocess fallback.
+    """
     root = Path(root).resolve()
     if in_process:
-        try:
-            import orchestrator as orch
-            code = orch.tick_once(root, live_queue=live_queue, manager_cmd=manager_cmd,
-                                  manager_timeout=int(manager_timeout or 300), log=log)
-            return int(code or 0), "in-process tick"
-        except Exception as e:
-            return 1, f"in-process tick failed: {type(e).__name__}: {e}"
+        result = {}
+        def work():
+            result["r"] = _in_process_tick(root, live_queue, manager_cmd, manager_timeout, log, env)
+        th = threading.Thread(target=work, name="inbox-tick", daemon=True)
+        th.start()
+        th.join(timeout)
+        if th.is_alive():
+            return 124, f"in-process tick timed out after {timeout}s"
+        return result.get("r", (1, "in-process tick gave no result"))
     od = root / "orchestrator"
     for d in (od / "inbox", od / "processed", od / "plans"):
         d.mkdir(parents=True, exist_ok=True)
@@ -242,6 +278,11 @@ def run_watch(root, *, tick_interval=None, watch_poll=None, sweep_interval=None,
         print(line, flush=True)
 
     log = log or default_log
+    # Take the singleton lock first, so a second watcher never deletes a live stop request.
+    lock = acquire_instance_lock(od / "inbox_watch.lock")
+    if lock is None:
+        log("another inbox watcher holds the lock; exiting")
+        return 0
     # A leftover stop file from a past run would end this watcher at once, so clear it at start.
     stop_path = od / "inbox_watch.stop"
     try:
@@ -250,10 +291,6 @@ def run_watch(root, *, tick_interval=None, watch_poll=None, sweep_interval=None,
             log(f"removed stale stop file {stop_path.name}")
     except OSError:
         pass
-    lock = acquire_instance_lock(od / "inbox_watch.lock")
-    if lock is None:
-        log("another inbox watcher holds the lock; exiting")
-        return 0
     watcher = InboxWatcher(root, tick_interval=tick_interval, watch_poll=watch_poll,
                            sweep_interval=sweep_interval, manager_cmd=manager_cmd,
                            manager_timeout=manager_timeout, live_queue=live_queue,

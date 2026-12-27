@@ -1434,11 +1434,48 @@ def send_reports(root: Path, log, cache=None):
 CLAIM_STALE_S = 1800  # a claim older than this is from a crashed run and may be reclaimed
 
 
+def _claim_holder_alive(mark: Path) -> bool:
+    """True when the PID stored in a claim file is still running (unknown holder counts as alive)."""
+    try:
+        pid = int(mark.read_text(encoding="utf-8", errors="replace").split()[0])
+    except (OSError, ValueError, IndexError):
+        return True
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+                return bool(ok) and code.value == 259  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+
+
 def claim_inbox_file(f: Path):
     """Atomic per-handoff claim (O_CREAT|O_EXCL). Returns the claim path, or None if another run holds it.
 
     The OS byte lock still serialises ticks; this claim is the second, per-file guard so two
     overlapping triggers (for example a duplicate watch event) can never plan one handoff twice.
+    A claim is reclaimed at once when its holder PID is dead, or after CLAIM_STALE_S regardless.
     """
     mark = f.with_name(f.name + ".claim")
     for _ in range(2):
@@ -1451,7 +1488,8 @@ def claim_inbox_file(f: Path):
             return mark
         except FileExistsError:
             try:
-                if time.time() - mark.stat().st_mtime > CLAIM_STALE_S:
+                age = time.time() - mark.stat().st_mtime
+                if age > CLAIM_STALE_S or not _claim_holder_alive(mark):
                     mark.unlink(missing_ok=True)  # crashed holder: reclaim
                     continue
             except OSError:
