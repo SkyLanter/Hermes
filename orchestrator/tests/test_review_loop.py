@@ -126,6 +126,24 @@ class PassFirstTry(unittest.TestCase):
         self.assertEqual(h.report_lines, [res.report_line])
 
 
+class HeadMoveBetweenReviewers(unittest.TestCase):
+    def test_head_move_after_reviewer_one_pass_blocks(self):
+        h = Harness({SHA1: {DEEPSEEK: PASS, OPUS: PASS}}, merge_result=SHA_MERGED)
+        inner = h.run_reviewer
+
+        def moving_reviewer(reviewer, pr, sha, round_no):
+            result = inner(reviewer, pr, sha, round_no)
+            if reviewer == DEEPSEEK:
+                h.head = SHA2  # head moves right after reviewer 1 passes
+            return result
+
+        h.run_reviewer = moving_reviewer
+        res = h.loop(pr=12).run()
+        self.assertEqual(res.status, "failed")
+        self.assertIn("head moved", res.report_line)
+        self.assertEqual(h.merges, [])
+
+
 class FailThenPass(unittest.TestCase):
     def test_first_reviewer_fail_fix_then_pass(self):
         h = Harness({
@@ -316,6 +334,12 @@ class CliContract(unittest.TestCase):
         self.assertIn("{prompt_file}", args.reviewer_cmd_1)
         self.assertIn("claude", args.reviewer_cmd_2)
         self.assertIn("--match-head-commit", args.merge_cmd)
+        # reviewer 1 runs with tools disabled; reviewer 2 is pinned to the exact Opus 5.6 id
+        self.assertIn('-t ""', args.reviewer_cmd_1)
+        self.assertIn('--tools ""', args.reviewer_cmd_2)
+        self.assertIn("--model claude-opus-5-6", args.reviewer_cmd_2)
+        self.assertNotIn('--tools ""', args.reviewer_cmd_1.replace('-t ""', ""))
+        self.assertNotIn('-t ""', args.fix_cmd)
 
     def test_main_runs_loop_prints_report_and_writes_file(self):
         class FakeLive:
@@ -535,6 +559,38 @@ class LiveAdapterTests(unittest.TestCase):
         self.assertFalse(out.merged)
         self.assertIn("master", out.reason)
         run.assert_not_called()
+
+    def test_bare_true_merge_is_rejected(self):
+        out = review_loop._as_merge(True, SHA1)
+        self.assertFalse(out.merged)
+        self.assertIsNone(out.sha)
+        self.assertIn("no verified merged commit SHA", out.reason)
+
+    def test_custom_merge_cmd_without_match_head_commit_is_pinned(self):
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1,
+                                            merge_cmd="gh pr merge {pr} --squash")
+        adapters.resolve_head = lambda pr: SHA1
+        captured = {}
+
+        def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            captured["argv"] = argv
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        payload = json.dumps({"mergedAt": "2026-12-26T10:00:00Z",
+                              "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA1})
+
+        def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            if "baseRefName" in args:
+                return "main\n"
+            return payload
+
+        with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                out = adapters.merge(12, SHA1)
+        self.assertTrue(out.merged)
+        argv = captured["argv"]
+        idx = argv.index("--match-head-commit")
+        self.assertEqual(argv[idx + 1], SHA1)
 
     def test_merge_blocked_when_base_is_empty(self):
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)

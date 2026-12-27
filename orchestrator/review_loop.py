@@ -40,6 +40,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
@@ -64,11 +65,11 @@ FIX_PROMPT_HEAD = (
     "----------\n"
 )
 DEFAULT_REVIEWER_CMD_1 = (
-    "hermes chat -Q --provider custom:openkodo -m deepseek-v4.1-flash-1214 "
+    'hermes chat -Q -t "" --provider custom:openkodo -m deepseek-v4.1-flash-1214 '
     "--query-file {prompt_file}"
 )
 DEFAULT_REVIEWER_CMD_2 = (
-    'claude -p --model opus --tools "" --strict-mcp-config --no-session-persistence'
+    'claude -p --model claude-opus-5-6 --tools "" --strict-mcp-config --no-session-persistence'
 )
 DEFAULT_FIX_CMD = (
     "hermes chat -Q --provider custom:openkodo -m deepseek-v4.1-flash-1214 "
@@ -170,7 +171,8 @@ def _as_merge(value: Any, head_sha: str) -> MergeOutcome:
     if isinstance(value, MergeOutcome):
         return value
     if value is True:
-        return MergeOutcome(True, head_sha)
+        return MergeOutcome(False, None,
+                            "merge step returned bare True with no verified merged commit SHA")
     if value is False or value is None:
         return MergeOutcome(False, None, "merge step returned no merged SHA")
     if isinstance(value, str):
@@ -249,6 +251,17 @@ class ReviewLoop:
                            % (rounds, name, sha[:12], outcome.verdict))
 
             if outcome.verdict == PASS:
+                try:
+                    live_now = (self.resolve_head(self.pr) or "").strip()
+                except Exception as exc:
+                    return self._failed(sha, rounds, fixes,
+                                        "PR #%d blocked: could not re-check head after %s passed: %s"
+                                        % (self.pr, name, exc), history)
+                if live_now != sha:
+                    return self._failed(sha, rounds, fixes,
+                                        "PR #%d blocked: head moved from %s to %s after %s passed"
+                                        % (self.pr, sha[:12], (live_now or "unknown")[:12], name),
+                                        history)
                 if index == len(self.reviewers) - 1:
                     # Every reviewer passed on this exact head SHA.
                     try:
@@ -532,7 +545,13 @@ class LiveAdapters:
         push = _run(["git", "push", "origin", branch_name], self.repo_dir, timeout=300)
         if push.returncode != 0:
             raise LoopError("git push failed: %s" % push.stderr.strip()[:300])
-        live = (self.resolve_head(pr) or "").strip()
+        live = ""
+        for attempt in range(4):
+            live = (self.resolve_head(pr) or "").strip()
+            if live == new_sha:
+                break
+            if attempt < 3:
+                time.sleep(2 * (attempt + 1))
         if live != new_sha:
             raise LoopError("PR #%d head after push is %s, expected %s"
                             % (pr, (live or "unknown")[:12], new_sha[:12]))
@@ -564,6 +583,10 @@ class LiveAdapters:
                                 "merge blocked: PR #%d base is %r, not main "
                                 "(an empty or unknown base never merges)" % (pr, base))
         argv = _fill(self.merge_cmd, {"pr": pr, "sha": sha})
+        if argv[:3] == ["gh", "pr", "merge"] and not any(
+                a == "--match-head-commit" or a.startswith("--match-head-commit=")
+                for a in argv):
+            argv += ["--match-head-commit", sha]
         if self.gh_repo and self.merge_cmd == DEFAULT_MERGE_CMD:
             argv += ["--repo", self.gh_repo]
         proc = _run(argv, self.repo_dir, timeout=300)
