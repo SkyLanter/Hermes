@@ -10,8 +10,10 @@ Every action is guarded and no helper raises out of a tick. State is plain JSON-
 import re
 import time
 
-# Boss's priority merge set (#6, #12, #13, #15, #17, #18, #20). PR 20 is included on Boss's list.
-PRIORITY_MERGE_SET = (6, 12, 13, 15, 17, 18, 20)
+# Boss's priority merge set (Dec 26 2026): #12, #13, #20, #24, #25, #26, #27, #28
+# and the hyper-proactive orchestration PR #47 (job W-20261226-155754-7719b9).
+# Full entries with repo, head SHA and state: orchestrator/priority_merge_list.json.
+PRIORITY_MERGE_SET = (12, 13, 20, 24, 25, 26, 27, 28, 47)
 PRIORITY_PRS = frozenset(PRIORITY_MERGE_SET)
 RELAUNCH_LIMIT = 2
 RELAUNCH_COOLDOWN_S = 300
