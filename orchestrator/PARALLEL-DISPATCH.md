@@ -87,7 +87,7 @@ in the same tick.
     python -B -m unittest discover -s orchestrator/tests -p "test_*.py" -v
     python device-router/tests/test_parallel_dispatch.py
 
-The orchestrator suite has 22 tests; the dispatcher suite has 54 tests (parallel dispatch,
+The orchestrator suite has 22 tests; the dispatcher suite has 57 tests (parallel dispatch,
 head-guard, forbidden-alias, local-device, config-sanitize, remote-command and self-review),
 stdlib only.
 
@@ -102,9 +102,17 @@ stdlib only.
   The tick probe (`refresh_reports`) uses the same normalized alias check, so
   it never ssh-probes a forbidden or head alias.
 - `pull_results()` now copies `status.json` too, so the self-review gate can
-  read a worker-written `self_score` / `self_loops`.
+  read a worker-written `self_score` / `self_loops`. `jstatus()` keeps those
+  three worker fields (`self_score`, `self_loops`, `loops`) when it rewrites
+  the same `status.json` with job state.
 - Self-review gate: a missing loop count no longer passes; the pass rule
-  (score >= 9 and at least 5 loops) is now enforced as written.
+  (score >= 9 and at least 5 loops) is now enforced as written, and
+  `sanitize_cfg()` cannot lower `pass_score` below 9 or `min_loops` below 5.
+- Forbidden guard also matches a device token that names Scar or Acer as a
+  word or with a digit suffix (`scar2`, `acer1`, `my-scar`) while leaving names
+  such as `scarlet` eligible; head guard also refuses `head1` / `head-1` role
+  values, and `has_live_worker()` uses the same forbidden, head and local
+  checks as `can_take()`.
 
 `DEFAULT_CFG` marks `nuc` as `head` and routes `balance_devices` and
 `difficulty_map` to workers `nuc2` and `nuc3`, so a missing or partial

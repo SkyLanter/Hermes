@@ -116,7 +116,7 @@ def norm_dev_token(s):
 
 
 def is_forbidden_alias(*names):
-    """True when any name/ssh/hostname token names Scar or Acer (exact, FQDN or suffix, any case)."""
+    """True when any name/ssh/hostname token names Scar or Acer (exact, FQDN, suffix or word, any case)."""
     for n in names:
         t = norm_dev_token(n)
         t = re.sub(r"^[^@\s]+@", "", t)   # "skyla@scar" -> "scar"
@@ -124,7 +124,8 @@ def is_forbidden_alias(*names):
         if not t:
             continue
         for base in FORBIDDEN_DEVICES:
-            if t == base or t.startswith(base + "-") or t.startswith(base + "."):
+            # scar, scar-1, scar.lan, scar2, my-scar; never scarlet
+            if re.search(r"(^|[^a-z])" + re.escape(base) + r"([^a-z]|$)", t):
                 return True
     return False
 
@@ -139,19 +140,34 @@ def _clamp_num(v, lo, hi, default):
     return max(lo, min(hi, f))
 
 
+def _clamp_floor(v, lo, hi, default):
+    """Clamp a hard safety floor up only; missing, non-numeric or below-floor values use the default."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return default
+    if f != f:  # NaN
+        return default
+    if f < lo:
+        return default
+    return max(lo, min(hi, f))
+
+
 def sanitize_cfg(c):
     """Make config values safe: hard ceilings can only be tightened, never loosened, and the review
-    loop window (max_loops >= min_loops) always holds. Bad numbers fall back to the safe default."""
+    gate floors (pass_score 9, min_loops 5) can only be raised. Bad numbers fall back to the safe default."""
     for dev in (c.get("devices") or {}).values():
         if not isinstance(dev, dict):
             continue
-        dev["ram_gate_pct"] = _clamp_num(dev.get("ram_gate_pct", RAM_GATE_MAX), 0.0, RAM_GATE_MAX, RAM_GATE_MAX)
+        dev["ram_gate_pct"] = _clamp_floor(dev.get("ram_gate_pct", RAM_GATE_MAX), 0.0, RAM_GATE_MAX, RAM_GATE_MAX)
         mj = dev.get("max_jobs")
         if mj is not None:
-            dev["max_jobs"] = int(_clamp_num(mj, 1, MAX_JOBS_PER_DEVICE, MAX_JOBS_PER_DEVICE))
+            # 0 is a valid drain setting (a worker that takes no jobs); -3 drains it too
+            dev["max_jobs"] = int(_clamp_num(mj, 0, MAX_JOBS_PER_DEVICE, MAX_JOBS_PER_DEVICE))
     rv = c.get("review")
     if isinstance(rv, dict):
-        min_loops = int(_clamp_num(rv.get("min_loops", 5), 1, 10, 5))
+        rv["pass_score"] = _clamp_floor(rv.get("pass_score", 9), 9, 10, 9)
+        min_loops = int(_clamp_floor(rv.get("min_loops", 5), 5, 10, 5))
         max_loops = int(_clamp_num(rv.get("max_loops", min_loops), 1, 10, min_loops))
         rv["min_loops"] = min_loops
         rv["max_loops"] = max(min_loops, max_loops)
@@ -658,7 +674,18 @@ class D:
         sj(STATEF, {"jobs": self.jobs, "last_launch": self.last_launch})
 
     def jstatus(self, j):
-        sj(SHARED / j["id"] / "status.json", {k: v for k, v in j.items() if k != "brief_path"})
+        path = SHARED / j["id"] / "status.json"
+        data = {k: v for k, v in j.items() if k != "brief_path"}
+        # The worker also writes status.json in the same folder; keep its self-review fields.
+        try:
+            old = json.loads(path.read_text(encoding="utf-8", errors="replace")) if path.exists() else {}
+            if isinstance(old, dict):
+                for k in ("self_score", "self_loops", "loops"):
+                    if k in old and k not in data:
+                        data[k] = old[k]
+        except Exception:
+            pass
+        sj(path, data)
 
     # ---- guards: heartbeat/stall, retry supersede, max attempts, dropped/parked ------------------------------------
     def live_pid(self, j):

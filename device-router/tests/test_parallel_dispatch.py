@@ -1041,6 +1041,27 @@ class TestSelectionAudit(unittest.TestCase):
         d = env.install(cfg, jobs, rep)
         return env, d, rep
 
+    def test_56_forbidden_aliases_by_name_ssh_or_hostname_are_refused(self):
+        devices = {
+            "fast": {"ssh": "scar.lan", "ram_gate_pct": 92, "max_jobs": None},
+            "quick": {"ssh": "acer-pc", "ram_gate_pct": 92, "max_jobs": None},
+            "other": {"ssh": "host", "hostname": "Scar.LAN", "ram_gate_pct": 92, "max_jobs": None},
+            "scar-2": {"ssh": "x", "ram_gate_pct": 92, "max_jobs": None},
+            "scar2": {"ssh": "y", "ram_gate_pct": 92, "max_jobs": None},
+            "acer1": {"ssh": "z", "ram_gate_pct": 92, "max_jobs": None},
+            "mixed": {"ssh": "skyla@my-scar", "ram_gate_pct": 92, "max_jobs": None},
+            "scarlet": {"ssh": "scarlet", "ram_gate_pct": 92, "max_jobs": None},
+            "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None},
+        }
+        env, d, cfg, _ = self.make(devices)
+        for name in ("fast", "quick", "other", "scar-2", "scar2", "acer1", "mixed"):
+            ok, why = d.can_take(cfg, name)
+            self.assertFalse(ok, "%s is a Scar/Acer alias and must be refused" % name)
+            self.assertIn("forbidden", why)
+            self.assertFalse(d.launch(cfg, mkjob("j_" + name), name))
+        self.assertTrue(d.can_take(cfg, "nuc2")[0])
+        self.assertTrue(d.can_take(cfg, "scarlet")[0], "scarlet is not a Scar alias")
+
     def _reps(self, rams):
         return {n: {"at": time.time() + 5, "ram": r, "worker_alive": True, "jobs": {}, "pending": []}
                 for n, r in rams.items()}
@@ -1153,14 +1174,15 @@ class TestConfigSanitize(unittest.TestCase):
         c["devices"] = {"nuc2": {"ssh": "nuc2", "ram_gate_pct": 99, "max_jobs": 99},
                         "nuc3": {"ssh": "nuc3", "ram_gate_pct": "abc", "max_jobs": "x"},
                         "nuc4": {"ssh": "nuc4", "ram_gate_pct": -5, "max_jobs": -3}}
-        c["review"] = {"min_loops": 5, "max_loops": 2}
+        c["review"] = {"min_loops": 1, "max_loops": 2, "pass_score": 5}
         out = disp.sanitize_cfg(c)
         self.assertEqual(out["devices"]["nuc2"]["ram_gate_pct"], disp.RAM_GATE_MAX)
         self.assertEqual(out["devices"]["nuc2"]["max_jobs"], disp.MAX_JOBS_PER_DEVICE)
         self.assertEqual(out["devices"]["nuc3"]["ram_gate_pct"], disp.RAM_GATE_MAX)
         self.assertEqual(out["devices"]["nuc3"]["max_jobs"], disp.MAX_JOBS_PER_DEVICE)
-        self.assertEqual(out["devices"]["nuc4"]["ram_gate_pct"], 0.0)
-        self.assertEqual(out["devices"]["nuc4"]["max_jobs"], 1)
+        self.assertEqual(out["devices"]["nuc4"]["ram_gate_pct"], disp.RAM_GATE_MAX)
+        self.assertEqual(out["devices"]["nuc4"]["max_jobs"], 0)
+        self.assertEqual(out["review"]["pass_score"], 9)
         self.assertEqual(out["review"]["min_loops"], 5)
         self.assertEqual(out["review"]["max_loops"], 5)
 
@@ -1210,6 +1232,25 @@ class TestConfigSanitize(unittest.TestCase):
                          "Scar alias, head alias and local devices must never count as a live worker")
         d.reports["nuc2"] = dict(live)
         self.assertTrue(d.has_live_worker(cfg))
+
+
+    def test_66_jstatus_keeps_worker_self_review_fields(self):
+        env = DispEnv(); self.addCleanup(env.restore)
+        cfg = make_cfg(DEV2)
+        j = mkjob("j_stat")
+        d = env.install(cfg, [j], FakeReports({}))
+        d.reports = {"nuc2": {"worker_alive": True, "at": time.time() + 1, "ram": 10, "jobs": {}, "pending": []}}
+        folder = env.tmp / "shared" / j["id"]
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "status.json").write_text(json.dumps({"self_score": 9.5, "self_loops": 5, "worker": True}), encoding="utf-8")
+        d.jstatus(j)
+        data = json.loads((folder / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(data.get("self_score"), 9.5)
+        self.assertEqual(data.get("self_loops"), 5)
+        self.assertIn("state", data, "dispatcher job state is still written")
+        score, loops, _ = d.self_review(folder)
+        self.assertEqual(score, 9.5)
+        self.assertEqual(loops, 5)
 
 
 if __name__ == "__main__":
