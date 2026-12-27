@@ -823,8 +823,12 @@ class LiveAdapters:
 
         def _ignored_current(rel):
             """Current bytes of a protected ignored path, or _UNREADABLE when it cannot be
-            read safely (symlink, read error, non-file). Never follows symlinks."""
+            read safely (symlink, escaping parent, read error, non-file). Never follows
+            symlinks or symlinked directories."""
             raw = root_path / rel
+            parent = raw.parent.resolve()
+            if parent != root_path and root_path not in parent.parents:
+                return _UNREADABLE
             if raw.is_symlink():
                 return _UNREADABLE
             try:
@@ -1089,12 +1093,12 @@ class LiveAdapters:
         if not _is_hex_sha(new_sha):
             _revert([])
             raise LoopError("git rev-parse HEAD returned %r before push" % new_sha)
-        touched_scan = _run(["git", "diff", "--name-only", "--no-renames", "-z",
+        touched_scan = _run(["git", "log", "--format=", "--name-only", "--no-renames", "-m", "-z",
                              "%s..%s" % (sha, new_sha)],
                             self.repo_dir, timeout=60)
         if touched_scan.returncode != 0:
             _revert([])
-            raise LoopError("git diff scan failed: %s" % touched_scan.stderr.strip()[:200])
+            raise LoopError("git log scan failed: %s" % touched_scan.stderr.strip()[:200])
         push_hits = [p for p in _z_paths(touched_scan.stdout) if _is_protected(p)]
         if push_hits:
             detail, removed, kept = _revert(push_hits)
