@@ -145,6 +145,28 @@ class TickCacheTests(TempCase):
         p.unlink()
         self.assertEqual(cache.read_json(p, "gone"), "gone")
 
+    def test_failed_json_read_is_not_cached_for_other_defaults(self):
+        p = self.tmp / "broken.json"
+        p.write_text("{not json", encoding="utf-8")
+        cache = planner_speed.TickCache()
+        self.assertIsNone(cache.read_json(p, None))
+        # Second caller uses {} and must get {}, not the first caller's None.
+        self.assertEqual(cache.read_json(p, {}), {})
+        self.assertEqual(cache.stats["json_reads"], 2)
+        p.write_text('{"ok": true}', encoding="utf-8")
+        self.assertEqual(cache.read_json(p, {}), {"ok": True})
+
+    def test_corrupt_plan_does_not_crash_write_summary_after_advance(self):
+        root, queue, results_root, od, stems = make_workload(self.tmp, n_plans=2, n_briefs=1, n_other=4)
+        review_gate.reset()
+        bad = sorted((od / "plans").glob("*.json"))[0]
+        bad.write_text("{corrupt", encoding="utf-8")
+        cache = planner_speed.TickCache()
+        run_advance_raw(root, queue, results_root, cache=cache)
+        # write_summary reads plans with default {} through the same tick cache; must not raise.
+        orchestrator.write_summary(root, cache=cache)
+        self.assertTrue((od / "RESULTS-FOR-HERMES.md").exists())
+
     def test_text_cache_avoids_second_read(self):
         p = self.tmp / "r.md"
         p.write_text("hello", encoding="utf-8")
