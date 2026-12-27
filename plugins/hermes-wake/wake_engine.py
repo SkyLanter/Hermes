@@ -758,6 +758,7 @@ class WakeEngine:
         self.last_timer_check = None
         self.last_note_hash = ""
         self.baseline_done = False
+        self._primed_once = False
         self._nudges_preprimed = False
         self.nudge_prime_error = ""
         self.sink_calls = 0
@@ -899,6 +900,7 @@ class WakeEngine:
         self._scan(now)
         self.last_timer_check = now
         self.baseline_done = True
+        self._primed_once = True
         self._save_state()
         out = {"fired": False, "reason": "prime", "suppressed": "baseline", "restarted": rst,
                "note_status": status, "at": fmt_pt(now), "sink_calls": self.sink_calls}
@@ -912,7 +914,10 @@ class WakeEngine:
     def poll(self, now=None):
         """Poll nudges and the timer. Returns a result dict, or None when idle."""
         now = self.clock() if now is None else float(now)
-        if not self.baseline_done:
+        # Prime once per process even when a persisted state already has
+        # baseline_done=true: that is exactly the restart case, where prime()
+        # announces the restart and re-baselines the snapshot, note and scan.
+        if not self._primed_once or not self.baseline_done:
             return self.prime(now)
 
         if self.restart_pending:  # restart announce
