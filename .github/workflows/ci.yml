@@ -81,6 +81,8 @@ jobs:
           python-version: "3.12"
       - name: Run dispatcher never-idle test
         run: python -m unittest tests/test_dispatcher_never_idle.py -v
+      - name: Run same-pass parallel launch proof test
+        run: python device-router/tests/test_same_pass_parallel_launch.py -v
 
   orchestrator-tests:
     name: python tests (orchestrator loop)

@@ -16,14 +16,18 @@ What is stubbed:
   * per-device RAM (dispatcher.report -> scripted values, every call recorded per device),
   * config, Slack, review gate and all filesystem roots (temporary directory).
 
-Then it calls ONE dispatcher pass (D.tick()) and asserts:
-  1. 3+ queued pieces all leave in that single pass, on two workers far below the 92% RAM gate, with their
-     launch calls overlapping in time (parallel, not one SSH launch after another).
+Then it calls ONE dispatcher pass (D.tick()) with config batch_launch=true (the dispatcher's default
+one-at-a-time mode is covered by other tests) and asserts:
+  1. 3+ queued pieces all leave in that single pass, on two remote (ssh) workers far below the 92% RAM gate,
+     with at least 3 launch calls in flight at once (parallel, not one SSH launch after another).
   2. A worker at 95% RAM (over the gate) does not block the other worker's pieces in the same pass, and
-     each worker's RAM is read once per pass (never re-probed once per launched piece).
-  3. No room anywhere: nothing launches, each worker's RAM is read once per pass, jobs stay queued.
+     each worker's RAM is read once at pass start plus one fresh reading after its batch, never once per
+     launched piece.
+  3. No room anywhere: nothing launches, each worker's RAM is read once per pass, jobs stay queued, and no
+     real ssh/scp command is attempted.
   4. Hard 92% gate with no estimate: 92.0% is refused and 91.9% takes 3 pieces in the same pass; the next
-     pass re-reads swapped values and routes the new piece to the other worker.
+     pass re-reads swapped values and routes the new piece to the other worker, and no real ssh/scp command
+     is attempted in either pass.
 """
 import copy
 import importlib.util
@@ -86,6 +90,12 @@ def make_cfg(devices, **kw):
     c["difficulty_map"] = {"hard": names, "easy": names}
     c["slack"] = dict(c["slack"], enabled=False)
     c["review"] = dict(c["review"], enabled=False)
+    # Batch launch mode: this file proves the same-pass parallel batch launch. Default mode (batch_launch
+    # false) dispatches one piece at a time and is covered by the other dispatcher tests.
+    c["batch_launch"] = True
+    # No bounded wait loop between passes: one tick must not re-read RAM repeatedly when no worker has room
+    # (the wait loop is documented behavior and is tested elsewhere).
+    c["dispatch_wait_s"] = 0
     c.update(kw)
     return c
 
@@ -97,8 +107,10 @@ def mkjob(jid, diff="hard", queued_at=None):
             "game": jid, "history": [], "attempts": []}
 
 
-DEV2 = {"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None},
-        "nuc3": {"local": True, "ram_gate_pct": 92, "max_jobs": None}}
+# Remote (ssh) workers, like production: no local: True devices, so every launch must use the SSH push
+# path (stubbed here). This also stays valid if local devices are refused for dispatch.
+DEV2 = {"nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None},
+        "nuc3": {"ssh": "nuc3", "ram_gate_pct": 92, "max_jobs": None}}
 
 
 class LaunchRecorder:
@@ -221,8 +233,12 @@ class TestSamePassParallelLaunch(unittest.TestCase):
         self.assertEqual(len(env.queued()), 0)
         self.assertEqual({r["device"] for r in env.launcher.launches}, {"nuc2", "nuc3"},
                          "both low-RAM workers take pieces in the pass")
-        self.assertGreaterEqual(env.launcher.max_in_flight, 2,
-                                "launches in the pass must overlap (parallel), max in flight was %d"
+        self.assertEqual(rep.calls.count("nuc2"), 2,
+                         "nuc2 RAM read once at pass start + once after its batch, got %d" % rep.calls.count("nuc2"))
+        self.assertEqual(rep.calls.count("nuc3"), 2,
+                         "nuc3 RAM read once at pass start + once after its batch, got %d" % rep.calls.count("nuc3"))
+        self.assertGreaterEqual(env.launcher.max_in_flight, 3,
+                                "3 or more launches must be in flight at once (parallel), max in flight was %d"
                                 % env.launcher.max_in_flight)
 
     def test_02_full_worker_does_not_block_other_worker_and_ram_read_once_per_pass(self):
@@ -242,11 +258,12 @@ class TestSamePassParallelLaunch(unittest.TestCase):
         self.assertEqual(len(env.running("nuc2")), 0)
         self.assertEqual(len(env.running("nuc3")), 4)
         self.assertEqual(rep.calls.count("nuc2"), 1,
-                         "nuc2 RAM must be read exactly once per pass, got %d" % rep.calls.count("nuc2"))
-        self.assertEqual(rep.calls.count("nuc3"), 1,
-                         "nuc3 RAM must be read exactly once per pass, got %d" % rep.calls.count("nuc3"))
-        self.assertGreaterEqual(env.launcher.max_in_flight, 2,
-                                "the 4 launches on the open worker must overlap, max in flight was %d"
+                         "nuc2 launched nothing, so its RAM is read once at pass start, got %d"
+                         % rep.calls.count("nuc2"))
+        self.assertEqual(rep.calls.count("nuc3"), 2,
+                         "nuc3 RAM read once at pass start + once after its batch, got %d" % rep.calls.count("nuc3"))
+        self.assertGreaterEqual(env.launcher.max_in_flight, 3,
+                                "the 4 launches on the open worker must overlap (3+ at once), max in flight was %d"
                                 % env.launcher.max_in_flight)
 
     def test_03_no_room_anywhere_reads_ram_once_and_launches_nothing(self):
@@ -256,6 +273,7 @@ class TestSamePassParallelLaunch(unittest.TestCase):
 
         env.one_pass()
 
+        self.assertEqual(env.foreign_cmds, [], "no real ssh/scp/subprocess call may run during the pass")
         self.assertEqual(env.launcher.launches, [], "nothing may launch when both workers are over the gate")
         self.assertEqual(len(env.queued()), 3, "all 3 pieces stay queued")
         self.assertEqual(len(env.running()), 0)
@@ -269,22 +287,33 @@ class TestSamePassParallelLaunch(unittest.TestCase):
 
         env.one_pass()
 
+        self.assertEqual(env.foreign_cmds, [], "no real ssh/scp/subprocess call may run during pass 1")
         self.assertEqual(len(env.running("nuc2")), 0, "92.0% is at the hard gate and must be refused")
         self.assertEqual(len(env.running("nuc3")), 3, "91.9% is below the gate and takes all 3 in one pass")
         self.assertEqual(len(env.launcher.launches), 3)
         self.assertTrue(all(r["pass_no"] == 1 and r["device"] == "nuc3" for r in env.launcher.launches),
                         "all 3 pieces launch on nuc3 in the same pass")
-        self.assertEqual(rep.calls.count("nuc2"), 1, "nuc2 RAM read once per pass")
-        self.assertEqual(rep.calls.count("nuc3"), 1, "nuc3 RAM read once per pass")
+        self.assertEqual(rep.calls.count("nuc2"), 1,
+                         "nuc2 launched nothing, so its RAM is read once at pass start, got %d"
+                         % rep.calls.count("nuc2"))
+        self.assertEqual(rep.calls.count("nuc3"), 2,
+                         "nuc3 RAM read once at pass start + once after its batch, got %d" % rep.calls.count("nuc3"))
         # Next pass re-reads RAM: swap the readings (nuc2 91.9%, nuc3 92.0%) and the new piece goes to nuc2.
         rep.rams["nuc2"] = 91.9
         rep.rams["nuc3"] = 92.0
         d.jobs["j_extra"] = mkjob("j_extra", queued_at=2000)
         env.one_pass()
+        self.assertEqual(env.foreign_cmds, [], "no real ssh/scp/subprocess call may run during pass 2")
         self.assertEqual(len(env.launcher.launches), 4, "the gate re-reads real RAM each pass (no estimate)")
         self.assertEqual(env.launcher.launches[-1]["device"], "nuc2")
         self.assertEqual(env.launcher.launches[-1]["pass_no"], 2)
         self.assertEqual(len(env.running("nuc3")), 3, "nuc3 at 92.0% takes nothing more")
+        self.assertEqual(rep.calls.count("nuc2"), 3,
+                         "nuc2 read at pass 2 start + once after its batch on top of pass 1, got %d"
+                         % rep.calls.count("nuc2"))
+        self.assertEqual(rep.calls.count("nuc3"), 3,
+                         "nuc3 read once more at pass 2 start, nothing launched there, got %d"
+                         % rep.calls.count("nuc3"))
 
 
 if __name__ == "__main__":
