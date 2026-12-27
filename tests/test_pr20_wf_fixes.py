@@ -86,6 +86,18 @@ class WFFixTests(unittest.TestCase):
         p = plan(host="nuc2", name="W-20261226-190056-o-9beeb3b1b937 job title")
         self.assertEqual(w.relaunch_blocked([p], {}, Ops().relaunch, Ops().get_plan, now=100), ["W-1"])
 
+    def test_relaunch_allowed_host_forms(self):
+        # Real host spellings on NUC 2 / NUC 3 still relaunch; one bad identity field blocks.
+        for host in ("nuc2", "nuc3", "NUC 2", "nuc2.local", "nuc2.lan", "nuc2home", "nuc2worker"):
+            o = Ops()
+            self.assertEqual(w.relaunch_blocked([plan(host=host)], {}, o.relaunch, o.get_plan, now=100),
+                             ["W-1"], host)
+        o = Ops()
+        p = plan(host="nuc2", device="nuc3")
+        self.assertEqual(w.relaunch_blocked([p], {}, o.relaunch, o.get_plan, now=100), ["W-1"])
+        self.assertEqual(w.relaunch_block_reason(plan(host="nuc2", worker="nuc1"), {}, now=100),
+                         "host not permitted")
+
     def test_auto_review_int_keyed_sigs_skips_signed_head(self):
         o = Ops()
         self.assertEqual(w.auto_review([pr(12)], {}, o.review, now=100, sigs={12: sig()}), [])
