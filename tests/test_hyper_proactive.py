@@ -307,8 +307,10 @@ class MainFlowTest(unittest.TestCase):
             od.mkdir(parents=True)
             mgr = Path(td) / "mgr.py"
             mgr.write_text('import json\nprint(json.dumps({"already_done": False, "reason": "two pieces", "subagents": ['
-                           '{"piece": "a", "kind": "coding", "phase": 1, "done_means": "d"},'
-                           '{"piece": "b", "kind": "coding", "phase": 1, "done_means": "d"}]}))\n', encoding="utf-8")
+                           '{"piece": "a", "kind": "coding", "phase": 1, "done_means": "d", "owns": ["work/a.txt"]},'
+                           '{"piece": "b", "kind": "coding", "phase": 1, "done_means": "d", "owns": ["work/b.txt"]},'
+                           '{"piece": "check a and b with real tests", "kind": "review", "phase": 2, "needs": [1, 2], '
+                           '"check": True, "done_means": "Verdict line", "owns": ["qa/check/"]}]}))\n', encoding="utf-8")
             write_status(root / "device-router-status.json", {"nuc2": "70% RAM, 1 jobs"})
             stub = Path(td) / "stub"
             stub.mkdir()

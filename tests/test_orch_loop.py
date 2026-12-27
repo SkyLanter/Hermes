@@ -33,8 +33,12 @@ if str(ORCH_DIR) not in sys.path:
 
 import orch_loop  # noqa: E402
 
-DECISION = {"subagents": [{"piece": "do the thing", "done_means": "thing verified",
-                           "kind": "coding", "phase": 1}], "reason": "one piece"}
+DECISION = {"reason": "one atomic single-file change", "atomic": True,
+            "subagents": [{"piece": "do the thing", "done_means": "thing verified",
+                           "kind": "coding", "phase": 1, "owns": ["thing.txt"]},
+                          {"piece": "check the thing with real tests", "done_means": "Verdict line",
+                           "kind": "review", "phase": 2, "needs": [1], "check": True,
+                           "owns": ["qa/check/"]}]}
 
 
 def manager_cmd():
@@ -315,7 +319,7 @@ class EndToEndTests(LoopCase):
         # well inside the old 60 s scheduled-task wait
         self.assertLess(elapsed, 10.0)
         plan = json.loads(plan_file.read_text(encoding="utf-8"))
-        self.assertEqual(plan["count"], 1)
+        self.assertEqual(plan["count"], 2)
         stem = plan["briefs"][0]["stem"]
         self.assertTrue((self.root / "test-queue" / (stem + ".md")).exists())
         self.assertTrue(self.wait_for(lambda: "LOOP wake tick" in self.log_text(), 3.0), self.log_text())
