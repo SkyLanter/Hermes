@@ -47,6 +47,7 @@ import argparse
 import dataclasses
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -124,6 +125,27 @@ class LoopResult:
     history: list = dataclasses.field(default_factory=list)
 
 
+_NUMBERED_FINDING_RE = re.compile(r"^\s*\d+[.)]\s+")
+
+
+def _group_findings(lines: Sequence[str]) -> tuple:
+    """One finding per top-level numbered item; continuation lines attach to it.
+
+    Lines before the first numbered item are intro text and are not counted.
+    When nothing is numbered, all lines count as one finding.
+    """
+    groups: list = []
+    for line in lines:
+        if _NUMBERED_FINDING_RE.match(line):
+            groups.append([line])
+        elif groups:
+            groups[-1].append(line)
+    if groups:
+        return tuple("\n".join(group) for group in groups)
+    joined = "\n".join(lines).strip()
+    return (joined,) if joined else ()
+
+
 def parse_verdict(text: str) -> ReviewOutcome:
     """Strict last-line verdict parse with the findings kept in order."""
     lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
@@ -134,7 +156,7 @@ def parse_verdict(text: str) -> ReviewOutcome:
     if upper == "REVIEW: PASS":
         return ReviewOutcome(PASS, ())
     if upper == "REVIEW: FIX":
-        findings = tuple(line for line in lines[:-1])
+        findings = _group_findings(lines[:-1])
         if not findings:
             findings = ("reviewer asked for a fix without listing findings",)
         return ReviewOutcome(FAIL, findings)
@@ -408,8 +430,24 @@ def save_state(path: Optional[str], data: dict) -> None:
         tmp = target.with_name(target.name + ".tmp")
         tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
         os.replace(str(tmp), str(target))
-    except OSError:
+    except OSError as exc:
+        print("review_loop: warning: could not save state to %s: %s" % (path, exc),
+              file=sys.stderr)
+
+
+def default_state_file(repo_dir: str) -> str:
+    """State path that also works in a linked git worktree (where .git is a file)."""
+    try:
+        res = _run(["git", "rev-parse", "--git-path", "review_loop_state.json"],
+                   repo_dir, timeout=60)
+        if res.returncode == 0 and res.stdout.strip():
+            path = Path(res.stdout.strip())
+            if not path.is_absolute():
+                path = Path(repo_dir) / path
+            return str(path)
+    except Exception:
         pass
+    return str(Path(repo_dir) / ".git" / "review_loop_state.json")
 
 
 def _run(argv: Sequence[str], cwd: str, timeout: int = 1500,
@@ -610,6 +648,14 @@ class LiveAdapters:
             raise LoopError("git status --ignored failed: %s"
                             % ignored_before.stderr.strip()[:200])
         ignored_hits_before = set(protected_paths(ignored_before.stdout.splitlines()))
+        root_path = Path(self.repo_dir).resolve()
+        ignored_backups: dict = {}
+        for rel in sorted(ignored_hits_before):
+            target = (root_path / rel).resolve()
+            try:
+                ignored_backups[rel] = target.read_bytes() if target.is_file() else None
+            except OSError:
+                ignored_backups[rel] = None
 
         def _revert(paths):
             reset = _run(["git", "reset", "--hard", sha], self.repo_dir, timeout=120)
@@ -674,12 +720,41 @@ class LiveAdapters:
         after = _run(["git", "rev-parse", "HEAD"], self.repo_dir, timeout=60)
         after_sha = after.stdout.strip() if after.returncode == 0 else ""
         if after_sha and after_sha != sha:
-            committed = _run(["git", "diff", "--name-only", "--no-renames",
+            committed = _run(["git", "log", "--format=", "--name-only", "--no-renames", "-m",
                               "%s..%s" % (sha, after_sha)],
                              self.repo_dir, timeout=60)
             if committed.returncode != 0:
-                raise LoopError("git diff failed: %s" % committed.stderr.strip()[:200])
+                raise LoopError("git log failed: %s" % committed.stderr.strip()[:200])
             touched += [p for p in committed.stdout.splitlines() if _is_protected(p)]
+        changed_ignored = []
+        for rel, before in ignored_backups.items():
+            target = (root_path / rel).resolve()
+            try:
+                after_bytes = target.read_bytes() if target.is_file() else None
+            except OSError:
+                after_bytes = None
+            if after_bytes != before:
+                changed_ignored.append(rel)
+        if changed_ignored:
+            restored_ignored, failed_ignored = [], []
+            for rel in changed_ignored:
+                before = ignored_backups.get(rel)
+                target = (root_path / rel).resolve()
+                if before is None or root_path not in target.parents:
+                    failed_ignored.append(rel)
+                    continue
+                try:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(before)
+                    restored_ignored.append(rel)
+                except OSError:
+                    failed_ignored.append(rel)
+            raise LoopError("fixer modified or deleted preexisting protected file(s): %s "
+                            "(restored: %s; manual restore needed: %s; fixer result: %s)"
+                            % (", ".join(changed_ignored),
+                               ", ".join(restored_ignored) or "none",
+                               ", ".join(failed_ignored) or "none",
+                               str(fixer_error) if fixer_error else "exited 0"))
         if touched:
             detail, removed, kept = _revert(touched)
             raise LoopError("fixer touched protected path(s): %s (%s; untracked protected files "
@@ -800,19 +875,39 @@ class LiveAdapters:
             has_repo = any(tok == "--repo" or tok.startswith("--repo=") for tok in argv)
             if not has_repo:
                 argv += ["--repo", self.gh_repo]
-        proc = _run(argv, self.repo_dir, timeout=300)
-        if proc.returncode != 0:
-            return MergeOutcome(False, None, "merge command exited %d: %s"
-                                % (proc.returncode, proc.stderr.strip()[:300]))
-        out = _gh(self.repo_dir, self.gh_repo,
-                  ["pr", "view", str(pr), "--json", "state,mergedAt,mergeCommit,headRefOid"])
-        import json
+        merge_error = None
         try:
-            data = json.loads(out)
-        except ValueError as exc:
-            raise LoopError("gh pr view returned invalid JSON") from exc
+            proc = _run(argv, self.repo_dir, timeout=300)
+            if proc.returncode != 0:
+                merge_error = ("merge command exited %d: %s"
+                               % (proc.returncode, proc.stderr.strip()[:300]))
+        except Exception as exc:  # timeout or launch error: read back to learn the outcome
+            merge_error = str(exc)
+        data = None
+        readback_error = ""
+        for attempt in range(4):
+            try:
+                out = _gh(self.repo_dir, self.gh_repo,
+                          ["pr", "view", str(pr),
+                           "--json", "state,mergedAt,mergeCommit,headRefOid"])
+                data = json.loads(out)
+                readback_error = ""
+                if str(data.get("state") or "").upper() == "MERGED" and data.get("mergedAt"):
+                    break
+            except (LoopError, ValueError) as exc:
+                data = None
+                readback_error = str(exc)
+            if attempt < 3:
+                time.sleep(1.0 * (attempt + 1))
+        if data is None:
+            return MergeOutcome(False, None,
+                                "merge outcome unknown: %s; readback failed: %s"
+                                % (merge_error or "merge command ran",
+                                   readback_error or "no readable state"))
         if not data.get("mergedAt"):
-            return MergeOutcome(False, None, "PR is not merged after the merge command")
+            return MergeOutcome(False, None,
+                                "PR is not merged after the merge command%s"
+                                % (": " + merge_error if merge_error else ""))
         if str(data.get("state") or "").upper() != "MERGED":
             return MergeOutcome(False, None,
                                 "PR #%d state after the merge command is %r, not MERGED"
@@ -877,7 +972,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         merge_cmd=args.merge_cmd,
         boss_ok_sha=args.boss_ok_sha,
     )
-    state_file = args.state_file or str(Path(args.repo) / ".git" / "review_loop_state.json")
+    state_file = args.state_file or default_state_file(args.repo)
     loop = ReviewLoop(
         pr=args.pr,
         resolve_head=adapters.resolve_head,

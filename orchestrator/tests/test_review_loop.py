@@ -363,6 +363,32 @@ class VerdictParsing(unittest.TestCase):
         self.assertEqual(out.verdict, FAIL)
         self.assertTrue(any("no REVIEW:" in f for f in out.findings))
 
+    def test_numbered_findings_group_continuations_and_drop_intro(self):
+        text = ("I reviewed the diff. Summary follows.\n"
+                "\n"
+                "1. First problem\n"
+                "   line two of first problem\n"
+                "   line three\n"
+                "2. Second problem\n"
+                "   more detail\n"
+                "REVIEW: FIX\n")
+        out = parse_verdict(text)
+        self.assertEqual(out.verdict, FAIL)
+        self.assertEqual(len(out.findings), 2)
+        self.assertIn("First problem", out.findings[0])
+        self.assertIn("line two of first problem", out.findings[0])
+        self.assertIn("line three", out.findings[0])
+        self.assertIn("Second problem", out.findings[1])
+        self.assertIn("more detail", out.findings[1])
+        self.assertNotIn("I reviewed the diff", " ".join(out.findings))
+
+    def test_unnumbered_fix_findings_fallback_to_one_finding(self):
+        out = parse_verdict("first line\nsecond line\nREVIEW: FIX")
+        self.assertEqual(out.verdict, FAIL)
+        self.assertEqual(len(out.findings), 1)
+        self.assertIn("first line", out.findings[0])
+        self.assertIn("second line", out.findings[0])
+
     def test_empty_output_is_fail(self):
         out = parse_verdict("   \n")
         self.assertEqual(out.verdict, FAIL)
@@ -1060,6 +1086,76 @@ class LiveAdapterTests(unittest.TestCase):
         self.assertIn("not OPEN", out.reason)
         run.assert_not_called()
 
+    def test_merge_nonzero_exit_but_merged_reads_back_success(self):
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
+        adapters.resolve_head = lambda pr: SHA1
+        payload = json.dumps({"state": "MERGED", "mergedAt": "2026-12-26T10:00:00Z",
+                              "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA1})
+        with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                returncode=1, stdout="", stderr="network blip")):
+            with mock.patch.object(review_loop, "_gh", side_effect=gh_merge_fake(payload=payload)):
+                out = adapters.merge(12, SHA1)
+        self.assertTrue(out.merged)
+        self.assertEqual(out.sha, SHA_MERGED)
+
+    def test_merge_timeout_but_merged_reads_back_success(self):
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
+        adapters.resolve_head = lambda pr: SHA1
+        payload = json.dumps({"state": "MERGED", "mergedAt": "2026-12-26T10:00:00Z",
+                              "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA1})
+
+        def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            raise review_loop.LoopError("command timed out after 300s: gh")
+
+        with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+            with mock.patch.object(review_loop, "_gh", side_effect=gh_merge_fake(payload=payload)):
+                out = adapters.merge(12, SHA1)
+        self.assertTrue(out.merged)
+        self.assertEqual(out.sha, SHA_MERGED)
+
+    def test_merge_readback_retries_then_succeeds(self):
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
+        adapters.resolve_head = lambda pr: SHA1
+        payload = json.dumps({"state": "MERGED", "mergedAt": "2026-12-26T10:00:00Z",
+                              "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA1})
+        state = {"readbacks": 0}
+
+        def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            if "state" in args:
+                return "OPEN\n"
+            if "baseRefName" in args:
+                return "main\n"
+            state["readbacks"] += 1
+            if state["readbacks"] == 1:
+                raise review_loop.LoopError("gh pr view failed (1): transient")
+            return payload
+
+        with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                returncode=0, stdout="", stderr="")):
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                out = adapters.merge(12, SHA1)
+        self.assertTrue(out.merged)
+        self.assertEqual(state["readbacks"], 2)
+
+    def test_merge_readback_unavailable_reports_outcome_unknown(self):
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
+        adapters.resolve_head = lambda pr: SHA1
+
+        def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            if "state" in args:
+                return "OPEN\n"
+            if "baseRefName" in args:
+                return "main\n"
+            raise review_loop.LoopError("gh pr view failed (1): down")
+
+        with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                returncode=1, stdout="", stderr="blip")), \
+                mock.patch.object(review_loop.time, "sleep"):
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                out = adapters.merge(12, SHA1)
+        self.assertFalse(out.merged)
+        self.assertIn("merge outcome unknown", out.reason)
+
     def test_merge_readback_requests_state_field(self):
         adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
         adapters.resolve_head = lambda pr: SHA1
@@ -1297,7 +1393,7 @@ class LiveAdapterTests(unittest.TestCase):
 
 
 class FixerGuardAndState(unittest.TestCase):
-    def _repo(self, tmp):
+    def _repo(self, tmp, gitignore=None):
         root = Path(tmp)
         repo = root / "repo"
         remote = root / "remote.git"
@@ -1314,7 +1410,11 @@ class FixerGuardAndState(unittest.TestCase):
         git(repo, "config", "user.email", "test@example.com")
         git(repo, "config", "user.name", "Test")
         (repo / "a.txt").write_text("one\n", encoding="utf-8")
-        git(repo, "add", "a.txt")
+        files = ["a.txt"]
+        if gitignore is not None:
+            (repo / ".gitignore").write_text(gitignore, encoding="utf-8")
+            files.append(".gitignore")
+        git(repo, "add", *files)
         git(repo, "commit", "-m", "base")
         old_sha = git(repo, "rev-parse", "HEAD")
         git(repo, "remote", "add", "origin", str(remote))
@@ -1387,6 +1487,86 @@ class FixerGuardAndState(unittest.TestCase):
             self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
             self.assertEqual((repo / "SOUL.md").read_text(encoding="utf-8"),
                              "original soul\n")
+
+    def test_fixer_modifying_preexisting_ignored_env_is_blocked_and_restored(self):
+        for action, body in (("modify", "open('.env', 'w').write('CHANGED=1\\n')\n"),
+                             ("delete", "import os\nos.remove('.env')\n")):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
+                root, repo, remote, git, old_sha = self._repo(tmp, gitignore=".env\n")
+                (repo / ".env").write_text("LOCAL=1\n", encoding="utf-8")
+                fixer = root / "env_fixer.py"
+                fixer.write_text(body, encoding="utf-8")
+                template = '"%s" "%s"' % (
+                    sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+
+                def fake_gh(repo_dir, gh_repo, args, timeout=90):
+                    if "headRefName" in args:
+                        return "fixbranch\n"
+                    if "headRefOid" in args:
+                        return git(repo, "rev-parse", "HEAD") + "\n"
+                    return "diff --git a/a b/a\n"
+
+                adapters = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+                with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                    with self.assertRaises(review_loop.LoopError) as ctx:
+                        adapters.apply_fix("deepseek-1214", 7, old_sha, ("bug",), 1)
+                self.assertIn("preexisting protected file", str(ctx.exception))
+                self.assertEqual(git(repo, "rev-parse", "HEAD"), old_sha)
+                self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
+                self.assertEqual((repo / ".env").read_text(encoding="utf-8"), "LOCAL=1\n")
+
+    def test_fixer_commit_then_delete_of_protected_file_is_blocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, repo, remote, git, old_sha = self._repo(tmp)
+            fixer = root / "commit_then_delete.py"
+            fixer.write_text(
+                "import os, subprocess\n"
+                "open('SOUL.md', 'w').write('secret in history\\n')\n"
+                "subprocess.run(['git', 'add', 'SOUL.md'], check=True)\n"
+                "subprocess.run(['git', 'commit', '-m', 'add soul'], check=True)\n"
+                "os.remove('SOUL.md')\n"
+                "subprocess.run(['git', 'add', '-A'], check=True)\n"
+                "subprocess.run(['git', 'commit', '-m', 'drop soul'], check=True)\n",
+                encoding="utf-8")
+            template = '"%s" "%s"' % (
+                sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+
+            def fake_gh(repo_dir, gh_repo, args, timeout=90):
+                if "headRefName" in args:
+                    return "fixbranch\n"
+                if "headRefOid" in args:
+                    return git(repo, "rev-parse", "HEAD") + "\n"
+                return "diff --git a/a b/a\n"
+
+            adapters = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.apply_fix("deepseek-1214", 7, old_sha, ("leak",), 1)
+            self.assertIn("protected path", str(ctx.exception))
+            self.assertEqual(git(repo, "rev-parse", "HEAD"), old_sha)
+            self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
+
+    def test_default_state_file_works_in_linked_worktree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, repo, remote, git, old_sha = self._repo(tmp)
+            wt = root / "wt"
+            git(repo, "worktree", "add", "-b", "wtbranch", str(wt))
+            path = review_loop.default_state_file(str(wt))
+            self.assertTrue(path.replace("\\", "/").endswith("review_loop_state.json"))
+            self.assertNotEqual(Path(path).resolve(),
+                                (wt / ".git" / "review_loop_state.json").resolve())
+            review_loop.save_state(path, {"prs": {"12": {"rounds": 2, "fixes": 1}}})
+            self.assertEqual(review_loop.load_state(path)["prs"]["12"],
+                             {"rounds": 2, "fixes": 1})
+
+    def test_save_state_failure_warns_on_stderr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            blocker = Path(tmp) / "file"
+            blocker.write_text("x", encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stderr(buf):
+                review_loop.save_state(str(blocker / "state.json"), {"prs": {}})
+            self.assertIn("warning: could not save state", buf.getvalue())
 
     def test_state_file_carries_rounds_and_fixes_across_blocked_runs(self):
         with tempfile.TemporaryDirectory() as tmp:
