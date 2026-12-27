@@ -874,10 +874,13 @@ class D:
                 last = a
         if last is not None and last.get("state") in PENDING_DEAD_STATES and owner.get("state") != "running":
             return True
-        rep = rep if rep is not None else (self.reports.get(name) or {})
-        js = ((rep.get("jobs") or {}) if isinstance(rep, dict) else {}).get(key)
-        if isinstance(js, dict) and (js.get("state") in PENDING_DEAD_STATES or js.get("exit") is not None):
-            return True
+        if not (owner.get("state") == "running" and last is not None and last.get("state") not in PENDING_DEAD_STATES):
+            # A running retry with a reused key keeps its protection even if the worker report still
+            # carries an older terminal entry for that key.
+            rep = rep if rep is not None else (self.reports.get(name) or {})
+            js = ((rep.get("jobs") or {}) if isinstance(rep, dict) else {}).get(key)
+            if isinstance(js, dict) and (js.get("state") in PENDING_DEAD_STATES or js.get("exit") is not None):
+                return True
         return False
 
     def live_pending(self, name, rep=None):
@@ -898,10 +901,11 @@ class D:
         if not isinstance(logged, set):
             logged = set()
             self.pending_logged = logged
-        live, live_pairs = [], set()
+        live, raw_pairs = [], set()
         for item in raw:
             key = str(item)
             pair = (name, key)
+            raw_pairs.add(pair)
             if self._pending_is_stale(name, key, rep):
                 seen_map.pop(pair, None)
                 if pair not in logged:
@@ -909,12 +913,13 @@ class D:
                     log(f"PENDING-DROP {name} {key} (piece finished, dead, cancelled or unowned)")
                 continue
             live.append(key)
-            live_pairs.add(pair)
             seen_map.setdefault(pair, now)
             logged.discard(pair)
-        for pair in [p for p in list(seen_map) if isinstance(p, tuple) and p[0] == name and p not in live_pairs]:
+        # Remember only names that left the worker report entirely; a stale name still in the report
+        # stays in pending_logged so the next poll does not log it again.
+        for pair in [p for p in list(seen_map) if isinstance(p, tuple) and p[0] == name and p not in raw_pairs]:
             seen_map.pop(pair, None)
-        for pair in [p for p in list(logged) if isinstance(p, tuple) and p[0] == name and p not in live_pairs]:
+        for pair in [p for p in list(logged) if isinstance(p, tuple) and p[0] == name and p not in raw_pairs]:
             logged.discard(pair)
         return live
 

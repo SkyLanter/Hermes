@@ -518,6 +518,7 @@ class TestDispatcherParallel(unittest.TestCase):
                      "nuc3": self._rep([])}
         d.collect(cfg)
         self.assertEqual(j["state"], "queued", "dead pending entry no longer holds the job")
+        self.assertEqual(d.live_pending("nuc2"), [], "dead worker-report entry drops the pending name")
 
     def test_52c_pending_entry_for_finished_cancelled_or_orphan_piece_is_dropped(self):
         done = mkjob("j-done")
@@ -540,8 +541,9 @@ class TestDispatcherParallel(unittest.TestCase):
                       {"key": "k1", "state": "failed", "exit": 1},
                       {"key": "k1", "state": "running"}]})
         env, d, _ = self.make(make_cfg(DEV2), [j], {"nuc2": 50, "nuc3": 50})
-        d.reports = {"nuc2": self._rep(["k1"]), "nuc3": self._rep([])}
-        self.assertEqual(d.live_pending("nuc2"), ["k1"], "a running retry must keep its pending protection")
+        d.reports = {"nuc2": self._rep(["k1"], jobs={"k1": {"state": "failed", "exit": 1}}),
+                     "nuc3": self._rep([])}
+        self.assertEqual(d.live_pending("nuc2"), ["k1"], "a running retry keeps its pending protection")
         j["state"] = "queued"
         j["attempts"] = [{"key": "k1", "state": "failed", "exit": 1}]
         self.assertEqual(d.live_pending("nuc2"), [], "a queued job after a dead attempt is not held pending")
@@ -552,6 +554,21 @@ class TestDispatcherParallel(unittest.TestCase):
             self.assertNotIn(banned, src.lower(), "projection term %r returned to can_take/pick" % banned)
         full = Path(disp.__file__).read_text(encoding="utf-8")
         self.assertNotIn("pending_pct", full, "pending_pct projection math returned to dispatcher.py")
+
+    def test_52g_stale_pending_name_logged_once_across_polls_and_collect(self):
+        done = mkjob("j-done")
+        done.update({"key": "k-done", "state": "done"})
+        env, d, _ = self.make(make_cfg(DEV2), [done], {"nuc2": 50, "nuc3": 50})
+        logs = []
+        env.patch("log", logs.append)
+        d.reports = {"nuc2": self._rep(["k-done", "k-done2"]), "nuc3": self._rep([])}
+        for _ in range(3):
+            d.live_pending("nuc2")
+        d.reports["nuc2"]["pending"] = d.live_pending("nuc2")  # pruned list as refresh_reports stores it
+        d.collect(make_cfg(DEV2))
+        drops = [x for x in logs if "PENDING-DROP" in x]
+        self.assertEqual(len(drops), 2, "one PENDING-DROP per stale name, not per poll: %r" % drops)
+        self.assertTrue(any("k-done " in x for x in drops) and any("k-done2 " in x for x in drops))
 
     def test_52e_pruned_pending_list_is_stable_across_polls(self):
         done = mkjob("j-done")
