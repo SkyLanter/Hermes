@@ -106,6 +106,34 @@ class WFTests(unittest.TestCase):
         A(AR([pr(12)], st4, lambda n, s: None, now=9999), [])
         A(st4["reviews"]["12"]["attempts"], w.REVIEW_MAX_ATTEMPTS)
 
+    def test_auto_review_signature_records_completion_no_repeat(self):
+        o, st = Ops(), {}
+        A = self.assertEqual
+        A(AR([pr(12)], st, o.review, now=100), [12])
+        A(st["reviews"]["12"]["status"], "running")
+        # Signature for the exact head sha completes the review: no second review call.
+        A(AR([pr(12)], st, o.review, now=200, sigs={"12": sig()}), [])
+        A(st["reviews"]["12"]["status"], "pass")
+        A(AR([pr(12)], st, o.review, now=3000, sigs={"12": sig()}), [])
+        A(len(o.calls), 1)
+        # A FAIL signature records "fix" and does not loop; a new head sha needs a new review.
+        st2, o3 = {}, Ops()
+        A(AR([pr(13)], st2, o3.review, now=100), [13])
+        fail_sig = dict(sig(), verdict="FAIL")
+        A(AR([pr(13)], st2, o3.review, now=200, sigs={"13": fail_sig}), [])
+        A(st2["reviews"]["13"]["status"], "fix")
+        A(AR([pr(13)], st2, o3.review, now=300, sigs={"13": fail_sig}), [])
+        A(len(o3.calls), 1)
+
+    def test_relaunch_real_failed_note_and_restricted_variants(self):
+        o = Ops()
+        # Orchestrator advance() writes notes like "W-1-p1-1 is failed".
+        self.assertEqual(AB([plan(note="W-1-p1-1 is failed", briefs=[{"device": "nuc2"}])], {}, o.relaunch, o.get_plan, now=100), ["W-1"])
+        for bad in ("nuc1", "nuc01", "nuc1.local", "rog-scar", "acer-laptop", "mainnuc"):
+            o2 = Ops()
+            self.assertEqual(AB([plan(device=bad)], {}, o2.relaunch, o2.get_plan, now=100), [], bad)
+            self.assertEqual(AB([plan(briefs=[{"device": bad}])], {}, o2.relaunch, o2.get_plan, now=100), [], bad)
+
     def test_merge(self):
         o, st = Ops(), {}
         A = self.assertEqual

@@ -28,7 +28,15 @@ def host_key(host):
 
 
 def is_restricted_host(host):
-    return host_key(host) in RESTRICTED_HOSTS
+    text = str(host or "").strip().lower()
+    if not text:
+        return False
+    k = host_key(text)
+    if k in RESTRICTED_HOSTS or "scar" in k or "acer" in k or "main" in k:
+        return True
+    # Allowlist: only a plain worker name nuc/worker N with N != 1 may be relaunched.
+    m = re.fullmatch(r"(?:nuc|worker)[\s_.-]*(\d+)", text)
+    return not (m and int(m.group(1)) != 1)
 
 
 def _num(value, default=0.0):
@@ -50,7 +58,7 @@ STICKY = re.compile(
     r"review (failed|error|still failing|could not run|said no|rejected)|"
     r"build (failed|error)|tests? (failed|error)|syntax error|compil(e|ation) (failed|error)")
 TRANSIENT = re.compile(
-    r"(?i)timed? ?out|worker (failed|lost|unreachable|disconnect\w*)|no result|killed|"
+    r"(?i)timed? ?out|worker (failed|lost|unreachable|disconnect\w*)|no result|killed|\b(?:is|are) failed\b|"
     r"empty result|unreachable|connection (reset|refused)|network error")
 FIELDS = (
     ("reviewer", "reviewer"),
@@ -101,10 +109,22 @@ def review_passed(sig, sha):
     return str(sig.get("commit", "")).strip().lower() == str(sha).lower()
 
 
-def auto_review(prs, st, go, now=None):
+def _signature_status(sig, sha):
+    """Completed review status from a review signature for this exact head sha, or None."""
+    if not isinstance(sig, dict) or not sha:
+        return None
+    if str(sig.get("commit") or "").strip().lower() != str(sha).strip().lower():
+        return None
+    if not all(_ok(sig.get(k)) for k, _ in FIELDS):
+        return None
+    return "pass" if str(sig.get("verdict") or "").strip().upper() == "PASS" else "fix"
+
+
+def auto_review(prs, st, go, now=None, sigs=None):
     """Start a review for each open, non-draft priority PR whose head changed since the last review.
 
     A review stuck in "running" for longer than REVIEW_RUNNING_TIMEOUT_S may be queued again.
+    A review signature for this head sha records completion (pass/fix) so it is not re-run.
     """
     now = _nw(now)
     reviews = st.setdefault("reviews", {})
@@ -124,6 +144,10 @@ def auto_review(prs, st, go, now=None):
         same = rec.get("sha") == sha
         attempts = _int(rec.get("attempts"), 0) if same else 0
         if same:
+            sig_status = _signature_status((sigs or {}).get(str(number)), sha)
+            if sig_status:
+                reviews[str(number)] = {"sha": sha, "status": sig_status, "at": now, "attempts": attempts}
+                continue
             if rec.get("status") in ("done", "pass", "fix"):
                 continue
             if attempts >= REVIEW_MAX_ATTEMPTS:
@@ -212,7 +236,11 @@ def relaunch_block_reason(plan, rec, now=None):
     reviewer = plan.get("reviewer")
     if (isinstance(reviewer, dict) and reviewer.get("status") == "exhausted") or "review" in str(plan.get("hold") or "").lower():
         return "review"
-    if any(is_restricted_host(plan.get(k)) for k in ("host", "device", "target", "worker", "machine")):
+    hosts = [plan.get(k) for k in ("host", "device", "target", "worker", "machine")]
+    for b in plan.get("briefs") or []:
+        if isinstance(b, dict):
+            hosts += [b.get(k) for k in ("host", "device", "target", "worker", "machine")]
+    if any(is_restricted_host(h) for h in hosts if h is not None):
         return "restricted host"
     note = str(plan.get("note") or plan.get("blocked_reason") or "")
     if STICKY.search(note) or not TRANSIENT.search(note):
@@ -257,7 +285,7 @@ def relaunch_blocked(plans, st, launch, get_plan, now=None):
 def run_tick(prs, plans, sigs, st, ops, checks_for=None, now=None):
     """Run one workflow automation tick: review, then safe merge, then relaunch."""
     return {
-        "reviewed": auto_review(prs, st, ops.review, now),
+        "reviewed": auto_review(prs, st, ops.review, now, sigs=sigs),
         "merged": auto_merge(prs, sigs, st, ops, checks_for, now),
         "relaunched": relaunch_blocked(plans, st, ops.relaunch, ops.get_plan, now),
     }
