@@ -65,8 +65,10 @@ forbidden Scar/Acer.
   once, never one giant piece when two or more useful pieces exist. A single work piece is only
   allowed for a truly atomic one-file change and needs `"atomic": true` plus the reason in `reason`.
 - Every job that changes or produces anything must include an independent check piece
-  (`"check": true` or `kind: "review"`, phase 2, `"needs"` naming the work pieces, its own `owns`
-  output folder such as `qa/check/`). The checker never writes work files and reports Verdict: PASS/FAIL.
+  (`"check": true`, or `kind: "review"` in phase 2 or later, with `"needs"` naming the work pieces
+  and its own `owns` output folder such as `qa/check/`). A phase-1 `kind: "review"` piece is an
+  ordinary work piece unless it sets `"check": true`; `"check": false` always marks work. The
+  checker never writes work files and reports Verdict: PASS/FAIL.
 - File ownership: every piece lists its files or folders in `"owns"`; empty owns is rejected by
   `split_check`. `validate()` rejects root, absolute and `..` paths and canonicalizes variants
   (backslashes, `./`, `//`, case) before comparing. `owns_overlap(a, b)` is the shared check: same
@@ -78,7 +80,7 @@ forbidden Scar/Acer.
   A rejection is fed back to the manager as "Your previous answer was rejected: ..." so it retries.
 - `brief_text()` writes a `FILES YOU OWN: ...` line into every worker brief so the worker sees
   exactly which paths it owns (and that a check piece owns only its report path).
-- Tests: `orchestrator/tests/test_swarm_split.py` (32 tests: overlap variants, root/absolute/empty
-  owns rejection, glob/folder/bracket overlaps, missing check, phase-1 check, collapsed plan,
-  atomic single + check, prompt wording, brief ownership line, manager retry and 3-try failure).
-  Full orchestrator suite: 60 tests pass.
+- Tests: `orchestrator/tests/test_swarm_split.py` (33 tests: overlap variants, root/absolute/empty
+  owns rejection, glob/folder/bracket overlaps, missing check, phase-1 check, phase-1 review work
+  pieces, collapsed plan, atomic single + check, prompt wording, brief ownership line, manager
+  retry and 3-try failure). Full orchestrator suite: 61 tests pass.

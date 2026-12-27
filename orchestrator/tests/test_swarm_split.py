@@ -142,6 +142,17 @@ class SplitGateTests(unittest.TestCase):
         self.assertEqual(len(out["subagents"]), 3)
         self.assertFalse(orch.owns_overlap("src/a*.py", "tests/README.md"))
 
+    def test_phase1_review_pieces_are_work_unless_flagged_check(self):
+        p = plan([
+            {"piece": "review module a", "done_means": "notes", "kind": "review", "phase": 1,
+             "owns": ["docs/review-a.md"]},
+            {"piece": "review module b", "done_means": "notes", "kind": "review", "phase": 1,
+             "owns": ["docs/review-b.md"]},
+            check(needs=(1, 2)),
+        ])
+        out = self.run_ok(p)
+        self.assertEqual([s["check"] for s in out["subagents"]], [False, False, True])
+
     def test_review_kind_with_explicit_check_false_is_a_work_piece(self):
         p = plan([
             {"piece": "peer review the notes file", "done_means": "notes", "kind": "review",

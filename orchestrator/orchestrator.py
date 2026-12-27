@@ -622,8 +622,11 @@ def validate(plan):
             if not _owns_path(raw):
                 raise ValueError(f"owns entry must name a file or folder inside the job folder: {o!r}")
             owns.append(raw)
+        # An explicit check flag decides; otherwise a review-kind piece counts as the independent
+        # check only from phase 2 on, so phase-1 review deliverables stay ordinary work pieces.
         is_check = s.get("check") is True or (s.get("check") is not False
-                                               and str(s.get("kind") or "").lower() == "review")
+                                               and str(s.get("kind") or "").lower() == "review"
+                                               and phase >= 2)
         out.append({"piece": piece, "done_means": done_means, "kind": kind, "phase": phase,
                     "needs": needs, "owns": owns, "check": is_check})
     if min(s["phase"] for s in out) != 1:
