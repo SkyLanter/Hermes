@@ -5,7 +5,8 @@ Why this exists: the Windows scheduler minimum is one minute, so a handoff could
 orchestrator/inbox for up to 60 seconds before it was planned. This process stays alive and:
 
 - watches orchestrator/inbox (a cheap directory watch every 0.4 s, debounced 0.25 s) and
-  runs a tick within about a second of a new handoff file landing;
+  runs a tick within about a second of a new handoff file landing, including a handoff
+  that lands while a tick is running;
 - still ticks every --idle-interval seconds (default 8, clamped to 5..10) when nothing
   arrives, so queued work, finished jobs and reports advance even while idle;
 - runs each tick as a separate `orchestrator.py` subprocess, so one bad tick can never
@@ -17,7 +18,9 @@ Safe fallback: `orch_loop.py --watchdog` (registered as HermesOrchLoopFallback, 
 minute). It exits in milliseconds when the heartbeat is fresh and the pid is alive.
 When the loop is dead or its heartbeat is older than 30 s it runs one tick itself and
 spawns a fresh loop. If the watchdog task also fails, the old HermesOrchTick task stays
-registered (disabled) and can be re-enabled with one command.
+registered (disabled) and can be re-enabled with one command. A hung loop (pid alive,
+lock held, stale heartbeat) is never killed: the watchdog runs its fallback tick and the
+fresh loop exits on the lock, repeating each minute until Boss clears the hung process.
 
 Language: Python, on purpose. The tick is orchestrator.py itself, a Python program whose
 process_inbox/advance functions must run in-process; a Rust wrapper would only shell out
@@ -67,6 +70,13 @@ def pid_alive(pid) -> bool:
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
         k32 = ctypes.windll.kernel32
+        # Explicit types: a 64-bit HANDLE must not be truncated to a default c_int.
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.GetExitCodeProcess.restype = ctypes.c_int
+        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        k32.CloseHandle.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
         h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not h:
             return False
@@ -101,6 +111,14 @@ def inbox_signature(inbox: Path):
         return ()
     out.sort()
     return tuple(out)
+
+
+def inbox_changes(prev, cur):
+    """True when cur has an entry that is new or modified compared with prev (name, mtime, size).
+    A pure removal does not count: after a tick consumes a handoff, its file is moved out of the
+    inbox and that must not trigger a second, empty wake tick."""
+    old = set(prev or ())
+    return any(e not in old for e in (cur or ()))
 
 
 def loop_status(hb_path: Path, now=None, max_age_s: float = HEARTBEAT_MAX_AGE_S):
@@ -174,7 +192,8 @@ def tick_command(args, root: Path):
     if args.live_queue or (root / "ALLOW-LIVE-QUEUE").exists():
         cmd.append("--live-queue")  # never let the tick refuse itself on a live root
     if args.manager_cmd:
-        cmd += ["--manager-cmd", args.manager_cmd, "--manager-timeout", str(args.manager_timeout)]
+        cmd += ["--manager-cmd", args.manager_cmd]
+    cmd += ["--manager-timeout", str(args.manager_timeout)]
     if args.vault:
         cmd += ["--vault", args.vault]
     return cmd
@@ -220,7 +239,6 @@ def run_loop(root: Path, args, log, stop=None):
     try:
         hb = Heartbeat(od / "orch-loop-heartbeat.json", os.getpid(), args.idle_interval)
         hb.write("starting", force=True, ticks=0, last_tick_finished=0, last_tick_rc=None, last_trigger="")
-        cmd = tick_command(args, root)
         sig = inbox_signature(inbox)
         last_tick = 0.0
         pending_since = None
@@ -230,26 +248,24 @@ def run_loop(root: Path, args, log, stop=None):
         while not (stop() if callable(stop) else False):
             now = time.time()
             cur = inbox_signature(inbox)
-            if cur != sig:
+            if inbox_changes(sig, cur):
                 sig = cur
-                if pending_since is None:
-                    pending_since = now
+                pending_since = now  # every further change restarts the debounce window
             wake = pending_since is not None and (now - pending_since) >= args.debounce
             due = (now - last_tick) >= args.idle_interval
             if wake or due:
                 reason = "wake" if wake else ("startup" if ticks == 0 else "idle")
                 hb.write("ticking", force=True, last_trigger=reason)
-                sig_before_tick = cur
-                rc = run_tick(cmd, log, args.tick_timeout, hb)
+                # Baseline before the tick: a handoff that lands while the tick runs must differ from
+                # this signature after the tick, so it wakes right away instead of waiting for idle.
+                sig_before = inbox_signature(inbox)
+                # Rebuild the tick command each time: the ALLOW-LIVE-QUEUE marker is read at tick
+                # time, so creating or removing it takes effect on the next tick with no restart.
+                rc = run_tick(tick_command(args, root), log, args.tick_timeout, hb)
                 ticks += 1
                 last_tick = time.time()
-                # Re-baseline on what the tick processed (files it moved out), but keep a wake pending
-                # when a new or modified *.json landed while the tick was running, so it is planned on
-                # the next wake instead of waiting for the idle interval.
-                sig_after = inbox_signature(inbox)
-                arriving = [e for e in sig_after if e not in sig_before_tick]
-                sig = sig_after
-                pending_since = time.time() if arriving else None
+                pending_since = None
+                sig = sig_before
                 hb.write("watching", force=True, ticks=ticks, last_tick_finished=last_tick,
                          last_tick_rc=rc, last_trigger=reason)
                 log(f"LOOP {reason} tick #{ticks} rc={rc} at {time.strftime('%H:%M:%S')}")

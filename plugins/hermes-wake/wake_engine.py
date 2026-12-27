@@ -765,6 +765,7 @@ class WakeEngine:
         self.history = []
         self.had_state, self.restart_pending = False, False
         self.turn_active, self.turn_active_since = False, None
+        self.hyper_state = {}
         self._load_state()
 
     def set_turn_active(self, active, now=None):
@@ -796,6 +797,8 @@ class WakeEngine:
             self.nudges.primed = bool(st["nudges"].get("primed"))
         if st.get("last_timer_check") is not None:
             self.last_timer_check = st["last_timer_check"]
+        if isinstance(st.get("hyper_active"), dict):
+            self.hyper_state = st["hyper_active"]
 
     def _save_state(self):
         if not self.state_path:
@@ -815,6 +818,7 @@ class WakeEngine:
                 },
                 "sink_calls": self.sink_calls,
                 "restart_pending": self.restart_pending,
+                "hyper_active": self.hyper_state,
             }
             self.state_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
         except OSError:
@@ -1024,14 +1028,32 @@ class WakeEngine:
         return sum(k in (snap or {}) for k in WATCHER_FIELDS) or len(snap or {})
 
     def _hyper_tick(self, snap, note, now):
+        res = None
         try:
             import hyper_proactive as HP
             if not hasattr(self, "hyper"):
                 self.hyper = HP.HyperProactive(self.cfg.get("hyper_act"), self.cfg.get("hyper_report"), clock=self.clock,
                                                tz_offset=self.cfg.get("note_tz_offset", -8)) if self.cfg.get("hyper_proactive") else None
-            return self.hyper.tick(snap, note, now=now) if self.hyper else None
+            res = self.hyper.tick(snap, note, now=now) if self.hyper else None
         except Exception:
-            return None
+            res = None
+        # Hyper active wake: report every real snapshot change at once (state survives restarts).
+        try:
+            root = Path(__file__).resolve().parents[2] / "orchestrator"
+            if root.is_dir():
+                import sys
+                if str(root) not in sys.path:
+                    sys.path.append(str(root))
+            import hyper_active as HA
+            changed = HA.hyper_wake(snap or {}, self.hyper_state, now)
+            if changed:
+                res = dict(res) if isinstance(res, dict) else {}
+                line = "Hyper change: " + ", ".join(changed)
+                prev = str(res.get("report") or "")
+                res["report"] = (prev + "; " + line) if prev else line
+        except Exception:
+            pass
+        return res
 
     # ---- one wake ---- #
     def _fire(self, reason, now, is_timer, snapshot=None, changes=None,

@@ -1,7 +1,8 @@
 # install-orch-loop.ps1
 # Replaces the once-a-minute HermesOrchTick scheduled task with the self-looping
 # orchestrator tick (orchestrator/orch_loop.py) plus a 1-minute watchdog fallback.
-# Run on the orchestrator host (NUC 1) from an elevated PowerShell:
+# Run on the orchestrator host (NUC 1) from an elevated PowerShell, by Boss or with Boss's
+# explicit OK: it disables a scheduled task, registers one and writes a Startup launcher.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File install-orch-loop.ps1
 #
 # What it does:

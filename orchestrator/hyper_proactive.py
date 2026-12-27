@@ -148,23 +148,30 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
 
     in_flight = sum(1 for b in briefs
                     if b.get("queued") and not passed.get(b["stem"]) and eligible(b))
-    room = max(0, room_limit - in_flight)
+    room = [max(0, room_limit - in_flight)]
+    if room[0] <= 0:
+        return []
+    items = [b for b in briefs
+             if eligible(b) and not b.get("queued") and not b.get("relaunch_exhausted")
+             and float(b.get("not_before", 0) or 0) <= now]
+
     queued = []
-    for b in briefs:
-        if room <= 0:
-            break
-        if not eligible(b) or b.get("queued") or b.get("relaunch_exhausted"):
-            continue
-        if float(b.get("not_before", 0) or 0) > now:
-            continue
+
+    def _start(host, b):
         target = Path(queue) / (b["stem"] + ".md")
         if not target.exists():
             write_brief(b, target)
             if log:
-                log(f"QUEUED {b['stem']} (room {room}/{room_limit})")
+                log(f"QUEUED {b['stem']} (room {room[0]}/{room_limit})")
         b["queued"] = True
-        room -= 1
+        room[0] -= 1
         queued.append(b["stem"])
+
+    # The live dispatch path runs through hyper_active.dispatch_open: one item at a time,
+    # one slot at a time, avoid marks ignored, restricted hosts refused.
+    import hyper_active
+    hyper_active.dispatch_open(
+        items, [{"host": w} for w in (workers or ["queue"])], lambda _w: room[0], _start, log=log)
     return queued
 
 

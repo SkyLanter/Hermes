@@ -10,7 +10,9 @@ Proves:
 - the heartbeat file is written and loop_status() reports alive for a fresh pid;
 - the watchdog fallback does nothing while the loop heartbeat is fresh, and runs one tick
   itself (planning a waiting handoff) when the loop is dead;
-- a second loop instance exits at once because the first holds orch-loop.lock.
+- a second loop instance exits at once because the first holds orch-loop.lock;
+- a handoff landing during a tick wakes the next tick at once (in-process fake tick);
+- the ALLOW-LIVE-QUEUE marker is read on each tick, so creating it takes effect without a restart.
 """
 import json
 import os
@@ -141,6 +143,13 @@ class WatchTests(LoopCase):
         self.assertTrue(orch_loop.pid_alive(os.getpid()))
         self.assertFalse(orch_loop.pid_alive(999999))
 
+    def test_tick_command_forwards_manager_timeout_without_manager_cmd(self):
+        args = orch_loop.parse_args(["--root", ".", "--manager-timeout", "123"])
+        cmd = orch_loop.tick_command(args, Path(".").resolve())
+        self.assertIn("--manager-timeout", cmd)
+        self.assertEqual(cmd[cmd.index("--manager-timeout") + 1], "123")
+        self.assertNotIn("--manager-cmd", cmd)
+
     def test_tick_command_passes_live_queue_when_root_is_live(self):
         args = orch_loop.parse_args(["--root", str(self.root)])
         self.assertNotIn("--live-queue", orch_loop.tick_command(args, self.root))
@@ -151,6 +160,141 @@ class WatchTests(LoopCase):
         self.assertEqual(orch_loop.parse_args(["--root", ".", "--idle-interval", "1"]).idle_interval, 5.0)
         self.assertEqual(orch_loop.parse_args(["--root", ".", "--idle-interval", "60"]).idle_interval, 10.0)
         self.assertEqual(orch_loop.parse_args(["--root", "."]).idle_interval, 8.0)
+
+
+class WakeDuringTickTests(LoopCase):
+    def test_handoff_during_tick_wakes_immediately_after_tick(self):
+        """A handoff that lands while a tick runs must wake the next tick at once, not wait for idle."""
+        calls = []
+        inbox = self.od / "inbox"
+        real = orch_loop.run_tick
+
+        def fake(cmd, log, timeout, hb=None):
+            calls.append(time.monotonic())
+            if len(calls) == 1:
+                (inbox / "W-during.json").write_text(json.dumps(handoff(wid="W-during")), encoding="utf-8")
+            if hb is not None:
+                hb.write("ticking")
+            return 0
+
+        def stop():
+            return len(calls) >= 2 or (bool(calls) and time.monotonic() - calls[0] > 6)
+
+        args = orch_loop.parse_args(["--root", str(self.root), "--idle-interval", "8",
+                                     "--debounce", "0.05", "--watch-poll", "0.05", "--tick-timeout", "5"])
+        orch_loop.run_tick = fake
+        try:
+            orch_loop.run_loop(self.root, args, lambda m: None, stop=stop)
+        finally:
+            orch_loop.run_tick = real
+        self.assertGreaterEqual(len(calls), 2,
+                                "a handoff landing during a tick must trigger a wake tick right after it")
+        gap = calls[1] - calls[0]
+        self.assertLess(gap, 3.0,
+                        f"wake tick came {gap:.1f}s after the first tick; idle is 8 s, so it was not a wake")
+
+
+class LiveQueueFlipTests(LoopCase):
+    def test_live_queue_marker_is_read_on_each_tick_without_restart(self):
+        """Creating ALLOW-LIVE-QUEUE while the loop runs shows up in the very next tick command."""
+        seen = []
+        real = orch_loop.run_tick
+
+        def fake(cmd, log, timeout, hb=None):
+            seen.append("--live-queue" in cmd)
+            if len(seen) == 1:
+                (self.root / "ALLOW-LIVE-QUEUE").write_text("1", encoding="utf-8")
+            return 0
+
+        def stop():
+            return len(seen) >= 2
+
+        args = orch_loop.parse_args(["--root", str(self.root), "--idle-interval", "8",
+                                     "--debounce", "0.05", "--watch-poll", "0.05", "--tick-timeout", "5"])
+        orch_loop.run_tick = fake
+        try:
+            orch_loop.run_loop(self.root, args, lambda m: None, stop=stop)
+        finally:
+            orch_loop.run_tick = real
+        self.assertEqual(seen[:2], [False, True],
+                         "tick 1 has no marker, tick 2 sees the new ALLOW-LIVE-QUEUE: %r" % seen)
+
+
+class DebounceAndNoExtraWakeTests(LoopCase):
+    def test_consumed_handoff_does_not_cause_a_second_empty_wake(self):
+        """A handoff moved out of inbox by its tick must not trigger another wake tick."""
+        calls = []
+        inbox = self.od / "inbox"
+        real = orch_loop.run_tick
+
+        def fake(cmd, log, timeout, hb=None):
+            calls.append(time.monotonic())
+            for f in inbox.glob("*.json"):
+                f.unlink()  # the tick consumed and removed the handoff
+            return 0
+
+        args = orch_loop.parse_args(["--root", str(self.root), "--idle-interval", "8",
+                                     "--debounce", "0.05", "--watch-poll", "0.05", "--tick-timeout", "5"])
+        orch_loop.run_tick = fake
+        try:
+            import threading
+            stop_flag = {"stop": False}
+            t = threading.Thread(target=orch_loop.run_loop,
+                                 args=(self.root, args, lambda m: None),
+                                 kwargs={"stop": lambda: stop_flag["stop"]}, daemon=True)
+            t.start()
+            time.sleep(0.4)  # startup tick consumed nothing
+            (inbox / "W-one.json").write_text(json.dumps(handoff(wid="W-one")), encoding="utf-8")
+            deadline = time.time() + 3
+            while len(calls) < 2 and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(len(calls), 2, "wake tick after the single handoff")
+            time.sleep(1.5)
+            self.assertEqual(len(calls), 2, "no extra empty wake tick after the handoff was consumed")
+            stop_flag["stop"] = True
+            t.join(timeout=3)
+        finally:
+            orch_loop.run_tick = real
+
+    def test_debounce_restarts_on_every_change(self):
+        """Two quick rewrites of the same inbox file: the tick waits past the LAST change."""
+        changes = []
+        calls = []
+        inbox = self.od / "inbox"
+        real = orch_loop.run_tick
+
+        def fake(cmd, log, timeout, hb=None):
+            calls.append(time.monotonic())
+            return 0
+
+        args = orch_loop.parse_args(["--root", str(self.root), "--idle-interval", "8",
+                                     "--debounce", "0.5", "--watch-poll", "0.05", "--tick-timeout", "5"])
+        orch_loop.run_tick = fake
+        stop_flag = {"stop": False}
+        try:
+            import threading
+            t = threading.Thread(target=orch_loop.run_loop, args=(self.root, args, lambda m: None),
+                                 kwargs={"stop": lambda: stop_flag["stop"]}, daemon=True)
+            t.start()
+            time.sleep(0.4)  # let the startup tick finish
+            base = len(calls)
+            f = inbox / "W-two.json"
+            f.write_text(json.dumps(handoff(wid="W-two")), encoding="utf-8")
+            changes.append(time.monotonic())
+            time.sleep(0.25)  # less than the 0.5 s debounce
+            f.write_text(json.dumps(handoff(wid="W-two", goal="rewritten")), encoding="utf-8")
+            changes.append(time.monotonic())
+            deadline = time.time() + 3
+            while len(calls) <= base and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertGreater(len(calls), base, "a wake tick eventually runs")
+            self.assertGreaterEqual(calls[base] - changes[-1], 0.4,
+                                    "tick ran %.2fs after the last change; the 0.5 s debounce restarted"
+                                    % (calls[base] - changes[-1]))
+            stop_flag["stop"] = True
+            t.join(timeout=3)
+        finally:
+            orch_loop.run_tick = real
 
 
 class EndToEndTests(LoopCase):
@@ -244,40 +388,6 @@ class WatchdogTests(LoopCase):
             time.sleep(0.05)
         self.assertTrue(pid, f"respawned loop never wrote a fresh heartbeat; log:\n{self.log_text()}")
         self.extra_pids.append(pid)
-
-
-class InTickArrivalTests(LoopCase):
-    def test_handoff_arriving_during_a_tick_triggers_wake(self):
-        """A new handoff that lands while a tick runs must wake the loop, not wait for idle."""
-        import threading
-        real_tick = orch_loop.run_tick
-        calls = []
-
-        def fake_tick(cmd, log, timeout, heartbeat=None):
-            calls.append(time.time())
-            if len(calls) == 1:
-                self.drop_handoff(handoff("W-20261226-160002-c3d4e5", "arrived during tick"))
-                time.sleep(0.05)
-            return 0
-
-        orch_loop.run_tick = fake_tick
-        try:
-            args = orch_loop.parse_args(["--root", str(self.root), "--idle-interval", "10",
-                                         "--watch-poll", "0.05", "--debounce", "0.05"])
-            stop = {"v": False}
-            logs = []
-            t = threading.Thread(target=lambda: orch_loop.run_loop(
-                self.root, args, lambda m: logs.append(m), stop=lambda: stop["v"]), daemon=True)
-            t.start()
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline and len(calls) < 2:
-                time.sleep(0.02)
-            stop["v"] = True
-            t.join(timeout=2.0)
-        finally:
-            orch_loop.run_tick = real_tick
-        self.assertGreaterEqual(len(calls), 2, logs)
-        self.assertTrue(any("LOOP wake tick" in m for m in logs), logs)
 
 
 if __name__ == "__main__":
