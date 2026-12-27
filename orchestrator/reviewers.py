@@ -67,8 +67,9 @@ DIFF_CAP = 60_000
 
 SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 VERDICT_RE = re.compile(r"^VERDICT:[ \t]*(.*?)[ \t]*$")
+# Only "REVIEWED-SHA:" is a valid sha marker; a bare "SHA:" line is malformed.
 SHA_ANY_RE = re.compile(r"^(?:REVIEWED-SHA|SHA):")
-SHA_LINE_RE = re.compile(r"^(?:REVIEWED-SHA|SHA):[ \t]*([0-9a-fA-F]{40})[ \t]*$")
+SHA_LINE_RE = re.compile(r"^REVIEWED-SHA:[ \t]*([0-9a-fA-F]{40})[ \t]*$")
 FINDINGS_RE = re.compile(r"^FINDINGS:[ \t]*(.*)$")
 SESSION_TAIL_RE = re.compile(r"^session_id:[ \t]*\S+$")
 
@@ -350,7 +351,11 @@ def run_opus_review(repo, sha, diff: str | None = None, *, model=OPUS_MODEL,
     if "opus" not in str(model or "").lower():
         return _result(name, model, sha, None, None, None, [],
                        error=f"model {model!r} is not an Opus model; this reviewer only runs Opus")
-    if cli is None:
+    if cli is not None:
+        # bare command names go through PATH lookup; explicit paths need os.path.isfile
+        resolved = _which(str(cli), which, exists)
+        cli = resolved if resolved else cli
+    else:
         cli = CLAUDE_EXE if exists(CLAUDE_EXE) else which("claude")
     if not cli or not exists(cli):
         return _result(name, model, sha, None, None, None, [],

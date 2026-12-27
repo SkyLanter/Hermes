@@ -185,6 +185,15 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(p["verdict"], "INVALID")
         self.assertEqual(p["reason"], "missing-findings")
 
+    def test_bare_sha_marker_malformed(self):
+        p = reviewers.parse_verdict(f"SHA: {SHA}\nVERDICT: PASS\nFINDINGS: none\n", SHA)
+        self.assertEqual(p["verdict"], "INVALID")
+        self.assertEqual(p["reason"], "malformed-sha")
+        q = reviewers.parse_verdict(f"REVIEWED-SHA: {SHA}\nSHA: {SHA}\nVERDICT: PASS\n"
+                                    "FINDINGS: none\n", SHA)
+        self.assertEqual(q["verdict"], "INVALID")
+        self.assertEqual(q["reason"], "malformed-sha")
+
     def test_malformed_sha_line_invalid(self):
         p = reviewers.parse_verdict(f"REVIEWED-SHA: {SHA}\nSHA: short\nVERDICT: PASS\n"
                                     "FINDINGS: none\n", SHA)
@@ -378,14 +387,16 @@ class OpusTests(unittest.TestCase):
     def test_pass_parse(self):
         runner = FakeRunner(stdout=pass_text().encode())
         res = reviewers.run_opus_review("C:/repo", SHA, DIFF, runner=runner,
-                                        cli="claude", exists=lambda p: True)
+                                        cli="claude", which=lambda n: "C:/bin/claude.exe",
+                                        exists=lambda p: True)
         self.assertEqual(res["verdict"], "PASS")
         self.assertTrue(res["valid"])
 
     def test_wrong_sha_output_invalid(self):
         runner = FakeRunner(stdout=pass_text(OTHER).encode())
         res = reviewers.run_opus_review("C:/repo", SHA, DIFF, runner=runner,
-                                        cli="claude", exists=lambda p: True)
+                                        cli="claude", which=lambda n: "C:/bin/claude.exe",
+                                        exists=lambda p: True)
         self.assertEqual(res["verdict"], "INVALID")
         self.assertEqual(res["reason"], "wrong-sha")
 
@@ -398,7 +409,8 @@ class OpusTests(unittest.TestCase):
     def test_supplied_empty_diff_is_error(self):
         runner = FakeRunner(stdout=pass_text().encode())
         res = reviewers.run_opus_review("C:/repo", SHA, "", runner=runner,
-                                        cli="claude", exists=lambda p: True)
+                                        cli="claude", which=lambda n: "C:/bin/claude.exe",
+                                        exists=lambda p: True)
         self.assertEqual(res["verdict"], "ERROR")
         self.assertIn("empty", res["error"])
         self.assertEqual(runner.calls, [])
@@ -406,7 +418,8 @@ class OpusTests(unittest.TestCase):
     def test_supplied_oversized_diff_is_error(self):
         runner = FakeRunner(stdout=pass_text().encode())
         res = reviewers.run_opus_review("C:/repo", SHA, "x" * (reviewers.DIFF_CAP + 1),
-                                        runner=runner, cli="claude", exists=lambda p: True)
+                                        runner=runner, cli="claude",
+                                        which=lambda n: "C:/bin/claude.exe", exists=lambda p: True)
         self.assertEqual(res["verdict"], "ERROR")
         self.assertIn("too large", res["error"])
         self.assertEqual(runner.calls, [])
@@ -414,12 +427,21 @@ class OpusTests(unittest.TestCase):
     def test_model_override_names_reviewer_from_model(self):
         runner = FakeRunner(stdout=pass_text().encode())
         res = reviewers.run_opus_review("C:/repo", SHA, DIFF, model="claude-opus-4-5",
-                                        runner=runner, cli="claude", exists=lambda p: True)
+                                        runner=runner, cli="claude",
+                                        which=lambda n: "C:/bin/claude.exe", exists=lambda p: True)
         self.assertEqual(res["verdict"], "PASS")
         self.assertEqual(res["model"], "claude-opus-4-5")
         self.assertEqual(res["reviewer"], "opus-4.5")
         argv = runner.calls[0]["argv"]
         self.assertEqual(argv[argv.index("--model") + 1], "claude-opus-4-5")
+
+    def test_bare_cli_name_resolved_through_path(self):
+        runner = FakeRunner(stdout=pass_text().encode())
+        res = reviewers.run_opus_review("C:/repo", SHA, DIFF, runner=runner, cli="claude",
+                                        which=lambda n: "C:/found/claude.exe",
+                                        exists=lambda p: p == "C:/found/claude.exe")
+        self.assertEqual(res["verdict"], "PASS")
+        self.assertEqual(runner.calls[0]["argv"][0], "C:/found/claude.exe")
 
     def test_non_opus_model_rejected(self):
         res = reviewers.run_opus_review("C:/repo", SHA, DIFF, model="sonnet",
@@ -430,7 +452,8 @@ class OpusTests(unittest.TestCase):
     def test_nonzero_exit_is_error(self):
         runner = FakeRunner(stdout=b"", stderr=b"invalid model name", returncode=1)
         res = reviewers.run_opus_review("C:/repo", SHA, DIFF, runner=runner,
-                                        cli="claude", exists=lambda p: True)
+                                        cli="claude", which=lambda n: "C:/bin/claude.exe",
+                                        exists=lambda p: True)
         self.assertEqual(res["verdict"], "ERROR")
         self.assertIn("invalid model name", res["error"])
 
@@ -446,7 +469,8 @@ class OpusTests(unittest.TestCase):
         reviewers.build_diff = fake_build
         try:
             res = reviewers.run_opus_review("C:/repo", SHA, None, runner=runner,
-                                            cli="claude", exists=lambda p: True)
+                                            cli="claude", which=lambda n: "C:/bin/claude.exe",
+                                            exists=lambda p: True)
         finally:
             reviewers.build_diff = orig
         self.assertEqual(res["verdict"], "PASS")
