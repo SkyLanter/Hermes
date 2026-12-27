@@ -55,13 +55,16 @@ if (-not (Test-Path $Python)) { throw "python not found: $Python" }
 if ($IdleSeconds -lt 5) { $IdleSeconds = 5 }
 if ($IdleSeconds -gt 10) { $IdleSeconds = 10 }
 
+# --live-queue is NOT baked in here: orch_loop.py reads ALLOW-LIVE-QUEUE from the root on
+# every tick, so creating or removing the marker takes effect on the next tick.
 $common = "--root `"$Root`" --idle-interval $([int]$IdleSeconds) --manager-timeout $ManagerTimeout"
-if (Test-Path (Join-Path $Root 'ALLOW-LIVE-QUEUE')) { $common += ' --live-queue' }
 if ($Vault) { $common += " --vault `"$Vault`"" }
 
 # 1. Retire the once-a-minute tick (keep the task, disabled, as a last-resort reference).
 $old = Get-ScheduledTask -TaskName $OldTask -ErrorAction SilentlyContinue
 if ($old) {
+    $oldArgs = (($old.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' | ')
+    Write-Output "NOTE $OldTask action before disabling: $oldArgs"
     if ($old.State -ne 'Disabled') { Disable-ScheduledTask -TaskName $OldTask | Out-Null }
     Write-Output "OK disabled $OldTask (old 1-minute tick no longer runs)"
 } else {

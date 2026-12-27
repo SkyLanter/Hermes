@@ -5,7 +5,8 @@ Why this exists: the Windows scheduler minimum is one minute, so a handoff could
 orchestrator/inbox for up to 60 seconds before it was planned. This process stays alive and:
 
 - watches orchestrator/inbox (a cheap directory watch every 0.4 s, debounced 0.25 s) and
-  runs a tick within about a second of a new handoff file landing;
+  runs a tick within about a second of a new handoff file landing, including a handoff
+  that lands while a tick is running;
 - still ticks every --idle-interval seconds (default 8, clamped to 5..10) when nothing
   arrives, so queued work, finished jobs and reports advance even while idle;
 - runs each tick as a separate `orchestrator.py` subprocess, so one bad tick can never
@@ -176,7 +177,8 @@ def tick_command(args, root: Path):
     if args.live_queue or (root / "ALLOW-LIVE-QUEUE").exists():
         cmd.append("--live-queue")  # never let the tick refuse itself on a live root
     if args.manager_cmd:
-        cmd += ["--manager-cmd", args.manager_cmd, "--manager-timeout", str(args.manager_timeout)]
+        cmd += ["--manager-cmd", args.manager_cmd]
+    cmd += ["--manager-timeout", str(args.manager_timeout)]
     if args.vault:
         cmd += ["--vault", args.vault]
     return cmd
@@ -222,7 +224,6 @@ def run_loop(root: Path, args, log, stop=None):
     try:
         hb = Heartbeat(od / "orch-loop-heartbeat.json", os.getpid(), args.idle_interval)
         hb.write("starting", force=True, ticks=0, last_tick_finished=0, last_tick_rc=None, last_trigger="")
-        cmd = tick_command(args, root)
         sig = inbox_signature(inbox)
         last_tick = 0.0
         pending_since = None
@@ -244,7 +245,9 @@ def run_loop(root: Path, args, log, stop=None):
                 # Baseline before the tick: a handoff that lands while the tick runs must differ from
                 # this signature after the tick, so it wakes right away instead of waiting for idle.
                 sig_before = inbox_signature(inbox)
-                rc = run_tick(cmd, log, args.tick_timeout, hb)
+                # Rebuild the tick command each time: the ALLOW-LIVE-QUEUE marker is read at tick
+                # time, so creating or removing it takes effect on the next tick with no restart.
+                rc = run_tick(tick_command(args, root), log, args.tick_timeout, hb)
                 ticks += 1
                 last_tick = time.time()
                 pending_since = None

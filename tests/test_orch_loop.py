@@ -10,7 +10,9 @@ Proves:
 - the heartbeat file is written and loop_status() reports alive for a fresh pid;
 - the watchdog fallback does nothing while the loop heartbeat is fresh, and runs one tick
   itself (planning a waiting handoff) when the loop is dead;
-- a second loop instance exits at once because the first holds orch-loop.lock.
+- a second loop instance exits at once because the first holds orch-loop.lock;
+- a handoff landing during a tick wakes the next tick at once (in-process fake tick);
+- the ALLOW-LIVE-QUEUE marker is read on each tick, so creating it takes effect without a restart.
 """
 import json
 import os
@@ -141,6 +143,13 @@ class WatchTests(LoopCase):
         self.assertTrue(orch_loop.pid_alive(os.getpid()))
         self.assertFalse(orch_loop.pid_alive(999999))
 
+    def test_tick_command_forwards_manager_timeout_without_manager_cmd(self):
+        args = orch_loop.parse_args(["--root", ".", "--manager-timeout", "123"])
+        cmd = orch_loop.tick_command(args, Path(".").resolve())
+        self.assertIn("--manager-timeout", cmd)
+        self.assertEqual(cmd[cmd.index("--manager-timeout") + 1], "123")
+        self.assertNotIn("--manager-cmd", cmd)
+
     def test_tick_command_passes_live_queue_when_root_is_live(self):
         args = orch_loop.parse_args(["--root", str(self.root)])
         self.assertNotIn("--live-queue", orch_loop.tick_command(args, self.root))
@@ -183,6 +192,32 @@ class WakeDuringTickTests(LoopCase):
         gap = calls[1] - calls[0]
         self.assertLess(gap, 3.0,
                         f"wake tick came {gap:.1f}s after the first tick; idle is 8 s, so it was not a wake")
+
+
+class LiveQueueFlipTests(LoopCase):
+    def test_live_queue_marker_is_read_on_each_tick_without_restart(self):
+        """Creating ALLOW-LIVE-QUEUE while the loop runs shows up in the very next tick command."""
+        seen = []
+        real = orch_loop.run_tick
+
+        def fake(cmd, log, timeout, hb=None):
+            seen.append("--live-queue" in cmd)
+            if len(seen) == 1:
+                (self.root / "ALLOW-LIVE-QUEUE").write_text("1", encoding="utf-8")
+            return 0
+
+        def stop():
+            return len(seen) >= 2
+
+        args = orch_loop.parse_args(["--root", str(self.root), "--idle-interval", "8",
+                                     "--debounce", "0.05", "--watch-poll", "0.05", "--tick-timeout", "5"])
+        orch_loop.run_tick = fake
+        try:
+            orch_loop.run_loop(self.root, args, lambda m: None, stop=stop)
+        finally:
+            orch_loop.run_tick = real
+        self.assertEqual(seen[:2], [False, True],
+                         "tick 1 has no marker, tick 2 sees the new ALLOW-LIVE-QUEUE: %r" % seen)
 
 
 class EndToEndTests(LoopCase):
