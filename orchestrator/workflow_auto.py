@@ -596,12 +596,32 @@ def _approval_expired(expires, now):
     return float(now) > deadline
 
 
+# Boss approval Status forms. ONLY these count; everything else is rejected.
+#   normal merge:   "yes <row id>" + optional date suffix ("on 2026-12-28 14:00 PT")
+#   after conflict: "yes <row id> conflict <head sha prefix 7+" + optional date suffix
+# The row id in Status must equal the row's own number ("yes 12" in row 12 only).
+# Words like "approved", "boss ok", "not approved", "awaiting Boss OK" and
+# "reply yes 12 to approve" never count: they are not Boss's own yes answer.
+_YES_STATUS_RE = re.compile(
+    r"^yes\s+(?P<id>\d+)(?:\s+on)?"
+    r"(?:\s+(?:pt\s+)?(?P<date>\d{4}-\d{2}-\d{2})(?:[ t]\d{2}:\d{2})?(?:\s*pt)?)?$"
+)
+_CONFLICT_STATUS_RE = re.compile(
+    r"^yes\s+(?P<id>\d+)\s+conflict\s+(?P<sha>[0-9a-f]{7,40})(?:\s+on)?"
+    r"(?:\s+(?:pt\s+)?(?P<date>\d{4}-\d{2}-\d{2})(?:[ t]\d{2}:\d{2})?(?:\s*pt)?)?$"
+)
+
+
 def approve_row_ok(row, number, sha, now=None, need_conflict=False):
-    """(ok, why) for one APPROVALS.md row against this PR number and head SHA."""
+    """(ok, why) for one APPROVALS.md row against this PR number and head SHA.
+
+    The approval itself must sit in the Status cell as Boss's exact "yes <row id>"
+    answer (plus at most a date suffix), or, after a merge conflict, as
+    "yes <row id> conflict <head sha>" so the confirmation is tied to the new head.
+    """
     now = _nw(now)
     rid = str(row.get("id") or "")
     text = " | ".join(str(row.get(k) or "") for k in ("action", "details", "status"))
-    low_text = text.lower()
     # Names this PR number (e.g. "PR #101" or "#101").
     if not re.search(rf"(?i)(?:pr\s*#?|#){int(number)}(?![0-9])", text):
         return False, f"row {rid} does not name PR #{int(number)}"
@@ -610,21 +630,25 @@ def approve_row_ok(row, number, sha, now=None, need_conflict=False):
     tokens = [t.lower() for t in re.findall(r"[0-9a-fA-F]{7,40}", text)]
     if len(head) < 7 or not any(head.startswith(t) or t.startswith(head) for t in tokens):
         return False, f"row {rid} does not name head {head[:12]}"
-    status = str(row.get("status") or "").strip().lower()
-    # Reject negative forms first, including prefix negatives ("unapproved",
-    # "disapproved") and joined forms ("notapproved") that contain "approved".
-    if re.search(r"\b(unapproved|disapproved|not[\s\-_]*approved|notapproved|no|denied|declined"
-                 r"|rejected|closed|expired|pending|waiting)\b", status):
-        return False, f"row {rid} status is not an approval: {status[:60]}"
-    approved = (re.search(rf"\byes\s+{rid}\b", status)
-                or re.search(r"\bapproved\b", status)
-                or re.search(r"\bboss\s+ok(?:ay)?\b", status))
-    if not approved:
-        return False, f"row {rid} has no Boss approval (yes {rid} or approved)"
+    status = " ".join(str(row.get("status") or "").split()).strip().lower()
+    if need_conflict:
+        m = _CONFLICT_STATUS_RE.match(status)
+        if not m:
+            return False, (f"row {rid} status must be 'yes {rid} conflict <head sha>' "
+                           f"(Boss HARD RULE after a conflict fix): {status[:60]}")
+        if m.group("id") != rid:
+            return False, f"row {rid} status names row {m.group('id')}, not {rid}"
+        tok = m.group("sha")
+        if not head.startswith(tok):
+            return False, f"row {rid} conflict confirmation names another head, not {head[:12]}"
+    else:
+        m = _YES_STATUS_RE.match(status)
+        if not m:
+            return False, f"row {rid} status is not an approval ('yes {rid}'): {status[:60]}"
+        if m.group("id") != rid:
+            return False, f"row {rid} status names row {m.group('id')}, not {rid}"
     if _approval_expired(row.get("expires"), now):
         return False, f"row {rid} is expired"
-    if need_conflict and "conflict" not in low_text:
-        return False, f"row {rid} must confirm the conflict again (Boss HARD RULE)"
     return True, "ok"
 
 
@@ -1238,7 +1262,9 @@ class ReadyForQaDrain:
             rec["fix_attempts"] = {"deepseek": 0, "sonnet": 0, "merge": 0}
             rec["merge_attempts"] = 0
             rec["transient_errors"] = 0
-            rec["conflict_confirm"] = False
+            # HARD RULE: a PR that once had a merge conflict keeps conflict_confirm
+            # through reset(). Only a confirmed merge clears it, so reset() can
+            # never turn a conflict PR into an ordinary "yes N" merge.
             self.state = state
             self._history(rec, "manual_reset", rec.get("head_sha") or "")
             self._save()

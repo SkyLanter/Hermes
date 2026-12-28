@@ -24,36 +24,53 @@ in `orchestrator/ready_for_qa_drain_cli.py`.
   SHA again re-enters at DeepSeek.
 - A PASS counts only when the reviewer itself emits a signature block after
   its final `REVIEW:` line. The CLI never builds a signature from the last
-  line: it wraps the untrusted PR body and diff in UNTRUSTED markers, prefixes
-  any signature-like or REVIEW line inside them, and gives the reviewer a
-  random per-call nonce that only the live reply can echo back. The reviewer's
-  signature must carry that nonce, the expected reviewer model and the exact
-  head SHA; `workflow_auto.parse_signature` and `workflow_auto.reviewer_pass`
-  then check it for the head SHA and the reviewer's own model. The CLI also
-  checks that the configured model and the model on the runner command line
-  match the expected reviewer model. A stale-SHA verdict, a placeholder field,
-  a wrong model, a missing or wrong nonce, or an injected `REVIEW: PASS` in
-  the PR body or diff never passes the gate.
+  line: it wraps the untrusted PR body and diff in UNTRUSTED markers carrying a
+  random per-call token, redacts that token from the PR text, quotes any line
+  that looks like an UNTRUSTED delimiter, signature field or `REVIEW:` line
+  (including diff-prefixed lines), flattens the PR title to one line, and
+  gives the reviewer a random per-call nonce that only the live reply can echo
+  back. The reviewer's signature must carry that nonce, the expected reviewer
+  model and the exact head SHA; `workflow_auto.parse_signature` and
+  `workflow_auto.reviewer_pass` then check it for the head SHA and the
+  reviewer's own model. The model that ran is read from the runner's own
+  structured metadata (hermes `--format stream-json` init event, claude
+  `--output-format json` result, codex `--json`), never from the prompt; the
+  configured model and the command-line model are checked too, and a review
+  with missing or different runner metadata fails closed. A stale-SHA verdict,
+  a placeholder field, a wrong model, a missing or wrong nonce, a forged end
+  marker or an injected `REVIEW: PASS` in the PR body or diff never passes the
+  gate. Remaining risk stated plainly: an LLM reviewer can still be persuaded
+  by prose in the PR to answer PASS with the nonce it was given; the marker
+  and metadata checks stop literal forgery and model misrouting, not a
+  persuaded model, and Boss approval stays the backstop before any merge.
 - The merge runs only when both signatures are valid for the same head SHA,
   the PR is open, not a draft, based on `main`, not conflicting, mergeable
   (an `UNKNOWN` mergeable state waits for the next tick), its checks are
   green, AND a Boss approval row approves it. The drain stops at
-  `ready_to_merge` (status `ready`) and never merges on its own.
+  `ready_to_merge` (status `ready`) and never merges on its own. The merge
+  call is pinned to the approved head SHA with `gh pr merge --squash
+  --match-head-commit <sha>`, so a commit pushed after the approval is never
+  merged.
 - Boss approval comes from the `approval_text(number, sha, pr)` adapter hook or
   the `approvals_file` config path (the CLI defaults it to
   `C:\Users\skyla\Documents\HermesVault\Hermes\APPROVALS.md`). A numbered row
   `| # | Action | Why | Cost | Expires | Status |` counts only when the Action
   names this PR number and this exact head SHA (full or 7+ char prefix), the
-  Status shows Boss approval (`yes N` for that row, or approved / boss ok; no,
-  denied, declined, rejected, closed, expired and pending never count), and
-  the row has not expired (times are PT). A new head SHA needs a fresh row.
+  Status cell is exactly Boss's own answer `yes <row id>` (the id must equal
+  that row's own number, with at most an optional date suffix such as
+  `2026-12-28 14:00 PT`), and the row has not expired (times are PT). Words
+  like `approved`, `boss ok`, `not approved`, `not yet approved`,
+  `awaiting Boss OK` and `reply yes 12 to approve` never count. A new head SHA
+  needs a fresh row.
 - Held PRs #9-#15 are a Boss call only: the drain blocks them with
   `held PR #N: Boss call only` and never calls the merge adapter, even with
   the ready-for-qa label and an approval row.
 - HARD RULE after a merge conflict: once a conflict is routed to the fixer the
-  record keeps `conflict_confirm`. After the fix and fresh reviews the approval
-  row must also contain the word `conflict` (Boss confirms again after the
-  conflict fix). The flag clears only on a confirmed merge or `reset`.
+  record keeps `conflict_confirm`, and `reset` keeps it too (only a confirmed
+  merge clears it). After the fix and fresh reviews the Status cell must be
+  exactly `yes <row id> conflict <new head sha prefix 7+>` (optional date
+  suffix): Boss's own confirmation in the Status field, tied to the new head.
+  A `conflict` word in the Action or Why text never counts.
 - There are no waiting human steps. Repeated review/fix/merge failures stop
   at configured caps (`max_review_attempts`, `max_fix_rounds`,
   `max_fix_attempts`, `max_merge_attempts`) and mark the PR `blocked` with a
@@ -93,18 +110,22 @@ Reviewer settings come from `orchestrator/reviewer.json` when present
 
 ## Tests
 
-`python -m unittest tests.test_ready_for_qa_drain -v` (37 tests, stubbed
-reviewers and fixer, real signature parser and gate): pass path, DeepSeek FAIL
-loop, Sonnet FAIL loop, conflict before and at merge, conflict cap, stale SHA
-verdict, head moved after DeepSeek pass forces DeepSeek on the new SHA,
-placeholder/wrong-model signature rejection, checks waiting, UNKNOWN
-mergeability waiting, resume across engines, reset after block, schema check,
-report-once, selection skips claimed/non-ready/draft, explicit `--prs` creating
-records and skipping claimed PRs, adapter ready flag, red checks waiting
-without merge, one blocked PR not stopping another merge, CLI config and
-job-derived selection, reviewer-emitted nonce signature bound to model and head
-SHA, injected `REVIEW: PASS` in PR body or diff rejected, model mismatch
-failing the gate, signature for a different SHA rejected, no Boss approval
-stopping at ready_to_merge with bad rows rejected and a yes row merging, held
-PRs #12/#15 blocked, conflict reconfirm row required after a conflict fix,
-approvals_file config path and manual reset clearing conflict_confirm.
+`python -m unittest tests.test_ready_for_qa_drain -v` (42 tests, stubbed
+reviewers and fixer, real signature parser, metadata parser and gate): pass
+path, DeepSeek FAIL loop, Sonnet FAIL loop, conflict before and at merge,
+conflict cap, stale SHA verdict, head moved after DeepSeek pass forces
+DeepSeek on the new SHA, placeholder/wrong-model signature rejection, checks
+waiting, UNKNOWN mergeability waiting, resume across engines, reset after
+block, schema check, report-once, selection skips claimed/non-ready/draft,
+explicit `--prs` creating records and skipping claimed PRs, adapter ready flag,
+red checks waiting without merge, one blocked PR not stopping another merge,
+CLI config and job-derived selection, reviewer-emitted nonce signature bound
+to model and head SHA, injected `REVIEW: PASS` in PR body or diff rejected,
+model mismatch failing the gate, signature for a different SHA rejected, no
+Boss approval stopping at ready_to_merge with bad rows rejected and a yes row
+merging, held PRs #12/#15 blocked, conflict reconfirm row required after a
+conflict fix, approvals_file config path, exact `yes N` Status form with
+rejected negative/request phrases, conflict Status tied to the new head SHA
+and kept through reset, runner metadata model check and fail-closed on missing
+or wrong metadata, random per-run UNTRUSTED markers with forged delimiter and
+title injection neutralized, merge call pinned with `--match-head-commit`.
