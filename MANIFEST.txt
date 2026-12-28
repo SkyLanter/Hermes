@@ -16,7 +16,7 @@ a9eb36569efd4b5455cf5640cfb56078a3ad21a67069c924d0fc1cafafe90147      500  .giti
 c5b567a7db64dc6fc04d52a8d6797a1724f870f50b92d0719138b13ebfe77713     3295  README.md  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (updated: scripts/admin, review-signature)
 439c7442d604f035c674e55f09dc0769a577c8f3631e89aa12c3fc0a52df0372     6982  device-router/BATCH-LAUNCH.md  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 c9a67940daaeb5930075523fd1789faaa8bbd0a86249c808e6b585a9baaca903     2682  device-router/NEVER-IDLE.md  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
-fbee6faf94fd92c0837d1f4e3effc84843340fe3a6fe5afee69ec90df7138a3c    99373  device-router/dispatcher.py  | fix/pr26-pending-confirm (pending confirm fallback)
+674707e62243962c952036e18a1f5b58f6a66cb2e765a79938f0ad9ff04d92af    99561  device-router/dispatcher.py  | fix/pr26-pending-confirm (pending confirm fallback)
 f3bba65113b85da56d89fea6f14e3138aa015a2de271b4ec21fbaead89be8d2a     4947  device-router/tests/repro_queue_fix.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 1f2e32753344212ad4be7572a2e83a4db752fada502b07a371bba99eac051945    20651  device-router/tests/test_fail_fast_needs_fix.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 debe29b7d052af115deba6147a2700f33dd75678a5965fa79da89b594d84fff8    12241  device-router/tests/test_orphan_adoption.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)

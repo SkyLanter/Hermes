@@ -1234,7 +1234,9 @@ class D:
         return len(launched)
 
     def requeue(self, c, j, why):
-        self.pending_confirm_since.pop(j.get("id"), None)
+        pcs = getattr(self, "pending_confirm_since", None)
+        if isinstance(pcs, dict):
+            pcs.pop(j.get("id"), None)
         if PAUSED.exists():
             self.pause_job(c, j, why)
             return
@@ -1309,9 +1311,12 @@ class D:
                 if (isinstance(pending, list) and j["key"] in pending
                         and self.pending_holds(name, j["key"], rep)):
                     now = time.time()
-                    since = self.pending_confirm_since.get(j["id"])
+                    pcs = getattr(self, "pending_confirm_since", None)
+                    if not isinstance(pcs, dict):
+                        pcs = self.pending_confirm_since = {}
+                    since = pcs.get(j["id"])
                     if since is None:
-                        self.pending_confirm_since[j["id"]] = now
+                        pcs[j["id"]] = now
                         continue
                     if now - since > PENDING_CONFIRM_S:
                         # Safe fallback: a pending name with no job entry is never held forever.
@@ -1321,7 +1326,7 @@ class D:
                         if fresh is not None:
                             self.reports[name] = fresh
                             js2 = (fresh.get("jobs") or {}).get(j["key"])
-                            self.pending_confirm_since.pop(j["id"], None)
+                            pcs.pop(j["id"], None)
                             if js2 is None:
                                 self.requeue(c, j, "pending stale after worker confirm")
                             continue
