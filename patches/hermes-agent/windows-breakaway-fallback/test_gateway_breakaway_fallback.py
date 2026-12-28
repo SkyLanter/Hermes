@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import subprocess
 import sys
 import tempfile
 import types
@@ -238,6 +239,52 @@ class BreakawayFallbackTest(unittest.TestCase):
         self.assertIn("inside the parent's job object", self.last_stdio_log)
         self.assertIn("kill-on-close", self.last_stdio_log)
         self.assertIn("may die when the job ends", self.last_stdio_log)
+
+    @unittest.skipUnless(sys.platform == "win32", "inherited log handle behavior is Windows-specific")
+    def test_fallback_warning_survives_real_child_writes_to_inherited_log(self):
+        """A real child that inherits the stdio log handle and writes output cannot overwrite the warning."""
+        stubs = build_stubs()
+        saved = {k: sys.modules.get(k) for k in stubs}
+        real_popen = subprocess.Popen
+        try:
+            module = load_module(stubs)
+            with tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp) / "home"
+                home.mkdir()
+                calls: list[list[str]] = []
+                child_argv = [
+                    sys.executable, "-c",
+                    "import sys; sys.stdout.write('CHILD-STDOUT-LINE\\n'); sys.stdout.flush(); "
+                    "sys.stderr.write('CHILD-STDERR-LINE\\n'); sys.stderr.flush()",
+                ]
+
+                def fake_popen(argv, **kwargs):
+                    calls.append(list(argv))
+                    if kwargs.get("creationflags", 0) & BREAKAWAY_FLAG:
+                        raise self._denied()
+                    return real_popen(child_argv, **{**kwargs, "creationflags": 0})
+
+                buf = io.StringIO()
+                with mock.patch.object(sys, "platform", "win32"), \
+                        mock.patch.object(module.subprocess, "Popen", side_effect=fake_popen), \
+                        contextlib.redirect_stderr(buf):
+                    result = module.spawn_unmanaged_gateway(home, deadline=100.0)
+                self.assertEqual(len(calls), 2)
+                result.wait(timeout=30)
+                log_text = (home / "logs" / "gateway-stdio.log").read_text(encoding="utf-8", errors="replace")
+        finally:
+            for k, old in saved.items():
+                if old is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = old
+        self.assertIn("inside the parent's job object", buf.getvalue())
+        self.assertIn("kill-on-close", buf.getvalue())
+        self.assertIn("inside the parent's job object", log_text)
+        self.assertIn("kill-on-close", log_text)
+        self.assertIn("CHILD-STDOUT-LINE", log_text)
+        self.assertIn("CHILD-STDERR-LINE", log_text)
+        self.assertLess(log_text.index("inside the parent's job object"), log_text.index("CHILD-STDOUT-LINE"))
 
     def test_non_windows_failure_raises_spawn_failed(self):
         def popen(_argv, _kwargs):

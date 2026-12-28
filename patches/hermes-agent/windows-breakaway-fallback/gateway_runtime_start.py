@@ -234,6 +234,13 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
             # Windows may deny CREATE_BREAKAWAY_FROM_JOB (WinError 5) when the parent sits in a
             # job object such as a worker job under Task Scheduler. Retry once without the
             # breakaway bit so the gateway still starts inside the parent's job.
+            # Write the log warning through the same handle the child will inherit, before the
+            # retry starts: the child's own writes then always land after it, and a second handle
+            # opened later could be overwritten by the child's inherited file pointer on Windows.
+            try:
+                output.write((_BREAKAWAY_FALLBACK_LOG_WARNING + "\n").encode("utf-8"))
+            except OSError:
+                pass  # the stderr warning after a successful retry still reaches the caller
             env[_WINDOWS_GATEWAY_BREAKAWAY_ENV] = "0"
             try:
                 child = subprocess.Popen(command, cwd=root, env=env, close_fds=True,
@@ -249,27 +256,26 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
                     detail=f"breakaway refused ({first}); retry without breakaway also failed ({second})",
                 ) from exc2
     if fallback_used:
-        _warn_breakaway_fallback(logs)
+        _warn_breakaway_fallback()
     # The caller only polls the daemon while it starts. A dashboard or attached client can outlive
     # an idle-exit daemon, which would then stay a zombie of that client.
     reap_in_background(child)
     return child
 
 
-def _warn_breakaway_fallback(logs: Path) -> None:
-    """Warn that the gateway started inside the parent's job object, where kill-on-close can end it."""
-    warning = (
-        "warning: Windows denied job-object breakaway, so the gateway was started inside the "
-        "parent's job object. If that job uses kill-on-close, the gateway may die when the job ends."
-    )
-    print(warning, file=sys.stderr)
-    log_path = logs / "gateway-stdio.log"
-    try:
-        if log_path.exists():
-            with log_path.open("a", encoding="utf-8") as log:
-                log.write(warning + "\n")
-    except OSError:
-        pass  # the stderr warning already reached the caller
+_BREAKAWAY_FALLBACK_LOG_WARNING = (
+    "warning: Windows denied job-object breakaway, so the gateway is being started inside the "
+    "parent's job object. If that job uses kill-on-close, the gateway may die when the job ends."
+)
+_BREAKAWAY_FALLBACK_WARNING = (
+    "warning: Windows denied job-object breakaway, so the gateway was started inside the "
+    "parent's job object. If that job uses kill-on-close, the gateway may die when the job ends."
+)
+
+
+def _warn_breakaway_fallback() -> None:
+    """Tell the caller the gateway started inside the parent's job object, where kill-on-close can end it."""
+    print(_BREAKAWAY_FALLBACK_WARNING, file=sys.stderr)
 
 
 def _is_breakaway_access_denied(exc: OSError) -> bool:

@@ -33,10 +33,13 @@ gateway never starts.
 - `windows_detach_flags_without_breakaway` is loaded defensively with `getattr`. If an
   installed hermes-agent lacks that helper, the module still imports and falls back to
   stripping `CREATE_BREAKAWAY_FROM_JOB` from the normal detach flags locally.
-- After a successful fallback spawn, a warning goes to stderr and, when
-  `<profile_home>/logs/gateway-stdio.log` exists, is appended to that log. It says Windows
-  denied job-object breakaway, so the gateway is inside the parent's job object and may die
-  when the job ends if the job uses kill-on-close.
+- After a fallback start, a warning says Windows denied job-object breakaway, so the gateway
+  is inside the parent's job object and may die when the job ends if the job uses
+  kill-on-close. The warning is written to `<profile_home>/logs/gateway-stdio.log` through
+  the same handle the child inherits, before the retry `Popen`, so the child's own output
+  cannot overwrite it; after the retry succeeds the warning is also printed to stderr. (If
+  the retry itself fails, the log line says the start was being attempted and the usual
+  `windows_breakaway_unavailable` error is raised.)
 
 ## Limitations
 
@@ -54,9 +57,9 @@ What to do about it:
   (`IsProcessInJob` returned false) and no Hermes/worker scheduled task exists there, so the
   kill-on-close case could not be confirmed on that host. Confirm it on any host that wraps
   the worker in a kill-on-close job before relying on the fallback to outlive that job.
-- On a successful fallback the CLI prints the warning to stderr and appends it to
-  `logs/gateway-stdio.log` when that file exists, so an operator can see the gateway is
-  running inside the parent job.
+- On a fallback start the warning is written to `logs/gateway-stdio.log` and, after the
+  retry succeeds, printed to stderr, so an operator can see the gateway is running inside
+  the parent job.
 
 ## Files
 
@@ -70,7 +73,8 @@ What to do about it:
   starts the gateway. Also covers double refusal, non-access-denied Windows errors
   (WinError 2 reported as `spawn_failed` with no retry), a missing
   `windows_detach_flags_without_breakaway` helper, the stderr and `gateway-stdio.log`
-  warning on the fallback path, and non-Windows behavior.
+  warning on the fallback path, a real Windows child process that inherits the log handle
+  and writes output without overwriting the warning, and non-Windows behavior.
 
 ## Run the tests
 
