@@ -236,6 +236,18 @@ class QueueTests(Base):
         out = rs.rereview_order([{"repo": "SkyLanter/Hermes", "sha12": SHA[:12], "pr_number": 4}], rows)
         self.assertEqual((out[0]["tier"], out[0]["verdict"]), ("FAIL", "FAIL"))
 
+    def test_corrected_ok_after_older_fail_wins(self):
+        a = rec(reviewer_name="Opus", verdict="FAIL", reviewed_at="2026-12-22T00:00:00-08:00")
+        b = rec(reviewer_name="Opus", verdict="OK", reviewed_at="2026-12-22T01:00:00-08:00")
+        out = rs.rereview_order([{"repo": "SkyLanter/Hermes", "sha12": SHA[:12], "pr_number": 4}], [a, b])
+        self.assertEqual((out[0]["tier"], out[0]["verdict"]), ("OK", "OK"))
+
+    def test_later_fail_overrides_older_ok(self):
+        a = rec(reviewer_name="Opus", verdict="OK", reviewed_at="2026-12-22T00:00:00-08:00")
+        b = rec(reviewer_name="Opus", verdict="FAIL", reviewed_at="2026-12-22T01:00:00-08:00")
+        out = rs.rereview_order([{"repo": "SkyLanter/Hermes", "sha12": SHA[:12], "pr_number": 4}], [a, b])
+        self.assertEqual((out[0]["tier"], out[0]["verdict"]), ("FAIL", "FAIL"))
+
     def test_any_fail_blocks_ok_tier(self):
         a = rec(reviewer_name="Opus", verdict="OK")
         b = rec(reviewer_name="DeepSeek", verdict="FAIL")

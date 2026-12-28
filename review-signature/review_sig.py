@@ -289,12 +289,12 @@ def rereview_order(changes, records=None):
                "reviewer_model": None, "verdict": None, "reviewed_at": None, "age_days": None,
                "stale": stale}
         if match:
-            show = max((m for m in match if m[2]["verdict"] == "FAIL"), key=lambda m: (m[0], m[1]),
-                       default=None) or max(match, key=lambda m: (m[0], m[1]))
-            latest = show[2]
+            # Latest verdict at this sha wins: a corrected OK after an older FAIL takes effect,
+            # and a later FAIL overrides an older OK. Equal timestamps: last ledger row wins.
+            latest = max(match, key=lambda m: (m[0], m[1]))[2]
             for k in ("reviewer_name", "reviewer_model", "verdict", "reviewed_at"):
                 row[k] = latest[k]
-            row["tier"] = "FAIL" if any(r["verdict"] == "FAIL" for _, _, r in match) else "OK"
+            row["tier"] = "FAIL" if latest["verdict"] == "FAIL" else "OK"
             row["age_days"] = max(0, int((now - parse_ts(latest["reviewed_at"])).total_seconds() // 86400))
         out.append(row)
         src[id(row)] = c
