@@ -1547,6 +1547,52 @@ class TestConfigSanitize(unittest.TestCase):
         self.assertTrue(d.launch(cfg, good, "nuc2"), "the valid job behind it still launches")
         self.assertEqual(good["state"], "running")
 
+    def test_86b_dropped_marker_and_escaping_dropped_id_never_touch_sibling_or_escape_files(self):
+        env = DispEnv(); self.addCleanup(env.restore)
+        cfg = make_cfg({"nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None}})
+        (env.tmp / "shared" / "job (1)").mkdir(parents=True, exist_ok=True)
+        (env.tmp / "shared" / "job (1)" / "DROPPED.md").write_text("x", encoding="utf-8")
+        dropped = mkjob("job (1)")
+        esc = mkjob("../dropesc")
+        esc["state"] = "dropped"
+        d = env.install(cfg, [dropped, esc], FakeReports({"nuc2": 50}))
+        d.refresh_reports(cfg)
+        cfg["slack"]["enabled"] = True
+        env.patch("notify_thread", lambda c, text, job=None: env.slacks.append(text))
+        self.assertFalse(d.launch(cfg, dropped, "nuc2"))
+        self.assertEqual(dropped["state"], "dropped", "DROPPED.md wins over the invalid-id failure")
+        disk = json.loads((env.tmp / "shared" / "job (1)" / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(disk["state"], "dropped")
+        self.assertFalse(any("invalid job id" in s for s in env.slacks))
+        d.jobs[esc["id"]] = esc
+        self.assertFalse(d.launch(cfg, esc, "nuc2"))
+        self.assertEqual(esc["state"], "dropped")
+        self.assertFalse((env.tmp / "dropesc").exists(), "escaping dropped id writes no files")
+        saved = json.loads((env.tmp / "base" / "dispatcher-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["jobs"]["../dropesc"]["state"], "dropped",
+                         "state is still saved for an escaping dropped id")
+        self.assertEqual(env.slacks, [])
+
+    def test_89_trailing_dot_and_reserved_ids_cannot_alias_a_sibling_folder(self):
+        env = DispEnv(); self.addCleanup(env.restore)
+        cfg = make_cfg({"nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None}})
+        sib = env.tmp / "shared" / "job"
+        sib.mkdir(parents=True, exist_ok=True)
+        (sib / "status.json").write_text('{"state": "running", "id": "job"}', encoding="utf-8")
+        j = mkjob("job.")
+        j["notify"] = True
+        d = env.install(cfg, [j], FakeReports({"nuc2": 50}))
+        d.refresh_reports(cfg)
+        env.patch("notify_thread", lambda c, text, job=None: env.slacks.append(text))
+        for rid in ("job.", "CON", "nul.txt", "COM1"):
+            self.assertFalse(d._safe_contained_id(rid), rid)
+        self.assertFalse(d.launch(cfg, j, "nuc2"))
+        self.assertEqual(j["state"], "failed")
+        self.assertEqual((sib / "status.json").read_text(encoding="utf-8"),
+                         '{"state": "running", "id": "job"}',
+                         "the sibling folder status.json must not be overwritten")
+        self.assertTrue(any("invalid job id" in s for s in env.slacks))
+
     def test_87_head_alias_suffixes_refused_and_out_of_range_score_cannot_pass(self):
         for h in ("nuc.lan", "nuc.local", "nuc-pc", "head.lan", "head-hq"):
             self.assertTrue(disp.is_head_device("box", {"ssh": h}), h)

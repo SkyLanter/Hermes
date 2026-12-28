@@ -1234,11 +1234,17 @@ class D:
     # ---- launch / collect ---------------------------------------------------------------------------------
     def _safe_contained_id(self, jid):
         """True when jid is one contained folder name under SHARED (no separators, drive, dot or
-        parent segments), so writing SHARED/<jid>/status.json can never escape the shared folder."""
+        parent segments) that Windows resolves to the same folder, so writing
+        SHARED/<jid>/status.json can never escape the shared folder and can never collide with a
+        sibling folder (a trailing dot or a reserved device name is refused)."""
         if not isinstance(jid, str) or not jid or jid in (".", "..") or jid != jid.strip():
             return False
         if any(ch in jid for ch in ("/", "\\", ":", "\x00")):
             return False
+        if jid.endswith("."):
+            return False  # Windows strips a trailing period: "job." would alias "job"
+        if jid.split(".", 1)[0].upper() in RESERVED_WIN_NAMES:
+            return False  # CON, NUL, COM1 ... map to devices, not a folder under SHARED
         try:
             root = SHARED.resolve()
             (root / jid).resolve().relative_to(root)
@@ -1289,16 +1295,23 @@ class D:
         if not has_remote_ssh(dev):
             log(f"LAUNCH-REFUSED malformed device {name} (no ssh target) for {j.get('id')}")
             return None
+        jid = j.get("id")
+        contained = self._safe_contained_id(jid)
         if j.get("state") == "dropped":
             j["state"] = "dropped"
-            self.jstatus(j)
+            if contained:
+                self.jstatus(j)
+            else:
+                # An escaping id never touches the job folder; still persist the state.
+                self.save()
             return None
-        if not valid_job_key(j.get("id")):
-            self._fail_invalid_job(c, j)
-            return None
-        if (SHARED / j["id"] / "DROPPED.md").exists():
+        if contained and (SHARED / jid / "DROPPED.md").exists():
+            # Honor a DROPPED.md marker before the invalid-id failure for any contained folder.
             j["state"] = "dropped"
             self.jstatus(j)
+            return None
+        if not valid_job_key(jid):
+            self._fail_invalid_job(c, j)
             return None
         review_launch = bool(j.get("review_loop_pending"))
         cap = int(c.get("max_attempts", 2))
