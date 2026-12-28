@@ -127,6 +127,16 @@ class SshSessionGatewayGuardTests(unittest.TestCase):
         self.assertFalse(mod.in_ssh_session(
             {}, ancestor_probe=lambda: (_ for _ in ()).throw(OSError("snapshot failed"))))
 
+    @unittest.skipUnless(_WINDOWS, "Win32 Toolhelp snapshot probe runs on Windows only")
+    def test_real_windows_ancestor_probe_returns_process_names(self):
+        mod = load_patched()
+        names = mod._windows_ancestor_names()
+        self.assertIsInstance(names, tuple)
+        self.assertTrue(names, "expected at least one live ancestor for the test process")
+        self.assertTrue(all(isinstance(n, str) and n for n in names))
+        self.assertFalse(mod.in_ssh_session({}, ancestor_probe=lambda: names)
+                         and "sshd" in [n.lower() for n in names])
+
     def test_spawn_refused_in_ssh_login_env(self):
         mod = load_patched()
         for marker in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
