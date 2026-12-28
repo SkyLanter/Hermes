@@ -148,6 +148,37 @@ class RealFailuresStillCaught(_CheckCase):
     def test_heading_real_failure(self):
         self.assertFails("Verdict: PASS\n\n## Test failed\n\nNothing else.\n", "heading reports failure")
 
+    def test_fail_fast_heading_is_not_a_failure(self):
+        # The retry cause: a passing report whose heading names the fail-fast feature.
+        self.assertPasses(
+            "Verdict: PASS\n\n"
+            "# result: o-4e8cd5d5f49a-p1s2, fail-fast needs-fix on dead dispatches\n\n"
+            "Body line.\n"
+        )
+        self.assertPasses("Verdict: PASS\n\n## fail-safe fallback\n\nBody.\n")
+        self.assertPasses("Verdict: PASS\n\ntest fail-fast passed; log in fail.py\n")
+
+    def test_fail_fast_heading_does_not_hide_real_failure(self):
+        self.assertFails("Verdict: PASS\n\n## fail-fast path failed\n\nBody.\n", "heading reports failure")
+        self.assertFails("Verdict: PASS\n\ntest failed\n", "failed check")
+
+    def test_failure_forms_outside_failure_words_pass(self):
+        # Old word set (fail|failed) only: -ing/-ure/-s forms are not failure reports.
+        self.assertPasses("Verdict: PASS\n\n## Failure handling\n\nBody.\n")
+        self.assertPasses("Verdict: PASS\n\nStatus: retry on failure added\n")
+        self.assertPasses("Verdict: PASS\n\nCheck failing is covered by a retry test.\n")
+        self.assertPasses("Verdict: PASS\n\nQA: failure paths tested; all failures=0.\n")
+        self.assertPasses("Verdict: PASS\n\ntest fails handled; log in fail.py and fail_fast.py\n")
+
+    def test_old_word_set_rejects_still_reject(self):
+        self.assertFails("Verdict: PASS\n\n## Test fail\n", "heading reports failure")
+        self.assertFails("Verdict: PASS\n\nCheck failed on disk.\n", "failed check")
+        self.assertFails("Verdict: PASS\n\nStatus: fail\n", "reports a failed check")
+        self.assertFails("Verdict: PASS\n\nFAILED 2 tests\n")
+        self.assertFails("Verdict: PASS\n\n## fail-fast path failed\n", "heading reports failure")
+        self.assertPasses("Verdict: PASS\n\n## fail-fast path\n\nBody.\n")
+        self.assertPasses("Verdict: PASS\n\nStatus: check fail.py and fail_fast.py\n")
+
     def test_verdict_fail_line(self):
         self.assertFails("Verdict: FAIL: broke the build\n", "Verdict: FAIL")
 
