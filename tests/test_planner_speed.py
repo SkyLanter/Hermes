@@ -51,6 +51,10 @@ finally:
             sys.modules.pop(_n, None)
         else:
             sys.modules[_n] = _old
+# Another test module may have imported orchestrator first with the shipped review_runner
+# (no busy/unsupported/launch). Swap in the stub so these tests see the same API.
+if not hasattr(orchestrator.review_runner, "busy"):
+    orchestrator.review_runner = _load_stub("review_runner")
 review_gate = orchestrator.review_gate
 
 import planner_speed  # noqa: E402

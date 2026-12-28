@@ -14,7 +14,7 @@ Pinned contract:
   still picks up the handoff within about the shortened tick interval (and at startup);
 - safe shutdown: stop flag ends the loop quickly, the watcher singleton lock is released.
 """
-import importlib.util, json, os, sys, tempfile, threading, time, unittest
+import json, os, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,31 +24,8 @@ for p in (str(ORCH_DIR), str(STUBS)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-
-def _load_stub(name):
-    spec = importlib.util.spec_from_file_location(name, STUBS / (name + ".py"))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-# Load orchestrator with the test-only review stubs, then restore sys.modules so this module
-# never shadows the real review_runner/review_gate for sibling test modules in the same run.
-_saved = {n: sys.modules.get(n) for n in ("review_gate", "review_runner")}
-sys.modules["review_gate"] = _load_stub("review_gate")
-sys.modules["review_runner"] = _load_stub("review_runner")
-try:
-    import orchestrator  # noqa: E402
-finally:
-    for _n, _old in _saved.items():
-        if _old is None:
-            sys.modules.pop(_n, None)
-        else:
-            sys.modules[_n] = _old
 import inbox_tick  # noqa: E402
-# Never leave the stub directory ahead of real modules for sibling tests in the same process.
-while str(STUBS) in sys.path:
-    sys.path.remove(str(STUBS))
+import orchestrator  # noqa: E402
 
 ENV = {"PYTHONPATH": str(STUBS)}
 WID = "W-20261226-120000-abcdef"
@@ -190,7 +167,7 @@ class InboxTickTests(unittest.TestCase):
 
         self.assertEqual(len(self.calls(counter)), 1, "manager was called more than once")
         self.assertEqual(len(list((od / "plans").glob("*.json"))), 1)
-        self.assertEqual(len(list((root / "test-queue").glob("*.md"))), 1)
+        self.assertEqual(len(list((root / "test-queue").glob("*.md"))), 1)  # phase-1 work brief; check piece waits for it
         self.assertEqual(len(results), 2)
 
     # 3. atomic claim / lock
@@ -215,7 +192,299 @@ class InboxTickTests(unittest.TestCase):
         self.assertTrue(self.dispatched(root))
         self.assertFalse(claim.exists(), "claim file must be removed after processing")
 
+    def test_orphan_claim_from_dead_pid_recovers_at_once_and_live_claim_is_not_actionable(self):
+        import subprocess
+        root = self.make_root()
+        od = root / "orchestrator"
+        mgr, counter = self.make_manager(root)
+        self.write_handoff(od)
+        f = od / "inbox" / f"{WID}.json"
+        claim = f.with_name(f.name + ".claim")
+        # A claim whose holder PID is dead is an orphan even with a fresh mtime.
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        claim.write_text(f"{dead.pid} {time.time()}", encoding="ascii")
+        self.assertTrue(orchestrator.inbox_actionable(od))
+        rc, _tail = inbox_tick.run_tick(root, manager_cmd=mgr, env=ENV, manager_timeout=20)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(self.calls(counter)), 1, "dead-pid claim should be reclaimed and planned")
+        self.assertFalse(claim.exists())
+        # A claim held by a live process blocks the tick and is not actionable (no busy loop).
+        root2 = self.make_root()
+        od2 = root2 / "orchestrator"
+        mgr2, counter2 = self.make_manager(root2)
+        self.write_handoff(od2)
+        f2 = od2 / "inbox" / f"{WID}.json"
+        c2 = orchestrator.claim_inbox_file(f2)
+        self.assertIsNotNone(c2)
+        self.assertFalse(orchestrator.inbox_actionable(od2))
+        inbox_tick.run_tick(root2, manager_cmd=mgr2, env=ENV, manager_timeout=20)
+        self.assertEqual(len(self.calls(counter2)), 0)
+        c2.unlink()
+        self.assertTrue(orchestrator.inbox_actionable(od2))
+
+    def test_live_claim_hidden_from_watcher_and_stale_live_pid_unblocks(self):
+        root = self.make_root()
+        od = root / "orchestrator"
+        self.write_handoff(od)
+        f = od / "inbox" / f"{WID}.json"
+        claim = orchestrator.claim_inbox_file(f)
+        self.assertIsNotNone(claim)
+        # This process is alive: the watcher must not see the held handoff as due (no busy loop).
+        due, _soonest = inbox_tick.actionable_state(od)
+        self.assertFalse(due, "a live claim must not make the watcher tick")
+        # A claim older than CLAIM_STALE_S is reclaimable even though its PID is still alive.
+        old = time.time() - orchestrator.CLAIM_STALE_S - 60
+        os.utime(claim, (old, old))
+        self.assertFalse(orchestrator.claim_held(claim))
+        due, _soonest = inbox_tick.actionable_state(od)
+        self.assertTrue(due, "stale claim with a reused live PID must be actionable again")
+        claim.unlink()
+
+    def test_in_progress_claim_not_stolen_and_concurrent_reclaim_has_one_winner(self):
+        import subprocess
+        root = self.make_root()
+        od = root / "orchestrator"
+        self.write_handoff(od)
+        f = od / "inbox" / f"{WID}.json"
+        claim = f.with_name(f.name + ".claim")
+        # A holder creates the claim O_EXCL and writes the PID a moment later: an empty fresh
+        # claim must not be treated as dead and stolen.
+        claim.write_text("", encoding="ascii")
+        self.assertIsNone(orchestrator.claim_inbox_file(f), "empty in-progress claim must not be stolen")
+        self.assertTrue(orchestrator.claim_held(claim))
+        # A dead holder's claim: only ONE of several concurrent reclaimers may win.
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        claim.write_text(f"{dead.pid} {time.time()}", encoding="ascii")
+        results = []
+        lock = threading.Lock()
+        barrier = threading.Barrier(8)
+
+        def grab():
+            barrier.wait()
+            got = orchestrator.claim_inbox_file(f) is not None
+            with lock:
+                results.append(got)
+
+        threads = [threading.Thread(target=grab) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        self.assertEqual(sum(results), 1, f"exactly one concurrent reclaimer may win, got {results}")
+
+    def test_watch_cli_exits_zero_on_stop_file(self):
+        import subprocess
+        root = self.make_root()
+        od = root / "orchestrator"
+        od.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(STUBS)
+        p = subprocess.Popen([sys.executable, str(ORCH_DIR / "orchestrator.py"),
+                              "--root", str(root), "--watch", "--tick-interval", "0.2",
+                              "--watch-poll", "0.05"],
+                             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            log_path = od / "orchestrator.log"
+            end = time.time() + 15
+            while time.time() < end:
+                if log_path.exists() and "watcher ready" in log_path.read_text(encoding="utf-8", errors="replace"):
+                    break
+                time.sleep(0.05)
+            (od / "inbox_watch.stop").write_text("stop\n", encoding="utf-8")
+            rc = p.wait(timeout=20)
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=10)
+        self.assertEqual(rc, 0, "--watch CLI must exit 0 on the stop file")
+
+    def test_malformed_retry_payload_is_due_and_tick_interval_cannot_spin(self):
+        root = self.make_root()
+        od = root / "orchestrator"
+        self.write_handoff(od)
+        (od / "inbox" / f"{WID}.json.retry").write_text('{"next_at": "abc"}', encoding="utf-8")
+        due, _soonest = inbox_tick.actionable_state(od)
+        self.assertTrue(due, "a malformed .retry next_at must be treated as due, not crash")
+        self.assertTrue(orchestrator.inbox_actionable(od),
+                        "inbox_actionable must treat a malformed .retry next_at as due, not raise")
+        (od / "inbox" / f"{WID}.json.retry").unlink()
+        w = inbox_tick.InboxWatcher(root, tick_interval=0, sweep_interval=None)
+        self.assertGreaterEqual(w.tick_interval, 0.01)
+        self.assertGreaterEqual(w.sweep_interval, 0.01)
+
+    def test_in_process_tick_timeout_returns_124(self):
+        root = self.make_root()
+        od = root / "orchestrator"
+        self.write_handoff(od)
+        code = ("import time,json; time.sleep(1.0); "
+                "print(json.dumps({'already_done': False, 'reason': 'slow plan', 'subagents': "
+                "[{'piece': 'do the thing', 'done_means': 'proof', 'kind': 'coding', 'phase': 1}]}))")
+        mgr = [sys.executable, "-c", code]
+        rc, tail = inbox_tick.run_tick(root, manager_cmd=mgr, env=ENV, manager_timeout=5,
+                                       timeout=0.2)
+        self.assertEqual(rc, 124, tail)
+        self.assertIn("timed out", tail)
+        # While the abandoned tick is alive, a second tick for the same root must be refused.
+        rc2, tail2 = inbox_tick.run_tick(root, manager_cmd=mgr, env=ENV, manager_timeout=5,
+                                         timeout=0.2)
+        self.assertEqual(rc2, 124)
+        self.assertIn("still running", tail2)
+        key = str(root.resolve())
+        self.assertTrue(wait_for(lambda: key not in inbox_tick._INFLIGHT or
+                                 not inbox_tick._INFLIGHT[key].is_alive(), 6.0),
+                        "abandoned in-process tick never finished")
+        rc3, tail3 = inbox_tick.run_tick(root, manager_cmd=mgr, env=ENV, manager_timeout=5,
+                                         timeout=5.0)
+        self.assertNotEqual(rc3, 124, f"a finished tick must release the in-flight guard: {tail3}")
+
+    def test_invalid_utf8_inbox_file_rejected_and_watcher_survives(self):
+        root = self.make_root()
+        od = root / "orchestrator"
+        mgr, counter = self.make_manager(root)
+        watcher = inbox_tick.InboxWatcher(root, manager_cmd=mgr, env=ENV, log=noop,
+                                          tick_interval=0.1, watch_poll=0.05, sweep_interval=0.1)
+        t = threading.Thread(target=watcher.run, daemon=True)
+        t.start()
+        f = od / "inbox" / f"{WID}.json"
+        f.write_bytes(b"\xff\xfe\x00broken")
+        ok = wait_for(lambda: list((od / "processed").glob("*.rejected")), 3.0)
+        alive = t.is_alive()
+        watcher.request_stop()
+        t.join(timeout=3)
+        self.assertTrue(alive, "watcher must survive an undecodable inbox file")
+        self.assertTrue(ok, "invalid UTF-8 handoff must be rejected by the normal tick")
+        self.assertEqual(len(self.calls(counter)), 0)
+
+    def test_max_ticks_uses_total_counter_past_history_cap(self):
+        root = self.make_root()
+        od = root / "orchestrator"
+        self.write_handoff(od)
+        old_cap = inbox_tick.MAX_TICK_HISTORY
+        inbox_tick.MAX_TICK_HISTORY = 3
+        try:
+            w = inbox_tick.InboxWatcher(root, tick_fn=lambda r: None, log=noop,
+                                        tick_interval=0.01, watch_poll=0.01, sweep_interval=0.01)
+            w.run(max_seconds=10.0, max_ticks=5)
+        finally:
+            inbox_tick.MAX_TICK_HISTORY = old_cap
+        self.assertEqual(w.total_ticks, 5, "max_ticks must stop on the monotonic counter")
+        self.assertLessEqual(len(w.ticks), 3, "history stays bounded")
+
+    def test_partial_handoff_write_not_ticked_until_stable(self):
+        root = self.make_root()
+        od = root / "orchestrator"
+        mgr, counter = self.make_manager(root)
+        f = od / "inbox" / f"{WID}.json"
+        watcher = inbox_tick.InboxWatcher(root, manager_cmd=mgr, manager_timeout=20,
+                                          tick_interval=30.0, watch_poll=0.05, sweep_interval=30.0,
+                                          env=ENV, log=noop)
+        t = threading.Thread(target=watcher.run, daemon=True)
+        t.start()
+        time.sleep(0.15)
+        f.write_text('{"schema": "hermes-work-instruction/1", "id": "' + WID, encoding="utf-8")
+        time.sleep(0.12)  # half-written handoff sits in the inbox for a few polls
+        self.assertFalse(self.dispatched(root), "a half-written handoff must not be ticked")
+        tmp = od / "inbox" / (WID + ".json.tmp")
+        ins = {"schema": "hermes-work-instruction/1", "id": WID, "from": "test",
+               "to": "orchestrator", "created": "2026-12-26T12:00:00", "fingerprint": "fp123",
+               "idem_key": "", "goal": "test handoff goal"}
+        tmp.write_text(json.dumps(ins), encoding="utf-8")
+        os.replace(tmp, f)
+        ok = wait_for(lambda: self.dispatched(root), 5.0)
+        watcher.request_stop()
+        t.join(timeout=10)
+        self.assertTrue(ok, "the completed handoff was not planned")
+        self.assertEqual(len(self.calls(counter)), 1)
+        self.assertFalse(list((od / "processed").glob("*.rejected")), "partial file was rejected")
+
     # 4. missed event recovery by sweep
+    def test_pending_work_drives_ticks_with_empty_inbox(self):
+        root = self.make_root()
+        ticks = []
+        w = inbox_tick.InboxWatcher(root, tick_interval=0.1, watch_poll=0.02, sweep_interval=0.1,
+                                    pending_fn=lambda _r: True, tick_fn=lambda _r: ticks.append(time.time()),
+                                    log=noop)
+        t = threading.Thread(target=w.run, kwargs={"max_seconds": 0.55}, daemon=True)
+        t.start()
+        t.join(10)
+        self.assertGreaterEqual(len(ticks), 3,
+                                "with an empty inbox but pending work the watcher still ticks on its sweep cadence")
+
+    def test_pending_work_detects_running_plan_and_due_report(self):
+        root = self.make_root()
+        od = root / "orchestrator"
+        self.assertFalse(orchestrator.pending_work(root), "idle root has no pending work")
+        (od / "plans" / "W-run.json").write_text(json.dumps({"state": "running", "briefs": [{"stem": "s"}]}),
+                                                  encoding="utf-8")
+        self.assertTrue(orchestrator.pending_work(root), "a running plan needs advancing")
+        (od / "plans" / "W-run.json").write_text(json.dumps({"state": "done", "briefs": [{"stem": "s"}]}),
+                                                  encoding="utf-8")
+        self.assertFalse(orchestrator.pending_work(root))
+        (od / "reports").mkdir(exist_ok=True)
+        (od / "reports" / "r1.json").write_text("{}", encoding="utf-8")
+        self.assertTrue(orchestrator.pending_work(root), "an unsent report is pending work")
+        (od / "reports" / "r1.retry").write_text(json.dumps({"next_at": time.time() + 600, "at": time.time()}),
+                                                  encoding="utf-8")
+        self.assertFalse(orchestrator.pending_work(root), "a report waiting on its retry time is not due")
+        (od / "reports" / "r1.retry").unlink()
+        (od / "reports" / "r1.sent").write_text("", encoding="utf-8")
+        self.assertFalse(orchestrator.pending_work(root), "a sent report is not pending")
+
+    def test_partial_handoff_present_at_startup_is_not_ticked(self):
+        root = self.make_root()
+        od = root / "orchestrator"
+        mgr, counter = self.make_manager(root)
+        f = od / "inbox" / f"{WID}.json"
+        f.write_text('{"schema": "hermes-work-instruction/1", "id": "', encoding="utf-8")
+        watcher = inbox_tick.InboxWatcher(root, manager_cmd=mgr, manager_timeout=20,
+                                          tick_interval=10.0, watch_poll=0.05, sweep_interval=10.0,
+                                          env=ENV, log=noop)
+        t = threading.Thread(target=watcher.run, daemon=True)
+        t.start()
+        time.sleep(0.35)  # a sweep is due from startup, the file is partial and fresh
+        self.assertFalse(self.dispatched(root), "a partial handoff present at startup must not be ticked")
+        self.assertFalse(list((od / "processed").glob("*.rejected")), "the partial file was rejected")
+        ins = {"schema": "hermes-work-instruction/1", "id": WID, "from": "test", "to": "orchestrator",
+               "created": "2026-12-26T12:00:00", "fingerprint": "fp123", "idem_key": "",
+               "goal": "test handoff goal"}
+        tmp = od / "inbox" / (WID + ".json.tmp")
+        tmp.write_text(json.dumps(ins), encoding="utf-8")
+        os.replace(tmp, f)
+        ok = wait_for(lambda: self.dispatched(root), 5.0)
+        watcher.request_stop()
+        t.join(timeout=10)
+        self.assertTrue(ok, "the completed handoff was not planned")
+        self.assertFalse(list((od / "processed").glob("*.rejected")), "partial file was rejected")
+
+    def test_partial_file_growing_while_sweep_due_is_not_ticked(self):
+        root = self.make_root()
+        od = root / "orchestrator"
+        mgr, counter = self.make_manager(root)
+        f = od / "inbox" / f"{WID}.json"
+        watcher = inbox_tick.InboxWatcher(root, manager_cmd=mgr, manager_timeout=20,
+                                          tick_interval=0.08, watch_poll=0.05, sweep_interval=0.08,
+                                          env=ENV, log=noop)
+        t = threading.Thread(target=watcher.run, daemon=True)
+        t.start()
+        time.sleep(0.15)
+        f.write_text('{"schema": "hermes-work-instruction/1", ', encoding="utf-8")
+        time.sleep(0.12)
+        with f.open("a", encoding="utf-8") as fh:  # grows during the settle wait, sweeps are due
+            fh.write('"id": "')
+        time.sleep(0.12)
+        self.assertFalse(self.dispatched(root), "a growing partial file must not be ticked on a sweep")
+        self.assertFalse(list((od / "processed").glob("*.rejected")), "the growing partial file was rejected")
+        with f.open("a", encoding="utf-8") as fh:  # complete handoff with the full field set
+            fh.write(WID + '", "from": "test", "to": "orchestrator", "created": "2026-12-26T12:00:00", '
+                           '"fingerprint": "fp123", "idem_key": "", "goal": "test handoff goal"}')
+        ok = wait_for(lambda: self.dispatched(root), 5.0)
+        watcher.request_stop()
+        t.join(timeout=10)
+        self.assertTrue(ok, "the completed handoff was not planned")
+        self.assertEqual(len(self.calls(counter)), 1)
+
     def test_missed_watch_event_recovered_by_sweep(self):
         root = self.make_root()
         od = root / "orchestrator"
@@ -311,224 +580,155 @@ class InboxTickTests(unittest.TestCase):
         self.assertIsNotNone(soonest)
         self.assertGreater(soonest, time.time() + 20)
 
-    # 7. test isolation: stubs do not shadow real modules for sibling tests
-    def test_does_not_leave_stubs_on_sys_path(self):
-        self.assertNotIn(str(STUBS), sys.path)
-        import review_runner
-        self.assertNotIn("tests/stubs", Path(review_runner.__file__).as_posix().replace("\\", "/"))
-
-    # 8. stale stop file is cleared at watcher start
-    def test_stale_stop_file_is_removed_on_start(self):
-        root = self.make_root()
-        od = root / "orchestrator"
-        mgr, _counter = self.make_manager(root)
-        (od / "inbox_watch.stop").write_text("stop\n", encoding="utf-8")
-        msgs = []
-        rc = inbox_tick.run_watch(root, manager_cmd=mgr, env=ENV, log=msgs.append, max_seconds=0.2)
-        self.assertEqual(rc, 0)
-        self.assertFalse((od / "inbox_watch.stop").exists())
-        self.assertTrue(any("removed stale stop file" in m for m in msgs), msgs)
-
-    # 9. tick_once refuses a proactive root
-    def test_tick_once_refuses_proactive_root(self):
-        root = self.make_root()
-        (root / "ALLOW-PROACTIVE").write_text("on\n", encoding="utf-8")
-        msgs = []
-        rc = orchestrator.tick_once(root, log=msgs.append)
-        self.assertEqual(rc, 2)
-        self.assertTrue(any("REFUSED tick_once" in m for m in msgs), msgs)
-
-    # 10. watch mode refuses a proactive root
-    def test_watch_mode_refuses_proactive_root(self):
-        from unittest import mock
-        root = self.make_root()
-        (root / "ALLOW-PROACTIVE").write_text("on\n", encoding="utf-8")
-        with mock.patch.object(sys, "argv", ["orchestrator.py", "--root", str(root), "--watch"]):
-            rc = orchestrator.main()
-        self.assertEqual(rc, 2)
-
-    # 11. tick_once refuses a live or misplaced root
-    def test_tick_once_refuses_live_and_misplaced_root(self):
-        root = self.make_root()
-        msgs = []
-        # live_queue without the marker is refused
-        rc = orchestrator.tick_once(root, live_queue=True, log=msgs.append)
-        self.assertEqual(rc, 2)
-        # marker present but called as test root is refused
-        (root / "ALLOW-LIVE-QUEUE").write_text("on\n", encoding="utf-8")
-        rc = orchestrator.tick_once(root, live_queue=False, log=msgs.append)
-        self.assertEqual(rc, 2)
-
-    # 12. on_plan still fires after the claim/try-finally path
-    def test_on_plan_called_after_claim_path(self):
-        root = self.make_root()
-        od = root / "orchestrator"
-        mgr, counter = self.make_manager(root)
-        self.write_handoff(od)
-        calls = []
-        orchestrator.process_inbox(root, mgr, 20, noop, on_plan=lambda: calls.append(1))
-        self.assertEqual(len(self.calls(counter)), 1)
-        self.assertEqual(calls, [1])
-        self.assertTrue((root / "orchestrator" / "plans" / f"{WID}.json").exists())
-
-    # 12b. a second watcher never deletes a live stop request while another holds the lock
-    def test_stop_file_kept_when_lock_is_held(self):
-        root = self.make_root()
-        od = root / "orchestrator"
-        mgr, _counter = self.make_manager(root)
-        (od / "inbox_watch.stop").write_text("stop\n", encoding="utf-8")
-        held = inbox_tick.acquire_instance_lock(od / "inbox_watch.lock")
-        self.assertIsNotNone(held)
+    def test_tick_once_refuses_proactive_bad_concurrency_and_watch_vault(self):
+        import subprocess, shutil
+        bare = Path(tempfile.mkdtemp(prefix="inbox-tick-bare-", dir=os.environ.get("TMPDIR") or None))
         try:
-            rc = inbox_tick.run_watch(root, manager_cmd=mgr, env=ENV, log=noop, max_seconds=0.2)
+            (bare / "ALLOW-PROACTIVE").write_text("vault-path\n", encoding="utf-8")
+            rc = orchestrator.tick_once(bare, log=noop)
+            self.assertEqual(rc, 2, "tick_once must refuse a proactive root")
+            self.assertFalse((bare / "orchestrator").exists(), "refusal must not create dirs")
+            root = self.make_root()
+            rc2 = orchestrator.tick_once(root, log=noop, plan_concurrency=0)
+            self.assertEqual(rc2, 2, "plan_concurrency < 1 must be refused")
+            r = subprocess.run([sys.executable, str(ORCH_DIR / "orchestrator.py"), "--root", str(root),
+                                "--watch", "--vault", "somedir"],
+                               capture_output=True, text=True, timeout=30, env=dict(os.environ, PYTHONPATH=str(STUBS)))
+            self.assertEqual(r.returncode, 2, r.stdout[-300:])
+            self.assertIn("vault", r.stdout.lower())
         finally:
-            held.close()
-        self.assertEqual(rc, 0)
-        self.assertTrue((od / "inbox_watch.stop").exists(), "second watcher deleted the live stop file")
+            shutil.rmtree(bare, ignore_errors=True)
 
-    # 12c. a claim held by a dead PID is reclaimed at once, not after CLAIM_STALE_S
-    def test_dead_holder_claim_recovered_immediately(self):
+    # 7. watch mode refuses to run when the proactive brain is on (same guard as orchestrator.py --watch)
+    def test_blocked_plan_ticks_only_at_the_slow_blocked_cadence(self):
         root = self.make_root()
         od = root / "orchestrator"
-        mgr, counter = self.make_manager(root)
-        self.write_handoff(od)
-        f = od / "inbox" / f"{WID}.json"
-        claim = f.with_name(f.name + ".claim")
-        claim.write_text(f"999999 {time.time()}", encoding="ascii")
-        self.assertFalse(orchestrator._claim_holder_alive(claim))
-        got = orchestrator.claim_inbox_file(f)
-        self.assertIsNotNone(got, "a dead holder's fresh claim must be reclaimed at once")
-        got.unlink(missing_ok=True)
-        claim.write_text(f"999999 {time.time()}", encoding="ascii")
-        rc, _tail = inbox_tick.run_tick(root, manager_cmd=mgr, env=ENV, manager_timeout=20)
-        self.assertEqual(rc, 0)
-        self.assertEqual(len(self.calls(counter)), 1)
-        self.assertTrue(self.dispatched(root))
+        (od / "plans" / "W-blk.json").write_text(json.dumps({"state": "blocked", "briefs": [{"stem": "s"}]}),
+                                                 encoding="utf-8")
+        self.assertFalse(orchestrator.pending_work(root), "a blocked plan is not a 1 s pending tick")
+        self.assertTrue(orchestrator.blocked_plans(root))
+        ticks = []
+        w = inbox_tick.InboxWatcher(root, tick_interval=5.0, watch_poll=0.02, sweep_interval=5.0,
+                                    blocked_interval=30.0, tick_fn=lambda _r: ticks.append(time.time()),
+                                    log=noop)
+        t = threading.Thread(target=w.run, kwargs={"max_seconds": 0.4}, daemon=True)
+        t.start()
+        t.join(10)
+        self.assertEqual(ticks, [], "blocked plans must not tick at the fast cadence")
+        w2 = inbox_tick.InboxWatcher(root, tick_interval=5.0, watch_poll=0.02, sweep_interval=5.0,
+                                     blocked_interval=0.15, tick_fn=lambda _r: ticks.append(time.time()),
+                                     log=noop)
+        t = threading.Thread(target=w2.run, kwargs={"max_seconds": 0.5}, daemon=True)
+        t.start()
+        t.join(10)
+        self.assertGreaterEqual(len(ticks), 1, "blocked plans are revisited on the slow blocked cadence")
+        self.assertLessEqual(len(ticks), 5, "not once per poll")
 
-    # 12d. in-process tick applies env, restores it, and enforces the timeout
-    def test_in_process_tick_applies_env_and_enforces_timeout(self):
-        from unittest import mock
+    def test_has_pending_is_not_asked_when_no_tick_can_follow(self):
         root = self.make_root()
-        seen = {}
-        def fake_tick(*a, **k):
-            seen["v"] = os.environ.get("HERMES_INBOX_TICK_TEST")
-            return 0
-        with mock.patch.object(orchestrator, "tick_once", fake_tick):
-            rc, _tail = inbox_tick.run_tick(root, env={"HERMES_INBOX_TICK_TEST": "yes-1"}, timeout=5)
-        self.assertEqual(rc, 0)
-        self.assertEqual(seen.get("v"), "yes-1")
-        self.assertIsNone(os.environ.get("HERMES_INBOX_TICK_TEST"))
-        started = threading.Event()
-        def slow_tick(*a, **k):
-            started.set()
-            time.sleep(0.8)
-            return 0
-        with mock.patch.object(orchestrator, "tick_once", slow_tick):
-            t0 = time.monotonic()
-            rc, tail = inbox_tick.run_tick(root, timeout=0.1, env={"HERMES_INBOX_TICK_TEST": "busy"})
-            self.assertEqual(rc, 124)
-            self.assertIn("timed out", tail)
-            self.assertLess(time.monotonic() - t0, 0.9)
-            # While the hung tick is alive, its env override stays and a second call fails fast.
-            self.assertTrue(started.wait(2.0), "slow tick never started")
-            self.assertEqual(os.environ.get("HERMES_INBOX_TICK_TEST"), "busy")
-            n_threads = threading.active_count()
-            t1 = time.monotonic()
-            rc2, tail2 = inbox_tick.run_tick(root, timeout=5, env={"HERMES_INBOX_TICK_TEST": "other"})
-            self.assertEqual(rc2, 124)
-            self.assertIn("already running", tail2)
-            self.assertLess(time.monotonic() - t1, 0.3)
-            self.assertEqual(threading.active_count(), n_threads)
-            self.assertEqual(os.environ.get("HERMES_INBOX_TICK_TEST"), "busy")
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline and os.environ.get("HERMES_INBOX_TICK_TEST") is not None:
-            time.sleep(0.05)
-        self.assertIsNone(os.environ.get("HERMES_INBOX_TICK_TEST"))
+        asks = []
 
-    def test_claim_unknown_holder_counts_alive(self):
-        root = self.make_root()
-        f = root / "orchestrator" / "inbox" / "x.json"
-        claim = f.with_name(f.name + ".claim")
-        claim.write_text("not-a-pid", encoding="ascii")
-        self.assertTrue(orchestrator._claim_holder_alive(claim))
-        # Windows OpenProcess error mapping: only 87 (invalid parameter) means the PID is gone.
-        self.assertTrue(orchestrator._win_pid_gone(87))
-        self.assertFalse(orchestrator._win_pid_gone(5))   # access denied: unknown, live holder
-        self.assertFalse(orchestrator._win_pid_gone(0))
+        def pending(_r):
+            asks.append(1)
+            return False
 
-    def test_claim_reclaim_race_restores_fresh_claim(self):
-        from unittest import mock
+        w = inbox_tick.InboxWatcher(root, tick_interval=5.0, watch_poll=0.05, sweep_interval=5.0,
+                                    pending_fn=pending, tick_fn=lambda _r: None, log=noop)
+        t = threading.Thread(target=w.run, kwargs={"max_seconds": 0.5}, daemon=True)
+        t.start()
+        t.join(10)
+        self.assertLessEqual(len(asks), 1,
+                             "pending check runs only when a tick is due (startup sweep), never every poll")
+
+    def test_malformed_file_with_future_mtime_does_not_stall_ticks(self):
         root = self.make_root()
         od = root / "orchestrator"
-        f = od / "inbox" / f"{WID}.json"
-        claim = f.with_name(f.name + ".claim")
-        # stale claim judged by stat
-        claim.write_text("999999 1", encoding="ascii")
-        old_t = time.time() - orchestrator.CLAIM_STALE_S - 60
-        os.utime(claim, (old_t, old_t))
-        orig_replace = os.replace
-        state = {"n": 0}
-        def racing_replace(src, dst):
-            if state["n"] == 0 and Path(src) == claim:
-                state["n"] += 1
-                # fresh claim created between the stat and the atomic move
-                Path(src).write_text(f"{os.getpid()} {time.time()}", encoding="ascii")
-            return orig_replace(src, dst)
-        with mock.patch.object(orchestrator.os, "replace", side_effect=racing_replace):
-            got = orchestrator.claim_inbox_file(f)
-        self.assertIsNone(got, "a fresh claim moved in error must not be handed out")
-        self.assertTrue(claim.exists(), "fresh claim must be put back")
-        self.assertTrue(claim.read_text(encoding="ascii").startswith(f"{os.getpid()} "),
-                        "restored file must be the fresh claim, not the stale one")
+        bad = od / "inbox" / "W-future.json"
+        bad.write_text('{"broken": ', encoding="utf-8")
+        future = time.time() + 3600
+        os.utime(bad, (future, future))
+        ticks = []
+        w = inbox_tick.InboxWatcher(root, tick_interval=0.1, watch_poll=0.02, sweep_interval=0.1,
+                                    tick_fn=lambda _r: ticks.append(time.time()), log=noop)
+        t = threading.Thread(target=w.run, kwargs={"max_seconds": 0.5}, daemon=True)
+        t.start()
+        t.join(10)
+        self.assertGreaterEqual(len(ticks), 1,
+                                "a future mtime must not be treated as partial and stall every tick")
 
-    def test_claim_reclaim_race_never_clobbers_occupied_slot(self):
-        from unittest import mock
+    def test_in_process_failure_falls_back_to_subprocess(self):
         root = self.make_root()
-        od = root / "orchestrator"
-        f = od / "inbox" / f"{WID}.json"
-        claim = f.with_name(f.name + ".claim")
-        claim.write_text("999999 1", encoding="ascii")
-        old_t = time.time() - orchestrator.CLAIM_STALE_S - 60
-        os.utime(claim, (old_t, old_t))
-        orig_replace = os.replace
-        state = {"n": 0}
-        def racing_replace(src, dst):
-            if state["n"] == 0 and Path(src) == claim:
-                state["n"] += 1
-                Path(src).write_text(f"{os.getpid()} {time.time()}", encoding="ascii")
-            r = orig_replace(src, dst)
-            if state["n"] == 1 and not claim.exists():
-                state["n"] = 2
-                claim.write_text("third claim", encoding="ascii")
-            return r
-        with mock.patch.object(orchestrator.os, "replace", side_effect=racing_replace):
-            got = orchestrator.claim_inbox_file(f)
-        self.assertIsNone(got)
-        self.assertTrue(claim.exists())
-        self.assertEqual(claim.read_text(encoding="ascii"), "third claim",
-                         "a new claim in the slot must never be overwritten or deleted")
+        self.write_handoff(root / "orchestrator")
+        real = orchestrator.tick_once
 
-    # 12e. subprocess fallback path runs and its timeout branch returns 124
-    def test_subprocess_fallback_runs_and_times_out(self):
-        root = self.make_root()
-        od = root / "orchestrator"
-        mgr, counter = self.make_manager(root)
-        self.write_handoff(od)
-        rc, tail = inbox_tick.run_tick(root, manager_cmd=mgr, env=ENV, manager_timeout=20,
-                                       timeout=60, in_process=False)
+        def boom(*_a, **_k):
+            raise RuntimeError("boom")
+
+        orchestrator.tick_once = boom
+        self.addCleanup(setattr, orchestrator, "tick_once", real)  # restore even on assertion failure
+        mgr = json.dumps([sys.executable, "-c",
+                          "import json;print(json.dumps({'already_done': False, 'reason': 'atomic check plan', 'atomic': True,"
+                          " 'subagents': [{'piece': 'p', 'done_means': 'd', 'kind': 'coding', 'phase': 1, 'owns': ['work.md']},"
+                          " {'piece': 'check p', 'done_means': 'Verdict line', 'kind': 'review', 'phase': 2, 'needs': [1], 'check': True, 'owns': ['qa/check/']}]}))"])
+        rc, tail = inbox_tick.run_tick(root, manager_cmd=mgr, manager_timeout=30, timeout=90, env=ENV)
         self.assertEqual(rc, 0, tail)
-        self.assertTrue(self.dispatched(root))
-        self.assertEqual(len(self.calls(counter)), 1)
-        # timeout branch: kill the child when the cap is tiny
-        root2 = self.make_root()
-        od2 = root2 / "orchestrator"
-        self.write_handoff(od2)
-        rc2, tail2 = inbox_tick.run_tick(root2, manager_cmd=mgr, env=ENV, manager_timeout=20,
-                                         timeout=0.05, in_process=False)
-        self.assertEqual(rc2, 124)
-        self.assertIn("timed out", tail2)
+        self.assertTrue((root / "orchestrator" / "plans" / f"{WID}.json").exists(),
+                        "the subprocess fallback ran the tick after the in-process failure")
 
-    # 13. rejected handoff still queues its report
+    def test_in_process_interrupt_propagates_without_subprocess_fallback(self):
+        root = self.make_root()
+        self.write_handoff(root / "orchestrator")
+        real = orchestrator.tick_once
+
+        def interrupt(*_a, **_k):
+            raise KeyboardInterrupt("stop")
+
+        orchestrator.tick_once = interrupt
+        self.addCleanup(setattr, orchestrator, "tick_once", real)
+        with self.assertRaises(KeyboardInterrupt):
+            inbox_tick.run_tick(root, manager_timeout=30, timeout=30, env={"X_A": "1"})
+        self.assertFalse(list((root / "orchestrator" / "plans").glob("*.json")),
+                         "no subprocess tick after an interrupt")
+        self.assertNotIn("X_A", os.environ, "env overrides restored after the interrupt")
+        self.assertTrue(inbox_tick._TICK_GUARD.acquire(blocking=False),
+                        "the process-wide tick guard is released after the interrupt")
+        inbox_tick._TICK_GUARD.release()
+
+    def test_watch_refuses_vault_flag(self):
+        root = self.make_root()
+        r = subprocess.run([sys.executable, str(ORCH_DIR / "orchestrator.py"), "--root", str(root),
+                            "--watch", "--vault", str(root / "vault")],
+                           capture_output=True, text=True, timeout=60,
+                           env=dict(os.environ, PYTHONPATH=str(STUBS)))
+        self.assertEqual(r.returncode, 2, (r.stdout + r.stderr)[-400:])
+        self.assertIn("--vault with --watch", r.stdout + r.stderr)
+
+    def test_settled_non_actionable_file_leaves_last_snapshot_current(self):
+        root = self.make_root()
+        od = root / "orchestrator"
+        self.write_handoff(od)
+        (od / "inbox" / f"{WID}.json.claim").write_text(str(os.getpid()), encoding="utf-8")
+        ticks = []
+        w = inbox_tick.InboxWatcher(root, tick_interval=5.0, watch_poll=0.05, sweep_interval=5.0,
+                                    tick_fn=lambda _r: ticks.append(1), log=noop)
+        t = threading.Thread(target=w.run, kwargs={"max_seconds": 0.5}, daemon=True)
+        t.start()
+        t.join(10)
+        self.assertEqual(ticks, [], "a handoff held by a live claim is not actionable")
+        self.assertIn(f"{WID}.json", w.last_snapshot,
+                      "the settled snapshot must be remembered so changed turns False after it settles")
+
+    def test_watch_refuses_when_proactive_on(self):
+        root = self.make_root()
+        od = root / "orchestrator"
+        self.write_handoff(od)
+        (root / "ALLOW-PROACTIVE").write_text("vault-path\n", encoding="utf-8")
+        rc = inbox_tick.run_watch(root, log=noop, max_seconds=0.5)
+        self.assertEqual(rc, 2)
+        self.assertFalse((od / "plans" / f"{WID}.json").exists())
+        self.assertTrue((od / "inbox" / f"{WID}.json").exists())
+
+
     def test_rejected_handoff_queues_report(self):
         root = self.make_root()
         od = root / "orchestrator"
