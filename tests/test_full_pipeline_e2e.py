@@ -252,11 +252,29 @@ class FixTests(EngineBase):
 
     def test_fix_that_pushes_nothing_is_bounded(self):
         self.fake.review_q[DS] = ["FAIL"]
-        self.fake.fix_q = [{}, RuntimeError("fixer down"), {}]
-        result = self.run_pipe()
+        self.fake.fix_q = [{}, {}, {}, {}]
+        result = self.run_pipe(self.make(max_fix_rounds=2))
         self.assertEqual(result["stage"], "blocked")
-        self.assertEqual(len(self.fake.fixes), 3)
+        self.assertEqual(result["fix_rounds"], 2)
+        self.assertEqual(len(self.fake.fixes), 2)
         self.assertEqual(self.fake.merges, [])
+
+    def test_fix_adapter_error_retries_the_same_round(self):
+        self.fake.review_q[DS] = ["FAIL"]
+        self.fake.fix_q = [RuntimeError("plan file unreadable")]
+        result = self.run_pipe()
+        self.assertEqual(result["stage"], "done")
+        self.assertEqual(result["fix_rounds"], 1)
+        self.assertEqual(len(self.fake.fixes), 2)
+
+    def test_worker_timeout_cancels_the_old_job(self):
+        cancelled = []
+        self.fake.cancel = cancelled.append
+        self.fake.worker_q = [{"state": "running", "result": ""}] * 8
+        pipe = self.make()
+        result = pipe.run_until_done(60, sleep=self.fake.sleep, poll_s=1000)
+        self.assertEqual(result["stage"], "done")
+        self.assertEqual(cancelled[0], "W-1")
 
     def test_asynchronous_fix_counts_one_round(self):
         self.fake.review_q[DS] = ["FAIL"]

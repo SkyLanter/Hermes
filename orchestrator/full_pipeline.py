@@ -79,6 +79,7 @@ class Adapters:
     merge(pr, sha) -> merged commit sha
     report(event, rec), alert(rec, reason)
     Optional: clock() -> seconds, set_context(rec) called before each step.
+    Optional: cancel(work_id) called when a worker or fix job times out so the old job stops.
     """
 
 
@@ -359,6 +360,16 @@ class FullPipeline:
         rec.update(work_id=str(work_id), worker_attempts=rec["plan"]["attempt"], worker_since=self._t())
         return self._move("dispatched", "dispatched", work_id)
 
+    def _cancel(self, work_id):
+        """Tell the adapter to cancel a timed-out job. Optional; failures here are recorded only."""
+        fn = getattr(self.adapters, "cancel", None)
+        if not work_id or not callable(fn):
+            return
+        try:
+            fn(str(work_id))
+        except Exception as exc:  # noqa: BLE001
+            self.rec["last_cancel_error"] = f"{type(exc).__name__}: {exc}"[:300]
+
     def _poll_worker(self):
         rec = self.rec
         ok, status = self._adapter("worker_status", rec["work_id"])
@@ -374,6 +385,7 @@ class FullPipeline:
                 return self._worker_failed(f"worker reported {result}")
             return self._open_pr()
         if self._t() - float(rec["worker_since"] or 0) > float(self.cfg["worker_timeout_s"]):
+            self._cancel(rec["work_id"])
             return self._worker_failed(f"worker timeout after {self.cfg['worker_timeout_s']}s")
         return self._wait("worker running")
 
@@ -494,13 +506,18 @@ class FullPipeline:
             rec["pending_fix"] = {"since": self._t(), "round": rec["fix_rounds"]}
             self._save()  # a crash from here resumes the same fix, not a second one
         ok, res = self._adapter("fix", request["reviewer"], request["findings"], sha)
+        if not ok:
+            # Adapter error (for example an unreadable plan file): retry the SAME fix round
+            # instead of using one up and starting a second fix job.
+            return self._adapter_failed("fix", res)
         rec["errors"].pop("fix", None)  # fix retries are bounded by fix rounds
-        if ok and isinstance(res, dict) and res.get("pending"):
+        if isinstance(res, dict) and res.get("pending"):
+            if res.get("work_id") and not rec["pending_fix"].get("work_id"):
+                rec["pending_fix"]["work_id"] = str(res["work_id"])
             if self._t() - float(rec["pending_fix"]["since"]) <= float(self.cfg["worker_timeout_s"]):
                 return self._wait("fix running")
+            self._cancel(rec["pending_fix"].get("work_id"))
             return self._fix_failed("fix timed out")
-        if not ok:
-            return self._fix_failed(res)
         seen, pr = self._get_pr()
         if not seen:
             # Keep pending_fix: the next tick asks again and reads the head again.
