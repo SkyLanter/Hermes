@@ -28,6 +28,17 @@ Now `worker_preflight` parses each status line (`"50.9% RAM, 12 jobs"`):
   budget is given, so every ready piece that fits goes to the queue in the same tick. An
   explicit `slots=` budget (the live planner budget) still wins. A full worker gives 0 slots.
 
+Slot accounting in the free-slot path counts only work the status job count does not already
+include: live queue files still sitting in the shared queue folder (from any plan, at any age)
+plus the dispatcher status `queued` count (jobs taken in but not launched yet). Plan briefs
+marked queued whose job is already running are inside the status job count and are not
+subtracted again. A queue file is real waiting work while its stem belongs to a live brief in
+some plan (not passed, not retired by a retry/relaunch, not exhausted); a file with no live
+brief is a stale orphan and never holds a slot. Existing queue files are never rewritten, so
+their age is not reset and dispatcher intake is not delayed. `QUEUE_SETTLE_S` (shared with
+`device-router/queue_settle.py`) only sets how long the dispatcher waits before intake and is a
+freshness fallback when no plan files can be read.
+
 Also fixed: `dispatcher.pull_results` for a local device read the hard-coded
 `C:\AI\jobs-local` path instead of the `DEVICE_ROUTER_JOBS_LOCAL` override, so a test
 dispatcher could pull another folder's results. Production behavior is unchanged (the

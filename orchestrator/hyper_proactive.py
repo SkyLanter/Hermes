@@ -147,9 +147,14 @@ def worker_preflight(status_path: Path, now: float = None, max_age_s: float = HE
                 continue  # at or above the 92% RAM gate: the dispatcher cannot place work here
             ready.append(name)
             free_slots[name] = free_slots_for(text)
+    queued = st.get("queued")
+    if not isinstance(queued, int) or isinstance(queued, bool) or queued < 0:
+        queued = 0
     if not ready:
-        return {"ok": False, "age": round(age, 1), "workers": [], "free_slots": {}, "why": "no ready worker"}
-    return {"ok": True, "age": round(age, 1), "workers": ready, "free_slots": free_slots, "why": "ok"}
+        return {"ok": False, "age": round(age, 1), "workers": [], "free_slots": {}, "queued": queued,
+                "why": "no ready worker"}
+    return {"ok": True, "age": round(age, 1), "workers": ready, "free_slots": free_slots,
+            "queued": queued, "why": "ok"}
 
 
 # ---- 3. dispatch as room opens: never pile pieces into the queue ----
@@ -208,40 +213,92 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
             return bool(ready(b))
         return b.get("phase") == phase
 
-    # Reserve every brief already queued and not yet launched by the dispatcher, not only this
-    # plan's own queued briefs: brief files still sitting in the shared queue folder (written by
-    # this or another plan, or waiting out the dispatcher settle delay) are queued work too.
-    # Otherwise a second advance call before a dispatcher tick, or two plans in one tick, both
-    # read the same stale free-slot snapshot and together queue more than the real free slots.
+    # Reserve work that the free-slot count does not already include. That is, in the free-slot
+    # path (room_limit = 14 - running jobs per worker), only work that is NOT running yet:
+    #   - live queue files still sitting in the shared queue folder (this or any other plan),
+    #     at any age (the dispatcher may be busy, slow or paused; a real file keeps its slot and
+    #     is never rewritten, so its age is never reset and intake is never delayed), plus
+    #   - jobs the dispatcher has taken in but not launched yet (status "queued" count).
+    # Briefs marked queued whose dispatcher job is already running are already inside the status
+    # job count and must not be subtracted a second time (Sonnet 5.6 finding on 72e032b).
     # A stem retired by a retry or relaunch, or an exhausted piece, is dead work: a leftover queue
-    # file for it must never hold a slot that live pieces need. One liveness test for both the
-    # plan briefs and the shared queue folder.
+    # file for it never holds a slot that live pieces need.
+    free_slot_based = slots is None and bool(workers) and free_slots is not None
     retired = {h.get("from") for b in briefs for h in (b.get("retry_history") or []) if isinstance(h, dict)}
     retired |= {b.get("relaunch_of") for b in briefs if b.get("relaunch_of")}
     exhausted = {b["stem"] for b in briefs if b.get("stem") and b.get("relaunch_exhausted")}
 
+    # Live stems across every plan on disk, so a queue file from another plan is still treated
+    # as real waiting work while its piece is live (the brief's other option, no age cutoff).
+    other_plans = []
+    plans_dir = Path(queue).resolve().parent / "orchestrator" / "plans"
+    try:
+        plan_paths = sorted(plans_dir.glob("*.json")) if plans_dir.is_dir() else []
+    except OSError:
+        plan_paths = []
+    own_id = plan.get("work_id")
+    for pf in plan_paths:
+        pl = read_json(pf, None)
+        if isinstance(pl, dict):
+            if own_id and pl.get("work_id") == own_id:
+                other_plans.append(pl)  # this plan is on disk: a second plan exists for liveness mode
+                continue  # but this plan's own live stems come from the in-memory briefs + passed
+            other_plans.append(pl)
+            for b in pl.get("briefs") or []:
+                if not isinstance(b, dict):
+                    continue
+                for h in (b.get("retry_history") or []):
+                    if isinstance(h, dict) and h.get("from"):
+                        retired.add(h.get("from"))
+                if b.get("relaunch_of"):
+                    retired.add(b.get("relaunch_of"))
+                if b.get("stem") and b.get("relaunch_exhausted"):
+                    exhausted.add(b["stem"])
+    plan_files_found = bool(other_plans)
+
     def _live(stem):
         return bool(stem) and not passed.get(stem) and stem not in retired and stem not in exhausted
 
-    in_flight_stems = {b["stem"] for b in briefs if b.get("queued") and _live(b["stem"])}
-    counted_file_stems = set()  # queue files counted in in_flight (fresh, live, reserved a slot)
+    live_stems = {b["stem"] for b in briefs if _live(b["stem"])}
+    for pl in other_plans:
+        if (own_id and pl.get("work_id") == own_id) or str(pl.get("state", "")).lower() == "done":
+            continue
+        for b in pl.get("briefs") or []:
+            stem = b.get("stem") if isinstance(b, dict) else None
+            if stem and stem not in retired and stem not in exhausted:
+                live_stems.add(stem)
+
+    counted_file_stems = set()  # queue files counted in in_flight (live, reserved a slot)
     try:
         for f in Path(queue).glob("*.md"):
-            if not _live(f.stem):
+            if f.stem in live_stems:
+                counted_file_stems.add(f.stem)
                 continue
+            if plan_files_found:
+                continue  # no live brief holds this stem: stale orphan, never holds a slot
+            # Dead stems known from this plan (passed, retired, exhausted) never count, even fresh.
+            known_dead = passed.get(f.stem) or f.stem in retired or f.stem in exhausted
+            if known_dead or f.stem in {b.get("stem") for b in briefs}:
+                continue
+            # No plan files readable (standalone caller): fall back to the dispatcher settle window.
             try:
-                age = now - f.stat().st_mtime
+                if now - f.stat().st_mtime <= QUEUE_SETTLE_S:
+                    counted_file_stems.add(f.stem)
             except OSError:
                 continue
-            if age > QUEUE_SETTLE_S:
-                # Queue file older than the dispatcher settle window: intake has already passed it
-                # over (stale or orphaned file), so it is not queued work and never holds a slot.
-                continue
-            in_flight_stems.add(f.stem)
-            counted_file_stems.add(f.stem)
     except OSError:
         pass
-    in_flight = len(in_flight_stems)
+    dispatcher_queued = health.get("queued") if isinstance(health, dict) else 0
+    if not isinstance(dispatcher_queued, int) or isinstance(dispatcher_queued, bool) or dispatcher_queued < 0:
+        dispatcher_queued = 0
+    reserved_stems = set(counted_file_stems)
+    if free_slot_based:
+        in_flight = len(reserved_stems) + dispatcher_queued
+    else:
+        # Explicit slots= budget or the one-slot-per-worker default: running jobs are not part of
+        # room_limit here, so queued live plan briefs (launched or waiting) still reserve.
+        reserved_stems |= {b["stem"] for b in briefs if b.get("queued") and _live(b["stem"])}
+        in_flight = len(reserved_stems)
     room = [max(0, room_limit - in_flight)]
     if room[0] <= 0:
         return []
@@ -253,11 +310,11 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
 
     def _start(host, b):
         target = Path(queue) / (b["stem"] + ".md")
-        if target.exists() and b["stem"] in counted_file_stems:
+        if target.exists():
+            # Live file already waiting: its slot is already reserved, never count it twice and
+            # never rewrite it (a rewrite resets its age and delays the dispatcher intake).
             b["queued"] = True
-            return  # fresh file counted in in_flight: its slot was already reserved, never count it twice
-        # Missing file, or a stale/uncounted leftover that held no slot: write (overwrite) it and
-        # take a slot so the piece is actually queued and its room is decremented.
+            return
         write_brief(b, target)
         if log:
             log(f"QUEUED {b['stem']} (room {room[0]}/{room_limit})")
