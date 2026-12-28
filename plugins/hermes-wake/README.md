@@ -122,7 +122,20 @@ finished reports and due items. Tests: 42 cases in `tests/test_wake_signals.py`.
 
 ## Wake progress reporting to Boss without being asked
 
-Every fired wake must tell Boss something, even when he did not ask:
+The wake is event-driven: it tells Boss one short plain line only when the state changed since
+the last wake (a new problem, a fix started, something fixed, or an open PR reviewed, merged or
+blocked). When nothing changed the timer path is suppressed as `no_change` and nothing is sent.
+Why the old wake never reached the chat: its prompt told the turn to reply `[SILENT]` when it
+felt nothing was worth telling, and the gateway drops machinery turns that end with that silence
+token. The fix in code forbids the silence token, embeds the exact required plain line in the
+prompt and meta (`boss_line`), and returns `suppressed: repeat_state` when the persisted
+`last_report_marker` matches the last delivered state, so a repeated state stays silent across
+restarts. Event lines come from a fixed phrase table (`boss_event_line`), never raw report text,
+so ids, paths, costs and token counts cannot leak. Tests: `tests/test_wake_event_report.py`
+(changed state emits the plain line, unchanged state emits nothing, marker persistence, no
+leaks) and `tests/test_wake_progress.py`.
+
+Every fired wake still must tell Boss something, even when he did not ask:
 - the wake prompt names the progress point and requires the reply to open with ONE short plain
   line about what changed or what the wake did (a merge, a verdict, a block, queue movement),
   with no ids, paths, costs or lists. It also forbids `[SILENT]` on that turn, so the hidden

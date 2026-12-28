@@ -1,0 +1,145 @@
+"""Event-driven wake reporting tests.
+
+The wake must tell Boss one short plain line only when the state changed since the last
+wake (a new problem, a fix started, something fixed, or an open PR reviewed, merged or
+blocked). When nothing changed the wake must stay silent. The old failure was that the
+wake prompt allowed the turn to end with the silence token, which the gateway drops.
+These tests simulate the wake turn from the real prompt and meta, check the plain line,
+and check that the persisted last-state marker suppresses repeats.
+"""
+from __future__ import annotations
+
+import json
+import re
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import wake_engine as E  # noqa: E402
+import test_wake_engine as B  # noqa: E402
+
+FORBIDDEN = re.compile(r"[$]|\bW-\d|\bPR\s*#|\b\d{2,}\b|token\s*\d|cost|C:/", re.I)
+
+
+def simulated_event_turn(prompt, meta):
+    """Model one hidden wake turn: read the required plain line and never use SILENT."""
+    required = re.search(r"Required plain line[^:]*: ([^\n]+)", prompt)
+    line = required.group(1).strip() if required else str(meta.get("boss_line") or "")
+    if not line or line.strip().upper() in ("[SILENT]", "SILENT", "NO_REPLY"):
+        return ""
+    return line
+
+
+class EventReportTest(B.EngineBase):
+    def engine_for(self, sink, now, state_path=None):
+        return E.WakeEngine(sink, cfg=self.cfg, clock=lambda: now[0], note_module=B.WN,
+                            snapshot_provider=lambda c: dict(self.snap),
+                            state_path=str(state_path or (self.dir / "event-state.json")))
+
+    def test_1_changed_state_emits_right_plain_line(self):
+        emitted = []
+        orig = self.sink
+
+        def wake_sink(prompt, meta):
+            orig(prompt, meta)
+            reply = simulated_event_turn(prompt, meta)
+            if reply:
+                emitted.append(reply)
+            return True
+
+        now = [B.pt_ts(20, 0)]
+        self.snap["prs"] = {"items": [{"number": 58, "state": "open"}]}
+        e = self.engine_for(wake_sink, now)
+        e.poll()
+        self.snap["prs"] = {"items": [{"number": 58, "state": "merged"}]}
+        now[0] += 300
+        out = e.poll()
+        self.assertTrue(out["fired"])
+        self.assertEqual(out["boss_line"], "a pull request went through")
+        prompt = self.sink.calls[0][0]
+        self.assertIn("Required plain line", prompt)
+        self.assertIn("Never reply [SILENT]", prompt)
+        self.assertEqual(emitted, ["a pull request went through"])
+        self.assertIsNone(FORBIDDEN.search(emitted[0]))
+
+    def test_2_unchanged_state_emits_nothing(self):
+        emitted = []
+        orig = self.sink
+
+        def wake_sink(prompt, meta):
+            orig(prompt, meta)
+            reply = simulated_event_turn(prompt, meta)
+            if reply:
+                emitted.append(reply)
+            return True
+
+        now = [B.pt_ts(20, 0)]
+        e = self.engine_for(wake_sink, now)
+        e.poll()
+        for _ in range(3):
+            now[0] += 300
+            out = e.poll()
+            self.assertFalse(out["fired"])
+            self.assertEqual(out["suppressed"], "no_change")
+        self.assertEqual(emitted, [])
+        self.assertEqual(len(self.sink.calls), 0)
+
+    def test_3_event_phrases_cover_problem_fix_and_pr_moves(self):
+        cases = [
+            ("quiet_exemption:broken", "something went wrong, I am fixing it"),
+            ("jobs.state: working -> problem", "something went wrong, I am fixing it"),
+            ("jobs.state: open -> fix started", "I am fixing it"),
+            ("jobs.state: open -> fixing", "I am fixing it"),
+            ("jobs.state: fixing -> fixed", "it is fixed"),
+            ("prs.state: open -> reviewed", "a pull request was reviewed"),
+            ("prs.state: open -> merged", "a pull request went through"),
+            ("prs.state: open -> blocked", "a pull request is blocked"),
+            ("prs.state: open -> merge conflict", "a pull request is blocked"),
+            ("prs.state: open -> merge failed", "something went wrong, I am fixing it"),
+            ("prs.state: open -> not fixed", "something changed"),
+        ]
+        for raw, want in cases:
+            self.assertEqual(E.boss_event_line([raw]), want, raw)
+        self.assertEqual(E.boss_event_line([]), "")
+
+    def test_4_line_never_leaks_cost_tokens_ids_or_raw_report(self):
+        noisy = [
+            "cost:$50 used by W-123 token 9500",
+            "result:W-20261227 raw report text says 12 passed, cost $3",
+            "C:/secret/path.log 12345",
+        ]
+        for raw in noisy:
+            line = E.boss_event_line([raw])
+            self.assertTrue(line)
+            self.assertIsNone(FORBIDDEN.search(line), line)
+
+    def test_5_persisted_marker_suppresses_repeat_after_reload(self):
+        now = [B.pt_ts(20, 0)]
+        state_path = self.dir / "marker-state.json"
+        self.snap["prs"] = {"items": [{"number": 58, "state": "open"}]}
+        e = self.engine_for(self.sink, now, state_path)
+        e.poll()
+        self.snap["prs"] = {"items": [{"number": 58, "state": "merged"}]}
+        now[0] += 300
+        first = e.poll()
+        self.assertTrue(first["fired"])
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertTrue(saved.get("last_report_marker"))
+
+        sink2 = B.Sink()
+        e2 = E.WakeEngine(sink2, cfg=self.cfg, clock=lambda: now[0], note_module=B.WN,
+                          snapshot_provider=lambda c: dict(self.snap), state_path=str(state_path))
+        now[0] += 300
+        repeat = e2._fire("timer", now[0], True, snapshot=dict(self.snap),
+                          changes=list(first["changes"]))
+        self.assertFalse(repeat["fired"])
+        self.assertEqual(repeat["suppressed"], "repeat_state")
+        self.assertEqual(len(sink2.calls), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
