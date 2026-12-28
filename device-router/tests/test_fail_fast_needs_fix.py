@@ -252,6 +252,33 @@ class TestFailFast(unittest.TestCase):
         d.collect(make_cfg())
         self.assertEqual([x["id"] for x in d.jobs.values() if x["state"] == "queued"], [])
 
+    def test_needs_fix_after_one_attempt_never_reaches_a_second_dispatch(self):
+        j = running_job("j-once")
+        env, d = self.make([j])
+        d.collect(make_cfg())
+        self.assertEqual(j["state"], "needs-fix")
+        self.assertEqual(j["attempt"], 1, "the dead attempt stays attempt 1")
+        self.assertEqual(j["counted_attempts"], 1, "a dead dispatch counts one attempt, not two")
+        self.assertEqual(len(j["attempts"]), 1)
+        self.assertEqual(j["retries"], 0)
+        launched = []
+
+        def boom(*a, **k):
+            launched.append(a)
+            raise AssertionError("a needs-fix job must never be dispatched again")
+
+        d.launch = boom
+        d.launch_batch = boom
+        cfg2 = make_cfg()
+        cfg2["batch_launch"] = True
+        self.assertEqual(d.dispatch_ready(cfg2), 0)
+        self.assertEqual(launched, [], "dispatch_ready() does not redispatch a needs-fix job")
+        self.assertEqual(j["state"], "needs-fix")
+        self.assertEqual(j["attempt"], 1)
+        self.assertEqual(j["counted_attempts"], 1)
+        self.assertEqual(len(j["attempts"]), 1)
+        self.assertEqual([h["event"] for h in j["history"]], ["needs-fix"])
+
     def test_exit2_no_output_still_requeues(self):
         j = running_job("j-other")
         env, d = self.make([j])
