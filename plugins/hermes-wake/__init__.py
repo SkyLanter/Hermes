@@ -57,18 +57,22 @@ DEFAULTS = dict(E.DEFAULTS, **{
 MSG_DEDUPE_SECONDS = 10.0
 
 
+_MSG_RECENT_EVENTS = {}
+
+
 def _msg_event_id(text, now=None, recent=None):
     """Event id for one Boss message.
 
     The gateway and LLM hooks fire for the same message seconds apart and must share an
     id (recent maps text hash -> (first_seen_ts, event_id) for MSG_DEDUPE_SECONDS). The
     same words sent again later get a fresh id, so a repeated "todo" or "subs" still
-    nudges instead of being dropped forever by a pure content hash.
+    nudges instead of being dropped forever by a pure content hash. When no recent map
+    is passed, a module-level map is used so one-argument callers still dedupe.
     """
     h = hashlib.sha256(str(text).encode("utf-8", "replace")).hexdigest()[:12]
     now = time.time() if now is None else float(now)
     if recent is None:
-        return "boss_message:%s:%d" % (h, int(now * 1000))
+        recent = _MSG_RECENT_EVENTS
     hit = recent.get(h)
     if hit and (now - hit[0]) < MSG_DEDUPE_SECONDS:
         return hit[1]

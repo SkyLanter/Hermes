@@ -956,9 +956,13 @@ def quiet_exemption_entries(note, snapshot, nudge_detail="", today=None):
                 entries.append(("quiet_exemption:finished_report",
                                 "bg:%s:%s" % (getattr(b, "id", ""), _sha(text, 12))))
         for sn in getattr(note, "session_notes", []) or []:
-            text = " ".join(str(x) for x in getattr(sn, "body", []))
-            if "finished report" in text.lower():
-                entries.append(("quiet_exemption:finished_report", "session:" + _sha(text, 16)))
+            # Key each matching line, not the whole note body: an unrelated append (for
+            # example the engine's own "(wake)" note) must not change the key and re-wake.
+            for line in getattr(sn, "body", []) or []:
+                line_text = str(line)
+                if "finished report" in line_text.lower():
+                    entries.append(("quiet_exemption:finished_report",
+                                    "session:" + _sha(line_text.strip(), 16)))
         for todo in getattr(note, "todos", []) or []:
             due = str(getattr(todo, "due", "none"))
             status = str(getattr(todo, "status", "open"))
@@ -1020,7 +1024,7 @@ class WakeEngine:
         self.delivery_failures = 0
         self._deferred_logged = set()
         self.hyper_state = {}
-        self.quiet_exempt_seen = set()
+        self.quiet_exempt_seen = {}
         self._load_state()
 
     def set_turn_active(self, active, now=None):
@@ -1061,7 +1065,8 @@ class WakeEngine:
             self.hyper_state = st["hyper_active"]
         qes = st.get("quiet_exempt_seen")
         if isinstance(qes, list):
-            self.quiet_exempt_seen = set(str(x) for x in qes[-512:])
+            # Insertion order is kept (dict keys), so the 512-entry trim drops oldest first.
+            self.quiet_exempt_seen = {str(x): True for x in qes[-512:]}
 
     def _save_state(self):
         if not self.state_path:
@@ -1086,7 +1091,7 @@ class WakeEngine:
                 "sink_calls": self.sink_calls,
                 "restart_pending": self.restart_pending,
                 "hyper_active": self.hyper_state,
-                "quiet_exempt_seen": sorted(self.quiet_exempt_seen)[-512:],
+                "quiet_exempt_seen": list(self.quiet_exempt_seen)[-512:],
             }
             self.state_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
         except OSError:
@@ -1207,7 +1212,12 @@ class WakeEngine:
                 why = "empty_event" if not eid else "duplicate_event"
                 blocked = {"fired": False, "reason": f"nudge:{eid}", "suppressed": why, "changes": [],
                            "at": fmt_pt(now), "injected": False, "hidden": True, "sink_calls": self.sink_calls}
-                self.history.append(dict(blocked))
+                # Log a duplicate once per (event, reason) so a re-emitted duplicate
+                # (gateway hook plus LLM hook) does not flood history on every poll.
+                dkey = (eid, why)
+                if dkey not in self._deferred_logged:
+                    self._deferred_logged.add(dkey)
+                    self.history.append(dict(blocked))
                 continue
             busy = self._turn_busy(now)
             cooling = bool(cd and self.guard.last_wake_at and now - self.guard.last_wake_at < cd)
@@ -1268,6 +1278,14 @@ class WakeEngine:
         scan_summary = str((dec or {}).get("summary") or "")
         hres = self._hyper_tick(snap, note, now)  # 2-minute hyper wake: act first, then report
         hyper_line = str((hres or {}).get("report") or "")
+        # A snapshot exemption flag that is off again must forget its key, so the flag
+        # firing a second time later (true -> false -> true) wakes again.
+        exempt_now = snap.get("quiet_exempt") or snap.get("exemptions") or {}
+        if isinstance(exempt_now, dict):
+            if not exempt_now.get("finished_report"):
+                self.quiet_exempt_seen.pop("flag:finished_report", None)
+            if not exempt_now.get("due_item"):
+                self.quiet_exempt_seen.pop("flag:due_item", None)
 
         # quiet hours: timer suppressed unless exempt (finished report / due item / broken)
         if in_quiet_hours(now, self.cfg["quiet_start_hour"], self.cfg["quiet_end_hour"]):
@@ -1298,12 +1316,17 @@ class WakeEngine:
                 tags.append("quiet_exemption:hyper_action")
             if not tags:
                 return self._suppressed("quiet_hours", now, snap, note_status, note)
-            self.quiet_exempt_seen.update(new_keys)
             changes = other + ([scan_summary] if scan_wake and scan_summary else []) + ([hyper_line] if hyper_line else []) + tags
             if note_changed:
                 changes.append("wake_note")
-            return self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
-                              note=note, note_status=note_status, nudge_detail=",".join(tags))
+            res = self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
+                             note=note, note_status=note_status, nudge_detail=",".join(tags))
+            if res and res.get("fired"):
+                # Record the exemption keys only after a successful delivery, so a refused
+                # wake is retried instead of being silently marked as already reported.
+                self._remember_exempt(new_keys)
+                self._save_state()
+            return res
 
         changed, changes, _h = self.filter.diff(snap)
         if dec is not None:
@@ -1324,6 +1347,14 @@ class WakeEngine:
 
         return self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
                           note=note, note_status=note_status)
+
+    def _remember_exempt(self, keys):
+        """Remember quiet-exemption keys in insertion order, newest kept on trim."""
+        for k in keys or ():
+            self.quiet_exempt_seen.pop(k, None)
+            self.quiet_exempt_seen[k] = True
+        while len(self.quiet_exempt_seen) > 512:
+            self.quiet_exempt_seen.pop(next(iter(self.quiet_exempt_seen)))
 
     def _suppressed(self, why, now, snap, note_status, note=None):
         self.filter.commit(snap)

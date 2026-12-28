@@ -63,22 +63,33 @@ no vault note was created, no cron was touched. Staged on NUC3.
 
 ## Event reporting and quiet-hours fixes
 
-1. Nudge events blocked by `nudge_cooldown`, or by an active turn for non-direct kinds
-   (handoff, jobdir, result), are no longer marked seen and dropped: the event stays in
-   `pending` and fires on the first poll after the block clears. Direct/boss_message/timer
-   nudges during an active turn are still consumed, since the turn already handles them.
-2. A burst of events in one poll (for example two handoffs written before one poll) keeps the
-   rest of the burst in `pending`; every event is delivered instead of only the first.
-3. Quiet-hour exemptions fire once per source. The engine stores the exemption keys (todo id
-   + due date, background item id + text hash, snapshot flag) in `quiet_exempt_seen` in the
-   state file and persists them across restart, so an old overdue todo or a stale "finished
-   report" note line no longer wakes every timer tick all night. A new due item, a changed
-   finished-report item, or a scan/nudge exemption still wakes once.
-4. Boss message event ids use a 10 s dedupe window per text hash plus a timestamp nonce, so
-   the gateway and LLM hooks for one message still share an id, while the same word sent
-   again later ("todo", "subs") is a new event instead of a permanent duplicate.
-5. Regression tests: `tests/test_wake_event_reporting.py` (9 cases); each defect failed before
-   the fix and the full wake suite passes after it.
+What is new and what is a guard on existing behavior:
+
+1. Nudge deferral for blocked events already worked on main: an event blocked by
+   `nudge_cooldown`, or by an active turn for non-direct kinds (handoff, jobdir, result),
+   stayed in `pending` and fired on a later poll. This PR keeps that path and adds
+   regression tests (deferred handoff after an active turn, cooldown retry). Direct,
+   boss_message and timer nudges during an active turn are still consumed (main rule),
+   now covered by a test. A re-emitted duplicate event is logged in `history` once per
+   (event, reason) instead of on every poll.
+2. Burst handling also already worked on main (the rest of a burst stayed in `pending`);
+   kept as is and covered by a regression test.
+3. New fix: quiet-hour exemptions fire once per source. The engine stores the exemption
+   keys (todo id + due date, background item id + text hash, per matching session-note
+   line, snapshot flag) in `quiet_exempt_seen` in the state file in insertion order
+   (trim keeps the newest 512) and persists them across restart, so an old overdue todo
+   or a stale "finished report" note line no longer wakes every timer tick all night.
+   Keys are recorded only after a successful delivery, so a refused wake is retried. A
+   snapshot flag key is cleared when the flag turns off, so true -> false -> true wakes
+   again. A new due item, a changed finished-report item, or a new flag still wakes once.
+4. New fix: Boss message event ids use a 10 s dedupe window per text hash plus a timestamp
+   nonce, so the gateway and LLM hooks for one message still share an id, while the same
+   word sent again later ("todo", "subs") is a new event instead of a permanent duplicate
+   (main's pure content hash dropped repeats forever). One-argument calls use a
+   module-level cache, which prunes to the 64 newest entries.
+5. Regression tests: `tests/test_wake_event_reporting.py` (19 cases). On main before the
+   fix, the 4 quiet-hours repeat tests and the 2 boss-message tests fail; the deferred and
+   burst tests pass on main too and guard that behavior from regressing.
 
 ## Main chat turn path speed (PR speed/wake-turn-path, staged only)
 
