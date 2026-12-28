@@ -44,6 +44,31 @@ class VerdictConsistency(unittest.TestCase):
         self.assertEqual(w.verdict_at_head(s, SHA), "FAIL")
         self.assertFalse(w.review_passed(s, SHA))
 
+    def test_empty_sha_is_never_reviewed(self):
+        s = sig("PASS")
+        self.assertIsNone(w.verdict_at_head(s, ""))
+        self.assertFalse(w.review_passed(s, ""))
+        self.assertIsNone(w.verdict_at_head(None, SHA))
+        self.assertFalse(w.review_passed(None, SHA))
+
+    def test_incomplete_signature_is_never_passed(self):
+        full = sig("PASS")
+        for missing in ("reviewer", "model", "date", "signed_off", "commit"):
+            s = dict(full)
+            s.pop(missing)
+            self.assertIsNone(w.verdict_at_head(s, SHA), missing)
+            self.assertFalse(w.review_passed(s, SHA), missing)
+        for key, bad in (("reviewer", "TBD"), ("model", "<model>"), ("date", "n/a"),
+                         ("signed_off", "TODO"), ("commit", "abc")):
+            s = dict(full, **{key: bad})
+            self.assertIsNone(w.verdict_at_head(s, SHA), key)
+            self.assertFalse(w.review_passed(s, SHA), key)
+
+    def test_other_commit_is_not_reviewed(self):
+        s = sig("PASS", sha="b" * 40)
+        self.assertIsNone(w.verdict_at_head(s, SHA))
+        self.assertFalse(w.review_passed(s, SHA))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

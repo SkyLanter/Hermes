@@ -157,6 +157,10 @@ def review_passed(sig, sha):
     Uses the same verdict tag rule as verdict_at_head and the GitHub gate: detail after PASS
     ("PASS: reason", "PASS - note") still counts, the "PASS or FAIL" placeholder never does.
     """
+    if not isinstance(sig, dict) or not sha:
+        return False
+    if not all(_ok(sig.get(k)) for k, _ in FIELDS):
+        return False
     return verdict_at_head(sig, sha) == "PASS"
 
 
