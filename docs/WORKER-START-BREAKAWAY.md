@@ -29,6 +29,10 @@ the same spawn without the flag succeeds.
 - `device-router/worker_launch.py`: `spawn_worker_child()` tries the breakaway spawn first
   and, on WinError 5 only, retries once without `CREATE_BREAKAWAY_FROM_JOB` so the job
   still starts inside the parent job. Other spawn errors are not retried.
+  **Scope note: this helper is not wired into `worker.py` yet.** `worker.py` is not in this
+  branch (PR #67 owns it), so nothing calls `spawn_worker_child()` in the real worker path
+  and the in-job retry fallback is inactive until PR #67 wires it. This PR does not fix the
+  in-job spawn path on its own; the active fix here is the non-elevated Startup launcher.
 - `scripts/admin/startup-vbs/AI-device-router-worker.vbs`: launches the worker with
   `ShellExecute` and the default `open` verb from the Startup folder, so the worker runs
   non-elevated (medium integrity) in the normal interactive desktop session, with no Task
@@ -37,9 +41,19 @@ the same spawn without the flag succeeds.
   launcher into the user's Startup folder and removes the `HermesWorkerLimited` and
   `HermesWorkerDesk` scheduled tasks. It does not stop or start a running worker.
 
-After PR #67 (`device-router/worker.py`) merges, its two raw `subprocess.Popen` calls that
-pass `CREATE_BREAKAWAY_FROM_JOB` should call `worker_launch.spawn_worker_child()` so a
-worker that still lands in a restricted job starts jobs in-job instead of failing.
+## Not wired into worker.py yet
+
+`spawn_worker_child()` is unit tested and ready, but the real worker path does not call it
+yet: `device-router/worker.py` is not part of this PR (it is being added in PR #67), and
+this branch has no other place that spawns worker job children with
+`CREATE_BREAKAWAY_FROM_JOB`. Until PR #67 (or a follow-up) imports `worker_launch` in
+`worker.py` and routes its two raw `subprocess.Popen` calls through
+`worker_launch.spawn_worker_child()`, the in-job retry fallback is not active. Treat this PR
+as the non-elevated Startup launcher fix plus a tested helper, not as an in-job spawn fix.
+
+The test `ClaimAccuracy.test_worker_py_wires_spawn_worker_child_when_present` enforces this:
+if `device-router/worker.py` is present on the branch it must call `spawn_worker_child()`;
+while it is absent, this doc must keep stating that the helper is not wired yet.
 
 ## Verification
 

@@ -149,6 +149,28 @@ class SpawnFlagLogic(unittest.TestCase):
         self.assertNotIn("creationflags", calls[0])
 
 
+class ClaimAccuracy(unittest.TestCase):
+    """Reviewer note 4: the PR must not claim spawn_worker_child() is active in worker.py."""
+
+    def test_doc_states_spawn_helper_not_wired_into_worker(self):
+        doc = (REPO / "docs" / "WORKER-START-BREAKAWAY.md").read_text(encoding="utf-8")
+        self.assertIn("not wired into `worker.py` yet", doc)
+        self.assertIn("in-job retry fallback is inactive", doc)
+        self.assertIn("does not fix the", doc)
+
+    def test_worker_py_wires_spawn_worker_child_when_present(self):
+        worker = REPO / "device-router" / "worker.py"
+        doc = (REPO / "docs" / "WORKER-START-BREAKAWAY.md").read_text(encoding="utf-8")
+        if worker.exists():
+            text = worker.read_text(encoding="utf-8")
+            self.assertIn("spawn_worker_child", text,
+                          "worker.py exists on this branch but does not call spawn_worker_child()")
+            self.assertIn("worker_launch", text)
+        else:
+            self.assertIn("not wired into `worker.py` yet", doc,
+                          "worker.py is absent, so the doc must say the helper is not wired yet")
+
+
 class StartPathFiles(unittest.TestCase):
     def test_startup_vbs_is_non_elevated_interactive_launch(self):
         text = (REPO / "scripts" / "admin" / "startup-vbs" / "AI-device-router-worker.vbs").read_text(encoding="utf-8")
