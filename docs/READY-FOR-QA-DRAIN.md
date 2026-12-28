@@ -63,7 +63,9 @@ in `orchestrator/ready_for_qa_drain_cli.py`.
 
 The engine selects open, non-draft PRs that carry the `ready-for-qa` label, or
 whose dispatcher job state is `ready-for-qa` (`C:\AI\shared\jobs\<job>\status.json`,
-with the PR URL in `result.md`), via the CLI's live adapters. PRs claimed by
+with the PR URL in `result.md`), via the CLI's live adapters. Only PR URLs
+whose repo matches the configured `--repo` (owner/name, case-insensitive) count;
+a same-numbered PR in another repo is ignored. PRs claimed by
 another running job (`claimed_prs`, or the adapter's `claimed(number)`) are
 skipped. `--prs 12,13` overrides selection for a specific list.
 
@@ -91,7 +93,7 @@ Reviewer settings come from `orchestrator/reviewer.json` when present
 
 ## Tests
 
-`python -m unittest tests.test_ready_for_qa_drain -v` (31 tests, stubbed
+`python -m unittest tests.test_ready_for_qa_drain -v` (37 tests, stubbed
 reviewers and fixer, real signature parser and gate): pass path, DeepSeek FAIL
 loop, Sonnet FAIL loop, conflict before and at merge, conflict cap, stale SHA
 verdict, head moved after DeepSeek pass forces DeepSeek on the new SHA,

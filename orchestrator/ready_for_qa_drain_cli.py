@@ -46,7 +46,7 @@ PROMPT_HEAD = (
 )
 DIFF_CAP = 180_000
 BODY_CAP = 4_000
-PR_URL_RE = re.compile(r"https?://github\.com/[\w.-]+/[\w.-]+/pull/(\d+)", re.IGNORECASE)
+PR_URL_RE = re.compile(r"https?://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)", re.IGNORECASE)
 SIG_FIELD_RE = re.compile(
     r"(?i)^\s*(?:\*\*)?(reviewer|model|date(?:\s*/\s*time)?\s*\(pt\)|verdict|"
     r"signed[- ]off(?:[- ]by)?|commit reviewed|review nonce)\s*(?:\*\*)?\s*:")
@@ -208,11 +208,22 @@ def verify_review_output(reviewer, sha, text, nonce, expected_model=None):
     return {"verdict": "FAIL", "sha": sha, "signature": "", "why": ""}
 
 
-def ready_prs_from_jobs(jobs_dir):
-    """PR numbers of jobs whose dispatcher state is ready-for-qa (from status.json + result.md)."""
+def _repo_key(owner, name):
+    """Normalize an owner/name repo pair for case-insensitive comparison."""
+    return f"{str(owner or '').strip().rstrip('/')}/{str(name or '').strip().rstrip('/')}".lower()
+
+
+def ready_prs_from_jobs(jobs_dir, repo=None):
+    """PR numbers of jobs whose dispatcher state is ready-for-qa (from status.json + result.md).
+
+    Only PR URLs whose repo matches `repo` (owner/name, case-insensitive) are accepted, so a
+    same-numbered PR in another GitHub repo can never mark a Hermes PR ready. Fail closed
+    when no repo is given.
+    """
     found = set()
     base = Path(jobs_dir) if jobs_dir else None
-    if not base or not base.is_dir():
+    want = _repo_key(*repo.split("/", 1)) if repo and "/" in str(repo) else ""
+    if not base or not base.is_dir() or not want:
         return found
     for status_file in base.glob("*/status.json"):
         try:
@@ -227,7 +238,8 @@ def ready_prs_from_jobs(jobs_dir):
         except OSError:
             continue
         for m in PR_URL_RE.finditer(text):
-            found.add(int(m.group(1)))
+            if _repo_key(m.group(1), m.group(2)) == want:
+                found.add(int(m.group(3)))
     return found
 
 
@@ -322,7 +334,7 @@ class LiveAdapters:
         jobs_dir = self.cfg.get("jobs_dir")
         if jobs_dir is None:
             jobs_dir = r"C:\AI\shared\jobs"
-        job_prs = ready_prs_from_jobs(jobs_dir)
+        job_prs = ready_prs_from_jobs(jobs_dir, self.repo)
         out = _gh(["pr", "list", "--repo", self.repo, "--state", "open", "--limit", "100",
                    "--json", "number,title,state,isDraft,headRefOid,baseRefName,mergeable,labels"], timeout=120)
         rows = json.loads(out)

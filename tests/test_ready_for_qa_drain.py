@@ -534,7 +534,7 @@ class ReadyForQaCli(DrainTestBase):
         (jobs / "job-done" / "status.json").write_text(json.dumps({"state": "failed"}), encoding="utf-8")
         (jobs / "job-done" / "result.md").write_text(
             "PR opened: https://github.com/SkyLanter/Hermes/pull/78 - other\n", encoding="utf-8")
-        self.assertEqual(cli.ready_prs_from_jobs(str(jobs)), {77})
+        self.assertEqual(cli.ready_prs_from_jobs(str(jobs), "SkyLanter/Hermes"), {77})
         # CLI status on a fresh state prints ok JSON and exits 0.
         proc = subprocess.run([sys.executable, str(ORCH / "ready_for_qa_drain_cli.py"), "status",
                                "--state", str(self.state_path)], capture_output=True, text=True, timeout=60)
@@ -545,6 +545,29 @@ class ReadyForQaCli(DrainTestBase):
 
 
 class ReadyForQaSelectionDetails(DrainTestBase):
+    def test_37_job_selection_ignores_foreign_repo_pr_with_same_number(self):
+        import ready_for_qa_drain_cli as cli
+        jobs = Path(self.tmp.name) / "jobs"
+        (jobs / "job-foreign").mkdir(parents=True)
+        (jobs / "job-foreign" / "status.json").write_text(
+            json.dumps({"state": "ready-for-qa"}), encoding="utf-8")
+        (jobs / "job-foreign" / "result.md").write_text(
+            "PR opened: https://github.com/someone/other-repo/pull/77 - fix: thing: details\n"
+            "See also https://github.com/SkyLanter/Hermes-fork/pull/77 and "
+            "https://github.com/SkyLanter/Hermes2/pull/77\n", encoding="utf-8")
+        # Same number 77 but from another repo: must NOT mark Hermes PR 77 ready.
+        self.assertEqual(cli.ready_prs_from_jobs(str(jobs), "SkyLanter/Hermes"), set())
+        # Matching repo URL (case-insensitive owner/name) MUST mark it ready.
+        (jobs / "job-hermes").mkdir(parents=True)
+        (jobs / "job-hermes" / "status.json").write_text(
+            json.dumps({"state": "ready-for-qa"}), encoding="utf-8")
+        (jobs / "job-hermes" / "result.md").write_text(
+            "PR opened: https://github.com/skylanter/hermes/pull/78 - fix: thing: details\n",
+            encoding="utf-8")
+        self.assertEqual(cli.ready_prs_from_jobs(str(jobs), "SkyLanter/Hermes"), {78})
+        # Without a configured repo the selector fails closed (no PRs).
+        self.assertEqual(cli.ready_prs_from_jobs(str(jobs)), set())
+
     def test_19_explicit_prs_drives_unlabelled_pr_and_skips_claimed(self):
         gh = FakeGitHub([make_pr(301, SHA_A, labels=("bug",)),
                          make_pr(302, SHA_A, labels=("bug",))], claimed={302})
