@@ -1,0 +1,58 @@
+--- a/payload/hermes-agent/gateway/status.py
++++ b/payload/hermes-agent/gateway/status.py
+@@ -1181,6 +1181,17 @@
+     return _read_json_file(path or _get_runtime_status_path())
+ 
+ 
++def in_memory_runtime_status() -> Optional[dict[str, Any]]:
++    """This process's own last runtime snapshot, never re-read from disk.
++
++    The heartbeat writer keeps ``_runtime_status_state`` current; a missing or corrupt
++    ``gateway_state.json`` on disk does not erase it, so the control socket can self-heal the
++    file and still answer ``identify`` with the served profile set.
++    """
++    with _runtime_status_state_lock:
++        return copy.deepcopy(_runtime_status_state) if isinstance(_runtime_status_state, dict) else None
++
++
+ # Max age of a ``gateway_state.json`` snapshot before its liveness claim is suspect: an older record
+ # outlived an ungracefully-killed writer (taskkill /F, OOM, power loss) — or, with the PID alive, the
+ # housekeeping thread that re-stamps ``updated_at`` every tick has wedged (#113372). 2x the 60 s
+--- a/payload/hermes-agent/gateway/control_socket.py
++++ b/payload/hermes-agent/gateway/control_socket.py
+@@ -218,7 +218,14 @@
+     payload.update(identity_fields())  # ``sessions_only: true`` only on such a gateway
+     with contextlib.suppress(Exception):
+         # served_profiles (multiplex mode) is stamped into runtime status by the runner.
+-        served = (read_runtime_status() or {}).get("served_profiles")
++        # Self-heal a missing or corrupt gateway_state.json from this live process's in-memory
++        # snapshot before answering: without it an attaching client loses the served set, falls
++        # back to the held gateway.lock as "starting" and waits out its whole startup deadline.
++        from gateway.gateway_state_selfheal import served_profiles_for_identify
++        from gateway.status import _get_process_hermes_home, _live_pid_from_record, in_memory_runtime_status
++        served = served_profiles_for_identify(
++            _get_process_hermes_home(), snapshot=in_memory_runtime_status(),
++            live_pid_check=_live_pid_from_record)
+         if isinstance(served, list) and served:
+             payload["served_profiles"] = served
+     return payload
+--- a/payload/hermes-agent/gateway/run_startup.py
++++ b/payload/hermes-agent/gateway/run_startup.py
+@@ -969,6 +969,17 @@
+             if _profile and _profile != "default":
+                 logger.info("Active profile: %s", _profile)
+         try:
++            # Startup self-heal: a missing or corrupt gateway_state.json (deleted or truncated
++            # by an earlier crash) is rebuilt from this process's identity before the status
++            # writer queues its own record, so no reader starts from a broken state file.
++            from gateway.gateway_state_selfheal import ensure_startup_state
++            from gateway.status import _build_pid_record
++            _selfheal_identity = _build_pid_record()
++            ensure_startup_state(
++                _selfheal_identity["hermes_home"], pid=_selfheal_identity["pid"],
++                start_time=_selfheal_identity.get("start_time"),
++                hermes_home=_selfheal_identity["hermes_home"],
++                argv=_selfheal_identity.get("argv") or [])
+             from gateway.status import write_runtime_status
+             persisted = await asyncio.to_thread(
+                 write_runtime_status,
