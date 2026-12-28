@@ -62,7 +62,8 @@ def run_gate(payload):
 def pr_obj(sha=SHA_A, **extra):
     pr = {
         "number": 20, "state": "OPEN", "isDraft": False, "merged": False,
-        "headRefOid": sha, "boss_ok": True, "boss_ok_sha": sha,
+        "headRefOid": sha, "baseRefName": "main", "files": ["orchestrator/x.py"],
+        "boss_ok": True, "boss_ok_sha": sha,
         "mergeable": True, "mergeStateStatus": "CLEAN",
     }
     pr.update(extra)
