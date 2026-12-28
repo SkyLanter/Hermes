@@ -135,8 +135,8 @@ def model_fits(model, provider):
     if not isinstance(model, str) or not ID_RE.match(model):
         return False
     if provider == "claude-cli":
-        return bool(CLAUDE_RE.match(model))
-    if CLAUDE_RE.match(model):
+        return is_claude_model(model)
+    if is_claude_model(model):
         return False  # never route an Opus/Claude reviewer through OpenKodo or the refusal-router
     if provider == "codex-cli":
         return bool(CODEX_RE.match(model))
@@ -147,7 +147,7 @@ def claude_route_error(rv):
     """Why this reviewer may not run on its current route, or None.
     Opus/Claude models run only on the Claude Code CLI subscription (claude-cli)."""
     model, prov = rv.get("model"), rv.get("provider")
-    if CLAUDE_RE.match(str(model or "")) and prov != "claude-cli":
+    if is_claude_model(model) and prov != "claude-cli":
         return (f"Opus/Claude model {model!r} is set to provider {prov!r}; it only runs on the "
                 "Claude Code CLI subscription (claude-cli) and never on OpenKodo or the refusal-router")
     return None
