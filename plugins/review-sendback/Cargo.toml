@@ -1,0 +1,7 @@
+[package]
+name = "review-sendback"
+version = "0.1.0"
+edition = "2021"
+description = "Automatic send-back loop for failed or conflicting reviews in the review chain."
+
+[dependencies]
