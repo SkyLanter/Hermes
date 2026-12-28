@@ -207,7 +207,7 @@ class AutoReviewWorkflow:
         if not sig:
             return False
         parsed = workflow_auto.parse_signature(sig)
-        if not workflow_auto.review_passed(parsed, sha):
+        if not workflow_auto.single_review_passed(parsed, sha):
             return False
         return parsed.get("model") == REVIEWED_MODELS[reviewer]
 
@@ -361,11 +361,15 @@ class AutoReviewChainE2E(unittest.TestCase):
         self.assertEqual(fixer.calls, [])
         order = [e["event"] for e in wf.events if e["number"] == 101]
         self.assertEqual(order, ["ready_for_qa", "deepseek_pass", "sonnet_pass", "merged"])
-        # Both signatures parse in the real production parser and pass its gate.
+        # Both signatures parse in the real production parser and pass its gate together.
+        parsed_pair = []
         for reviewer in (DEEPSEEK, SONNET):
             parsed = workflow_auto.parse_signature(rec["sigs"][reviewer])
-            self.assertTrue(workflow_auto.review_passed(parsed, sha), reviewer)
+            self.assertTrue(workflow_auto.single_review_passed(parsed, sha), reviewer)
             self.assertEqual(parsed["model"], REVIEWED_MODELS[reviewer])
+            parsed_pair.append(parsed)
+        self.assertTrue(workflow_auto.review_passed(parsed_pair, sha))
+        self.assertFalse(workflow_auto.review_passed(parsed_pair[0], sha))  # one signature never merges
 
     def test_02_deepseek_fail_sends_back_to_fix_and_full_chain_reruns(self):
         sha_a = "a" * 40
@@ -465,8 +469,8 @@ class AutoReviewChainE2E(unittest.TestCase):
         self.assertEqual(gh.merge_calls, [(105, sha_a)])
         # A signature naming another sha cannot pass the real gate against head sha A.
         stale_sig = make_signature(SONNET, "PASS", wrong_sha)
-        self.assertFalse(workflow_auto.review_passed(workflow_auto.parse_signature(stale_sig), sha_a))
-        self.assertTrue(workflow_auto.review_passed(workflow_auto.parse_signature(stale_sig), wrong_sha))
+        self.assertFalse(workflow_auto.single_review_passed(workflow_auto.parse_signature(stale_sig), sha_a))
+        self.assertTrue(workflow_auto.single_review_passed(workflow_auto.parse_signature(stale_sig), wrong_sha))
 
     def test_06_retry_cap_blocks_honestly_never_merges(self):
         gh = SimGitHub([make_pr(106, "a" * 40)])
@@ -526,19 +530,25 @@ class AutoReviewChainE2E(unittest.TestCase):
 
     def test_08_real_gate_rejects_placeholder_or_wrong_model_signature(self):
         sha = "d" * 40
+        ds = workflow_auto.parse_signature(make_signature(DEEPSEEK, "PASS", sha))
+        sn = workflow_auto.parse_signature(make_signature(SONNET, "PASS", sha))
+        self.assertTrue(workflow_auto.single_review_passed(ds, sha))
+        self.assertFalse(workflow_auto.review_passed(ds, sha))  # one signature never merges
+        self.assertTrue(workflow_auto.review_passed([ds, sn], sha))  # both on same sha merge-ready
         good = make_signature(DEEPSEEK, "PASS", sha)
-        self.assertTrue(workflow_auto.review_passed(workflow_auto.parse_signature(good), sha))
         bad_date = good.replace("Date (PT): 2026-12-27 16:30 PT", "Date (PT): TBD")
         parsed = workflow_auto.parse_signature(bad_date)
         self.assertNotIn("date", parsed)
-        self.assertFalse(workflow_auto.review_passed(parsed, sha))
+        self.assertFalse(workflow_auto.single_review_passed(parsed, sha))
+        self.assertFalse(workflow_auto.review_passed([parsed, sn], sha))
         bad_verdict = make_signature(DEEPSEEK, "FAIL", sha)
-        self.assertFalse(workflow_auto.review_passed(workflow_auto.parse_signature(bad_verdict), sha))
+        self.assertFalse(workflow_auto.single_review_passed(workflow_auto.parse_signature(bad_verdict), sha))
         # Model version must be the one the chain requires.
         opus_model = make_signature(SONNET, "PASS", sha, model="claude-opus-5-6")
         parsed_opus = workflow_auto.parse_signature(opus_model)
-        self.assertTrue(workflow_auto.review_passed(parsed_opus, sha))  # parses as a signature
-        self.assertNotEqual(parsed_opus["model"], REVIEWED_MODELS[SONNET])  # but wrong reviewer
+        self.assertNotEqual(parsed_opus["model"], REVIEWED_MODELS[SONNET])  # wrong model
+        self.assertFalse(workflow_auto.single_review_passed(parsed_opus, sha))
+        self.assertFalse(workflow_auto.review_passed([ds, parsed_opus], sha))
 
 
 def main():

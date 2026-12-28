@@ -124,35 +124,147 @@ def parse_signature(text):
     return out
 
 
+# The two reviewers the merge gate requires, in chain order (DeepSeek 1214 then Sonnet 5.6).
+REQUIRED_REVIEWERS = ("deepseek-1214", "sonnet-5.6")
+
+
+def _norm_token(value):
+    return "".join(ch for ch in str(value or "").lower() if ch.isalnum())
+
+
+def _model_aliases(reviewer):
+    """Normalized exact model+version names accepted for this reviewer."""
+    aliases = {_norm_token(review_chain.REVIEWER_MODELS.get(reviewer, ""))}
+    for alias in review_chain.MODEL_ALIASES.get(reviewer, ()) or ():
+        aliases.add(_norm_token(alias))
+    return {a for a in aliases if a}
+
+
+def model_matches_reviewer(model, reviewer):
+    """Exact model+version check: the whole model name must be a known alias for the reviewer.
+
+    A model that merely contains a digit (for example "Opus 5.6" or "some-model-2") never matches.
+    """
+    token = _norm_token(model)
+    if not token or not any(ch.isdigit() for ch in token):
+        return False
+    return token in _model_aliases(reviewer)
+
+
+def reviewer_matches(reviewer_value, reviewer):
+    """True when the reviewer field names this required reviewer (its name or its model alias)."""
+    token = _norm_token(reviewer_value)
+    if not token:
+        return False
+    return token == _norm_token(reviewer) or token in _model_aliases(reviewer)
+
+
+def _sig_list(value):
+    """Normalize a PR's signature payload into a list of signature dicts.
+
+    Accepts one signature dict, a list of them, a reviewer-keyed map, a {"signatures": [...]}
+    wrapper, or raw signature text. Non-signature values are ignored.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        parsed = parse_signature(value)
+        return [parsed] if parsed else []
+    if isinstance(value, dict):
+        if any(k in value for k in ("reviewer", "model", "verdict", "commit", "date", "signed_off")):
+            return [value]
+        out = []
+        for item in value.values():
+            out.extend(_sig_list(item))
+        return out
+    if isinstance(value, (list, tuple)):
+        out = []
+        for item in value:
+            out.extend(_sig_list(item))
+        return out
+    return []
+
+
+def signature_problems_for(sig, sha, reviewer):
+    """Every reason one signature does not count for this required reviewer at this head sha."""
+    if not isinstance(sig, dict):
+        return ["no signature"]
+    problems = list(review_chain.signature_problems(sig, sha, reviewer, require_pass=True))
+    if not reviewer_matches(sig.get("reviewer"), reviewer):
+        msg = "reviewer is not " + reviewer
+        if msg not in problems:
+            problems.append(msg)
+    if not model_matches_reviewer(sig.get("model"), reviewer):
+        expected = review_chain.REVIEWER_MODELS.get(reviewer, reviewer)
+        msg = "model is not " + str(expected)
+        if msg not in problems:
+            problems.append(msg)
+    return problems
+
+
+def _reviewer_sigs(sig_list, sha, reviewer):
+    """Signatures from this reviewer that name this head sha, in list order (newest last)."""
+    head = str(sha or "").strip().lower()
+    out = []
+    for sig in sig_list:
+        if not isinstance(sig, dict) or not reviewer_matches(sig.get("reviewer"), reviewer):
+            continue
+        commit = str(sig.get("commit") or "").strip().lower()
+        if len(commit) >= 7 and head and (head.startswith(commit) or commit.startswith(head)):
+            out.append(sig)
+    return out
+
+
+def single_review_passed(sig, sha):
+    """True when one signature is a valid PASS for one of the two required reviewers at sha."""
+    if not isinstance(sig, dict) or not sha:
+        return False
+    return any(reviewer_matches(sig.get("reviewer"), reviewer)
+               and not signature_problems_for(sig, sha, reviewer)
+               for reviewer in REQUIRED_REVIEWERS)
+
+
 def verdict_at_head(sig, sha):
     """A completed verdict (PASS, FAIL or FIX) for this head sha, or None.
 
-    Accepts the full head sha or a 7+ char prefix, the same rule as review_passed, and a
-    verdict with detail after it ("FAIL: reason") as the plain verdict tag.
+    Accepts one signature dict or a list/map of them, the full head sha or a 7+ char prefix,
+    and a verdict with detail after it ("FAIL: reason") as the plain verdict tag.
     """
-    if not isinstance(sig, dict) or not sha or not all(_ok(sig.get(k)) for k, _ in FIELDS):
+    if not sha:
         return None
-    commit = str(sig.get("commit", "")).strip().lower()
     head = str(sha).strip().lower()
-    if len(commit) < 7 or not (head.startswith(commit) or commit.startswith(head)):
-        return None
-    v = str(sig.get("verdict", "")).strip().upper()
-    m = re.match(r"[A-Z]+", v)
-    tag = m.group(0) if m else ""
-    return tag if tag in ("PASS", "FAIL", "FIX") else None
+    for item in _sig_list(sig):
+        if not isinstance(item, dict) or not all(_ok(item.get(k)) for k, _ in FIELDS):
+            continue
+        commit = str(item.get("commit", "")).strip().lower()
+        if len(commit) < 7 or not (head.startswith(commit) or commit.startswith(head)):
+            continue
+        v = str(item.get("verdict", "")).strip().upper()
+        m = re.match(r"[A-Z]+", v)
+        tag = m.group(0) if m else ""
+        if tag in ("PASS", "FAIL", "FIX"):
+            return tag
+    return None
 
 
-def review_passed(sig, sha):
-    """True only when the full review signature gate holds at this head sha.
+def review_passed(sigs, sha):
+    """True only when BOTH DeepSeek 1214 and Sonnet 5.6 PASS signatures hold at this head sha.
 
-    Gate fields: reviewer, model+version (a version digit), time PT (YYYY-MM-DD HH:MM PT),
-    commit reviewed (7+ char sha prefix or full sha matching head), verdict PASS, signed-off.
+    One signature, a wrong reviewer, a wrong model, a placeholder field or a signature on a
+    different head sha never passes. `sigs` may be one signature dict, a list, or a map.
     """
-    if not isinstance(sig, dict) or not sha:
+    if not sha:
         return False
-    if not all(_ok(sig.get(k)) for k, _ in FIELDS):
+    sig_list = _sig_list(sigs)
+    if not sig_list:
         return False
-    return not review_chain.signature_problems(sig, sha, require_pass=True)
+    for reviewer in REQUIRED_REVIEWERS:
+        candidates = _reviewer_sigs(sig_list, sha, reviewer)
+        if not candidates:
+            return False
+        if signature_problems_for(candidates[-1], sha, reviewer):
+            return False
+    return True
 
 
 def auto_review(prs, st, go, now=None, done=None, active=None, sigs=None):
@@ -249,9 +361,14 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
             return "protected file"
     if rec.get("status") == "merged" and rec.get("sha") and rec.get("sha") == pr.get("headRefOid"):
         return "already merged"
-    if not review_passed(sig or {}, pr.get("headRefOid")):
+    if not review_passed(sig, pr.get("headRefOid")):
         return "no review"
-    # Automatic merge: the review signature is the approval, no human OK step.
+    # Boss's approval gate: merges to main need an explicit boss_ok that names this exact
+    # head sha. Two passing review signatures alone never authorize a merge to main.
+    if pr.get("boss_ok") is not True:
+        return "no boss_ok"
+    if str(pr.get("boss_ok_sha") or "").strip().lower() != str(pr.get("headRefOid") or "").strip().lower():
+        return "no boss_ok"
     # Never merge a conflicting PR; unknown mergeable state also blocks (fail closed).
     conflict = review_chain.conflict_reason(pr)
     if conflict:
@@ -291,6 +408,8 @@ def auto_merge(prs, sigs, st, gh, checks_for=None, now=None, mergeable_for=None)
         if not isinstance(rec, dict):
             rec = merges[str(number)] = {}
         sig = (sigs or {}).get(str(number))
+        if sig is None:
+            sig = (sigs or {}).get(number)  # callers key signatures by PR number or its string
         if _gate_reason(pr, rec, sig, now, skip_conflict=True):
             continue
         target = pr
@@ -387,10 +506,14 @@ def run_tick(prs, plans, sigs, st, ops, checks_for=None, now=None, report=None):
         done_cb = active_cb = None
 
     def _done(number, sha):
-        # A PASS signature for this head, a finished job, or a done record all count as reviewed.
+        # A valid PASS signature from either required reviewer for this head, a finished job,
+        # or a done record all count as reviewed (the merge gate still needs both reviewers).
         if done_cb and done_cb(number, sha):
             return True
-        return review_passed((sigs or {}).get(str(number)) or {}, sha)
+        payload = (sigs or {}).get(str(number))
+        if payload is None:
+            payload = (sigs or {}).get(number)
+        return any(single_review_passed(s, sha) for s in _sig_list(payload))
 
     def safe(fn, name):
         try:

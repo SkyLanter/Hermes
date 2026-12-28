@@ -222,22 +222,29 @@ class WorkflowAutoGateTests(unittest.TestCase):
     def test_signature_must_have_pt_time_and_model_version(self):
         good = rc.make_signature(DS, SHA, "PASS", now=0)
         sig = wa.parse_signature(good)
-        self.assertTrue(wa.review_passed(sig, SHA))
-        self.assertFalse(wa.review_passed(rc.parse_signature(good.replace(" PT", "")), SHA))
-        self.assertFalse(wa.review_passed(rc.parse_signature(good.replace(
-            "deepseek-v4.1-flash-1214", "deepseek")), SHA))
+        sn = wa.parse_signature(rc.make_signature(SN, SHA, "PASS", now=0))
+        # One signature never passes; the pair from both required reviewers does.
+        self.assertFalse(wa.review_passed(sig, SHA))
+        self.assertTrue(wa.review_passed([sig, sn], SHA))
+        self.assertFalse(wa.review_passed([rc.parse_signature(good.replace(" PT", "")), sn], SHA))
+        self.assertFalse(wa.review_passed([rc.parse_signature(good.replace(
+            "deepseek-v4.1-flash-1214", "deepseek")), sn], SHA))
 
-    def test_merge_gate_blocks_conflict_and_allows_no_human_ok(self):
-        pr = piece(number=12)
-        sig = wa.parse_signature(rc.make_signature(DS, SHA, "PASS", now=0))
+    def test_merge_gate_blocks_conflict_and_requires_boss_ok(self):
+        pr = dict(piece(number=12), boss_ok=True, boss_ok_sha=SHA)
+        pair = [wa.parse_signature(rc.make_signature(DS, SHA, "PASS", now=0)),
+                wa.parse_signature(rc.make_signature(SN, SHA, "PASS", now=0))]
         checks = [{"conclusion": "SUCCESS"}]
-        # No boss_ok field at all: the valid signature is the approval.
-        self.assertIsNone(wa.merge_block_reason(pr, {}, sig, checks, now=100))
-        self.assertEqual(wa.merge_block_reason(dict(pr, mergeable="CONFLICTING"), {}, sig, checks, now=100),
+        self.assertIsNone(wa.merge_block_reason(pr, {}, pair, checks, now=100))
+        # Two valid signatures alone never merge to main without boss_ok for this head sha.
+        self.assertEqual(wa.merge_block_reason(piece(number=12), {}, pair, checks, now=100), "no boss_ok")
+        self.assertEqual(wa.merge_block_reason(dict(pr, boss_ok_sha=OTHER), {}, pair, checks, now=100),
+                         "no boss_ok")
+        self.assertEqual(wa.merge_block_reason(dict(pr, mergeable="CONFLICTING"), {}, pair, checks, now=100),
                          "conflict")
-        self.assertEqual(wa.merge_block_reason(dict(pr, mergeStateStatus="DIRTY"), {}, sig, checks, now=100),
+        self.assertEqual(wa.merge_block_reason(dict(pr, mergeStateStatus="DIRTY"), {}, pair, checks, now=100),
                          "conflict")
-        self.assertEqual(wa.merge_block_reason(dict(pr, mergeable=None), {}, sig, checks, now=100),
+        self.assertEqual(wa.merge_block_reason(dict(pr, mergeable=None), {}, pair, checks, now=100),
                          "mergeable unknown")
 
 

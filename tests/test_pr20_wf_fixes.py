@@ -7,8 +7,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "orchestrator"))
 import workflow_auto as w
 
 SHA, NEW = "a" * 40, "b" * 40
-SIG = ("Reviewer: r1\nModel: Opus 5.6\nCommit reviewed: {sha}\nDate (PT): 2026-12-26 03:00 PT\n"
-       "Verdict: PASS\nSigned-off: r1")
+DS_SIG = ("Reviewer: deepseek-1214\nModel: deepseek-v4.1-flash-1214\nCommit reviewed: {sha}\n"
+          "Date (PT): 2026-12-26 03:00 PT\nVerdict: PASS\nSigned-off: deepseek-1214")
+SN_SIG = ("Reviewer: sonnet-5.6\nModel: claude-sonnet-5-6\nCommit reviewed: {sha}\n"
+          "Date (PT): 2026-12-26 03:00 PT\nVerdict: PASS\nSigned-off: sonnet-5.6")
 
 
 def pr(n=12, sha=SHA, **k):
@@ -16,14 +18,20 @@ def pr(n=12, sha=SHA, **k):
          "baseRefName": "main", "files": ["orchestrator/x.py"], "mergeable": "MERGEABLE",
          "mergeStateStatus": "CLEAN"}
     d.update(k)
+    d.setdefault("boss_ok", True)
+    d.setdefault("boss_ok_sha", d["headRefOid"])
     return d
 
 
 def sig(sha=SHA, verdict=None):
-    s = SIG.format(sha=sha)
-    if verdict:
-        s = s.replace("Verdict: PASS", "Verdict: " + verdict)
-    return w.parse_signature(s)
+    """Both required review signatures (DeepSeek 1214 + Sonnet 5.6) on this head sha."""
+    out = []
+    for text in (DS_SIG, SN_SIG):
+        s = text.format(sha=sha)
+        if verdict:
+            s = s.replace("Verdict: PASS", "Verdict: " + verdict)
+        out.append(w.parse_signature(s))
+    return out
 
 
 def plan(wid="W-1", **k):

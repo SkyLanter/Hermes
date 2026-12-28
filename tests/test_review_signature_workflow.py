@@ -237,49 +237,81 @@ class MergeGateTests(unittest.TestCase):
             "files": ["orchestrator/x.py"],
             "mergeable": "MERGEABLE",
             "mergeStateStatus": "CLEAN",
+            "boss_ok": True,
+            "boss_ok_sha": HEAD,
         }
 
-    def sig(self):
-        parsed = self.wa.parse_signature(SIG_PASS)
+    def sig(self, reviewer="deepseek-1214", model="deepseek-v4.1-flash-1214"):
+        text = "\n".join([
+            "Reviewer: " + reviewer,
+            "Model: " + model,
+            "Commit reviewed: " + HEAD[:12],
+            "Date (PT): 2026-12-26 02:10 PT",
+            "Verdict: PASS",
+            "Signed-off: " + reviewer,
+        ])
+        parsed = self.wa.parse_signature(text)
         self.assertEqual(parsed.get("verdict"), "PASS")
         self.assertEqual(str(parsed.get("commit", "")).lower(), HEAD[:12])
         return parsed
+
+    def pair(self):
+        return [self.sig("deepseek-1214", "deepseek-v4.1-flash-1214"),
+                self.sig("sonnet-5.6", "claude-sonnet-5-6")]
 
     def test_blocks_merge_without_signature(self):
         pr_obj = self.make_pr()
         reason = self.wa.merge_block_reason(pr_obj, {}, None, [{"conclusion": "SUCCESS"}], now=1000)
         self.assertEqual(reason, "no review")
         self.assertEqual(self.wa.merge_block_reason(pr_obj, {}, {}, [{"conclusion": "SUCCESS"}], now=1000), "no review")
+        # One of the two reviewers is not enough.
+        self.assertEqual(self.wa.merge_block_reason(pr_obj, {}, self.sig(), [{"conclusion": "SUCCESS"}], now=1000),
+                         "no review")
+        self.assertEqual(self.wa.merge_block_reason(pr_obj, {}, self.pair()[1], [{"conclusion": "SUCCESS"}], now=1000),
+                         "no review")
 
     def test_blocks_merge_with_stale_or_failing_signature(self):
         pr_obj = self.make_pr()
         parsed = self.sig()
         stale = dict(parsed, commit=OLD[:12])
-        self.assertEqual(self.wa.merge_block_reason(pr_obj, {}, stale, [{"conclusion": "SUCCESS"}], now=1000), "no review")
+        self.assertEqual(self.wa.merge_block_reason(pr_obj, {}, [stale, self.pair()[1]],
+                                                    [{"conclusion": "SUCCESS"}], now=1000), "no review")
         failing = dict(parsed, verdict="FAIL")
-        self.assertEqual(self.wa.merge_block_reason(pr_obj, {}, failing, [{"conclusion": "SUCCESS"}], now=1000), "no review")
+        self.assertEqual(self.wa.merge_block_reason(pr_obj, {}, [failing, self.pair()[1]],
+                                                    [{"conclusion": "SUCCESS"}], now=1000), "no review")
 
     def test_passes_merge_gate_with_valid_signature_and_green_checks(self):
         pr_obj = self.make_pr()
-        reason = self.wa.merge_block_reason(pr_obj, {}, self.sig(), [{"conclusion": "SUCCESS"}], now=1000)
+        reason = self.wa.merge_block_reason(pr_obj, {}, self.pair(), [{"conclusion": "SUCCESS"}], now=1000)
         self.assertIsNone(reason)
         # A 12-char prefix (what the gate accepts) also passes the merge gate.
-        short = dict(self.sig(), commit=HEAD[:12])
+        short = [dict(self.pair()[0], commit=HEAD[:12]), dict(self.pair()[1], commit=HEAD[:12])]
         self.assertIsNone(self.wa.merge_block_reason(pr_obj, {}, short, [{"conclusion": "SUCCESS"}], now=1000))
+        # Boss's approval gate: two valid signatures alone never merge to main.
+        self.assertEqual(
+            self.wa.merge_block_reason(dict(pr_obj, boss_ok=False, boss_ok_sha=""), {}, self.pair(),
+                                       [{"conclusion": "SUCCESS"}], now=1000),
+            "no boss_ok",
+        )
+        self.assertEqual(
+            self.wa.merge_block_reason(dict(pr_obj, boss_ok_sha=OLD), {}, self.pair(),
+                                       [{"conclusion": "SUCCESS"}], now=1000),
+            "no boss_ok",
+        )
         # A conflicting PR is never merged; unknown mergeable state also blocks.
         self.assertEqual(
-            self.wa.merge_block_reason(dict(pr_obj, mergeable="CONFLICTING"), {}, self.sig(),
+            self.wa.merge_block_reason(dict(pr_obj, mergeable="CONFLICTING"), {}, self.pair(),
                                        [{"conclusion": "SUCCESS"}], now=1000),
             "conflict",
         )
         self.assertEqual(
-            self.wa.merge_block_reason(dict(pr_obj, mergeable=None), {}, self.sig(),
+            self.wa.merge_block_reason(dict(pr_obj, mergeable=None), {}, self.pair(),
                                        [{"conclusion": "SUCCESS"}], now=1000),
             "mergeable unknown",
         )
         # Red checks still block.
         self.assertEqual(
-            self.wa.merge_block_reason(pr_obj, {}, self.sig(), [{"conclusion": "FAILURE"}], now=1000),
+            self.wa.merge_block_reason(pr_obj, {}, self.pair(), [{"conclusion": "FAILURE"}], now=1000),
             "checks red",
         )
 

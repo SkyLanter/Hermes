@@ -9,8 +9,10 @@ import hyper_active as h
 import workflow_auto as w
 
 SHA, NEW = "a" * 40, "b" * 40
-SIG = ("Reviewer: r1\nModel: Opus 5.6\nCommit reviewed: {sha}\nDate (PT): 2026-12-26 03:00 PT\n"
-       "Verdict: PASS\nSigned-off: r1")
+DS_SIG = ("Reviewer: deepseek-1214\nModel: deepseek-v4.1-flash-1214\nCommit reviewed: {sha}\n"
+          "Date (PT): 2026-12-26 03:00 PT\nVerdict: PASS\nSigned-off: deepseek-1214")
+SN_SIG = ("Reviewer: sonnet-5.6\nModel: claude-sonnet-5-6\nCommit reviewed: {sha}\n"
+          "Date (PT): 2026-12-26 03:00 PT\nVerdict: PASS\nSigned-off: sonnet-5.6")
 
 
 def pr(n=12, sha=SHA, **k):
@@ -18,11 +20,14 @@ def pr(n=12, sha=SHA, **k):
          "baseRefName": "main", "files": ["orchestrator/x.py"], "mergeable": "MERGEABLE",
          "mergeStateStatus": "CLEAN"}
     d.update(k)
+    d.setdefault("boss_ok", True)
+    d.setdefault("boss_ok_sha", d["headRefOid"])
     return d
 
 
 def sig(sha=SHA):
-    return w.parse_signature(SIG.format(sha=sha))
+    """Both required review signatures (DeepSeek 1214 + Sonnet 5.6) on this head sha."""
+    return [w.parse_signature(DS_SIG.format(sha=sha)), w.parse_signature(SN_SIG.format(sha=sha))]
 
 
 def plan(wid="W-1", **k):
@@ -71,15 +76,21 @@ class WFTests(unittest.TestCase):
         A, F = self.assertTrue, self.assertFalse
         A(w.review_passed(sig(), SHA))
         F(w.review_passed(sig(), NEW))
-        F(w.review_passed(w.parse_signature(SIG.format(sha=SHA).replace("Opus 5.6", "TODO")), SHA))
-        F(w.review_passed(dict(sig(), verdict="FAIL"), SHA))
-        F(w.review_passed(dict(sig(), reviewer="<name>"), SHA))
-        F(w.review_passed(dict(sig(), date="n/a"), SHA))
-        F(w.review_passed(dict(sig(), commit=""), SHA))
-        alt = SIG.format(sha=SHA).replace("Signed-off:", "Signed-off-by:").replace("Date (PT):", "Time (PT):")
-        A(w.review_passed(w.parse_signature(alt), SHA))
-        alt2 = SIG.format(sha=SHA).replace("Signed-off:", "Signed off by:")
-        A(w.review_passed(w.parse_signature(alt2), SHA))
+        # One signature never merges; the pair on the same head sha does.
+        F(w.review_passed(w.parse_signature(DS_SIG.format(sha=SHA)), SHA))
+        F(w.review_passed(w.parse_signature(SN_SIG.format(sha=SHA)), SHA))
+        F(w.review_passed(w.parse_signature(DS_SIG.format(sha=NEW) + "\n" + SN_SIG.format(sha=NEW)), SHA))
+        F(w.review_passed([w.parse_signature(DS_SIG.format(sha=SHA).replace("deepseek-v4.1-flash-1214", "TODO")),
+                           sig()[1]], SHA))
+        F(w.review_passed([dict(sig()[0], verdict="FAIL"), sig()[1]], SHA))
+        F(w.review_passed([dict(sig()[0], reviewer="<name>"), sig()[1]], SHA))
+        F(w.review_passed([dict(sig()[0], model="Opus 5.6"), sig()[1]], SHA))
+        F(w.review_passed([dict(sig()[0], date="n/a"), sig()[1]], SHA))
+        F(w.review_passed([dict(sig()[0], commit=""), sig()[1]], SHA))
+        alt = DS_SIG.format(sha=SHA).replace("Signed-off:", "Signed-off-by:").replace("Date (PT):", "Time (PT):")
+        A(w.review_passed([w.parse_signature(alt), sig()[1]], SHA))
+        alt2 = DS_SIG.format(sha=SHA).replace("Signed-off:", "Signed off by:")
+        A(w.review_passed([w.parse_signature(alt2), sig()[1]], SHA))
 
     def test_auto_review(self):
         o, st = Ops(), {}
@@ -131,10 +142,13 @@ class WFTests(unittest.TestCase):
 
         A(AM([pr(12)], {"12": sig()}, {}, o4, boom_checks, now=100), [])
         A(o4.calls, [])
-        # No human OK step: a passing signature for the head sha merges without boss_ok.
+        # Boss's approval gate: two valid signatures without boss_ok never merge.
         o5 = Ops()
-        A(AM([pr(12, boss_ok=False, boss_ok_sha="")], {"12": sig()}, {}, o5, GO, now=100), [12])
-        A(o5.calls, [("merge", 12, SHA)])
+        A(AM([pr(12, boss_ok=False, boss_ok_sha="")], {"12": sig()}, {}, o5, GO, now=100), [])
+        A(o5.calls, [])
+        o5b = Ops()
+        A(AM([pr(12, boss_ok=True, boss_ok_sha=SHA)], {"12": sig()}, {}, o5b, GO, now=100), [12])
+        A(o5b.calls, [("merge", 12, SHA)])
         A(w.PRIORITY_MERGE_SET, (12, 13, 20, 24, 25, 26, 27, 28, 47))
         b, st2 = Ops(m=False), {}
         A(AM([pr(12)], {"12": sig()}, st2, b, GO, now=100), [])
