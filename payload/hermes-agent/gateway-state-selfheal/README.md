@@ -58,7 +58,7 @@ or truncated while the gateway process was still alive.
   failure.
 - `payload/hermes-agent/gateway-state-selfheal/test_gateway_state_selfheal.py`: 34 stdlib unit
   tests for the module policy.
-- `payload/hermes-agent/gateway-state-selfheal/test_gateway_patch_integration.py` (5 stdlib
+- `payload/hermes-agent/gateway-state-selfheal/test_gateway_patch_integration.py` (10 stdlib
   tests): applies the patch to a hermes-agent gateway tree in a temp overlay (tree from
   `HERMES_AGENT_ROOT`, the repo payload dir, the deployed `C:\hermes\payload\hermes-agent`,
   or the committed stub tree under `fixtures/gateway-tree` so hosted CI runs the tests instead
