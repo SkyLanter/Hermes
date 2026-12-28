@@ -2702,7 +2702,8 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
                       else {"ok": True, "workers": [], "why": "no router status file; no slot limit"})
             n = len(hyper_proactive.dispatch_ready(
                 plan, passed, queue, _write_brief, slots=slots, health=health, now=_now(),
-                ready=lambda b: piece_ready(plan, b, passed), log=log))
+                ready=lambda b: piece_ready(plan, b, passed), log=log,
+                plans_dir=od / "plans"))
             queued_total += n
             if ctx and ctx.get("budget") is not None:
                 ctx["budget"] = max(0, ctx["budget"] - n)

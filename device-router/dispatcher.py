@@ -209,7 +209,7 @@ def pull_results(name, dev, key, dest):
     files = ["output.txt", "result.md", "usage.json", "err.log"]
     if dev.get("local"):
         for f in files:
-            s = Path(r"C:\AI\jobs-local") / key / f
+            s = JOBS_LOCAL / key / f  # same folder as production by default; the env override lets tests isolate it
             if s.exists():
                 shutil.copyfile(s, dest / f)
         return
@@ -478,7 +478,11 @@ def _stage_of(text):
 
 SYNCTHING_TMP_PREFIX = "~syncthing~"   # Syncthing writes incoming files under this temp name and renames on finish
 SYNCTHING_TMP_SUFFIX = ".tmp"
-QUEUE_SETTLE_S = 3.0                 # a queue file younger than this may still be syncing/being written
+# Shared with orchestrator/hyper_proactive.py: single source in device-router/queue_settle.py.
+_HERE_DIR = str(Path(__file__).resolve().parent)
+if _HERE_DIR not in sys.path:
+    sys.path.insert(0, _HERE_DIR)
+from queue_settle import QUEUE_SETTLE_S  # a queue file younger than this may still be syncing/being written
 QUEUE_TMP_STALE_S = 60.0             # recovered Syncthing temp brief must be at least this old (sync is over)
 TMP_RENAME_BACKOFF_S = 300.0         # after a failed rename, stop treating that temp brief as queued work this long
 _TMP_RENAME_FAILS = {}               # str(path) -> (mtime, failed_at) for temps whose os.replace failed

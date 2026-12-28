@@ -53,7 +53,7 @@ orc = _load_orchestrator()
 
 
 def _status(root, devices=None):
-    devices = devices or {"nuc2": "70% RAM, 0 jobs", "nuc": "50% RAM, head"}
+    devices = devices or {"nuc2": "70% RAM, 13 jobs", "nuc": "50% RAM, head"}
     p = root / "device-router-status.json"
     p.write_text(json.dumps({"enabled": True, "devices": devices}), encoding="utf-8")
 
@@ -117,7 +117,8 @@ class RoomOpensTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root, queue, results = self._setup(td)
             logs = []
-            # No ctx budget: room comes from the status file (one ready worker nuc2 = one slot).
+            # No ctx budget: room comes from the status file (one ready worker nuc2 with 13 of
+            # 14 jobs = one free slot; real free-slot accounting, PR #85).
             self.assertEqual(orc.advance(root, queue, results, logs.append), 1)
             self.assertEqual([p.stem for p in queue.glob("*.md")], ["o-p2-p1s1"])
             # While p1s1 is in flight the next piece must stay held even with another tick.
@@ -137,8 +138,9 @@ class RoomOpensTest(unittest.TestCase):
             queue, results = root / "test-queue", root / "test-results"
             queue.mkdir()
             results.mkdir()
-            _status(root, {"nuc2": "70% RAM, 0 jobs", "nuc3": "60% RAM, 0 jobs"})
+            _status(root, {"nuc2": "70% RAM, 13 jobs", "nuc3": "60% RAM, 13 jobs"})
             (root / "orchestrator" / "plans" / "W-P2.json").write_text(json.dumps(_plan(3)), encoding="utf-8")
+            # Each worker has 13 of 14 jobs -> one free slot each, 2 slots in total.
             self.assertEqual(orc.advance(root, queue, results, lambda m: None), 2)
             self.assertEqual(sorted(p.stem for p in queue.glob("*.md")), ["o-p2-p1s1", "o-p2-p1s2"])
 
