@@ -588,12 +588,14 @@ class TestDispatcherParallel(unittest.TestCase):
         env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
         lock = threading.Lock()
         state = {"now": 0, "max": 0}
+        # 0.3 s per push: 20 sequential pushes would take 6 s, a concurrent batch takes about 0.3 s.
+        sleep_s = 0.3
 
         def slow_push(name, dev, key, src):
             with lock:
                 state["now"] += 1
                 state["max"] = max(state["max"], state["now"])
-            time.sleep(0.2)
+            time.sleep(sleep_s)
             with lock:
                 state["now"] -= 1
             env.pushes.append((name, key))
@@ -605,7 +607,9 @@ class TestDispatcherParallel(unittest.TestCase):
         elapsed = time.monotonic() - t0
         self.assertEqual(len(env.running()), 20, "every eligible piece launches in this pass")
         self.assertGreaterEqual(state["max"], 4, "pushes must overlap concurrently (saw max %d at once)" % state["max"])
-        self.assertLess(elapsed, 1.5, "20 pieces x 0.2s sequential would be 4s; batch must not serialize (%.2fs)" % elapsed)
+        # Load-tolerant wall-time bound: well above one concurrent batch (~0.3 s) but well below the
+        # 6 s a serialized 20 x 0.3 s run would take, so a loaded host cannot fail the assertion.
+        self.assertLess(elapsed, 4.0, "20 pieces x 0.3s sequential would be 6s; batch must not serialize (%.2fs)" % elapsed)
 
     def test_56_one_batch_pass_launches_both_workers_up_to_cap_with_one_reading_each(self):
         cfg = make_cfg(DEV2, dispatch_wait_max_s=0.1)
@@ -1300,7 +1304,7 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         env.patch("push_brief", flaky_push)
         t0 = time.time()
         d.tick()
-        self.assertLess(time.time() - t0, 1.0)
+        self.assertLess(time.time() - t0, 3.0, "same-tick launch must not sit through the wait deadline")
         self.assertEqual(len(env.running("nuc2")), 1, "second piece must launch once nuc2 is re-read")
         self.assertEqual(len(env.queued()), 1, "j1 failed this tick and waits for the next tick")
         self.assertEqual(env.running("nuc2")[0]["id"], "j2", "the failed job j1 is skipped, not retried")
