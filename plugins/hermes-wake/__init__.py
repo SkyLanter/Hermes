@@ -101,6 +101,7 @@ def make_sink(host):
         if not isinstance(meta, dict) or meta.get("hidden") is not True:
             return False
         return host.inject_hidden(prompt)
+    sink.host = host
     return sink
 
 

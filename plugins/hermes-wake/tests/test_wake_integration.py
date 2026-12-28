@@ -242,6 +242,7 @@ class PluginEntryTest(PluginBase):
         self.assertFalse(r["injected"])
         self.assertGreaterEqual(res["host"].refused, 1)
         self.assertIn("hidden", res["host"].last_error)
+        self.assertEqual(r["delivery_error"], "core inject_message does not accept hidden=True")
 
 
 if __name__ == "__main__":

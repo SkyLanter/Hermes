@@ -47,7 +47,8 @@ def _is_negative_value(v):
     if not t:
         return True
     tok = t.split()[0]
-    return tok in ("0", "0.0", "false", "none", "no", "off", "null") or tok.startswith("-")
+    return (tok in ("0", "0.0", "false", "none", "no", "not", "off", "null", "never",
+                    "isn't", "aren't", "wasn't", "weren't") or tok.startswith("-"))
 
 
 def _change_phrase(raw):
@@ -87,6 +88,7 @@ def _change_phrase(raw):
     if not _is_negative_value(vlow):
         for pattern, phrase in ((r"\bverdict\b", "a verdict came in"),
                                 (r"\bblocked\b", "something is blocked"),
+                                (r"\bconflict(?:s|ed|ing)?\b", "something is blocked"),
                                 (r"\bfail(?:s|ed|ure|ing)?\b", "something failed"),
                                 (r"\bmerge(?:d)?\b", "a pull request went through"),
                                 (r"\bboard\b", "queue movement")):
@@ -988,6 +990,7 @@ class WakeEngine:
         self.had_state, self.restart_pending = False, False
         self.turn_active, self.turn_active_since = False, None
         self.delivery_retry_at = 0.0
+        self.delivery_failures = 0
         self.hyper_state = {}
         self._load_state()
 
@@ -1173,7 +1176,8 @@ class WakeEngine:
                     if idx + 1 < len(events):
                         self.pending.extend(events[idx + 1:])
                     return self._fire(f"nudge:{ev['id']}", now, False,
-                                      nudge_detail=ev.get("detail", ""), event_id=ev["id"])
+                                      nudge_detail=ev.get("detail", ""), event_id=ev["id"],
+                                      event_kind=ev.get("kind", "direct"))
                 why = "turn_active" if busy else "nudge_cooldown"
                 # Not fired yet: keep the event pending and let a later poll try it again,
                 # so cooldown or a busy turn never consumes a nudge.
@@ -1302,7 +1306,7 @@ class WakeEngine:
 
     # ---- one wake ---- #
     def _fire(self, reason, now, is_timer, snapshot=None, changes=None,
-              note=None, note_status="", nudge_detail="", event_id=""):
+              note=None, note_status="", nudge_detail="", event_id="", event_kind="direct"):
         block = self.guard.timer_block(now) if is_timer else None
         if block:
             return {"fired": False, "reason": reason, "suppressed": block, "changes": [],
@@ -1345,9 +1349,19 @@ class WakeEngine:
             self.sink_calls += 1
         if not ok:
             # Sink refused or the host dropped the wake: keep the change pending so the next
-            # poll retries it. Never mark a lost wake as delivered.
-            retry = float(self.cfg.get("delivery_retry_seconds") or DELIVERY_RETRY_SECONDS)
+            # poll retries it. Never mark a lost wake as delivered. Each repeat failure backs
+            # off further (60 s, 120 s, 240 s, ... capped at 900 s) so a permanently refusing
+            # core never retries every minute forever.
+            base = float(self.cfg.get("delivery_retry_seconds") or DELIVERY_RETRY_SECONDS)
+            self.delivery_failures += 1
+            retry = min(base * (2 ** (self.delivery_failures - 1)), 900.0)
             self.delivery_retry_at = now + retry
+            err = ""
+            try:
+                host = getattr(self.sink, "host", None)
+                err = str(getattr(host, "last_error", "") or "")
+            except Exception:
+                err = ""
             if reason == "restart":
                 self.restart_pending = True
             if is_timer:
@@ -1356,16 +1370,19 @@ class WakeEngine:
                 self.last_timer_check = now - self.interval
             if event_id and not is_timer:
                 self.guard.seen_events.pop(event_id, None)
-                # Retry the failed event first, ahead of siblings kept for the next poll.
-                self.pending.insert(0, {"id": event_id, "detail": nudge_detail, "kind": "direct"})
+                # Retry the failed event first, ahead of siblings kept for the next poll,
+                # with its original kind kept so a handoff stays a handoff.
+                self.pending.insert(0, {"id": event_id, "detail": nudge_detail, "kind": event_kind})
             res = {"fired": False, "reason": reason, "suppressed": "delivery_failed",
                    "changes": list(changes), "at": fmt_pt(now), "note_status": note_status,
                    "injected": False, "hidden": True, "delivery_failed": True,
+                   "delivery_error": err, "retry_in": retry, "delivery_failures": self.delivery_failures,
                    "progress_line": progress, "note_written": False,
                    "sink_calls": self.sink_calls}
             self.history.append(dict(res))
             self._save_state()
             return res
+        self.delivery_failures = 0
         # merge-safe wake log write
         note_write, write_reason = self.notes.record_wake(
             note, now, reason, changes, checked=self._checked(snapshot), spoke=ok)

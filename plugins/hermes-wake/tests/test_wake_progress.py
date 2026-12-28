@@ -210,6 +210,34 @@ class WakeProgressTest(B.EngineBase):
         self.assertEqual(E.boss_progress_line(["prs.state: open -> merged"]), "a pull request went through")
         self.assertEqual(E.boss_progress_line(["quiet_exemption:broken"]), "something looks broken")
         self.assertEqual(E.boss_progress_line(["devices.nuc2: offline -> on"]), "a device changed")
+        self.assertEqual(E.boss_progress_line(["not merged"]), "something changed")
+        self.assertEqual(E.boss_progress_line(["pr 12: merge conflict"]), "something is blocked")
+        self.assertEqual(E.boss_progress_line(["prs.state: open -> merge conflict"]), "something is blocked")
+
+    def test_13_repeated_delivery_failure_backs_off_and_reports_error(self):
+        sink = B.Sink(ok=False)
+        now = [B.pt_ts(20, 0)]
+        e = self.engine_for(sink, now)
+        e.poll()
+        e.pending.append({"id": "handoff:h1.json", "detail": "handoff", "kind": "handoff"})
+        now[0] += 1
+        first = e.poll()
+        self.assertEqual(first["suppressed"], "delivery_failed")
+        self.assertEqual(first["delivery_failures"], 1)
+        self.assertEqual(first["retry_in"], 60.0)
+        self.assertEqual(e.pending[0]["kind"], "handoff")
+        now[0] += 61
+        second = e.poll()
+        self.assertEqual(second["suppressed"], "delivery_failed")
+        self.assertEqual(second["delivery_failures"], 2)
+        self.assertEqual(second["retry_in"], 120.0)
+        now[0] += 61  # still inside the doubled backoff
+        self.assertIsNone(e.poll())
+        now[0] += 60
+        sink.ok = True
+        third = e.poll()
+        self.assertTrue(third["fired"])
+        self.assertEqual(e.delivery_failures, 0)
 
     def test_12_failed_restart_announcement_retries_after_backoff(self):
         sink = B.Sink(ok=False)
