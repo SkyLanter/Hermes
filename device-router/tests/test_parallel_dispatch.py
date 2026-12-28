@@ -1448,6 +1448,39 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         self.assertFalse(d.has_live_worker(cfg, include_dropped=True),
                          "a dropped report that is also known down cannot open room")
 
+    def test_101_wait_s_at_or_above_wait_max_still_does_a_bounded_reread(self):
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=1.5, dispatch_wait_max_s=1.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": [95, 95, 50, 50], "nuc3": 95})
+        t0 = time.time()
+        d.tick()
+        self.assertEqual(len(env.running()), 1, "a sleep must not consume the whole deadline and skip the read")
+        self.assertEqual(len(env.queued()), 0)
+        self.assertLess(time.time() - t0, 2.0)
+        self.assertGreaterEqual(len(rep.calls), 4, "initial 2 reads plus the bounded re-read after sleep")
+
+    def test_102_config_disabled_during_sleep_stops_before_refresh_and_launch(self):
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=1.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 95})
+        state = {"off": False}
+
+        def cfg_live():
+            c2 = copy.deepcopy(cfg)
+            if state["off"]:
+                c2["enabled"] = False
+            return c2
+
+        def fake_sleep(_s):
+            state["off"] = True  # config flips off during the sleep
+
+        env.patch("cfg", cfg_live)
+        with mock.patch.object(disp.time, "sleep", fake_sleep):
+            d.tick()
+        self.assertEqual(len(env.running()), 0, "no launch after enabled:false appears during the sleep")
+        self.assertEqual(len(env.queued()), 1)
+        self.assertEqual(len(rep.calls), 2, "no worker re-read after the kill switch flipped during sleep")
+
 
 if __name__ == "__main__":
     print("dispatcher copy:", STAGED)

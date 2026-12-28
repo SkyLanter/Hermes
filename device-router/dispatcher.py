@@ -1717,7 +1717,12 @@ class D:
             # there is nothing to wait for, so leave the pieces queued for the next poll.
             if wait_s <= 0 or not self.has_live_worker(c, include_dropped=True):
                 return launches
-            time.sleep(min(wait_s, remaining))  # never sleep past the wait deadline
+            # Leave a fifth of the remaining budget for one bounded re-read: a wait_s at or above
+            # wait_max must not let the sleep consume the whole deadline and skip the refresh.
+            time.sleep(min(wait_s, remaining * 0.8))
+            c = live_cfg()
+            if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
+                return launches
             left = deadline - time.monotonic()
             if left <= 0:
                 return launches
@@ -1805,7 +1810,11 @@ class D:
                 return launches
             if wait_s <= 0 or not self.has_live_worker(c, include_dropped=True):
                 return launches
-            time.sleep(min(wait_s, max(0.0, deadline - time.monotonic())))
+            remaining = deadline - time.monotonic()
+            time.sleep(min(wait_s, remaining * 0.8))
+            c = live_cfg()
+            if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
+                return launches
             left = deadline - time.monotonic()
             if left <= 0:
                 return launches
