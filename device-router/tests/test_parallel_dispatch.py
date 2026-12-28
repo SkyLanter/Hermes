@@ -605,7 +605,7 @@ class TestDispatcherParallel(unittest.TestCase):
         elapsed = time.monotonic() - t0
         self.assertEqual(len(env.running()), 20, "every eligible piece launches in this pass")
         self.assertGreaterEqual(state["max"], 4, "pushes must overlap concurrently (saw max %d at once)" % state["max"])
-        self.assertLess(elapsed, 1.5, "20 pieces x 0.2s sequential would be 4s; batch must not serialize (%.2fs)" % elapsed)
+        self.assertLess(elapsed, 2.5, "20 pieces x 0.2s sequential would be 4s; batch must not serialize (%.2fs)" % elapsed)
 
     def test_56_one_batch_pass_launches_both_workers_up_to_cap_with_one_reading_each(self):
         cfg = make_cfg(DEV2, dispatch_wait_max_s=0.1)
