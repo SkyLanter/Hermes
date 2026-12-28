@@ -284,7 +284,8 @@ def busy(reviews_dir):
         if not d.is_dir():
             return False
         for p in d.iterdir():
-            if p.is_file() and (p.name.endswith(".out.tmp") or p.name.endswith(".lock")
+            # run() writes <out>.json.tmp while a review runs; a *.lock / *.running marker counts too
+            if p.is_file() and (p.name.endswith(".tmp") or p.name.endswith(".lock")
                                 or p.name.endswith(".running")):
                 return True
     except OSError:
@@ -343,7 +344,13 @@ def launch(od, plan, folders=None, settings=None, starter=None):
     od = Path(od)
     reviews = od / "reviews"
     reviews.mkdir(parents=True, exist_ok=True)
-    stem = str(plan.get("stem") or plan.get("name") or "plan")
+    # Real plans carry work_id (not stem/name); a fix round appends its round number so plans
+    # and rounds never overwrite each other's verdict, settings and plan snapshot files.
+    stem = str(plan.get("stem") or plan.get("work_id") or plan.get("name") or "plan")
+    stem = re.sub(r"[^A-Za-z0-9_.-]", "-", stem)
+    rnd = plan.get("review_round", plan.get("round"))
+    if rnd not in (None, ""):
+        stem = f"{stem}-r{re.sub(r'[^A-Za-z0-9_.-]', '-', str(rnd))}"
     out = reviews / (stem + ".out.json")
     (starter or start)(od, plan, settings, out)
     return out

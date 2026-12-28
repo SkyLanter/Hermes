@@ -48,6 +48,28 @@ class TestReviewRunnerApi(unittest.TestCase):
         self.assertIsNone(out)
         self.assertEqual(called, [])
 
+    def test_busy_detects_real_out_json_tmp_written_by_run(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            (d / "piece.out.json.tmp").write_text("{}", encoding="utf-8")
+            self.assertTrue(rr.busy(d), "run() writes <out>.json.tmp, which must count as busy")
+
+    def test_launch_uses_work_id_and_round_for_distinct_files(self):
+        with tempfile.TemporaryDirectory() as t:
+            od = Path(t)
+            calls = []
+            settings = {"enabled": True, "reviewers": [
+                {"name": "opus", "provider": "claude-cli", "model": "opus-5.6", "cli": rr.reviewer_slot.CLAUDE_EXE}]}
+            o1 = rr.launch(od, {"work_id": "W-20261226-160320-fd8845"},
+                           settings=settings, starter=lambda *a: calls.append(a))
+            o2 = rr.launch(od, {"work_id": "W-20261226-160320-fd8845", "review_round": 2},
+                           settings=settings, starter=lambda *a: calls.append(a))
+            o3 = rr.launch(od, {"work_id": "W-OTHER"}, settings=settings,
+                           starter=lambda *a: calls.append(a))
+            self.assertNotEqual(o1, o2, "fix rounds must not overwrite each other")
+            self.assertNotEqual(o1, o3, "different plans must not overwrite each other")
+            self.assertTrue(o1.name.startswith("W-20261226-160320-fd8845"))
+
     def test_launch_enabled_starts_runner(self):
         with tempfile.TemporaryDirectory() as t:
             od = Path(t)
