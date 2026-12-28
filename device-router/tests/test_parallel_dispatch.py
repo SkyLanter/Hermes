@@ -88,7 +88,6 @@ def make_cfg(devices, **kw):
     c["slack"] = dict(c["slack"], enabled=False)
     c["review"] = dict(c["review"], enabled=False)
     # Parallel wave launch (both workers at once, real RAM read after every launch) is the default.
-    c["batch_launch"] = True
     c.update(kw)
     return c
 
@@ -569,7 +568,7 @@ class TestDispatcherParallel(unittest.TestCase):
         self.assertEqual(len(env.running()), 8)
 
     def test_55_keeps_spawning_while_post_launch_reading_stays_under_92(self):
-        # One-at-a-time default mode (batch_launch off): a fresh RAM read after every launch.
+        # Single worker: a fresh RAM read after every launch.
         cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}}, batch_launch=False)
         jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(5)]
         # top of tick 50, then after launch 1 -> 60, launch 2 -> 70, launch 3 -> 93 (stop)
@@ -782,8 +781,8 @@ class TestDispatcherParallel(unittest.TestCase):
 
     def test_65_parallel_waves_are_the_default_and_read_ram_after_every_launch(self):
         # Parallel launch is the default (D3): both workers at once, real RAM read after each launch.
-        self.assertIs(disp.DEFAULT_CFG.get("batch_launch"), True,
-                      "DEFAULT_CFG must ship with parallel launch on")
+        self.assertNotIn("batch_launch", disp.DEFAULT_CFG,
+                         "dead batch_launch flag removed: parallel waves are always on")
         cfg = make_cfg(DEV2)
         jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(4)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
@@ -795,6 +794,37 @@ class TestDispatcherParallel(unittest.TestCase):
         self.assertEqual(rep.calls.count("nuc3"), 3, "start read + one read after each of the 2 launches")
         logf = env.tmp / "base" / "dispatcher.log"
         self.assertIn("PARALLEL-WAVE", logf.read_text(encoding="utf-8"))
+
+    def test_65b_old_batch_launch_false_config_is_ignored_parallel_still_runs(self):
+        # An old config.json with batch_launch: false must not fall back to one-at-a-time.
+        cfg = make_cfg(DEV2, batch_launch=False)
+        jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(4)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
+        d.tick()
+        self.assertEqual(len(env.running("nuc2")), 2)
+        self.assertEqual(len(env.running("nuc3")), 2)
+
+    def test_65c_direct_launch_batch_flushes_start_notices(self):
+        cfg = make_cfg(DEV2)
+        j = mkjob("j0", queued_at=1000)
+        env, d, rep = self.make(cfg, [j], {"nuc2": 50, "nuc3": 50})
+        n = d.launch_batch(cfg, [(j, "nuc2")])
+        self.assertEqual(n, 1)
+        self.assertTrue(any("START j0 on NUC2" in s for s in env.slacks),
+                        "direct launch_batch call must flush its START notice, got %r" % (env.slacks,))
+
+    def test_65d_prepare_failure_does_not_abort_remaining_queued_jobs(self):
+        # One worker: j0 fails prepare (max attempts reached), j1 is still launchable in the same tick.
+        cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}},
+                       dispatch_wait_s=0, dispatch_wait_max_s=0)
+        j0 = mkjob("j0", queued_at=1000)
+        j0["counted_attempts"] = 2
+        j1 = mkjob("j1", queued_at=1001)
+        env, d, rep = self.make(cfg, [j0, j1], {"nuc2": 50})
+        d.tick()
+        self.assertEqual(j0["state"], "failed")
+        self.assertEqual(j1["state"], "running", "prep failure on j0 must not stop j1 launching this tick")
+        self.assertEqual(len(env.running("nuc2")), 1)
 
     def test_66_failed_supersede_kill_is_retried_history_recorded_once(self):
         cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}})

@@ -107,7 +107,6 @@ DEFAULT_CFG = {
     "enabled": True, "poll_s": 5, "poll_busy_s": 1, "settle_s": 20,
     "dispatch_wait_s": DISPATCH_WAIT_S, "dispatch_wait_max_s": DISPATCH_WAIT_MAX_S,
     "poll_queued_s": POLL_QUEUED_S, "poll_idle_min_s": POLL_IDLE_MIN_S,
-    "batch_launch": True,   # parallel wave launch is the default; kept for config compatibility
     "devices": {
         "nuc": {"local": True, "ram_gate_pct": 92, "max_jobs": None, "head": True},
         "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None},
@@ -1221,6 +1220,7 @@ class D:
         if pend is None:
             pend = self._pending_start_notices = []
         pend.extend(res["launched"])
+        self._flush_start_notices(c)
         return len(res["launched"])
 
     def _flush_start_notices(self, c):
@@ -1756,14 +1756,10 @@ class D:
                         self.reports.pop(name, None)
                     if n:
                         continue  # next wave at once while the fresh readings are under 92%
-                    if res["prep_failed"] or res["failed_ids"]:
-                        # Nothing launched: a failed push or refused prepare waits for the next tick/wait pass.
-                        if all(j["id"] in skipped for j in queued):
-                            return launches
-                        if res["failed_ids"] and wait_s > 0:
-                            pass  # fall through to the short wait/re-read below
-                        else:
-                            return launches
+                    if res["prep_failed"] and any(j["id"] not in skipped for j in queued):
+                        continue  # skip refused prepares and try the remaining queued jobs now
+                    if res["failed_ids"] and wait_s > 0:
+                        pass  # fall through to the short wait/re-read below
                     else:
                         return launches
                 if all(j["id"] in skipped for j in queued):

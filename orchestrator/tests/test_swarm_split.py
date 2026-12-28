@@ -268,6 +268,25 @@ class SplitGateTests(unittest.TestCase):
         self.assertFalse(orch.owns_overlap("src/a*.py", "src/b*.py"))
         self.assertTrue(orch.owns_overlap("src/a*.py", "src/a1.py"))
 
+    def test_nested_brace_glob_overlap_rejected(self):
+        # Nested braces expand fully: src/{a,{b,c}}.py owns src/b.py and src/c.py.
+        self.assertEqual(sorted(orch._expand_braces("src/{a,{b,c}}.py")),
+                         ["src/a.py", "src/b.py", "src/c.py"])
+        self.assertTrue(orch.owns_overlap("src/{a,{b,c}}.py", "src/b.py"))
+        self.assertTrue(orch.owns_overlap("src/{a,{b,c}}.py", "src/c.py"))
+        with self.assertRaises(ValueError) as cm:
+            self.run_ok(plan([work("a", ["src/{a,{b,c}}.py"]), work("b", ["src/b.py"]), check(needs=(1, 2))]))
+        self.assertIn("ownership overlap", str(cm.exception))
+
+    def test_glob_matching_an_ancestor_folder_overlaps_concrete_file(self):
+        # src/* matches the folder src/parser, which holds src/parser/a.py.
+        self.assertTrue(orch.owns_overlap("src/*", "src/parser/a.py"))
+        self.assertTrue(orch.owns_overlap("src/a*", "src/ab/c.py"))
+        self.assertFalse(orch.owns_overlap("src/*.py", "src/parser/a.py"))
+        with self.assertRaises(ValueError) as cm:
+            self.run_ok(plan([work("a", ["src/*"]), work("b", ["src/parser/a.py"]), check(needs=(1, 2))]))
+        self.assertIn("ownership overlap", str(cm.exception))
+
     def test_dependent_phase2_may_edit_a_phase1_file(self):
         p = plan([work("a", ["src/a.py"]), work("b", ["src/b.py"]),
                   {"piece": "merge both", "done_means": "x", "kind": "coding", "phase": 2,

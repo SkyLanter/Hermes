@@ -21,8 +21,9 @@ default and the 92% real-RAM gate is the only limit.
   is never pushed twice.
 - START Slack notices are queued during the pass and flushed once after all launches (never between launches or
   before a RAM read), so a slow Slack call cannot delay the next launch or the gate check.
-- `launch_batch()` remains as a thin back-compat wrapper around `launch_wave()`. The old one-at-a-time path
-  `_dispatch_one_at_a_time()` is removed.
+- `launch_batch()` remains as a thin back-compat wrapper around `launch_wave()` and flushes its START notices
+  itself. The old one-at-a-time path `_dispatch_one_at_a_time()` is removed. The old `batch_launch` config key is
+  gone from `DEFAULT_CFG` and ignored if an old config.json still carries it: parallel waves always run.
 
 ## Tests (device-router/tests/test_parallel_dispatch.py)
 
@@ -38,8 +39,10 @@ default and the 92% real-RAM gate is the only limit.
 - test_61: commit error isolated and persisted, START notice still sent.
 - test_63: all-refused prepares or only-failed-pushes return at once (no deadline spin).
 - test_64: a START Slack error is logged as SLACK-ERR after the launches and the pass still completes.
-- test_65: `DEFAULT_CFG["batch_launch"]` is True; parallel waves are the default with a fresh reading after
-  every launch.
+- test_65: `DEFAULT_CFG` has no `batch_launch` key (old config value ignored); parallel waves are the default
+  with a fresh reading after every launch. test_65b: old `batch_launch: false` config still runs parallel waves.
+  test_65c: direct `launch_batch` flushes its START notice. test_65d: a prepare failure on one job does not
+  abort the remaining queued jobs in the same tick.
 - test_89: failed pushes are tried once per job per tick, no tight retry loop.
 
 Run:

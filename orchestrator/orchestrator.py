@@ -888,7 +888,20 @@ def _expand_braces(p: str) -> list:
                 break
     if end < 0:
         return [p]  # unbalanced brace: literal text
-    options = p[start + 1:end].split(",")
+    # Split only on top-level commas: nested braces like src/{a,{b,c}}.py stay intact.
+    inner = p[start + 1:end]
+    options, buf, depth = [], [], 0
+    for ch in inner:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        if ch == "," and depth == 0:
+            options.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    options.append("".join(buf))
     if len(options) < 2:
         return [p]
     out = []
@@ -1011,6 +1024,12 @@ def owns_overlap_one(a: str, b: str) -> bool:
     rx = _glob_regex(pat)
     if rx.match(concrete) or rx.match(concrete + "/x"):
         return True
+    # A glob can match an ancestor folder of the concrete path (src/* matches src/parser,
+    # which holds src/parser/a.py), so check every ancestor prefix too.
+    segs = concrete.split("/")
+    for k in range(1, len(segs)):
+        if rx.match("/".join(segs[:k])):
+            return True
     if _covers_dir(pat, concrete):
         return True  # pattern can match a path under the concrete folder
     return False
