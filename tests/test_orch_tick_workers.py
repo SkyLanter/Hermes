@@ -24,6 +24,21 @@ class WorkerTickTest(unittest.TestCase):
         self.assertEqual(hyper_wire.worker_state("down"), "down")
         self.assertEqual(hyper_wire.worker_state("offline, 0 jobs"), "down")
 
+    def test_worker_state_real_device_router_status_shapes(self):
+        # Shapes quoted from the live C:/AI/shared/jobs/device-router-status.json on 2026-12-28
+        # (reading only, no write): healthy workers are "<pct>% RAM, <n> jobs" strings.
+        self.assertEqual(hyper_wire.worker_state("88.9% RAM, 39 jobs"), "up")
+        self.assertEqual(hyper_wire.worker_state("77.9% RAM, 50 jobs"), "up")
+        self.assertEqual(hyper_wire.worker_state("online 45% RAM"), "up")
+        # The dispatcher writes "offline" when a worker has no live report.
+        self.assertEqual(hyper_wire.worker_state("offline"), "down")
+        self.assertEqual(hyper_wire.worker_snapshot({
+            "nuc": "59.6% RAM, 0 jobs, head only, no dispatched jobs",
+            "nuc2": "88.9% RAM, 39 jobs",
+            "nuc3": "offline",
+            "scar": "not used for dispatch (Dec 22 rule)"}),
+            {"nuc2": "up", "nuc3": "down"})
+
     def test_worker_state_whole_word_negatives(self):
         # "0 failed" and "no errors" are healthy, not down
         self.assertEqual(hyper_wire.worker_state("0 failed jobs, no errors"), "up")
