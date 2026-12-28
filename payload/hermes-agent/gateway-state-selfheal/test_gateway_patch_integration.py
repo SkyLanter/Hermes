@@ -196,11 +196,118 @@ print("STARTUP_PROBE_OK:" + json.dumps({"normal_pid": record["pid"], "drift_pid"
 """
 
 
+SELFHEAL_FAILURE_PROBE = r"""
+import json
+import logging
+import os
+
+from gateway import status as st
+from gateway import control_socket as cs
+
+records = []
+
+
+class Capture(logging.Handler):
+    def emit(self, record):
+        records.append(record.getMessage())
+
+
+cs.logger.addHandler(Capture())
+cs.logger.setLevel(logging.WARNING)
+
+home = os.environ["HERMES_HOME"]
+st._runtime_status_state = {
+    "pid": os.getpid(), "kind": "hermes-gateway", "start_time": 7,
+    "hermes_home": home, "gateway_state": "running",
+    "served_profiles": [{"home": home, "profile_id": "default"}],
+    "updated_at": "2026-12-27T21:00:00+00:00",
+}
+first = cs.build_identify_payload()
+second = cs.build_identify_payload()
+warnings = [m for m in records if "self-heal" in m]
+print("PROBE_JSON:" + json.dumps({
+    "payload_ok": isinstance(first, dict) and isinstance(second, dict),
+    "warnings": warnings,
+}))
+"""
+
+
 class PatchedGatewayIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.tree = find_agent_tree()
         if self.tree is None:
             self.fail("no gateway tree found (real or fixture) and HERMES_AGENT_ROOT is unset")
+
+    def _overlay(self, tmp, selfheal_stub=None):
+        overlay = Path(tmp) / "overlay"
+        gw = overlay / "gateway"
+        gw.mkdir(parents=True)
+        for name in FILES:
+            shutil.copy2(self.tree / "gateway" / name, gw / name)
+        if selfheal_stub is not None:
+            (gw / "gateway_state_selfheal.py").write_text(selfheal_stub, encoding="utf-8")
+        else:
+            shutil.copy2(MODULE, gw / "gateway_state_selfheal.py")
+        (gw / "__init__.py").write_text(
+            "from pathlib import Path\n"
+            f"__path__ = [str(Path(__file__).resolve().parent), {str(self.tree / 'gateway')!r}]\n",
+            encoding="utf-8")
+        patch_tool = shutil.which("patch")
+        if patch_tool:
+            applied = subprocess.run(
+                [patch_tool, "-p1", "--batch", "-i", str(PATCH)],
+                cwd=overlay, capture_output=True, text=True)
+        else:
+            applied = subprocess.run(
+                ["git", "apply", "-p1", str(PATCH)],
+                cwd=overlay, capture_output=True, text=True)
+        self.assertEqual(applied.returncode, 0,
+                         f"patch failed: {applied.stdout}{applied.stderr}")
+        return overlay
+
+    def _probe_env(self, overlay, home):
+        env = dict(os.environ)
+        extra_sites = [
+            self.tree.parent / "pm-runtime" / "Lib" / "site-packages",
+            self.tree.parent / "venv" / "Lib" / "site-packages",
+        ]
+        python_path = [str(overlay), str(self.tree)]
+        python_path += [str(p) for p in extra_sites if p.is_dir()]
+        env["PYTHONPATH"] = os.pathsep.join(python_path)
+        env["HERMES_HOME"] = str(home)
+        env["NO_PROXY"] = "*"
+        return env
+
+    def test_failed_selfheal_import_and_call_log_one_time_warning(self):
+        stubs = {
+            "missing_module_import": "raise ImportError('gateway_state_selfheal is not deployed')\n",
+            "call_signature_drift": (
+                "def served_profiles_for_identify(*args, **kwargs):\n"
+                "    raise TypeError('served_profiles_for_identify() got an unexpected keyword argument')\n"),
+        }
+        for label, stub in stubs.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                overlay = self._overlay(tmp, selfheal_stub=stub)
+                probe_file = Path(tmp) / "probe.py"
+                probe_file.write_text(SELFHEAL_FAILURE_PROBE, encoding="utf-8")
+                home = Path(tmp) / "hermes-home"
+                home.mkdir()
+                proc = subprocess.run(
+                    [sys.executable, str(probe_file)], cwd=tmp,
+                    env=self._probe_env(overlay, home),
+                    capture_output=True, text=True, timeout=120)
+                self.assertEqual(proc.returncode, 0,
+                                 f"{label} probe failed rc={proc.returncode}\n"
+                                 f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+                line = next((l for l in proc.stdout.splitlines() if l.startswith("PROBE_JSON:")), None)
+                self.assertIsNotNone(line, f"{label} no probe report:\n{proc.stdout}\n{proc.stderr}")
+                report = json.loads(line[len("PROBE_JSON:"):])
+                self.assertTrue(report["payload_ok"])
+                self.assertEqual(
+                    len(report["warnings"]), 1,
+                    f"{label}: expected exactly one warning across two identify calls, "
+                    f"got {report['warnings']}")
+                self.assertIn("Identify gateway state self-heal failed", report["warnings"][0])
 
     def test_patch_applies_and_patched_modules_import_with_served_profiles(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -226,6 +333,19 @@ class PatchedGatewayIntegrationTests(unittest.TestCase):
                     cwd=overlay, capture_output=True, text=True)
             self.assertEqual(applied.returncode, 0,
                              f"patch failed: {applied.stdout}{applied.stderr}")
+            cs_src = (gw / "control_socket.py").read_text(encoding="utf-8")
+            self.assertRegex(
+                cs_src,
+                r"with contextlib\.suppress\(Exception\):\n"
+                r"        # served_profiles[^\n]*\n"
+                r"        served = \(read_runtime_status\(\) or \{\}\)\.get\(\"served_profiles\"\)\n"
+                r"    try:\n",
+                "served_profiles parsing must stay suppressed while the self-heal runs in its own try")
+            self.assertNotRegex(
+                cs_src,
+                r"with contextlib\.suppress\(Exception\):\n(?:        [^\n]*\n)*?        from gateway\.gateway_state_selfheal",
+                "self-heal import must not sit inside contextlib.suppress")
+            self.assertIn("_warn_identify_selfheal_failed(exc)", cs_src)
             startup_src = (gw / "run_startup.py").read_text(encoding="utf-8")
             guarded = re.search(
                 r"        try:\n((?:            .*\n)+)"

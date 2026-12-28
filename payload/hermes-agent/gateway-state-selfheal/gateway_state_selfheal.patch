@@ -1,11 +1,39 @@
 diff --git a/gateway/control_socket.py b/gateway/control_socket.py
 --- a/gateway/control_socket.py
 +++ b/gateway/control_socket.py
-@@ -218,7 +218,14 @@
+@@ -29,6 +29,21 @@
+ 
+ logger = logging.getLogger(__name__)
+ 
++# One-time guard so a broken identify self-heal logs its warning once, not on every request.
++_identify_selfheal_warned = False
++
++
++def _warn_identify_selfheal_failed(exc: BaseException) -> None:
++    """Log once when the identify self-heal import or call fails, never silently."""
++    global _identify_selfheal_warned
++    if _identify_selfheal_warned:
++        return
++    _identify_selfheal_warned = True
++    logger.warning(
++        "Identify gateway state self-heal failed; served_profiles may be missing (%s: %s)",
++        type(exc).__name__, exc, exc_info=True)
++
++
+ CONTROL_PROTOCOL_VERSION = 1
+ _SOCKET_FILENAME = "gateway.sock"
+ _POINTER_FILENAME = "gateway.sock.path"
+@@ -216,11 +231,25 @@
+         "supervisor": supervisor, "launch_supervisor": supervisor, **_get_code_identity_fields()}
+     from gateway.run_sessions_only import identity_fields
      payload.update(identity_fields())  # ``sessions_only: true`` only on such a gateway
++    served = None
      with contextlib.suppress(Exception):
          # served_profiles (multiplex mode) is stamped into runtime status by the runner.
--        served = (read_runtime_status() or {}).get("served_profiles")
+         served = (read_runtime_status() or {}).get("served_profiles")
+-        if isinstance(served, list) and served:
+-            payload["served_profiles"] = served
++    try:
 +        # Self-heal a missing or corrupt gateway_state.json from this live process's in-memory
 +        # snapshot before answering: without it an attaching client loses the served set, falls
 +        # back to the held gateway.lock as "starting" and waits out its whole startup deadline.
@@ -14,9 +42,15 @@ diff --git a/gateway/control_socket.py b/gateway/control_socket.py
 +        served = served_profiles_for_identify(
 +            _get_process_hermes_home(), snapshot=in_memory_runtime_status(),
 +            live_pid_check=_live_pid_from_record)
-         if isinstance(served, list) and served:
-             payload["served_profiles"] = served
++    except Exception as exc:
++        # Narrow try: a failed import (module not deployed, missing status helpers) or a failed
++        # call (signature drift) is logged once instead of silently restoring the old hang.
++        _warn_identify_selfheal_failed(exc)
++    if isinstance(served, list) and served:
++        payload["served_profiles"] = served
      return payload
+ 
+ 
 diff --git a/gateway/run_startup.py b/gateway/run_startup.py
 --- a/gateway/run_startup.py
 +++ b/gateway/run_startup.py

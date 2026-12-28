@@ -47,7 +47,11 @@ or truncated while the gateway process was still alive.
     runtime snapshot (deep copy, never re-read from disk).
   - `gateway/control_socket.py`: `build_identify_payload` calls
     `served_profiles_for_identify(...)` instead of reading only the disk file, so the identify
-    answer self-heals a missing/corrupt state file before replying.
+    answer self-heals a missing/corrupt state file before replying. The `served_profiles` parse
+    from disk keeps its `contextlib.suppress(Exception)`; the self-heal import and call sit in
+    their own `try/except` that logs a one-time `logger.warning` (with `exc_info`) when the
+    module is missing, a status helper is missing or the call signature drifts, so a broken
+    self-heal never degrades silently back to the old identify hang.
   - `gateway/run_startup.py`: calls `ensure_startup_state(...)` in its own guarded
     `try/except` right before the initial "starting" status write. An import or heal failure
     logs a warning and continues, so the starting status write is never skipped.
@@ -56,20 +60,24 @@ or truncated while the gateway process was still alive.
   the real apply requires `--i-have-boss-ok` (Boss OK gate), backs up the touched files, copies
   the module into `gateway/`, applies the patch, compiles the results and rolls back on any
   failure.
-- `payload/hermes-agent/gateway-state-selfheal/test_gateway_state_selfheal.py`: 34 stdlib unit
+- `payload/hermes-agent/gateway-state-selfheal/test_gateway_state_selfheal.py`: 39 stdlib unit
   tests for the module policy.
-- `payload/hermes-agent/gateway-state-selfheal/test_gateway_patch_integration.py` (10 stdlib
+- `payload/hermes-agent/gateway-state-selfheal/test_gateway_patch_integration.py` (11 stdlib
   tests): applies the patch to a hermes-agent gateway tree in a temp overlay (tree from
   `HERMES_AGENT_ROOT`, the repo payload dir, the deployed `C:\hermes\payload\hermes-agent`,
   or the committed stub tree under `fixtures/gateway-tree` so hosted CI runs the tests instead
   of skipping them),
   imports the PATCHED `gateway.status` and `gateway.control_socket`, asserts
   `_get_process_hermes_home`, `_live_pid_from_record`, `_build_pid_record` and
-  `in_memory_runtime_status` exist with matching call signatures, asserts the startup self-heal
+  `in_memory_runtime_status` exist with matching call signatures, asserts `served_profiles`
+  parsing keeps its `contextlib.suppress` while the self-heal import and call run in their own
+  `try/except` that logs one warning, asserts a failing self-heal import or call emits exactly
+  one warning across two identify calls, asserts the startup self-heal
   sits in its own guarded try/except that logs and continues before the initial status write,
   and asserts `build_identify_payload()` returns `served_profiles` after a missing state file
   is healed from the live snapshot. Also tests the installer Boss OK gate, a temp-copy
-  install, and that the fixture stub tree is picked when no real tree exists.
+  install, that installer `--check`/`apply` leave no bytecode in the target tree, and that the
+  fixture stub tree is picked when no real tree exists.
 - `payload/hermes-agent/gateway-state-selfheal/fixtures/gateway-tree/gateway/`: minimal stub of
   `status.py`, `control_socket.py` and `run_startup.py` containing the patch hunk context and
   the functions the patched code and probe import, used on hosted CI with no hermes-agent tree.

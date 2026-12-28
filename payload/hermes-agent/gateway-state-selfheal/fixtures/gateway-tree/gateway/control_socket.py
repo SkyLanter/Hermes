@@ -4,8 +4,15 @@ Only build_identify_payload and its hunk context are modelled here.
 """
 
 import contextlib
+import logging
 
 from gateway.status import read_runtime_status
+
+logger = logging.getLogger(__name__)
+
+CONTROL_PROTOCOL_VERSION = 1
+_SOCKET_FILENAME = "gateway.sock"
+_POINTER_FILENAME = "gateway.sock.path"
 
 
 def identity_fields():
