@@ -18,6 +18,12 @@ Covers:
   G. one failing job finalizer cannot kill the poll pass (other jobs still finalize)
   H. loop keeps running after a cycle raises
   I. 3-day cleanup never deletes a live job's state or folder
+  L. a running job tree survives the worker process exiting and is adopted by the next worker
+  M. sweep spares another job's process whose command line mentions this job's folder
+  N. one brief that fails to launch does not block the next good brief in the same cycle
+  O. a brief that keeps failing to launch gets a failed state and is set aside (not deleted)
+  P. finalize keeps the key in RUNNING when the state save fails
+  Q. the PowerShell CIM sweep fallback follows the same owner-scoped rules
 """
 import ctypes
 import importlib.util
@@ -137,6 +143,26 @@ class WorkerLifecycleBase(unittest.TestCase):
         b.write_text("title: lifecycle test\nkind: coding\n", encoding="utf-8")
         return b
 
+    def _spawn_orphan_tree(self, name):
+        """Start a root python process that spawns a long-lived child and exits. Returns (root_pid, child_pid);
+        the child stays alive and its ParentProcessId still points at the dead root."""
+        pidfile = self.tmp / (name + ".childpid")
+        scr = self._write_script(name + ".py",
+            "import subprocess, sys, time, pathlib\n"
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+            "pathlib.Path(sys.argv[1]).write_text(str(p.pid))\n"
+            "time.sleep(0.2)\n")
+        root = subprocess.Popen([sys.executable, str(scr), str(pidfile)])
+        self.procs.append(root)
+        root.wait(timeout=20)
+        end = time.time() + 10
+        while not pidfile.exists() and time.time() < end:
+            time.sleep(0.05)
+        self.assertTrue(pidfile.exists(), "orphan tree child pid file missing")
+        child = int(pidfile.read_text())
+        self.pids_to_kill.append(child)
+        return root.pid, child
+
 
 class TestWindowsProcessLifecycle(WorkerLifecycleBase):
     @unittest.skipUnless(WIN, "Windows Job Objects and PowerShell CIM required")
@@ -246,6 +272,8 @@ class TestWindowsProcessLifecycle(WorkerLifecycleBase):
         sib = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", str(sib_dir)])
         self.procs.append(sib)
         self.pids_to_kill.append(sib.pid)
+        # the spawned process is the recorded root (live running state) of its own job wc-job-10
+        w.save_json(w.STATE / "wc-job-10.json", {"state": "running", "pid": sib.pid, "started": time.time()})
         time.sleep(0.4)
         self.assertEqual(w.reap_job_python("wc-job-1"), 0, "sweep for wc-job-1 must not match wc-job-10")
         self.assertTrue(w.pid_alive(sib.pid), "sibling job wc-job-10 was killed by wc-job-1 cleanup")
@@ -258,16 +286,12 @@ class TestWindowsProcessLifecycle(WorkerLifecycleBase):
     def test_d_adopted_job_end_cleans_children_and_records(self):
         w = self.w
         key = "wc-adopt-1"
-        job_work = w.JOBS / key / "work"
-        job_work.mkdir(parents=True, exist_ok=True)
-        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", str(job_work)])
-        self.procs.append(child)
-        self.pids_to_kill.append(child.pid)
-        time.sleep(0.4)
-        w.save_json(w.STATE / (key + ".json"), {"state": "running", "pid": 999999, "started": time.time() - 30})
-        w.ADOPTED[key] = 999999
+        root_pid, child = self._spawn_orphan_tree("adopt_spawner")
+        self.assertTrue(w.pid_alive(child))
+        w.save_json(w.STATE / (key + ".json"), {"state": "running", "pid": root_pid, "started": time.time() - 30})
+        w.ADOPTED[key] = root_pid
         w.poll_adopted()
-        self.assertTrue(wait_dead(child.pid), "adopted job end must sweep leftover children")
+        self.assertTrue(wait_dead(child), "adopted job end must sweep leftover children")
         st = w.load_json(w.STATE / (key + ".json"), {})
         self.assertEqual(st.get("state"), "done")
         self.assertTrue(st.get("adopted"))
@@ -278,22 +302,119 @@ class TestWindowsProcessLifecycle(WorkerLifecycleBase):
     def test_e_stale_running_state_reconciled_to_lost(self):
         w = self.w
         key = "wc-lost-1"
-        job_work = w.JOBS / key / "work"
-        job_work.mkdir(parents=True, exist_ok=True)
-        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", str(job_work)])
-        self.procs.append(child)
-        self.pids_to_kill.append(child.pid)
-        time.sleep(0.4)
-        w.save_json(w.STATE / (key + ".json"), {"state": "running", "pid": 888888, "started": time.time() - 300,
+        root_pid, child = self._spawn_orphan_tree("lost_spawner")
+        self.assertTrue(w.pid_alive(child))
+        w.save_json(w.STATE / (key + ".json"), {"state": "running", "pid": root_pid, "started": time.time() - 300,
                                                 "worker_pid": 424242})
         fixed = w.reconcile_dead_states()
         self.assertIn(key, fixed)
         st = w.load_json(w.STATE / (key + ".json"), {})
         self.assertEqual(st.get("state"), "lost")
         self.assertTrue(st.get("ended"))
-        self.assertTrue(wait_dead(child.pid), "stale job's leftover child must be swept")
+        self.assertTrue(wait_dead(child), "stale job's leftover child must be swept")
         rep = w.report()
         self.assertEqual(rep["jobs"][key]["state"], "lost")
+
+    @unittest.skipUnless(WIN, "Windows PowerShell CIM sweep required")
+    def test_m_sweep_spares_other_job_whose_command_line_mentions_folder(self):
+        w = self.w
+        own = "wc-own-1"
+        other = "wc-other-1"
+        own_work = w.JOBS / own / "work"
+        own_work.mkdir(parents=True, exist_ok=True)
+        # another job's process carries this job's folder path in its arguments (its brief mentions it)
+        oth = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", str(own_work) + "\\"])
+        self.procs.append(oth)
+        self.pids_to_kill.append(oth.pid)
+        w.save_json(w.STATE / (other + ".json"), {"state": "running", "pid": oth.pid, "started": time.time()})
+        w.RUNNING[other] = oth
+        time.sleep(0.4)
+        self.assertEqual(w.reap_job_python(own), 0, "argument mention alone must not match a process")
+        self.assertTrue(w.pid_alive(oth.pid), "other running job must not be killed by this job's sweep")
+        # even with no live state file, a bare command-line mention is not ownership
+        (w.STATE / (other + ".json")).unlink()
+        w.RUNNING.pop(other, None)
+        self.assertEqual(w.reap_job_python(own), 0)
+        self.assertTrue(w.pid_alive(oth.pid))
+
+    @unittest.skipUnless(WIN, "Windows PowerShell CIM sweep required")
+    def test_q_powershell_fallback_sweep_is_owner_scoped(self):
+        w = self.w
+        w.psutil = None  # force the PowerShell CIM fallback
+        key = "wc-ps-1"
+        other = "wc-ps-other-1"
+        own_work = w.JOBS / key / "work"
+        own_work.mkdir(parents=True, exist_ok=True)
+        root_pid, child = self._spawn_orphan_tree("ps_spawner")
+        self.assertTrue(w.pid_alive(child))
+        w.save_json(w.STATE / (key + ".json"), {"state": "running", "pid": root_pid, "started": time.time()})
+        oth = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", str(own_work) + "\\"])
+        self.procs.append(oth)
+        self.pids_to_kill.append(oth.pid)
+        w.save_json(w.STATE / (other + ".json"), {"state": "running", "pid": oth.pid, "started": time.time()})
+        time.sleep(0.4)
+        n = w.reap_job_python(key)
+        self.assertGreaterEqual(n, 1)
+        self.assertTrue(wait_dead(child), "PowerShell fallback must kill this job's orphan child")
+        self.assertTrue(w.pid_alive(oth.pid), "PowerShell fallback must spare another running job")
+
+    @unittest.skipUnless(WIN, "Windows Job Objects and PowerShell CIM required")
+    def test_l_job_survives_worker_exit_and_is_adopted(self):
+        w = self.w
+        key = "wc-survive-1"
+        sleep_scr = self._write_script("survive_sleep.py",
+            "import subprocess, sys, time, pathlib\n"
+            "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+            "pathlib.Path(sys.argv[1]).write_text(str(__import__('os').getpid()) + ' ' + str(g.pid))\n"
+            "time.sleep(120)\n")
+        pidfile = self.tmp / "survive.pids"
+        wcfg = dict(self.cfg)
+        (self.tmp / "worker.json").write_text(json.dumps(wcfg), encoding="utf-8")
+        launcher = self._write_script("worker_child.py",
+            "import importlib.util, json, os, sys\n"
+            "from pathlib import Path\n"
+            "worker_py, base, jobs, key, target, pidfile = sys.argv[1:7]\n"
+            "spec = importlib.util.spec_from_file_location('wchild', worker_py)\n"
+            "w = importlib.util.module_from_spec(spec); spec.loader.exec_module(w)\n"
+            "w.BASE = Path(base); w.INBOX = w.BASE / 'inbox'; w.STATE = w.BASE / 'state'\n"
+            "w.WRITER = w.BASE / 'writer'; w.JOBS = Path(jobs); w.SHARED = w.BASE / 'shared'\n"
+            "w.LOG = w.BASE / 'worker.log'; w.CFG = w.BASE / 'worker.json'\n"
+            "for d in (w.INBOX, w.STATE, w.WRITER, w.JOBS, w.SHARED): d.mkdir(parents=True, exist_ok=True)\n"
+            "w.scar_busy = lambda cfg: False; w.brief_is_hard = lambda t: False\n"
+            "w.touch_heartbeat = lambda *a, **k: None; w.init_heartbeat = lambda *a, **k: None\n"
+            "w.schedule_job_title = lambda *a, **k: None\n"
+            "w.build_hermes_cmd = lambda cfg, text, d: [sys.executable, target, pidfile]\n"
+            "b = w.INBOX / (key + '.md'); b.write_text('title: survive\\nkind: coding\\n')\n"
+            "cfg = {'hermes_cmd': [sys.executable], 'hermes_home': str(w.BASE / 'hh'),\n"
+            "       'job_profile': 'hermes-slave', 'env': {}}\n"
+            "ok = w.start_job(key, b, cfg)\n"
+            "print('STARTED', ok, flush=True)\n"
+            "os._exit(0)\n")
+        r = subprocess.run([sys.executable, str(launcher), str(WORKER_PY), str(self.tmp), str(w.JOBS),
+                            key, str(sleep_scr), str(pidfile)], capture_output=True, text=True, timeout=90)
+        self.assertEqual(r.returncode, 0, r.stderr[-500:])
+        self.assertIn("STARTED True", r.stdout)
+        end = time.time() + 10
+        while not pidfile.exists() and time.time() < end:
+            time.sleep(0.05)
+        self.assertTrue(pidfile.exists(), "job never wrote its pid")
+        job_pid, grand_pid = (int(x) for x in pidfile.read_text().split())
+        self.pids_to_kill.extend([job_pid, grand_pid])
+        time.sleep(0.5)
+        self.assertTrue(w.pid_alive(job_pid), "job process died when the worker process exited (kill-on-close?)")
+        self.assertTrue(w.pid_alive(grand_pid), "job grandchild died when the worker process exited")
+        adopted = w.adopt_running_jobs()
+        self.assertIn(key, adopted)
+        self.assertEqual(w.ADOPTED.get(key), job_pid)
+        st = w.load_json(w.STATE / (key + ".json"), {})
+        self.assertEqual(st.get("state"), "running")
+        # explicit termination at normal job end still kills the whole tree
+        w.JOB_HANDLES.clear()
+        w.ADOPTED.pop(key, None)
+        w.RUNNING.clear()
+        w.cleanup_job_processes(key, job_pid, sweep=True)
+        self.assertTrue(wait_dead(job_pid), "explicit cleanup must kill the surviving job root")
+        self.assertTrue(wait_dead(grand_pid), "explicit cleanup must kill the surviving job child")
 
 
 class TestLifecycleLogic(WorkerLifecycleBase):
@@ -377,6 +498,63 @@ class TestLifecycleLogic(WorkerLifecycleBase):
         self.assertTrue((w.JOBS / live).exists(), "live job folder must not be deleted")
         self.assertFalse((w.STATE / (old + ".json")).exists(), "old finished job state should be cleaned")
         self.assertFalse((w.JOBS / old).exists(), "old finished job folder should be cleaned")
+
+
+    def test_n_per_brief_launch_failure_does_not_block_next_brief(self):
+        w = self.w
+        (w.CFG).write_text(json.dumps(self.cfg), encoding="utf-8")
+        bad_key, good_key = "wc-badbrief-1", "wc-goodbrief-1"
+        bad = self._brief(bad_key)
+        os.utime(bad, (time.time() - 20, time.time() - 20))
+        good = self._brief(good_key)
+        w.build_hermes_cmd = (lambda cfg, text, d: [str(self.tmp / "nope-missing.exe")] if d.name == bad_key
+                              else [sys.executable, "-c", "import time; time.sleep(30)"])
+        w.run_cycle()
+        self.assertIn(good_key, w.RUNNING, "a second good brief must still start after one brief fails to launch")
+        self.assertTrue(bad.exists(), "failed brief stays in the inbox while attempts remain")
+        self.assertEqual(w.LAUNCH_ATTEMPTS.get(bad_key), 1)
+        p = w.RUNNING.pop(good_key)
+        p.kill()
+        try:
+            p.wait(timeout=5)
+        except Exception:
+            pass
+
+    def test_o_brief_set_aside_after_max_launch_attempts(self):
+        w = self.w
+        (w.CFG).write_text(json.dumps(self.cfg), encoding="utf-8")
+        key = "wc-badbrief-2"
+        bad = self._brief(key)
+        w.build_hermes_cmd = lambda cfg, text, d: [str(self.tmp / "nope-missing.exe")]
+        for i in range(w.LAUNCH_FAIL_MAX):
+            w.run_cycle()
+        st = w.load_json(w.STATE / (key + ".json"), {})
+        self.assertEqual(st.get("state"), "failed")
+        self.assertFalse(bad.exists(), "brief must be moved out of the inbox after max attempts")
+        aside = w.INBOX / "set-aside" / (key + ".md")
+        self.assertTrue(aside.exists(), "brief must be set aside, never deleted")
+        self.assertNotIn(key, w.LAUNCH_ATTEMPTS)
+
+    def test_p_finalize_keeps_running_key_when_state_save_fails(self):
+        w = self.w
+        key = "wc-savefail-1"
+        w.save_json(w.STATE / (key + ".json"), {"state": "running", "pid": 12345, "started": time.time()})
+        class FakeP:
+            def poll(self): return 0
+        w.RUNNING[key] = FakeP()
+        w.cleanup_job_processes = lambda *a, **k: {"job_object": False, "swept": 0}
+        w.finish_swarm_io = lambda *a, **k: None
+        real_save = w.save_json
+        def bad_save(p, data):
+            raise OSError("disk full")
+        w.save_json = bad_save
+        with self.assertRaises(OSError):
+            w.finalize_running_job(key, 0)
+        self.assertIn(key, w.RUNNING, "key must stay in RUNNING while the state save has failed")
+        w.save_json = real_save
+        w.finalize_running_job(key, 0)
+        self.assertNotIn(key, w.RUNNING)
+        self.assertEqual(w.load_json(w.STATE / (key + ".json"), {}).get("state"), "done")
 
 
 if __name__ == "__main__":
