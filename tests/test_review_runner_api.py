@@ -63,16 +63,18 @@ class TestReviewRunnerApi(unittest.TestCase):
             o1 = rr.launch(od, {"work_id": "W-20261226-160320-fd8845"},
                            settings=settings, starter=lambda *a: calls.append(a))
             o2 = rr.launch(od, {"work_id": "W-20261226-160320-fd8845",
-                                "reviewer": {"round": 2}},
+                                "reviewer": {"round": 2, "errors": 0}},
                            settings=settings, starter=lambda *a: calls.append(a))
             o4 = rr.launch(od, {"work_id": "W-20261226-160320-fd8845",
-                                "reviewer": {"round": 2, "errors": ["timeout"]}},
+                                "reviewer": {"round": 2, "errors": 1}},
                            settings=settings, starter=lambda *a: calls.append(a))
             o3 = rr.launch(od, {"work_id": "W-OTHER"}, settings=settings,
                            starter=lambda *a: calls.append(a))
             self.assertNotEqual(o1, o2, "fix rounds must not overwrite each other")
-            self.assertNotEqual(o2, o4, "retry errors must not overwrite the round's verdict")
-            self.assertIn("-r2", o2.name)
+            self.assertNotEqual(o2, o4, "retry attempts must not overwrite the round's verdict")
+            self.assertEqual(o1.name, "W-20261226-160320-fd8845-r1-a0.json")
+            self.assertEqual(o2.name, "W-20261226-160320-fd8845-r2-a0.json")
+            self.assertEqual(o4.name, "W-20261226-160320-fd8845-r2-a1.json")
             self.assertNotEqual(o1, o3, "different plans must not overwrite each other")
             self.assertTrue(o1.name.startswith("W-20261226-160320-fd8845"))
 
@@ -95,6 +97,41 @@ class TestReviewRunnerApi(unittest.TestCase):
             self.assertTrue(rr.busy(out.parent))
             self.assertEqual(len(calls), 1)
 
+    def test_stale_lock_is_ignored_but_fresh_lock_is_busy(self):
+        import os
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            lock = d / "x.lock"
+            lock.write_text("999999", encoding="utf-8")
+            self.assertTrue(rr.busy(d))
+            old = rr.time.time() - rr.LOCK_STALE_S - 10
+            os.utime(lock, (old, old))
+            self.assertFalse(rr.busy(d), "a stale lock must not block reviews forever")
+
+    def test_run_removes_start_lock(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            out = d / "reviews" / "W-1-r1-a0.json"
+            out.parent.mkdir(parents=True)
+            out.with_name(out.name + ".lock").write_text("123", encoding="utf-8")
+            job = d / "job"
+            job.mkdir()
+            (job / "brief.md").write_text("title: x", encoding="utf-8")
+            result = job / "result.md"
+            result.write_text("Verdict: PASS", encoding="utf-8")
+            plan_file = d / "plan.json"
+            plan_file.write_text('{"work_id": "W-1", "results": ["%s"]}' % str(result).replace("\\", "/"), encoding="utf-8")
+            settings_file = d / "settings.json"
+            settings_file.write_text('{"enabled": true, "reviewers": [{"name": "ds", "provider": "custom:openkodo", "model": "deepseek-v4.1-flash-1214", "cli": "hermes"}]}', encoding="utf-8")
+            class R:
+                returncode = 0
+                stdout = b"REVIEW: PASS\n"
+                stderr = b""
+            body = rr.run(plan_file, settings_file, out, runner=lambda *a, **k: R(), check_cli=False)
+            self.assertEqual(body["status"], "ok")
+            self.assertFalse(out.with_name(out.name + ".lock").exists(),
+                             "run() must clear the start() lock when it finishes")
+
     def test_launch_enabled_starts_runner(self):
         with tempfile.TemporaryDirectory() as t:
             od = Path(t)
@@ -106,7 +143,7 @@ class TestReviewRunnerApi(unittest.TestCase):
             settings = {"enabled": True, "reviewers": [
                 {"name": "opus", "provider": "claude-cli", "model": "opus-5.6", "cli": rr.reviewer_slot.CLAUDE_EXE}]}
             out = rr.launch(od, {"stem": "piece1"}, settings=settings, starter=starter)
-            self.assertEqual(out, od / "reviews" / "piece1.out.json")
+            self.assertEqual(out, od / "reviews" / "piece1-r1-a0.json")
             self.assertEqual(len(called), 1)
             self.assertTrue((od / "reviews").is_dir())
 
