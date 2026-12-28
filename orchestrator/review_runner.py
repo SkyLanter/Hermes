@@ -255,12 +255,17 @@ def run(plan_file, settings_file, out_file, runner=subprocess.run, check_cli=Non
     tmp = out_file.with_name(out_file.name + ".tmp")
     tmp.write_text(json.dumps(body), encoding="utf-8")
     os.replace(tmp, out_file)
+    try:
+        out_file.with_name(out_file.name + ".lock").unlink()
+    except OSError:
+        pass
     return body
 
 
 def start(root: Path, plan: dict, settings: dict, out_path: Path):
     """Default starter used by reviewer_gate: detached, returns at once."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.with_name(out_path.name + ".lock").write_text(str(os.getpid()), encoding="utf-8")
     cfg = out_path.with_suffix(".settings")
     cfg.write_text(json.dumps(settings), encoding="utf-8")
     snap = out_path.with_suffix(".plan")
@@ -344,14 +349,22 @@ def launch(od, plan, folders=None, settings=None, starter=None):
     od = Path(od)
     reviews = od / "reviews"
     reviews.mkdir(parents=True, exist_ok=True)
-    # Real plans carry work_id (not stem/name); a fix round appends its round number so plans
-    # and rounds never overwrite each other's verdict, settings and plan snapshot files.
+    # Real plans carry work_id (not stem/name); the reviewer round and error/retry count
+    # (plan["reviewer"]["round"], plan["reviewer"]["errors"], or top-level round/review_round)
+    # are part of the key so plans and rounds never overwrite each other's verdict files.
     stem = str(plan.get("stem") or plan.get("work_id") or plan.get("name") or "plan")
     stem = re.sub(r"[^A-Za-z0-9_.-]", "-", stem)
+    rv = plan.get("reviewer") if isinstance(plan.get("reviewer"), dict) else {}
     rnd = plan.get("review_round", plan.get("round"))
+    if rnd in (None, ""):
+        rnd = rv.get("round")
+    tag = ""
     if rnd not in (None, ""):
-        stem = f"{stem}-r{re.sub(r'[^A-Za-z0-9_.-]', '-', str(rnd))}"
-    out = reviews / (stem + ".out.json")
+        tag += f"-r{re.sub(r'[^A-Za-z0-9_.-]', '-', str(rnd))}"
+    errs = rv.get("errors")
+    if isinstance(errs, list) and errs:
+        tag += f"-e{len(errs)}"
+    out = reviews / (stem + tag + ".out.json")
     (starter or start)(od, plan, settings, out)
     return out
 

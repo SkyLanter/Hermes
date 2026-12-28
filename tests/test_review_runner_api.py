@@ -62,13 +62,38 @@ class TestReviewRunnerApi(unittest.TestCase):
                 {"name": "opus", "provider": "claude-cli", "model": "opus-5.6", "cli": rr.reviewer_slot.CLAUDE_EXE}]}
             o1 = rr.launch(od, {"work_id": "W-20261226-160320-fd8845"},
                            settings=settings, starter=lambda *a: calls.append(a))
-            o2 = rr.launch(od, {"work_id": "W-20261226-160320-fd8845", "review_round": 2},
+            o2 = rr.launch(od, {"work_id": "W-20261226-160320-fd8845",
+                                "reviewer": {"round": 2}},
+                           settings=settings, starter=lambda *a: calls.append(a))
+            o4 = rr.launch(od, {"work_id": "W-20261226-160320-fd8845",
+                                "reviewer": {"round": 2, "errors": ["timeout"]}},
                            settings=settings, starter=lambda *a: calls.append(a))
             o3 = rr.launch(od, {"work_id": "W-OTHER"}, settings=settings,
                            starter=lambda *a: calls.append(a))
             self.assertNotEqual(o1, o2, "fix rounds must not overwrite each other")
+            self.assertNotEqual(o2, o4, "retry errors must not overwrite the round's verdict")
+            self.assertIn("-r2", o2.name)
             self.assertNotEqual(o1, o3, "different plans must not overwrite each other")
             self.assertTrue(o1.name.startswith("W-20261226-160320-fd8845"))
+
+    def test_start_writes_lock_marker_and_run_clears_it(self):
+        with tempfile.TemporaryDirectory() as t:
+            od = Path(t)
+            out = od / "reviews" / "x.out.json"
+            calls = []
+            class FakePopen:
+                def __init__(self, argv, **kw):
+                    calls.append(argv)
+            old_io, old_popen = rr.subprocess.Popen, None
+            rr.subprocess.Popen = FakePopen
+            try:
+                rr.start(od, {"work_id": "W-1"}, {"enabled": True}, out)
+            finally:
+                rr.subprocess.Popen = old_io
+            lock = out.with_name(out.name + ".lock")
+            self.assertTrue(lock.exists())
+            self.assertTrue(rr.busy(out.parent))
+            self.assertEqual(len(calls), 1)
 
     def test_launch_enabled_starts_runner(self):
         with tempfile.TemporaryDirectory() as t:
