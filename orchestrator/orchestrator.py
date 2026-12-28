@@ -2088,7 +2088,11 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
                         rec["stem"] = stem
                         b["terminal_failure"] = rec
                         plan.setdefault("terminal_failures", []).append(rec)
-                        plan["terminal_failure"] = rec
+                        # Keep the first terminal failure as the plan summary; the full
+                        # history stays in terminal_failures so later pieces do not overwrite it.
+                        if not plan.get("terminal_failure"):
+                            plan["terminal_failure"] = rec
+                        save_plan(root, plan, old=prev, cache=cache)  # persist right away, not only at end of tick
                         log(f"RECOVERY terminal failure {plan.get('work_id')}/{stem}: {reason} "
                             f"(retry cap {max_retries} reached)")
                     continue  # retry cap reached: the piece stays a real problem

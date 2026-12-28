@@ -274,6 +274,64 @@ class TestBlockedPieceRecovery(unittest.TestCase):
         self.h.advance()
         self.assertEqual(self.h.read_plan()["briefs"][0]["stem"], s1 + "r2")
 
+    def test_multiple_terminal_failures_keep_history_and_persist_each_branch(self):
+        s1, s2 = "o-cccccccccccc-p1s1", "o-cccccccccccc-p1s2"
+        self.h.write_plan([dict(self.h.brief(s1), retry_count=2),
+                           dict(self.h.brief(s2), retry_count=2)])
+        self.h.add_result(s1, "failed", None)
+        self.h.add_result(s2, "failed", None)
+        real_save = O.save_plan
+        snapshots = []
+
+        def counting_save(root, plan, *a, **k):
+            snapshots.append((len(plan.get("terminal_failures") or []),
+                              [r["stem"] for r in plan.get("terminal_failures") or []],
+                              (plan.get("terminal_failure") or {}).get("stem")))
+            return real_save(root, plan, *a, **k)
+
+        O.save_plan = counting_save
+        try:
+            self.h.advance()
+        finally:
+            O.save_plan = real_save
+        plan = self.h.read_plan()
+        self.assertEqual([r["stem"] for r in plan["terminal_failures"]], [s1, s2],
+                         "every piece terminal failure stays in the plan history")
+        self.assertEqual(plan["terminal_failure"]["stem"], s1,
+                         "the first piece's terminal failure summary is not overwritten")
+        self.assertIn("retry cap (2) reached", plan["terminal_failure"]["reason"])
+        # A save_plan call happens inside each terminal-failure branch (2) plus the tick save (1).
+        self.assertGreaterEqual(len(snapshots), 3, "plan is saved right inside each terminal branch")
+        self.assertEqual([s[0] for s in snapshots[:3]], [1, 2, 2],
+                         "first branch saved after piece 1, second after piece 2")
+        self.assertEqual([s[2] for s in snapshots[:3]], [s1, s1, s1],
+                         "summary saved is the first piece's on every save")
+
+    def test_relaunch_save_failure_is_logged_and_flagged(self):
+        reports = []
+
+        def bad_save(wid, plan):
+            raise OSError("disk full")
+
+        class Ops:
+            def relaunch(self, wid, plan):
+                pass
+
+            def get_plan(self, wid):
+                return {"state": "blocked"}
+
+        plan = {"work_id": "W-BLK-FAIL", "state": "blocked", "note": "worker timed out"}
+        st = {"relaunches": {"W-BLK-FAIL": {"count": W.RELAUNCH_LIMIT, "at": 0}}}
+        self.assertEqual(
+            W.relaunch_blocked([plan], st, Ops().relaunch, Ops().get_plan, 1000.0,
+                               save_plan=bad_save, report=reports.append), [])
+        self.assertIn("terminal_failure", plan)
+        self.assertTrue(plan.get("terminal_failure_persist_failed"),
+                        "a failed persist leaves a visible flag on the plan")
+        self.assertIn("OSError: disk full", plan.get("terminal_failure_persist_error", ""))
+        self.assertTrue(any("save_plan ERROR" in r and "W-BLK-FAIL" in r and "disk full" in r
+                            for r in reports), "save failure is logged, not swallowed")
+
     def test_blocked_plan_relaunch_is_bounded_and_reports_terminal(self):
         class Ops:
             def __init__(self):
