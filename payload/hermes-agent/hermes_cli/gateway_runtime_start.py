@@ -13,7 +13,10 @@ from hermes_cli._subprocess_compat import (
 )
 from hermes_cli.gateway_launchd_runtime import GatewayJob, start_gateway_job
 from hermes_cli.gateway_runtime_service import RuntimeStartError, remaining
-from hermes_cli._spawn_fallback import spawn_detached_with_fallback
+from hermes_cli._spawn_fallback import (
+    is_job_object_breakaway_refusal,
+    spawn_detached_with_fallback,
+)
 from hermes_cli._startup_fast import project_root_str
 
 
@@ -221,9 +224,11 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
                 fallback_flags=_fallback_detach_flags(detach_kwargs),
                 on_fallback=lambda: env.__setitem__(_WINDOWS_GATEWAY_BREAKAWAY_ENV, "0"))
         except OSError as exc:
-            # WinError 5 that survived the fallback means the job refused even the in-job launch.
+            # Only call it a job-object breakaway refusal when the parent is confirmed to
+            # be inside a job object; any other access-denied refusal (executable ACL,
+            # security software) keeps the raw OS refusal as spawn_failed.
             reason = ("windows_breakaway_unavailable"
-                      if getattr(exc, "winerror", None) == 5 else "spawn_failed")
+                      if is_job_object_breakaway_refusal(exc) else "spawn_failed")
             raise RuntimeStartError(reason, detail=os_refusal(exc)) from exc
     # The caller only polls the daemon while it starts. A dashboard or attached client can outlive
     # an idle-exit daemon, which would then stay a zombie of that client.

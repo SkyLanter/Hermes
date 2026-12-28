@@ -348,6 +348,18 @@ class GatewayStartFallbackTest(unittest.TestCase):
         self.assertEqual(self.popen.calls_kwargs[1][1]["creationflags"], FALLBACK_FLAGS)
         self.assertEqual(self.started, [])
 
+    def test_winerror_5_outside_job_object_maps_to_spawn_failed_without_retry(self):
+        with mock.patch.object(sf, "process_in_job_object", lambda: False):
+            self.popen.calls_kwargs = []
+            self.script = [access_denied(5), "UNUSED"]
+            with self.assertRaises(RuntimeStartErrorStub) as ctx:
+                self._call()
+        self.assertEqual(ctx.exception.reason, "spawn_failed")
+        self.assertIn("WinError 5", ctx.exception.detail or "")
+        self.assertEqual(self.popen.call_count, 1)
+        self.assertEqual(self.popen.calls_kwargs[0][1]["creationflags"], DETACH_FLAGS)
+        self.assertEqual(self.started, [])
+
     def test_non_access_denied_error_maps_to_spawn_failed_without_retry(self):
         self.popen.calls_kwargs = []
         self.script = [access_denied(2), "UNUSED"]
