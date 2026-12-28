@@ -277,11 +277,11 @@ class DispatchTest(unittest.TestCase):
             self.assertEqual(out, ["o-x-p1s1"])  # stale orphan file did not consume the only slot
             self.assertEqual(len(list(q.glob("*.md"))), 2)
 
-    def test_old_queue_file_for_live_piece_keeps_slot_without_rewrite(self):
+    def test_stale_queue_file_for_live_piece_is_rewritten_and_dispatched(self):
         with tempfile.TemporaryDirectory() as td:
             q = Path(td)
             target = q / "o-x-p1s1.md"
-            target.write_text("valid brief still waiting for intake", encoding="utf-8")
+            target.write_text("stale old brief intake passed over", encoding="utf-8")
             old = time.time() - hp.QUEUE_SETTLE_S - 60
             os.utime(target, (old, old))
             plan = self._plan(2)
@@ -289,17 +289,16 @@ class DispatchTest(unittest.TestCase):
             calls = []
 
             def writer(b, t):
+                # a real write_brief resets the mtime to now
                 calls.append(b["stem"])
                 t.write_text("brief " + b["stem"], encoding="utf-8")
 
             out = hp.dispatch_ready(plan, {}, q, writer, slots=1, health=health)
-            self.assertEqual(out, [])  # an old live file still holds its slot (no double-dispatch)
-            self.assertEqual(calls, [])  # and is never rewritten (age is never reset)
-            self.assertEqual(target.read_text(encoding="utf-8"), "valid brief still waiting for intake")
-            self.assertFalse((q / "o-x-p1s2.md").exists())
-            # A second call still counts the same file once and rewrites nothing.
-            self.assertEqual(hp.dispatch_ready(plan, {}, q, writer, slots=1, health=health), [])
-            self.assertEqual(calls, [])
+            self.assertEqual(out, ["o-x-p1s1"])
+            self.assertEqual(calls, ["o-x-p1s1"])
+            self.assertEqual(target.read_text(encoding="utf-8"), "brief o-x-p1s1")
+            self.assertTrue(plan["briefs"][0]["queued"])
+            self.assertFalse((q / "o-x-p1s2.md").exists())  # room was decremented: one slot only
 
     def test_fresh_in_flight_queue_file_early_returns_without_rewrite(self):
         with tempfile.TemporaryDirectory() as td:
@@ -330,8 +329,6 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual(hp.QUEUE_SETTLE_S, mod.QUEUE_SETTLE_S)
         self.assertIn("from queue_settle import QUEUE_SETTLE_S",
                       (repo / "device-router" / "dispatcher.py").read_text(encoding="utf-8"))
-        # The dispatcher skips files younger than the settle window, then intakes any older file
-        # on its next tick; the window is not a "file is dead" cutoff.
         dtext = (repo / "device-router" / "dispatcher.py").read_text(encoding="utf-8")
         self.assertIn("time.time() - f.stat().st_mtime < QUEUE_SETTLE_S", dtext)
         self.assertNotRegex(inspect.getsource(hp), r"QUEUE_SETTLE_S\s*=\s*3\.0")
@@ -342,11 +339,16 @@ class DispatchTest(unittest.TestCase):
             plan = self._plan(1)
             health = {"ok": True, "workers": ["nuc2"], "why": "ok"}
             mtime = time.time()
-            for now in (mtime + hp.QUEUE_SETTLE_S - 0.5, mtime + hp.QUEUE_SETTLE_S + 0.5):
-                os.utime(f, (mtime, mtime))
-                self.assertEqual(hp.dispatch_ready(plan, {}, q, lambda b, t: t.write_text("x"),
-                                                   slots=1, health=health, now=now), [])
-                self.assertEqual(f.read_text(encoding="utf-8"), "waiting")
+            os.utime(f, (mtime, mtime))
+            inside = mtime + hp.QUEUE_SETTLE_S - 0.5
+            self.assertEqual(hp.dispatch_ready(plan, {}, q, lambda b, t: t.write_text("x"),
+                                               slots=1, health=health, now=inside), [])
+            self.assertEqual(f.read_text(encoding="utf-8"), "waiting")
+            os.utime(f, (mtime, mtime))
+            outside = mtime + hp.QUEUE_SETTLE_S + 0.5
+            self.assertEqual(hp.dispatch_ready(plan, {}, q, lambda b, t: t.write_text("x"),
+                                               slots=1, health=health, now=outside), ["o-x-p1s1"])
+            self.assertEqual(f.read_text(encoding="utf-8"), "x")
 
     def test_live_queue_file_from_another_plan_still_reserves_a_slot(self):
         with tempfile.TemporaryDirectory() as td:
@@ -392,7 +394,7 @@ class DispatchTest(unittest.TestCase):
             # o-t-p1s1 was queued before its retry retired it, so its queued flag must not hold the slot.
             self.assertEqual(hp.dispatch_ready(plan, {}, q, writer, slots=1, health=health), ["o-t-p1s2"])
 
-    def test_old_queue_file_matching_live_brief_in_another_plan_still_reserves_slot(self):
+    def test_old_queue_file_matching_live_brief_in_another_plan_frees_stale_slot(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             plans = root / "orchestrator" / "plans"
@@ -403,7 +405,7 @@ class DispatchTest(unittest.TestCase):
                 {"stem": "o-y-p1s1", "phase": 1, "kind": "coding", "piece": "p", "queued": True}]}
             (plans / "W-OTHER.json").write_text(json.dumps(other_plan), encoding="utf-8")
             other = q / "o-y-p1s1.md"
-            other.write_text("valid brief from another plan still waiting for intake", encoding="utf-8")
+            other.write_text("stale brief from another plan intake passed over", encoding="utf-8")
             old = time.time() - hp.QUEUE_SETTLE_S - 3600
             os.utime(other, (old, old))
             plan = self._plan(1)
@@ -414,17 +416,20 @@ class DispatchTest(unittest.TestCase):
                 calls.append(b["stem"])
                 target.write_text("brief " + b["stem"], encoding="utf-8")
 
-            # Plan files exist, so liveness (not age) decides: the old file is real waiting work.
-            self.assertEqual(hp.dispatch_ready(plan, {}, q, writer, slots=1, health=health), [])
-            self.assertEqual(calls, [])
-            self.assertEqual(other.read_text(encoding="utf-8"),
-                             "valid brief from another plan still waiting for intake")
-            # A genuinely orphaned old file (no plan holds its stem) still never holds a slot.
+            # Older than the shared settle window: intake already passed it over, so the stale
+            # file holds no slot and the ready piece takes it.
+            self.assertEqual(hp.dispatch_ready(plan, {}, q, writer, slots=1, health=health), ["o-x-p1s1"])
+            self.assertEqual(calls, ["o-x-p1s1"])
+            self.assertEqual((q / "o-x-p1s1.md").read_text(encoding="utf-8"), "brief o-x-p1s1")
+            # A genuinely orphaned old file (no plan holds its stem) never holds a slot either.
+            plan2 = self._plan(1)
+            plan2["briefs"][0]["stem"] = "o-x-p1s2"
             orphan = q / "o-gone-p1s1.md"
             orphan.write_text("orphan", encoding="utf-8")
             os.utime(orphan, (old, old))
-            other.unlink()  # drop the live other-plan file: only the orphan remains
-            self.assertEqual(hp.dispatch_ready(plan, {}, q, writer, slots=1, health=health), ["o-x-p1s1"])
+            other.unlink()
+            (q / "o-x-p1s1.md").unlink()
+            self.assertEqual(hp.dispatch_ready(plan2, {}, q, writer, slots=1, health=health), ["o-x-p1s2"])
 
     def test_running_queued_briefs_are_not_subtracted_twice_from_free_slots(self):
         # Sonnet 5.6 regression: nuc2 reports 8 running jobs (room_limit 14 - 8 = 6), 8 briefs are

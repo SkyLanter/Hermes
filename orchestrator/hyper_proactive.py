@@ -268,11 +268,19 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
             if stem and stem not in retired and stem not in exhausted:
                 live_stems.add(stem)
 
-    counted_file_stems = set()  # queue files counted in in_flight (live, reserved a slot)
+    counted_file_stems = set()  # queue files counted in in_flight (fresh live brief, reserved a slot)
     try:
         for f in Path(queue).glob("*.md"):
+            try:
+                fresh = now - f.stat().st_mtime <= QUEUE_SETTLE_S
+            except OSError:
+                continue
             if f.stem in live_stems:
-                counted_file_stems.add(f.stem)
+                # Younger than the dispatcher settle window: intake has not passed it over yet,
+                # so the file is really waiting and holds its slot. An older file was passed over
+                # by intake: it is stale, holds no slot, and gets rewritten when its piece is due.
+                if fresh:
+                    counted_file_stems.add(f.stem)
                 continue
             if plan_files_found:
                 continue  # no live brief holds this stem: stale orphan, never holds a slot
@@ -281,11 +289,8 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
             if known_dead or f.stem in {b.get("stem") for b in briefs}:
                 continue
             # No plan files readable (standalone caller): fall back to the dispatcher settle window.
-            try:
-                if now - f.stat().st_mtime <= QUEUE_SETTLE_S:
-                    counted_file_stems.add(f.stem)
-            except OSError:
-                continue
+            if fresh:
+                counted_file_stems.add(f.stem)
     except OSError:
         pass
     dispatcher_queued = health.get("queued") if isinstance(health, dict) else 0
@@ -310,11 +315,11 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
 
     def _start(host, b):
         target = Path(queue) / (b["stem"] + ".md")
-        if target.exists():
-            # Live file already waiting: its slot is already reserved, never count it twice and
-            # never rewrite it (a rewrite resets its age and delays the dispatcher intake).
+        if target.exists() and b["stem"] in counted_file_stems:
             b["queued"] = True
-            return
+            return  # fresh file counted in in_flight: its slot was already reserved, never count it twice
+        # Missing file, or a stale/uncounted leftover that held no slot: write (overwrite) it and
+        # take a slot so the piece is actually queued and its room is decremented.
         write_brief(b, target)
         if log:
             log(f"QUEUED {b['stem']} (room {room[0]}/{room_limit})")
