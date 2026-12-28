@@ -46,9 +46,40 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _status_module_state_path() -> Optional[Path]:
+    """The runtime status path the gateway's own status module reads and writes.
+
+    ``gateway.status._get_runtime_status_path()`` is the single source of truth for the file
+    the heartbeat writes and readers read.  Returns None when that module is not importable
+    (standalone unit tests) or its helper fails.
+    """
+    try:
+        from gateway.status import _get_runtime_status_path  # type: ignore
+    except Exception:
+        return None
+    try:
+        path = _get_runtime_status_path()
+    except Exception:
+        return None
+    if not path:
+        return None
+    return Path(path)
+
+
 def state_path(home: str | os.PathLike) -> Path:
-    """``<home>/gateway_state.json`` for a Hermes home directory."""
-    return Path(home) / STATE_FILENAME
+    """Path of the gateway runtime status file for *home*.
+
+    Derived from ``gateway.status._get_runtime_status_path()`` when the status module is
+    importable and its path belongs to *home*, so the heal can never write a different file
+    than readers and the heartbeat use.  Falls back to ``<home>/gateway_state.json`` when
+    there is no status module (standalone use and unit tests) or the helper names another
+    home.
+    """
+    default = Path(home) / STATE_FILENAME
+    resolved = _status_module_state_path()
+    if resolved is not None and _same_home(resolved.parent, home):
+        return resolved
+    return default
 
 
 def _valid_timestamp(value: Any) -> bool:
@@ -224,31 +255,34 @@ def served_profiles_for_identify(
 ) -> Optional[list]:
     """The ``served_profiles`` an identify answer should carry for *home*.
 
-    Valid state file first.  When it is missing or corrupt (or its ``served_profiles`` is not a
-    list), recover the file from the live owner's *snapshot* and answer from that snapshot.
-    Returns None when neither source proves a served set.
+    Valid state file first.  When it is missing or corrupt, or its ``served_profiles`` is not
+    a non-empty list (missing key or an empty ``[]`` written before the runner stamps the
+    served set), recover from the live owner's *snapshot* and answer from that snapshot.
+    Returns None when neither source proves a usable served set.
     """
     kind, payload = classify_state(state_path(home))
     if kind == "ok" and isinstance(payload, dict):
         served = payload.get("served_profiles")
-        if isinstance(served, list):
+        if isinstance(served, list) and served:
             return served
     healed = recover_from_live_owner(
         home, snapshot=snapshot, live_pid_check=live_pid_check, now_iso=now_iso, write_fn=write_fn)
     if healed.get("healed"):
         served = healed["record"].get("served_profiles")
-        if isinstance(served, list):
+        if isinstance(served, list) and served:
             return served
     if kind == "ok" and isinstance(payload, dict) and validate_record(snapshot) \
             and _same_home(snapshot.get("hermes_home"), home):
-        # Valid file that predates the served set (or a file written without it): fill the field
-        # from the proven-live owner's snapshot instead of answering an incomplete identify.
+        # Valid file whose served set is missing or empty (written before the runner stamps
+        # it): fill the field from the proven-live owner's snapshot instead of answering an
+        # incomplete identify.
         try:
             live_pid = live_pid_check(snapshot)
         except Exception:
             live_pid = None
         served = snapshot.get("served_profiles")
-        if live_pid is not None and live_pid == snapshot.get("pid") and isinstance(served, list):
+        if live_pid is not None and live_pid == snapshot.get("pid") \
+                and isinstance(served, list) and served:
             record = dict(payload)
             record["served_profiles"] = served
             # Preserve the disk record's original ``updated_at`` (freshness stamp); mark the

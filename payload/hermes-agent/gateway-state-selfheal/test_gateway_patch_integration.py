@@ -62,6 +62,7 @@ import sys
 
 from gateway import status as st
 from gateway import control_socket as cs
+from gateway import gateway_state_selfheal as heal
 
 for name in ("_get_process_hermes_home", "_live_pid_from_record", "_build_pid_record",
              "in_memory_runtime_status"):
@@ -86,14 +87,31 @@ record["served_profiles"] = served
 record["updated_at"] = "2026-12-27T21:00:00+00:00"
 assert st._live_pid_from_record(record) == os.getpid(), "liveness probe did not accept live record"
 st._runtime_status_state = record
-state_file = home / "gateway_state.json"
+state_file = st._get_runtime_status_path()
+assert state_file == home / "gateway_state.json", (
+    f"_get_runtime_status_path()={state_file} differs from <home>/gateway_state.json={home / 'gateway_state.json'}")
+assert heal.state_path(home) == state_file, (
+    f"heal.state_path({home})={heal.state_path(home)} != status path {state_file}")
 assert not state_file.exists(), "test home must start with no gateway_state.json"
 
 payload = cs.build_identify_payload()
+first_ok = payload.get("served_profiles") == served and state_file.exists()
+
+# A valid state file carrying served_profiles: [] is "no usable served set": identify must
+# fall through to the proven-live snapshot and backfill the file.
+empty_record = dict(record)
+empty_record["served_profiles"] = []
+state_file.write_text(json.dumps(empty_record), encoding="utf-8")
+payload = cs.build_identify_payload()
+backfilled = json.loads(state_file.read_text(encoding="utf-8")).get("served_profiles")
+
 report = {
     "served_profiles": payload.get("served_profiles"),
     "expected": served,
-    "state_healed": state_file.exists(),
+    "state_healed": first_ok,
+    "empty_list_backfilled": backfilled == served and payload.get("served_profiles") == served,
+    "state_path": str(state_file),
+    "heal_state_path": str(heal.state_path(home)),
     "has_identify": callable(getattr(cs, "build_identify_payload", None)),
 }
 print("PROBE_JSON:" + json.dumps(report))
@@ -252,6 +270,10 @@ class PatchedGatewayIntegrationTests(unittest.TestCase):
             self.assertTrue(report["has_identify"])
             self.assertEqual(report["served_profiles"], report["expected"])
             self.assertTrue(report["state_healed"], "missing gateway_state.json was not healed")
+            self.assertTrue(report["empty_list_backfilled"],
+                            "served_profiles: [] did not fall through to the live-snapshot backfill")
+            self.assertEqual(report["state_path"], report["heal_state_path"],
+                             "heal path differs from gateway.status._get_runtime_status_path()")
 
     def test_startup_self_heal_block_executes_and_rebuilds_missing_state_file(self):
         with tempfile.TemporaryDirectory() as tmp:

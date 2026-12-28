@@ -310,6 +310,30 @@ class IdentifyServedProfilesTests(unittest.TestCase):
             self.home, snapshot=self.snapshot, live_pid_check=self.live_ok, now_iso=NOW)
         self.assertTrue(self._matches(served))
 
+    def test_empty_served_profiles_list_falls_back_to_live_snapshot(self):
+        # A valid state file can carry served_profiles: [] (written before the runner stamps
+        # the served set). It is "no usable served set": fall through to the live snapshot.
+        stale = "2026-12-27T18:30:00+00:00"
+        record = valid_record(hermes_home=str(self.home), served_profiles=[], updated_at=stale)
+        self.path.write_text(json.dumps(record), encoding="utf-8")
+        served = heal.served_profiles_for_identify(
+            self.home, snapshot=self.snapshot, live_pid_check=self.live_ok, now_iso=NOW)
+        self.assertTrue(self._matches(served))
+        _, payload = heal.classify_state(self.path)
+        self.assertEqual(payload["served_profiles"], served)
+        self.assertNotEqual(payload["served_profiles"], [])
+        self.assertEqual(payload["updated_at"], stale)
+        self.assertEqual(payload["healed_at"], NOW)
+
+    def test_empty_served_profiles_list_without_live_owner_returns_none(self):
+        record = valid_record(hermes_home=str(self.home), served_profiles=[])
+        original = json.dumps(record)
+        self.path.write_text(original, encoding="utf-8")
+        served = heal.served_profiles_for_identify(
+            self.home, snapshot=None, live_pid_check=lambda snap: None, now_iso=NOW)
+        self.assertIsNone(served)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), original)
+
     def test_fallback_backfill_preserves_original_updated_at(self):
         stale = "2026-12-27T18:30:00+00:00"
         record = valid_record(hermes_home=str(self.home), updated_at=stale)
@@ -323,6 +347,57 @@ class IdentifyServedProfilesTests(unittest.TestCase):
         self.assertEqual(payload["updated_at"], stale)
         self.assertNotEqual(payload["updated_at"], NOW)
         self.assertEqual(payload["healed_at"], NOW)
+
+
+class StatePathTests(unittest.TestCase):
+    """The heal path must be the same file gateway.status readers and the heartbeat use."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self._tmp.name)
+        self._saved = {name: sys.modules.get(name) for name in ("gateway", "gateway.status")}
+
+    def tearDown(self):
+        for name, mod in self._saved.items():
+            if mod is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = mod
+        self._tmp.cleanup()
+
+    def _install_status_module(self, path):
+        import types
+
+        pkg = types.ModuleType("gateway")
+        pkg.__path__ = []
+        status = types.ModuleType("gateway.status")
+        status._get_runtime_status_path = lambda: Path(path)
+        pkg.status = status
+        sys.modules["gateway"] = pkg
+        sys.modules["gateway.status"] = status
+
+    def test_state_path_follows_status_helper_when_same_home(self):
+        configured = self.home / "custom_runtime_state.json"
+        self._install_status_module(configured)
+        self.assertEqual(heal.state_path(self.home), configured)
+        # The heal writes the status module's file, not an assumed <home>/gateway_state.json.
+        snapshot = valid_record(hermes_home=str(self.home))
+        served = heal.served_profiles_for_identify(
+            self.home, snapshot=snapshot, live_pid_check=lambda snap: snap.get("pid"), now_iso=NOW)
+        self.assertEqual(served, snapshot["served_profiles"])
+        self.assertTrue(configured.is_file())
+        self.assertFalse((self.home / "gateway_state.json").exists())
+
+    def test_state_path_ignores_status_helper_for_another_home(self):
+        other = Path(self._tmp.name) / "other-home"
+        other.mkdir()
+        self._install_status_module(other / "gateway_state.json")
+        self.assertEqual(heal.state_path(self.home), self.home / "gateway_state.json")
+
+    def test_state_path_falls_back_without_status_module(self):
+        sys.modules["gateway"] = None
+        sys.modules["gateway.status"] = None
+        self.assertEqual(heal.state_path(self.home), self.home / "gateway_state.json")
 
 
 class AtomicWriteTests(unittest.TestCase):
