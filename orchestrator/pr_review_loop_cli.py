@@ -14,6 +14,7 @@ Exit codes for tick: 0 = every PR is progressing, waiting or done, 2 = at least 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -26,6 +27,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import pr_review_loop as engine  # noqa: E402
+import report_review_order as rro  # noqa: E402
 
 BOSS_OK_RE = re.compile(r"(?im)^\s*(?:boss[- ]ok|boss[- ]approved)\s*:\s*([0-9a-f]{7,40})\s*$")
 PROMPT_HEAD = (
@@ -38,6 +40,9 @@ PROMPT_HEAD = (
     "----------\n"
 )
 DIFF_CAP = 180_000
+# Largest predone report (chars) that goes into the reviewer prompt in full. A report over
+# this cap refuses the review with an explicit error; it is never truncated silently.
+REPORT_CAP = 60_000
 REPORT_SHA_RE = re.compile(r"(?im)^\s*REPORT-SHA256:\s*([0-9a-f]{64})\s*$")
 
 
@@ -222,7 +227,9 @@ class LiveAdapters:
             "merged": bool(pr.get("mergedAt")),
             "mergedAt": pr.get("mergedAt"),
             "merge_commit": merge_sha,
-            "body": str(pr.get("body") or "")[:4000],
+            # Full PR body: when no predone_report_file is configured the PR body is the
+            # predone report, and the sha256 must cover the whole text the reviewer sees.
+            "body": str(pr.get("body") or ""),
             "checks": checks,
             "boss_ok": bool(boss_sha),
             "boss_ok_sha": boss_sha,
@@ -242,6 +249,24 @@ class LiveAdapters:
         body = str(pr.get("body") or "")
         return {"text": body, "path": "PR body"} if body.strip() else None
 
+    def recorded_report(self, number, sha, pr):
+        """The report text a verdict is bound to, plus where it came from.
+
+        Uses the report text placed on the PR dict by the loop when present (read from the
+        predone source when the gate recorded the report), else reads the predone source
+        again (configured file template or the PR body). The returned text is the exact
+        text predone_report() hashes and what the reviewer prompt must show in full.
+        """
+        if isinstance(pr.get("report_text"), str):
+            return pr["report_text"], str(pr.get("report_path") or "predone report")
+        rep = self.predone_report(number, sha, pr)
+        if isinstance(rep, dict):
+            text = rep.get("text") if isinstance(rep.get("text"), str) else ""
+            return text, str(rep.get("path") or "predone report")
+        if isinstance(rep, str):
+            return rep, "predone report"
+        return "", ""
+
     def _reviewer_settings(self, reviewer):
         rvs = self.cfg.get("reviewers") or {}
         rv = rvs.get(reviewer)
@@ -257,11 +282,25 @@ class LiveAdapters:
             return {"verdict": "error", "sha": sha,
                     "why": f"PR diff is {len(diff)} chars, over the {DIFF_CAP} char review cap; "
                            "refusing to review a truncated diff"}
+        report_text, report_source = self.recorded_report(number, sha, pr)
+        expected = str(pr.get("report_sha256") or "").strip().lower()
+        if report_text and expected:
+            actual = hashlib.sha256(report_text.encode("utf-8")).hexdigest()
+            if actual != expected:
+                return {"verdict": "error", "sha": sha,
+                        "why": f"predone report changed: current sha256 {actual} does not match "
+                               f"recorded {expected}; refusing to review a stale report"}
+        if len(report_text) > REPORT_CAP:
+            # Never let a reviewer approve a report it could not see in full.
+            return {"verdict": "error", "sha": sha,
+                    "why": f"predone report is {len(report_text)} chars, over the {REPORT_CAP} "
+                           "char report cap; refusing to review a truncated report"}
         prompt = (PROMPT_HEAD
                   + f"REPOSITORY: {self.repo}\nPR: #{number} {pr.get('title') or ''}\n"
                   + f"Reviewed commit: {sha}\n"
                   + f"Predone report sha256: {pr.get('report_sha256') or ''} (round {pr.get('report_round') or ''})\n"
-                  + f"PR BODY:\n{str(pr.get('body') or '')[:4000]}\n\nDIFF:\n{diff}\n")
+                  + f"Predone report source: {report_source or 'none'} ({len(report_text)} chars, full text below)\n"
+                  + f"PREDONE REPORT:\n{report_text}\n\nDIFF:\n{diff}\n")
         settings = {
             "provider": rv.get("provider"),
             "model": rv.get("model"),
@@ -377,6 +416,84 @@ class LiveAdapters:
                 fh.write(line + "\n")
 
 
+class FreshReviewLoop(engine.PrReviewLoop):
+    """PR review loop that never reuses a verdict for a report that changed.
+
+    The gate records the sha256 of the predone report every verdict is bound to. Before
+    each reviewer dispatch and again before merge, the current report (predone file text
+    or PR body) is re-read and hashed. When it no longer matches the recorded sha256 the
+    loop starts a new gate round (round + 1, report must be predone again, then DeepSeek
+    and Sonnet on the new report) instead of dispatching a reviewer against a stale hash
+    or merging on old verdicts.
+    """
+
+    def _current_report(self, number, sha, pr):
+        report = self._predone_report(number, sha, pr)
+        if isinstance(report, dict):
+            text = report.get("text")
+            return (text if isinstance(text, str) else None), report.get("path")
+        if isinstance(report, str):
+            return report, None
+        return None, None
+
+    def _start_new_report_round(self, rec, sha, reason):
+        old = rec.get("report_order") if isinstance(rec.get("report_order"), dict) else {}
+        old_round = int(old.get("round") or 1)
+        fresh = rro.new_state(sha)
+        fresh["round"] = old_round + 1
+        fresh["history"] = list(old.get("history") or []) + [{
+            "event": "report_changed", "round": fresh["round"], "sha": sha,
+            "at": fresh["updated_at"], "detail": str(reason)[:400]}]
+        rec["report_order"] = fresh
+        for name in engine.REVIEWERS:
+            r = rec[name]
+            r.update(sha=None, verdict=None, attempts=0, fix_attempts=0, notes="", last_error=None)
+        rec["stage"] = "deepseek_review"
+        rec["status"] = "pending"
+        rec["lease"] = None
+        self._history(rec, "report_changed_new_round", reason)
+        return {"event": "report_changed_new_round", "detail": str(reason)[:300]}
+
+    def _check_report_freshness(self, rec, number, sha, pr):
+        """None when the current report still matches the recorded sha256, else a step dict."""
+        gate = rec.get("report_order")
+        if not isinstance(gate, dict) or gate.get("head_sha") != sha:
+            return None
+        report = gate.get("report") if isinstance(gate.get("report"), dict) else {}
+        digest = report.get("sha256")
+        if report.get("predone") is not True or not isinstance(digest, str):
+            return None
+        text, _path = self._current_report(number, sha, pr)
+        if text is None:
+            return self._start_new_report_round(
+                rec, sha, "predone report is missing; starting a new review round")
+        current = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        if current == digest:
+            return None
+        return self._start_new_report_round(
+            rec, sha, f"report sha256 {current} does not match recorded {digest}; "
+                      "starting a new review round")
+
+    def _do_review(self, rec, number, pr, sha):
+        stale = self._check_report_freshness(rec, number, sha, pr)
+        if stale is not None:
+            return stale
+        # Pass the recorded report text into review() so the reviewer prompt shows the exact
+        # text the verdict is bound to (the engine copies pr into its review dict).
+        text, path = self._current_report(number, sha, pr)
+        if text is not None:
+            pr = dict(pr)
+            pr["report_text"] = text
+            pr["report_path"] = path
+        return super()._do_review(rec, number, pr, sha)
+
+    def _do_merge(self, rec, number, pr, sha):
+        stale = self._check_report_freshness(rec, number, sha, pr)
+        if stale is not None:
+            return stale
+        return super()._do_merge(rec, number, pr, sha)
+
+
 def load_cfg(args):
     cfg = default_config(HERE)
     if getattr(args, "config", None):
@@ -406,7 +523,7 @@ def cmd_tick(args):
     if not cfg.get("repo"):
         raise ValueError("--repo is required")
     adapters = LiveAdapters(cfg["repo"], cfg)
-    loop = engine.PrReviewLoop(args.state, adapters, cfg)
+    loop = FreshReviewLoop(args.state, adapters, cfg)
     res = loop.tick(parse_prs(args.prs, cfg))
     blocked = [p["number"] for p in res["prs"] if p["status"] == "blocked"]
     res["blocked"] = blocked
