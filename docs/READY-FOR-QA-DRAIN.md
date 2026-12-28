@@ -55,10 +55,14 @@ in `orchestrator/ready_for_qa_drain_cli.py`.
   the `approvals_file` config path (the CLI defaults it to
   `C:\Users\skyla\Documents\HermesVault\Hermes\APPROVALS.md`). A numbered row
   `| # | Action | Why | Cost | Expires | Status |` counts only when the Action
-  names this PR number and this exact head SHA (full or 7+ char prefix), the
-  Status cell is exactly Boss's own answer `yes <row id>` (the id must equal
+  cell is an explicit merge request `merge PR #N at <sha>` naming this PR
+  number and this exact head SHA (full or 7+ char prefix); the Why, Cost,
+  Expires and Status cells are never searched for the PR number or SHA, and
+  non-merge actions such as `close` or `run live test` never approve a merge.
+  The Status cell is exactly Boss's own answer `yes <row id>` (the id must equal
   that row's own number, with at most an optional date suffix such as
-  `2026-12-28 14:00 PT`), and the row has not expired (times are PT). Words
+  `2026-12-28 14:00 PT`), and the row has not expired (times are PT wall clock
+  resolved in `America/Los_Angeles`, so PDT and PST are both honored). Words
   like `approved`, `boss ok`, `not approved`, `not yet approved`,
   `awaiting Boss OK` and `reply yes 12 to approve` never count. A new head SHA
   needs a fresh row.

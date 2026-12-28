@@ -586,6 +586,22 @@ def _approval_rows(text):
     return rows
 
 
+_PT_TZ = None
+
+
+def _pt_tz():
+    """America/Los_Angeles zone (DST-aware), with a fixed UTC-8 fallback if tzdata is absent."""
+    global _PT_TZ
+    if _PT_TZ is None:
+        try:
+            from zoneinfo import ZoneInfo
+            _PT_TZ = ZoneInfo("America/Los_Angeles")
+        except Exception:
+            from datetime import timedelta, timezone
+            _PT_TZ = timezone(timedelta(hours=-8))
+    return _PT_TZ
+
+
 def _approval_expired(expires, now):
     """True when the row's Expires cell is past. Unparseable expiry counts as expired."""
     cell = str(expires or "").strip()
@@ -598,11 +614,13 @@ def _approval_expired(expires, now):
     if not m:
         return True
     try:
-        stamp = time.strptime(m.group(1) + " " + (m.group(2) or "23:59"), "%Y-%m-%d %H:%M")
+        from datetime import datetime
+        wall = datetime.strptime(m.group(1) + " " + (m.group(2) or "23:59"), "%Y-%m-%d %H:%M")
     except ValueError:
         return True
-    # Times are PT (UTC-8): convert the PT wall clock to unix time.
-    deadline = time.mktime(stamp) - time.timezone + 8 * 3600
+    # Times are PT wall clock: resolve them in America/Los_Angeles so PDT (UTC-7)
+    # and PST (UTC-8) are both honored. Never use the host's own local timezone.
+    deadline = wall.replace(tzinfo=_pt_tz()).timestamp()
     return float(now) > deadline
 
 
@@ -622,23 +640,40 @@ _CONFLICT_STATUS_RE = re.compile(
 )
 
 
+# An approval row counts only when its Action cell IS an explicit merge request:
+#   "merge PR #<number> at <head sha>" (full 40-char sha or 7+ char prefix).
+# Nothing else is searched: the Why, Cost, Expires and Status cells can never
+# supply the PR number or SHA, and non-merge actions (close, run live test, ...)
+# never approve a merge.
+_MERGE_ACTION_RE = re.compile(
+    r"^merge\s+(?:the\s+)?(?:pr\s*)?#?(?P<num>\d+)\s+at\s+"
+    r"(?:commit\s+)?(?P<sha>[0-9a-f]{7,40})\s*\.?$",
+    re.IGNORECASE,
+)
+
+
 def approve_row_ok(row, number, sha, now=None, need_conflict=False):
     """(ok, why) for one APPROVALS.md row against this PR number and head SHA.
 
-    The approval itself must sit in the Status cell as Boss's exact "yes <row id>"
-    answer (plus at most a date suffix), or, after a merge conflict, as
-    "yes <row id> conflict <head sha>" so the confirmation is tied to the new head.
+    The Action cell must be an explicit merge form naming this PR and head SHA
+    ("merge PR #<number> at <sha>"). The approval itself must sit in the Status
+    cell as Boss's exact "yes <row id>" answer (plus at most a date suffix), or,
+    after a merge conflict, as "yes <row id> conflict <head sha>" so the
+    confirmation is tied to the new head.
     """
     now = _nw(now)
     rid = str(row.get("id") or "")
-    text = " | ".join(str(row.get(k) or "") for k in ("action", "details", "status"))
-    # Names this PR number (e.g. "PR #101" or "#101").
-    if not re.search(rf"(?i)(?:pr\s*#?|#){int(number)}(?![0-9])", text):
+    action = " ".join(str(row.get("action") or "").split())
+    m_act = _MERGE_ACTION_RE.match(action)
+    if not m_act:
+        return False, (f"row {rid} action is not an explicit merge request "
+                       f"('merge PR #N at <sha>'): {action[:60]}")
+    if int(m_act.group("num")) != int(number):
         return False, f"row {rid} does not name PR #{int(number)}"
-    # Names this exact head SHA (full or 7+ char prefix).
+    # Names this exact head SHA (full or 7+ char prefix) in the Action cell only.
     head = str(sha or "").strip().lower()
-    tokens = [t.lower() for t in re.findall(r"[0-9a-fA-F]{7,40}", text)]
-    if len(head) < 7 or not any(head.startswith(t) or t.startswith(head) for t in tokens):
+    token = m_act.group("sha").lower()
+    if len(head) < 7 or not (head.startswith(token) or token.startswith(head)):
         return False, f"row {rid} does not name head {head[:12]}"
     status = " ".join(str(row.get("status") or "").split()).strip().lower()
     if need_conflict:
@@ -1256,29 +1291,34 @@ class ReadyForQaDrain:
 
     def reset(self, number):
         key = str(int(number))
-        with _DrainLock(self.state_path, float(self.cfg.get("lock_stale_s") or 7200), self._t):
-            state = self._load()
-            rec = state["prs"].get(key)
-            if rec is None:
-                raise DrainStateError(f"PR {key} is not in drain state")
-            rec["stage"] = "deepseek_review"
-            rec["status"] = "pending"
-            rec["blocked_reason"] = None
-            rec["sigs"] = {}
-            rec["verdicts"] = {"deepseek": None, "sonnet": None}
-            rec["notes"] = {}
-            rec["review_attempts"] = {"deepseek": 0, "sonnet": 0}
-            rec["fix_rounds"] = {"deepseek": 0, "sonnet": 0, "merge": 0}
-            rec["fix_attempts"] = {"deepseek": 0, "sonnet": 0, "merge": 0}
-            rec["merge_attempts"] = 0
-            rec["transient_errors"] = 0
-            # HARD RULE: a PR that once had a merge conflict keeps conflict_confirm
-            # through reset(). Only a confirmed merge clears it, so reset() can
-            # never turn a conflict PR into an ordinary "yes N" merge.
-            self.state = state
-            self._history(rec, "manual_reset", rec.get("head_sha") or "")
-            self._save()
-            return {"ok": True, "pr": self._summary(rec)}
+        try:
+            lock = _DrainLock(self.state_path, float(self.cfg.get("lock_stale_s") or 7200), self._t)
+            with lock:
+                state = self._load()
+                rec = state["prs"].get(key)
+                if rec is None:
+                    raise DrainStateError(f"PR {key} is not in drain state")
+                rec["stage"] = "deepseek_review"
+                rec["status"] = "pending"
+                rec["blocked_reason"] = None
+                rec["sigs"] = {}
+                rec["verdicts"] = {"deepseek": None, "sonnet": None}
+                rec["notes"] = {}
+                rec["review_attempts"] = {"deepseek": 0, "sonnet": 0}
+                rec["fix_rounds"] = {"deepseek": 0, "sonnet": 0, "merge": 0}
+                rec["fix_attempts"] = {"deepseek": 0, "sonnet": 0, "merge": 0}
+                rec["merge_attempts"] = 0
+                rec["transient_errors"] = 0
+                # HARD RULE: a PR that once had a merge conflict keeps conflict_confirm
+                # through reset(). Only a confirmed merge clears it, so reset() can
+                # never turn a conflict PR into an ordinary "yes N" merge.
+                self.state = state
+                self._history(rec, "manual_reset", rec.get("head_sha") or "")
+                self._save()
+                return {"ok": True, "pr": self._summary(rec)}
+        except DrainLockBusy as exc:
+            # A busy lock is a normal condition, not a crash: report it as JSON.
+            return {"ok": False, "busy": True, "pr": key, "error": str(exc)}
 
 
 def drain_ready_for_qa(state_path, adapters, config=None, numbers=None, now=None, max_steps=None):

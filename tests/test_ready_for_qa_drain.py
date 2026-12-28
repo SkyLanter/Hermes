@@ -1125,5 +1125,95 @@ class ReadyForQaBossApproval(DrainTestBase):
         self.assertEqual(calls, [])
 
 
+class ApprovalActionAndExpiryGuards(DrainTestBase):
+    def test_43_non_merge_actions_never_approve_a_merge(self):
+        for action in (
+            f"close PR #701 at {SHA_A}",
+            f"run live test for PR #701 at {SHA_A}",
+            f"merge PR #702 at {SHA_A}",
+            f"merge PR #701 at {SHA_B}",
+            "merge PR #701",
+            "merge PR #701 at notasha",
+            f"do not merge PR #701 at {SHA_A}",
+            f"merge PR #701 at {SHA_A} and close it",
+            f"delete branch for PR #701 at {SHA_A}",
+        ):
+            row = workflow_auto._approval_rows(approval_table(
+                approval_row(701, SHA_A, action=action, status="yes 1")))[0]
+            ok, why = workflow_auto.approve_row_ok(row, 701, SHA_A, now=self.now)
+            self.assertFalse(ok, f"{action!r} must not approve: {why}")
+
+    def test_44_pr_and_sha_only_under_why_never_approve(self):
+        # A row about another task that only mentions the PR and SHA under Why
+        # must never approve a merge for that PR.
+        row = workflow_auto._approval_rows(approval_table(
+            approval_row(701, SHA_A, action="rebuild the docs index",
+                         why=f"mentions PR #701 at {SHA_A} for context",
+                         status="yes 1")))[0]
+        ok, why = workflow_auto.approve_row_ok(row, 701, SHA_A, now=self.now)
+        self.assertFalse(ok, why)
+        self.assertIn("merge", why.lower())
+        row2 = workflow_auto._approval_rows(approval_table(
+            approval_row(701, SHA_A, action="merge the docs PR", why="no PR here",
+                         status="yes 1")))[0]
+        ok, why = workflow_auto.approve_row_ok(row2, 701, SHA_A, now=self.now)
+        self.assertFalse(ok, why)
+
+    def test_45_non_merge_action_row_never_reaches_merge_in_drain(self):
+        gh = FakeGitHub([make_pr(701, SHA_A)])
+        gh.approval_text = lambda number, sha, pr=None: approval_table(
+            approval_row(number, sha, action=f"close PR #{number} at {sha}", status="yes 1"))
+        eng = self.engine(gh, ScriptedReviewers())
+        self.settle(eng)
+        self.assertEqual(gh.merge_calls, [])
+        self.assertEqual(eng.state["prs"]["701"]["stage"], "ready_to_merge")
+
+    def test_46_explicit_merge_action_still_approves(self):
+        for action in (f"merge PR #701 at {SHA_A}", f"merge PR #701 at {SHA_A[:10]}",
+                       f"MERGE PR #701 at {SHA_A}"):
+            row = workflow_auto._approval_rows(approval_table(
+                approval_row(701, SHA_A, action=action, status="yes 1")))[0]
+            ok, why = workflow_auto.approve_row_ok(row, 701, SHA_A, now=self.now)
+            self.assertTrue(ok, f"{action!r}: {why}")
+
+    def test_47_approval_expiry_uses_zoneinfo_pacific_dst(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        pt = ZoneInfo("America/Los_Angeles")
+        # Summer: 2026-07-01 12:00 PT is 19:00 UTC (PDT, UTC-7), not 20:00 UTC.
+        summer = datetime(2026, 7, 1, 12, 0, tzinfo=pt).timestamp()
+        self.assertFalse(workflow_auto._approval_expired("2026-07-01 12:00", summer - 1))
+        self.assertFalse(workflow_auto._approval_expired("2026-07-01 12:00", summer))
+        self.assertTrue(workflow_auto._approval_expired("2026-07-01 12:00", summer + 1))
+        # Winter: 2026-01-15 12:00 PT is 20:00 UTC (PST, UTC-8).
+        winter = datetime(2026, 1, 15, 12, 0, tzinfo=pt).timestamp()
+        self.assertFalse(workflow_auto._approval_expired("2026-01-15 12:00", winter - 1))
+        self.assertTrue(workflow_auto._approval_expired("2026-01-15 12:00", winter + 1))
+
+    def test_48_reset_catches_busy_lock_without_traceback(self):
+        gh = FakeGitHub([make_pr(115, SHA_A)])
+        eng = self.engine(gh, ScriptedReviewers())
+        eng.tick()
+        lock_path = Path(str(self.state_path) + ".lock")
+        lock_path.write_text(json.dumps({"pid": 999999, "at": self.now}), encoding="utf-8")
+        res = eng.reset(115)
+        self.assertFalse(res["ok"])
+        self.assertTrue(res.get("busy"))
+        self.assertIn("lock", res["error"].lower())
+        self.assertTrue(lock_path.exists())
+        # The CLI reset path prints JSON and exits 1 instead of a traceback.
+        import io
+        import contextlib
+        import ready_for_qa_drain_cli as cli
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = cli.main(["reset", "--state", str(self.state_path), "--pr", "115"])
+        self.assertEqual(code, 1)
+        self.assertIn('"busy": true', buf.getvalue())
+        lock_path.unlink()
+        ok = eng.reset(115)
+        self.assertTrue(ok["ok"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

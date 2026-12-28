@@ -666,8 +666,9 @@ def cmd_status(args):
 
 def cmd_reset(args):
     drain = engine.ReadyForQaDrain(args.state, None, {})
-    print(json.dumps(drain.reset(args.pr), indent=2))
-    return 0
+    res = drain.reset(args.pr)
+    print(json.dumps(res, indent=2))
+    return 0 if res.get("ok") else 1
 
 
 def main(argv=None):
@@ -692,6 +693,9 @@ def main(argv=None):
             return cmd_status(args)
         if args.cmd == "reset":
             return cmd_reset(args)
+    except engine.DrainLockBusy as exc:
+        print(json.dumps({"ok": False, "busy": True, "error": str(exc)}))
+        return 1
     except (engine.DrainStateError, AdapterError, ValueError, OSError, json.JSONDecodeError) as exc:
         print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}))
         return 1
