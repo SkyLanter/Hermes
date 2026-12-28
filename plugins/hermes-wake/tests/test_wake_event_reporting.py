@@ -535,5 +535,145 @@ class BossMessageEventIdTest(unittest.TestCase):
         self.assertIn(latest_hash, recent)
 
 
+class _FakeEngine:
+    nudges = []
+
+    def __init__(self, sink, cfg=None, clock=None, note_module=None, state_path=None):
+        self.config = cfg or {}
+        self.nudges = []
+
+    def prime_nudges(self):
+        return None
+
+    def set_turn_active(self, active, now=None):
+        return None
+
+    def nudge(self, event_id, detail=""):
+        self.nudges.append((event_id, detail))
+        return True
+
+    def poll(self, now=None):
+        return None
+
+
+class _DummyThread:
+    def __init__(self, *a, **kw):
+        pass
+
+    def start(self):
+        return None
+
+    def join(self, timeout=None):
+        return None
+
+
+class _HookCtx:
+    def __init__(self, data_dir):
+        self.config = {"session_key": ""}
+        self._cfg = {
+            "interval_seconds": 300, "nudge_poll_seconds": 3600,
+            "wake_note": str(data_dir / "03-NOTES" / "HERMES-WAKE-NOTE.md"),
+            "results": str(data_dir / "RESULTS.md"),
+            "inbox_dir": str(data_dir / "inbox"),
+        }
+        self.state = type("S", (), {"data_dir": str(data_dir)})()
+        self.hooks = {}
+
+    def get_config(self, key, default=None):
+        return self._cfg.get(key, default)
+
+    def register_hook(self, name, cb):
+        self.hooks.setdefault(name, []).append(cb)
+
+    def on_unload(self, cb):
+        return None
+
+
+class _HookEvent:
+    def __init__(self, text):
+        self.text = text
+
+
+class LlmHookRepeatTest(unittest.TestCase):
+    """Second "todo"/"subs" inside MSG_PAIR_SECONDS through the LLM hook alone."""
+
+    def setUp(self):
+        self.tmpd = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmpd.name)
+        self.W = BossMessageEventIdTest("test_same_text_within_window_dedupes").load_plugin()
+        self._engine_cls = self.W.E.WakeEngine
+        self._thread_cls = self.W.threading.Thread
+        self.W.E.WakeEngine = _FakeEngine
+        self.W.threading.Thread = _DummyThread
+        self.ctx = _HookCtx(self.dir)
+        self.res = self.W.register(self.ctx)
+        self.engine = self.res["engine"]
+        self.llm = self.ctx.hooks["pre_llm_call"][0]
+        self.gw = self.ctx.hooks["pre_gateway_dispatch"][0]
+        self.now = [1000.0]
+        self._real_time = self.W.time.time
+        self.W.time.time = lambda: self.now[0]
+
+    def tearDown(self):
+        self.W.time.time = self._real_time
+        self.W.E.WakeEngine = self._engine_cls
+        self.W.threading.Thread = self._thread_cls
+        self.tmpd.cleanup()
+
+    def ids(self):
+        return [n[0] for n in self.engine.nudges]
+
+    def test_second_todo_within_300s_llm_hook_only_mints_new_id(self):
+        self.llm(user_message="todo")
+        self.now[0] = 1120.0
+        self.llm(user_message="todo")
+        ids = self.ids()
+        self.assertEqual(len(ids), 2)
+        self.assertNotEqual(ids[0], ids[1],
+                            "a second todo 120 s later via the LLM hook alone must nudge again")
+
+    def test_second_subs_within_300s_llm_hook_only_mints_new_id(self):
+        self.llm(user_message="subs")
+        self.now[0] = 1085.0
+        self.llm(user_message="subs")
+        ids = self.ids()
+        self.assertEqual(len(ids), 2)
+        self.assertNotEqual(ids[0], ids[1])
+
+    def test_llm_hook_retry_inside_10s_reuses_id(self):
+        self.llm(user_message="todo")
+        self.now[0] = 1004.0
+        self.llm(user_message="todo")
+        ids = self.ids()
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(ids[0], ids[1], "retry of the same message keeps its event id")
+
+    def test_claimed_gateway_id_not_reused_by_second_llm_only_message(self):
+        self.gw(event=_HookEvent("subs"))
+        self.now[0] = 1020.0
+        self.llm(user_message="subs")
+        self.now[0] = 1150.0
+        self.llm(user_message="subs")  # 150 s after the gateway receipt, still < 300 s
+        ids = self.ids()
+        self.assertEqual(len(ids), 3)
+        self.assertEqual(ids[0], ids[1], "first LLM hook claims the unclaimed gateway id")
+        self.assertNotEqual(ids[1], ids[2],
+                            "claimed gateway id must not be reused for another message")
+
+    def test_claimed_gateway_id_reused_for_retry_after_claim(self):
+        self.gw(event=_HookEvent("todo"))
+        self.now[0] = 1030.0
+        self.llm(user_message="todo")
+        self.now[0] = 1035.0
+        self.llm(user_message="todo")
+        self.now[0] = 1160.0
+        self.llm(user_message="todo")
+        ids = self.ids()
+        self.assertEqual(len(ids), 4)
+        self.assertEqual(ids[0], ids[1])
+        self.assertEqual(ids[1], ids[2], "retry within 10 s of the claim reuses the id")
+        self.assertNotEqual(ids[2], ids[3], "a later LLM-only repeat mints a new id")
+
+
 if __name__ == "__main__":
     unittest.main()
