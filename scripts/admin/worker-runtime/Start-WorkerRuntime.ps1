@@ -380,8 +380,9 @@ function Invoke-RuntimeRepair {
 
 function ConvertTo-QuotedArgument([string]$Value) {
   # Windows CommandLineToArgvW quoting: wrap in double quotes when the value has
-  # whitespace or a quote, and escape backslashes that precede a quote (or the
-  # closing quote) by doubling them.
+  # whitespace or a quote. Backslashes are only counted while scanning; they are
+  # emitted when the next character is reached: 2n+1 before an embedded quote and
+  # 2n before the closing quote (n = run length immediately before it).
   if ($null -eq $Value -or $Value.Length -eq 0) { return '""' }
   if ($Value -notmatch '[\s"]') { return $Value }
   $sb = New-Object System.Text.StringBuilder
