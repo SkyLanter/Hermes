@@ -1,0 +1,17 @@
+--- a/gateway/run_turn_persistence.py	2026-12-28 11:22:24.355716000 -0800
++++ b/gateway/run_turn_persistence.py	2026-12-28 11:22:24.371480400 -0800
+@@ -192,6 +192,14 @@
+                 response = _normalize_empty_agent_response(agent_result, response, history_len=len(history))
+             response = _sanitize_gateway_final_response(source.platform, response)
+ 
++        # Wake turns: send the required Boss line from code so a silent ([SILENT]), empty or
++        # altered model reply still reaches the chat exactly once; a wake with no line never
++        # sends. Pure stdlib helper at the hermes-agent root (wake_line_guard.py).
++        from wake_line_guard import apply_wake_line_guard
++        _wake_verdict = apply_wake_line_guard(history, response, _intentional_silence)
++        if _wake_verdict is not None:
++            response, _intentional_silence = _wake_verdict
++
+         # The agent thread already updated the contextvar; propagate to SessionEntry + _save() only
+         # if the binding still points at the session this run was launched against.
+         if agent_result.get("session_id") and agent_result["session_id"] != session_entry.session_id:

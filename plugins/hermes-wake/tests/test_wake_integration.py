@@ -185,13 +185,24 @@ class PluginEntryTest(PluginBase):
     def test_5_visible_post_absent_in_plugin_source(self):
         for path in (ROOT / "__init__.py", ROOT / "wake_engine.py"):
             tree = ast.parse(path.read_text(encoding="utf-8"))
+            plain_inject = 0
+            hidden_inject = 0
             for node in ast.walk(tree):
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                     if node.func.attr == "post_message":
                         self.fail(f"visible post_message call found in {path.name}")
                     if node.func.attr == "inject_message":
                         kw = {k.arg for k in node.keywords}
-                        self.assertIn("hidden", kw, f"inject_message without hidden in {path.name}")
+                        if "hidden" in kw:
+                            hidden_inject += 1
+                        else:
+                            plain_inject += 1
+            if path.name == "__init__.py":
+                self.assertGreaterEqual(hidden_inject, 1)
+                # one documented fallback call for cores without the hidden keyword
+                self.assertLessEqual(plain_inject, 2)
+            else:
+                self.assertEqual(plain_inject, 0)
 
     def test_6_sink_refuses_non_hidden_meta(self):
         res = self.start()
@@ -225,7 +236,7 @@ class PluginEntryTest(PluginBase):
         self.assertEqual(r["progress_line"], m.group(1).strip())
         self.assertEqual(reply, "Progress: new activity")
 
-    def test_9_legacy_core_refusal_is_reported_as_delivery_failed(self):
+    def test_9_legacy_core_uses_plain_plugin_injection_fallback(self):
         W = load_plugin()
         ctx = LegacyCtx(str(self.dir / "legacy-state"), dict(self.cfg))
         res = W.register(ctx)
@@ -236,13 +247,15 @@ class PluginEntryTest(PluginBase):
             pass
         ctx.hooks["pre_gateway_dispatch"][0](event=FakeEvent("status please"))
         r = res["engine"].poll(now=time.time() + 1)
-        self.assertFalse(r["fired"])
-        self.assertEqual(r["suppressed"], "delivery_failed")
-        self.assertTrue(r["delivery_failed"])
-        self.assertFalse(r["injected"])
-        self.assertGreaterEqual(res["host"].refused, 1)
-        self.assertIn("hidden", res["host"].last_error)
-        self.assertEqual(r["delivery_error"], "core inject_message does not accept hidden=True")
+        # 1.0.6+ cores take no hidden keyword; the plain plugin injection runs the wake as an
+        # internal machinery event instead of refusing it forever.
+        self.assertTrue(r["fired"])
+        self.assertTrue(r["injected"])
+        self.assertEqual(r["suppressed"], None)
+        self.assertEqual(len(ctx.injected), 1)
+        self.assertEqual(res["host"].refused, 0)
+        self.assertEqual(res["host"].fallback_injections, 1)
+        self.assertEqual(ctx.visible, [])
 
     def test_10_ctx_host_reports_error_on_exception_and_clears_stale(self):
         W = load_plugin()
@@ -261,7 +274,7 @@ class PluginEntryTest(PluginBase):
         ctx = Ctx()
         h = W.CtxHost(ctx)
         self.assertFalse(h.inject_hidden("x"))
-        self.assertIn("hidden", h.last_error)
+        self.assertEqual(h.last_error, "TypeError")
         ctx.mode = "runtime"
         self.assertFalse(h.inject_hidden("x"))
         self.assertEqual(h.last_error, "RuntimeError")
