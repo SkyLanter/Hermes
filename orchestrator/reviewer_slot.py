@@ -39,6 +39,9 @@ BY_ALLOWED = ("boss", "cli", "hermes", "prebuild-default")
 MODEL_NAMES = {"opus": "Opus", "sonnet": "Sonnet", "haiku": "Haiku", "fable": "Fable", "codex": "Codex",
                "deepseek": "DeepSeek"}
 CLAUDE_RE = re.compile(r"^(?:(?:opus|sonnet|haiku|fable)(?:-\d+(?:[.-]\d+)*)?|claude-[a-z0-9.-]+)$", re.IGNORECASE)
+# Broad family match used to REFUSE Claude models on every other provider, whatever the id
+# spelling (opus-latest, opus5.6, opus-5.6-thinking, anthropic/claude-opus-5-6, ...).
+CLAUDE_FAMILY_RE = re.compile(r"(?:^|[^a-z])(?:claude|opus|sonnet|haiku|fable)(?![a-z])", re.IGNORECASE)
 CLAUDE_ALIAS_RE = re.compile(r"^(opus|sonnet|haiku|fable)(?:-(\d+(?:[.-]\d+)*))?(?![a-z])", re.IGNORECASE)
 CODEX_RE = re.compile(r"^(?:codex|gpt-?[a-z0-9.-]*|o[34][a-z0-9.-]*)$")
 VERSIONED_RE = re.compile(r"^(?:claude[ -])?(opus|sonnet|haiku|fable)[ -]?(\d+(?:[.-]\d+)*)$")
@@ -104,7 +107,7 @@ def model_fits(model, provider):
         return False
     if provider == "claude-cli":
         return bool(CLAUDE_RE.match(model))
-    if CLAUDE_RE.match(model):
+    if CLAUDE_FAMILY_RE.search(model):
         return False  # never route an Opus/Claude reviewer through OpenKodo or the refusal-router
     if provider == "codex-cli":
         return bool(CODEX_RE.match(model))
@@ -115,7 +118,7 @@ def claude_route_error(rv):
     """Why this reviewer may not run on its current route, or None.
     Opus/Claude models run only on the Claude Code CLI subscription (claude-cli)."""
     model, prov = rv.get("model"), rv.get("provider")
-    if CLAUDE_RE.match(str(model or "")) and prov != "claude-cli":
+    if CLAUDE_FAMILY_RE.search(str(model or "")) and prov != "claude-cli":
         return (f"Opus/Claude model {model!r} is set to provider {prov!r}; it only runs on the "
                 "Claude Code CLI subscription (claude-cli) and never on OpenKodo or the refusal-router")
     return None

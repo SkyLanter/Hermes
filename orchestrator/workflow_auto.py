@@ -197,9 +197,9 @@ def auto_review(prs, st, go, now=None, done=None, active=None, sigs=None):
                 continue
             if attempts >= REVIEW_MAX_ATTEMPTS:
                 continue
-            if rec.get("status") == "running" and now - _num(rec.get("at"), now) < REVIEW_RUNNING_TIMEOUT_S:
+            if rec.get("status") == "running" and now - _num(rec.get("at"), 0) < REVIEW_RUNNING_TIMEOUT_S:
                 continue
-            if rec.get("status") == "error" and now - _num(rec.get("at"), now) < REVIEW_RETRY_COOLDOWN_S:
+            if rec.get("status") == "error" and now - _num(rec.get("at"), 0) < REVIEW_RETRY_COOLDOWN_S:
                 continue
         attempts += 1
         reviews[str(number)] = {"sha": sha, "status": "running", "at": now, "attempts": attempts}
@@ -329,6 +329,10 @@ def auto_merge(prs, sigs, st, gh, checks_for=None, now=None, merged_out=None):
         if not isinstance(rec, dict):
             rec = merges[str(number)] = {}
         sig = (sigs or {}).get(str(number))
+        revs = st.get("reviews")
+        rev = revs.get(str(number)) if isinstance(revs, dict) else None
+        if isinstance(rev, dict) and rev.get("sha") == sha and rev.get("status") in ("running", "fix"):
+            continue  # the recorded review state for this head is still running or needs a fix
         if _gate_reason(pr, rec, sig, now):
             continue
         checks = None
@@ -388,7 +392,9 @@ def relaunch_blocked(plans, st, launch, get_plan, now=None):
         work_id = plan.get("work_id") or plan.get("id")
         if not work_id:
             continue
-        rec = relaunches.setdefault(str(work_id), {})
+        rec = relaunches.get(str(work_id))
+        if not isinstance(rec, dict):
+            rec = relaunches[str(work_id)] = {}
         try:
             reason = relaunch_block_reason(plan, rec, now)
         except Exception:

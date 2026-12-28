@@ -50,10 +50,11 @@ After a manager failure the orchestrator used to wait `60 * 2 ** (tries - 1)` se
 (60s, 120s, 240s, 480s, 960s) before retrying a handoff. It now waits
 `inbox_backoff_seconds(tries)` = 2s, 4s, 8s, 16s, then 30s (capped), so a transient
 manager error no longer parks an instruction for up to 16 minutes.
-The existing `tries < 6` cap is unchanged: after six failed manager calls the handoff is
-marked failed, a blocked plan is saved, and no more retries happen. So a persistently
-failing manager is tried at most 6 times, and the short waits only shorten a transient
-outage.
+The retry marker records `first_failed_at`. The handoff keeps retrying with the short
+capped waits while less than `INBOX_RETRY_WINDOW_S` (1800 s, 30 minutes) has passed since
+that first failure, so an ordinary provider outage of a few minutes is survived. Once the
+window has elapsed the handoff is marked failed, a blocked plan is saved, and no more
+retries happen.
 
 ## Tradeoffs (accepted)
 
@@ -91,8 +92,9 @@ every test run.
 - tick timer phases, TICK log line, `tick-timing.json` history and averages;
 - `forget()` forces a re-read after a known write; a folder made mid-tick is picked by the
   next tick's scan;
-- short capped backoff values, a real failed-manager `process_inbox` retry marker, and
-  stop-after-6-failures (handoff moved to `.failed`, blocked plan saved, no more retries);
+- short capped backoff values inside the 30-minute `INBOX_RETRY_WINDOW_S` window,
+  a real failed-manager `process_inbox` retry marker, and give-up after the window
+  (handoff moved to `.failed`, blocked plan saved, no more retries);
 - `advance()` on 8 plans x 4 briefs: 1 dir scan, 1 settings load, each text read once;
 - cached tick does >=10x fewer `iterdir` calls, fewer reads and runs faster than the
   old path on the same workload;

@@ -1087,6 +1087,7 @@ class WakeEngine:
         self.last_timer_check = None
         self.last_note_hash = ""
         self.baseline_done = False
+        self._first_poll_done = False
         self._nudges_preprimed = False
         self.nudge_prime_error = ""
         self.sink_calls = 0
@@ -1247,6 +1248,7 @@ class WakeEngine:
         self._scan(now)
         self.last_timer_check = now
         self.baseline_done = True
+        self._first_poll_done = True
         self._save_state()
         out = {"fired": False, "reason": "prime", "suppressed": "baseline", "restarted": rst,
                "note_status": status, "at": fmt_pt(now), "sink_calls": self.sink_calls}
@@ -1260,7 +1262,11 @@ class WakeEngine:
     def poll(self, now=None):
         """Poll nudges and the timer. Returns a result dict, or None when idle."""
         now = self.clock() if now is None else float(now)
-        if not self.baseline_done:
+        if not self.baseline_done or not self._first_poll_done:
+            # Always run prime() on the first poll: after a restart with saved state,
+            # baseline_done is restored True, yet the restart announcement and snapshot
+            # baselines still need prime() to run.
+            self._first_poll_done = True
             return self.prime(now)
 
         if now < self.delivery_retry_at:  # back off after a refused wake delivery

@@ -190,16 +190,48 @@ def push_brief(name, dev, key, src):
 
 
 def pull_results(name, dev, key, dest):
+    """Copy the result files into a CLEAN destination folder and return the files that did not arrive.
+
+    The destination is cleared first so an earlier attempt's output.txt/result.md can never pass as
+    this attempt's result. A copy that fails leaves the file absent and its name in the returned list.
+    """
     dest.mkdir(parents=True, exist_ok=True)
     files = ["output.txt", "result.md", "usage.json", "err.log"]
-    if dev.get("local"):
-        for f in files:
-            s = Path(r"C:\AI\jobs-local") / key / f
-            if s.exists():
-                shutil.copyfile(s, dest / f)
-        return
     for f in files:
-        run(["scp", "-q", "-o", "BatchMode=yes", f"{dev['ssh']}:C:/AI/jobs-local/{key}/{f}", str(dest / f)], 60)
+        try:
+            (dest / f).unlink()
+        except OSError:
+            pass
+    errors = []
+    if dev.get("local"):
+        src = Path(r"C:\AI\jobs-local") / key
+        if not src.is_dir():
+            return list(files)
+        for f in files:
+            s = src / f
+            if s.exists():
+                try:
+                    shutil.copyfile(s, dest / f)
+                except OSError:
+                    errors.append(f)
+        return errors
+    for f in files:
+        rc, _, _ = run(["scp", "-q", "-o", "BatchMode=yes", f"{dev['ssh']}:C:/AI/jobs-local/{key}/{f}", str(dest / f)], 60)
+        if rc != 0 and not (dest / f).exists():
+            errors.append(f)
+    return errors
+
+
+def brief_on_device(name, dev, key):
+    """True when the brief for `key` is in the device inbox (used to resolve uncertain launches)."""
+    if not key:
+        return False
+    if dev.get("local"):
+        return (BASE / "inbox" / (key + ".md")).exists()
+    if not dev.get("ssh"):
+        return False
+    rc, out, _ = run(SSH + [dev["ssh"], f"if (Test-Path 'C:\\AI\\device-router\\inbox\\{key}.md') {{ 'YES' }} else {{ 'NO' }}"], 30)
+    return rc == 0 and "YES" in (out or "")
 
 
 def slack(c, text, job=None):
@@ -744,15 +776,20 @@ class D:
 
     def supersede_older(self, c, new_j):
         slug = new_j.get("game") or derive_game_slug(new_j.get("title", ""), new_j.get("id", ""))
+        new_at = float(new_j.get("queued_at") or 0)
         for oid, o in list(self.jobs.items()):
             if oid == new_j["id"]:
                 continue
+            if float(o.get("queued_at") or 0) >= new_at:
+                continue  # never cancel a job that is newer than (or the same age as) this retry
             if o.get("state") in ("queued", "running") and job_matches_slug(o, slug):
                 self.cancel_job(c, o, "superseded", f"superseded by retry {new_j['id']}", notify=True)
 
     def reconcile_retries(self, c):
         retries = [j for j in self.jobs.values() if j.get("state") in ("queued", "running") and is_retry_job(j)]
         for r in sorted(retries, key=lambda x: x.get("queued_at", 0)):
+            if r.get("state") not in ("queued", "running"):
+                continue  # recheck: an earlier retry in this loop may already have cancelled it
             self.supersede_older(c, r)
 
     def check_drops(self, c):
@@ -807,7 +844,6 @@ class D:
             text = f.read_text(encoding="utf-8", errors="replace")
             text = ensure_proto_header(text, f.stem)
             (d / "brief.md").write_text(text, encoding="utf-8")
-            f.unlink()
             diff, review, notify, title = parse_brief(text, c)
             if "proto" in (jid + " " + str(title or f.stem)).lower():
                 btxt = (d / "brief.md").read_text(encoding="utf-8", errors="replace")
@@ -830,6 +866,7 @@ class D:
                 j["thread"] = "slack:C0CQTK01328:" + m.group(1)
             self.jobs[jid] = j
             self.jstatus(j)
+            f.unlink(missing_ok=True)  # only after the job is recoverable from dispatcher-state.json
             log(f"QUEUED {jid} difficulty={diff} review={review} game={j['game']}")
             if is_retry_job(j):
                 self.supersede_older(c, j)
@@ -921,16 +958,27 @@ class D:
             n = str(n or "").strip().lower()
             if not n:
                 return False
+            n = n.rsplit("@", 1)[-1]  # "skyla@nuc1" -> "nuc1"
+            if not n:
+                return False
             if n in HEAD_DEVICES:
                 return True
             compact = re.sub(r"[\s_]+", "-", n)
             if compact in HEAD_DEVICES:  # "nuc 1", "nuc_1" -> nuc-1
                 return True
+            if compact == "nuc" or compact.startswith("nuc."):
+                return True  # nuc, nuc.lan, nuc.local
             # nuc1, nuc-1, nuc1.lan, nuc-1-pc; never nuc10 or nuc-10 (workers)
             return bool(re.match(r"^nuc-?1($|[.-])", compact))
 
         if any(alias(n) for n in (name, dev.get("ssh"), dev.get("hostname"))):
             return True
+        if dev.get("local"):
+            # The dispatcher runs on the head NUC 1 in production: a local device there IS the head.
+            # (On a worker host, e.g. tests, local devices are that worker.)
+            host = (os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or "").strip().lower()
+            if host in HEAD_DEVICES or re.match(r"^nuc-?1($|[.-])", host):
+                return True
         head_flag = dev.get("head")
         if head_flag is True or str(head_flag).strip().lower() in ("true", "yes", "1", "head"):
             return True
@@ -1060,6 +1108,72 @@ class D:
         return {"key": new_key, "attempt": attempt_total, "old_counted": old_counted,
                 "review_launch": review_launch}
 
+    def _mark_launching(self, c, j, name, prep):
+        """Persist the launch intent before pushing so an uncertain push never lets another worker pick it."""
+        j["launching"] = {"device": name, "key": prep["key"], "attempt": prep["attempt"],
+                          "prev_key": j.get("key"), "prev_device": j.get("device"), "at": time.time()}
+        j["state"] = "launching"
+        j["device"] = name
+        j["key"] = prep["key"]
+        self.jstatus(j)
+        self.save()
+
+    def _reconcile_launching_job(self, c, j):
+        """Resolve a launch stuck in 'launching': confirm the brief on its device or requeue it."""
+        lz = j.get("launching") if isinstance(j.get("launching"), dict) else {}
+        name = lz.get("device") or j.get("device")
+        key = lz.get("key") or j.get("key")
+        dev = (c.get("devices") or {}).get(name) or {}
+        if name and key and brief_on_device(name, dev, key):
+            j.pop("launching", None)
+            j["attempt"] = int(lz.get("attempt") or j.get("attempt") or 1)
+            if j.get("review_loop_pending"):
+                j["review_loop_pending"] = False
+            else:
+                j["counted_attempts"] = int(j.get("counted_attempts", 0)) + 1
+            j.update({"state": "running", "device": name, "key": key,
+                      "started": time.time(), "last_progress": time.time()})
+            for k in ("stalled", "stall_flagged", "stall_flag_act"):
+                j.pop(k, None)
+            self.mark_attempt(j, key, "running", {"attempt": j["attempt"], "device": name, "started": time.time()})
+            j["history"].append({"t": time.time(), "event": "start", "device": name, "key": key, "reconciled": True})
+            self.last_launch[name] = time.time()
+            log(f"RECONCILED-LAUNCH {j['id']} on {name} key={key}: brief present, marked running")
+            self.jstatus(j)
+            self.save()
+            return True
+        j.pop("launching", None)
+        j["state"] = "queued"
+        j["key"] = lz.get("prev_key")
+        j["device"] = lz.get("prev_device")
+        j["history"].append({"t": time.time(), "event": "launch-uncertain", "device": name, "key": key,
+                             "why": "brief not on device, back to queued"})
+        log(f"LAUNCH-UNCERTAIN {j['id']} on {name} key={key}: brief not on device, back to queued")
+        self.jstatus(j)
+        self.save()
+        return False
+
+    def reconcile_launching(self, c):
+        for j in list(self.jobs.values()):
+            if j.get("state") == "launching":
+                try:
+                    self._reconcile_launching_job(c, j)
+                except Exception as e:
+                    log(f"RECONCILE-LAUNCH-ERR {j.get('id')}: {e!r}")
+
+    def resume_paused(self, c):
+        """After PAUSED is gone, put paused jobs back in the queue so they are picked up again."""
+        for j in list(self.jobs.values()):
+            if j.get("state") != "paused":
+                continue
+            j["state"] = "queued"
+            j["queued_at"] = time.time()
+            j.pop("paused_at", None)
+            j.pop("paused_reason", None)
+            j["history"].append({"t": time.time(), "event": "resumed", "device": j.get("device"), "key": j.get("key")})
+            log(f"RESUMED {j['id']} -> queued")
+            self.jstatus(j)
+
     def _commit_launch(self, c, j, name, prep, notify=True):
         """After a successful brief push: mark the job running and record the launch."""
         key = prep["key"]
@@ -1069,6 +1183,7 @@ class D:
             j["review_loop_pending"] = False
         else:
             j["counted_attempts"] = prep["old_counted"] + 1
+        j.pop("launching", None)
         j.update({"state": "running", "device": name, "key": key, "started": time.time(), "last_progress": time.time()})
         j.pop("stalled", None)
         j.pop("stall_flagged", None)
@@ -1089,12 +1204,16 @@ class D:
         prep = self._prepare_launch(c, j, name)
         if not prep:
             return False
+        self._mark_launching(c, j, name, prep)
         if not push_brief(name, dev, prep["key"], SHARED / j["id"] / "brief.md"):
+            # Uncertain push: the brief may already be on that worker after an SSH drop. Confirm it
+            # there, or put the job back in the queue; never leave it launchable on another worker.
+            reconciled = self._reconcile_launching_job(c, j)
             self.reports.pop(name, None)
             if not hasattr(self, "dropped_reports"):
                 self.dropped_reports = set()
             self.dropped_reports.add(name)
-            return False
+            return reconciled
         self._commit_launch(c, j, name, prep)
         return True
 
@@ -1118,6 +1237,8 @@ class D:
                 items.append((j, name, c["devices"].get(name) or {}, prep))
         if not items:
             return 0
+        for _j, _name, _dev, _prep in items:
+            self._mark_launching(c, _j, _name, _prep)
         t0 = time.monotonic()
 
         def _push(it):
@@ -1176,6 +1297,12 @@ class D:
                         log(f"COMMIT-ERR save failed for {j.get('id')}: {e2!r}")
                 launched.append((j, name))
             else:
+                try:
+                    if self._reconcile_launching_job(c, j):
+                        launched.append((j, name))
+                        continue
+                except Exception as e:
+                    log(f"RECONCILE-LAUNCH-ERR {j.get('id')}: {e!r}")
                 self.reports.pop(name, None)
                 if not hasattr(self, "dropped_reports"):
                     self.dropped_reports = set()
@@ -1354,11 +1481,25 @@ class D:
                     slack(c, f"[device-router] still running {j['title']} on {name.upper()} ({mins} min)", j)
                 continue
             dest = SHARED / j["id"]
-            pull_results(name, dev, j["key"], dest)
+            pull_errs = pull_results(name, dev, j["key"], dest)
             out = (dest / "output.txt").read_text(encoding="utf-8", errors="replace").strip() if (dest / "output.txt").exists() else ""
-            if PAUSED.exists():
+            if PAUSED.exists() and not (st == "done" and out):
+                # Work that already finished with output is collected, not stranded in paused.
                 self.pause_job(c, j, f"hustle paused; worker state={st} exit={js.get('exit')}")
                 continue
+            if st == "done" and not out and pull_errs:
+                since = j.get("pull_fail_since")
+                if not since:
+                    j["pull_fail_since"] = time.time()
+                    log(f"PULL-RETRY {j['id']} on {name}: {','.join(pull_errs)}; retrying copy")
+                    continue
+                if time.time() - since < 180:
+                    continue
+                j.pop("pull_fail_since", None)
+                self.requeue(c, j, "result copy failed")
+                continue
+            if out:
+                j.pop("pull_fail_since", None)
             if st == "done" and out:
                 j.update({"ended": time.time(), "exit": js.get("exit")})
                 j["history"].append({"t": time.time(), "event": "done", "device": name})
@@ -1803,8 +1944,10 @@ class D:
     def tick(self):
         c = cfg()
         self.refresh_reports(c)
+        self.reconcile_launching(c)
         paused = PAUSED.exists()
         if not paused:
+            self.resume_paused(c)
             self.reconcile_retries(c)
             self.normalize_proto_briefs()
             self.intake(c)

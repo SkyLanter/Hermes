@@ -38,7 +38,7 @@ def claude_cli_error(rv: dict, exists=os.path.isfile, which=shutil.which):
     Opus never falls back to OpenKodo or the refusal-router. With ssh_host set, the CLI lives on
     that host and only the local ssh client is required."""
     model, prov = rv.get("model"), rv.get("provider")
-    if prov != "claude-cli" and not reviewer_slot.CLAUDE_RE.match(str(model or "")):
+    if prov != "claude-cli" and not reviewer_slot.CLAUDE_FAMILY_RE.search(str(model or "")):
         return None
     why = reviewer_slot.claude_route_error(rv)
     if why:
@@ -223,7 +223,7 @@ def run(plan_file, settings_file, out_file, runner=subprocess.run, check_cli=Non
                 verdict = (("fix" if w[-1] == "REVIEW: FIX" else "pass") if r.returncode == 0 and w and w[-1] in (
                     "REVIEW: PASS", "REVIEW: FIX") and not (w[-1] == "REVIEW: PASS" and "REVIEW: FIX" in w) else (
                     "limit" if LIMIT_RE.search(out + r.stderr.decode("utf-8", "replace")) else "error"))
-                if (rv["provider"] == "claude-cli" or reviewer_slot.CLAUDE_RE.match(str(rv["model"]))) and (
+                if (rv["provider"] == "claude-cli" or reviewer_slot.CLAUDE_FAMILY_RE.search(str(rv["model"]))) and (
                         verdict == "error"):
                     verdict = "error"  # a Claude CLI real failure is loud, never a fallback to OpenKodo
                     # A usage-limit answer stays verdict "limit" so the gate queues until reset.
@@ -233,7 +233,7 @@ def run(plan_file, settings_file, out_file, runner=subprocess.run, check_cli=Non
             except Exception as e:  # one bad reviewer never stops the others; it is recorded as not OK
                 verdict = "error"
                 out = f"reviewer call failed: {type(e).__name__}: {e}"
-                if rv["provider"] == "claude-cli" or reviewer_slot.CLAUDE_RE.match(str(rv["model"])):
+                if rv["provider"] == "claude-cli" or reviewer_slot.CLAUDE_FAMILY_RE.search(str(rv["model"])):
                     out = (f"Claude CLI failed for {rv['name']}: {type(e).__name__}: {e}. "
                            "Opus reviews run only on the Claude CLI subscription and never fall back to OpenKodo.")
             verdicts[rv["name"]] = {"verdict": verdict, "text": out}

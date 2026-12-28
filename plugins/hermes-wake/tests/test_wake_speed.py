@@ -186,6 +186,27 @@ class StartupSpeedTest(SpeedFixture):
                 res["thread"].join(timeout=3)
         self.assertEqual([e["id"] for e in eng.nudges.poll()], ["handoff:handoff-mid.json"])
 
+    def test_restart_with_saved_state_primes_again_and_announces(self):
+        """After a restart with saved state (baseline_done True), the first poll still runs prime()."""
+        state = self.dir / "restart-state.json"
+        sink = []
+        e1 = E.WakeEngine(lambda p, m: sink.append((p, m)) or True, cfg=self.cfg, note_module=base.WN,
+                          state_path=str(state))
+        e1.nudges.prime()
+        e1._nudges_preprimed = True
+        e1.prime()
+        self.assertTrue(state.exists(), "state must be saved by prime()")
+        e2 = E.WakeEngine(lambda p, m: sink.append((p, m)) or True, cfg=self.cfg, note_module=base.WN,
+                          state_path=str(state))
+        self.assertTrue(e2.had_state and e2.baseline_done, "saved state must restore baseline_done")
+        out = e2.poll()
+        self.assertEqual(out.get("reason"), "prime", "first poll after restart must run prime()")
+        self.assertTrue(out.get("restarted"), "prime() must detect the restart")
+        self.assertTrue(e2.restart_pending, "restart announcement must be queued")
+        out2 = e2.poll()
+        self.assertTrue(out2 and out2.get("reason") == "restart",
+                        "second poll must fire the restart announcement")
+
     def test_prime_nudges_failure_is_reported_not_silent(self):
         """A prime_nudges() failure is recorded on the engine and prime() reports the fallback."""
         W = integ.load_plugin()

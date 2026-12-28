@@ -1990,10 +1990,13 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None):
                     dec = ask_manager(root, ins, recent_work(root), cmd, timeout)
                 except Exception as e:  # one bad instruction must not block the rest
                     log(f"MANAGER-FAIL {wid}: {e}")
+                    nowt = time.time()
+                    first_failed = float(wait.get("first_failed_at") or nowt)
                     tries = int(wait.get("tries", 0)) + 1
-                    if proactive_on(root) and tries < 6:
-                        delay = planner_speed.inbox_backoff_seconds(tries)  # short capped wait, no long backoff
-                        atomic_write(mark, json.dumps({"tries": tries, "next_at": time.time() + delay}))
+                    if proactive_on(root) and (nowt - first_failed) < planner_speed.INBOX_RETRY_WINDOW_S:
+                        delay = planner_speed.inbox_backoff_seconds(tries)  # short capped wait inside the window
+                        atomic_write(mark, json.dumps({"tries": tries, "first_failed_at": first_failed,
+                                                        "next_at": nowt + delay}))
                         continue
                     mark.unlink(missing_ok=True)
                     os.replace(f, od / "processed" / (f.name + ".failed"))

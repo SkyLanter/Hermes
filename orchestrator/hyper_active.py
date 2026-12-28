@@ -67,33 +67,47 @@ def hyper_wake(snap, st, now, report=lambda msg: None):
 def dispatch_open(queue, workers, room, start, log=None):
     """Start queued items while workers have room. Ignore any avoid mark.
 
-    If start() raises, the item goes back to the front of the queue and that worker is skipped
-    for this cycle so no item is lost.
+    A non-dict queue item is skipped and reported, never started. If start() raises, the item is
+    kept and deferred to the end of the queue so later items still start on this pass, and the
+    failure is reported through log() when one is given.
     """
     started = []
-    for worker in workers:
-        if not isinstance(worker, dict):
-            continue
-        # Check every identity field; a worker with no known host, or any restricted one, is refused.
-        names = [str(worker[k]) for k in ("host", "name", "device", "machine", "target") if worker.get(k)]
-        if not names or any(wf.is_restricted_host(n) for n in names):
-            continue  # NUC 1, the Scar and the Acer never get dispatched work
-        host = names[0]
-        try:
-            left = int(room(worker))
-        except Exception:
-            continue
-        while left > 0 and queue:
-            item = queue[0]
+    deferred = []
+    while True:
+        progress = False
+        for worker in workers:
+            if not isinstance(worker, dict):
+                continue
+            # Check every identity field; a worker with no known host, or any restricted one, is refused.
+            names = [str(worker[k]) for k in ("host", "name", "device", "machine", "target") if worker.get(k)]
+            if not names or any(wf.is_restricted_host(n) for n in names):
+                continue  # NUC 1, the Scar and the Acer never get dispatched work
+            host = names[0]
             try:
-                start(host, item)
-            except Exception as exc:
-                if log:
-                    log(f"DISPATCH ERROR {host} {type(exc).__name__}")
-                break
-            queue.pop(0)
-            started.append((host, item.get("id") or item.get("stem")))
-            left -= 1
+                left = int(room(worker))
+            except Exception:
+                continue
+            while left > 0 and queue:
+                item = queue.pop(0)
+                if not isinstance(item, dict):
+                    if log:
+                        log(f"DISPATCH SKIP non-dict item {type(item).__name__}")
+                    continue
+                try:
+                    start(host, item)
+                except Exception as exc:
+                    if log:
+                        log(f"DISPATCH ERROR {host} {type(exc).__name__}")
+                    deferred.append(item)
+                    continue
+                started.append((host, item.get("id") or item.get("stem")))
+                left -= 1
+                progress = True
+        if deferred:
+            queue.extend(deferred)
+            deferred = []
+        if not progress or not queue:
+            break
     return started
 
 
@@ -150,7 +164,7 @@ def hyper_tick(snap, wake_st, now, queue, workers, room, start, provs, route_st,
     wake_st["workflow"] unless wf_state is passed.
     """
     wake = hyper_wake(snap, wake_st, now, report)
-    started = dispatch_open(queue, workers, room, start)
+    started = dispatch_open(queue, workers, room, start, log=report)
     order, routed, route_error = [], None, None
     try:
         order = order_providers(provs, route_st, now)
