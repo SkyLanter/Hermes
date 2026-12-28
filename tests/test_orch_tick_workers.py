@@ -61,6 +61,16 @@ class WorkerTickTest(unittest.TestCase):
                      "fails: 3"):
             self.assertEqual(hyper_wire.worker_state(text), "down", text)
 
+    def test_worker_state_down_word_followed_by_no_stays_down(self):
+        # a following "no ..." is an explanation of the outage, not a zero count
+        for text in ("offline, no heartbeat", "unreachable: no route to host",
+                     "stopped - no response", "dead, no ping", "dead no ping",
+                     "stopped no response", "offline, no heartbeat, no ping"):
+            self.assertEqual(hyper_wire.worker_state(text), "down", text)
+        # a trailing zero count still negates ("failures: 0" stays up)
+        for text in ("failures: 0", "errors: 0", "0 failures", "no failures", "zero failures"):
+            self.assertEqual(hyper_wire.worker_state(text), "up", text)
+
     def test_worker_state_dict_string_truthy_fields(self):
         for v in ("false", "False", "no", "NO", "0", "", "  ", "off", "down"):
             for key in ("up", "healthy", "ok"):

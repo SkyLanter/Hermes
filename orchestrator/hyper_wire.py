@@ -34,6 +34,9 @@ WORKER_UP_WORDS = frozenset(("up", "ready", "online", "ok"))
 # Every down word is negatable by a zero/no count so "0 stopped jobs" or "no failures" is not down.
 _DOWN_COUNTED_WORDS = WORKER_DOWN_WORDS
 _NEG_TOKENS = frozenset(("0", "no", "zero", "none", "without"))
+# A down word is followed by a numeric zero count ("failures: 0", "errors 0"), never a bare "no"
+# that starts an explanation like "offline, no heartbeat" or "dead, no ping".
+_ZERO_TOKENS = frozenset(("0", "0.0", "zero"))
 _FALSE_STRINGS = frozenset(("", "false", "no", "0", "off", "down", "none", "null"))
 _TOKEN_RE = re.compile(r"[a-z]+|[0-9]+(?:\.[0-9]+)?")
 
@@ -87,8 +90,8 @@ def worker_state(value):
         prev = toks[i - 1] if i > 0 else ""
         nxt = toks[i + 1] if i + 1 < len(toks) else ""
         # "0 jobs" after a word ("offline, 0 jobs") is its own count, not a negation of the
-        # word before it, so a following zero/no only negates when it ends the text.
-        nxt_neg = nxt in _NEG_TOKENS and i + 2 >= len(toks)
+        # word before it, so a following zero only negates when it is a trailing zero count.
+        nxt_neg = nxt in _ZERO_TOKENS and i + 2 >= len(toks)
         if tok in _DOWN_COUNTED_WORDS and (prev in _NEG_TOKENS or nxt_neg):
             negated_health = True
             continue  # every down word is in the counted set now, so any zero/no count is negated
