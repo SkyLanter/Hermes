@@ -665,6 +665,48 @@ class ApprovalGateRound2Tests(unittest.TestCase):
         self.assertEqual(ops2.calls, [("merge", 64, SHA)])
         self.assertEqual(reports3[0]["event"], "merged")
 
+    def test_store_path_persists_across_fresh_instances_and_premerge_reads_it(self):
+        # Production shape: ops carries the approval store path, not a shared live object.
+        view = self.github_pr()
+        ops = Ops(pr_view=view)
+        ops.approval_store = str(self.store_path)
+        reports = []
+        out = p.run_tick([{"piece": piece(), "pr": view}], {"64": both()}, ops,
+                         checks_for=lambda n, s: GREEN, report=reports.append)
+        self.assertEqual(out["merged"], [])
+        self.assertEqual([r["event"] for r in reports], ["approval_needed"])
+        rows = self.store_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "pending_boss_approval")
+        # A new tick builds a brand new ApprovalStore from the file: no duplicate row,
+        # no repeated approval_needed report, and the pending row is still there.
+        ops2 = Ops(pr_view=view)
+        ops2.approval_store = str(self.store_path)
+        reports2 = []
+        out2 = p.run_tick([{"piece": piece(), "pr": view}], {"64": both()}, ops2,
+                          checks_for=lambda n, s: GREEN, report=reports2.append)
+        self.assertEqual(out2["approvals"], [])
+        self.assertEqual(reports2, [])
+        self.assertEqual(len(self.store_rows()), 1)
+        # Boss approval saved to the file is read by a fresh store in evaluate and in
+        # the pre-merge re-fetch, even though the GitHub-shaped PR has no boss_ok fields.
+        p.ApprovalStore(self.store_path).record_boss_approval(64, SHA, "boss_approval")
+        fresh_store = p.ApprovalStore(self.store_path)
+        self.assertTrue(fresh_store.is_approved(64, SHA))
+        res = p.evaluate(piece(), view, {"64": both()}, GREEN, {"approval_store": fresh_store})
+        self.assertEqual(res["action"], "merge")
+        self.assertTrue(res["merge"])
+        ops3 = Ops(pr_view=view)
+        ops3.approval_store = str(self.store_path)
+        reports3 = []
+        out3 = p.run_tick([{"piece": piece(), "pr": view}], {"64": both()}, ops3,
+                          checks_for=lambda n, s: GREEN, report=reports3.append)
+        self.assertEqual(out3["merged"], [64])
+        self.assertEqual(ops3.calls, [("merge", 64, SHA)])
+        self.assertEqual(reports3[0]["event"], "merged")
+        self.assertEqual(len(self.store_rows()), 1)
+        self.assertEqual(self.store_rows()[0]["status"], "boss_approved")
+
     def test_boss_comment_on_real_github_pr_turns_pending_into_merge(self):
         store = p.ApprovalStore(self.store_path)
         view = self.github_pr()
