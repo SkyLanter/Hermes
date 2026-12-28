@@ -26,12 +26,14 @@ MAX_SUBAGENTS = 28  # 14 jobs per worker x 2 workers (NUC 2 + NUC 3); excess bri
 MANAGER_TRIES = 3
 RESULT_CAP = 6000
 GOOD = {"ready-for-qa", "done"}
-BAD = {"failed", "cancelled", "dropped", "parked", "review-failed", "needs-retard", "needs-fix", "superseded"}
-# ---- auto-requeue for infrastructure glitches (scheduler only) ----
+BAD = {"failed", "cancelled", "dropped", "blocked", "parked", "review-failed", "needs-retard", "needs-fix", "superseded"}
+# ---- auto-requeue for worker stops and blocked pieces (scheduler only) ----
 _now = time.time
-# Only true worker/infra stops are retried. review-failed, needs-retard, blocked, parked and
-# superseded are deliberate outcomes and stay with the review/block gate, never auto-requeued.
-INFRA_STATES = {"failed", "cancelled", "dropped"}
+# Failed, cancelled, dropped and blocked pieces go back to the workers in a loop with a retry cap.
+# A genuine Verdict: FAIL line is a content verdict and is never retried (see piece_failure);
+# review-failed, needs-retard, parked and superseded are deliberate outcomes that stay with the
+# review/block gate, never auto-requeued.
+INFRA_STATES = {"failed", "cancelled", "dropped", "blocked"}
 PIECE_RETRY_MAX = 3
 PIECE_RETRY_HARD_CAP = 10
 PIECE_RETRY_BASE_DELAY = 60.0
