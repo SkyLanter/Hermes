@@ -25,7 +25,8 @@ carries the worker job breakaway fallback) with one guard added in
 
 - `in_ssh_session()` is true when any SSH login env marker is set (`SSH_CONNECTION`,
   `SSH_CLIENT`, `SSH_TTY`) or, on Windows, when a parent process in the ancestry chain is
-  `sshd.exe` (Win32 Toolhelp snapshot, stdlib only). The SSH check wins over everything else.
+  `sshd.exe` (Win32 Toolhelp snapshot, stdlib only). The SSH check runs before any daemon
+  command is resolved or spawned.
 - When true, `spawn_unmanaged_gateway()` raises
   `RuntimeStartError("ssh_session_refused", detail=SSH_SESSION_REMEDY)` before resolving the
   daemon command or calling `Popen`. The remedy text tells the caller to start the worker
