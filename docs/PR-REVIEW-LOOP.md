@@ -65,7 +65,9 @@ Merge is called only when all of these hold: PR open and not draft, no merge con
 SHA, DeepSeek SHA equals Opus SHA equals the current head SHA, checks green, Boss OK on
 that SHA (when policy is `boss_ok`), and merge attempts remain. A conflicting PR waits at
 the merge gate (`merge conflict`) and an unknown mergeability waits (`mergeability unknown`);
-neither is ever merged. A merge is confirmed by re-reading the PR; an unconfirmed merge
+neither is ever merged. The live PR producer for `workflow_auto` (the orchestrator's `prs.json`)
+must include `mergeable` and `mergeStateStatus` on each PR, because the gate fails closed when
+`mergeable` is missing or UNKNOWN. A merge is confirmed by re-reading the PR; an unconfirmed merge
 counts as a failed attempt.
 
 ## State file and resumability

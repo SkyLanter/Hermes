@@ -24,7 +24,7 @@ How a change gets into `main` in this repo. Applies to every Hermes change pushe
 
 ## 4. Review signature
 
-Every PR needs a review signature before it can go live. Put it in the PR body in the `Review signature` section, or in the review comment (a PR comment or a review body both count). The gate reads each signature block as a whole: the PR body first, then review bodies and comments (dismissed reviews never count). The newest block that carries a Verdict is the signature that counts, and every field must come from that same block; fields are never stitched across sources, so a later partial comment cannot rebind an old PASS to a new head SHA.
+Every PR needs a review signature before it can go live. Put it in the PR body in the `Review signature` section, or in the review comment (a PR comment or a review body both count). The gate reads each signature block as a whole: the PR body first, then review bodies and comments (dismissed reviews never count). Review bodies and comments are ordered by timestamp, and the newest block that carries a Verdict is the signature that counts; any review or comment verdict therefore overrides the PR body. Every field must come from that same block; fields are never stitched across sources, so a later partial comment cannot rebind an old PASS to a new head SHA.
 
 The signature fields (names are matched without case, with or without bold markers):
 

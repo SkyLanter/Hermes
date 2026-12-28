@@ -89,17 +89,18 @@ function validCommitToken(v) {
 }
 
 function analyse({ body, reviews = [], comments = [], headSha = '' }) {
-  const sources = [{ kind: 'pull request body', text: body || '', ts: '' }];
+  // The PR body is the fallback and comes first; reviews and comments share one
+  // timeline sorted by timestamp, so any review/comment verdict overrides the body.
+  const timeline = [];
   for (const r of reviews || []) {
     if (!r || !r.body) continue;
     const state = String(r.state || '').toUpperCase();
     if (state === 'DISMISSED' || state === 'PENDING') continue; // a dismissed review never counts
-    sources.push({ kind: 'review', text: r.body, ts: String(r.submitted_at || r.submittedAt || '') });
+    timeline.push({ kind: 'review', text: r.body, ts: String(r.submitted_at || r.submittedAt || '') });
   }
-  for (const c of comments || []) if (c && c.body) sources.push({ kind: 'comment', text: c.body, ts: String(c.created_at || c.createdAt || '') });
-  // Reviews and comments share one timeline: the newest source wins even when a newer
-  // review body follows an older comment. Without timestamps the insertion order is kept.
-  sources.sort((a, b) => (a.ts && b.ts) ? a.ts.localeCompare(b.ts) : 0);
+  for (const c of comments || []) if (c && c.body) timeline.push({ kind: 'comment', text: c.body, ts: String(c.created_at || c.createdAt || '') });
+  timeline.sort((a, b) => a.ts.localeCompare(b.ts));
+  const sources = [{ kind: 'pull request body', text: body || '', ts: '' }].concat(timeline);
 
   // One signature block is one source. Fields are never stitched across sources, so a
   // later partial comment cannot rebind an old PASS to a new head SHA. The newest
@@ -204,6 +205,7 @@ function selfTest() {
     ['dismissed review does not count', { body: '', reviews: [{ body: good, state: 'DISMISSED' }], headSha: sha }, false],
     ['pending review does not count', { body: '', reviews: [{ body: good, state: 'PENDING' }], headSha: sha }, false],
     ['newer FAIL review beats older PASS comment', { body: '', reviews: [{ body: good.replace('Verdict: PASS', 'Verdict: FAIL'), state: 'COMMENTED', submitted_at: '2026-12-27T10:00:00Z' }], comments: [{ body: good, created_at: '2026-12-27T09:00:00Z' }], headSha: sha }, false],
+    ['comment verdict overrides PR body signature', { body: good, comments: [{ body: good.replace('Verdict: PASS', 'Verdict: FAIL'), created_at: '2026-12-27T08:00:00Z' }], headSha: sha }, false],
     ['newer PASS comment beats older FAIL review', { body: '', reviews: [{ body: good.replace('Verdict: PASS', 'Verdict: FAIL'), state: 'COMMENTED', submitted_at: '2026-12-27T09:00:00Z' }], comments: [{ body: good, created_at: '2026-12-27T10:00:00Z' }], headSha: sha }, true],
   ];
   let bad = 0;
