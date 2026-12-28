@@ -1431,9 +1431,13 @@ class WakeEngine:
         hyper_line = str((hres or {}).get("report") or "")
         # A snapshot exemption flag that is off again must forget its key, so the flag
         # firing a second time later (true -> false -> true) wakes again.
+        # Clear flag keys only when a successfully collected snapshot explicitly reports
+        # the flag as off. A missing field or a failed/partial snapshot keeps the keys,
+        # so a still-true flag cannot wake a second time in the same quiet night.
+        exempt_present = ("quiet_exempt" in snap) or ("exemptions" in snap)
         exempt_now = snap.get("quiet_exempt") or snap.get("exemptions") or {}
         flagged = False
-        if isinstance(exempt_now, dict):
+        if exempt_present and not snap.get("error") and not snap.get("partial") and isinstance(exempt_now, dict):
             if not exempt_now.get("finished_report"):
                 if _pop_key_prefix(self.quiet_exempt_seen, "flag:finished_report"):
                     flagged = True

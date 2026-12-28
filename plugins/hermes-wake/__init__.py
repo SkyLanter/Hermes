@@ -180,20 +180,22 @@ def register(ctx):
 
     recent_messages = {}
 
-    def _llm_event_id(text):
-        # An unclaimed gateway receipt pairs with this LLM call. If the engine already
-        # delivered that gateway event, this call may be a new same-text message whose
-        # gateway hook never ran (must not be lost), so mint a fresh id instead of
-        # pairing. A late LLM hook for the same message still cannot cause an extra
-        # wake: pre_llm_call marks the turn active, so the fresh nudge is consumed.
+    def _llm_event_id(text, same_gateway=False):
+        # An unclaimed gateway receipt pairs with this LLM call. A gateway-platform LLM
+        # hook is the same message the gateway hook recorded, so it always reuses that
+        # id and the guard drops the second nudge regardless of turn timing. Any other
+        # platform (a local CLI message) whose gateway receipt was never claimed: if the
+        # engine already delivered that gateway event, this may be a new same-text
+        # message whose gateway hook never ran (must not be lost), so mint a fresh id.
         hit = recent_messages.get(_msg_hash(text))
         force_new = False
-        guard = getattr(engine, "guard", None)
-        if hit and hit[2] is None and guard is not None:
-            try:
-                force_new = bool(guard.is_seen(hit[1]))
-            except Exception:
-                force_new = False
+        if not same_gateway:
+            guard = getattr(engine, "guard", None)
+            if hit and hit[2] is None and guard is not None:
+                try:
+                    force_new = bool(guard.is_seen(hit[1]))
+                except Exception:
+                    force_new = False
         return _msg_event_id(text, recent=recent_messages, role="llm", force_new=force_new)
 
     def pre_llm_call(user_message=None, platform=None, **_kw):
@@ -201,7 +203,7 @@ def register(ctx):
             text = user_message if isinstance(user_message, str) else ""
             if text and not text.lstrip().startswith(WAKE_PREFIX) and platform not in ("subagent", "cron"):
                 engine.set_turn_active(True)
-                engine.nudge(_llm_event_id(text), "boss message")
+                engine.nudge(_llm_event_id(text, same_gateway=(platform == "gateway")), "boss message")
         except Exception:
             pass
         return None

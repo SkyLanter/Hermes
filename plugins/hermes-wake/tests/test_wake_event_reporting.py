@@ -349,11 +349,43 @@ class QuietExemptionRepeatTest(EventBase):
         self.assertFalse(e.poll()["fired"])
         # flag goes false: the key is forgotten (reset hyper baseline so the flag toggle
         # itself is not what wakes; only the quiet-exemption key is under test)
-        snap.pop("quiet_exempt")
+        snap["quiet_exempt"] = {}  # explicit flag-off snapshot
         e.hyper_state = {}
         now[0] += 300
         self.assertFalse(e.poll()["fired"])
         # flag comes back true: wakes again
+        snap["quiet_exempt"] = {"finished_report": True}
+        e.hyper_state = {}
+        now[0] += 300
+        again = e.poll()
+        self.assertTrue(again["fired"])
+        self.assertEqual(len(self.sink.calls), 2)
+
+    def test_missing_or_failed_snapshot_does_not_rearm_flag_same_night(self):
+        snap = dict(self.snap, quiet_exempt={"finished_report": True})
+        now = [pt_ts(23, 30)]
+        e = self.eng(now, snap=snap)
+        e.poll()
+        now[0] += 300
+        first = e.poll()
+        self.assertTrue(first["fired"])
+        self.assertEqual(len(self.sink.calls), 1)
+        # A missing quiet_exempt field (failed or partial collection) must not look like
+        # an explicit flag-off: the flag key stays, so the still-true flag stays quiet.
+        snap.pop("quiet_exempt")
+        e.hyper_state = {}
+        now[0] += 300
+        self.assertFalse(e.poll()["fired"])
+        snap["quiet_exempt"] = {"finished_report": True}
+        e.hyper_state = {}
+        now[0] += 300
+        self.assertFalse(e.poll()["fired"],
+                         "still-true flag after a failed snapshot must not wake again same night")
+        # A successful snapshot that explicitly reports the flag off clears the keys.
+        snap["quiet_exempt"] = {}
+        e.hyper_state = {}
+        now[0] += 300
+        self.assertFalse(e.poll()["fired"])
         snap["quiet_exempt"] = {"finished_report": True}
         e.hyper_state = {}
         now[0] += 300
@@ -577,7 +609,7 @@ class QuietExemptionRepeatTest(EventBase):
         self.assertTrue(e.poll()["fired"])
         # Flag turns off: the key is popped and saved right away (reset the hyper
         # baseline so the flag toggle itself is not what wakes).
-        snap.pop("quiet_exempt")
+        snap["quiet_exempt"] = {}  # explicit flag-off snapshot
         e.hyper_state = {}
         now[0] += 300
         self.assertFalse(e.poll()["fired"])
@@ -831,6 +863,22 @@ class LlmHookRepeatTest(unittest.TestCase):
         self.assertEqual(len(ids), 2)
         self.assertEqual(ids[0], ids[1],
                          "same message before delivery must keep one id so the guard dedupes it")
+
+    def test_gateway_platform_late_llm_hook_reuses_delivered_id(self):
+        class _Guard:
+            def is_seen(self, ev):
+                return True
+
+        self.engine.guard = _Guard()
+        self.gw(event=_HookEvent("todo"))
+        self.now[0] = 1100.0
+        # A gateway-platform LLM hook is the same message as the gateway receipt, even
+        # when the engine already delivered it; reusing the id keeps the second nudge dropped.
+        self.llm(user_message="todo", platform="gateway")
+        ids = self.ids()
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(ids[0], ids[1],
+                         "gateway LLM hook must reuse the delivered gateway id, not mint a second wake")
 
     def test_llm_hook_retry_inside_10s_reuses_id(self):
         self.llm(user_message="todo")

@@ -84,23 +84,23 @@ What is new and what is a guard on existing behavior:
    most once across midnight. Keys are
    recorded only after a successful delivery, so a refused wake is retried. A still-true
    snapshot flag wakes once per PT night like the other sources. Flag keys (for all nights)
-   are cleared and saved when the flag turns off, so true -> false -> true wakes again even
-   after reload. A session line key ignores the heading, so the engine's own wake
+   are cleared and saved only when a successfully collected snapshot explicitly reports the
+   flag off, so true -> false -> true wakes again even after reload, while a missing field
+   or a failed/partial snapshot keeps the keys and cannot re-arm a same-night wake. A session line key ignores the heading, so the engine's own wake
    write-back repeating a line under a new "(wake)" heading stays quiet the same night.
    A new due item, changed item or new flag still wakes once.
 4. New fix: Boss message event ids use a 10 s duplicate window per text hash plus a
    timestamp nonce. The gateway hook creates the id and the LLM hook claims it (pairing
    window 300 s). A repeated gateway receipt after the earlier id was claimed, or later
    than 10 s, gets a fresh id; an LLM-only repeat later than 10 s after its claim is a
-   new event too. The LLM hook pairs with an unclaimed gateway id (same message), but if
-   the engine already delivered that gateway event it mints a fresh id, so a new same-text
-   LLM-only message is not swallowed as a duplicate. A late LLM hook for the same message
-   still cannot cause an extra wake because the hook marks the turn active and the fresh
-   nudge is consumed.
+   new event too. A gateway-platform LLM hook is the same message as the gateway receipt
+   and always reuses its unclaimed id, so the guard drops the second nudge regardless of
+   turn timing. A non-gateway (local CLI) LLM hook mints a fresh id when that gateway event
+   was already delivered, so a new same-text LLM-only message is not swallowed as a duplicate.
    "todo" or "subs" sent again is a new event instead of a permanent duplicate (main's
    content hash dropped repeats forever). One-argument calls use a module-level cache
    pruned to 64 entries.
-5. Regression tests: `tests/test_wake_event_reporting.py` (39 cases). On main before the
+5. Regression tests: `tests/test_wake_event_reporting.py` (41 cases). On main before the
    fix the quiet-exemption and boss-message cases fail or error; deferred, burst,
    consumed-nudge, duplicate-log, failed-delivery and bounded-log cases pass on main too
    and guard that behavior. The nudge path marks an event seen only after a successful
