@@ -61,8 +61,8 @@ fix or `reset`).
 
 Merge is called only when all of these hold: PR open and not draft, DeepSeek PASS on
 the head SHA, Sonnet PASS on the same head SHA, DeepSeek SHA equals Sonnet SHA equals the
-current head SHA, checks green, Boss OK on that SHA (when policy is `boss_ok`), and
-merge attempts remain. A merge is confirmed by re-reading the PR; an unconfirmed merge
+current head SHA, checks green, Boss OK on that SHA (required: `boss_ok` is the only
+live policy), and merge attempts remain. A merge is confirmed by re-reading the PR; an unconfirmed merge
 counts as a failed attempt.
 
 ## State file and resumability

@@ -1,7 +1,8 @@
 # Zero-human-step pipeline (handoff -> plan -> dispatch -> worker -> reviews -> Boss OK -> merge)
 
 `docs/PR-REVIEW-LOOP.md` is the engine contract. This note covers the wiring that runs the
-whole chain with no human step:
+chain end to end with exactly one human step: Boss OK naming the exact head SHA at the
+merge gate. `boss_ok` is the only live merge policy; no policy auto-merges without Boss.
 
 ```
 handoff.submit
