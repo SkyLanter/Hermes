@@ -106,7 +106,7 @@ d791637a86ae374e6370a7966364de1c2f06c9cbc43cfad2f3473ac1b7fdab43     11819  desi
 8fe25ac63ad3242eb17e683c96dfe977c3b888ab9c2baa0c63a44453a7638c00     12349  tests/test_omh7_steals.py | NUC3 job 20261226-014635-o-27f32d4a80ef-p1s3 (PR #3 big steals design)
 390265e2499b24a74c22c8da02c00a0c9e85b43438baca413c8a42881ede15e3     18247  scripts/lazy_skills.py | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
 6d71583ce73980330dd60052379ed96e26ad89cd750aba0b4c8b5c7ccaea37c4       598  skills/skill-router/SKILL.md | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
-864109213c1985fa8debf3250b0eabd82bdbfe5a338f4e9da45c4b5fa23a7c8c     25892  tests/test_lazy_skills.py | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
+f3b0d1ea8aed33e711536c67239806947e71edbfcc82f58643b6355d90078488     26990  tests/test_lazy_skills.py | NUC2 job 20261228-124914-o-2e474e5a8904-p3s5r2 (PR #3 close-out: live-tree race in test 17)
 e3727e61eae9783ebef082925018e0331480c1d6fc612c96fcf7bdf91dca52e6     10653  design/lazy-loaded-skills.md | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
 8ec1fa1a4bfdf47d7476b7cce01d1a2e05e18e885bf78d8bbfb68de70c34f8ea     18873  scripts/outcome_watch.py | NUC2 job 20261226-023253-o-2e474e5a8904-p1s1r1 (PR #3 lazy-loaded skills)
 57f165fb161ccf858dbfea03f6f620d3a66bd19af3a963cfb4faeeda33fe52fc      4196  skills/watched-outcome/SKILL.md | NUC2 job 20261226-024034-o-2e474e5a8904-p1s3r1 (PR #3 approve-once drift goals)

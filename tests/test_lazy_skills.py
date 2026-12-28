@@ -468,20 +468,7 @@ class RealTreeStagedCopyTests(unittest.TestCase):
             write(tree / "skill-router/SKILL.md", ROUTER.read_text(encoding="utf-8"))
             n_total = len(list(tree.rglob("SKILL.md")))
             manifest = tmp / "manifest.json"
-            rc, out, err = run("apply", "--root", tree, "--manifest", manifest)
-            self.assertEqual(rc, 0, out + err)
-            rep = json.loads(out)
-            self.assertEqual(rep["visible"], 2)
-            self.assertEqual(rep["changed"] + len(rep["skipped"]), n_total - 2)
-            rc, out, err = run("catalog", "--root", tree, "--router", tree / "skill-router")
-            self.assertEqual(rc, 0, out + err)
-            cat = tree / "skill-router/references/catalog-index.md"
-            rc, out, err = run("check", "--root", tree, "--catalog", cat)
-            chk = json.loads(out)
-            self.assertEqual((chk["total"], chk["visible"]), (n_total, 2))
-            # skipped files are exactly the pre-existing unparseable shapes, if any
-            self.assertTrue(all(s["reason"].startswith("skipped_") for s in rep["skipped"]))
-            # index shrink: Hermes renders only rows without the gate
+
             def rows(root, skip_gated):
                 out_rows = []
                 for p in sorted(root.rglob("SKILL.md")):
@@ -494,7 +481,34 @@ class RealTreeStagedCopyTests(unittest.TestCase):
                         continue
                     out_rows.append(p)
                 return out_rows
-            rows_before = len(rows(LIVE, False))
+
+            # copy snapshot equals live at copy time; avoid re-reading the live tree later
+            # because other sessions on a shared host add and edit live skills while this
+            # test runs, which made the old live-versus-live check flaky (2026-12-28).
+            rows_before = len(rows(tree, False))
+            rc, out, err = run("apply", "--root", tree, "--manifest", manifest)
+            self.assertEqual(rc, 0, out + err)
+            rep = json.loads(out)
+            self.assertEqual(rep["visible"], 2)
+            self.assertEqual(rep["changed"] + len(rep["skipped"]), n_total - 2)
+            man_after = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(man_after["roots"], [str(tree.resolve())])
+            tmp_prefix = str(tmp.resolve()).lower() + "\\"
+            for e in man_after["entries"]:
+                self.assertTrue(str(Path(e["path"]).resolve()).lower().startswith(tmp_prefix),
+                                "manifest entry outside the temp copy: " + e["path"])
+                if e.get("backup"):
+                    self.assertTrue(str(Path(e["backup"]).resolve()).lower().startswith(tmp_prefix),
+                                    "backup outside the temp copy: " + e["backup"])
+            rc, out, err = run("catalog", "--root", tree, "--router", tree / "skill-router")
+            self.assertEqual(rc, 0, out + err)
+            cat = tree / "skill-router/references/catalog-index.md"
+            rc, out, err = run("check", "--root", tree, "--catalog", cat)
+            chk = json.loads(out)
+            self.assertEqual((chk["total"], chk["visible"]), (n_total, 2))
+            # skipped files are exactly the pre-existing unparseable shapes, if any
+            self.assertTrue(all(s["reason"].startswith("skipped_") for s in rep["skipped"]))
+            # index shrink: Hermes renders only rows without the gate
             rows_after = len(rows(tree, True))
             self.assertEqual(rows_after, 2)
             self.assertGreater(rows_before, 100)
@@ -504,8 +518,11 @@ class RealTreeStagedCopyTests(unittest.TestCase):
             self.assertEqual(json.loads(out)["conflicts"], [])
             for rel, h in live_hashes.items():
                 self.assertEqual(sha(tree / rel), h, rel)
-            now_live = {p.relative_to(LIVE).as_posix(): sha(p) for p in sorted(LIVE.rglob("SKILL.md"))}
-            self.assertEqual(now_live, live_hashes, "live tree changed during test")
+            # rollback must not have touched the live tree: manifest stays under tmp
+            man_final = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(man_final["roots"], [str(tree.resolve())])
+            for e in man_final["entries"]:
+                self.assertTrue(str(Path(e["path"]).resolve()).lower().startswith(tmp_prefix))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
