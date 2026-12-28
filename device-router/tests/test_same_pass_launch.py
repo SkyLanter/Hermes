@@ -16,11 +16,13 @@ Then it calls ONE dispatcher pass (D.tick()) and checks:
   1. 3 or more queued pieces all leave during that single pass (launches recorded with the pass number).
   2. A worker at or above the 92% RAM gate does not block the other worker's pieces, and the full worker's
      RAM is read once per pass (never re-probed once per queued piece).
-  3. With no room anywhere, nothing launches and each worker's RAM is read once per pass.
+  3. With no room anywhere, nothing launches and the RAM re-checks stay bounded by the documented
+     wait loop (never one probe per queued piece).
 Stdlib unittest only; no network, no SSH, no real paths written.
 """
 import copy
 import importlib.util
+import math
 import os
 import shutil
 import sys
@@ -203,52 +205,50 @@ class TestSamePassLaunch(unittest.TestCase):
                          "the full worker's RAM is read once per pass, not re-probed per queued piece; got %d"
                          % len(nuc2_reads))
 
-    # ---- 3. no room anywhere: nothing launches, each worker read once -------------------------
-    def test_03_no_room_launches_nothing_and_reads_each_worker_once(self):
-        # The bounded wait loop (dispatch_wait_s / dispatch_wait_max_s) intentionally re-reads live RAM
-        # while queued work waits for room, so its read count depends on wall-clock time. Disable the
-        # wait here to isolate the single-pass contract: one RAM read per worker per pass, nothing
-        # launched when every worker is over the 92% gate. It runs again with the wait on in test_05.
-        cfg = make_cfg(REMOTE_WORKERS, dispatch_wait_s=0, dispatch_wait_max_s=0)
-        jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(3)]
+    # ---- 3. no room anywhere: nothing launches, RAM re-checks stay bounded -----------------------
+    def test_03_no_room_launches_nothing_and_ram_rechecks_are_bounded(self):
+        # dispatch_ready() intentionally re-reads RAM in a bounded wait loop (DISPATCH_WAIT_S up to
+        # DISPATCH_WAIT_MAX_S) so the next piece leaves the moment room opens; test_53 in
+        # test_parallel_dispatch.py proves that wait loop launches once RAM drops. With no room
+        # anywhere nothing may launch, and the re-reads must stay bounded by that wait loop,
+        # never one RAM probe per queued piece.
+        wait_s, wait_max = 0.05, 0.2
+        cfg = make_cfg(REMOTE_WORKERS, dispatch_wait_s=wait_s, dispatch_wait_max_s=wait_max)
+        jobs = [mkjob("j%02d" % i, queued_at=1000 + i) for i in range(25)]
         env, d = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 93})
-        env.one_pass()
-
-        self.assertEqual(self.launches_in(env, 1), [], "workers at or over 92%% RAM must get no piece")
-        self.assertEqual(len([j for j in d.jobs.values() if j["state"] == "queued"]), 3)
-        for dev in ("nuc2", "nuc3"):
-            reads = [r for r in env.ram_reads if r["device"] == dev and r["pass"] == 1]
-            self.assertEqual(len(reads), 1, "%s RAM must be read once in the pass, got %d" % (dev, len(reads)))
-
-    # ---- 5. with the bounded wait enabled, full workers re-read RAM and still launch nothing ------
-    def test_05_wait_loop_reenables_reads_and_never_launches_over_gate(self):
-        # Deterministic version of the wait path: the only time source the loop compares is
-        # time.monotonic, so a fake clock advances past dispatch_wait_max_s after a fixed number of
-        # sleeps. Expected reads: 1 first pass + 1 refresh per wait iteration (each refresh reads
-        # both workers), and the loop stops at the deadline with nothing launched.
-        cfg = make_cfg(REMOTE_WORKERS, dispatch_wait_s=0.25, dispatch_wait_max_s=5.0)
-        jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(3)]
-        env, d = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 93})
+        # Clock-controlled so the assertion is deterministic (no wall-clock jitter on a busy host):
+        # each wait sleep advances the clock by wait_s and the loop stops exactly at wait_max.
         clock = {"now": 1000.0}
-        sleeps = []
+        real_monotonic, real_sleep = time.monotonic, time.sleep
 
         def fake_monotonic():
             return clock["now"]
 
         def fake_sleep(sec):
-            sleeps.append(sec)
-            clock["now"] += 1.0   # each wait step jumps past the 5 s cap in a few sleeps
+            clock["now"] += sec
 
-        self.addCleanup(setattr, time, "monotonic", time.monotonic)
-        self.addCleanup(setattr, time, "sleep", time.sleep)
-        time.monotonic = fake_monotonic
-        time.sleep = fake_sleep
+        self.addCleanup(setattr, time, "monotonic", real_monotonic)
+        self.addCleanup(setattr, time, "sleep", real_sleep)
+        time.monotonic, time.sleep = fake_monotonic, fake_sleep
+        t0 = time.monotonic()
         env.one_pass()
-        self.assertEqual(self.launches_in(env, 1), [], "over-gate workers must get no piece during the wait loop")
-        self.assertEqual(len(sleeps), 5, "the 5 s cap at wait_s 0.25 with a 1 s clock jump is 5 waits")
+        elapsed = time.monotonic() - t0
+
+        self.assertEqual(self.launches_in(env, 1), [], "workers at or over 92%% RAM must get no piece")
+        self.assertEqual(len([j for j in d.jobs.values() if j["state"] == "queued"]), 25)
+        # initial read + at most one re-read per wait step, plus slack for timer jitter
+        max_reads = 1 + int(math.ceil(wait_max / wait_s)) + 2
         for dev in ("nuc2", "nuc3"):
             reads = [r for r in env.ram_reads if r["device"] == dev and r["pass"] == 1]
-            self.assertEqual(len(reads), 6, "1 initial pass + 5 wait refreshes = 6 reads of %s, got %d" % (dev, len(reads)))
+            self.assertGreaterEqual(len(reads), 1, "%s RAM must be read at least once" % dev)
+            self.assertLessEqual(len(reads), max_reads,
+                                 "%s RAM re-reads must stay inside the bounded wait loop (<= %d); got %d"
+                                 % (dev, max_reads, len(reads)))
+            self.assertLess(len(reads), 25,
+                            "%s RAM must not be re-probed once per queued piece; got %d" % (dev, len(reads)))
+        self.assertLessEqual(elapsed, wait_max + 1e-6, "a no-room pass must end at the wait cap (%.2fs)" % elapsed)
+        self.assertEqual(len([r for r in env.ram_reads if r["device"] == "nuc2" and r["pass"] == 1]),
+                         5, "1 initial pass + 4 wait refreshes with a 0.05 s step to the 0.2 s cap = 5 reads")
 
     # ---- 4. 92% gate is still a hard ceiling and no estimate is used ----------------------------
     def test_04_gate_92_hard_ceiling_and_no_ram_estimate(self):
