@@ -844,7 +844,7 @@ class LlmHookRepeatTest(unittest.TestCase):
         first = self.ids()[0]
         seen.add(first)  # gateway nudge for the first message was already delivered
         self.now[0] = 1100.0
-        self.llm(user_message="todo")  # new same-text message whose gateway hook did not run
+        self.llm(user_message="todo", platform="cli")  # new local CLI message, no gateway hook
         ids = self.ids()
         self.assertEqual(len(ids), 2)
         self.assertNotEqual(ids[0], ids[1],
@@ -872,9 +872,10 @@ class LlmHookRepeatTest(unittest.TestCase):
         self.engine.guard = _Guard()
         self.gw(event=_HookEvent("todo"))
         self.now[0] = 1100.0
-        # A gateway-platform LLM hook is the same message as the gateway receipt, even
-        # when the engine already delivered it; reusing the id keeps the second nudge dropped.
-        self.llm(user_message="todo", platform="gateway")
+        # A gateway LLM hook (host passes the adapter name) is the same message as the
+        # gateway receipt, even when the engine already delivered it; reusing the id keeps
+        # the second nudge dropped.
+        self.llm(user_message="todo", platform="telegram")
         ids = self.ids()
         self.assertEqual(len(ids), 2)
         self.assertEqual(ids[0], ids[1],

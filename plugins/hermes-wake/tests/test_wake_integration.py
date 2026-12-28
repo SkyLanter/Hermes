@@ -156,9 +156,9 @@ class PluginEntryTest(PluginBase):
         r1 = eng.poll(now=t0 + 1)
         self.assertTrue(r1["fired"])
         self.assertEqual(len(self.ctx.injected), 1)
-        # Gateway-platform LLM hook for that same message after delivery, turn ends,
-        # next poll must stay a duplicate (exactly one sink call total).
-        self.ctx.hooks["pre_llm_call"][0](user_message="status please", platform="gateway")
+        # Gateway LLM hook (the host passes the adapter name) for that same message after
+        # delivery, turn ends, next poll must stay a duplicate (exactly one sink call total).
+        self.ctx.hooks["pre_llm_call"][0](user_message="status please", platform="telegram")
         eng.set_turn_active(False)
         r2 = eng.poll(now=t0 + 2)
         self.assertFalse(r2["fired"])

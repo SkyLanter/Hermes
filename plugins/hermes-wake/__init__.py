@@ -181,12 +181,13 @@ def register(ctx):
     recent_messages = {}
 
     def _llm_event_id(text, same_gateway=False):
-        # An unclaimed gateway receipt pairs with this LLM call. A gateway-platform LLM
-        # hook is the same message the gateway hook recorded, so it always reuses that
-        # id and the guard drops the second nudge regardless of turn timing. Any other
-        # platform (a local CLI message) whose gateway receipt was never claimed: if the
-        # engine already delivered that gateway event, this may be a new same-text
-        # message whose gateway hook never ran (must not be lost), so mint a fresh id.
+        # An unclaimed gateway receipt pairs with this LLM call. A gateway LLM hook
+        # (host platform is the adapter name: slack/telegram/discord/..., while local CLI
+        # and local platform are mapped to "cli") is the same message the gateway hook
+        # recorded, so it always reuses that id and the guard drops the second nudge
+        # regardless of turn timing. A local CLI message whose gateway receipt was never
+        # claimed: if the engine already delivered that gateway event, this may be a new
+        # same-text message whose gateway hook never ran (must not be lost), so mint a fresh id.
         hit = recent_messages.get(_msg_hash(text))
         force_new = False
         if not same_gateway:
@@ -203,7 +204,8 @@ def register(ctx):
             text = user_message if isinstance(user_message, str) else ""
             if text and not text.lstrip().startswith(WAKE_PREFIX) and platform not in ("subagent", "cron"):
                 engine.set_turn_active(True)
-                engine.nudge(_llm_event_id(text, same_gateway=(platform == "gateway")), "boss message")
+                same_gateway = bool(platform) and platform not in ("cli", "local", "subagent", "cron")
+                engine.nudge(_llm_event_id(text, same_gateway=same_gateway), "boss message")
         except Exception:
             pass
         return None
