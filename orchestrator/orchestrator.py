@@ -645,7 +645,9 @@ def add_event(root: Path, wid: str, state: str, note: str = ""):
 # gone or its heartbeat is older than LOCK_STALE_S. A live, fresh holder is still respected,
 # so there is still only ONE orchestrator tick at a time.
 LOCK_STALE_S = float(os.environ.get("ORCH_LOCK_STALE_S", "90"))  # heartbeat silence that marks a lease stale
-LOCK_HEARTBEAT_S = float(os.environ.get("ORCH_LOCK_HEARTBEAT_S", "5"))
+LOCK_HEARTBEAT_MIN_S = 0.05  # smallest heartbeat interval; 0 or a tiny value must never spin _beat
+LOCK_HEARTBEAT_S = max(float(os.environ.get("ORCH_LOCK_HEARTBEAT_S", "5")), LOCK_HEARTBEAT_MIN_S)
+LOCK_CLAIM_TIMEOUT_S = 5.0  # how long a tick waits for the sidecar claim lock before giving up
 
 
 def _lock_pid_alive(pid) -> bool:
@@ -765,6 +767,161 @@ def _lease_stale(path: Path, info, now: float):
     return False, ""
 
 
+class _LeaseClaim:
+    """Short OS-level exclusive lock on a sidecar file beside the lease.
+
+    Every mutation of the lease file (create, stale recovery, heartbeat, release) runs
+    inside this claim lock, so a stale check and the replace that follows it cannot
+    interleave with another waiter or with the holder's own heartbeat. The OS drops the
+    lock automatically if a process dies, so a crashed tick cannot wedge it.
+    """
+
+    def __init__(self, path: Path, timeout: float = None):
+        self.lock_path = Path(path).with_name(Path(path).name + ".claim")
+        self.timeout = LOCK_CLAIM_TIMEOUT_S if timeout is None else timeout
+        self._fh = None
+
+    def __enter__(self):
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + self.timeout
+        while True:
+            fh = open(self.lock_path, "a+b")
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                fh.close()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"lease claim lock busy: {self.lock_path}")
+                time.sleep(0.01)
+                continue
+            self._fh = fh
+            return self
+
+    def __exit__(self, exc_type, exc, tb):
+        fh, self._fh = self._fh, None
+        if fh is None:
+            return False
+        try:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            try:
+                fh.close()
+            except OSError:
+                pass
+        return False
+
+
+def _lease_moved_name(path: Path, tag: str) -> Path:
+    return path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.{tag}")
+
+
+def _lease_relink(moved: Path, path: Path) -> bool:
+    """Put a moved lease record back without clobbering a newer lease already at path.
+
+    Returns True when the moved record is back at path (or a newer lease already sits
+    there and the moved copy is left alone), False when it could not be placed and was
+    kept aside rather than deleted.
+    """
+    try:
+        os.link(str(moved), str(path))
+    except OSError:
+        if path.exists():
+            # A newer lease is already in place: never overwrite or unlink it, drop our stale copy.
+            try:
+                moved.unlink()
+            except OSError:
+                pass
+            return True
+        try:
+            os.rename(str(moved), str(path))
+        except OSError:
+            return False  # leave the moved copy on disk instead of losing the record
+    try:
+        moved.unlink()
+    except OSError:
+        pass
+    return True
+
+
+def _lease_refresh_if_token(path: Path, token: str) -> bool:
+    """Heartbeat update that only touches a lease still holding token, atomically.
+
+    Caller holds the claim lock. The lease file is renamed to a unique name, the moved
+    record's token is verified, and only then is a refreshed record written back, so a
+    read-then-replace can never overwrite a successor's lease. When the token does not
+    match, the moved record is relinked so the successor's lease is never lost.
+    """
+    moved = _lease_moved_name(path, "beat")
+    try:
+        os.rename(str(path), str(moved))
+    except OSError:
+        return False
+    try:
+        cur = _lease_read(moved)
+        if not cur or cur.get("token") != token:
+            _lease_relink(moved, path)
+            return False
+        info = dict(cur)
+        info["heartbeat"] = time.time()
+        _lease_write(path, info)
+        try:
+            moved.unlink()
+        except OSError:
+            pass
+        return True
+    except OSError:
+        _lease_relink(moved, path)
+        return False
+
+
+def _lease_release_if_token(path: Path, token: str) -> bool:
+    """Release the lease only when it still holds token, atomically.
+
+    Caller holds the claim lock. The lease file is renamed to a unique name first, the
+    moved record's token is verified, and only a matching record is deleted. A successor's
+    lease is relinked, never unlinked.
+    """
+    moved = _lease_moved_name(path, "release")
+    try:
+        os.rename(str(path), str(moved))
+    except OSError:
+        return False
+    try:
+        cur = _lease_read(moved)
+        if cur and cur.get("token") == token:
+            try:
+                moved.unlink()
+            except OSError:
+                pass
+            return True
+        _lease_relink(moved, path)
+        return False
+    except OSError:
+        _lease_relink(moved, path)
+        return False
+
+
+def _lease_owned(path: Path, token: str) -> bool:
+    """Token-verified read of the live lease, done under the claim lock."""
+    with _LeaseClaim(path):
+        cur = _lease_read(path)
+        return bool(cur and cur.get("token") == token)
+
+
 class _LeaseLock:
     """Held lease: refreshes its heartbeat in the background and releases only its own record."""
 
@@ -777,20 +934,14 @@ class _LeaseLock:
         self._thread.start()
 
     def _beat(self):
-        while not self._stop.wait(LOCK_HEARTBEAT_S):
+        interval = max(LOCK_HEARTBEAT_S, LOCK_HEARTBEAT_MIN_S)
+        while not self._stop.wait(interval):
             try:
-                cur = _lease_read(self.path)
-                if not cur or cur.get("token") != self.token:
-                    self.lost = True  # another tick recovered the lease; stop writing over it
-                    return
-                info = dict(cur)
-                info["heartbeat"] = time.time()
-                _lease_write(self.path, info)
-                back = _lease_read(self.path)
-                if not back or back.get("token") != self.token:
-                    self.lost = True
-                    return
-            except OSError:
+                with _LeaseClaim(self.path):
+                    if not _lease_refresh_if_token(self.path, self.token):
+                        self.lost = True  # another tick recovered the lease; stop writing over it
+                        return
+            except (OSError, TimeoutError):
                 pass
 
     def close(self):
@@ -798,19 +949,19 @@ class _LeaseLock:
         if self._thread.is_alive() and self._thread is not threading.current_thread():
             self._thread.join(timeout=1.0)
         try:
-            cur = _lease_read(self.path)
-            if cur and cur.get("token") == self.token:
-                self.path.unlink()
-        except OSError:
+            with _LeaseClaim(self.path):
+                _lease_release_if_token(self.path, self.token)
+        except (OSError, TimeoutError):
             pass
 
 
 def acquire_lock(path: Path, log=None):
     """Take the orchestrator lease. Returns a handle, or None while a live fresh holder has it.
 
-    A stale lease (owner pid gone, or heartbeat older than LOCK_STALE_S) is recovered: the
-    waiting tick replaces the record with its own and proceeds. Two waiters recovering at the
-    same moment are settled by reading the record back: only the one whose token survives runs.
+    A stale lease (owner pid gone, or heartbeat older than LOCK_STALE_S) is recovered under
+    the sidecar claim lock: the stale check, the replace and the token-verified read-back
+    all happen inside the lock, so only one waiter recovering the same stale lease can win
+    and a live holder's record is never overwritten.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -827,29 +978,35 @@ def acquire_lock(path: Path, log=None):
                 pass
     token = f"{os.getpid()}-{uuid.uuid4().hex}"
     for _ in range(4):
-        now = time.time()
-        info = {"pid": os.getpid(), "host": socket.gethostname(), "token": token,
-                "started": now, "heartbeat": now}
-        if _lease_create(path, info):
-            return _LeaseLock(path, token)
-        if not path.exists():
-            continue  # released between create and read: try again
-        current = _lease_read(path)
-        stale, reason = _lease_stale(path, current, time.time())
-        if not stale:
-            return None
         try:
-            _lease_write(path, info)
-        except OSError as e:
+            with _LeaseClaim(path):
+                now = time.time()
+                info = {"pid": os.getpid(), "host": socket.gethostname(), "token": token,
+                        "started": now, "heartbeat": now}
+                if _lease_create(path, info):
+                    return _LeaseLock(path, token)
+                if not path.exists():
+                    continue  # released between create and read: try again
+                current = _lease_read(path)
+                stale, reason = _lease_stale(path, current, time.time())
+                if not stale:
+                    return None
+                try:
+                    _lease_write(path, info)
+                except OSError as e:
+                    if log is not None:
+                        log(f"could not recover stale orchestrator lock ({reason}): {type(e).__name__}: {e}")
+                    return None
+            # Re-read through the token-verified operation rather than trusting a plain read-back.
+            if _lease_owned(path, token):
+                if log is not None:
+                    log(f"recovered stale orchestrator lock ({reason}) and took over")
+                return _LeaseLock(path, token)
+            return None  # another waiter won the recovery race
+        except (OSError, TimeoutError) as e:
             if log is not None:
-                log(f"could not recover stale orchestrator lock ({reason}): {type(e).__name__}: {e}")
+                log(f"could not take orchestrator lock claim: {type(e).__name__}: {e}")
             return None
-        back = _lease_read(path) or {}
-        if back.get("token") == token:
-            if log is not None:
-                log(f"recovered stale orchestrator lock ({reason}) and took over")
-            return _LeaseLock(path, token)
-        return None  # another waiter won the recovery race
     return None
 
 
