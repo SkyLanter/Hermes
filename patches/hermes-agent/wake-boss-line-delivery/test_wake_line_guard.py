@@ -123,6 +123,17 @@ class DeliveryGuardTests(unittest.TestCase):
         self.assertIsNone(g.apply_wake_line_guard(
             wake_prompt("a pull request went through"), "minimal reply", False, is_internal=False))
 
+    def test_non_string_inbound_content_is_untouched(self):
+        """Image/attachment turn (list of parts) or None inbound text must never be guarded."""
+        parts = [{"type": "text", "text": "what is this?"},
+                 {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
+        for inbound in (parts, None, [{"type": "text", "text": "hi"}], ""):
+            self.assertIsNone(g.apply_wake_line_guard(inbound, "that is a cat", False,
+                                                      is_internal=True))
+            self.assertIsNone(g.apply_wake_line_guard(inbound, "that is a cat", False,
+                                                      is_internal=False))
+        self.assertIsNone(g.apply_wake_line_guard("", "reply", False, is_internal=True))
+
     def test_two_different_changed_wakes_each_get_their_own_line(self):
         self.assertEqual(
             g.apply_wake_line_guard(wake_prompt("a pull request went through"), "[SILENT]", True,
@@ -159,6 +170,17 @@ class RealCoreSeamTests(unittest.TestCase):
         response, silent = self._shape("what happened?", OLD_WAKE_ENDED_HISTORY,
                                        "here is the status", False, is_internal=False)
         self.assertEqual((response, silent), ("here is the status", False))
+
+    def test_picture_turn_after_a_wake_is_untouched(self):
+        """Newest user message with list parts must not be blanked or rewritten from history."""
+        parts = [{"type": "text", "text": "what is in this picture?"},
+                 {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
+        response, silent = self._shape(parts, OLD_WAKE_ENDED_HISTORY,
+                                       "that is a screenshot", False, is_internal=True)
+        self.assertEqual((response, silent), ("that is a screenshot", False))
+        response, silent = self._shape(None, OLD_WAKE_ENDED_HISTORY,
+                                       "reply text", False, is_internal=True)
+        self.assertEqual((response, silent), ("reply text", False))
 
 
 if __name__ == "__main__":

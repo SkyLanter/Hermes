@@ -104,6 +104,11 @@ Notes on behaviour:
     C:/hermes/home/plugins/hermes-wake/
     restart of the gateway is a Boss decision; no worker restarts anything.
 
+Deploy order: apply the core patch BEFORE copying the updated plugin. Any wake prompt
+from the still-installed v0.2.1 plugin lacks the WAKE_BOSS_LINE line, and
+parse_wake_line returns (True, "") for it, so the guard would force those wakes silent
+in the window between the two deploy steps. Applying both together avoids the window.
+
 Rollback: reverse the three patches (`patch -R -p1`) and delete `wake_line_guard.py`; restore
 the previous plugin files.
 
@@ -111,8 +116,9 @@ the previous plugin files.
 
     python -m unittest discover -s patches/hermes-agent/wake-boss-line-delivery -p "test_*.py" -v
 
-17 stdlib tests in `test_wake_line_guard.py`, including `RealCoreSeamTests` which replays the
-real seam call shape with prior-only history and the next user turn after a wake. See
+19 stdlib tests in `test_wake_line_guard.py`, including `RealCoreSeamTests` which replays the
+real seam call shape with prior-only history, the next user turn after a wake, and a
+non-string (list of parts / None) inbound turn after a wake. See
 `EVIDENCE-NUC2.md` (round 1) and `EVIDENCE-NUC3-ROUND2.md` (round 2) for the real outputs,
 including `patch -p1` against copies of the installed modules and `py_compile` of the patched
 copies.
