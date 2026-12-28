@@ -139,7 +139,9 @@ requeued after `offline_requeue_s` and its old process will not be killed. Check
 `config.json` before deploying: any existing `max_loops: 2` must be raised to at least 5 or every
 self-review ends in `needs-fix`, and any explicit `max_jobs: null` now fails closed to 0 (remove
 the key to use the 14 cap, or set a positive number), so a device with `max_jobs: null` would take
-no jobs at all.
+no jobs at all. This migration is enforced at startup: `sanitize_cfg()` logs a loud
+`CFG-REVIEW-WINDOW max_loops X < min_loops Y` line on every config load while the window is
+inconsistent, and `review()` fails closed to `needs-fix` for every job until it is fixed.
 
 Round 5 (DeepSeek 1214 FAIL fixes at head 7d9f3e3):
 - Local-device policy is settled: local devices are refused everywhere (report, push_brief,
@@ -160,13 +162,30 @@ Round 5 (DeepSeek 1214 FAIL fixes at head 7d9f3e3):
   min_loops` fail-closed review window (needs-fix reason and review.md pass rule), explicit
   `max_jobs: null` fail-closed behavior, and the forced review mode note.
 
+Round 6 (DeepSeek 1214 FAIL fixes at head 8111c27):
+- Containment is enforced for syntactically valid job ids too: `_prepare_launch()` fails closed
+  whenever `_safe_contained_id()` is false, before any launch or job-dir write, so a
+  `SHARED/<id>` symlink or junction pointing outside SHARED can never receive status.json.
+- `_safe_contained_id()` refuses every Windows-invalid path character (`? * < > | "`), control
+  characters and folder names longer than 255 characters, alongside separators, drive colon,
+  trailing dot and reserved device names. Unsafe ids take the no-job-dir failure path (state and
+  notice only).
+- `remote_report_args()` applies the same forbidden/head/local/malformed device guards as
+  `report()`, so a direct caller cannot build an ssh command for Scar, Acer, NUC 1, a local device
+  or a loopback host.
+- The review-window migration is an enforced deploy step: the window is never raised silently,
+  `sanitize_cfg()` logs `CFG-REVIEW-WINDOW max_loops X < min_loops Y` on every load, `review()`
+  fails closed, and the deploy note above requires raising any existing `max_loops: 2`.
+- New tests 91-94 cover the junction/symlink escape, Windows-invalid and over-long ids with no job
+  folder written, `remote_report_args()` refusals, and the migration log line.
+
 ## Tests
 
     python -B -m unittest discover -s orchestrator/tests -p "test_*.py" -v
     python device-router/tests/test_parallel_dispatch.py
 
 The orchestrator suite runs from the command above (one pre-existing main failure in
-test_pr_review_loop, unrelated to this PR); the dispatcher suite has 93 tests covering parallel
+test_pr_review_loop, unrelated to this PR); the dispatcher suite has 99 tests covering parallel
 dispatch, head-guard, forbidden-alias, local-device refusal, loopback, config-sanitize,
 remote-command, review-window and pull-failure paths, stdlib only.
 

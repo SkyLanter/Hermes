@@ -324,6 +324,11 @@ def sanitize_cfg(c):
             rv["max_loops"] = 5
     else:
         rv["max_loops"] = int(max(0, min(10, math.floor(mx))))
+    if rv["max_loops"] < rv["min_loops"]:
+        # Deploy migration is required: the window is kept as configured (never raised silently)
+        # and review() fails closed, so log loudly that every self-review will end in needs-fix.
+        log(f"CFG-REVIEW-WINDOW max_loops {rv['max_loops']} < min_loops {rv['min_loops']}: "
+            f"every self-review will fail closed until max_loops is raised to at least min_loops")
     return c
 
 
@@ -388,9 +393,14 @@ def ps_encoded(script):
 
 def remote_report_args(dev):
     """Command for a remote worker report. The ssh default shell on Windows workers may be
-    cmd.exe or PowerShell, so the script goes through powershell -NoProfile -EncodedCommand."""
-    # Local devices are refused by policy (they run on the head NUC 1): report/push/pull/kill all
-    # refuse them, so this helper only ever builds a remote command.
+    cmd.exe or PowerShell, so the script goes through powershell -NoProfile -EncodedCommand.
+    Refuses forbidden (Scar/Acer), head, local and malformed devices exactly like report(), so a
+    direct caller can never build an ssh command for a device that must never be contacted."""
+    dev = dev if isinstance(dev, dict) else {}
+    if is_forbidden_alias(dev.get("ssh"), dev.get("hostname")):
+        raise ValueError("forbidden device")
+    if dev.get("local") or is_head_device("", dev):
+        raise ValueError("head or local device is never contacted")
     if not has_remote_ssh(dev):
         raise ValueError("device has no ssh target")
     # -Command returns 0 even when the native python process fails or PowerShell writes a
@@ -1239,8 +1249,12 @@ class D:
         sibling folder (a trailing dot or a reserved device name is refused)."""
         if not isinstance(jid, str) or not jid or jid in (".", "..") or jid != jid.strip():
             return False
-        if any(ch in jid for ch in ("/", "\\", ":", "\x00")):
-            return False
+        if len(jid) > 255:
+            return False  # NTFS component limit: longer names are not a safe folder under SHARED
+        if any(ch in jid for ch in ("/", "\\", ":", "\x00", "?", "*", "<", ">", "|", "\"")):
+            return False  # separators, drive colon, NUL and every Windows-invalid path character
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in jid):
+            return False  # control characters are not a valid Windows folder name
         if jid.endswith("."):
             return False  # Windows strips a trailing period: "job." would alias "job"
         if jid.split(".", 1)[0].upper() in RESERVED_WIN_NAMES:
@@ -1310,7 +1324,10 @@ class D:
             j["state"] = "dropped"
             self.jstatus(j)
             return None
-        if not valid_job_key(jid):
+        if not valid_job_key(jid) or not contained:
+            # Fail closed before any launch or job-dir write: an id that is not a safe contained
+            # folder (including a SHARED/<id> symlink or junction resolved outside SHARED) never
+            # launches and never gets status.json written.
             self._fail_invalid_job(c, j)
             return None
         review_launch = bool(j.get("review_loop_pending"))

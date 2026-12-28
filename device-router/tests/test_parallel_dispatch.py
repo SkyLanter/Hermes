@@ -20,6 +20,7 @@ import inspect
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1663,6 +1664,80 @@ class TestConfigSanitize(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("local", why)
         self.assertFalse(d.launch(cfg, mkjob("j1"), "fast"))
+
+
+    def test_91_symlink_or_junction_job_folder_escape_fails_closed(self):
+        env = DispEnv(); self.addCleanup(env.restore)
+        shared = env.tmp / "shared"
+        outside = env.tmp / "outside"
+        outside.mkdir(parents=True, exist_ok=True)
+        link = shared / "jsym"
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+                              capture_output=True, text=True)
+        if made.returncode != 0:
+            self.skipTest("cannot create junction on this host: %s" % (made.stderr or made.stdout))
+        cfg = make_cfg({"nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None}})
+        j = mkjob("jsym")
+        j["notify"] = True
+        d = env.install(cfg, [j], FakeReports({"nuc2": 50}))
+        d.refresh_reports(cfg)
+        env.patch("notify_thread", lambda c, text, job=None: env.slacks.append(text))
+        self.assertFalse(d._safe_contained_id("jsym"), "a junction escaping SHARED is not a safe folder")
+        self.assertFalse(d.launch(cfg, j, "nuc2"), "a syntactically valid id escaping SHARED must not launch")
+        self.assertEqual(j["state"], "failed")
+        self.assertEqual(j.get("reason"), "invalid job id")
+        self.assertFalse((outside / "status.json").exists(), "no status.json may be written outside SHARED")
+        self.assertTrue(any("FAILED" in t and "invalid job id" in t for t in env.slacks))
+        saved = json.loads((env.tmp / "base" / "dispatcher-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["jobs"]["jsym"]["state"], "failed")
+
+    def test_92_windows_invalid_chars_and_long_ids_fail_without_job_dir(self):
+        env = DispEnv(); self.addCleanup(env.restore)
+        cfg = make_cfg({"nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None}})
+        bad_ids = ["job?x", "job*x", "job<x", "job>x", "a|b", 'q"x', "tab\tx", "nul\x01x", "n" * 260]
+        jobs = []
+        for i, bid in enumerate(bad_ids):
+            jb = mkjob("slot%d" % i)
+            jb["id"] = bid
+            jb["notify"] = True
+            jobs.append(jb)
+        d = env.install(cfg, jobs, FakeReports({"nuc2": 50}))
+        d.refresh_reports(cfg)
+        env.patch("notify_thread", lambda c, text, job=None: env.slacks.append(text))
+        for jb in jobs:
+            self.assertFalse(d._safe_contained_id(jb["id"]), repr(jb["id"])[:30])
+            self.assertFalse(d.launch(cfg, jb, "nuc2"), repr(jb["id"])[:30])
+            self.assertEqual(jb["state"], "failed", repr(jb["id"])[:30])
+            self.assertEqual(jb.get("reason"), "invalid job id")
+        shared_entries = set(os.listdir(env.tmp / "shared"))
+        self.assertEqual(shared_entries, set(), "unsafe ids write no job folder: %r" % (shared_entries,))
+        self.assertTrue(any("FAILED" in t and "invalid job id" in t for t in env.slacks))
+
+    def test_93_remote_report_args_refuses_forbidden_head_and_local_targets(self):
+        for dev in ({"ssh": "scar"}, {"ssh": "user@scar"}, {"hostname": "Acer"},
+                    {"ssh": "nuc1"}, {"ssh": "localhost"}, {"ssh": "127.0.0.1"}, {"ssh": "nuc"},
+                    {"local": True, "ssh": "nuc2"}, {"local": True, "ssh": "scar"}, {}):
+            with self.assertRaises(ValueError, msg=repr(dev)):
+                disp.remote_report_args(dev)
+        args = disp.remote_report_args({"ssh": "nuc2"})
+        self.assertEqual(args[-2], "nuc2")
+        self.assertTrue(args[-1].startswith("powershell -NoProfile -EncodedCommand "))
+
+    def test_94_inconsistent_review_window_logs_required_migration(self):
+        logs = []
+        env = DispEnv(); self.addCleanup(env.restore)
+        env.patch("log", lambda m: logs.append(m))
+        c = copy.deepcopy(disp.DEFAULT_CFG)
+        c["review"] = {"enabled": True, "mode": "hermes-self", "min_loops": 5, "max_loops": 2}
+        rv = disp.sanitize_cfg(c)["review"]
+        self.assertEqual(rv["max_loops"], 2, "max_loops stays as configured, never raised silently")
+        self.assertTrue(any("CFG-REVIEW-WINDOW" in m and "max_loops 2 < min_loops 5" in m for m in logs),
+                        logs)
+        logs.clear()
+        c2 = copy.deepcopy(disp.DEFAULT_CFG)
+        c2["review"] = {"min_loops": 5, "max_loops": 5}
+        disp.sanitize_cfg(c2)
+        self.assertEqual(logs, [], "a consistent window logs no migration warning")
 
 
 if __name__ == "__main__":
