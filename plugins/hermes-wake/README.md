@@ -147,14 +147,23 @@ deliberately not cached so a new handoff always fires on the next poll.
 
 A 2-minute timer tick is suppressed before any prompt when nothing real changed
 (`suppressed: no_change`, zero sink calls). The Claude limit file holds a `read_at_pt` poll
-stamp, so `_claude_limit` keeps only stable `key=value` fields and drops timestamp lines;
-a timestamp-only rewrite no longer looks like a change.
+stamp, so `_claude_limit` keeps only stable `key=value` fields under
+`limits.claude.values` and drops timestamp lines; the legacy plain-text `5h` fallback strips
+timestamps too, so a timestamp-only rewrite no longer looks like a change.
 
-When a wake does fire, `actionable_items(changes, snapshot, note, today)` classifies the real
-work waiting now: blocked or failed jobs, queued work, offline devices, due todos, inbox
-handoffs, new results and hyper items. With actionable items the prompt adds an
-`ACTIONABLE ITEMS` block that requires one real action first, then one plain line to Boss, and
-forbids `[SILENT]`. `meta["actionable"]` and the poll result carry the list.
-`tests/test_wake_actionable_silent.py` covers the actionable wake, the due todo plus offline
-device, the unchanged tick, the timestamp-only limit rewrite, a limit value change and the
-classifier.
+When a wake does fire, `actionable_items(changes, snapshot, note, today)` lists only NEW or
+CHANGED work that needs a real action now: new inbox handoffs, a job whose structured state
+moved to blocked/failed/stuck/error, a device that just went off/offline/down, a queued count
+that just rose, a failing verdict, or a `Hyper: needs ...` line. Result, state and hyper
+changes are classified by structured state values, never by prose words like off/down/error.
+Completed results are informational (or a safe review-and-report label), never a relaunch.
+Standing snapshot/note conditions (a device already down, queued work already waiting, a due
+todo, a job already blocked) go to `check_items(snapshot, note, today)` instead. With
+actionable items the prompt adds an `ACTIONABLE ITEMS` block that requires one real action
+first and forbids `[SILENT]`; standing checks get a `CHECK FIRST` block that tells the agent
+to check whether work is already in progress and allows "no action needed" after checking.
+`meta["actionable"]`, `meta["check_items"]` and the poll result carry both lists.
+`tests/test_wake_actionable_silent.py` covers the actionable wake, the standing offline
+device plus due todo, the unchanged tick, the timestamp-only limit rewrite (key=value and
+legacy text), a limit value change with standing conditions, the values shape, malformed
+devices data, queued work, and the structured-state classifier with negative cases.
