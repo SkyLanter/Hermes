@@ -1,0 +1,220 @@
+r"""Integration test: apply the patch to a real gateway tree and import the patched modules.
+
+The PR does not carry gateway/status.py, gateway/control_socket.py or gateway/run_startup.py
+(they live in the deployed hermes-agent tree), so a unit test that mocks the imports can pass
+while the real imports are broken. This test finds a hermes-agent tree, copies the three
+files into a temp overlay, applies gateway_state_selfheal.patch, then runs a subprocess that
+imports the PATCHED gateway.status and gateway.control_socket and asserts:
+
+* _get_process_hermes_home(), _live_pid_from_record(record) and _build_pid_record() exist and
+  accept the exact arguments the patched control_socket passes;
+* in_memory_runtime_status() exists;
+* build_identify_payload() answers served_profiles after gateway_state.json is missing,
+  healing the file from the live in-memory snapshot.
+
+The tree comes from HERMES_AGENT_ROOT, then the repo payload dir, then the deployed Windows
+path C:\hermes\payload\hermes-agent. When no tree is present (a plain hosted CI runner) the
+test is skipped with a clear message; when HERMES_AGENT_ROOT is set but invalid the test fails.
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PATCH = HERE / "gateway_state_selfheal.patch"
+MODULE = HERE.parent / "gateway" / "gateway_state_selfheal.py"
+FILES = ("status.py", "control_socket.py", "run_startup.py")
+
+
+def find_agent_tree():
+    override = os.environ.get("HERMES_AGENT_ROOT")
+    if override:
+        root = Path(override)
+        if all((root / "gateway" / name).is_file() for name in FILES):
+            return root
+        raise AssertionError(f"HERMES_AGENT_ROOT={override} has no gateway/{list(FILES)}")
+    candidates = [HERE.parent, Path(r"C:\hermes\payload\hermes-agent")]
+    for root in candidates:
+        if all((root / "gateway" / name).is_file() for name in FILES):
+            return root
+    return None
+
+
+PROBE = r"""
+import inspect
+import json
+import os
+import sys
+
+from gateway import status as st
+from gateway import control_socket as cs
+
+for name in ("_get_process_hermes_home", "_live_pid_from_record", "_build_pid_record",
+             "in_memory_runtime_status"):
+    assert callable(getattr(st, name, None)), f"gateway.status.{name} missing"
+
+inspect.signature(st._get_process_hermes_home).bind()
+inspect.signature(st._live_pid_from_record).bind({"pid": os.getpid()})
+inspect.signature(st._build_pid_record).bind()
+inspect.signature(st.in_memory_runtime_status).bind()
+
+record = st._build_pid_record()
+home = st._get_process_hermes_home()
+served = [
+    {"home": str(home), "profile_id": "default"},
+    {"home": str(home / "profiles" / "hermes-slave"), "profile_id": "hermes-slave"},
+]
+record["hermes_home"] = str(home)
+record["gateway_state"] = "running"
+record["served_profiles"] = served
+record["updated_at"] = "2026-12-27T21:00:00+00:00"
+assert st._live_pid_from_record(record) == os.getpid(), "liveness probe did not accept live record"
+st._runtime_status_state = record
+state_file = home / "gateway_state.json"
+assert not state_file.exists(), "test home must start with no gateway_state.json"
+
+payload = cs.build_identify_payload()
+report = {
+    "served_profiles": payload.get("served_profiles"),
+    "expected": served,
+    "state_healed": state_file.exists(),
+    "has_identify": callable(getattr(cs, "build_identify_payload", None)),
+}
+print("PROBE_JSON:" + json.dumps(report))
+"""
+
+
+class PatchedGatewayIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.tree = find_agent_tree()
+        if self.tree is None:
+            self.skipTest(
+                "no hermes-agent gateway tree on this host and HERMES_AGENT_ROOT is unset; "
+                "set HERMES_AGENT_ROOT to run the patched-import integration test")
+
+    def test_patch_applies_and_patched_modules_import_with_served_profiles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            overlay = Path(tmp) / "overlay"
+            gw = overlay / "gateway"
+            gw.mkdir(parents=True)
+            for name in FILES:
+                shutil.copy2(self.tree / "gateway" / name, gw / name)
+            shutil.copy2(MODULE, gw / "gateway_state_selfheal.py")
+            (gw / "__init__.py").write_text(
+                "from pathlib import Path\n"
+                f"__path__ = [str(Path(__file__).resolve().parent), {str(self.tree / 'gateway')!r}]\n",
+                encoding="utf-8")
+
+            patch_tool = shutil.which("patch")
+            if patch_tool:
+                applied = subprocess.run(
+                    [patch_tool, "-p1", "--batch", "-i", str(PATCH)],
+                    cwd=overlay, capture_output=True, text=True)
+            else:
+                applied = subprocess.run(
+                    ["git", "apply", "-p1", str(PATCH)],
+                    cwd=overlay, capture_output=True, text=True)
+            self.assertEqual(applied.returncode, 0,
+                             f"patch failed: {applied.stdout}{applied.stderr}")
+            startup_src = (gw / "run_startup.py").read_text(encoding="utf-8")
+            guarded = re.search(
+                r"        try:\n((?:            .*\n)+)"
+                r"        except Exception:\n((?:            .*\n)+)"
+                r"        try:\n            from gateway\.status import write_runtime_status\n",
+                startup_src)
+            self.assertIsNotNone(guarded, "startup self-heal is not in its own guarded try/except")
+            self.assertIn("ensure_startup_state", guarded.group(1))
+            self.assertIn("_build_pid_record", guarded.group(1))
+            self.assertIn("logger.warning", guarded.group(2))
+            self.assertIn("exc_info=True", guarded.group(2))
+
+            probe_file = Path(tmp) / "probe.py"
+            probe_file.write_text(PROBE, encoding="utf-8")
+            home = Path(tmp) / "hermes-home"
+            home.mkdir()
+            env = dict(os.environ)
+            extra_sites = [
+                self.tree.parent / "pm-runtime" / "Lib" / "site-packages",
+                self.tree.parent / "venv" / "Lib" / "site-packages",
+            ]
+            python_path = [str(overlay), str(self.tree)]
+            python_path += [str(p) for p in extra_sites if p.is_dir()]
+            env["PYTHONPATH"] = os.pathsep.join(python_path)
+            env["HERMES_HOME"] = str(home)
+            env["NO_PROXY"] = "*"
+            proc = subprocess.run(
+                [sys.executable, str(probe_file)], cwd=tmp, env=env,
+                capture_output=True, text=True, timeout=120)
+            self.assertEqual(proc.returncode, 0,
+                             f"probe failed rc={proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+            line = next((l for l in proc.stdout.splitlines() if l.startswith("PROBE_JSON:")), None)
+            self.assertIsNotNone(line, f"no probe report in stdout:\n{proc.stdout}\n{proc.stderr}")
+            report = json.loads(line[len("PROBE_JSON:"):])
+            self.assertTrue(report["has_identify"])
+            self.assertEqual(report["served_profiles"], report["expected"])
+            self.assertTrue(report["state_healed"], "missing gateway_state.json was not healed")
+
+
+class InstallerGateTests(unittest.TestCase):
+    """The one-step installer must stay behind the Boss OK gate."""
+
+    def _run_installer(self, *args):
+        return subprocess.run(
+            [sys.executable, str(HERE / "install_gateway_state_selfheal.py"), *args],
+            capture_output=True, text=True, timeout=60)
+
+    def test_apply_refuses_without_boss_ok_and_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            (target / "gateway").mkdir()
+            for name in FILES:
+                (target / "gateway" / name).write_text("# placeholder\n", encoding="utf-8")
+            proc = self._run_installer("--hermes-agent", str(target))
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn("Boss", proc.stderr)
+            self.assertFalse((target / "gateway" / "gateway_state_selfheal.py").exists())
+            self.assertEqual((target / "gateway" / "status.py").read_text(encoding="utf-8"), "# placeholder\n")
+
+    def test_check_fails_on_missing_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = self._run_installer("--hermes-agent", str(Path(tmp) / "absent"), "--check")
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+
+
+class InstallerApplyTests(unittest.TestCase):
+    def setUp(self):
+        self.tree = find_agent_tree()
+        if self.tree is None:
+            self.skipTest("no hermes-agent gateway tree on this host and HERMES_AGENT_ROOT is unset")
+
+    def test_installer_applies_and_verifies_on_a_copy_of_the_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            (target / "gateway").mkdir()
+            for name in FILES:
+                shutil.copy2(self.tree / "gateway" / name, target / "gateway" / name)
+            proc = subprocess.run(
+                [sys.executable, str(HERE / "install_gateway_state_selfheal.py"),
+                 "--hermes-agent", str(target), "--i-have-boss-ok"],
+                capture_output=True, text=True, timeout=120)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertTrue((target / "gateway" / "gateway_state_selfheal.py").is_file())
+            self.assertIn("in_memory_runtime_status", (target / "gateway" / "status.py").read_text(encoding="utf-8"))
+            self.assertIn("served_profiles_for_identify", (target / "gateway" / "control_socket.py").read_text(encoding="utf-8"))
+            self.assertIn("ensure_startup_state", (target / "gateway" / "run_startup.py").read_text(encoding="utf-8"))
+            check = subprocess.run(
+                [sys.executable, str(HERE / "install_gateway_state_selfheal.py"),
+                 "--hermes-agent", str(target), "--check"],
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

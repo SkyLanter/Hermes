@@ -1,6 +1,57 @@
---- a/payload/hermes-agent/gateway/status.py
-+++ b/payload/hermes-agent/gateway/status.py
-@@ -1181,6 +1181,17 @@
+diff --git a/gateway/control_socket.py b/gateway/control_socket.py
+index a2a620f..fe3e2f5 100644
+--- a/gateway/control_socket.py
++++ b/gateway/control_socket.py
+@@ -218,7 +218,14 @@ def build_identify_payload() -> dict[str, Any]:
+     payload.update(identity_fields())  # ``sessions_only: true`` only on such a gateway
+     with contextlib.suppress(Exception):
+         # served_profiles (multiplex mode) is stamped into runtime status by the runner.
+-        served = (read_runtime_status() or {}).get("served_profiles")
++        # Self-heal a missing or corrupt gateway_state.json from this live process's in-memory
++        # snapshot before answering: without it an attaching client loses the served set, falls
++        # back to the held gateway.lock as "starting" and waits out its whole startup deadline.
++        from gateway.gateway_state_selfheal import served_profiles_for_identify
++        from gateway.status import _get_process_hermes_home, _live_pid_from_record, in_memory_runtime_status
++        served = served_profiles_for_identify(
++            _get_process_hermes_home(), snapshot=in_memory_runtime_status(),
++            live_pid_check=_live_pid_from_record)
+         if isinstance(served, list) and served:
+             payload["served_profiles"] = served
+     return payload
+diff --git a/gateway/run_startup.py b/gateway/run_startup.py
+index cba5508..00fce94 100644
+--- a/gateway/run_startup.py
++++ b/gateway/run_startup.py
+@@ -968,6 +968,24 @@ class GatewayStartupMixin:
+             _profile = get_active_profile_name()  # launch profile, pre-identity (boot log)
+             if _profile and _profile != "default":
+                 logger.info("Active profile: %s", _profile)
++        try:
++            # Startup self-heal: a missing or corrupt gateway_state.json (deleted or truncated
++            # by an earlier crash) is rebuilt from this process's identity before the status
++            # writer queues its own record, so no reader starts from a broken state file.
++            # Guarded on its own so an import or heal failure can never skip the initial
++            # "starting" status write below.
++            from gateway.gateway_state_selfheal import ensure_startup_state
++            from gateway.status import _build_pid_record
++            _selfheal_identity = _build_pid_record()
++            ensure_startup_state(
++                _selfheal_identity["hermes_home"], pid=_selfheal_identity["pid"],
++                start_time=_selfheal_identity.get("start_time"),
++                hermes_home=_selfheal_identity["hermes_home"],
++                argv=_selfheal_identity.get("argv") or [])
++        except Exception:
++            logger.warning(
++                "Startup gateway state self-heal failed; continuing to the initial status write",
++                exc_info=True)
+         try:
+             from gateway.status import write_runtime_status
+             persisted = await asyncio.to_thread(
+diff --git a/gateway/status.py b/gateway/status.py
+index 5cee8b4..247c22b 100644
+--- a/gateway/status.py
++++ b/gateway/status.py
+@@ -1181,6 +1181,17 @@ def read_runtime_status(path: Optional[Path] = None) -> Optional[dict[str, Any]]
      return _read_json_file(path or _get_runtime_status_path())
  
  
@@ -18,41 +69,3 @@
  # Max age of a ``gateway_state.json`` snapshot before its liveness claim is suspect: an older record
  # outlived an ungracefully-killed writer (taskkill /F, OOM, power loss) — or, with the PID alive, the
  # housekeeping thread that re-stamps ``updated_at`` every tick has wedged (#113372). 2x the 60 s
---- a/payload/hermes-agent/gateway/control_socket.py
-+++ b/payload/hermes-agent/gateway/control_socket.py
-@@ -218,7 +218,14 @@
-     payload.update(identity_fields())  # ``sessions_only: true`` only on such a gateway
-     with contextlib.suppress(Exception):
-         # served_profiles (multiplex mode) is stamped into runtime status by the runner.
--        served = (read_runtime_status() or {}).get("served_profiles")
-+        # Self-heal a missing or corrupt gateway_state.json from this live process's in-memory
-+        # snapshot before answering: without it an attaching client loses the served set, falls
-+        # back to the held gateway.lock as "starting" and waits out its whole startup deadline.
-+        from gateway.gateway_state_selfheal import served_profiles_for_identify
-+        from gateway.status import _get_process_hermes_home, _live_pid_from_record, in_memory_runtime_status
-+        served = served_profiles_for_identify(
-+            _get_process_hermes_home(), snapshot=in_memory_runtime_status(),
-+            live_pid_check=_live_pid_from_record)
-         if isinstance(served, list) and served:
-             payload["served_profiles"] = served
-     return payload
---- a/payload/hermes-agent/gateway/run_startup.py
-+++ b/payload/hermes-agent/gateway/run_startup.py
-@@ -969,6 +969,17 @@
-             if _profile and _profile != "default":
-                 logger.info("Active profile: %s", _profile)
-         try:
-+            # Startup self-heal: a missing or corrupt gateway_state.json (deleted or truncated
-+            # by an earlier crash) is rebuilt from this process's identity before the status
-+            # writer queues its own record, so no reader starts from a broken state file.
-+            from gateway.gateway_state_selfheal import ensure_startup_state
-+            from gateway.status import _build_pid_record
-+            _selfheal_identity = _build_pid_record()
-+            ensure_startup_state(
-+                _selfheal_identity["hermes_home"], pid=_selfheal_identity["pid"],
-+                start_time=_selfheal_identity.get("start_time"),
-+                hermes_home=_selfheal_identity["hermes_home"],
-+                argv=_selfheal_identity.get("argv") or [])
-             from gateway.status import write_runtime_status
-             persisted = await asyncio.to_thread(
-                 write_runtime_status,

@@ -21,11 +21,11 @@ or truncated while the gateway process was still alive.
 - At startup, a missing/corrupt file was only rebuilt once the status writer reached the
   "starting" write, and a timed-out write left the file broken for the readers that ran first.
 
-## What changed
+## Files in this PR
 
-All files are under `payload/hermes-agent/gateway-state-selfheal/`:
-
-- `gateway_state_selfheal.py` (new, stdlib only):
+- `payload/hermes-agent/gateway/gateway_state_selfheal.py` (new, stdlib only) is the module the
+  patched gateway imports as `gateway.gateway_state_selfheal`, committed at the same relative
+  path it takes inside a hermes-agent tree:
   - `classify_state(path)` returns `ok`, `missing` or `corrupt` (empty, whitespace, non-UTF-8,
     invalid JSON, truncated JSON, not an object, missing or ill-typed `pid` / `gateway_state` /
     `hermes_home` / `updated_at`).
@@ -40,55 +40,69 @@ All files are under `payload/hermes-agent/gateway-state-selfheal/`:
   - `served_profiles_for_identify(home, snapshot=..., live_pid_check=...)` answers the identify
     served set from the valid file, or heals the file from the proven-live snapshot and answers
     from it; also fills a missing `served_profiles` on an otherwise valid file.
-- `gateway_state_selfheal.patch`: unified diff for the deployed/upstream `gateway/` tree:
+- `payload/hermes-agent/gateway-state-selfheal/gateway_state_selfheal.patch`: unified diff with
+  paths relative to the hermes-agent root (`a/gateway/...`, apply with `patch -p1` from the
+  hermes-agent tree):
   - `gateway/status.py`: adds `in_memory_runtime_status()` returning the process's own last
     runtime snapshot (deep copy, never re-read from disk).
   - `gateway/control_socket.py`: `build_identify_payload` calls
     `served_profiles_for_identify(...)` instead of reading only the disk file, so the identify
     answer self-heals a missing/corrupt state file before replying.
-  - `gateway/run_startup.py`: calls `ensure_startup_state(...)` right before the initial
-    "starting" status write, so boot repairs a missing/corrupt file from the process identity.
-- `test_gateway_state_selfheal.py`: 31 stdlib tests covering missing and corrupt state files
-  (empty, whitespace, truncated JSON, binary garbage, JSON list, missing/ill-typed fields), the
-  startup rebuild (missing, corrupt, empty, valid untouched), live-owner recovery (missing,
-  corrupt, valid untouched, dead pid, recycled pid, probe error, home mismatch, invalid
-  snapshot, corrupt file left alone when owner not live), the identify served-profiles answer
-  before/after the fix, and atomic writes leaving no temp files.
-- `.github/workflows/ci.yml`: new `gateway-state-selfheal-tests` job.
+  - `gateway/run_startup.py`: calls `ensure_startup_state(...)` in its own guarded
+    `try/except` right before the initial "starting" status write. An import or heal failure
+    logs a warning and continues, so the starting status write is never skipped.
+- `payload/hermes-agent/gateway-state-selfheal/install_gateway_state_selfheal.py`: one-step
+  installer (stdlib Python). `--check` verifies the target tree and patch without changes;
+  the real apply requires `--i-have-boss-ok` (Boss OK gate), backs up the touched files, copies
+  the module into `gateway/`, applies the patch, compiles the results and rolls back on any
+  failure.
+- `payload/hermes-agent/gateway-state-selfheal/test_gateway_state_selfheal.py`: 31 stdlib unit
+  tests for the module policy.
+- `payload/hermes-agent/gateway-state-selfheal/test_gateway_patch_integration.py` (4 stdlib
+  tests): applies the patch to a real hermes-agent gateway tree in a temp overlay (tree from
+  `HERMES_AGENT_ROOT`, the repo payload dir, or the deployed `C:\hermes\payload\hermes-agent`),
+  imports the PATCHED `gateway.status` and `gateway.control_socket`, asserts
+  `_get_process_hermes_home`, `_live_pid_from_record`, `_build_pid_record` and
+  `in_memory_runtime_status` exist with matching call signatures, asserts the startup self-heal
+  sits in its own guarded try/except that logs and continues before the initial status write,
+  and asserts `build_identify_payload()` returns `served_profiles` after a missing state file
+  is healed from the live snapshot. Also tests the installer Boss OK gate and a temp-copy
+  install.
+- `.github/workflows/ci.yml`: `gateway-state-selfheal-tests` job.
 
-Rust rule note: this is a patch to the existing Python Hermes gateway (`gateway/*.py`); the fix
-has to live in those Python modules, so Python is technically necessary here.
+Rust rule note: this patches the existing Python Hermes gateway (`gateway/*.py`) and its
+deployment helper, so Python is technically necessary here.
 
-## Apply (when approved to go live)
+## Apply (ONE working directory: the hermes-agent tree)
 
-From the hermes-agent checkout (or the deployed `C:\hermes\payload\hermes-agent`):
+All commands run from the hermes-agent tree, which is `C:\hermes\payload\hermes-agent` on the
+NUCs (or any hermes-agent checkout). The patch paths are `a/gateway/...`, so `-p1` applies from
+there.
+
+One step (recommended):
 
 ```sh
-patch -p1 < gateway_state_selfheal.patch
-cp gateway-state-selfheal/gateway_state_selfheal.py gateway/gateway_state_selfheal.py
+# from C:\hermes\payload\hermes-agent (or any hermes-agent checkout)
+python <repo>\payload\hermes-agent\gateway-state-selfheal\install_gateway_state_selfheal.py --check
+python <repo>\payload\hermes-agent\gateway-state-selfheal\install_gateway_state_selfheal.py --i-have-boss-ok
 ```
 
-## Checks run (NUC3, 2026-12-27)
+The second command refuses to run until Boss ticks the Boss OK checkbox on the PR.
+
+Manual equivalent (also from the hermes-agent tree):
+
+```sh
+patch -p1 < <repo>/payload/hermes-agent/gateway-state-selfheal/gateway_state_selfheal.patch
+cp <repo>/payload/hermes-agent/gateway/gateway_state_selfheal.py gateway/gateway_state_selfheal.py
+```
+
+Nothing restarts automatically; a running gateway picks the change up on its next normal start.
+
+## Checks run
 
 ```sh
 python -m unittest discover -s payload/hermes-agent/gateway-state-selfheal -p "test_*.py" -v
-# Ran 31 tests, OK
-
-cd patch-check && git apply --check ../hermes-repo/payload/hermes-agent/gateway-state-selfheal/gateway_state_selfheal.patch
-# exit 0 against the deployed gateway/status.py, gateway/control_socket.py, gateway/run_startup.py
-
 python .github/scripts/ci_lint.py
 python .github/scripts/secret_scan.py
 python -m unittest discover -s .github/tests -p "test_*.py"
-```
-
-Before/after probe against the deployed hermes-agent (temp HERMES_HOME with no gateway_state.json,
-live in-memory snapshot for the patched copy):
-
-```text
-deployed  (unpatched): served_profiles in payload: False
-patched, missing state: served_profiles in payload: True, served count: 2,
-                        state file: ok gateway_state=running self_healed_from=missing
-patched, corrupt state: served_profiles in payload: True, served count: 2,
-                        state file: ok gateway_state=running self_healed_from=corrupt
 ```

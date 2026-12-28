@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""One-step installer for the gateway_state_selfheal fix.
+
+Applies gateway_state_selfheal.patch to a hermes-agent gateway tree and installs
+gateway/gateway_state_selfheal.py next to the patched modules, then verifies the result.
+Run with --check first (read-only, no Boss OK needed). The real apply refuses to run until
+Boss has ticked the "Boss OK" checkbox on the PR, which is how the publish gate is enforced:
+
+    python install_gateway_state_selfheal.py --check
+    python install_gateway_state_selfheal.py --i-have-boss-ok
+
+The target tree defaults to HERMES_AGENT_ROOT or C:\\hermes\\payload\\hermes-agent.
+Nothing is restarted; a running gateway picks the change up on its next normal start.
+Written in Python (stdlib only) because it drives the Python patch and py_compile checks;
+a compiled language would add a build step for a deployment helper.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import py_compile
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_PATCH = HERE / "gateway_state_selfheal.patch"
+DEFAULT_MODULE = HERE.parent / "gateway" / "gateway_state_selfheal.py"
+PATCHED_FILES = ("gateway/status.py", "gateway/control_socket.py", "gateway/run_startup.py")
+INSTALLED_MODULE = "gateway/gateway_state_selfheal.py"
+
+
+def _patch_cmd(target: Path, patch: Path, *, reverse: bool = False, dry_run: bool = False) -> list[str]:
+    patch_tool = shutil.which("patch")
+    if patch_tool:
+        cmd = [patch_tool, "-p1", "--batch", "-i", str(patch)]
+        if reverse:
+            cmd.append("-R")
+        if dry_run:
+            cmd.append("--dry-run")
+        return cmd
+    cmd = ["git", "apply", "-p1", str(patch)]
+    if reverse:
+        cmd.append("-R")
+    if dry_run:
+        cmd.append("--check")
+    return cmd
+
+
+def _run(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+
+
+def check(target: Path, patch: Path, module: Path) -> tuple[bool, list[str]]:
+    problems: list[str] = []
+    for rel in PATCHED_FILES:
+        if not (target / rel).is_file():
+            problems.append(f"missing {target / rel}")
+    if not patch.is_file():
+        problems.append(f"missing patch {patch}")
+    if not module.is_file():
+        problems.append(f"missing module {module}")
+    if problems:
+        return False, problems
+    try:
+        py_compile.compile(str(module), doraise=True)
+    except py_compile.PyCompileError as exc:
+        problems.append(f"module does not compile: {exc}")
+        return False, problems
+    dry = _run(_patch_cmd(target, patch, dry_run=True), target)
+    if dry.returncode != 0:
+        problems.append(f"patch does not apply cleanly: {dry.stdout}{dry.stderr}")
+    return not problems, problems
+
+
+def apply(target: Path, patch: Path, module: Path) -> tuple[bool, list[str]]:
+    ok, problems = check(target, patch, module)
+    if not ok:
+        return False, problems
+    messages: list[str] = []
+    with tempfile.TemporaryDirectory() as backup_dir:
+        backups: list[tuple[Path, Path]] = []
+        backup_root = Path(backup_dir)
+        for rel in PATCHED_FILES + (INSTALLED_MODULE,):
+            dst = target / rel
+            if dst.is_file():
+                saved = backup_root / rel
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(dst, saved)
+                backups.append((dst, saved))
+            else:
+                backups.append((dst, backup_root / (rel + ".absent")))
+        try:
+            (target / INSTALLED_MODULE).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(module, target / INSTALLED_MODULE)
+            result = _run(_patch_cmd(target, patch), target)
+            if result.returncode != 0:
+                raise RuntimeError(f"patch failed: {result.stdout}{result.stderr}")
+            for rel in PATCHED_FILES + (INSTALLED_MODULE,):
+                py_compile.compile(str(target / rel), doraise=True)
+            reverse = _run(_patch_cmd(target, patch, reverse=True, dry_run=True), target)
+            if reverse.returncode != 0:
+                raise RuntimeError(f"patched files do not match the patch: {reverse.stdout}{reverse.stderr}")
+            messages.append(f"installed {INSTALLED_MODULE} and patched {len(PATCHED_FILES)} gateway files in {target}")
+        except Exception as exc:  # roll back every touched file on any failure
+            for dst, saved in backups:
+                if saved.name.endswith(".absent") and not saved.exists():
+                    if dst.exists():
+                        dst.unlink()
+                elif saved.exists():
+                    shutil.copy2(saved, dst)
+            return False, [f"apply failed, rolled back: {exc}"]
+    return True, messages
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--hermes-agent",
+        default=os.environ.get("HERMES_AGENT_ROOT", r"C:\hermes\payload\hermes-agent"),
+        help="hermes-agent tree whose gateway/ directory is patched",
+    )
+    parser.add_argument("--patch", default=str(DEFAULT_PATCH))
+    parser.add_argument("--module", default=str(DEFAULT_MODULE))
+    parser.add_argument("--check", action="store_true", help="read-only verification, changes nothing")
+    parser.add_argument(
+        "--i-have-boss-ok",
+        action="store_true",
+        help="required for the real apply: Boss ticked the Boss OK checkbox on the PR",
+    )
+    args = parser.parse_args(argv)
+    target = Path(args.hermes_agent)
+    patch = Path(args.patch)
+    module = Path(args.module)
+
+    if args.check:
+        ok, problems = check(target, patch, module)
+        print("check ok" if ok else "check failed: " + "; ".join(problems))
+        return 0 if ok else 1
+    if not args.i_have_boss_ok:
+        print(
+            "refused: Boss has not given the OK to publish this change. "
+            "Do not run the apply step until Boss ticks the Boss OK checkbox on the PR, "
+            "then pass --i-have-boss-ok.",
+            file=sys.stderr,
+        )
+        return 2
+    ok, messages = apply(target, patch, module)
+    for msg in messages:
+        print(msg)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
