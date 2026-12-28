@@ -99,7 +99,11 @@ def _patch_cmd(target: Path, patch: Path, *, reverse: bool = False, dry_run: boo
 
 
 def _run(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    try:
+        return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    except OSError as exc:
+        # Neither patch nor git on PATH: report a clean failure instead of a traceback.
+        return subprocess.CompletedProcess(cmd, 127, "", f"cannot run {cmd[0]}: {exc}")
 
 
 def check(target: Path, patch: Path, module: Path) -> tuple[bool, list[str]]:
@@ -183,9 +187,11 @@ def main(argv: list[str] | None = None) -> int:
         help="required for the real apply: Boss ticked the Boss OK checkbox on the PR",
     )
     args = parser.parse_args(argv)
-    target = Path(args.hermes_agent)
-    patch = Path(args.patch)
-    module = Path(args.module)
+    # Resolve before any subprocess runs with cwd=target, so a relative --patch/--module
+    # path is not re-interpreted against the target tree.
+    target = Path(args.hermes_agent).resolve()
+    patch = Path(args.patch).resolve()
+    module = Path(args.module).resolve()
 
     if args.check:
         ok, problems = check(target, patch, module)

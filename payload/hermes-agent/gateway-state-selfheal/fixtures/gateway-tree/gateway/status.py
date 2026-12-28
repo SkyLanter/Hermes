@@ -31,9 +31,10 @@ def _get_runtime_status_path() -> Path:
 
 def _read_json_file(path: Path) -> Optional[dict[str, Any]]:
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    return data if isinstance(data, dict) else None
 
 
 def read_runtime_status(path: Optional[Path] = None) -> Optional[dict[str, Any]]:
@@ -42,7 +43,7 @@ def read_runtime_status(path: Optional[Path] = None) -> Optional[dict[str, Any]]
 
 # Max age of a ``gateway_state.json`` snapshot before its liveness claim is suspect: an older record
 # outlived an ungracefully-killed writer (taskkill /F, OOM, power loss) — or, with the PID alive, the
-# housekeeping thread that re-stamps ``updated_at`` every tick has wedged (#113372). 2x the 60 s
+# housekeeping thread that re-stamps ``updated_at`` every tick has wedged (#113372). 2x the 60 s tick.
 
 
 def _build_pid_record() -> dict[str, Any]:
@@ -62,15 +63,26 @@ def _pid_exists(pid: int) -> bool:
     """
     if os.name == "nt":
         import ctypes
+        from ctypes import wintypes
 
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
-        if not handle:
-            return False
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
         try:
-            exit_code = ctypes.c_ulong()
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        except (OverflowError, ValueError, OSError):
+            return False
+        if not handle:
+            # Access denied (error 5) still means the PID exists.
+            return ctypes.get_last_error() == 5
+        try:
+            exit_code = wintypes.DWORD()
             if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
                 return False
             return exit_code.value == STILL_ACTIVE
@@ -82,7 +94,7 @@ def _pid_exists(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    except OSError:
+    except (OSError, OverflowError, ValueError):
         return False
     return True
 

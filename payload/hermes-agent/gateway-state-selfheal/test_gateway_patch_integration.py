@@ -501,6 +501,24 @@ class InstallerGateTests(unittest.TestCase):
             proc = self._run_installer("--hermes-agent", str(Path(tmp) / "absent"), "--check")
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
 
+    def test_check_accepts_relative_patch_path(self):
+        # A relative --patch must resolve against the caller's cwd, not the target tree.
+        tree = find_agent_tree()
+        if tree is None:
+            self.skipTest("no gateway tree")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target"
+            (target / "gateway").mkdir(parents=True)
+            for name in FILES:
+                shutil.copy2(tree / "gateway" / name, target / "gateway" / name)
+            shutil.copy2(PATCH, root / "rel.patch")
+            proc = subprocess.run(
+                [sys.executable, str(HERE / "install_gateway_state_selfheal.py"),
+                 "--hermes-agent", str(target), "--patch", "rel.patch", "--check"],
+                cwd=root, capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
 
 class InstallerApplyTests(unittest.TestCase):
     def setUp(self):

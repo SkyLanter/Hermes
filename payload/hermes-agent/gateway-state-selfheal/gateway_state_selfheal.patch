@@ -23,7 +23,7 @@ diff --git a/gateway/control_socket.py b/gateway/control_socket.py
  CONTROL_PROTOCOL_VERSION = 1
  _SOCKET_FILENAME = "gateway.sock"
  _POINTER_FILENAME = "gateway.sock.path"
-@@ -216,11 +231,25 @@
+@@ -216,11 +231,27 @@
          "supervisor": supervisor, "launch_supervisor": supervisor, **_get_code_identity_fields()}
      from gateway.run_sessions_only import identity_fields
      payload.update(identity_fields())  # ``sessions_only: true`` only on such a gateway
@@ -39,9 +39,11 @@ diff --git a/gateway/control_socket.py b/gateway/control_socket.py
 +        # back to the held gateway.lock as "starting" and waits out its whole startup deadline.
 +        from gateway.gateway_state_selfheal import served_profiles_for_identify
 +        from gateway.status import _get_process_hermes_home, _live_pid_from_record, in_memory_runtime_status
-+        served = served_profiles_for_identify(
++        healed = served_profiles_for_identify(
 +            _get_process_hermes_home(), snapshot=in_memory_runtime_status(),
 +            live_pid_check=_live_pid_from_record)
++        if healed is not None:
++            served = healed
 +    except Exception as exc:
 +        # Narrow try: a failed import (module not deployed, missing status helpers) or a failed
 +        # call (signature drift) is logged once instead of silently restoring the old hang.
