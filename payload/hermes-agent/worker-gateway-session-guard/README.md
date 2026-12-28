@@ -38,9 +38,13 @@ Live evidence from NUC 2 (2026-12-27 PT):
 ## Fix
 
 - `gateway_session_guard.py` (new, stdlib only):
-  - `gateway_spawn_refusal(...)`: refuses any spawn from a Windows background session
-    (`session_id == 0 and elevated`), checked before the token-type rule so the admin ssh logon
-    is caught; keeps the existing split-token `client_elevated` refusal.
+  - `in_ssh_session(env, ancestor_probe)`: True for any SSH login, from the OpenSSH session
+    environment markers (`SSH_CONNECTION`, `SSH_CLIENT`, `SSH_TTY`) or an `sshd` / `sshd-session`
+    ancestor process on Windows.
+  - `gateway_spawn_refusal(...)`: refuses any spawn from an SSH login (`ssh_session_refused`)
+    and from a Windows background session (`session_id == 0 and elevated`), checked before the
+    token-type rule so the admin ssh logon is caught; keeps the existing split-token
+    `client_elevated` refusal.
   - `clear_stale_gateway_records(home, ...)`: removes `gateway.pid`, `gateway.lock` and
     `gateway_state.json` only when their owner is provably gone (dead pid, recycled pid from a
     start-time mismatch, invalid/empty record). A live owner is never removed.
@@ -53,10 +57,15 @@ Live evidence from NUC 2 (2026-12-27 PT):
   of `spawn_unmanaged_gateway`, raising `RuntimeStartError(reason, detail=...)` before any
   spawn. An ssh client with a running user-session gateway still attaches through discovery; it
   only loses the ability to create a background-session gateway.
-- `test_gateway_session_guard.py`: 20 stdlib tests covering ssh-triggered start (refused before
-  spawn), user-session start (allowed), stale-record recovery (dead, recycled, invalid, bare pid,
+- `test_gateway_session_guard.py`: 28 stdlib tests covering ssh-triggered start (session 0,
+  elevated, type Default; and SSH env markers / sshd ancestors in any session) refused before
+  spawn, user-session start (allowed), stale-record recovery (dead, recycled, invalid, bare pid,
   missing), live same-session owner kept, live other-session owner reported not cleared, and the
   existing split-token refusal.
+- `ssh_login_repro.py`: manual real-SSH check. Run inside an OpenSSH login (a temp local sshd is
+  fine) against an unpatched and patched HERMES_HOME copy; the unpatched module calls Popen for a
+  gateway, the patched module raises `ssh_session_refused` with 0 spawn calls (subprocess.Popen
+  is replaced by a recorder, so no daemon ever starts).
 
 ## Apply (when this change is approved to go live)
 
@@ -76,10 +85,19 @@ keeps them from coming back.
 
 ```sh
 python -m unittest discover -s payload/hermes-agent/worker-gateway-session-guard -p "test_*.py" -v
-# Ran 20 tests, OK
+# Ran 28 tests, OK
 
 git apply --check gateway_runtime_start.patch   # against deployed gateway_runtime_start.py: exit 0
 ```
+
+Real SSH login proof on NUC 3 (2026-12-27 21:36 PT, see `SSH-LOGIN-PROOF.md`): over a real
+OpenSSH login (`SSH_CONNECTION` set, session 1), the unpatched deployed
+`spawn_unmanaged_gateway` called `subprocess.Popen` for `gateway run --quiet --idle-exit
+--sessions-only` (bug reproduced, recorder only, no daemon started); the patched module raised
+`RuntimeStartError("ssh_session_refused")` with 0 Popen calls and no `gateway.pid`. A live
+worker-style Hermes job (`hermes_cli.main -p hermes-slave -z ...`) then completed exit 0 with
+output `WORKER_JOB_OK_20261227` and no `gateway_other_session`, while the session-1 worker
+gateway (PID 8248) stayed up.
 
 Sandbox proof on NUC 2 against the patched `spawn_unmanaged_gateway` (fake spawner, temp home):
 ssh-like facts (session 0, elevated, type Default) -> `RuntimeStartError windows_service_session`,

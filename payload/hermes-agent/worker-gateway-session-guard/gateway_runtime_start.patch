@@ -4,10 +4,11 @@
      ``sessions_only``: with ``idle_exit``, the daemon starts no messaging platform and no cron ticker
      (the dashboard's session relay; ``gateway.run_sessions_only``).
      """
-+    # A gateway started from a Windows background logon session (session 0, e.g. an
-+    # administrator OpenSSH login) owns the control pipe in session 0 and locks every signed-in
-+    # user window and worker job out (gateway_other_session). Refuse before any spawn, and clear
-+    # a provably stale gateway record/lock (dead or recycled pid only) on the way.
++    # Never auto-start a gateway inside an SSH login: on Windows an administrator OpenSSH
++    # login runs in session 0, so a gateway started there owns the control pipe in session 0 and
++    # locks every signed-in user window and worker job out (gateway_other_session). Refuse any
++    # SSH login and any Windows background logon session before any spawn, and clear a provably
++    # stale gateway record/lock (dead or recycled pid only) on the way.
 +    from hermes_cli.gateway_session_guard import assess_gateway_start
 +    decision = assess_gateway_start(profile_home)
 +    if not decision["allowed"]:

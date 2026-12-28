@@ -30,12 +30,14 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 # Stable reason codes (bounded, safe to log and match).
 REASON_BACKGROUND_SESSION = "windows_service_session"
 REASON_CLIENT_ELEVATED = "client_elevated"
 REASON_OTHER_SESSION_OWNER = "gateway_other_session"
+REASON_SSH_SESSION = "ssh_session_refused"
 
 TOKEN_ELEVATION_TYPE_DEFAULT = 1  # hermes_dir_acl.TOKEN_ELEVATION_TYPE_DEFAULT (no split token)
 
@@ -48,6 +50,91 @@ BACKGROUND_SESSION_REMEDY = (
     "Hermes from the signed-in user's desktop window, or let the Hermes_Gateway logon task start "
     "the gateway in the user session; an ssh client can still attach to that running gateway."
 )
+
+SSH_SESSION_ENV_MARKERS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
+SSH_SESSION_REMEDY = (
+    "Hermes does not auto-start a gateway inside an SSH login: a gateway started there belongs "
+    "to the SSH logon session, and on Windows an administrator SSH logon runs in the background "
+    "session 0, so every signed-in user window and worker job is then refused with "
+    "gateway_other_session. Let the Hermes_Gateway logon task or a desktop Hermes window start "
+    "the gateway in the user session; an SSH client can still attach to that running gateway."
+)
+
+
+def ssh_session_markers(env: dict | None = None) -> tuple[str, ...]:
+    """Names of the SSH session environment markers present in *env* (default: os.environ)."""
+    values = os.environ if env is None else env
+    return tuple(name for name in SSH_SESSION_ENV_MARKERS if values.get(name))
+
+
+def _windows_ancestor_names(limit: int = 8) -> tuple[str, ...]:
+    """Executable names of this process's ancestors on Windows, nearest first (best effort)."""
+    if sys.platform != "win32":
+        return ()
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if not snapshot or snapshot == wintypes.HANDLE(-1).value:
+            return ()
+        parents: dict[int, tuple[int, str]] = {}
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            if not kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+                return ()
+            while True:
+                parents[int(entry.th32ProcessID)] = (int(entry.th32ParentProcessID), str(entry.szExeFile))
+                if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+                    break
+        finally:
+            kernel32.CloseHandle(snapshot)
+        names: list[str] = []
+        pid = os.getpid()
+        seen = {pid}
+        while len(names) < limit:
+            info = parents.get(pid)
+            if not info:
+                break
+            ppid = info[0]
+            ancestor = parents.get(ppid)
+            if not ppid or ppid in seen or not ancestor:
+                break
+            names.append(ancestor[1])
+            seen.add(ppid)
+            pid = ppid
+        return tuple(names)
+    except Exception:
+        return ()
+
+
+def in_ssh_session(env: dict | None = None, *, ancestor_probe=None) -> bool:
+    """True when this process runs under an SSH login (session env markers or sshd ancestor)."""
+    if ssh_session_markers(env):
+        return True
+    probe = _windows_ancestor_names if ancestor_probe is None else ancestor_probe
+    try:
+        ancestors = probe() or ()
+    except Exception:
+        ancestors = ()
+    return any(str(name).strip().lower() in ("sshd", "sshd.exe", "sshd-session", "sshd-session.exe")
+               for name in ancestors)
 
 
 def is_background_service_session(*, session_id: int | None, elevated: bool) -> bool:
@@ -63,13 +150,18 @@ def is_background_service_session(*, session_id: int | None, elevated: bool) -> 
 
 def gateway_spawn_refusal(*, platform: str = "win32", session_id: int | None = None,
                           elevated: bool = False,
-                          elevation_type: int | None = TOKEN_ELEVATION_TYPE_DEFAULT) -> str | None:
+                          elevation_type: int | None = TOKEN_ELEVATION_TYPE_DEFAULT,
+                          ssh_session: bool = False) -> str | None:
     """Reason this client must not spawn an unmanaged gateway, or None when it may.
 
-    Background session first (catches the admin ssh logon whose token type is Default), then
-    the existing upstream split-token rule: only a split (UAC) token has a normal desktop twin
-    to lock out; a Default elevated token is allowed only outside session 0.
+    SSH login first (never auto-start a gateway inside an SSH session, whatever session id the
+    logon landed in), then a Windows background session (catches the admin ssh logon whose
+    token type is Default), then the existing upstream split-token rule: only a split (UAC)
+    token has a normal desktop twin to lock out; a Default elevated token is allowed only
+    outside session 0.
     """
+    if ssh_session:
+        return REASON_SSH_SESSION
     if platform != "win32":
         return None
     if is_background_service_session(session_id=session_id, elevated=elevated):
@@ -81,6 +173,8 @@ def gateway_spawn_refusal(*, platform: str = "win32", session_id: int | None = N
 
 def remedy_for(reason: str, *, pid: int | None = None, owner_session: int | None = None) -> str:
     """Plain remedy for a refusal reason."""
+    if reason == REASON_SSH_SESSION:
+        return SSH_SESSION_REMEDY
     if reason == REASON_BACKGROUND_SESSION:
         return BACKGROUND_SESSION_REMEDY
     if reason == REASON_CLIENT_ELEVATED:
@@ -234,16 +328,20 @@ def _default_session_of(pid: int):
 def assess_gateway_start(home: str | Path, *, platform: str | None = None,
                          session_id: int | None = None, elevated: bool | None = None,
                          elevation_type: int | None = None, alive=None, process_start_time=None,
-                         session_of=None, own_session: int | None = None) -> dict:
+                         session_of=None, own_session: int | None = None,
+                         env: dict | None = None, ancestor_probe=None,
+                         ssh_session: bool | None = None) -> dict:
     """Decision for spawning an unmanaged gateway for *home*.
 
-    Clears provably stale records first, then refuses a background-session client, a
-    split-token elevated client, or a spawn while a live owner sits in another logon session.
+    Clears provably stale records first, then refuses an SSH login, a background-session
+    client, a split-token elevated client, or a spawn while a live owner sits in another logon
+    session.
 
     Returns {'allowed': bool, 'reason': str | None, 'detail': str | None,
              'cleared': [names], 'kept': [names], 'live_owner': dict | None}.
     """
-    if platform is None:
+    live = platform is None
+    if live:
         facts = current_facts()
     else:  # caller stated the platform (tests, or a probe that already ran): no live import
         facts = {"platform": platform, "session_id": None, "elevated": False, "elevation_type": None}
@@ -255,6 +353,11 @@ def assess_gateway_start(home: str | Path, *, platform: str | None = None,
     alive = alive or _default_alive
     process_start_time = process_start_time or _default_process_start_time
     session_of = session_of or _default_session_of
+    if ssh_session is None:
+        if live or env is not None or ancestor_probe is not None:
+            ssh_session = in_ssh_session(env, ancestor_probe=ancestor_probe)
+        else:
+            ssh_session = False
 
     report = clear_stale_gateway_records(
         home, alive=alive, process_start_time=process_start_time,
@@ -264,7 +367,7 @@ def assess_gateway_start(home: str | Path, *, platform: str | None = None,
               "live_owner": report["live_owner"]}
 
     reason = gateway_spawn_refusal(platform=platform, session_id=session_id, elevated=elevated,
-                                   elevation_type=elevation_type)
+                                   elevation_type=elevation_type, ssh_session=bool(ssh_session))
     if reason is None and report["live_owner"] and report["live_owner"].get("other_session"):
         reason = REASON_OTHER_SESSION_OWNER
     if reason is not None:
