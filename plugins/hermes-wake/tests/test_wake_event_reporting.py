@@ -278,8 +278,15 @@ class QuietExemptionRepeatTest(EventBase):
         now[0] += 300
         self.assertTrue(e.poll()["fired"])
         now[0] += 300
-        e2 = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
+        # Main re-primes every new process (first poll is baseline), so disable restart
+        # announce here and poll through the baseline to isolate the exemption key.
+        cfg2 = dict(self.cfg, restart_announce=False)
+        e2 = E.WakeEngine(self.sink, cfg=cfg2, clock=lambda: now[0], note_module=WN,
                           snapshot_provider=lambda c: dict(self.snap), state_path=state)
+        baseline = e2.poll()
+        self.assertFalse(baseline["fired"])
+        self.assertEqual(baseline["suppressed"], "baseline")
+        now[0] += 300
         out = e2.poll()
         self.assertFalse(out["fired"])
         self.assertEqual(out["suppressed"], "quiet_hours")
@@ -644,9 +651,16 @@ class QuietExemptionRepeatTest(EventBase):
         # Reload with the flag true again: true -> false -> true must wake again.
         snap["quiet_exempt"] = {"finished_report": True}
         now[0] += 300
-        e2 = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
+        # Main re-primes every new process (first poll is baseline); disable restart
+        # announce and poll through the baseline so only the flag toggle is tested.
+        cfg2 = dict(self.cfg, restart_announce=False)
+        e2 = E.WakeEngine(self.sink, cfg=cfg2, clock=lambda: now[0], note_module=WN,
                           snapshot_provider=lambda c: dict(snap), state_path=state)
         e2.hyper_state = {}
+        baseline = e2.poll()
+        self.assertFalse(baseline["fired"])
+        self.assertEqual(baseline["suppressed"], "baseline")
+        now[0] += 300
         again = e2.poll()
         self.assertTrue(again["fired"])
         self.assertIn("quiet_exemption:finished_report", again["changes"])
