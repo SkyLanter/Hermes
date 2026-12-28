@@ -151,7 +151,17 @@ class LiveAdapters:
         }
 
     def sign_review(self, number, sha, rec, pr):
-        """Fill the PR body's Review signature block with the passed review result (gh pr edit)."""
+        """Fill the PR body's Review signature block with the passed review result (gh pr edit),
+        then verify by re-reading the PR body and head SHA before reporting success."""
+        want = str(sha or "").strip().lower()
+        pre_raw = _gh(["pr", "view", str(number), "--repo", self.repo, "--json", "headRefOid"])
+        try:
+            pre_sha = str((json.loads(pre_raw) or {}).get("headRefOid") or "").strip().lower()
+        except (ValueError, AttributeError):
+            pre_sha = ""
+        if pre_sha != want:
+            raise AdapterError(f"PR #{number} head is {pre_sha[:12] or 'unknown'}, "
+                               f"not the reviewed SHA {want[:12]}; refusing to sign")
         rv_cfg = self.cfg.get("reviewers") or {}
         ds = (rv_cfg.get("deepseek") or {}).get("model") or "deepseek-v4.1-flash-1214"
         sn = (rv_cfg.get("sonnet") or {}).get("model") or "sonnet-5.6"
@@ -162,6 +172,17 @@ class LiveAdapters:
                  timeout=90, stdin_text=body)
         if p.returncode != 0:
             raise AdapterError(f"gh pr edit failed ({p.returncode}): {(p.stderr or '').strip()[:300]}")
+        after_raw = _gh(["pr", "view", str(number), "--repo", self.repo, "--json", "body,headRefOid"])
+        try:
+            after = json.loads(after_raw) or {}
+        except (ValueError, AttributeError):
+            after = {}
+        problem = engine.review_signature_problem(after.get("body"), sha)
+        if problem:
+            raise AdapterError(f"review signature not written for {want[:12]}: {problem}")
+        after_sha = str(after.get("headRefOid") or "").strip().lower()
+        if after_sha != want:
+            raise AdapterError(f"PR #{number} head moved to {after_sha[:12] or 'unknown'} while signing {want[:12]}")
         return {"signed": True, "sha": sha}
 
     # -- reviewer --------------------------------------------------------

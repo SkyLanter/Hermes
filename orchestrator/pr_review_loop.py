@@ -610,12 +610,23 @@ class PrReviewLoop:
         elif stage == "merge":
             rec["merge"]["attempts"] += 1
 
+    def _merge_policy_for(self, rec):
+        """Effective merge policy for this PR: explicit per-PR override wins over the run policy."""
+        overrides = self.cfg.get("merge_policy_overrides") or {}
+        return str(overrides.get(str(rec.get("number")), self.cfg.get("merge_policy") or "boss_ok") or "boss_ok").strip()
+
     def _do_review(self, rec, number, pr, sha):
         rv = "deepseek" if rec["stage"] == "deepseek_review" else "sonnet"
         r = rec[rv]
         cfg = self.cfg
+        if rv == "sonnet" and self._merge_policy_for(rec) != "boss_ok" and r["verdict"] == "pass":
+            # A refused merge policy must never write a live signature; send straight to the
+            # merge gate, which blocks on unknown merge policy before touching the PR.
+            rec["stage"] = "merge"
+            rec["status"] = "pending"
+            return {"event": "reroute", "detail": "invalid merge policy"}
         if (rv == "sonnet" and r["verdict"] == "pass" and str(r["sha"] or "") == sha
-                and hasattr(self.adapters, "sign_review")):
+                and hasattr(self.adapters, "sign_review") and self._merge_policy_for(rec) == "boss_ok"):
             # Sonnet already passed this SHA but the signature write failed last time: retry signing
             # instead of running the review again or blocking at the merge gate.
             ok, err = self._sign_with_retries(rec, number, sha, pr)
@@ -665,7 +676,8 @@ class PrReviewLoop:
             r.update(sha=sha, verdict=verdict, last_error=None)
             if verdict == "pass":
                 r["notes"] = ""
-                if rv == "sonnet" and hasattr(self.adapters, "sign_review"):
+                if rv == "sonnet" and hasattr(self.adapters, "sign_review") \
+                        and self._merge_policy_for(rec) == "boss_ok":
                     # The review step fills the PR body's Review signature block before the merge gate reads it.
                     ok, err = self._sign_with_retries(rec, number, sha, pr)
                     if not ok:
@@ -763,6 +775,29 @@ class PrReviewLoop:
 
     def _do_merge(self, rec, number, pr, sha):
         cfg = self.cfg
+        # A migrated record can arrive at stage "merge" with the sonnet PASS already on this
+        # head SHA but no signature written yet: sign it here (bounded) instead of blocking.
+        s = rec["sonnet"]
+        if (s["verdict"] == "pass" and str(s["sha"] or "") == sha
+                and hasattr(self.adapters, "sign_review")
+                and self._merge_policy_for(rec) == "boss_ok"
+                and review_signature_problem(pr.get("body"), sha)):
+            ok, err = self._sign_with_retries(rec, number, sha, pr)
+            if ok:
+                self._history(rec, "review_signed_at_merge", sha)
+                try:
+                    refreshed = self.adapters.get_pr(number)
+                except Exception:
+                    refreshed = None
+                if isinstance(refreshed, dict) and not review_signature_problem(refreshed.get("body"), sha):
+                    pr = refreshed
+                else:
+                    pr = dict(pr, body=render_review_signature(
+                        pr.get("body") or "", "DeepSeek 1214 + Sonnet 5.6",
+                        "deepseek-v4.1-flash-1214 + sonnet-5.6", sha))
+            else:
+                # Signing failed: fall through so the merge gate blocks on the signature.
+                s["last_error"] = err
         reason = merge_gate_reason(rec, pr, sha, cfg)
         if reason:
             self._history(rec, "merge_gate_blocked", reason)

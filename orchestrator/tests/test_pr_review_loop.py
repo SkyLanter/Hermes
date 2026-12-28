@@ -445,11 +445,14 @@ class MergeGatingTests(LoopTestBase):
         loop = self.make_loop(merge_policy="boss_ok")
         self._advance_to_merge(loop)
         self.fake.prs[12]["body"] = "## Review signature\n\nReviewer:\nModel:\n"
+        # signing cannot repair the blank block: the merge gate blocks on the bad signature
+        self.fake.sign_q = [RuntimeError("gh pr edit failed")] * 3
         res = self.step(loop)
         self.assertEqual(res["stage"], "blocked")
         self.assertIn("review signature", res["blocked_reason"])
         self.assertEqual(self.merges(), [])
         self.fake.prs[12]["body"] = ""
+        self.fake.sign_q = [RuntimeError("gh pr edit failed")] * 3
         res = self.step(loop)
         self.assertEqual(res["stage"], "blocked")
         self.assertEqual(self.merges(), [])
@@ -458,6 +461,7 @@ class MergeGatingTests(LoopTestBase):
         loop = self.make_loop(merge_policy="boss_ok")
         self._advance_to_merge(loop)
         self.fake.prs[12]["body"] = _sig_body(SHA_B)
+        self.fake.sign_q = [RuntimeError("gh pr edit failed")] * 3
         res = self.step(loop)
         self.assertEqual(res["stage"], "blocked")
         self.assertIn("review signature commit does not match", res["blocked_reason"])
@@ -800,7 +804,13 @@ class LiveAdapterTests(unittest.TestCase):
             seen["stdin"] = stdin_text
             return R()
 
-        with mock.patch.object(self.cli, "_run", fake_run):
+        def fake_gh(args, timeout=90):
+            if "body,headRefOid" in args:
+                return json.dumps({"body": seen.get("stdin") or "", "headRefOid": SHA_A})
+            return json.dumps({"headRefOid": SHA_A})
+
+        with mock.patch.object(self.cli, "_gh", fake_gh), \
+                mock.patch.object(self.cli, "_run", fake_run):
             res = self.ad.sign_review(42, SHA_A, {"verdict": "pass"}, pr)
         self.assertTrue(res["signed"])
         signed = seen["stdin"]

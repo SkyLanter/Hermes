@@ -282,6 +282,7 @@ class ReviewLoop:
         write_report: Optional[Callable[[str], None]] = None,
         state_file: Optional[str] = None,
         sign_review: Optional[Callable[[int, str], Any]] = None,
+        merge_policy: str = "boss_ok",
     ) -> None:
         self.pr = int(pr)
         self.resolve_head = resolve_head
@@ -295,6 +296,8 @@ class ReviewLoop:
         self.write_report = write_report
         self.state_file = state_file
         self.sign_review = sign_review
+        # A refused merge policy must never write a live signature to the PR body.
+        self.merge_policy = str(merge_policy or "boss_ok").strip()
 
     def _failed(self, sha: Optional[str], rounds: int, fixes: int, line: str,
                 history: list) -> LoopResult:
@@ -355,7 +358,7 @@ class ReviewLoop:
                 if index == len(self.reviewers) - 1:
                     # Every reviewer passed on this exact head SHA. Write the PASS review
                     # signature the merge gate requires; a failed write blocks, never advances.
-                    if self.sign_review is not None:
+                    if self.sign_review is not None and self.merge_policy == "boss_ok":
                         try:
                             self.sign_review(self.pr, sha)
                         except Exception as exc:
@@ -1289,6 +1292,25 @@ class LiveAdapters:
                                 "merge blocked: could not read PR #%d mergeable state and review signature"
                                 % pr)
         mergeable = str(info.get("mergeable") or "").strip().upper()
+        polls = 0
+        # GitHub reports UNKNOWN/empty while it computes mergeability: poll briefly, do not
+        # treat a transient state as a conflict (a conflicting PR is never merged).
+        while mergeable in ("", "UNKNOWN") and polls < 5:
+            polls += 1
+            time.sleep(5)
+            try:
+                again = json.loads(_gh(self.repo_dir, self.gh_repo,
+                                       ["pr", "view", str(pr),
+                                        "--json", "mergeable,body,headRefOid"]))
+            except (ValueError, TypeError):
+                break
+            if isinstance(again, dict):
+                info = again
+                mergeable = str(info.get("mergeable") or "").strip().upper()
+        if mergeable in ("", "UNKNOWN"):
+            return MergeOutcome(False, None,
+                                "merge blocked: PR #%d mergeable status unknown after %d checks; "
+                                "retry the merge later" % (pr, polls + 1))
         if mergeable != "MERGEABLE":
             return MergeOutcome(False, None,
                                 "merge blocked: PR #%d is not mergeable (mergeable=%r); "
@@ -1457,6 +1479,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         write_report=report_appender(args.report_file),
         state_file=state_file,
         sign_review=getattr(adapters, "sign_review", None),
+        merge_policy=args.merge_policy,
     )
     result = loop.run()
     if result.status != "merged":
