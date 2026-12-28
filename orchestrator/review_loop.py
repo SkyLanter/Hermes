@@ -290,11 +290,11 @@ class ReviewLoop:
         run_reviewer: Callable[[str, int, str, int], Any],
         apply_fix: Callable[[str, int, str, Sequence[str], int], Any],
         merge: Callable[[int, str], Any],
-        run_predone: Optional[Callable[[int, str, int], Any]] = None,
         max_fix_rounds: int = 3,
         reviewers: Sequence[str] = REVIEWERS,
         write_report: Optional[Callable[[str], None]] = None,
         state_file: Optional[str] = None,
+        run_predone: Optional[Callable[[int, str, int], Any]] = None,
     ) -> None:
         self.pr = int(pr)
         self.resolve_head = resolve_head
@@ -699,21 +699,21 @@ class LiveAdapters:
         """Predone step: confirm the report for this exact head SHA is ready before any review.
 
         With predone_cmd set, the template runs (placeholders {pr}, {sha}, {round}, {prompt_file});
-        exit 0 means ready. Without it, the built-in check fetches the report material under the
-        diff cap and re-checks the head. This step never modifies the working tree.
+        exit 0 means ready. Without predone_cmd the step fails closed (never ready): the built-in
+        path has no way to verify that a report for this exact head SHA is ready, so callers must
+        pass an explicit predone command. This step never modifies the working tree.
         """
         live = (self.resolve_head(pr) or "").strip()
         if live != sha:
             return PredoneOutcome(False, "head moved from %s to %s before predone"
                                   % (sha[:12], (live or "unknown")[:12]))
+        if not self.predone_cmd:
+            return PredoneOutcome(
+                False,
+                "predone command is required for a readiness check: pass --predone-cmd or set "
+                "REVIEW_LOOP_PREDONE_CMD (fail closed; no built-in ready fallback)")
         prompt = self._prompt(pr, sha, "PREDONE STEP: confirm the report for this head SHA is "
                               "complete and ready for review.\n")
-        if not self.predone_cmd:
-            live_after = (self.resolve_head(pr) or "").strip()
-            if live_after != sha:
-                return PredoneOutcome(False, "head moved from %s to %s during predone"
-                                      % (sha[:12], (live_after or "unknown")[:12]))
-            return PredoneOutcome(True, "report ready")
         prompt_file = self._write_prompt(prompt)
         try:
             argv = _fill(self.predone_cmd, {"pr": pr, "sha": sha, "reviewer": "predone",
@@ -1178,7 +1178,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--reviewer-cmd-2", default=os.environ.get("REVIEW_LOOP_CMD_2", DEFAULT_REVIEWER_CMD_2),
                         help="argv template for reviewer 2 (sonnet-5.6, claude-sonnet-5-6)")
     parser.add_argument("--predone-cmd", default=os.environ.get("REVIEW_LOOP_PREDONE_CMD", ""),
-                        help="optional argv template for the predone step (default: built-in readiness check)")
+                        help="argv template for the predone step; required for readiness "
+                             "(when unset the predone step fails closed and blocks the PR)")
     parser.add_argument("--fix-cmd", default=os.environ.get("REVIEW_LOOP_FIX_CMD", DEFAULT_FIX_CMD),
                         help="argv template for the fixer")
     parser.add_argument("--merge-cmd", default=os.environ.get("REVIEW_LOOP_MERGE_CMD", DEFAULT_MERGE_CMD),

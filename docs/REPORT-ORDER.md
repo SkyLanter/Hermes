@@ -34,8 +34,10 @@ merge (gated)
   predone step so predone, DeepSeek and Sonnet all run again in order on the new SHA.
 - The predone step can be customized with `--predone-cmd` (or
   `REVIEW_LOOP_PREDONE_CMD`); it gets `{pr}`, `{sha}`, `{round}` and `{prompt_file}`
-  and exit 0 means ready. Without it, the built-in readiness check keeps the
-  step deterministic and never modifies the working tree.
+  and exit 0 means ready. When no predone command is configured the predone step
+  fails closed: it returns not ready and the PR is blocked before any reviewer runs
+  (the built-in path cannot verify that a report for the exact head SHA is ready).
+  The step never modifies the working tree.
 
 ## Tests
 
@@ -47,4 +49,6 @@ python -m unittest discover -s orchestrator/tests -p "test_review_loop.py" -v
 `test_report_order.py` asserts the exact event order predone -> deepseek-1214 ->
 sonnet-5.6 on the same SHA, rejects Sonnet-first and missing-predone setups, and
 shows a FAIL from either reviewer sends the report back to fix and restarts at
-predone on the new SHA.
+predone on the new SHA. `test_review_loop.py` covers the live `run_predone`
+adapter (command template, prompt file cleanup, nonzero exit, head moves, and the
+fail-closed default when no predone command is set) plus `_as_predone` parsing.

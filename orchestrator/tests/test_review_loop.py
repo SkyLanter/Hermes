@@ -31,6 +31,7 @@ from review_loop import (  # noqa: E402
     FixOutcome,
     LoopResult,
     MergeOutcome,
+    PredoneOutcome,
     ReviewLoop,
     ReviewOutcome,
     parse_verdict,
@@ -421,6 +422,7 @@ class CliContract(unittest.TestCase):
         self.assertEqual(args.repo, ".")
         self.assertEqual(args.max_fix_rounds, 3)
         self.assertEqual(args.gh_repo, "")
+        self.assertEqual(args.predone_cmd, "")
         self.assertIn("{prompt_file}", args.reviewer_cmd_1)
         self.assertIn("claude", args.reviewer_cmd_2)
         self.assertIn("--match-head-commit", args.merge_cmd)
@@ -485,6 +487,192 @@ class CliContract(unittest.TestCase):
         with redirect_stderr(io.StringIO()):
             self.assertEqual(review_loop.main(["--pr", "not-a-number"]), 1)
             self.assertEqual(review_loop.main([]), 1)
+
+
+class PredoneAdapterTests(unittest.TestCase):
+    def test_as_predone_bool_str_mapping_none(self):
+        out = review_loop._as_predone(True)
+        self.assertTrue(out.ready)
+        out = review_loop._as_predone(False)
+        self.assertFalse(out.ready)
+        self.assertIn("not ready", out.detail)
+        for text in ("ready", "PASS", " ok ", "Done", "true"):
+            out = review_loop._as_predone(text)
+            self.assertTrue(out.ready, text)
+        for text in ("not ready", "fix", ""):
+            out = review_loop._as_predone(text)
+            self.assertFalse(out.ready, text)
+        out = review_loop._as_predone({"ready": True})
+        self.assertTrue(out.ready)
+        out = review_loop._as_predone({"ok": True, "detail": "report done"})
+        self.assertTrue(out.ready)
+        self.assertEqual(out.detail, "report done")
+        out = review_loop._as_predone({"done": True})
+        self.assertTrue(out.ready)
+        out = review_loop._as_predone({"ready": False, "reason": "report missing"})
+        self.assertFalse(out.ready)
+        self.assertEqual(out.detail, "report missing")
+        out = review_loop._as_predone({"detail": "no flag"})
+        self.assertFalse(out.ready)
+        self.assertEqual(out.detail, "no flag")
+        out = review_loop._as_predone(None)
+        self.assertFalse(out.ready)
+        self.assertIn("no result", out.detail)
+        out = review_loop._as_predone(PredoneOutcome(True, "x"))
+        self.assertTrue(out.ready)
+        out = review_loop._as_predone(object())
+        self.assertFalse(out.ready)
+        self.assertIn("unsupported", out.detail)
+
+    def test_run_predone_default_without_command_fails_closed(self):
+        adapters = review_loop.LiveAdapters(".")
+        adapters.resolve_head = lambda pr: SHA1
+        with mock.patch.object(review_loop, "_gh") as gh:
+            with mock.patch.object(review_loop, "_run") as run:
+                out = adapters.run_predone(12, SHA1, 1)
+        self.assertFalse(out.ready)
+        self.assertIn("predone command is required", out.detail)
+        gh.assert_not_called()
+        run.assert_not_called()
+
+    def test_default_predone_path_blocks_unready_report_before_reviewers(self):
+        adapters = review_loop.LiveAdapters(".")
+        adapters.resolve_head = lambda pr: SHA1
+        reviews = []
+        merges = []
+
+        def reviewer(*args):
+            reviews.append(args)
+            return "REVIEW: PASS"
+
+        def merge(*args):
+            merges.append(args)
+            return MergeOutcome(True, SHA_MERGED)
+
+        loop = ReviewLoop(
+            pr=12,
+            resolve_head=adapters.resolve_head,
+            run_reviewer=reviewer,
+            apply_fix=lambda *a: None,
+            merge=merge,
+            run_predone=adapters.run_predone,
+        )
+        res = loop.run()
+        self.assertEqual(res.status, "failed")
+        self.assertIn("predone step not ready", res.report_line)
+        self.assertIn("predone command is required", res.report_line)
+        self.assertEqual(reviews, [])
+        self.assertEqual(merges, [])
+
+    def test_run_predone_runs_command_with_prompt_file_and_cleans_up(self):
+        captured = {}
+
+        def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            captured["argv"] = argv
+            captured["stdin"] = stdin_text
+            prompt_path = Path(argv[-1])
+            captured["prompt"] = prompt_path.read_text(encoding="utf-8")
+            captured["existed"] = prompt_path.exists()
+            return SimpleNamespace(returncode=0, stdout="ready\n", stderr="")
+
+        adapters = review_loop.LiveAdapters(
+            ".", predone_cmd="predone_tool --pr {pr} --sha {sha} --round {round} {prompt_file}")
+        adapters.resolve_head = lambda pr: SHA1
+        with mock.patch.object(review_loop, "_gh",
+                               side_effect=gh_for_review("diff --git a/x b/x\n")):
+            with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+                out = adapters.run_predone(12, SHA1, 2)
+        self.assertTrue(out.ready)
+        self.assertEqual(out.detail, "report ready")
+        self.assertEqual(captured["argv"][:7],
+                         ["predone_tool", "--pr", "12", "--sha", SHA1, "--round", "2"])
+        self.assertIn("PREDONE STEP", captured["prompt"])
+        self.assertIn("PR #12 head SHA " + SHA1, captured["prompt"])
+        self.assertIn("diff --git a/x b/x", captured["prompt"])
+        self.assertTrue(captured["existed"])
+        self.assertIsNone(captured["stdin"])
+        self.assertFalse(Path(captured["argv"][-1]).exists())
+
+    def test_run_predone_without_prompt_placeholder_passes_prompt_on_stdin(self):
+        captured = {}
+
+        def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            captured["argv"] = argv
+            captured["stdin"] = stdin_text
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        adapters = review_loop.LiveAdapters(".", predone_cmd="predone_tool {sha}")
+        adapters.resolve_head = lambda pr: SHA1
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
+            with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+                out = adapters.run_predone(12, SHA1, 1)
+        self.assertTrue(out.ready)
+        self.assertEqual(captured["argv"], ["predone_tool", SHA1])
+        self.assertIn("PREDONE STEP", captured["stdin"])
+
+    def test_run_predone_nonzero_exit_blocks(self):
+        adapters = review_loop.LiveAdapters(".", predone_cmd="predone_tool {sha}")
+        adapters.resolve_head = lambda pr: SHA1
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
+            with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                    returncode=3, stdout="", stderr="report missing")):
+                out = adapters.run_predone(12, SHA1, 1)
+        self.assertFalse(out.ready)
+        self.assertIn("exited 3", out.detail)
+        self.assertIn("report missing", out.detail)
+
+    def test_run_predone_head_move_during_blocks(self):
+        adapters = review_loop.LiveAdapters(".", predone_cmd="predone_tool {sha}")
+        state = {"n": 0}
+
+        def resolve(pr):
+            state["n"] += 1
+            return SHA1 if state["n"] == 1 else SHA2
+
+        adapters.resolve_head = resolve
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
+            with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                    returncode=0, stdout="", stderr="")):
+                out = adapters.run_predone(12, SHA1, 1)
+        self.assertFalse(out.ready)
+        self.assertIn("head moved", out.detail)
+        self.assertIn("during predone", out.detail)
+
+    def test_run_predone_head_moved_before_blocks_without_running_command(self):
+        adapters = review_loop.LiveAdapters(".", predone_cmd="predone_tool {sha}")
+        adapters.resolve_head = lambda pr: SHA2
+        with mock.patch.object(review_loop, "_run") as run:
+            out = adapters.run_predone(12, SHA1, 1)
+        self.assertFalse(out.ready)
+        self.assertIn("head moved", out.detail)
+        run.assert_not_called()
+
+    def test_run_predone_unlinks_prompt_file_when_command_raises(self):
+        adapters = review_loop.LiveAdapters(".", predone_cmd="predone_tool {prompt_file}")
+        adapters.resolve_head = lambda pr: SHA1
+        created = {}
+        real_write = adapters._write_prompt
+
+        def spy_write(text):
+            path = real_write(text)
+            created["path"] = path
+            return path
+
+        adapters._write_prompt = spy_write
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
+            with mock.patch.object(review_loop, "_run",
+                                   side_effect=review_loop.LoopError("boom")):
+                with self.assertRaises(review_loop.LoopError):
+                    adapters.run_predone(12, SHA1, 1)
+        self.assertIn("path", created)
+        self.assertFalse(Path(created["path"]).exists())
+
+    def test_review_loop_positional_max_fix_rounds_and_reviewers_still_work(self):
+        h = Harness({SHA1: {DEEPSEEK: PASS, SONNET: PASS}})
+        loop = ReviewLoop(12, h.resolve_head, h.run_reviewer, h.apply_fix, h.merge,
+                          2, (DEEPSEEK, SONNET), run_predone=h.run_predone)
+        self.assertEqual(loop.max_fix_rounds, 2)
+        self.assertEqual(loop.reviewers, (DEEPSEEK, SONNET))
 
 
 class LiveAdapterTests(unittest.TestCase):
