@@ -150,55 +150,66 @@ class WakeActor:
                             "queue_items": len(jobs) + len(inbox) + len(todos)}}
 
     # ---- 3. pick the next real action ---- #
-    def pick(self, snapshot, info):
+    def candidates(self, snapshot, info):
+        """All current candidates in priority order: [(kind, target, why), ...]."""
         state = snapshot if isinstance(snapshot, dict) else {}
+        out = []
         devs = (state.get("devices") or {}).get("devices") or {}
         for name, val in sorted(devs.items()):
             if _bad(val):
-                return ("fix", str(name), "gateway %s is down (%s)" % (name, txt(val)[:40]))
+                out.append(("fix", str(name), "gateway %s is down (%s)" % (name, txt(val)[:40])))
         jobs = info.get("jobs") or {}
         for jid in sorted(jobs):
             st = jobs[jid]
             if any(w in st for w in BLOCKED_WORDS):
-                return ("relaunch", jid, "job %s is %s" % (jid, st))
+                out.append(("relaunch", jid, "job %s is %s" % (jid, st)))
         for jid in sorted(jobs):
             st = jobs[jid]
             if any(w in st for w in FAILED_WORDS):
-                return ("retry", jid, "job %s is %s" % (jid, st))
+                out.append(("retry", jid, "job %s is %s" % (jid, st)))
         results = info.get("results") or {}
         for jid in sorted(results):
             st = str(results[jid].get("state") or "")
             if any(w in st for w in BLOCKED_WORDS):
-                return ("relaunch", jid, "results job %s is %s" % (jid, st))
+                out.append(("relaunch", jid, "results job %s is %s" % (jid, st)))
         for jid in sorted(results):
             st = str(results[jid].get("state") or "")
             if any(w in st for w in FAILED_WORDS):
-                return ("retry", jid, "results job %s is %s" % (jid, st))
+                out.append(("retry", jid, "results job %s is %s" % (jid, st)))
         for row in info.get("board") or []:
             st = row.get("status", "")
             if "block" in st or "stuck" in st or "fail" in st or "error" in st:
-                return ("fix", row["id"], "board row %s is %s" % (row["id"], st[:40]))
+                out.append(("fix", row["id"], "board row %s is %s" % (row["id"], st[:40])))
         for jid in sorted(jobs):
             st = jobs[jid]
             if st in ("queued", "pending", "waiting"):
-                return ("dispatch", jid, "job %s is queued" % jid)
+                out.append(("dispatch", jid, "job %s is queued" % jid))
         inbox = info.get("inbox") or []
         if inbox:
-            return ("dispatch", inbox[0][:-5] if inbox[0].endswith(".json") else inbox[0],
-                    "inbox handoff waiting")
+            out.append(("dispatch", inbox[0][:-5] if inbox[0].endswith(".json") else inbox[0],
+                        "inbox handoff waiting"))
         queued = 0
         try:
             queued = int((state.get("router") or {}).get("queued", 0) or 0)
         except (TypeError, ValueError):
             queued = 0
         if queued > 0:
-            return ("dispatch", "router-queue", "%d queued for dispatch" % queued)
+            out.append(("dispatch", "router-queue", "%d queued for dispatch" % queued))
         busy = queued > 0 or bool(inbox) or any(
             any(w in st for w in ACTIVE_WORDS) for st in jobs.values())
         todos = info.get("todos") or []
         if todos and not busy:
             t0 = todos[0]
-            return ("start_next_todo", str(getattr(t0, "id", "todo")), "open todo, nothing is busy")
+            out.append(("start_next_todo", str(getattr(t0, "id", "todo")), "open todo, nothing is busy"))
+        return out
+
+    def pick(self, snapshot, info):
+        """First candidate whose condition is not already handled in this session."""
+        for candidate in self.candidates(snapshot, info):
+            key = candidate[0] + ":" + candidate[1]
+            if key in self.handled:
+                continue
+            return candidate
         return None
 
     # ---- 4. act (or hand the action to the hidden wake turn) ---- #
@@ -207,9 +218,9 @@ class WakeActor:
         playbook = self.read_playbook()
         self.reads += 1
         info = self.check(snapshot, note)
+        # forget handled keys whose condition cleared; keep every handled condition still present
+        self.handled &= {c[0] + ":" + c[1] for c in self.candidates(snapshot, info)}
         todo = self.pick(snapshot, info)
-        # forget handled keys whose condition cleared, so a new problem acts again
-        self.handled &= {(todo[0] + ":" + todo[1])} if todo else set()
         action, key = None, ""
         if todo:
             kind, target, why = todo
