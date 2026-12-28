@@ -183,7 +183,7 @@ class HostWireTest(unittest.TestCase):
             self.assertTrue(ops.review_done(20, sha))
             self.assertFalse(ops.review_active(20, sha))
             # A PASS signature for this sha also marks the review done.
-            sig = {"reviewer": "r", "model": "opus", "date": "2026-12-26 10:00",
+            sig = {"reviewer": "r", "model": "Opus 5.6", "date": "2026-12-26 10:00 PT",
                    "verdict": "PASS", "signed_off": "r", "commit": sha}
             (od / "review-signatures.json").write_text(json.dumps({"21": sig}), encoding="utf-8")
             self.assertTrue(ops.review_done(21, sha))

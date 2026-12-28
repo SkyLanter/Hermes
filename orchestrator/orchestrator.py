@@ -17,6 +17,7 @@ MODEL = "deepseek-v4.1-flash-1214"
 FAST_PLANNER = True  # batched per-tick reads and one results scan; tests flip it off to compare against the old path
 import review_gate, review_runner  # Reviewer slot, beside this file
 import review_loop_hook  # Auto-start the review loop for priority PRs (workflow wiring)
+import review_chain  # Auto review chain for any piece that reaches ready-for-qa
 import planner_speed  # Batch planner reads, short inbox backoff, tick timing (beside this file)
 import hyper_proactive  # hyper proactive round 2 (orchestrator side)
 import hyper_wire  # hyper active host loop wiring (PR #20): wake, routing order, workflow tick
@@ -2064,6 +2065,14 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
                 review_loop_hook.on_pr_opened(root, new_pr, log=log)
             except Exception as e:
                 log(f"REVIEW-HOOK pr_opened failed for {plan.get('work_id')}: {type(e).__name__}: {e}")
+        # Any piece that reached ready-for-qa enters the automatic review chain
+        # (DeepSeek 1214, then Sonnet 5.6 on the same head SHA, then merge), no human step.
+        if (plan.get("opened_prs") or []) and any(states.get(s) == "ready-for-qa" for s in states):
+            for ready_pr in plan.get("opened_prs") or []:
+                try:
+                    review_chain.on_piece_ready(root, ready_pr, log=log)
+                except Exception as e:
+                    log(f"REVIEW-CHAIN ready piece failed for {plan.get('work_id')}: {type(e).__name__}: {e}")
 
         retried = []
         # Never requeue a plan that is on hold or has a sticky reviewer block (same guard the old relaunch path had).
@@ -2161,6 +2170,11 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
                 review_loop_hook.on_job_done(root, plan, log=log)
             except Exception as e:
                 log(f"REVIEW-HOOK job_done failed for {plan.get('work_id')}: {type(e).__name__}: {e}")
+            for done_pr in plan.get("opened_prs") or []:  # every finished piece's PR, roster or not
+                try:
+                    review_chain.on_piece_ready(root, done_pr, log=log)
+                except Exception as e:
+                    log(f"REVIEW-CHAIN job_done failed for {plan.get('work_id')}: {type(e).__name__}: {e}")
 
     # Priority review loop: retry failed or stale launches on every tick (with backoff).
     try:

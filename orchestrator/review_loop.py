@@ -1,23 +1,28 @@
 #!/usr/bin/env python3
 """Automatic PR review-fix loop runner (self-contained module).
 
-Loop for one PR:
+Loop for one PR (no human step):
   1. Resolve the PR head SHA.
   2. Reviewer 1 (deepseek-1214, DeepSeek V4.1 Flash 1214) reviews that exact SHA.
   3. On FAIL: apply or dispatch a fix, push, resolve the new head SHA, re-review.
-  4. On PASS: Reviewer 2 (opus-5.6, Opus 5.6) reviews the same head SHA.
+  4. On PASS: Reviewer 2 (sonnet-5.6, Sonnet 5.6) reviews the same head SHA.
   5. On FAIL: apply or dispatch a fix, push, resolve the new head SHA, and start
      again from Reviewer 1 so both reviewers pass on the same head SHA.
-  6. Both PASS on the same SHA, and Boss has named that SHA (--boss-ok-sha or
-     REVIEW_LOOP_BOSS_OK_SHA): merge the PR live and write one report line with
-     the PR number, review rounds, findings fixed and the final merged SHA.
+  6. Both PASS on the same SHA with a valid review signature for each reviewer
+     (reviewer, model+version, time PT, sha, verdict), the PR is not conflicting,
+     and checks are not blocking: merge the PR live and write one report line
+     with the PR number, review rounds, findings fixed and the final merged SHA.
+
+The merge gate is automatic: the two same-SHA PASS signatures are the approval.
+A conflicting PR is never merged (mergeable must be MERGEABLE). --boss-ok-sha is
+still accepted as an optional extra pin; when given it must equal the reviewed
+SHA exactly, and when omitted the loop merges on the two-reviewer gate alone.
 
 CLI:
     python orchestrator/review_loop.py --pr <N> [--repo <path>] [--gh-repo <owner/name>]
         [--max-fix-rounds 3] [--reviewer-cmd-1 TEMPLATE] [--reviewer-cmd-2 TEMPLATE]
         [--fix-cmd TEMPLATE] [--merge-cmd TEMPLATE] [--report-file PATH]
-        --boss-ok-sha <sha>   (required before any merge runs; the full 40 hex head SHA Boss OKed,
-                               or REVIEW_LOOP_BOSS_OK_SHA; must equal the reviewed SHA exactly)
+        [--boss-ok-sha <sha>]  (optional extra pin; the review chain needs no human OK)
 
 Templates are argv templates (split with shlex) with placeholders {pr}, {sha},
 {reviewer}, {round} and {prompt_file}. A reviewer prints "REVIEW: PASS" or
@@ -59,9 +64,14 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
+try:
+    from . import review_chain
+except ImportError:  # imported as a top-level module from orchestrator/
+    import review_chain
+
 PASS = "PASS"
 FAIL = "FAIL"
-REVIEWERS = ("deepseek-1214", "opus-5.6")
+REVIEWERS = ("deepseek-1214", "sonnet-5.6")
 DIFF_CAP = 120_000
 PROMPT_HEAD = (
     "You are the Reviewer. No tools. Check the pull request diff for bugs, missed "
@@ -84,7 +94,7 @@ DEFAULT_REVIEWER_CMD_1 = (
     "--query-file {prompt_file}"
 )
 DEFAULT_REVIEWER_CMD_2 = (
-    'claude -p --model claude-opus-5-6 --tools "" --strict-mcp-config --no-session-persistence'
+    'claude -p --model claude-sonnet-5-6 --tools "" --strict-mcp-config --no-session-persistence'
 )
 DEFAULT_FIX_CMD = (
     "hermes chat -Q --provider custom:openkodo -m deepseek-v4.1-flash-1214 "
@@ -103,6 +113,8 @@ class LoopError(RuntimeError):
 class ReviewOutcome:
     verdict: str
     findings: tuple = ()
+    model: str = ""
+    at: str = ""
 
 
 @dataclasses.dataclass
@@ -187,7 +199,8 @@ def _as_review(value: Any) -> ReviewOutcome:
             findings = tuple(line.strip() for line in raw.splitlines() if line.strip())
         else:
             findings = tuple(str(item) for item in (raw or ()))
-        return ReviewOutcome(verdict, findings)
+        return ReviewOutcome(verdict, findings,
+                             str(value.get("model") or ""), str(value.get("at") or value.get("time") or ""))
     if isinstance(value, str):
         return parse_verdict(value)
     raise TypeError("unsupported reviewer result: %r" % (value,))
@@ -303,6 +316,7 @@ class ReviewLoop:
         except (TypeError, ValueError):
             rounds, fixes = 0, 0
         fix_rounds = 0
+        signatures = []  # PASS signatures for the current head SHA, one per reviewer
 
         def remember():
             if self.state_file:
@@ -333,6 +347,16 @@ class ReviewLoop:
                            % (rounds, name, sha[:12], outcome.verdict))
 
             if outcome.verdict == PASS:
+                model = outcome.model or review_chain.REVIEWER_MODELS.get(name, name)
+                at = outcome.at if outcome.at and outcome.at.strip().endswith("PT") else review_chain.pt_now()
+                sig = {"reviewer": name, "model": model, "commit": sha, "date": at,
+                       "verdict": "PASS", "signed_off": name}
+                problems = review_chain.signature_problems(sig, sha, name)
+                if problems:
+                    return self._failed(sha, rounds, fixes,
+                                        "PR #%d blocked: review signature gate failed for %s: %s"
+                                        % (self.pr, name, "; ".join(problems)), history)
+                signatures.append(sig)
                 try:
                     live_now = (self.resolve_head(self.pr) or "").strip()
                 except Exception as exc:
@@ -345,7 +369,19 @@ class ReviewLoop:
                                         % (self.pr, sha[:12], (live_now or "unknown")[:12], name),
                                         history)
                 if index == len(self.reviewers) - 1:
-                    # Every reviewer passed on this exact head SHA.
+                    # Every reviewer passed on this exact head SHA with a valid signature.
+                    sig_problems = []
+                    seen = {s.get("reviewer") for s in signatures}
+                    for name in self.reviewers:
+                        if name not in seen:
+                            sig_problems.append("%s: no pass signature on this head SHA" % name)
+                    for s in signatures:
+                        sig_problems += ["%s: %s" % (s.get("reviewer"), p)
+                                         for p in review_chain.signature_problems(s, sha, s.get("reviewer"))]
+                    if sig_problems:
+                        return self._failed(sha, rounds, fixes,
+                                            "PR #%d blocked: review signature gate failed: %s"
+                                            % (self.pr, "; ".join(sig_problems)), history)
                     try:
                         merged = _as_merge(self.merge(self.pr, sha), sha)
                     except Exception as exc:
@@ -418,6 +454,7 @@ class ReviewLoop:
             sha = new_sha
             # The head changed, so both reviewers must pass on the new SHA.
             index = 0
+            signatures = []
 
 
 def report_appender(path: Optional[str]) -> Optional[Callable[[str], None]]:
@@ -647,7 +684,7 @@ class LiveAdapters:
         self.gh_repo = gh_repo or ""
         self.reviewer_cmds = dict(reviewer_cmds or {
             "deepseek-1214": DEFAULT_REVIEWER_CMD_1,
-            "opus-5.6": DEFAULT_REVIEWER_CMD_2,
+            "sonnet-5.6": DEFAULT_REVIEWER_CMD_2,
         })
         self.fix_cmd = fix_cmd or DEFAULT_FIX_CMD
         self.merge_cmd = merge_cmd or DEFAULT_MERGE_CMD
@@ -1131,13 +1168,14 @@ class LiveAdapters:
         return FixOutcome(sha=new_sha, findings_fixed=fixed)
 
     def merge(self, pr: int, sha: str) -> MergeOutcome:
-        # Boss OK gate: never merge without Boss naming this exact full 40 hex head SHA.
+        # Automatic merge gate: the two same-SHA PASS signatures already ran in ReviewLoop.
+        # An optional --boss-ok-sha, when given, is an extra pin and must equal the reviewed SHA.
         ok = self.boss_ok_sha
         cur = str(sha or "").strip().lower()
-        if not ok or not _is_hex_sha(ok) or cur != ok:
+        if ok and (not _is_hex_sha(ok) or cur != ok):
             return MergeOutcome(False, None,
-                                "merge blocked: Boss OK naming this exact full head SHA is required "
-                                "(--boss-ok-sha <40 hex sha> or REVIEW_LOOP_BOSS_OK_SHA)")
+                                "merge blocked: --boss-ok-sha is given but does not match the reviewed SHA %s"
+                                % cur[:12])
         live = (self.resolve_head(pr) or "").strip()
         if live != sha:
             return MergeOutcome(False, None,
@@ -1160,6 +1198,19 @@ class LiveAdapters:
             return MergeOutcome(False, None,
                                 "merge blocked: PR #%d base is %r, not main "
                                 "(an empty or unknown base never merges)" % (pr, base))
+        try:
+            merge_state = json.loads(_gh(self.repo_dir, self.gh_repo,
+                                         ["pr", "view", str(pr), "--json",
+                                          "mergeable,mergeStateStatus"]))
+        except (LoopError, ValueError) as exc:
+            return MergeOutcome(False, None,
+                                "merge blocked: could not read mergeable state for PR #%d: %s"
+                                % (pr, exc))
+        conflict = review_chain.conflict_reason(merge_state)
+        if conflict:
+            return MergeOutcome(False, None,
+                                "merge blocked: PR #%d %s"
+                                % (pr, "is conflicting" if conflict == "conflict" else conflict))
         template = self.merge_cmd
         try:
             argv = _fill(template, {"pr": pr, "sha": sha})
@@ -1253,7 +1304,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="review_loop.py",
         description="Automatic review-fix-merge loop for one PR: DeepSeek 1214 review, "
-                    "fix on FAIL, Opus 5.6 on the same head SHA, fix on FAIL, merge when both PASS.")
+                    "fix on FAIL, Sonnet 5.6 on the same head SHA, fix on FAIL, merge when both PASS.")
     parser.add_argument("--pr", type=int, required=True, help="pull request number")
     parser.add_argument("--repo", default=".", help="path to the git checkout (default: .)")
     parser.add_argument("--gh-repo", default="", help="optional owner/name for gh --repo")
@@ -1262,13 +1313,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--reviewer-cmd-1", default=os.environ.get("REVIEW_LOOP_CMD_1", DEFAULT_REVIEWER_CMD_1),
                         help="argv template for reviewer 1 (deepseek-1214)")
     parser.add_argument("--reviewer-cmd-2", default=os.environ.get("REVIEW_LOOP_CMD_2", DEFAULT_REVIEWER_CMD_2),
-                        help="argv template for reviewer 2 (opus-5.6)")
+                        help="argv template for reviewer 2 (sonnet-5.6)")
     parser.add_argument("--fix-cmd", default=os.environ.get("REVIEW_LOOP_FIX_CMD", DEFAULT_FIX_CMD),
                         help="argv template for the fixer")
     parser.add_argument("--merge-cmd", default=os.environ.get("REVIEW_LOOP_MERGE_CMD", DEFAULT_MERGE_CMD),
                         help="argv template for the merge step")
     parser.add_argument("--boss-ok-sha", default=os.environ.get("REVIEW_LOOP_BOSS_OK_SHA", ""),
-                        help="head SHA Boss approved for merge (required before any merge runs)")
+                        help="optional extra pin; when given it must equal the reviewed head SHA")
     parser.add_argument("--report-file", default="", help="append the report line to this file")
     parser.add_argument("--state-file",
                         default=os.environ.get("REVIEW_LOOP_STATE_FILE", ""),

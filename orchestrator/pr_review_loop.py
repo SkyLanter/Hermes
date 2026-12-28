@@ -29,10 +29,15 @@ import os
 import time
 from pathlib import Path
 
+try:
+    from . import review_chain
+except ImportError:  # imported as a top-level module from orchestrator/
+    import review_chain
+
 STATE_SCHEMA = "hermes-pr-review-loop/1"
 REVIEWERS = ("deepseek", "opus")
 STAGES = ("deepseek_review", "deepseek_fix", "opus_review", "opus_fix", "merge", "done", "blocked")
-MERGE_WAIT_REASONS = frozenset({"draft", "checks not green", "no boss ok on head sha"})
+MERGE_WAIT_REASONS = frozenset({"draft", "checks not green", "no boss ok on head sha", "mergeable unknown"})
 
 DEFAULT_CONFIG = {
     "max_fix_rounds": 3,
@@ -42,7 +47,7 @@ DEFAULT_CONFIG = {
     "max_transient_errors": 5,
     "stale_lease_s": 3600,  # above fix_timeout_s (1800); a lease covers one adapter call
     "lock_stale_s": 7200,   # above review_timeout_s + fix_timeout_s (3300); refreshed each step
-    "merge_policy": "boss_ok",  # Boss OK naming the exact head SHA is always required; "auto" is refused
+    "merge_policy": "auto",  # two same-SHA PASS reviews are the approval, no human step; "boss_ok" still supported
     "require_checks": True,
     "priority_prs": [12, 13, 15, 20, 24, 25, 26, 27, 28],
     "repo": "",
@@ -239,11 +244,17 @@ def merge_gate_reason(rec, pr, sha, cfg):
         if not checks or not all(str(c.get("conclusion") or "").upper() in ("SUCCESS", "SKIPPED", "NEUTRAL")
                                  for c in checks):
             return "checks not green"
-    policy = str(cfg.get("merge_policy") or "boss_ok")
-    if policy != "boss_ok":
-        return f"unknown merge policy {policy}"  # only boss_ok exists; there is no bypass
-    if pr.get("boss_ok") is not True or str(pr.get("boss_ok_sha") or "").lower() != sha.lower():
-        return "no boss ok on head sha"
+    conflict = review_chain.conflict_reason(pr)
+    if conflict:
+        return conflict  # conflicting PRs are sent back, never merged; unknown mergeable waits
+    policy = str(cfg.get("merge_policy") or "auto")
+    if policy == "auto":
+        pass  # no human step: both same-SHA PASS reviews above are the merge approval
+    elif policy == "boss_ok":
+        if pr.get("boss_ok") is not True or str(pr.get("boss_ok_sha") or "").lower() != sha.lower():
+            return "no boss ok on head sha"
+    else:
+        return f"unknown merge policy {policy}"
     return None
 
 

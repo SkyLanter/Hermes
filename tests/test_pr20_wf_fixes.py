@@ -7,14 +7,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "orchestrator"))
 import workflow_auto as w
 
 SHA, NEW = "a" * 40, "b" * 40
-SIG = ("Reviewer: r1\nModel: opus\nCommit reviewed: {sha}\nDate (PT): 2026-12-26 03:00\n"
+SIG = ("Reviewer: r1\nModel: Opus 5.6\nCommit reviewed: {sha}\nDate (PT): 2026-12-26 03:00 PT\n"
        "Verdict: PASS\nSigned-off: r1")
 
 
 def pr(n=12, sha=SHA, **k):
     d = {"number": n, "state": "OPEN", "isDraft": False, "headRefOid": sha,
-         "baseRefName": "main", "files": ["orchestrator/x.py"],
-         "boss_ok": True, "boss_ok_sha": sha}
+         "baseRefName": "main", "files": ["orchestrator/x.py"], "mergeable": "MERGEABLE",
+         "mergeStateStatus": "CLEAN"}
     d.update(k)
     return d
 

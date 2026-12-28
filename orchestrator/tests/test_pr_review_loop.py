@@ -32,6 +32,7 @@ def _pr(sha, number=12):
     return {
         "number": number, "title": "Test PR", "state": "OPEN", "isDraft": False,
         "headRefOid": sha, "merged": False, "checks": [{"name": "ci", "conclusion": "SUCCESS"}],
+        "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
         "boss_ok": True, "boss_ok_sha": sha, "body": "",
     }
 
@@ -333,19 +334,29 @@ class MergeGatingTests(LoopTestBase):
         self.assertEqual(res["stage"], "done")
         self.assertEqual(self.merges(), [("merge", 12, SHA_A)])
 
-    def test_auto_policy_is_refused_and_blocks_without_merge(self):
+    def test_auto_policy_merges_without_human_boss_ok(self):
+        # No human step: two same-SHA PASS reviews plus clean merge state are the approval.
         loop = self.make_loop(merge_policy="auto")
         self._advance_to_merge(loop)
         self.fake.prs[12]["boss_ok"] = False
+        self.fake.prs[12]["boss_ok_sha"] = ""
         res = self.step(loop)
-        self.assertEqual(res["stage"], "blocked")
-        self.assertIn("unknown merge policy", res["blocked_reason"])
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(self.merges(), [("merge", 12, SHA_A)])
+
+    def test_conflicting_pr_is_sent_back_not_merged(self):
+        loop = self.make_loop(merge_policy="auto")
+        self._advance_to_merge(loop)
+        self.fake.prs[12]["mergeable"] = "CONFLICTING"
+        self.fake.prs[12]["mergeStateStatus"] = "DIRTY"
+        res = self.step(loop)
         self.assertEqual(self.merges(), [])
-        self.assertEqual(self.reviews("deepseek"), [("review", "deepseek", 12, SHA_A)])
-        self.assertEqual(self.reviews("opus"), [("review", "opus", 12, SHA_A)])
+        self.assertEqual(res["stage"], "deepseek_review")
+        hist = loop.state["prs"]["12"].get("history") or []
+        self.assertTrue(any(h.get("detail") == "conflict" for h in hist), hist)
 
     def test_unknown_policy_blocks_on_first_tick_without_any_calls(self):
-        loop = self.make_loop(merge_policy="auto")
+        loop = self.make_loop(merge_policy="weird")
         rec = eng.new_record("SkyLanter/Hermes", 12)
         rec["head_sha"] = SHA_A
         rec["stage"] = "merge"
@@ -916,7 +927,7 @@ class CliContractTests(LoopTestBase):
         cfg = self.cli.default_config(ORCH)
         self.assertIn("deepseek", cfg.get("reviewers", {}))
         self.assertEqual(cfg["reviewers"]["deepseek"]["model"], "deepseek-v4.1-flash-1214")
-        self.assertEqual(cfg["merge_policy"], "boss_ok")
+        self.assertEqual(cfg["merge_policy"], "auto")
         self.assertIn(12, cfg["priority_prs"])
 
     def test_status_reads_saved_state(self):
@@ -956,6 +967,12 @@ class CliContractTests(LoopTestBase):
         rec["opus"].update(sha=SHA_A, verdict="pass")
         self.assertEqual(eng.merge_gate_reason(rec, pr, SHA_A, {"require_checks": True, "merge_policy": "weird"}),
                          "unknown merge policy weird")
+        conflict_pr = dict(pr, mergeable="CONFLICTING")
+        self.assertEqual(eng.merge_gate_reason(rec, conflict_pr, SHA_A, {"require_checks": True, "merge_policy": "auto"}),
+                         "conflict")
+        unknown_pr = dict(pr, mergeable=None)
+        self.assertEqual(eng.merge_gate_reason(rec, unknown_pr, SHA_A, {"require_checks": True, "merge_policy": "auto"}),
+                         "mergeable unknown")
 
 
 class CliTickTests(unittest.TestCase):
