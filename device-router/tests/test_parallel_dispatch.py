@@ -7,7 +7,7 @@ Or override the copy under test:
     STAGED_DIR=<dir with device-router/dispatcher.py> python device-router/tests/test_parallel_dispatch.py
 
 Stdlib unittest only. Covers:
-  A/C. all ready jobs launch in one tick, least-loaded worker balancing, 92% RAM ceiling, 14 job cap
+  A/C. parallel waves launch both workers at once, least-loaded worker balancing, 92% RAM ceiling, no job cap
   D.   no double dispatch of the same job
   E.   Scar and Acer are never chosen
   F.   short poll, no settle wait, fresh RAM reading after each batch
@@ -87,8 +87,7 @@ def make_cfg(devices, **kw):
     c["difficulty_map"] = {"hard": names, "easy": names}
     c["slack"] = dict(c["slack"], enabled=False)
     c["review"] = dict(c["review"], enabled=False)
-    # This file covers the batch launch mode; the rule-compliant default (batch_launch off, one at a time)
-    # is covered by test_65 and by the same-pass and two-worker memory model test files.
+    # Parallel wave launch (both workers at once, real RAM read after every launch) is the default.
     c["batch_launch"] = True
     c.update(kw)
     return c
@@ -187,13 +186,13 @@ class TestDispatcherParallel(unittest.TestCase):
         self.assertEqual(len(env.running("nuc2")), 2)
         self.assertEqual(len(env.running("nuc3")), 2)
 
-    def test_23_several_jobs_run_concurrently_on_one_worker_one_reading_after_batch(self):
+    def test_23_several_jobs_run_on_one_worker_with_reading_after_every_launch(self):
         cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}}, dispatch_wait_max_s=0.1)
         jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(5)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": 50})
         d.tick()
-        self.assertEqual(len(env.running("nuc2")), 5, "one worker takes several jobs in one batch pass when RAM allows")
-        self.assertEqual(rep.calls.count("nuc2"), 2, "RAM read once at tick start and once after the whole batch, not per launch")
+        self.assertEqual(len(env.running("nuc2")), 5, "one worker takes several jobs in one dispatch pass when RAM allows")
+        self.assertEqual(rep.calls.count("nuc2"), 6, "RAM read at tick start and again after every one of the 5 launches")
         self.assertLess(time.time() - min(j["started"] for j in env.running()), 5)
 
     def test_24_ram_gate_92_is_a_hard_ceiling_even_if_config_is_higher(self):
@@ -228,34 +227,34 @@ class TestDispatcherParallel(unittest.TestCase):
         self.assertEqual(len(env.queued()), 0)
         self.assertTrue(d.can_take(cfg, "nuc2")[0])
 
-    def test_27_ram_reading_at_93_after_a_batch_stops_the_next_batch(self):
-        cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": 14}}, dispatch_wait_max_s=0.1)
+    def test_27_reading_at_93_after_a_launch_stops_the_next_launch(self):
+        # No job cap: only the real post-launch reading can stop the launches.
+        cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}}, dispatch_wait_max_s=0.1)
         jobs = [mkjob("j%02d" % i, queued_at=1000 + i) for i in range(20)]
-        # reading 50% before the batch (batch fills the cap of 14), then the real reading after the batch is 93%
-        env, d, rep = self.make(cfg, jobs, {"nuc2": [50, 93, 93, 93, 93]})
+        # top read 50, after launch 1 -> 60 (launch 2 allowed), after launch 2 -> 93 (stops)
+        env, d, rep = self.make(cfg, jobs, {"nuc2": [50, 60, 93, 93, 93]})
         d.tick()
-        self.assertEqual(len(env.running("nuc2")), 14, "the whole eligible batch launches in one pass")
-        self.assertEqual(len(env.queued()), 6, "the 93% reading after the batch stops any further launch")
-        self.assertEqual(rep.calls.count("nuc2"), 2, "one reading before, one after the batch")
+        self.assertEqual(len(env.running("nuc2")), 2, "launches stop at the real 93% post-launch reading")
+        self.assertEqual(len(env.queued()), 18, "nothing else launches while the real reading is at/over 92%")
+        self.assertEqual(rep.calls.count("nuc2"), 3, "one reading before, one after each launch")
 
-    def test_28_job_cap_14_per_worker_hard_ceiling(self):
+    def test_28_no_hard_job_cap_ram_only(self):
         cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": 99}})
         jobs = [mkjob("j%02d" % i, queued_at=1000 + i) for i in range(18)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": 50})
         d.tick()
-        self.assertEqual(len(env.running("nuc2")), 14, "15th job must be refused even with config max_jobs 99")
-        self.assertEqual(len(env.queued()), 4)
+        self.assertEqual(len(env.running("nuc2")), 18, "no hidden 14-job ceiling: real RAM under 92% takes all 18")
+        self.assertEqual(len(env.queued()), 0)
         ok, why = d.can_take(cfg, "nuc2")
-        self.assertFalse(ok)
-        self.assertIn("max_jobs 14", why)
+        self.assertTrue(ok, why)
 
-    def test_29_job_cap_null_config_still_caps_at_14(self):
+    def test_29_null_config_max_jobs_means_no_job_cap(self):
         cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}})
         jobs = [mkjob("j%02d" % i, queued_at=1000 + i) for i in range(16)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": 50})
         d.tick()
-        self.assertEqual(len(env.running("nuc2")), 14)
-        self.assertEqual(len(env.queued()), 2)
+        self.assertEqual(len(env.running("nuc2")), 16)
+        self.assertEqual(len(env.queued()), 0)
 
     def test_30_lower_config_job_cap_is_respected(self):
         cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": 3}})
@@ -420,16 +419,16 @@ class TestDispatcherParallel(unittest.TestCase):
         self.assertEqual(len(env.pushes), 2)
 
 
-    def test_44_two_workers_take_14_each_in_one_tick_and_rest_wait(self):
+    def test_44_two_workers_take_15_each_in_one_tick_ram_only(self):
         cfg = make_cfg(DEV2)
         jobs = [mkjob("j%02d" % i, queued_at=1000 + i) for i in range(30)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
         d.tick()
-        self.assertEqual(len(env.running("nuc2")), 14)
-        self.assertEqual(len(env.running("nuc3")), 14)
-        self.assertEqual(len(env.running()), 28, "both workers run 14 pieces concurrently in the same tick")
-        self.assertEqual(len(env.queued()), 2)
-        self.assertEqual(len(env.pushes), 28)
+        self.assertEqual(len(env.running("nuc2")), 15)
+        self.assertEqual(len(env.running("nuc3")), 15)
+        self.assertEqual(len(env.running()), 30, "both workers run all 30 pieces in parallel waves, no 14 cap")
+        self.assertEqual(len(env.queued()), 0)
+        self.assertEqual(len(env.pushes), 30)
 
 
     # ---- H. worker utilization: live RAM, 92% gate only, no reserve, stale marks/pending ----
@@ -581,8 +580,8 @@ class TestDispatcherParallel(unittest.TestCase):
         self.assertGreaterEqual(rep.calls.count("nuc2"), 4, "one RAM read after every launch")
 
 
-    # ---- J. parallel batch launch pass: many pieces per pass, concurrent SSH pushes, RAM read per batch ----
-    def test_55_batch_push_runs_concurrently_no_sequential_per_piece_throttle(self):
+    # ---- J. parallel waves: both workers launch together, real RAM read after every launch ----
+    def test_55_waves_launch_both_workers_concurrently_without_serializing(self):
         cfg = make_cfg(DEV2, dispatch_wait_max_s=0.1)
         jobs = [mkjob("j%02d" % i, queued_at=1000 + i) for i in range(20)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
@@ -593,7 +592,7 @@ class TestDispatcherParallel(unittest.TestCase):
             with lock:
                 state["now"] += 1
                 state["max"] = max(state["max"], state["now"])
-            time.sleep(0.2)
+            time.sleep(0.1)
             with lock:
                 state["now"] -= 1
             env.pushes.append((name, key))
@@ -603,27 +602,29 @@ class TestDispatcherParallel(unittest.TestCase):
         t0 = time.monotonic()
         d.tick()
         elapsed = time.monotonic() - t0
-        self.assertEqual(len(env.running()), 20, "every eligible piece launches in this pass")
-        self.assertGreaterEqual(state["max"], 4, "pushes must overlap concurrently (saw max %d at once)" % state["max"])
-        self.assertLess(elapsed, 1.5, "20 pieces x 0.2s sequential would be 4s; batch must not serialize (%.2fs)" % elapsed)
+        self.assertEqual(len(env.running()), 20, "every eligible piece launches in this dispatch pass")
+        self.assertGreaterEqual(state["max"], 2, "both workers launch in parallel, never one after the other")
+        self.assertLessEqual(state["max"], 2, "one launch per worker per wave, each gated by its own fresh reading")
+        self.assertGreaterEqual(len(env.pushes), 20, "all 20 pushes completed")
+        # No wall-clock assertion: overlap (state["max"] >= 2) is the real proof, not timing on a loaded host.
 
-    def test_56_one_batch_pass_launches_both_workers_up_to_cap_with_one_reading_each(self):
+    def test_56_parallel_waves_launch_both_workers_with_reading_after_each_launch(self):
         cfg = make_cfg(DEV2, dispatch_wait_max_s=0.1)
         jobs = [mkjob("j%02d" % i, queued_at=1000 + i) for i in range(30)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
         d.tick()
-        self.assertEqual(len(env.running("nuc2")), 14)
-        self.assertEqual(len(env.running("nuc3")), 14)
-        self.assertEqual(len(env.running()), 28, "both workers take 14 pieces in the same batch pass")
-        self.assertEqual(len(env.queued()), 2)
-        self.assertEqual(rep.calls.count("nuc2"), 2, "one RAM read before the batch and one after it")
-        self.assertEqual(rep.calls.count("nuc3"), 2, "one RAM read before the batch and one after it")
-        self.assertEqual(len(env.pushes), 28)
+        self.assertEqual(len(env.running("nuc2")), 15)
+        self.assertEqual(len(env.running("nuc3")), 15)
+        self.assertEqual(len(env.running()), 30, "both workers fill in the same pass, no cap")
+        self.assertEqual(len(env.queued()), 0)
+        self.assertEqual(rep.calls.count("nuc2"), 16, "one reading at start + one after every launch on nuc2")
+        self.assertEqual(rep.calls.count("nuc3"), 16, "one reading at start + one after every launch on nuc3")
+        self.assertEqual(len(env.pushes), 30)
 
-    def test_57_failed_push_in_batch_does_not_block_the_other_pieces(self):
-        cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}}, dispatch_wait_max_s=0.1)
+    def test_57_failed_push_does_not_block_the_other_worker(self):
+        cfg = make_cfg(DEV2, dispatch_wait_max_s=0.1)
         jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(5)]
-        env, d, rep = self.make(cfg, jobs, {"nuc2": 50})
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
         real_push = disp.push_brief
 
         tries = {"j0": 0}
@@ -636,27 +637,27 @@ class TestDispatcherParallel(unittest.TestCase):
 
         env.patch("push_brief", flaky_push)
         d.tick()
-        self.assertEqual(len(env.running("nuc2")), 4, "the other four pieces in the batch still launch")
+        self.assertEqual(len(env.running()), 4, "the other four pieces still launch on the healthy worker")
+        self.assertEqual(len(env.running("nuc3")), 4)
         self.assertEqual(d.jobs["j0"]["state"], "queued", "the piece whose push failed stays queued")
         self.assertEqual(d.jobs["j0"]["attempt"], 0, "a failed push never counts as an attempt")
         self.assertEqual(tries["j0"], 1, "a failed push is not retried in a tight loop inside the same tick")
-        self.assertNotIn("nuc2", d.reports,
-                         "the failed worker's reading is dropped and not re-read inside this same pass")
 
-    def test_58_batch_reports_one_combined_batch_line_in_log(self):
+    def test_58_wave_logs_one_line_per_wave_across_both_workers(self):
         cfg = make_cfg(DEV2, dispatch_wait_max_s=0.1)
         jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(6)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
         d.tick()
         logtxt = (env.tmp / "base" / "dispatcher.log").read_text(encoding="utf-8")
-        self.assertIn("BATCH-PASS launched 6/6", logtxt)
-        self.assertIn("nuc2", logtxt.split("BATCH-PASS")[-1])
-        self.assertIn("nuc3", logtxt.split("BATCH-PASS")[-1])
+        self.assertEqual(logtxt.count("PARALLEL-WAVE launched 2/2"), 3,
+                         "6 pieces across 2 workers leave in 3 parallel waves of 2")
+        self.assertIn("nuc2", logtxt.split("PARALLEL-WAVE")[-1])
+        self.assertIn("nuc3", logtxt.split("PARALLEL-WAVE")[-1])
 
-    def test_60_at_most_six_concurrent_pushes_per_worker(self):
-        cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}}, dispatch_wait_max_s=0.1)
+    def test_60_push_concurrency_stays_under_transport_cap_and_parallel_across_workers(self):
+        cfg = make_cfg(DEV2, dispatch_wait_max_s=0.1)
         jobs = [mkjob("j%02d" % i, queued_at=1000 + i) for i in range(14)]
-        env, d, rep = self.make(cfg, jobs, {"nuc2": 50})
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
         lock = threading.Lock()
         state = {"now": 0, "max": 0}
 
@@ -672,10 +673,10 @@ class TestDispatcherParallel(unittest.TestCase):
 
         env.patch("push_brief", slow_push)
         d.tick()
-        self.assertEqual(len(env.running("nuc2")), 14)
+        self.assertEqual(len(env.running()), 14)
         self.assertLessEqual(state["max"], disp.MAX_PUSH_PER_DEVICE,
-                             "per-worker push concurrency must stay under OpenSSH MaxStartups 10 (saw %d)" % state["max"])
-        self.assertGreaterEqual(state["max"], 2, "pushes still run concurrently up to the per-worker cap")
+                             "push concurrency must stay under OpenSSH MaxStartups 10 (saw %d)" % state["max"])
+        self.assertEqual(state["max"], 2, "both workers push in parallel, one piece each per wave")
 
     def test_61_commit_error_is_isolated_and_piece_never_redispatched(self):
         cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}}, dispatch_wait_max_s=0.1)
@@ -774,28 +775,26 @@ class TestDispatcherParallel(unittest.TestCase):
     def test_59_no_per_piece_wait_constant_or_sleep_in_dispatch_ready(self):
         src = inspect.getsource(disp.D.dispatch_ready)
         self.assertNotIn("time.sleep(5", src)
-        self.assertIn("launch_batch", src)
+        self.assertIn("launch_wave", src)
         self.assertIn("refresh_reports", src)
         self.assertNotIn("break  # one piece at a time", src)
+        self.assertIn("def dispatch_ready", src)
 
-    def test_65_batch_launch_is_off_by_default_and_default_is_one_at_a_time(self):
-        # real_ram_only rule on main (dispatch_one_at_a_time = true): batching is opt-in only.
-        self.assertIs(disp.DEFAULT_CFG.get("batch_launch"), False,
-                      "DEFAULT_CFG must ship with batch_launch False so the rule is the default")
-        cfg = make_cfg(DEV2, batch_launch=False)
-        jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(3)]
+    def test_65_parallel_waves_are_the_default_and_read_ram_after_every_launch(self):
+        # Parallel launch is the default (D3): both workers at once, real RAM read after each launch.
+        self.assertIs(disp.DEFAULT_CFG.get("batch_launch"), True,
+                      "DEFAULT_CFG must ship with parallel launch on")
+        cfg = make_cfg(DEV2)
+        jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(4)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
         d.tick()
-        self.assertEqual(len(env.running()), 3, "default mode still launches every piece that fits")
-        # One RAM reading per launch after the first launch (refresh_reports runs after every tick start
-        # and after every launch), never one per batch: 3 launches -> at least 3 post-launch reads.
-        self.assertGreaterEqual(rep.calls.count("nuc2") + rep.calls.count("nuc3"), 5,
-                                "one-at-a-time mode re-reads RAM after each launch, got %r" % (rep.calls,))
-        self.assertFalse(any("BATCH-PASS" in s for s in env.slacks))
+        self.assertEqual(len(env.running()), 4, "both workers take pieces in the same pass")
+        self.assertEqual(len(env.running("nuc2")), 2)
+        self.assertEqual(len(env.running("nuc3")), 2)
+        self.assertEqual(rep.calls.count("nuc2"), 3, "start read + one read after each of the 2 launches")
+        self.assertEqual(rep.calls.count("nuc3"), 3, "start read + one read after each of the 2 launches")
         logf = env.tmp / "base" / "dispatcher.log"
-        if logf.exists():
-            self.assertNotIn("BATCH-PASS", logf.read_text(encoding="utf-8"),
-                             "default one-at-a-time mode must not run the batch path")
+        self.assertIn("PARALLEL-WAVE", logf.read_text(encoding="utf-8"))
 
     def test_66_failed_supersede_kill_is_retried_history_recorded_once(self):
         cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}})
@@ -1234,21 +1233,21 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         self.assertEqual(len(env.running()), 0, "no launch after PAUSED appears during the wait")
         self.assertEqual(len(env.queued()), 1)
 
-    def test_89_failed_launch_is_not_retried_in_a_tight_loop(self):
-        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=0.5)
+    def test_89_failed_push_is_not_retried_in_a_tight_loop(self):
+        cfg = make_cfg(DEV2, dispatch_wait_s=0.01, dispatch_wait_max_s=0.5)
         jobs = [mkjob("j1", queued_at=1000), mkjob("j2", queued_at=1001)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
-        calls = {"n": 0}
+        calls = []
 
-        def fail_launch(self_, c, j, name):
-            calls["n"] += 1
+        def fail_push(name, dev, key, src):
+            calls.append(key.split("__")[0])
             return False
 
-        with mock.patch.object(disp.D, "launch", fail_launch):
-            t0 = time.time()
-            d.tick()
-        self.assertLess(time.time() - t0, 0.4, "all launches failed -> return without waiting the deadline")
-        self.assertEqual(calls["n"], 2, "each job tried once per tick, no tight retry loop")
+        env.patch("push_brief", fail_push)
+        t0 = time.time()
+        d.tick()
+        self.assertLess(time.time() - t0, 0.4, "all pushes failed -> return without waiting the deadline")
+        self.assertEqual(sorted(calls), ["j1", "j2"], "each job tried once per tick, no tight retry loop")
         self.assertEqual(len(env.queued()), 2)
         self.assertEqual(len(env.running()), 0)
 

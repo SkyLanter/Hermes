@@ -138,11 +138,11 @@ class ValidateNeedsTests(unittest.TestCase):
                     ]})
                 self.assertIn("earlier phase", str(cm.exception))
 
-    def test_breadth_cap_is_28_pieces(self):
-        self.assertEqual(orch.MAX_SUBAGENTS, 28)
-        subs = [{"piece": f"p{i}", "done_means": "x", "kind": "coding", "phase": 1} for i in range(28)]
-        self.assertEqual(len(orch.validate(self.plan(subs))["subagents"]), 28)
-        subs.append({"piece": "p28", "done_means": "x", "kind": "coding", "phase": 1})
+    def test_breadth_cap_is_a_sanity_bound_not_a_job_cap(self):
+        self.assertEqual(orch.MAX_SUBAGENTS, 64)
+        subs = [{"piece": f"p{i}", "done_means": "x", "kind": "coding", "phase": 1} for i in range(64)]
+        self.assertEqual(len(orch.validate(self.plan(subs))["subagents"]), 64)
+        subs.append({"piece": "p64", "done_means": "x", "kind": "coding", "phase": 1})
         with self.assertRaises(ValueError):
             orch.validate(self.plan(subs))
 

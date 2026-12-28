@@ -65,7 +65,7 @@ class SplitGateTests(unittest.TestCase):
         out = self.run_ok(plan([
             work("build parser module", ["src/parser/"]),
             work("build cli page", ["src/cli.py"]),
-            check(),
+            check(needs=(1, 2)),
         ]))
         self.assertEqual([s["check"] for s in out["subagents"]], [False, False, True])
         self.assertEqual(out["subagents"][2]["owns"], ["qa/check/"])
@@ -98,7 +98,7 @@ class SplitGateTests(unittest.TestCase):
             self.run_ok(plan([work("a", ["src\\a.py"]), work("b", ["./SRC/a.py"]), check()]))
 
     def test_sibling_folders_do_not_overlap(self):
-        out = self.run_ok(plan([work("a", ["src/parser/"]), work("b", ["src/router/"]), check()]))
+        out = self.run_ok(plan([work("a", ["src/parser/"]), work("b", ["src/router/"]), check(needs=(1, 2))]))
         self.assertEqual(len(out["subagents"]), 3)
 
     def test_owns_path_variants_normalize_to_same_file(self):
@@ -119,10 +119,12 @@ class SplitGateTests(unittest.TestCase):
             self.run_ok(plan([work("a", []), work("b", ["src/b.py"]), check()]))
         self.assertIn("owns", str(cm.exception))
 
-    def test_bracket_glob_overlap_rejected(self):
-        with self.assertRaises(ValueError) as cm:
-            self.run_ok(plan([work("a", ["src/[ab].py"]), work("b", ["src/a.py"]), check()]))
-        self.assertIn("ownership overlap", str(cm.exception))
+    def test_bracket_name_is_literal_not_a_glob(self):
+        # [id] / [ab] are real literal path characters, so these are different files, not an overlap.
+        self.assertFalse(orch.owns_overlap("src/[ab].py", "src/a.py"))
+        self.assertFalse(orch.owns_overlap("app/[id]/page.tsx", "app/about/page.tsx"))
+        out = self.run_ok(plan([work("a", ["src/[ab].py"]), work("b", ["src/a.py"]), check(needs=(1, 2))]))
+        self.assertEqual(len(out["subagents"]), 3)
 
     def test_glob_overlap_with_folder_or_other_glob_rejected(self):
         for pa, pb in (("src/**/*.py", "src/parser/"),
@@ -137,7 +139,7 @@ class SplitGateTests(unittest.TestCase):
         out = self.run_ok(plan([
             work("a", ["src/parser/*.py"]),
             work("b", ["tests/test_*.py"]),
-            check(owns=("qa/check/",)),
+            check(needs=(1, 2), owns=("qa/check/",)),
         ]))
         self.assertEqual(len(out["subagents"]), 3)
         self.assertFalse(orch.owns_overlap("src/a*.py", "tests/README.md"))
@@ -158,7 +160,7 @@ class SplitGateTests(unittest.TestCase):
             {"piece": "peer review the notes file", "done_means": "notes", "kind": "review",
              "phase": 1, "owns": ["docs/review.md"], "check": False},
             work("write the notes file", ["docs/notes.md"]),
-            check(),
+            check(needs=(1, 2)),
         ])
         out = self.run_ok(p)
         self.assertFalse(out["subagents"][0]["check"])
@@ -232,8 +234,54 @@ class SplitGateTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.run_ok(plan([work("fix one typo", ["README.md"]), check()], atomic=bad))
 
+    def test_check_must_cover_every_work_piece(self):
+        with self.assertRaises(ValueError) as cm:
+            self.run_ok(plan([work("a", ["src/a.py"]), work("b", ["src/b.py"]),
+                              work("c", ["src/c.py"]), check(needs=(1,))]))
+        self.assertIn("cover every work piece", str(cm.exception))
+
+    def test_work_after_the_only_check_is_rejected(self):
+        p = plan([work("a", ["src/a.py"]),
+                  check(needs=(1,)),
+                  {**work("late", ["src/late.py"]), "phase": 3, "needs": [1]}])
+        with self.assertRaises(ValueError) as cm:
+            self.run_ok(p)
+        self.assertIn("cover every work piece", str(cm.exception))
+
+    def test_atomic_limited_to_one_concrete_file(self):
+        for owns in (["src/"], ["src/", "docs/", "tests/"], ["src/*.py"], ["src/*/a.py"], ["src/{a,b}.py"], ["src/**"]):
+            with self.subTest(owns=owns):
+                with self.assertRaises(ValueError) as cm:
+                    self.run_ok(plan([work("giant atomic", owns), check()], atomic=True))
+                self.assertIn("atomic", str(cm.exception))
+        out = self.run_ok(plan([work("fix one typo", ["README.md"]), check()], atomic=True))
+        self.assertTrue(out["atomic"])
+
+    def test_brace_glob_overlap_rejected(self):
+        with self.assertRaises(ValueError) as cm:
+            self.run_ok(plan([work("a", ["src/{a,b}.py"]), work("b", ["src/a.py"]), check(needs=(1, 2))]))
+        self.assertIn("ownership overlap", str(cm.exception))
+        self.assertTrue(orch.owns_overlap("src/{a,b}.py", "src/b.py"))
+
+    def test_glob_does_not_match_unrelated_filename(self):
+        self.assertFalse(orch.owns_overlap("src/a*.py", "src/readme.md"))
+        self.assertFalse(orch.owns_overlap("src/a*.py", "src/b*.py"))
+        self.assertTrue(orch.owns_overlap("src/a*.py", "src/a1.py"))
+
+    def test_dependent_phase2_may_edit_a_phase1_file(self):
+        p = plan([work("a", ["src/a.py"]), work("b", ["src/b.py"]),
+                  {"piece": "merge both", "done_means": "x", "kind": "coding", "phase": 2,
+                   "needs": [1, 2], "owns": ["src/a.py", "src/merge.txt"]},
+                  {"piece": "check", "done_means": "x", "kind": "review", "phase": 3,
+                   "needs": [1, 2, 3], "check": True, "owns": ["qa/check/"]}])
+        out = self.run_ok(p)
+        self.assertEqual(len(out["subagents"]), 4)
+        # Two parallel phase-1 pieces still may not share a file.
+        with self.assertRaises(ValueError):
+            self.run_ok(plan([work("a", ["src/a.py"]), work("b", ["src/a.py"]), check(needs=(1, 2))]))
+
     def test_kind_review_counts_as_check_without_flag(self):
-        c = {k: v for k, v in check().items() if k != "check"}
+        c = {k: v for k, v in check(needs=(1, 2)).items() if k != "check"}
         out = self.run_ok(plan([work("a", ["src/a.py"]), work("b", ["src/b.py"]), c]))
         self.assertTrue(out["subagents"][2]["check"])
 

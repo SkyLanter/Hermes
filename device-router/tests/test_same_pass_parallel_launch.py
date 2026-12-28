@@ -16,13 +16,13 @@ What is stubbed:
   * per-device RAM (dispatcher.report -> scripted values, every call recorded per device),
   * config, Slack, review gate and all filesystem roots (temporary directory).
 
-Then it calls ONE dispatcher pass (D.tick()) with config batch_launch=true (the dispatcher's default
-one-at-a-time mode is covered by other tests) and asserts:
-  1. 3+ queued pieces all leave in that single pass, on two remote (ssh) workers far below the 92% RAM gate,
-     with at least 3 launch calls in flight at once (parallel, not one SSH launch after another).
-  2. A worker at 95% RAM (over the gate) does not block the other worker's pieces in the same pass, and
-     each worker's RAM is read once at pass start plus one fresh reading after its batch, never once per
-     launched piece.
+Then it calls ONE dispatcher pass (D.tick()) with the default parallel-wave dispatch and asserts:
+  1. All queued pieces leave in that single tick, on both remote (ssh) workers far below the 92% RAM gate,
+     one piece per worker per wave, the two workers' launches overlapping in flight, and a fresh real RAM
+     reading after every single launch on that worker.
+  2. A worker at 95% RAM (over the gate) does not block the other worker's pieces in the same tick, and
+     the full worker's RAM is read once at pass start only while the launching worker gets a fresh reading
+     after every launch.
   3. No room anywhere: nothing launches, each worker's RAM is read once per pass, jobs stay queued, and no
      real ssh/scp command is attempted.
   4. Hard 92% gate with no estimate: 92.0% is refused and 91.9% takes 3 pieces in the same pass; the next
@@ -233,12 +233,14 @@ class TestSamePassParallelLaunch(unittest.TestCase):
         self.assertEqual(len(env.queued()), 0)
         self.assertEqual({r["device"] for r in env.launcher.launches}, {"nuc2", "nuc3"},
                          "both low-RAM workers take pieces in the pass")
-        self.assertEqual(rep.calls.count("nuc2"), 2,
-                         "nuc2 RAM read once at pass start + once after its batch, got %d" % rep.calls.count("nuc2"))
-        self.assertEqual(rep.calls.count("nuc3"), 2,
-                         "nuc3 RAM read once at pass start + once after its batch, got %d" % rep.calls.count("nuc3"))
-        self.assertGreaterEqual(env.launcher.max_in_flight, 3,
-                                "3 or more launches must be in flight at once (parallel), max in flight was %d"
+        n2, n3 = len(env.running("nuc2")), len(env.running("nuc3"))
+        self.assertEqual(rep.calls.count("nuc2"), 1 + n2,
+                         "nuc2 RAM read at pass start + after every launch on nuc2, got %d" % rep.calls.count("nuc2"))
+        self.assertEqual(rep.calls.count("nuc3"), 1 + n3,
+                         "nuc3 RAM read at pass start + after every launch on nuc3, got %d" % rep.calls.count("nuc3"))
+        self.assertEqual(n2 + n3, 5, "all 5 pieces launched")
+        self.assertGreaterEqual(env.launcher.max_in_flight, 2,
+                                "both workers launch at once (parallel), max in flight was %d"
                                 % env.launcher.max_in_flight)
 
     def test_02_full_worker_does_not_block_other_worker_and_ram_read_once_per_pass(self):
@@ -260,11 +262,10 @@ class TestSamePassParallelLaunch(unittest.TestCase):
         self.assertEqual(rep.calls.count("nuc2"), 1,
                          "nuc2 launched nothing, so its RAM is read once at pass start, got %d"
                          % rep.calls.count("nuc2"))
-        self.assertEqual(rep.calls.count("nuc3"), 2,
-                         "nuc3 RAM read once at pass start + once after its batch, got %d" % rep.calls.count("nuc3"))
-        self.assertGreaterEqual(env.launcher.max_in_flight, 3,
-                                "the 4 launches on the open worker must overlap (3+ at once), max in flight was %d"
-                                % env.launcher.max_in_flight)
+        self.assertEqual(rep.calls.count("nuc3"), 5,
+                         "nuc3 RAM read at pass start + after each of its 4 launches, got %d" % rep.calls.count("nuc3"))
+        self.assertEqual(env.launcher.max_in_flight, 1,
+                         "only one worker is open, so its waves run one launch at a time, each gated by a fresh reading")
 
     def test_03_no_room_anywhere_reads_ram_once_and_launches_nothing(self):
         cfg = make_cfg(DEV2)
@@ -296,8 +297,8 @@ class TestSamePassParallelLaunch(unittest.TestCase):
         self.assertEqual(rep.calls.count("nuc2"), 1,
                          "nuc2 launched nothing, so its RAM is read once at pass start, got %d"
                          % rep.calls.count("nuc2"))
-        self.assertEqual(rep.calls.count("nuc3"), 2,
-                         "nuc3 RAM read once at pass start + once after its batch, got %d" % rep.calls.count("nuc3"))
+        self.assertEqual(rep.calls.count("nuc3"), 4,
+                         "nuc3 RAM read at pass start + after each of its 3 launches, got %d" % rep.calls.count("nuc3"))
         # Next pass re-reads RAM: swap the readings (nuc2 91.9%, nuc3 92.0%) and the new piece goes to nuc2.
         rep.rams["nuc2"] = 91.9
         rep.rams["nuc3"] = 92.0
@@ -311,7 +312,7 @@ class TestSamePassParallelLaunch(unittest.TestCase):
         self.assertEqual(rep.calls.count("nuc2"), 3,
                          "nuc2 read at pass 2 start + once after its batch on top of pass 1, got %d"
                          % rep.calls.count("nuc2"))
-        self.assertEqual(rep.calls.count("nuc3"), 3,
+        self.assertEqual(rep.calls.count("nuc3"), 5,
                          "nuc3 read once more at pass 2 start, nothing launched there, got %d"
                          % rep.calls.count("nuc3"))
 

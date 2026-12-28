@@ -191,13 +191,13 @@ class TestSamePassParallelProof(unittest.TestCase):
     def test_01_three_or_more_pieces_leave_in_the_same_pass(self):
         cfg = make_cfg(REMOTE_WORKERS)
         jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(6)]
-        env, d = self.make(cfg, jobs, {"nuc2": 45, "nuc3": 40}, barrier_parties=3)
+        env, d = self.make(cfg, jobs, {"nuc2": 45, "nuc3": 40}, barrier_parties=2)
         env.one_pass()
 
         in_pass = self.launches_in(env, 1)
         self.assertEqual(env.barrier_broken, [], "every launch must overlap in the same pass (no barrier timeout)")
         self.assertGreaterEqual(len(in_pass), 3,
-                                "3 or more pieces must leave in the SAME dispatcher pass, got %d" % len(in_pass))
+                                "3 or more pieces must leave in the SAME dispatcher tick, got %d" % len(in_pass))
         self.assertEqual(len(in_pass), 6,
                          "all 6 queued pieces fit under the 92%% gate and must leave in one pass, got %d" % len(in_pass))
         self.assertEqual(len(env.launches), 6, "every launch recorded during that single pass")
@@ -223,11 +223,10 @@ class TestSamePassParallelProof(unittest.TestCase):
         self.assertEqual(len(reads("nuc2")), 1,
                          "the full worker's RAM must be read once per pass, not re-probed per queued piece; got %d"
                          % len(reads("nuc2")))
-        # nuc3 takes the batch: initial reading + one post-batch reading, never one read per piece.
-        self.assertLessEqual(len(reads("nuc3")), 2,
-                             "nuc3 RAM must be read once for the batch decision, not per launched piece; got %d"
-                             % len(reads("nuc3")))
-        self.assertGreaterEqual(len(reads("nuc3")), 1, "nuc3 RAM must be read at least once")
+        # nuc3 takes 4 launches in 4 waves: initial reading + one fresh reading after every launch.
+        self.assertEqual(len(reads("nuc3")), 5,
+                         "nuc3 RAM must be read once at start and again after every launch; got %d"
+                         % len(reads("nuc3")))
         self.assertEqual(env.ssh_cmds, [], "no real ssh/scp command may run in the test")
 
 

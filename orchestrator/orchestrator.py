@@ -22,7 +22,7 @@ import hyper_proactive  # hyper proactive round 2 (orchestrator side)
 import hyper_wire  # hyper active host loop wiring (PR #20): wake, routing order, workflow tick
 DEFAULT_MANAGER = ["hermes", "chat", "-Q", "--provider", "custom:vercel", "-m", MODEL, "--reasoning", "max", "--reasoning", "max",
                    "--query-file", "{prompt_file}"]
-MAX_SUBAGENTS = 28  # 14 jobs per worker x 2 workers (NUC 2 + NUC 3); excess briefs wait in the queue until a worker has room
+MAX_SUBAGENTS = 64  # plan-size sanity bound only; the router's 92% live RAM gate decides how many run (no job cap)
 MANAGER_TRIES = 3
 RESULT_CAP = 6000
 GOOD = {"ready-for-qa", "done"}
@@ -499,9 +499,9 @@ def required_worker(text: str):
 
 
 PROMPT = """You are the single orchestrator: a MANAGER, never a worker. No tools or work yourself. Max reasoning, no looping: output only the single JSON plan.
-Decide how many subagents and what each does. At most {max}, about 14 per worker. Pieces are different, non-overlapping: no two pieces write or edit the same file. SWARM SPLIT: put every useful independent piece in phase 1 at once; split by deliverables, never filler or duplicate work. Never collapse a job into one giant piece. One work piece needs "atomic": true and the reason in "reason".
+Decide how many subagents and what each does. At most {max} pieces; the router fills both workers to 92% RAM, no job cap. Pieces are different, non-overlapping: no two pieces write or edit the same file. SWARM SPLIT: put every useful independent piece in phase 1 at once; split by deliverables, never filler or duplicate work. Never collapse a job into one giant piece. One work piece needs "atomic": true and the reason in "reason".
 INDEPENDENT CHECK PIECE: every work job includes a separate check piece ("check": true, kind review or coding, phase 2, "needs" the pieces it checks, own output path like "qa/check/") that verifies with real commands and writes Verdict: PASS or Verdict: FAIL.
-FILE OWNERSHIP: every work piece lists the files or folders it writes in "owns" (relative paths); ownership is disjoint (no path, folder or child in two pieces); a check piece owns only its report path. Rejected: overlapping owns, no check, phase-1 check, one work piece without atomic.
+FILE OWNERSHIP: work pieces list files/folders in "owns" (relative); disjoint unless one piece depends on the other; a check owns only its report. Rejected: overlapping owns, check missing a work piece, no check, phase-1 check, one piece without atomic, atomic over one file.
 Ready pieces start as soon as THEIR inputs exist. "needs": [1-based positions in this list, only pieces in an earlier phase] makes a piece wait only for those (checker of piece 3: phase 2, needs [3]); "needs": [] waits for nothing; no "needs" means phase 2/3 waits for every earlier phase.
 MULTI-MACHINE RULE: subagents split across DIFFERENT workers (NUC 2 and NUC 3) by load and round-robin, each with its own disk. The router IGNORES any machine name in a brief.
 NEVER pin a piece to a machine: no placement wording (e.g. "On NUC 2 only", "on nuc2", "ssh nuc3", "must run on NUC 2"); the plan check rejects pins. Mentioning NUC 2/NUC 3 or "not on NUC 1" is fine. Never send work to NUC 1, Scar, or Acer.
@@ -536,8 +536,8 @@ DEFAULT_ORCH_RULES = {
     "take_every_job": {"enabled": True, "never_leave_pieces_queued": True,
         "prompt": "Take every upcoming job and process it: never leave pieces sitting queued. Plan every piece a job needs, never skip or drop a piece, and never report already_done unless OPEN AND RECENT WORK proves it."},
     "real_ram_only": {"enabled": True, "per_job_ram_estimate": False, "ram_gate_pct": 92,
-        "dispatch_one_at_a_time": True,
-        "prompt": "No RAM estimate per job. Only the router checks the real current RAM against the 92% gate, then dispatches as room opens, one at a time."},
+        "dispatch_one_at_a_time": False,
+        "prompt": "No RAM estimate per job. Parallel: one piece per worker at once, real RAM re-read after every launch, 92% gate only."},
     "gateway_preflight": {"enabled": True, "check_before_dispatch": True, "restart_if_down": True,
         "skip_device_on_failure": True,
         "prompt": "Before dispatching to NUC 2 or NUC 3, check the worker gateway. If it is down, restart it first and skip that device for that dispatch."},
@@ -796,20 +796,54 @@ def validate(plan):
                                                and str(s.get("kind") or "").lower() == "review"
                                                and phase >= 2)
         out.append({"piece": piece, "done_means": done_means, "kind": kind, "phase": phase,
-                    "needs": needs, "owns": owns, "check": is_check})
+                    "needs": needs, "owns": owns, "owns_raw": [str(o).strip() for o in raw_owns],
+                    "check": is_check})
     if min(s["phase"] for s in out) != 1:
         raise ValueError("at least one piece must be phase 1")
     for i, a in enumerate(out):
         for j in range(i + 1, len(out)):
             b = out[j]
             for pa in a["owns"]:
+                allow_shared = (not (a.get("check") or b.get("check"))
+                                and (_piece_depends(out, i, j) or _piece_depends(out, j, i)))
                 for pb in b["owns"]:
-                    if owns_overlap(pa, pb):
+                    if owns_overlap(pa, pb) and not allow_shared:
                         raise ValueError(
                             f"file ownership overlap: pieces {i + 1} and {j + 1} both own {pa} and {pb}; "
-                            "every piece must own disjoint files or folders")
+                            "every piece must own disjoint files or folders (shared ownership is allowed "
+                            "only when one piece depends on the other)")
     return {"already_done": False, "reason": str(plan.get("reason", "")),
             "atomic": plan.get("atomic") is True, "subagents": out}
+
+
+def _piece_depends(out: list, later: int, earlier: int) -> bool:
+    """True when piece `later` (0-based) runs after `earlier` because it needs it (directly or transitively).
+
+    needs None means the piece waits for every earlier phase, so any lower-phase piece is a dependency.
+    """
+    if later == earlier:
+        return False
+    stack, seen = [later], set()
+    while stack:
+        k = stack.pop()
+        if k in seen:
+            continue
+        seen.add(k)
+        p = out[k]
+        needs = p.get("needs")
+        if needs is None:
+            if out[earlier].get("phase", 1) < p.get("phase", 1):
+                return True
+            for m in range(len(out)):
+                if m != k and out[m].get("phase", 1) < p.get("phase", 1):
+                    stack.append(m)
+        else:
+            if (earlier + 1) in needs:
+                return True
+            for n in needs:
+                if isinstance(n, int) and 1 <= n <= len(out):
+                    stack.append(n - 1)
+    return False
 
 
 def _owns_path(p: str) -> str:
@@ -826,45 +860,160 @@ def _owns_prefix(p: str) -> str:
     """Folder prefix before the first wildcard segment of a canonical owned pattern."""
     keep = []
     for seg in p.split("/"):
-        if any(ch in seg for ch in "*?["):
+        if any(ch in seg for ch in "*?{"):
             break
         keep.append(seg)
     return "/".join(keep)
 
 
 def _is_glob(p: str) -> bool:
-    return any(ch in p for ch in "*?[")
+    """Glob means * ? or brace alternatives; square brackets are literal path characters (for example [id])."""
+    return any(ch in p for ch in "*?{")
+
+
+def _expand_braces(p: str) -> list:
+    """Expand brace alternatives like src/{a,b}.py into plain glob patterns (nested braces supported)."""
+    import itertools
+    start = p.find("{")
+    if start < 0:
+        return [p]
+    depth, end = 0, -1
+    for i in range(start, len(p)):
+        if p[i] == "{":
+            depth += 1
+        elif p[i] == "}":
+            depth -= 1
+            if depth == 0:
+                end = i
+                break
+    if end < 0:
+        return [p]  # unbalanced brace: literal text
+    options = p[start + 1:end].split(",")
+    if len(options) < 2:
+        return [p]
+    out = []
+    for opt in options:
+        for tail in _expand_braces(p[:start] + opt + p[end + 1:]):
+            out.append(tail)
+    return out
+
+
+def _glob_regex(pat: str):
+    """Compile one canonical path pattern: * stays in one segment, ** crosses folders, ? one char, [] literal."""
+    out, i = [], 0
+    while i < len(pat):
+        ch = pat[i]
+        if ch == "*":
+            if i + 1 < len(pat) and pat[i + 1] == "*":
+                out.append(".*")
+                i += 2
+                if i < len(pat) and pat[i] == "/":
+                    out.append("/?")  # **/ matches zero or more folders
+                    i += 1
+                continue
+            out.append("[^/]*")
+        elif ch == "?":
+            out.append("[^/]")
+        else:
+            out.append(re.escape(ch))
+        i += 1
+    return re.compile("^" + "".join(out) + "$")
+
+
+def _seg_match(seg_pat: str, seg: str) -> bool:
+    return bool(_glob_regex(seg_pat).match(seg))
+
+
+def _seg_overlap(s1: str, s2: str) -> bool:
+    """True when two single path-segment patterns can match the same name."""
+    w1, w2 = any(c in s1 for c in "*?"), any(c in s2 for c in "*?")
+    if not w1 and not w2:
+        return s1 == s2
+    if not w1:
+        return _seg_match(s2, s1)
+    if not w2:
+        return _seg_match(s1, s2)
+    r1, r2 = _glob_regex(s1), _glob_regex(s2)
+    if r1.match(s2.replace("*", "x").replace("?", "x")) or r2.match(s1.replace("*", "x").replace("?", "x")):
+        return True
+    p1 = s1.split("*", 1)[0].split("?", 1)[0]
+    p2 = s2.split("*", 1)[0].split("?", 1)[0]
+    if p1 and p2 and not (p1.startswith(p2) or p2.startswith(p1)):
+        return False  # conflicting literal prefixes: cannot match the same filename
+    t1 = s1.rsplit("*", 1)[-1].rsplit("?", 1)[-1]
+    t2 = s2.rsplit("*", 1)[-1].rsplit("?", 1)[-1]
+    if t1 and t2 and not (t1.endswith(t2) or t2.endswith(t1)):
+        return False  # conflicting literal suffixes
+    return True
+
+
+def _pattern_overlap(a: str, b: str) -> bool:
+    """Overlap between two expanded patterns (only * ? ** in them)."""
+    if a == b or a.startswith(b + "/") or b.startswith(a + "/"):
+        return True
+    sa, sb = a.split("/"), b.split("/")
+    if "**" in sa or "**" in sb:
+        # Conservative for multi-folder wildcards: compatible prefix segments mean they can meet.
+        for x, y in zip(sa, sb):
+            if x == "**" or y == "**":
+                return True
+            if not _seg_overlap(x, y):
+                return False
+        return True
+    n = min(len(sa), len(sb))
+    for i in range(n):
+        if not _seg_overlap(sa[i], sb[i]):
+            return False
+    return True
+
+
+def _covers_dir(pat: str, concrete_dir: str) -> bool:
+    """True when pattern can match some path inside the concrete folder (for a folder own vs a glob)."""
+    sp, sc = pat.split("/"), concrete_dir.split("/")
+    if len(sp) < len(sc):
+        return False
+    for i, seg in enumerate(sc):
+        if sp[i] == "**":
+            return True
+        if not _seg_overlap(sp[i], seg):
+            return False
+    return len(sp) > len(sc) or "**" in sp
 
 
 def owns_overlap(a: str, b: str) -> bool:
     """True when two owned paths cannot belong to different pieces (same file or folder, parent/child, or glob).
 
-    Glob patterns are compared conservatively: a pattern overlaps a concrete path it matches or whose folder
-    prefix is inside the pattern's static prefix (or contains it), and two patterns overlap when their static
-    prefixes meet or either has no static prefix (root-level glob). This can over-report, never under-report.
+    Brackets are literal ([id] is a real folder name); braces and * ? ** are globs. A file-level glob overlaps
+    only paths it actually matches (or folders that can hold a match); dependent pieces may share files and are
+    allowed separately in validate().
     """
     a, b = _owns_path(a), _owns_path(b)
     if not a or not b:
         return True  # the job root overlaps every path
     if a == b or a.startswith(b + "/") or b.startswith(a + "/"):
         return True
+    for pa in _expand_braces(a):
+        for pb in _expand_braces(b):
+            if owns_overlap_one(pa, pb):
+                return True
+    return False
+
+
+def owns_overlap_one(a: str, b: str) -> bool:
+    if a == b or a.startswith(b + "/") or b.startswith(a + "/"):
+        return True
     ga, gb = _is_glob(a), _is_glob(b)
     if not ga and not gb:
         return False
     if ga and gb:
-        if fnmatch.fnmatch(a, b) or fnmatch.fnmatch(b, a):
-            return True
-        pa, pb = _owns_prefix(a), _owns_prefix(b)
-        if not pa or not pb:
-            return True
-        return pa == pb or pa.startswith(pb + "/") or pb.startswith(pa + "/")
+        return _pattern_overlap(a, b)
     pat, concrete = (a, b) if ga else (b, a)
-    if fnmatch.fnmatch(concrete, pat):
+    rx = _glob_regex(pat)
+    if rx.match(concrete) or rx.match(concrete + "/x"):
         return True
-    pref = _owns_prefix(pat)
-    if not pref:
-        return True
-    return concrete == pref or concrete.startswith(pref + "/") or pref.startswith(concrete + "/")
+    if _covers_dir(pat, concrete):
+        return True  # pattern can match a path under the concrete folder
+    return False
 
 
 def split_check(plan: dict) -> dict:
@@ -893,6 +1042,22 @@ def split_check(plan: dict) -> dict:
                 "with needs naming the work piece numbers (or omit needs to wait for every earlier phase)")
         if c.get("needs") and not any(not out[n - 1].get("check") for n in c["needs"]):
             raise ValueError("the independent check piece must name at least one work piece in needs")
+    # Every work piece must be covered by a check that runs after it (D6).
+    covered = set()
+    for c in checks:
+        for wi, w in enumerate(out):
+            if w.get("check"):
+                continue
+            if c.get("needs") is None:
+                if c.get("phase", 1) > w.get("phase", 1):
+                    covered.add(wi)
+            elif (wi + 1) in c["needs"]:
+                covered.add(wi)
+    missing = [wi + 1 for wi, w in enumerate(out) if not w.get("check") and wi not in covered]
+    if missing:
+        raise ValueError(
+            "the independent check piece must cover every work piece: add every work piece number to the "
+            "check piece needs (missing pieces: %s)" % ", ".join(str(n) for n in missing))
     if len(work) == 1 and plan.get("atomic") is not True:
         raise ValueError(
             "collapsed plan: one work piece for a job that can be split; break it into as many useful, "
@@ -900,6 +1065,17 @@ def split_check(plan: dict) -> dict:
             "in reason if the change truly cannot be split")
     if len(work) == 1 and len(str(plan.get("reason") or "").strip()) < 8:
         raise ValueError("an atomic single work piece needs the reason in reason (why it cannot be split)")
+    if len(work) == 1 and plan.get("atomic") is True:
+        w = work[0]
+        raws = w.get("owns_raw") or w.get("owns") or []
+        one_file = (len(w.get("owns") or []) == 1 and len(raws) == 1
+                    and not any(ch in w["owns"][0] for ch in "*?{")
+                    and not any(ch in str(raws[0]) for ch in "*?{")
+                    and not str(raws[0]).strip().replace("\\", "/").endswith("/"))
+        if not one_file:
+            raise ValueError(
+                "atomic is only allowed for a single work piece that edits exactly one concrete file "
+                "(set owns to that one file, for example README.md); anything larger must be split")
     return plan
 
 
@@ -2696,7 +2872,7 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
                 deps = dep_stems(_plan, b)
                 earlier = inline_results([_folders[s] for s in deps if _passed.get(s) and _folders.get(s)], cache=_cache)
                 atomic_write(target, brief_text(_plan, b, earlier + ([b["review_notes"]] if b.get("review_notes") else []), root))
-            slots = (ctx or {}).get("budget")  # proactive-v2: RAM / 429 queue budget (None = one per ready worker)
+            slots = (ctx or {}).get("budget")  # proactive-v2 budget; None = queue every ready piece (router applies 92% RAM)
             status_path = queue.parent / "device-router-status.json"
             health = (hyper_proactive.worker_preflight(status_path) if status_path.exists()
                       else {"ok": True, "workers": [], "why": "no router status file; no slot limit"})

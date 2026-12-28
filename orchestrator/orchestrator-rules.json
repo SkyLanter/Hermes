@@ -11,8 +11,8 @@
       "enabled": true,
       "per_job_ram_estimate": false,
       "ram_gate_pct": 92,
-      "dispatch_one_at_a_time": true,
-      "prompt": "No RAM estimate per job. Only the router checks the real current RAM against the 92% gate, then dispatches as room opens, one at a time."
+      "dispatch_one_at_a_time": false,
+      "prompt": "No RAM estimate per job. Parallel: one piece per worker at once, real RAM re-read after every launch, 92% gate only."
     },
     "gateway_preflight": {
       "enabled": true,

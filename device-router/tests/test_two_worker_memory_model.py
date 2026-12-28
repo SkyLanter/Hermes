@@ -142,6 +142,7 @@ class Env:
         self.patch("DROPPED", self.tmp / "dropped")
         self.patch("STATEF", self.tmp / "base" / "dispatcher-state.json")
         self.patch("LOG", self.tmp / "base" / "dispatcher.log")
+        self.patch("PAUSED", self.tmp / "base" / "PAUSED")
         self.patch("cfg", lambda: copy.deepcopy(self.cfg))
         self.patch("report", model.report)
         self.patch("slack", lambda c, text, job=None: None)
@@ -215,20 +216,20 @@ class MemoryModelRoutingTests(unittest.TestCase):
         self.assertEqual(model.launches_for("nuc3"), [21.0 + i for i in range(14)])
         self.assertLess(elapsed, 5.0, "launches must not wait between pieces")
 
-    def test_02_many_batches_fill_both_workers_to_the_same_limit_in_parallel(self):
-        # 64 pieces, cap 14 per worker, RAM allows 14 each: 28 launch, rest wait queued
+    def test_02_many_parallel_waves_fill_both_workers_with_no_job_cap(self):
+        # 64 pieces, no job cap, RAM allows all 64: 32 each, 42% after the last launch
         model = TwoWorkerMemory({"nuc2": 10.0, "nuc3": 10.0}, 1.0)
         env, d = self.make(model, 64)
         d.tick()
-        self.assertEqual(len(env.running("nuc2")), 14)
-        self.assertEqual(len(env.running("nuc3")), 14)
-        self.assertEqual(len(env.queued()), 36)
+        self.assertEqual(len(env.running("nuc2")), 32)
+        self.assertEqual(len(env.running("nuc3")), 32)
+        self.assertEqual(len(env.queued()), 0, "the 92% RAM reading is the only limit, no 14-job cap")
         self.assertTrue(all(r < 92.0 for _, r in model.reads))
         seen = {n: model.reads_for(n) for n in ("nuc2", "nuc3")}
         for n in ("nuc2", "nuc3"):
-            self.assertEqual(len(seen[n]), 15, "1 top-of-tick read + 1 real post-launch read per piece")
+            self.assertEqual(len(seen[n]), 33, "1 top-of-tick read + 1 real post-launch read per piece")
             self.assertEqual(seen[n][0], 10.0)
-            self.assertEqual(seen[n][-1], 24.0)
+            self.assertEqual(seen[n][-1], 42.0)
 
     # ---- B. gate uses a real reading taken AFTER each launch, per piece ----
     def test_03_post_launch_reading_per_piece_stops_the_next_piece(self):

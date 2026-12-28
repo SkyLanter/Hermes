@@ -12,16 +12,17 @@ Routing (config.json, all values editable live):
   * The head NUC 1 (device "nuc"/"nuc1", or any device marked head) is NEVER selected: it coordinates only.
   * Worker utilization: every ready queued job is launched to the least-loaded eligible device (equal-load
     ties rotate round-robin, least recent launch first, never pinned to the primary name) whose LIVE RAM
-    reading is under the single 92% gate and which has fewer than max_jobs running (hard cap 14). There is no
-    RAM reserve, no pre-estimate, no projected/pending RAM and no avoid lock: room is judged on the real live
-    reading only, and the 92% RAM gate (RAM_GATE_MAX) is the only RAM threshold.
-  * Default dispatch is one piece at a time (config batch_launch false or absent, matching the real_ram_only
-    rule dispatch_one_at_a_time = true): after each launch that device's RAM is read again before the next
-    launch decision. With config "batch_launch": true each pass batches every eligible queued piece per
-    worker into ONE concurrent launch pass (all SSH pushes run in parallel, one RAM reading per worker after
-    the batch; a real reading still under 92% lets the next batch launch at once). When no device has room, a
-    short bounded wait loop re-reads memory so the next piece leaves the moment room opens; each pass re-reads
-    config.json live and honors STOP/PAUSED/enabled:false before every launch attempt.
+    reading is under the single 92% gate. There is no job-count cap, no RAM reserve, no pre-estimate, no
+    projected/pending RAM and no avoid lock: room is judged on the real live reading only, and the 92% RAM
+    gate (RAM_GATE_MAX) is the only limit. A per-device config max_jobs is honoured only when set.
+  * Parallel dispatch (the default): every pass launches one eligible piece per worker in parallel (both
+    workers at once), then re-reads each launched worker's real RAM after that launch before that worker is
+    considered again; the next wave leaves at once while the fresh reading is under 92%, and a real reading
+    at or above 92% stops that worker. Push concurrency per worker is capped at MAX_PUSH_PER_DEVICE for the
+    SSH transport only (not a job limit). When no device has room, a short bounded wait loop re-reads memory
+    so the next piece leaves the moment room opens; each pass re-reads config.json live and honors
+    STOP/PAUSED/enabled:false before every launch attempt. START Slack notices are sent after the launches,
+    never between launches or before a RAM re-read.
   * The main loop never sits idle while queued work exists: with queued pieces it yields only poll_queued_s
     (default 0.05 s) between ticks, so the next piece launches the moment capacity frees. With running work
     only it polls at poll_busy_s. Only a truly empty queue backs off, from poll_idle_min_s up to poll_s.
@@ -56,7 +57,6 @@ PY_REMOTE = r"C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe"
 WORKER = r"C:\AI\device-router\worker.py"
 # Hard safety ceilings. Config may make these stricter, never looser.
 RAM_GATE_MAX = 92.0        # the ONLY RAM gate/reserve constant: no job is launched at or above this live RAM percent
-MAX_JOBS_PER_DEVICE = 14   # hard cap of concurrent jobs on one worker
 DISPATCH_WAIT_S = 0.25     # short wait between live RAM re-checks when all workers are full
 MAX_PUSH_PER_DEVICE = 6    # concurrent brief pushes per worker: below OpenSSH MaxStartups default 10
 DISPATCH_WAIT_MAX_S = 5.0  # cap on the wait loop per tick
@@ -107,7 +107,7 @@ DEFAULT_CFG = {
     "enabled": True, "poll_s": 5, "poll_busy_s": 1, "settle_s": 20,
     "dispatch_wait_s": DISPATCH_WAIT_S, "dispatch_wait_max_s": DISPATCH_WAIT_MAX_S,
     "poll_queued_s": POLL_QUEUED_S, "poll_idle_min_s": POLL_IDLE_MIN_S,
-    "batch_launch": False,  # default off: the real_ram_only rule (dispatch_one_at_a_time) is the default
+    "batch_launch": True,   # parallel wave launch is the default; kept for config compatibility
     "devices": {
         "nuc": {"local": True, "ram_gate_pct": 92, "max_jobs": None, "head": True},
         "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None},
@@ -989,9 +989,10 @@ class D:
         if ram >= RAM_GATE_MAX:
             return False, f"RAM {ram}% >= {RAM_GATE_MAX}%"
         mj = self._job_cap(c, name)
-        running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
-        if running >= mj:
-            return False, f"max_jobs {mj}"
+        if mj is not None:
+            running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
+            if running >= mj:
+                return False, f"max_jobs {mj}"
         return True, "ok"
 
     def pick(self, c, j):
@@ -1026,7 +1027,8 @@ class D:
             if not ok:
                 continue
             running = sum(1 for x in self.jobs.values() if x["state"] == "running" and x.get("device") == name) + int(extra.get(name, 0))
-            if running >= self._job_cap(c, name):
+            mj = self._job_cap(c, name)
+            if mj is not None and running >= mj:
                 continue
             # Same tie-break as pick(): round-robin by least-recent launch on equal load.
             key = (running, float(self.last_launch.get(name, 0) or 0), pos)
@@ -1036,10 +1038,10 @@ class D:
 
     # ---- launch / collect ---------------------------------------------------------------------------------
     def _job_cap(self, c, name):
-        """Hard job cap for a worker: config max_jobs clamped to MAX_JOBS_PER_DEVICE (14)."""
+        """Optional per-device job cap from config. No default cap: the 92% RAM reading is the only limit."""
         dev = c.get("devices", {}).get(name) or {}
         mj = dev.get("max_jobs")
-        return MAX_JOBS_PER_DEVICE if mj is None else min(int(mj), MAX_JOBS_PER_DEVICE)
+        return None if mj is None else int(mj)
 
     def _prepare_launch(self, c, j, name):
         """Validate and prepare one launch (checks, retry supersede, key). No push, no state=running yet."""
@@ -1123,26 +1125,25 @@ class D:
         self._commit_launch(c, j, name, prep)
         return True
 
-    def launch_batch(self, c, assignments):
-        """Launch every piece in `assignments` [(job, device)] in ONE concurrent pass.
+    def launch_wave(self, c, assignments):
+        """Launch one wave of pieces [(job, device)] with all pushes in parallel (across workers).
 
-        All brief pushes run in parallel threads (each push runs its scp then ssh step sequentially; at
-        most MAX_PUSH_PER_DEVICE at once per worker so OpenSSH MaxStartups 10 is not flooded), then each
-        successful push is committed on its own (one commit error never blocks the rest), then the START
-        notifications are sent one at a time after the commits, never from concurrent threads (slack()
-        shares session/retry state). No per-piece sleep or RAM read happens here: the caller re-reads
-        live RAM once per worker after the whole batch returns.
-        Returns the number of pieces launched.
+        Each worker gets at most one piece per wave, so every launch's real RAM reading is taken before
+        that worker's next launch. START Slack notices are never sent here: they are queued on the job list
+        returned to dispatch_ready and flushed after the whole dispatch pass, so no launch or RAM read ever
+        waits on a Slack call. Returns a dict: launched [(job, device)], failed_ids, failed_devs, prep_failed.
         """
-        self._batch_failed = []  # reset first: an early return must never leave the previous batch's ids
-        self._batch_failed_devices = []
         items = []
+        prep_failed = []
         for j, name in assignments:
             prep = self._prepare_launch(c, j, name)
             if prep:
                 items.append((j, name, c["devices"].get(name) or {}, prep))
+            else:
+                prep_failed.append(j.get("id"))
+        out = {"launched": [], "failed_ids": [], "failed_devs": [], "prep_failed": prep_failed}
         if not items:
-            return 0
+            return out
         t0 = time.monotonic()
 
         def _push(it):
@@ -1166,18 +1167,14 @@ class D:
         else:
             with ThreadPoolExecutor(max_workers=min(len(items), 32)) as ex:
                 oks = list(ex.map(_bounded_push, items))
-        launched = []
-        failed = []
         failed_devs = set()
         for (j, name, dev, prep), ok in zip(items, oks):
             if ok:
                 try:
                     self._commit_launch(c, j, name, prep, notify=False)
                 except Exception as e:
-                    # The brief is already on the worker. Do the same bookkeeping in a guarded way and
-                    # persist it, so a restart can never leave the job queued for a second dispatch.
-                    # The START notice is emitted after the loop for every pushed piece (this fallback
-                    # is still added to `launched`), so an operator still sees the piece start.
+                    # The brief is already on the worker. Guarded bookkeeping so a restart can never leave
+                    # the job queued for a second dispatch; a START notice is still queued below.
                     log(f"COMMIT-ERR {j.get('id')} -> {name}: {e!r}")
                     try:
                         j["attempt"] = prep["attempt"]
@@ -1199,37 +1196,43 @@ class D:
                         self.save()
                     except Exception as e2:
                         log(f"COMMIT-ERR save failed for {j.get('id')}: {e2!r}")
-                launched.append((j, name))
+                out["launched"].append((j, name))
             else:
                 self.reports.pop(name, None)
                 if not hasattr(self, "dropped_reports"):
                     self.dropped_reports = set()
                 self.dropped_reports.add(name)
-                failed.append(j["id"])
+                out["failed_ids"].append(j.get("id"))
                 failed_devs.add(name)
-        self._batch_failed = failed
-        self._batch_failed_devices = sorted(failed_devs)
-        if launched:
-            if len(launched) == 1:
-                j, name = launched[0]
-                try:
-                    slack(c, f"[device-router] START {j['title']} on {name.upper()} ({j['difficulty']}, attempt {j.get('counted_attempts')})", j)
-                except Exception as e:
-                    log(f"SLACK-ERR {j.get('id')}: {e!r}")
-            else:
-                # Serialized on purpose: slack() shares session/retry state, so it is never called
-                # from concurrent threads; a failed notice is logged and never blocks the batch.
-                for j, name in launched:
-                    try:
-                        slack(c, f"[device-router] START {j['title']} on {name.upper()} ({j['difficulty']}, attempt {j.get('counted_attempts')})", j)
-                    except Exception as e:
-                        log(f"SLACK-ERR {j.get('id')}: {e!r}")
+        out["failed_devs"] = sorted(failed_devs)
         by_dev = {}
-        for _j, name in launched:
+        for _j, name in out["launched"]:
             by_dev[name] = by_dev.get(name, 0) + 1
-        log(f"BATCH-PASS launched {len(launched)}/{len(items)} in {int((time.monotonic() - t0) * 1000)}ms "
-            f"concurrent across {by_dev or 'no worker'}")
-        return len(launched)
+        log(f"PARALLEL-WAVE launched {len(out['launched'])}/{len(items)} in {int((time.monotonic() - t0) * 1000)}ms "
+            f"across {by_dev or 'no worker'}")
+        return out
+
+    def launch_batch(self, c, assignments):
+        """Back-compat wrapper around launch_wave: launches one wave and queues START notices; returns count."""
+        res = self.launch_wave(c, assignments)
+        self._batch_failed = list(res["failed_ids"])
+        self._batch_failed_devices = list(res["failed_devs"])
+        pend = getattr(self, "_pending_start_notices", None)
+        if pend is None:
+            pend = self._pending_start_notices = []
+        pend.extend(res["launched"])
+        return len(res["launched"])
+
+    def _flush_start_notices(self, c):
+        """Send queued START notices after the launch pass, never on the launch path or before a RAM read."""
+        notices = getattr(self, "_pending_start_notices", None) or []
+        self._pending_start_notices = []
+        for j, name in notices:
+            try:
+                slack(c, f"[device-router] START {j['title']} on {name.upper()} "
+                         f"({j['difficulty']}, attempt {j.get('counted_attempts')})", j)
+            except Exception as e:
+                log(f"SLACK-ERR {j.get('id')}: {e!r}")
 
     def requeue(self, c, j, why):
         if PAUSED.exists():
@@ -1686,28 +1689,31 @@ class D:
         if is_forbidden(name, dev) or str(name).lower() in FORBIDDEN_DEVICES or self.is_head(name, dev) or dev.get("disabled"):
             return False
         mj = self._job_cap(c, name)
+        if mj is None:
+            return True
         running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
         return running < mj
 
-    def _dispatch_one_at_a_time(self, c, live_cfg_from_file=False):
-        """Default one-at-a-time dispatch (real_ram_only rule: dispatch_one_at_a_time = true).
+    def dispatch_ready(self, c, live_cfg_from_file=False):
+        """Parallel wave dispatch: both workers at once, real RAM reading after every launch.
 
-        Room is judged on the fresh RAM reading only (never current + pending projection). After each launch the
-        worker's RAM is read again before the next piece is considered. When no worker has room, a short wait loop
-        re-reads memory until room opens or dispatch_wait_max_s passes, so the next piece leaves the moment memory
-        frees instead of piling up in the queue.
+        Each pass picks at most one queued piece per eligible worker (so both NUC 2 and NUC 3 launch at the
+        same time), pushes them in parallel, and then reads each launched worker's REAL RAM again before that
+        worker can be picked for the next wave. The next wave leaves immediately while the fresh reading is
+        under the single 92% gate; a real reading at or above 92% stops that worker. No job-count cap, no
+        pre-estimate, no pending projection, no reserve, no avoid lock. STOP, PAUSED and live config are
+        re-read before every wave (before every launch). A failed push retries only on the next tick for that
+        piece; START Slack notices are flushed after the whole pass, never between launches and RAM reads.
         """
         wait_s = max(0.0, _num(c.get("dispatch_wait_s"), DISPATCH_WAIT_S))
         wait_max = min(max(0.0, _num(c.get("dispatch_wait_max_s"), DISPATCH_WAIT_MAX_S)), 30.0)
         deadline = time.monotonic() + wait_max
         launches = 0
-        failed = set()  # jobs whose launch() failed this tick; never retried in a tight loop
+        skipped = set()  # job ids that failed to push or prepare this tick; never retried in a tight loop
         base_cfg = c
+        self._pending_start_notices = []
 
         def live_cfg():
-            # Production tick() passes live_cfg_from_file=True so every pass re-reads config.json: a device
-            # removed, disabled or given a lower gate during the wait takes effect at once. A direct caller
-            # (a one-off dispatch_ready(cfg) in tests) keeps the config it passed.
             if not live_cfg_from_file:
                 return base_cfg
             try:
@@ -1716,119 +1722,64 @@ class D:
                 return base_cfg
             return live if isinstance(live, dict) else base_cfg
 
-        while True:
-            c = live_cfg()
-            if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
-                return launches
-            queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
-                            key=lambda x: x.get("queued_at", 0))
-            if not queued:
-                return launches
-            placed = False
-            for j in queued:
-                if j["id"] in failed:
-                    continue
-                # Recheck the kill switch before every launch attempt: several slow failed launches in one
-                # pass must not let a later job launch after STOP/PAUSED or enabled:false appears.
+        try:
+            while True:
                 c = live_cfg()
                 if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
                     return launches
-                name = self.pick(c, j)
-                if not name:
-                    continue
-                if self.launch(c, j, name):
-                    launches += 1
-                    placed = True
-                    rep = report(name, c["devices"].get(name, {}))  # fresh reading right after the launch
-                    if rep:
-                        self.reports[name] = rep
-                    else:
+                queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
+                                key=lambda x: x.get("queued_at", 0))
+                if not queued:
+                    return launches
+                wave, used, extra = [], set(), {}
+                for j in queued:
+                    if j["id"] in skipped:
+                        continue
+                    name = self._pick_in_batch(c, j, extra)
+                    if not name or name in used:
+                        continue
+                    wave.append((j, name))
+                    used.add(name)
+                    extra[name] = extra.get(name, 0) + 1
+                if wave:
+                    res = self.launch_wave(c, wave)
+                    n = len(res["launched"])
+                    launches += n
+                    self._pending_start_notices.extend(res["launched"])
+                    skipped.update(res["failed_ids"])
+                    skipped.update(res["prep_failed"])
+                    # Real RAM reading for every worker that just got a launch, before its next launch.
+                    read_names = sorted({name for _j, name in res["launched"]})
+                    if read_names:
+                        self.refresh_reports(c, read_names)
+                    for name in res["failed_devs"]:
                         self.reports.pop(name, None)
-                    break  # one piece at a time; next pass re-checks memory before sending another
-                failed.add(j["id"])
-            if placed:
-                continue
-            if all(j["id"] in failed for j in queued):
-                return launches  # nothing left worth waiting for this tick
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return launches
-            # Only wait when at least one live worker could free room; with every worker offline or refused
-            # there is nothing to wait for, so leave the pieces queued for the next poll.
-            if wait_s <= 0 or not self.has_live_worker(c, include_dropped=True):
-                return launches
-            time.sleep(min(wait_s, remaining))  # never sleep past the wait deadline
-            left = deadline - time.monotonic()
-            if left <= 0:
-                return launches
-            self.refresh_reports(c, only_alive=True, wait_candidates=True, timeout_s=left)
-
-    def dispatch_ready(self, c, live_cfg_from_file=False):
-        """Dispatch queued pieces to whichever worker has room, using the live RAM reading and the 92% gate.
-
-        Default (config batch_launch false or absent, matching the real_ram_only rule
-        dispatch_one_at_a_time = true): pieces are dispatched one at a time; after each launch that worker's
-        RAM is read again before the next launch decision, and only a real live reading at or above the 92%
-        gate stops new launches. With config batch_launch true: each pass batches every eligible queued
-        piece per worker into one concurrent launch_batch() (all pushes in parallel, one RAM reading per
-        worker after the batch); if the real reading is still under 92% the next batch launches at once.
-        Never adds pending/projected RAM, never subtracts a reserve and never applies an avoid lock. When no
-        worker has room, a short bounded wait re-reads memory so the next piece leaves the moment room opens
-        instead of sitting queued.
-        """
-        if not c.get("batch_launch", False):
-            return self._dispatch_one_at_a_time(c, live_cfg_from_file=live_cfg_from_file)
-        wait_s = max(0.0, _num(c.get("dispatch_wait_s"), DISPATCH_WAIT_S))
-        wait_max = min(max(0.0, _num(c.get("dispatch_wait_max_s"), DISPATCH_WAIT_MAX_S)), 30.0)
-        deadline = time.monotonic() + wait_max
-        launches = 0
-        failed_ids = set()
-        while True:
-            queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
-                            key=lambda x: x.get("queued_at", 0))
-            if not queued:
-                return launches
-            # Batch every eligible queued piece for each worker in this pass (no RAM projection: use the live
-            # reading we have, respecting only the hard 14-job cap and the 92% gate already checked by can_take).
-            assignments = []
-            extra = {}
-            for j in queued:
-                if j["id"] in failed_ids:
-                    continue  # a push that already failed this tick waits for the next tick, no tight retry
-                name = self._pick_in_batch(c, j, extra)
-                if not name:
-                    continue
-                assignments.append((j, name))
-                extra[name] = extra.get(name, 0) + 1
-            if assignments:
-                n = self.launch_batch(c, assignments)
-                launches += n
-                failed_ids.update(getattr(self, "_batch_failed", []) or [])
-                if n:
-                    # One fresh real RAM reading per worker after the whole batch (parallel), never per piece.
-                    # A worker with a failed push already had its reading dropped; it is re-read on the next
-                    # wait pass or the next tick, never reused stale in this pass.
-                    failed_devs = set(getattr(self, "_batch_failed_devices", []) or [])
-                    names = sorted({name for _j, name in assignments if name not in failed_devs})
-                    if names:
-                        self.refresh_reports(c, names)
-                    continue
-                if getattr(self, "_batch_failed", None):
-                    return launches  # push failure, not RAM: let the next tick retry
-                # Nothing was prepared or launched (dropped, cap, refused device): do not spin on the
-                # same jobs until the wait deadline; the next tick re-reads them.
-                return launches
-            if failed_ids and not assignments:
-                return launches  # the only queued jobs left failed their push this tick: next tick
-            if time.monotonic() >= deadline:
-                return launches
-            if wait_s <= 0 or not self.has_live_worker(c, include_dropped=True):
-                return launches
-            time.sleep(min(wait_s, max(0.0, deadline - time.monotonic())))
-            left = deadline - time.monotonic()
-            if left <= 0:
-                return launches
-            self.refresh_reports(c, only_alive=True, wait_candidates=True, timeout_s=left)
+                    if n:
+                        continue  # next wave at once while the fresh readings are under 92%
+                    if res["prep_failed"] or res["failed_ids"]:
+                        # Nothing launched: a failed push or refused prepare waits for the next tick/wait pass.
+                        if all(j["id"] in skipped for j in queued):
+                            return launches
+                        if res["failed_ids"] and wait_s > 0:
+                            pass  # fall through to the short wait/re-read below
+                        else:
+                            return launches
+                    else:
+                        return launches
+                if all(j["id"] in skipped for j in queued):
+                    return launches
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return launches
+                if wait_s <= 0 or not self.has_live_worker(c, include_dropped=True):
+                    return launches
+                time.sleep(min(wait_s, remaining))
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return launches
+                self.refresh_reports(c, only_alive=True, wait_candidates=True, timeout_s=left)
+        finally:
+            self._flush_start_notices(c)
 
     def tick(self):
         c = cfg()
