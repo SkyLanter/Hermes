@@ -314,26 +314,33 @@ def merge_conflict(pr):
     return False
 
 
+KNOWN_MERGE_STATES = ("CLEAN", "HAS_HOOKS", "UNSTABLE", "BEHIND", "BLOCKED")
+
+
 def merge_state_problem(pr):
     """Reason to wait when mergeability is not exactly MERGEABLE with a known mergeStateStatus.
 
-    Only mergeable == "MERGEABLE" and a known non-conflict mergeStateStatus can pass;
-    every other value (FALSE, CONFLICTING, UNKNOWN, missing, unexpected) waits. Conflicts
+    mergeable must be the exact string "MERGEABLE" (no case fold: "mergeable", FALSE,
+    CONFLICTING, UNKNOWN, True, missing and anything unexpected all wait) and
+    mergeStateStatus must be one of the known non-conflict GitHub states; every other
+    value (DIRTY, CONFLICTING, DRAFT, UNKNOWN, missing, unexpected) waits. Conflicts
     are routed first by merge_conflict.
     """
     if not isinstance(pr, dict):
         return "merge state unknown"
-    mergeable = str(pr.get("mergeable") if pr.get("mergeable") is not None else "").strip().upper()
+    raw_mergeable = pr.get("mergeable")
+    mergeable = raw_mergeable.strip() if isinstance(raw_mergeable, str) else ""
     if mergeable != "MERGEABLE":
         return "mergeable is %s" % (mergeable or "unknown")
     state = None
     for key in ("mergeStateStatus", "merge_state_status", "merge_state", "mergeStatus"):
         if pr.get(key) is not None:
-            state = str(pr.get(key)).strip().upper()
+            raw_state = pr.get(key)
+            state = raw_state.strip() if isinstance(raw_state, str) else str(raw_state)
             break
     if not state or state == "UNKNOWN":
         return "merge state unknown"
-    if state in ("DIRTY", "CONFLICTING"):
+    if state not in KNOWN_MERGE_STATES:
         return "merge state is %s" % state
     return None
 

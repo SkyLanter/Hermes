@@ -739,7 +739,8 @@ class ApprovalGateRound2Tests(unittest.TestCase):
 
 class MergeStateStrictTests(unittest.TestCase):
     def test_anything_other_than_mergeable_never_reaches_approval_or_merge(self):
-        for bad in ("FALSE", "false", "CONFLICTING", "UNKNOWN", "TRUE", "maybe", "", None):
+        for bad in ("FALSE", "false", "CONFLICTING", "UNKNOWN", "TRUE", "maybe", "", None,
+                    "mergeable", "Mergeable", True):
             view = approved_pr(mergeable=bad)
             res = p.evaluate(piece(), view, {"64": both()}, GREEN)
             self.assertNotIn(res["action"], ("ready_for_approval", "merge"), bad)
@@ -748,6 +749,19 @@ class MergeStateStrictTests(unittest.TestCase):
                                     {"64": both()}, GREEN)["action"], "send_back")
         self.assertIsNotNone(p.merge_state_problem({"mergeable": "FALSE", "mergeStateStatus": "CLEAN"}))
         self.assertIsNotNone(p.merge_state_problem({"mergeable": "TRUE", "mergeStateStatus": "CLEAN"}))
+        self.assertIsNotNone(p.merge_state_problem({"mergeable": "mergeable", "mergeStateStatus": "CLEAN"}))
+
+    def test_unexpected_merge_state_status_never_reaches_approval_or_merge(self):
+        for bad_state in ("WEIRD", "clean", "UNKNOWN", "", None, "DRAFT", "CONFLICTING", "DIRTY"):
+            view = approved_pr(mergeStateStatus=bad_state)
+            res = p.evaluate(piece(), view, {"64": both()}, GREEN)
+            self.assertNotIn(res["action"], ("ready_for_approval", "merge"), bad_state)
+            self.assertFalse(res["merge"], bad_state)
+            ops = Ops(pr_view=view)
+            out = p.run_tick([{"piece": piece(), "pr": approved_pr()}], {"64": both()}, ops,
+                             checks_for=lambda n, s: GREEN)
+            self.assertEqual(ops.calls, [], bad_state)
+            self.assertEqual(out["merged"], [], bad_state)
 
     def test_premerge_refetch_unexpected_mergeable_holds_no_merge(self):
         for bad, reason in (("FALSE", "merge conflict"), ("TRUE", "mergeable is TRUE")):
