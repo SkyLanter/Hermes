@@ -37,6 +37,9 @@ PROMPT_HEAD = (
     "----------\n"
 )
 DIFF_CAP = 180_000
+# Only the copy of the PR body pasted into the reviewer prompt is capped. get_pr keeps the
+# full body so sign_review never writes a shortened description back with gh pr edit.
+REVIEW_BODY_CAP = 4000
 
 
 class AdapterError(RuntimeError):
@@ -139,7 +142,7 @@ class LiveAdapters:
             "merged": bool(pr.get("mergedAt")),
             "mergedAt": pr.get("mergedAt"),
             "merge_commit": merge_sha,
-            "body": str(pr.get("body") or "")[:20000],
+            "body": str(pr.get("body") or ""),
             "checks": checks,
             "mergeable": pr.get("mergeable") or "",
             "mergeStateStatus": pr.get("mergeStateStatus") or "",
@@ -179,7 +182,7 @@ class LiveAdapters:
                            "refusing to review a truncated diff"}
         prompt = (PROMPT_HEAD
                   + f"REPOSITORY: {self.repo}\nPR: #{number} {pr.get('title') or ''}\n"
-                  + f"Reviewed commit: {sha}\n\nPR BODY:\n{str(pr.get('body') or '')[:4000]}\n\nDIFF:\n{diff}\n")
+                  + f"Reviewed commit: {sha}\n\nPR BODY:\n{str(pr.get('body') or '')[:REVIEW_BODY_CAP]}\n\nDIFF:\n{diff}\n")
         settings = {
             "provider": rv.get("provider"),
             "model": rv.get("model"),

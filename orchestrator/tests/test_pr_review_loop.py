@@ -701,6 +701,80 @@ class LiveAdapterTests(unittest.TestCase):
         after = set(Path(tf.gettempdir()).glob("prloop-*"))
         self.assertEqual(after - before, set())
 
+    def test_long_pr_body_round_trip_not_truncated_on_sign(self):
+        from unittest import mock
+        marker = "TAIL-MARKER-" + "z" * 40
+        body = "x" * 25000 + "\n" + marker + "\n"
+        self.assertGreater(len(body), 20000)
+        pr = self._get_pr(self._pr_json(body=body))
+        self.assertEqual(pr["body"], body)
+        seen = {}
+
+        class R:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def fake_run(argv, timeout, cwd=None, stdin_text=None, env=None):
+            seen["argv"] = argv
+            seen["stdin"] = stdin_text
+            return R()
+
+        with mock.patch.object(self.cli, "_run", fake_run):
+            res = self.ad.sign_review(42, SHA_A, {"verdict": "pass"}, pr)
+        self.assertTrue(res["signed"])
+        signed = seen["stdin"]
+        self.assertEqual(seen["argv"][:3], ["gh", "pr", "edit"])
+        self.assertIn(body, signed)
+        self.assertIn("Verdict: PASS", signed)
+        self.assertIsNone(self.cli.engine.review_signature_problem(signed, SHA_A))
+
+    def test_review_prompt_gets_capped_body_copy(self):
+        import sys as _sys
+        import types
+        from unittest import mock
+        body = "y" * 25000 + "ENDMARK"
+        captured = {}
+        fake_rr = types.ModuleType("review_runner")
+
+        def command(settings, prompt_file):
+            captured["prompt"] = Path(prompt_file).read_text(encoding="utf-8")
+            return (["python", "-c", "pass"], None)
+
+        fake_rr.command = command
+        ad = self.cli.LiveAdapters("SkyLanter/Hermes", {"reviewers": {
+            "deepseek": {"provider": "custom", "model": "m", "cli": "hermes"}}})
+
+        def fake_gh(args, timeout=90):
+            if args[:2] == ["pr", "view"]:
+                return json.dumps({"headRefOid": SHA_A})
+            return "diff"
+
+        class R:
+            returncode = 0
+            stdout = "REVIEW: PASS"
+            stderr = ""
+
+        def fake_run(argv, timeout, cwd=None, stdin_text=None, env=None):
+            return R()
+
+        old = _sys.modules.get("review_runner")
+        _sys.modules["review_runner"] = fake_rr
+        try:
+            with mock.patch.object(self.cli, "_gh", fake_gh), \
+                    mock.patch.object(self.cli, "_run", fake_run):
+                res = ad.review("deepseek", 42, SHA_A, {"title": "T", "body": body})
+        finally:
+            if old is None:
+                _sys.modules.pop("review_runner", None)
+            else:
+                _sys.modules["review_runner"] = old
+        self.assertEqual(res["verdict"], "pass")
+        prompt = captured["prompt"]
+        self.assertIn("y" * self.cli.REVIEW_BODY_CAP, prompt)
+        self.assertNotIn("y" * (self.cli.REVIEW_BODY_CAP + 1), prompt)
+        self.assertNotIn("ENDMARK", prompt)
+
     def test_fix_removes_notes_dir(self):
         seen = {}
         ad = self.cli.LiveAdapters("SkyLanter/Hermes", {
