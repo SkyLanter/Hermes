@@ -1602,7 +1602,8 @@ class D:
 
         # Single-flight per device: a bounded read that timed out keeps its worker thread until the
         # subprocess timeout fires (shutdown(wait=False) cannot stop a running future). Never start a
-        # second read for a device while its previous bounded read is still in flight.
+        # second bounded read for a device while its previous bounded read is still in flight; an
+        # unbounded read still runs so a recovered worker is always re-read.
         inflight = getattr(self, "_inflight_reads", None)
         if inflight is None:
             inflight = self._inflight_reads = set()
@@ -1626,14 +1627,21 @@ class D:
                     fut.add_done_callback(lambda _f, _n=n: inflight.discard(_n))
                 futs = list(fut_to_name)
                 done, pending = wait_futures(futs, timeout=max(0.0, float(timeout_s)))
-                got = [f.result() for f in futs if f in done]
                 pending_names = [fut_to_name[f] for f in pending]
+                # Mark timed-out devices before collecting results: a raising report must not skip it.
+                for n in pending_names:
+                    self.down_since.setdefault(n, time.time())
                 for f in pending:
                     f.cancel()
+                got = []
+                for f in futs:
+                    if f in done:
+                        try:
+                            got.append(f.result())
+                        except Exception as e:
+                            log(f"REPORT-ERR {fut_to_name[f]}: {e!r}")
             finally:
                 ex.shutdown(wait=False, cancel_futures=True)
-            for n in pending_names:
-                self.down_since.setdefault(n, time.time())
         elif len(names) > 1:
             with ThreadPoolExecutor(max_workers=len(names)) as ex:
                 got = list(ex.map(_one, names))
@@ -1813,6 +1821,8 @@ class D:
             c = live_cfg()
             if kill_switch(c):
                 return launches
+            if not c.get("batch_launch", False):
+                return launches  # operator turned batch mode off mid-wait; next tick uses one-at-a-time
             queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
                             key=lambda x: x.get("queued_at", 0))
             if not queued:
@@ -1825,9 +1835,10 @@ class D:
                 c = live_cfg()
                 if kill_switch(c):
                     return launches
-                assignments = assignments_for(c, queued)
-                if not assignments:
+                if not c.get("batch_launch", False):
                     return launches
+                assignments = assignments_for(c, queued)
+            if assignments:
                 n = self.launch_batch(c, assignments)
                 launches += n
                 failed_ids.update(getattr(self, "_batch_failed", []) or [])
