@@ -51,6 +51,7 @@ class FakeAdapters:
         self.review_q = {"deepseek": [], "sonnet": []}
         self.fix_q = {"deepseek": [], "sonnet": []}
         self.merge_q = []
+        self.sign_q = []
         self.calls = []
         self.report_calls = []
 
@@ -117,6 +118,14 @@ class FakeAdapters:
             self.prs[number].update(state="MERGED", merged=True, mergedAt="2026-12-26T00:00:00Z",
                                     headRefOid=item.get("merge_sha", sha))
         return dict(item)
+
+    def sign_review(self, number, sha, rec, pr):
+        self.calls.append(("sign_review", number, sha))
+        item = self.sign_q.pop(0) if self.sign_q else {"ok": True}
+        if isinstance(item, Exception):
+            raise item
+        self.prs[number]["body"] = _sig_body(sha)
+        return {"ok": True}
 
     def report(self, payload):
         self.report_calls.append(dict(payload))
@@ -360,6 +369,52 @@ class MergeGatingTests(LoopTestBase):
         self.assertEqual(res["stage"], "blocked")
         self.assertIn("merge conflict", res["blocked_reason"])
         self.assertEqual(self.merges(), [])
+
+    def test_unknown_mergeable_waits_then_merges(self):
+        loop = self.make_loop(merge_policy="boss_ok")
+        self._advance_to_merge(loop)
+        for val in ("UNKNOWN", "unknown", "", None):
+            self.fake.prs[12]["mergeable"] = val
+            res = self.step(loop)
+            self.assertEqual(res["stage"], "merge", f"mergeable={val!r} must wait, not block")
+            self.assertEqual(res["status"], "waiting")
+            self.assertEqual(res["step"]["detail"], "mergeable status unknown")
+        self.assertEqual(self.merges(), [])
+        self.fake.prs[12]["mergeable"] = "MERGEABLE"
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_sign_review_retry_then_success_same_tick(self):
+        loop = self.make_loop(merge_policy="boss_ok")
+        self.fake.pass_at("deepseek")
+        self.fake.pass_at("sonnet")
+        self.fake.sign_q = [RuntimeError("gh pr edit failed"), RuntimeError("gh pr edit failed")]
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "sonnet_review")
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "merge")
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(len([c for c in self.fake.calls if c[0] == "sign_review"]), 3)
+
+    def test_sign_review_failure_waits_then_retries_without_second_review(self):
+        loop = self.make_loop(merge_policy="boss_ok")
+        self.fake.pass_at("deepseek")
+        self.fake.pass_at("sonnet")
+        self.fake.sign_q = [RuntimeError("gh pr edit failed")] * 3
+        self.step(loop)  # deepseek pass
+        res = self.step(loop)  # sonnet pass, 3 sign failures -> waiting, not blocked
+        self.assertEqual(res["stage"], "sonnet_review")
+        self.assertEqual(res["status"], "waiting")
+        self.assertEqual(res["step"]["event"], "review_sign_error")
+        self.assertEqual(self.merges(), [])
+        res = self.step(loop)  # retries signing only
+        self.assertEqual(res["stage"], "merge")
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(len(self.reviews("sonnet")), 1)
+        self.assertEqual(len(self.merges()), 1)
 
     def test_blank_or_missing_signature_blocks_at_merge_gate(self):
         loop = self.make_loop(merge_policy="boss_ok")
@@ -1152,6 +1207,20 @@ class CliContractTests(LoopTestBase):
                          "merge conflict: PR is not mergeable")
         pr_unknown = dict(pr, mergeable="")
         self.assertEqual(eng.merge_gate_reason(rec, pr_unknown, SHA_A, cfg), "mergeable status unknown")
+        for val in ("UNKNOWN", "unknown", None):
+            self.assertEqual(eng.merge_gate_reason(rec, dict(pr, mergeable=val), SHA_A, cfg),
+                             "mergeable status unknown")
+        self.assertEqual(eng.merge_gate_reason(rec, dict(pr, mergeable=True), SHA_A, cfg), None)
+        self.assertEqual(eng.merge_gate_reason(rec, dict(pr, mergeable=False), SHA_A, cfg),
+                         "merge conflict: PR is not mergeable")
+        # short SHA prefixes never satisfy the signature check: the full 40 character SHA is required
+        self.assertEqual(eng.review_signature_problem(_sig_body(SHA_A[:7]), SHA_A),
+                         "review signature commit does not match head sha")
+        self.assertEqual(eng.review_signature_problem(_sig_body(SHA_A[:39]), SHA_A),
+                         "review signature commit does not match head sha")
+        self.assertEqual(eng.review_signature_problem(_sig_body(SHA_A[:12]), SHA_A),
+                         "review signature commit does not match head sha")
+        self.assertIsNone(eng.review_signature_problem(_sig_body(SHA_A), SHA_A))
         pr_blank = dict(pr, body="## Review signature\n\nReviewer:\nModel:\n")
         self.assertEqual(eng.merge_gate_reason(rec, pr_blank, SHA_A, cfg),
                          "review signature incomplete: Reviewer")

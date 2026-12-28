@@ -62,7 +62,7 @@ def review_signature_problem(body, sha):
             return f"review signature incomplete: {label}"
     want = str(sha or "").strip().lower()
     got = sig["Commit reviewed"].strip().lower()
-    if not want or not (got == want or (len(got) >= 7 and want.startswith(got))):
+    if len(want) != 40 or len(got) != 40 or got != want:
         return "review signature commit does not match head sha"
     if sig["Verdict"].strip().upper() != "PASS":
         return "review signature verdict is not PASS"
@@ -102,6 +102,7 @@ DEFAULT_CONFIG = {
     "max_review_attempts": 3,
     "max_fix_attempts": 2,
     "max_merge_attempts": 3,
+    "max_sign_attempts": 3,
     "max_transient_errors": 5,
     "stale_lease_s": 3600,  # above fix_timeout_s (1800); a lease covers one adapter call
     "lock_stale_s": 7200,   # above review_timeout_s + fix_timeout_s (3300); refreshed each step
@@ -332,10 +333,19 @@ def merge_gate_reason(rec, pr, sha, cfg):
                                  for c in checks):
             return "checks not green"
     mergeable = pr.get("mergeable")
-    if mergeable is None or str(mergeable).strip() == "":
+    if mergeable is True:
+        mergeable_state = "MERGEABLE"
+    elif mergeable is False:
+        mergeable_state = "CONFLICTING"
+    else:
+        mergeable_state = str(mergeable or "").strip().upper()
+    if mergeable_state in ("", "UNKNOWN"):
+        # GitHub reports UNKNOWN while it computes mergeability: wait and retry, never block.
         return "mergeable status unknown"
-    if mergeable is False or str(mergeable).strip().upper() != "MERGEABLE":
+    if mergeable_state == "CONFLICTING":
         return "merge conflict: PR is not mergeable"
+    if mergeable_state != "MERGEABLE":
+        return "mergeable status unknown"
     sig_problem = review_signature_problem(pr.get("body"), sha)
     if sig_problem:
         return sig_problem
@@ -601,6 +611,19 @@ class PrReviewLoop:
         rv = "deepseek" if rec["stage"] == "deepseek_review" else "sonnet"
         r = rec[rv]
         cfg = self.cfg
+        if (rv == "sonnet" and r["verdict"] == "pass" and str(r["sha"] or "") == sha
+                and hasattr(self.adapters, "sign_review")):
+            # Sonnet already passed this SHA but the signature write failed last time: retry signing
+            # instead of running the review again or blocking at the merge gate.
+            ok, err = self._sign_with_retries(rec, number, sha, pr)
+            if not ok:
+                r["last_error"] = err
+                rec["status"] = "waiting"
+                return {"event": "review_sign_error", "detail": err}
+            self._history(rec, "review_signed", sha)
+            rec["stage"] = "merge"
+            rec["status"] = "pending"
+            return {"event": "sonnet_pass", "detail": sha}
         if r["attempts"] >= int(cfg["max_review_attempts"]):
             return self._block(rec, f"{rv} review attempts cap ({cfg['max_review_attempts']})")
         if rv == "sonnet":
@@ -639,12 +662,14 @@ class PrReviewLoop:
                 r["notes"] = ""
                 if rv == "sonnet" and hasattr(self.adapters, "sign_review"):
                     # The review step fills the PR body's Review signature block before the merge gate reads it.
-                    try:
-                        self._heartbeat(rec)
-                        self._call("sign_review", number, sha, rec, pr)
-                        self._history(rec, "review_signed", sha)
-                    except Exception as exc:
-                        self._history(rec, "review_sign_error", f"{type(exc).__name__}: {exc}")
+                    ok, err = self._sign_with_retries(rec, number, sha, pr)
+                    if not ok:
+                        # Never advance to merge unsigned: wait and retry the signature write next tick.
+                        r["last_error"] = err
+                        rec["stage"] = "sonnet_review"
+                        rec["status"] = "waiting"
+                        return {"event": "review_sign_error", "detail": err}
+                    self._history(rec, "review_signed", sha)
                 rec["stage"] = "sonnet_review" if rv == "deepseek" else "merge"
                 rec["status"] = "pending"
                 self._history(rec, f"{rv}_pass", sha)
@@ -664,6 +689,25 @@ class PrReviewLoop:
             return self._block(rec, f"{rv} review attempts cap ({cfg['max_review_attempts']})")
         rec["status"] = "pending"
         return {"event": f"{rv}_review_error", "detail": r["last_error"]}
+
+    def _sign_with_retries(self, rec, number, sha, pr):
+        """Write the review signature into the PR body, retrying transient sign_review failures."""
+        attempts = max(1, int(self.cfg.get("max_sign_attempts") or 3))
+        last_err = "sign_review did not run"
+        for _ in range(attempts):
+            rec["lease"] = {"stage": rec["stage"], "sha": sha, "at": self._t()}
+            rec["status"] = "running"
+            self._save()
+            self._heartbeat(rec)
+            try:
+                self._call("sign_review", number, sha, rec, pr)
+                rec["lease"] = None
+                return True, None
+            except Exception as exc:
+                rec["lease"] = None
+                last_err = f"{type(exc).__name__}: {exc}"
+                self._history(rec, "review_sign_error", last_err)
+        return False, last_err
 
     def _do_fix(self, rec, number, pr, sha):
         rv = "deepseek" if rec["stage"] == "deepseek_fix" else "sonnet"
