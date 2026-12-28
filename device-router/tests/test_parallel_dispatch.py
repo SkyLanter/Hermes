@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -126,6 +127,7 @@ class DispEnv:
         self.patch("DROPPED", self.tmp / "dropped")
         self.patch("STATEF", self.tmp / "base" / "dispatcher-state.json")
         self.patch("LOG", self.tmp / "base" / "dispatcher.log")
+        self.patch("PAUSED", self.tmp / "base" / "PAUSED")
         self.patch("cfg", lambda: copy.deepcopy(cfg))
         self.patch("report", reports)
         self.patch("slack", lambda c, text, job=None: self.slacks.append(text))
@@ -1050,6 +1052,254 @@ class TestSelectionAudit(unittest.TestCase):
         self.assertNotIn("machineC", rep.calls)
         self.assertEqual(rep.calls, ["machineB", "machineB"])
         self.assertEqual([n for n, _ in got2], ["machineB"])
+
+
+class TestPR23OneAtATimeHardening(unittest.TestCase):
+    """PR #23 rebase: default one-at-a-time dispatch, short wait loop and live config re-read on top of
+    main's dispatcher. Boss Dec 26 rule: never sit queued, dispatch one at a time as room opens, no avoid
+    mark (no avoid lock of any kind)."""
+
+    def make(self, cfg, jobs, rams, at_offset=1.0):
+        env = DispEnv()
+        self.addCleanup(env.restore)
+        rep = FakeReports(rams, at_offset=at_offset)
+        d = env.install(cfg, jobs, rep)
+        return env, d, rep
+
+    def test_80_projected_ram_over_gate_does_not_block_the_first_piece(self):
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=0)
+        jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(6)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 60})
+        d.tick()
+        self.assertGreaterEqual(len(env.running("nuc2")), 1, "only the live reading gates, never a pending projection")
+        self.assertGreaterEqual(len(env.running("nuc3")), 1)
+
+    def test_81_wait_loop_dispatches_the_moment_memory_frees_in_same_tick(self):
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=2.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": [95, 50, 50, 50, 50], "nuc3": 95})
+        t0 = time.monotonic()
+        d.tick()
+        self.assertEqual(len(env.running()), 1, "wait loop must launch once live RAM drops under 92%")
+        self.assertLess(time.monotonic() - t0, 2.0)
+
+    def test_82_one_piece_at_a_time_stops_when_memory_rises_again(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}}, batch_launch=False,
+                       dispatch_wait_s=0.01, dispatch_wait_max_s=0.05)
+        jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(3)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": [60, 94, 94, 94, 94, 94]})
+        d.tick()
+        self.assertEqual(len(env.running("nuc2")), 1, "one piece launches, then the fresh 94% reading stops the rest")
+        self.assertEqual(len(env.queued()), 2)
+        rep.rams["nuc2"] = [60, 94]
+        d.tick()
+        self.assertEqual(len(env.running("nuc2")), 2, "next tick sends exactly one more")
+        self.assertEqual(len(env.queued()), 1)
+
+    def test_83_no_wait_loop_when_every_worker_is_offline(self):
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=5.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
+        env.patch("report", lambda name, dev: None)
+        t0 = time.time()
+        d.tick()
+        self.assertLess(time.time() - t0, 1.0, "no short wait when no worker is reachable")
+        self.assertEqual(len(env.queued()), 1)
+
+    def test_84_zero_wait_s_does_not_spin_until_deadline(self):
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0, dispatch_wait_max_s=5.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 95})
+        t0 = time.time()
+        d.tick()
+        self.assertLess(time.time() - t0, 1.0, "wait_s=0 must return without spinning")
+        self.assertEqual(len(env.queued()), 1)
+        self.assertLessEqual(rep.calls.count("nuc2"), 2, "no hot refresh loop")
+
+    def test_85_no_wait_loop_when_workers_are_at_max_jobs_cap(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": 1},
+                        "nuc3": {"local": True, "ram_gate_pct": 92, "max_jobs": 1}}, batch_launch=False,
+                       dispatch_wait_s=0.01, dispatch_wait_max_s=5.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        for i, dev in enumerate(("nuc2", "nuc3")):
+            r = mkjob("r%d" % i, queued_at=1)
+            r.update({"state": "running", "device": dev, "key": "k%d" % i,
+                      "started": time.time(), "last_progress": time.time()})
+            jobs.append(r)
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
+        t0 = time.time()
+        d.tick()
+        self.assertLess(time.time() - t0, 1.0, "at max_jobs cap there is nothing to wait for")
+        self.assertEqual(len(env.queued()), 1)
+        self.assertEqual(len(env.running()), 2)
+
+    def test_86_wait_loop_stops_when_stop_file_appears_mid_wait(self):
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=2.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 95})
+        calls = {"n": 0}
+
+        def report_and_stop(name, dev):
+            calls["n"] += 1
+            if calls["n"] >= 3:
+                (env.tmp / "base" / "STOP").write_text("stop", encoding="utf-8")
+            return {"worker_alive": True, "ram": 95 if calls["n"] <= 2 else 50,
+                    "at": time.time(), "pending": []}
+
+        env.patch("report", report_and_stop)
+        t0 = time.time()
+        d.tick()
+        self.assertEqual(len(env.running()), 0, "no launch after STOP appears during the wait")
+        self.assertEqual(len(env.queued()), 1)
+        self.assertLess(time.time() - t0, 1.0, "STOP ends the wait loop at once")
+
+    def test_87_wait_loop_stops_when_enabled_flips_false_mid_wait(self):
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=2.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 95})
+        calls = {"rep": 0, "off": False}
+
+        def cfg_live():
+            c2 = copy.deepcopy(cfg)
+            if calls["off"]:
+                c2["enabled"] = False
+            return c2
+
+        def report_and_flip(name, dev):
+            calls["rep"] += 1
+            if calls["rep"] >= 3:
+                calls["off"] = True
+                return {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}
+            return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": []}
+
+        env.patch("cfg", cfg_live)
+        env.patch("report", report_and_flip)
+        t0 = time.time()
+        d.tick()
+        self.assertEqual(len(env.running()), 0, "enabled:false mid-wait must stop the launch even when RAM frees")
+        self.assertEqual(len(env.queued()), 1)
+        self.assertLess(time.time() - t0, 1.0, "kill switch ends the wait at once")
+
+    def test_88_wait_loop_stops_when_paused_appears_mid_wait(self):
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=2.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 95})
+        calls = {"n": 0}
+
+        def report_and_pause(name, dev):
+            calls["n"] += 1
+            if calls["n"] >= 3:
+                (env.tmp / "base" / "PAUSED").write_text("pause", encoding="utf-8")
+                return {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}
+            return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": []}
+
+        env.patch("report", report_and_pause)
+        d.tick()
+        self.assertEqual(len(env.running()), 0, "no launch after PAUSED appears during the wait")
+        self.assertEqual(len(env.queued()), 1)
+
+    def test_89_failed_launch_is_not_retried_in_a_tight_loop(self):
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=0.5)
+        jobs = [mkjob("j1", queued_at=1000), mkjob("j2", queued_at=1001)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
+        calls = {"n": 0}
+
+        def fail_launch(self_, c, j, name):
+            calls["n"] += 1
+            return False
+
+        with mock.patch.object(disp.D, "launch", fail_launch):
+            t0 = time.time()
+            d.tick()
+        self.assertLess(time.time() - t0, 0.4, "all launches failed -> return without waiting the deadline")
+        self.assertEqual(calls["n"], 2, "each job tried once per tick, no tight retry loop")
+        self.assertEqual(len(env.queued()), 2)
+        self.assertEqual(len(env.running()), 0)
+
+    def test_90_bad_numeric_config_values_fall_back(self):
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s="junk", dispatch_wait_max_s=None)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
+        d.tick()
+        self.assertEqual(len(env.running()), 1, "bad numeric config falls back to defaults")
+        self.assertEqual(disp._num(float("inf"), 5), 5.0, "non-finite values fall back")
+        self.assertEqual(disp._num("Infinity", 5), 5.0)
+
+    def test_91_device_removed_mid_wait_is_not_launched_on(self):
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=0.3)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 95})
+        calls = {"nuc3": 0, "removed": False}
+
+        def cfg_live():
+            c2 = copy.deepcopy(cfg)
+            if calls["removed"]:
+                c2["devices"].pop("nuc3", None)
+            return c2
+
+        def report_and_remove(name, dev):
+            if name == "nuc3":
+                calls["nuc3"] += 1
+                if calls["nuc3"] >= 2:
+                    calls["removed"] = True
+                    return {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}
+            return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": []}
+
+        env.patch("cfg", cfg_live)
+        env.patch("report", report_and_remove)
+        d.tick()
+        self.assertEqual(len(env.running("nuc3")), 0, "removed device must not launch")
+        self.assertEqual(len(env.running("nuc2")), 0, "remaining device is still at 95%")
+        self.assertEqual(len(env.queued()), 1)
+
+    def test_92_removed_device_and_disabled_other_no_launch(self):
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=0.3)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 95})
+        calls = {"nuc3": 0, "switched": False}
+
+        def cfg_live():
+            c2 = copy.deepcopy(cfg)
+            if calls["switched"]:
+                c2["devices"].pop("nuc3", None)
+                c2["devices"]["nuc2"]["disabled"] = True
+            return c2
+
+        def report_and_switch(name, dev):
+            if name == "nuc3":
+                calls["nuc3"] += 1
+                if calls["nuc3"] >= 2:
+                    calls["switched"] = True
+            ram = 50 if calls["switched"] else 95
+            return {"worker_alive": True, "ram": ram, "at": time.time(), "pending": []}
+
+        env.patch("cfg", cfg_live)
+        env.patch("report", report_and_switch)
+        d.tick()
+        self.assertEqual(len(env.running("nuc3")), 0, "removed device must not launch")
+        self.assertEqual(len(env.running("nuc2")), 0, "disabled device must not launch")
+        self.assertEqual(len(env.queued()), 1)
+
+    def test_93_wait_loop_rereads_worker_whose_report_was_dropped_by_failed_push(self):
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=1.0)
+        jobs = [mkjob("j1", queued_at=1000), mkjob("j2", queued_at=1001)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 95})
+        state = {"failed_once": False}
+
+        def flaky_push(name, dev, key, src):
+            env.pushes.append((name, key))
+            if name == "nuc2" and not state["failed_once"]:
+                state["failed_once"] = True
+                return False
+            return True
+
+        env.patch("push_brief", flaky_push)
+        t0 = time.time()
+        d.tick()
+        self.assertLess(time.time() - t0, 1.0)
+        self.assertEqual(len(env.running("nuc2")), 1, "second piece must launch once nuc2 is re-read")
+        self.assertEqual(len(env.queued()), 1, "j1 failed this tick and waits for the next tick")
+        self.assertEqual([n for n, _ in env.pushes].count("nuc2"), 2)
 
 
 if __name__ == "__main__":
