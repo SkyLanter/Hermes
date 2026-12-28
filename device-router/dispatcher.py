@@ -1673,18 +1673,23 @@ class D:
         launches = 0
         failed = set()  # jobs whose launch() failed this tick; never retried in a tight loop
         base_cfg = c
+        last_live = {"cfg": base_cfg}
 
         def live_cfg():
             # Production tick() passes live_cfg_from_file=True so every pass re-reads config.json: a device
             # removed, disabled or given a lower gate during the wait takes effect at once. A direct caller
-            # (a one-off dispatch_ready(cfg) in tests) keeps the config it passed.
+            # (a one-off dispatch_ready(cfg) in tests) keeps the config it passed. On a transient read error
+            # keep the last good live config, never the pre-edit base config.
             if not live_cfg_from_file:
                 return base_cfg
             try:
                 live = cfg()
             except Exception:
-                return base_cfg
-            return live if isinstance(live, dict) else base_cfg
+                return last_live["cfg"]
+            if isinstance(live, dict):
+                last_live["cfg"] = live
+                return live
+            return last_live["cfg"]
 
         while True:
             c = live_cfg()
@@ -1741,7 +1746,9 @@ class D:
             left = deadline - time.monotonic()
             if left <= 0:
                 return launches
-            self.refresh_reports(c, only_alive=True, wait_candidates=True, timeout_s=left)
+            # Cap one mid-wait read so a single slow worker cannot eat the whole remaining budget and
+            # block a launch on another worker whose reply already arrived.
+            self.refresh_reports(c, only_alive=True, wait_candidates=True, timeout_s=min(left, 1.0))
 
     def dispatch_ready(self, c, live_cfg_from_file=False):
         """Dispatch queued pieces to whichever worker has room, using the live RAM reading and the 92% gate.
@@ -1759,17 +1766,22 @@ class D:
         if not c.get("batch_launch", False):
             return self._dispatch_one_at_a_time(c, live_cfg_from_file=live_cfg_from_file)
         base_cfg = c
+        last_live = {"cfg": base_cfg}
 
         def live_cfg():
             # Same live config re-read as the one-at-a-time path: tick() passes live_cfg_from_file=True so
-            # a device removed, disabled or given a lower gate during the wait takes effect at once.
+            # a device removed, disabled or given a lower gate during the wait takes effect at once. On a
+            # transient read error keep the last good live config, never the pre-edit base config.
             if not live_cfg_from_file:
                 return base_cfg
             try:
                 live = cfg()
             except Exception:
-                return base_cfg
-            return live if isinstance(live, dict) else base_cfg
+                return last_live["cfg"]
+            if isinstance(live, dict):
+                last_live["cfg"] = live
+                return live
+            return last_live["cfg"]
 
         wait_s = max(0.0, _num(c.get("dispatch_wait_s"), DISPATCH_WAIT_S))
         wait_max = min(max(0.0, _num(c.get("dispatch_wait_max_s"), DISPATCH_WAIT_MAX_S)), 30.0)
@@ -1852,7 +1864,7 @@ class D:
             left = deadline - time.monotonic()
             if left <= 0:
                 return launches
-            self.refresh_reports(c, only_alive=True, wait_candidates=True, timeout_s=left)
+            self.refresh_reports(c, only_alive=True, wait_candidates=True, timeout_s=min(left, 1.0))
 
     def tick(self):
         c = cfg()

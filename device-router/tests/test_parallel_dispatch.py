@@ -1451,12 +1451,18 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
     def test_101_wait_s_at_or_above_wait_max_still_does_a_bounded_reread(self):
         cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=4.0, dispatch_wait_max_s=3.0)
         jobs = [mkjob("j1", queued_at=1000)]
-        env, d, rep = self.make(cfg, jobs, {"nuc2": [95, 95, 50, 50], "nuc3": 95})
-        t0 = time.time()
-        d.tick()
+        env, d, rep = self.make(cfg, jobs, {"nuc2": [95, 50, 50, 50], "nuc3": 95})
+        sleeps = []
+
+        def fake_sleep(s):
+            sleeps.append(s)  # no real wall-clock wait; the test only checks the sleep stays inside the budget
+
+        with mock.patch.object(disp.time, "sleep", fake_sleep):
+            d.tick()
         self.assertEqual(len(env.running()), 1, "a sleep must not consume the whole deadline and skip the read")
         self.assertEqual(len(env.queued()), 0)
-        self.assertLess(time.time() - t0, 4.0)
+        self.assertEqual(len(sleeps), 1)
+        self.assertLess(sleeps[0], 3.0, "sleep must leave part of the wait_max budget for the bounded re-read")
         self.assertGreaterEqual(len(rep.calls), 4, "initial 2 reads plus the bounded re-read after sleep")
 
     def test_102_config_disabled_during_sleep_stops_before_refresh_and_launch(self):
