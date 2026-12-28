@@ -568,12 +568,13 @@ class Round3FixTests(unittest.TestCase):
             j = mkjob(jid, queued_at=2000 + i)
             d.jobs[jid] = j
             d.reports["nuc2"] = {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": free,
-                                 "worker_alive": True, "at": time.time() + 2000 + i}
+                                 "worker_alive": True, "at": time.time() + 1.0}
             self.assertTrue(d.launch(cfg, j, "nuc2"), jid)
             self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.35, places=6)
             free = round(free - 0.15, 4)
+            # Reading inside the job warm-up window: only the observed drop releases.
             d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": free,
-                                   "worker_alive": True, "at": time.time() + 3000 + i})
+                                   "worker_alive": True, "at": time.time() + 1.0})
             self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.20, places=6)
             self.assertAlmostEqual(d.job_res_gb[jid]["gb"], 0.20, places=6)
             j["state"] = "done"
@@ -867,6 +868,130 @@ class Round5FixTests(unittest.TestCase):
                                            reserve_gb=1.2, job_ram_gb=0.35, gate=92.0)
                 self.assertEqual(sz["slots"], slots, (total, ram))
                 self.assertEqual(sz["allowed"], slots > 0, (total, ram))
+
+
+
+class MeasuredJobSizeTests(unittest.TestCase):
+    """The live RAM-gate retry: a fixed 0.35 GB admitted size against jobs that really use
+    0.15 GB stopped the burst 5-9 points below the 92% gate with reservations left holding
+    0.20 GB per job. Admission now calibrates to the measured drop and releases a job's
+    leftover reservation once a reading taken after the 4 s warm-up includes its memory."""
+
+    def test_33_observed_drop_calibrates_job_ram_below_default(self):
+        env = Env(SizeModel(50.0, 0.15), [])
+        self.addCleanup(env.close)
+        d, cfg = env.d, env.cfg
+        now = time.time()
+        d.last_free_gb = {"nuc2": 8.0}
+        d.observed_job_gb = {}
+        d.cal_anchor = {}
+        d.job_res_gb = {}
+        d.reserved_gb = {}
+        # Anchor reading before any job runs.
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 8.0,
+                               "worker_alive": True, "at": now - 6.0})
+        for i in range(6):
+            j = mkjob("cal%d" % i)
+            j["state"] = "running"
+            j["device"] = "nuc2"
+            d.jobs[j["id"]] = j
+            d.job_res_gb[j["id"]] = {"device": "nuc2", "gb": 0.35, "t": now - 5.0}
+        d.reserved_gb["nuc2"] = 6 * 0.35
+        # Steady-state reading after warm-up: free fell 0.90 GB for 6 new jobs = 0.15 GB each.
+        d._set_report("nuc2", {"ram": 55.625, "ram_total_gb": 16.0, "mem_free_gb": 7.10,
+                               "worker_alive": True, "at": now})
+        self.assertAlmostEqual(d.observed_job_gb["nuc2"], 0.15, places=3)
+        sz = d._sizing(cfg, "nuc2")
+        self.assertAlmostEqual(sz["job_ram_gb"], 0.15 * disp.JOB_CAL_MARGIN, places=2)
+        self.assertLess(sz["job_ram_gb"], 0.35)
+        # A reported drop of 0.15 GB per job never raises admission above the 0.35 GB ceiling.
+        d.observed_job_gb["nuc2"] = 0.5
+        self.assertEqual(d._effective_job_ram_gb(cfg, "nuc2"), 0.35)
+
+    def test_34_leftover_reservation_released_when_reading_after_warmup(self):
+        env = Env(SizeModel(50.0, 0.35), [mkjob("w0")])
+        self.addCleanup(env.close)
+        d, cfg = env.d, env.cfg
+        env.model.allocate = lambda: None
+        now = time.time()
+        d.reports["nuc2"] = {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 8.0,
+                             "worker_alive": True, "at": now}
+        self.assertTrue(d.launch(cfg, d.jobs["w0"], "nuc2"))
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.35, places=6)
+        # Reading 1 s after launch (inside warm-up), no drop: reservation stays.
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 8.0,
+                               "worker_alive": True, "at": now + 1.0})
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.35, places=6)
+        # Reading JOB_WARMUP_S after launch includes the job's memory: leftover is released.
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 7.85,
+                               "worker_alive": True, "at": now + disp.JOB_WARMUP_S + 0.5})
+        self.assertNotIn("nuc2", d.reserved_gb)
+        self.assertFalse(d.job_res_gb)
+
+    def test_35_burst_of_light_jobs_fills_to_92_gate_and_holds(self):
+        # 16 GB worker at 50%, real jobs 0.15 GB each (NUC 3 measured Hermes job processes).
+        # Old fixed 0.35 sizing stopped around 85-88% with 0.20 GB phantom per job. With
+        # calibration + warm-up release the burst climbs to the 92% gate, stays under it,
+        # keeps the 1.2 GB reserve and leaves no queued piece idle while a slot is free.
+        # Deterministic fake clock: one reading per simulated second, no wall-clock sleeps.
+        model = SizeModel(50.0, 0.15)
+        env = Env(model, [mkjob("f%02d" % i, queued_at=1000 + i) for i in range(60)])
+        self.addCleanup(env.close)
+        d, cfg = env.d, env.cfg
+
+        class FakeClock:
+            def __init__(self):
+                self.t = 1000000.0
+            def time(self):
+                return self.t
+            def monotonic(self):
+                return self.t
+            def sleep(self, s):
+                self.t += float(s)
+            def strftime(self, *a):
+                return time.strftime(*a)
+
+        clock = FakeClock()
+        env.patch("time", clock)
+        orig_report = model.report
+        def report_at(name, dev):
+            rep = orig_report(name, dev)
+            rep["at"] = clock.t
+            return rep
+        model.report = report_at
+
+        def read():
+            d._set_report("nuc2", model.report("nuc2", {}), total_hint=16.0)
+
+        read()  # anchor reading before any job runs
+        idle_steps = 0
+        for _ in range(120):
+            queued = [j for j in d.jobs.values() if j["state"] == "queued"]
+            if not queued:
+                break
+            slots = d._sizing(cfg, "nuc2")["slots"]
+            launched = 0
+            for j in queued[:slots]:
+                if d.launch(cfg, j, "nuc2"):
+                    launched += 1
+            clock.t += 1.0
+            read()
+            if launched == 0:
+                idle_steps += 1
+                if idle_steps >= 12:
+                    break
+            else:
+                idle_steps = 0
+        peak = max(model.reads)
+        self.assertGreaterEqual(peak, 90.8, "burst fills to the 92%% gate (peak %.2f%%)" % peak)
+        self.assertLess(peak, 92.0, "never crosses the 92%% gate (peak %.2f%%)" % peak)
+        self.assertGreaterEqual(model.free_gb(), 1.2, "1.2 GB reserve kept free at peak")
+        self.assertGreaterEqual(len(env.running()), 40)
+        self.assertLess(len(env.running()), 60, "not every queued piece can fit; stops at gate")
+        ok, why = d.can_take(cfg, "nuc2")
+        self.assertFalse(ok, "no queued piece is admitted while at the gate: " + why)
+        self.assertEqual(len([j for j in d.jobs.values() if j["state"] == "queued"]),
+                         60 - len(env.running()))
 
 
 def main():

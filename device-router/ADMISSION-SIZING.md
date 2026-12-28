@@ -50,12 +50,25 @@ covered jobs launched moments ago whose memory had not yet appeared in the live 
 - Reservations are held per job (`D.job_res_gb`: job id -> device + outstanding GB + launch time)
   and persisted in dispatcher-state.json (`save()`), rebuilt into `reserved_gb` on start.
   Persisted entries are sanitized on load: non-finite, negative or unparseable sizes are skipped
-  and dropped from the ledger. Released two ways: (1) a free-RAM drop against a real usable
-  report in `_set_report`, and (2) when the job leaves running (`_release_job_reservation` on
+  and dropped from the ledger. Released three ways: (1) a free-RAM drop against a real usable
+  report in `_set_report`, (2) when the job leaves running (`_release_job_reservation` on
   done, failed, needs-fix, requeued, stalled, cancelled, dropped, paused) or after
   `RESERVATION_TTL_S` = 60 s warm-up (`_reconcile_job_reservations` in `_sizing`; a missing,
-  non-numeric or non-finite timestamp counts as expired). A job that finishes early, uses less
-  than its reservation, or gets replaced in churn never leaves a reservation stuck.
+  non-numeric or non-finite timestamp counts as expired), and (3) once a usable reading taken
+  `JOB_WARMUP_S` = 4 s or more after the launch is stored: that reading already includes the
+  job's real memory in free RAM, so its leftover reservation is released in full. A job that
+  finishes early, uses less than its reservation, or gets replaced in churn never leaves a
+  reservation stuck.
+- Measured per-job sizing (`D._effective_job_ram_gb`, `D.observed_job_gb`): the admitted size
+  starts at the configured/default ceiling (0.35 GB) and is calibrated DOWN to the measured
+  per-job RAM on each worker. When no reservation is outstanding (steady state), `_set_report`
+  compares free RAM and running job count with the previous such reading; the free-RAM drop per
+  new running job is kept as an EWMA (`observed_job_gb`, persisted) and multiplied by
+  `JOB_CAL_MARGIN` = 1.15, clamped to [0.05 GB, configured ceiling]. Readings during process
+  start-up are skipped (memory still ramping in). This is the live RAM-gate retry fix: a fixed
+  0.35 GB admitted size against real Hermes jobs using ~0.10-0.15 GB on NUC 3 stopped a burst
+  5-9 points below the 92% gate (peak 84.5-88.6%) with 0.20 GB phantom held per job; with the
+  calibration and warm-up release a burst fills to the 92% gate and holds there.
 - The release baseline `D.last_free_gb` never rises while reservations are outstanding
   (`min(base, new_free)`), so a RAM rise followed by a fall cannot release the same
   reservation twice; the baseline resets once the reservation reaches zero. The baseline also

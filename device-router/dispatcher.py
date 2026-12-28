@@ -61,6 +61,9 @@ RAM_GATE_MAX = 92.0        # no job is launched at or above this live RAM percen
 RAM_RESERVE_GB = 1.2       # hard minimum free RAM kept on every worker (Boss Dec 25: 1.2 GB reserve)
 DEFAULT_JOB_RAM_GB = 0.35  # admitted-size of one Hermes job (measured RSS 0.1-0.4 GB on a 15.5 GB worker)
 RESERVATION_TTL_S = 60.0   # a job reservation older than this releases (warm-up; memory already in readings)
+JOB_WARMUP_S = 4.0         # a usable reading this long after launch already includes that job's memory
+JOB_CAL_MIN_GB = 0.05      # measured per-job RAM floor (matches the sanitize floor)
+JOB_CAL_MARGIN = 1.15      # safety margin over measured per-job RAM (never above the admitted ceiling)
 DEFAULT_RAM_TOTAL_GB = 8.0  # conservative fallback total when neither report nor config gives RAM size
 DISPATCH_WAIT_S = 0.25     # short wait between live RAM re-checks when all workers are full
 MAX_PUSH_PER_DEVICE = 6    # concurrent brief pushes per worker: below OpenSSH MaxStartups default 10
@@ -793,6 +796,9 @@ class D:
         self.reports = {}
         self.job_res_gb = st.get("job_res_gb", {}) if isinstance(st.get("job_res_gb"), dict) else {}
         self.reserved_gb = {}                   # device -> admitted job RAM not yet visible in a live reading
+        obs = st.get("observed_job_gb", {})
+        self.observed_job_gb = obs if isinstance(obs, dict) else {}  # device -> measured GB per running job (EWMA)
+        self.cal_anchor = {}                    # device -> last steady-state (free GB, running jobs) for calibration
         clean_ledger = {}
         for jid, ent in self.job_res_gb.items():
             if not isinstance(ent, dict):
@@ -848,7 +854,8 @@ class D:
 
     def save(self):
         sj(STATEF, {"jobs": self.jobs, "last_launch": self.last_launch,
-                    "job_res_gb": getattr(self, "job_res_gb", {})})
+                    "job_res_gb": getattr(self, "job_res_gb", {}),
+                    "observed_job_gb": getattr(self, "observed_job_gb", {})})
 
     def jstatus(self, j):
         sj(SHARED / j["id"] / "status.json", {k: v for k, v in j.items() if k != "brief_path"})
@@ -1172,13 +1179,32 @@ class D:
         role = str(dev.get("role") or "").strip().lower()
         return role == "head" or role.startswith("head ")
 
+    def _effective_job_ram_gb(self, c, name):
+        """Admitted RAM per job for sizing and reservations.
+
+        Starts at the configured/default ceiling (0.35 GB) and is calibrated DOWN to the measured
+        per-job RAM on this worker (EWMA of observed free-RAM drops per new running job, times a
+        safety margin) once a reading shows how much a job really uses. The measured value never
+        raises admission above the configured ceiling, so a worker with heavier jobs stays capped.
+        """
+        base = job_ram_gb_for(c, name)
+        obs = (getattr(self, "observed_job_gb", {}) or {}).get(name)
+        try:
+            obs = float(obs)
+        except (TypeError, ValueError):
+            return base
+        if not math.isfinite(obs) or obs <= 0:
+            return base
+        est = max(JOB_CAL_MIN_GB, obs * JOB_CAL_MARGIN)
+        return max(JOB_CAL_MIN_GB, min(base, est))
+
     def _sizing(self, c, name, rep=None, extra_reserved_gb=0.0):
         """RAM-sized admission for a worker: live reading in GB minus the 1.2 GB reserve floor and
         reservations held for already-launched jobs whose memory is not yet in the reading."""
         rep = rep if rep is not None else (self.reports.get(name) or {})
         dev = (c.get("devices", {}) or {}).get(name) or {}
         self._reconcile_job_reservations()
-        return admission_sizing(rep, reserve_gb=reserve_gb_for(c, name), job_ram_gb=job_ram_gb_for(c, name),
+        return admission_sizing(rep, reserve_gb=reserve_gb_for(c, name), job_ram_gb=self._effective_job_ram_gb(c, name),
                                 gate=RAM_GATE_MAX,
                                 reserved_gb=getattr(self, "reserved_gb", {}).get(name, 0.0) + float(extra_reserved_gb or 0.0),
                                 total_hint=dev.get("ram_total_gb"))
@@ -1244,7 +1270,7 @@ class D:
         best = None
         for pos, name in enumerate(order):
             in_batch = int(extra.get(name, 0))
-            ok, why = self.can_take(c, name, extra_reserved_gb=in_batch * job_ram_gb_for(c, name))
+            ok, why = self.can_take(c, name, extra_reserved_gb=in_batch * self._effective_job_ram_gb(c, name))
             if not ok:
                 continue
             running = sum(1 for x in self.jobs.values() if x["state"] == "running" and x.get("device") == name) + in_batch
@@ -1323,7 +1349,7 @@ class D:
         if not hasattr(self, "job_res_gb"):
             self.job_res_gb = {}
         self._release_job_reservation(j)  # a re-launch after requeue never double counts
-        amt = job_ram_gb_for(c, name)
+        amt = self._effective_job_ram_gb(c, name)
         self.job_res_gb[j.get("id")] = {"device": name, "gb": amt, "t": time.time()}
         self.reserved_gb[name] = self.reserved_gb.get(name, 0.0) + amt
 
@@ -1963,6 +1989,19 @@ class D:
                         and base_meta.get("src") == "pct"):
                     base = max(0.0, min(total, base * total / old_total))
                     base_meta = {"total": total, "src": "pct"}
+            drop = 0.0
+            if not hasattr(self, "observed_job_gb"):
+                self.observed_job_gb = {}
+            if not hasattr(self, "cal_anchor"):
+                self.cal_anchor = {}
+            rep_at = None
+            try:
+                rep_at = float(rep.get("at"))
+                if not math.isfinite(rep_at) or rep_at <= 0:
+                    rep_at = None
+            except (TypeError, ValueError):
+                rep_at = None
+            ledger_now = getattr(self, "job_res_gb", None) or {}
             if base is not None and self.reserved_gb.get(name, 0.0) > 0:
                 cur = self.reserved_gb.get(name, 0.0)
                 drop = max(0.0, base - nf)
@@ -1974,6 +2013,46 @@ class D:
                     else:
                         self.reserved_gb.pop(name, None)
                     self._consume_job_reservations(name, released)
+            # A usable reading taken JOB_WARMUP_S or more after a job's launch already includes that
+            # job's real memory in free RAM, so its leftover reservation is released in full.
+            if rep_at is not None:
+                for jid, ent in list(ledger_now.items()):
+                    if ent.get("device") != name:
+                        continue
+                    try:
+                        lt = float(ent.get("t") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if lt + JOB_WARMUP_S <= rep_at:
+                        self._release_job_reservation(jid)
+            # Calibrate the admitted per-job RAM from steady-state readings only: when no
+            # reservation is outstanding (every launched job's memory is already in free RAM),
+            # compare free RAM and running job count with the previous such reading. A default
+            # 0.35 GB reservation against jobs that really use ~0.1-0.15 GB stopped a burst
+            # several points below the 92% gate; the measured EWMA (times a margin) fills it.
+            # Early readings during process start-up are skipped (memory still ramping in).
+            if self.reserved_gb.get(name, 0.0) <= 1e-9:
+                running_now = 0
+                for j in (getattr(self, "jobs", {}) or {}).values():
+                    if j.get("state") == "running" and j.get("device") == name:
+                        running_now += 1
+                anchor = self.cal_anchor.get(name)
+                if not isinstance(anchor, dict):
+                    self.cal_anchor[name] = {"free": nf, "running": running_now}
+                else:
+                    djobs = running_now - int(anchor.get("running") or 0)
+                    dfree = float(anchor.get("free") or nf) - nf
+                    if djobs > 0 and dfree > 0:
+                        sample = min(1.0, max(JOB_CAL_MIN_GB, dfree / float(djobs)))
+                        old = self.observed_job_gb.get(name)
+                        try:
+                            old = float(old)
+                            if not math.isfinite(old) or old <= 0:
+                                old = None
+                        except (TypeError, ValueError):
+                            old = None
+                        self.observed_job_gb[name] = sample if old is None else round(0.5 * old + 0.5 * sample, 4)
+                    self.cal_anchor[name] = {"free": nf, "running": running_now}
             # The baseline never rises while reservations are still outstanding: a free-RAM rise
             # must not let a later fall release the same reservation again (RAM oscillation).
             still = self.reserved_gb.get(name, 0.0)
