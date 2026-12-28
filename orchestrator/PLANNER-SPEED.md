@@ -48,14 +48,14 @@ This works in the normal mode and in both proactive critical sections.
 
 After a manager failure the orchestrator used to wait `60 * 2 ** (tries - 1)` seconds
 (60s, 120s, 240s, 480s, 960s) before retrying a handoff. In proactive mode the retry mark
-now uses `retry_delay` (base 0.35s doubling to a 2.0s cap, up to 0.25s jitter, hard
-ceiling 5.0s; see section 6), so a transient manager error no longer parks an
-instruction for up to 16 minutes. `planner_speed.inbox_backoff_seconds` (2s, 4s, 8s,
-16s, then 30s) is kept for its existing tests; `process_inbox` no longer calls it.
-The existing `tries < 6` cap is unchanged: after six failed manager calls the handoff is
-marked failed, a blocked plan is saved, and no more retries happen. So a persistently
-failing manager is tried at most 6 times, and the short waits only shorten a transient
-outage.
+now uses `retry_delay` for the first three tries (base 0.35s doubling to a 2.0s cap, up
+to 0.25s jitter, hard ceiling 5.0s; see section 6), so a short manager error retries
+within a couple of seconds. After that the wait grows (60s, 120s, 240s, then 300s) and
+the mark is retired after `MANAGER_RETRY_MAX_TRIES` (12) attempts or 10 minutes
+(`MANAGER_RETRY_WINDOW_S`), so a few-second outage no longer permanently blocks a job
+and a long outage still escalates once to a blocked plan and a `.failed` handoff.
+`planner_speed.inbox_backoff_seconds` (2s, 4s, 8s, 16s, then 30s) is kept for its
+existing tests; `process_inbox` no longer calls it.
 
 ## Tradeoffs (accepted)
 
@@ -162,15 +162,22 @@ a sub-second watch plus a reconciliation sweep:
 
 ## 6. Fast capped retry backoff (PR #24)
 
-- Report `retry_later` waits 0.5, 1, 2, 4 s (cap 4 s), not 60 s doubling to 6 h.
-- Proactive manager-outage retry mark uses `retry_delay`: base 0.35 s, doubling to a
-  2.0 s cap, up to 0.25 s jitter, hard ceiling 5.0 s (`retry-config.json` values are
-  clamped to the 5.0 s ceiling). The `tries < 6` cap and one escalation event are
-  unchanged; `planner_speed.inbox_backoff_seconds` is kept for its existing tests.
+- Report `retry_later` starts fast (0.5, 1, 2, 4 s) then keeps doubling up to the 6 h
+  cap (`REPORT_RETRY_MAX_S`), so a refused send is never hammered every few seconds
+  forever.
+- Proactive manager-outage retry mark: the first three tries use `retry_delay` (base
+  0.35 s, doubling to a 2.0 s cap, up to 0.25 s jitter, hard ceiling 5.0 s;
+  `retry-config.json` values are clamped to the 5.0 s ceiling). Later tries wait 60, 120,
+  240, then 300 s, with up to 12 outer tries inside a 10 minute window
+  (`MANAGER_RETRY_WINDOW_S`); after that one blocked plan and `.failed` handoff are
+  recorded. The blocked plan is saved before the handoff is moved. A failed plan save
+  with no plan file is routed through the same bounded handling, never re-asked on
+  every sweep. Same-goal or same-fingerprint handoffs with different ids in one batch
+  are planned once. `planner_speed.inbox_backoff_seconds` is kept for its existing tests.
 
 ## Tests for PR #24 additions
 
-- `tests/test_inbox_tick.py` (29 tests): watch pickup, sweep and startup recovery,
+- `tests/test_inbox_tick.py` (34 tests): watch pickup, sweep and startup recovery,
   atomic claim (empty in-progress claim not stolen, 8 concurrent reclaimers one winner),
   orphan dead-PID claim recovery, live claim not actionable and stale live-PID claim
   actionable again, singleton lock, safe shutdown, `--watch` CLI stop file, malformed
@@ -180,17 +187,22 @@ a sub-second watch plus a reconciliation sweep:
   env applied in-process, fallback to subprocess after an in-process failure,
   max_ticks counted on a monotonic total past the history cap, stop re-check before a tick,
   invalid UTF-8 inbox file rejected while the watcher survives, blocked plan slow cadence,
-  pending check only when a tick is due, future-mtime malformed file does not stall.
-- `tests/test_manager_parallel_planning.py` (19 tests): prompt sizes, same plan JSON per
+  pending check only when a tick is due, future-mtime malformed file does not stall,
+  change during the settle poll not lost, invalid file rejected after the 1 s window
+  with a long sweep, busy (124) tick backoff, env None unsets and restores, second root
+  refused while another root's tick is alive.
+- `tests/test_manager_parallel_planning.py` (21 tests): prompt sizes, same plan JSON per
   work id in sequential vs parallel, speedup, bounded concurrency, duplicate work id,
   per-item failure, pool fallback, atomic claim, CLI end to end, per-item prompt cleanup,
   sequential saves before the next call, parallel saves the fast plan while a slow call runs,
   pool item failures spend one manager round, parallel workers share one recent_work snapshot,
-  a failed replace after save never re-plans (pool and fallback paths), shared snapshot test
-  with more jobs than workers.
-- `tests/test_retry_backoff.py` (10 tests): defaults and caps, config clamp, malformed
+  a failed replace after save never re-plans (pool and fallback paths, move can fail
+  twice), shared snapshot test with more jobs than workers, same-goal different ids in
+  one batch planned once, failed plan save bounded and never re-asks the manager.
+- `tests/test_retry_backoff.py` (12 tests): defaults and caps, config clamp, malformed
   non-dict config falls back to defaults, high-tries overflow clamp, report retry ladder,
-  fast proactive mark, bounded retries escalate once, non-proactive blocks.
+  fast proactive mark, bounded retries escalate once, non-proactive blocks, outage
+  survives minutes after fast tries, outage gives up after the time window.
 - Full suite: `PYTHONPATH=tests/stubs python -m unittest discover -s tests -p "test_*.py"`
   ran 316 tests, OK. `python -m unittest discover -s orchestrator/tests` ran 374 tests with
   1 pre-existing order-dependent error (test_pr_review_loop review_runner stub pollution)

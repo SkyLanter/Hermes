@@ -242,9 +242,9 @@ class ParallelPlanning(Base):
 
     def test_parallel_item_failures_spend_one_manager_round(self):
         root = self.make_root(2, "W-pf")
-        for f in (root / "orchestrator" / "inbox").glob("W-pf-*.json"):
+        for i, f in enumerate(sorted((root / "orchestrator" / "inbox").glob("W-pf-*.json")), 1):
             ins = json.loads(f.read_text(encoding="utf-8"))
-            ins["goal"] = "BAD job"
+            ins["goal"] = f"BAD job {i}"  # distinct goals so both are real jobs, not duplicates
             f.write_text(json.dumps(ins), encoding="utf-8")
         cmd, calls = self.manager_cmd(root, delay=0.05, fail_substr="BAD")
         orchestrator.process_inbox(root, cmd, 30, noop, plan_concurrency=4)
@@ -343,7 +343,7 @@ class ParallelPlanning(Base):
         state = {"failed": 0}
 
         def flaky(src, dst):
-            if str(src).replace("\\", "/").endswith("inbox/W-rep-2.json") and state["failed"] == 0:
+            if str(src).replace("\\", "/").endswith("inbox/W-rep-2.json") and state["failed"] < 2:
                 state["failed"] += 1
                 raise PermissionError("locked by antivirus")
             return real(src, dst)
@@ -358,10 +358,16 @@ class ParallelPlanning(Base):
         self.assertTrue(target.exists(), "the handoff stays in the inbox for the next tick to move")
         self.assertFalse(list((root / "orchestrator" / "inbox").glob("*.failed")))
         self.assertEqual(list((root / "orchestrator" / "inbox").glob("*.retry")), [])
-        # next tick: the plan exists, so the file is only moved and the manager is not called again
-        orchestrator.process_inbox(root, cmd, 30, noop, plan_concurrency=4)
+        # next tick: the plan exists, so the file is only moved and the manager is not called again.
+        # The move fails a second time: the tick must survive and the handoff stays for the tick after.
+        with mock.patch("os.replace", flaky):
+            orchestrator.process_inbox(root, cmd, 30, noop, plan_concurrency=4)
         self.assertEqual(len([l for l in self.call_lines(calls) if l.startswith("START")]), 4)
-        self.assertFalse(target.exists(), "the next tick moves the leftover handoff")
+        self.assertTrue(target.exists(), "a second failed move must not crash or re-plan")
+        with mock.patch("os.replace", flaky):
+            orchestrator.process_inbox(root, cmd, 30, noop, plan_concurrency=4)
+        self.assertEqual(len([l for l in self.call_lines(calls) if l.startswith("START")]), 4)
+        self.assertFalse(target.exists(), "the third tick moves the leftover handoff")
 
     def test_replace_failure_in_fallback_path_keeps_saved_plan(self):
         root = self.make_root(3, "W-fb")
@@ -424,6 +430,43 @@ class ParallelPlanning(Base):
         self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace")[-400:])
         self.assertEqual(len(self.plan_rows(root)), 2)
         self.assertEqual(len(list((root / "test-queue").glob("*.md"))), 2)  # phase-1 work brief per job
+
+
+    def test_same_goal_different_ids_in_one_batch_planned_once(self):
+        root = self.make_root(0)
+        self.write_handoff(root, "W-goal-1", "same goal text")
+        self.write_handoff(root, "W-goal-2", "same goal text")
+        calls = root / "calls.tsv"
+        cmd, calls = self.manager_cmd(root, delay=0.02)
+        orchestrator.process_inbox(root, cmd, 30, noop, plan_concurrency=4)
+        starts = [l for l in self.call_lines(calls) if l.startswith("START")]
+        self.assertEqual(len(starts), 1, "one manager call for same-goal jobs in one batch")
+        self.assertEqual(len(self.plan_rows(root)), 1, "only one plan is created for the same goal")
+        self.assertFalse((root / "orchestrator" / "inbox" / "W-goal-2.json").exists(),
+                         "the duplicate handoff moves on once the owner plan exists")
+
+    def test_failed_plan_save_is_bounded_and_never_reasks_manager(self):
+        root = self.make_root(1, "W-sv")
+        cmd, calls = self.manager_cmd(root, delay=0.02)
+        real = orchestrator.save_plan
+        state = {"n": 0}
+
+        def flaky_save(r, plan):
+            if state["n"] == 0:
+                state["n"] += 1
+                raise OSError("disk full")
+            return real(r, plan)
+
+        with mock.patch.object(orchestrator, "save_plan", flaky_save):
+            orchestrator.process_inbox(root, cmd, 30, noop, plan_concurrency=4)
+            self.assertEqual(len([l for l in self.call_lines(calls) if l.startswith("START")]), 1,
+                             "a failed save must not call the manager again in the same tick")
+            orchestrator.process_inbox(root, cmd, 30, noop, plan_concurrency=4)
+        self.assertEqual(len([l for l in self.call_lines(calls) if l.startswith("START")]), 1,
+                         "after a failed save the handoff is bounded (blocked), not re-planned")
+        self.assertTrue((root / "orchestrator" / "processed" / "W-sv-1.json.failed").exists(),
+                        "a non-proactive save failure escalates to a blocked plan and .failed")
+        self.assertEqual(self.plan_rows(root)["W-sv-1.json"]["state"], "blocked")
 
 
 if __name__ == "__main__":

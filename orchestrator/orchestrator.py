@@ -905,9 +905,13 @@ def ask_manager(root: Path, ins: dict, recent: str, cmd: list, timeout: int, pro
         pf.parent.mkdir(parents=True, exist_ok=True)  # parallel calls never share a prompt path
     last = "not tried"
     for _ in range(MANAGER_TRIES):
-        pf.write_text(fleet_text(PROMPT, root).format(max=MAX_SUBAGENTS, kinds=", ".join(KINDS),
+        body = fleet_text(PROMPT, root).format(max=MAX_SUBAGENTS, kinds=", ".join(KINDS),
                                     instruction=json.dumps(ins, separators=(",", ":")), recent=recent or "(none)",
-                                    error=error), encoding="utf-8")
+                                    error=error)
+        # Atomic prompt write: the manager (or a concurrent reader) never sees a half-written prompt.
+        ptmp = pf.with_name(pf.name + f".tmp{os.getpid()}.{time.time_ns()}")
+        ptmp.write_text(body, encoding="utf-8")
+        os.replace(ptmp, pf)
         try:
             menv = dict(os.environ)
             menv["HERMES_HOME"] = r"C:\hermes\home"  # manager always uses the head profile, even when a test profile (hermes-tune) called the handoff
@@ -1749,8 +1753,11 @@ RETRY_DEFAULTS = {"base_delay_s": 0.35, "max_delay_s": 2.0}
 RETRY_BACKOFF_HARD_CAP_S = 5.0
 RETRY_JITTER_MAX_S = 0.25
 REPORT_RETRY_BASE_S = 0.5
-REPORT_RETRY_MAX_S = 4.0
-RETRY_MAX_DELAY = 6 * 60 * 60  # old 6 h report cap, kept as a name only; waits are now short
+REPORT_RETRY_MAX_S = 6 * 60 * 60  # fast first retries (0.5, 1, 2, 4 s) then growth to this cap
+RETRY_MAX_DELAY = REPORT_RETRY_MAX_S
+MANAGER_RETRY_WINDOW_S = 600.0   # keep retrying a manager outage for up to 10 minutes
+MANAGER_RETRY_MAX_TRIES = 12     # outer attempts: 3 fast (0.35, 0.7, 1.4 s), then 60, 120, 240, 300 s...
+MANAGER_RETRY_SLOW_S = 60.0
 
 
 def _next_at(wait) -> float:
@@ -1788,7 +1795,9 @@ def retry_delay(tries: int, cfg: dict = None) -> float:
     cfg = cfg or RETRY_DEFAULTS
     base = float(cfg.get("base_delay_s", RETRY_DEFAULTS["base_delay_s"]))
     cap = float(cfg.get("max_delay_s", RETRY_DEFAULTS["max_delay_s"]))
-    delay = min(base * (2 ** min(max(0, int(tries) - 1), 20)), cap) if base > 0 else 0.0
+    delay = min(base * (2 ** min(max(0, int(tries) - 1), 20)), cap) if base > 0 and int(tries) >= 1 else 0.0
+    if delay <= 0:
+        return 0.0  # no jitter when the configured base is zero: zero means retry at once
     return min(delay + retry_jitter(), RETRY_BACKOFF_HARD_CAP_S)
 
 
@@ -1805,6 +1814,8 @@ def retry_later(item: Path, why: str, log):
     path = item.with_suffix(".retry")
     tries = int((read_json(path, {}) or {}).get("tries") or 0) + 1
     # Clamp the exponent: tries grows without bound while a report keeps failing.
+    # Fast first retries (0.5, 1, 2, 4 s) then growth up to the long cap, so a permanently
+    # refused send is never hammered every few seconds forever.
     delay = min(REPORT_RETRY_BASE_S * 2 ** min(tries - 1, 20), REPORT_RETRY_MAX_S)
     atomic_write(path, json.dumps({"tries": tries, "at": time.time(), "next_at": time.time() + delay, "why": why}))
     log(f"REPORT kept for retry {item.name}: try {tries}, next in {delay}s: {why}")
@@ -1933,9 +1944,13 @@ def claim_inbox_file(f: Path):
     overlapping triggers (for example a duplicate watch event) can never plan one handoff twice.
     A claim left behind by a crashed run is reclaimed at once (dead holder PID) or once it is
     older than CLAIM_STALE_S (holder PID reused by an unrelated process). Reclaiming is done
-    under a short-lived O_EXCL .reclaim lock so two reclaimers can never unlink a fresh claim.
+    under a short-lived O_EXCL .reclaim lock that carries its own owner token: a lock is taken
+    over only when its holder is dead or it is stale, takeover is an atomic os.replace, and a
+    reclaimer unlinks the lock only when its own token is still in it. Two reclaimers can
+    therefore never both enter the critical section.
     """
     mark = f.with_name(f.name + ".claim")
+    token = f"{os.getpid()} {time.time_ns()}"
 
     def create():
         try:
@@ -1954,22 +1969,55 @@ def claim_inbox_file(f: Path):
     if not mark.exists():
         return None
     lock = mark.with_name(mark.name + ".reclaim")
-    for _ in range(2):
+
+    def lock_ours():
         try:
-            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            # A crashed reclaimer may leave its lock; expire it after the grace window.
+            return lock.read_text(encoding="ascii", errors="ignore").strip() == token
+        except OSError:
+            return False
+
+    def release_lock():
+        if lock_ours():
             try:
-                if time.time() - lock.stat().st_mtime > CLAIM_EMPTY_GRACE_S:
-                    lock.unlink(missing_ok=True)
-                    continue
+                lock.unlink()
             except OSError:
                 pass
-            return None
+
+    for _ in range(3):
+        owned = False
+        try:
+            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, token.encode("ascii"))
+            finally:
+                os.close(fd)
+            owned = True
+        except FileExistsError:
+            # A crashed reclaimer may leave its lock. Take it over ONLY when its holder is dead
+            # or the lock is older than CLAIM_STALE_S, and do it by atomic replace so exactly one
+            # reclaimer wins; the winner is the one whose token is in the file afterwards.
+            try:
+                st = lock.stat()
+                pid = _claim_pid(lock)
+                holder_gone = pid is not None and pid > 0 and not _claim_holder_alive(lock)
+                if holder_gone or (time.time() - st.st_mtime > CLAIM_STALE_S):
+                    tmp = lock.with_name(lock.name + f".take{os.getpid()}.{time.time_ns()}")
+                    tmp.write_text(token, encoding="ascii")
+                    try:
+                        os.replace(tmp, lock)
+                    except OSError:
+                        try:
+                            tmp.unlink()
+                        except OSError:
+                            pass
+                    owned = lock_ours()
+            except OSError:
+                pass
+            if not owned:
+                return None
         except OSError:
             return None
         try:
-            os.close(fd)
             if not mark.exists():
                 return create()
             if claim_held(mark):
@@ -1982,7 +2030,7 @@ def claim_inbox_file(f: Path):
                 return None
             return create()
         finally:
-            lock.unlink(missing_ok=True)
+            release_lock()
     return None
 
 
@@ -2043,19 +2091,42 @@ def _manager_failed(root: Path, od: Path, e: dict, err, log):
         tries = int((wait or {}).get("tries", 0) or 0) + 1 if isinstance(wait, dict) else 1
     except (TypeError, ValueError):
         tries = 1  # malformed .retry payload: count this failure as the first, never crash
-    if proactive_on(root) and tries < 6:
-        delay = retry_delay(tries, retry_config(root))
-        atomic_write(mark, json.dumps({"tries": tries, "next_at": time.time() + delay,
+    try:
+        first = float((wait or {}).get("first_fail_at")) if isinstance(wait, dict) else None
+    except (TypeError, ValueError):
+        first = None
+    now = time.time()
+    if first is None:
+        first = now
+    # Keep the first retries fast, then grow the wait so a few-second outage is survived:
+    # up to 12 outer attempts over about 10 minutes (or until the time window is spent).
+    if proactive_on(root) and tries < MANAGER_RETRY_MAX_TRIES and (now - first) < MANAGER_RETRY_WINDOW_S:
+        if tries <= 3:
+            delay = retry_delay(tries, retry_config(root))
+        else:
+            delay = min(MANAGER_RETRY_SLOW_S * (2 ** min(tries - 4, 10)), 300.0)
+        atomic_write(mark, json.dumps({"tries": tries, "first_fail_at": first, "next_at": now + delay,
                                        "delay_s": round(delay, 3)}))
         return
-    mark.unlink(missing_ok=True)
-    os.replace(f, od / "processed" / (f.name + ".failed"))
-    save_plan(root, {"work_id": wid, "goal": ins.get("goal"), "fingerprint": ins.get("fingerprint"),
-                     "idem_key": ins.get("idem_key") or "",
-                     "decided_at": now_s(), "label": ins.get("label"), "report_to_main": ins.get("report_to_main"),
-                     "state": "blocked", "note": f"manager could not plan it: {err}"[:300],
-                     "count": 0, "briefs": []})
-    add_event(root, wid, "blocked", f"manager could not plan it: {err}")
+    try:
+        mark.unlink(missing_ok=True)
+    except OSError:
+        pass
+    # Save the blocked plan FIRST, then move the handoff: a failed move keeps the record and
+    # is logged instead of losing the failure handling for the remaining handoffs.
+    try:
+        save_plan(root, {"work_id": wid, "goal": ins.get("goal"), "fingerprint": ins.get("fingerprint"),
+                         "idem_key": ins.get("idem_key") or "",
+                         "decided_at": now_s(), "label": ins.get("label"), "report_to_main": ins.get("report_to_main"),
+                         "state": "blocked", "note": f"manager could not plan it: {err}"[:300],
+                         "count": 0, "briefs": []})
+        add_event(root, wid, "blocked", f"manager could not plan it: {err}")
+    except Exception as ex:
+        log(f"BLOCKED-SAVE-ERR {wid}: {type(ex).__name__}: {ex}")
+    try:
+        os.replace(f, od / "processed" / (f.name + ".failed"))
+    except OSError as ex:
+        log(f"MOVE-ERR {f.name}: {type(ex).__name__}: {ex}")
 
 
 def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None, plan_concurrency: int = None):
@@ -2115,6 +2186,27 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None, plan_c
                 continue
             jobs.append(e)
 
+        # Same goal or same fingerprint with a different work id in one batch: only the first
+        # (sorted) handoff is planned; the others are duplicates that move once its plan exists.
+        seen_fp, seen_goal = {}, {}
+        deduped = []
+        for e in jobs:
+            ins = e["ins"]
+            fp = str(ins.get("fingerprint") or "").strip().lower()
+            goal = " ".join(str(ins.get("goal") or "").split()).lower()
+            owner = seen_fp.get(fp) if fp else None
+            if owner is None and goal:
+                owner = seen_goal.get(goal)
+            if owner is not None:
+                e["action"], e["dup_of"] = "dup", owner
+                continue
+            if fp:
+                seen_fp[fp] = e["wid"]
+            if goal:
+                seen_goal[goal] = e["wid"]
+            deduped.append(e)
+        jobs = deduped
+
         results = {}   # wid -> (method, exc): only pool-setup failures retry sequentially
         saved_ids = set()
         if jobs:
@@ -2157,8 +2249,16 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None, plan_c
                                 _save_and_move(od, root, e, dec, log, on_plan=on_plan)
                             except Exception as sx:
                                 # The decision is made; a save/log error for one item is isolated and
-                                # never re-asks the manager or touches the other items.
+                                # never re-asks the manager or touches the other items. If no plan file
+                                # was written, route it through bounded failure handling (retry mark in
+                                # proactive mode, blocked plan otherwise) so the next tick never re-asks
+                                # the manager on every sweep without a limit.
                                 log(f"SAVE-ERR {e['wid']}: {type(sx).__name__}: {sx}")
+                                if not (od / "plans" / f"{e['wid']}.json").exists():
+                                    try:
+                                        _manager_failed(root, od, e, f"plan save failed: {sx}", log)
+                                    except Exception as fx:
+                                        log(f"SAVE-FAIL-HANDLE {e['wid']}: {type(fx).__name__}: {fx}")
                             saved_ids.add(e["wid"])
             else:
                 # Sequential (or one job): plan, save and dispatch each item before the next manager
@@ -2175,6 +2275,11 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None, plan_c
                         _save_and_move(od, root, e, dec, log, on_plan=on_plan)
                     except Exception as sx:
                         log(f"SAVE-ERR {e['wid']}: {type(sx).__name__}: {sx}")
+                        if not (od / "plans" / f"{e['wid']}.json").exists():
+                            try:
+                                _manager_failed(root, od, e, f"plan save failed: {sx}", log)
+                            except Exception as fx:
+                                log(f"SAVE-FAIL-HANDLE {e['wid']}: {type(fx).__name__}: {fx}")
                     saved_ids.add(e["wid"])
 
         # Item failures from the pool already spent MANAGER_TRIES: mark them failed (no second
@@ -2186,10 +2291,19 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None, plan_c
             if status == "fallback":
                 try:
                     dec = ask_manager(root, e["ins"], recent_work(root), cmd, timeout)
-                    _save_and_move(od, root, e, dec, log, on_plan=on_plan)
-                    continue
                 except Exception as ex:
-                    val = ex
+                    _manager_failed(root, od, e, ex, log)
+                    continue
+                try:
+                    _save_and_move(od, root, e, dec, log, on_plan=on_plan)
+                except Exception as sx:
+                    log(f"SAVE-ERR {e['wid']}: {type(sx).__name__}: {sx}")
+                    if not (od / "plans" / f"{e['wid']}.json").exists():
+                        try:
+                            _manager_failed(root, od, e, f"plan save failed: {sx}", log)
+                        except Exception as fx:
+                            log(f"SAVE-FAIL-HANDLE {e['wid']}: {type(fx).__name__}: {fx}")
+                continue
             _manager_failed(root, od, e, val, log)
 
         # Files that were not planned now: already-planned duplicates/existing move on, waited ones stay.
@@ -2198,10 +2312,14 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None, plan_c
             if e["action"] == "plan":
                 continue
             if e["action"] == "dup":
-                if (od / "plans" / f"{e['wid']}.json").exists():
-                    (od / "inbox" / (f.name + ".retry")).unlink(missing_ok=True)
-                    os.replace(f, od / "processed" / f.name)
-                    os.utime(od / "processed" / f.name)  # processed_at
+                target = e.get("dup_of") or e["wid"]
+                if (od / "plans" / f"{target}.json").exists():
+                    try:
+                        (od / "inbox" / (f.name + ".retry")).unlink(missing_ok=True)
+                        os.replace(f, od / "processed" / f.name)
+                        os.utime(od / "processed" / f.name)  # processed_at
+                    except OSError as ex:
+                        log(f"MOVE-ERR {f.name}: {type(ex).__name__}: {ex}")
                     continue
                 # The owner is still waiting on its own .retry mark (or is missing/not waiting):
                 # give the duplicate the owner's mark, or a short future retry when the owner has
@@ -2222,9 +2340,12 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None, plan_c
                     log(f"DUP-RETRY-MARK {f.name}: {ex}")
                 continue
             if e["action"] == "exists":
-                (od / "inbox" / (f.name + ".retry")).unlink(missing_ok=True)
-                os.replace(f, od / "processed" / f.name)
-                os.utime(od / "processed" / f.name)  # processed_at
+                try:
+                    (od / "inbox" / (f.name + ".retry")).unlink(missing_ok=True)
+                    os.replace(f, od / "processed" / f.name)
+                    os.utime(od / "processed" / f.name)  # processed_at
+                except OSError as ex:
+                    log(f"MOVE-ERR {f.name}: {type(ex).__name__}: {ex}")
     finally:
         for claim in claimed:
             claim.unlink(missing_ok=True)

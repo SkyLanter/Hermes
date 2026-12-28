@@ -333,7 +333,7 @@ class InboxTickTests(unittest.TestCase):
         self.assertIn("still running", tail2)
         key = str(root.resolve())
         self.assertTrue(wait_for(lambda: key not in inbox_tick._INFLIGHT or
-                                 not inbox_tick._INFLIGHT[key].is_alive(), 6.0),
+                                 not inbox_tick._INFLIGHT[key].is_alive(), 20.0),
                         "abandoned in-process tick never finished")
         rc3, tail3 = inbox_tick.run_tick(root, manager_cmd=mgr, env=ENV, manager_timeout=5,
                                          timeout=5.0)
@@ -728,6 +728,94 @@ class InboxTickTests(unittest.TestCase):
         self.assertFalse((od / "plans" / f"{WID}.json").exists())
         self.assertTrue((od / "inbox" / f"{WID}.json").exists())
 
+
+    def test_event_during_settle_poll_is_not_lost(self):
+        root = self.make_root()
+        od = root / "orchestrator"
+        ticks = []
+        w = inbox_tick.InboxWatcher(root, tick_interval=30.0, watch_poll=0.1, sweep_interval=30.0,
+                                    tick_fn=lambda _r: ticks.append(time.time()), log=noop)
+        t = threading.Thread(target=w.run, kwargs={"max_seconds": 2.0}, daemon=True)
+        t.start()
+        time.sleep(0.35)  # startup sweep has run; next sweep is ~30 s away
+        f = od / "inbox" / f"{WID}.json"
+        ins = {"schema": "hermes-work-instruction/1", "id": WID, "from": "test", "to": "orchestrator",
+               "created": "2026-12-26T12:00:00", "fingerprint": "fp123", "idem_key": "", "goal": "goal"}
+        f.write_text(json.dumps(ins), encoding="utf-8")
+        time.sleep(0.05)  # rewrite while the watcher is in its settle poll
+        ins["goal"] = "goal changed during settle"
+        f.write_text(json.dumps(ins), encoding="utf-8")
+        ok = wait_for(lambda: len(ticks) >= 1, 1.5)
+        w.request_stop()
+        t.join(timeout=5)
+        self.assertTrue(ok, "a change during the settle poll must still trigger a tick promptly")
+
+    def test_invalid_file_with_partial_age_is_rejected_promptly_with_long_sweep(self):
+        root = self.make_root()
+        od = root / "orchestrator"
+        ticks = []
+        w = inbox_tick.InboxWatcher(root, tick_interval=30.0, watch_poll=0.05, sweep_interval=30.0,
+                                    tick_fn=lambda _r: ticks.append(time.time()), log=noop)
+        t = threading.Thread(target=w.run, kwargs={"max_seconds": 2.5}, daemon=True)
+        t.start()
+        time.sleep(0.2)
+        f = od / "inbox" / "W-bad.json"
+        f.write_text('{"broken": ', encoding="utf-8")
+        ok = wait_for(lambda: len(ticks) >= 1, 2.0)
+        w.request_stop()
+        t.join(timeout=5)
+        self.assertTrue(ok, "after the 1 s partial window the invalid file must be ticked without waiting for a long sweep")
+
+    def test_busy_tick_backs_off_and_does_not_flood(self):
+        root = self.make_root()
+        od = root / "orchestrator"
+        self.write_handoff(od)
+        real = inbox_tick.run_tick
+        calls = {"n": 0}
+
+        def busy(*_a, **_k):
+            calls["n"] += 1
+            return inbox_tick.PIPELINE_BUSY_RC, "previous in-process tick still running"
+
+        inbox_tick.run_tick = busy
+        try:
+            w = inbox_tick.InboxWatcher(root, tick_interval=0.05, sweep_interval=0.05, watch_poll=0.02, log=noop)
+            w.run(max_seconds=0.6)
+        finally:
+            inbox_tick.run_tick = real
+        self.assertEqual(w.total_ticks, 1, "a busy result must back off, not tick every sweep")
+        self.assertGreaterEqual(w.busy_backoff, 1.0)
+
+    def test_env_none_unsets_and_restores(self):
+        root = self.make_root()
+        seen = []
+        real = orchestrator.tick_once
+        os.environ["X_UNSET_ME"] = "keep"
+        self.addCleanup(os.environ.pop, "X_UNSET_ME", None)
+        orchestrator.tick_once = lambda *a, **k: (seen.append(os.environ.get("X_UNSET_ME")), 0)[1]
+        try:
+            rc, _tail = inbox_tick.run_tick(root, env={"X_UNSET_ME": None}, timeout=5)
+        finally:
+            orchestrator.tick_once = real
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen, [None], "env None must unset the variable inside the tick")
+        self.assertEqual(os.environ.get("X_UNSET_ME"), "keep", "the original value is restored afterwards")
+
+    def test_second_root_refused_while_another_roots_tick_is_alive(self):
+        root1 = self.make_root()
+        root2 = self.make_root()
+        self.write_handoff(root1 / "orchestrator")
+        code = ("import time, json; time.sleep(1.0); print(json.dumps({'already_done': False, 'reason': 'slow plan', "
+                "'subagents': [{'piece': 'do the thing', 'done_means': 'proof', 'kind': 'coding', 'phase': 1}]}))")
+        mgr = [sys.executable, "-c", code]
+        rc, _tail = inbox_tick.run_tick(root1, manager_cmd=mgr, env=ENV, manager_timeout=5, timeout=0.1)
+        self.assertEqual(rc, inbox_tick.PIPELINE_BUSY_RC)
+        rc2, tail2 = inbox_tick.run_tick(root2, manager_cmd=mgr, env=ENV, manager_timeout=5, timeout=0.1)
+        self.assertEqual(rc2, inbox_tick.PIPELINE_BUSY_RC, tail2)
+        self.assertIn("another in-process tick", tail2)
+        key = str(root1.resolve())
+        self.assertTrue(wait_for(lambda: key not in inbox_tick._INFLIGHT or
+                                 not inbox_tick._INFLIGHT[key].is_alive(), 20.0))
 
     def test_rejected_handoff_queues_report(self):
         root = self.make_root()

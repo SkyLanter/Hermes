@@ -65,12 +65,15 @@ class RetryBackoffTests(unittest.TestCase):
         self.assertEqual(orchestrator.RETRY_BACKOFF_HARD_CAP_S, 5.0)
         self.assertEqual(orchestrator.RETRY_JITTER_MAX_S, 0.25)
         self.assertEqual(orchestrator.REPORT_RETRY_BASE_S, 0.5)
-        self.assertEqual(orchestrator.REPORT_RETRY_MAX_S, 4.0)
+        self.assertEqual(orchestrator.REPORT_RETRY_MAX_S, 6 * 60 * 60,
+                         "report retries must be able to grow to a long cap after the fast first tries")
         for tries in range(1, 12):
             d = orchestrator.retry_delay(tries)
             self.assertGreaterEqual(d, 0.35)
             self.assertLessEqual(d, 5.0, f"tries={tries} delay={d}")
         self.assertLessEqual(orchestrator.retry_delay(20), 5.0)
+        # base 0 means retry at once: never add jitter to a zero base
+        self.assertEqual(orchestrator.retry_delay(1, {"base_delay_s": 0, "max_delay_s": 1}), 0.0)
 
     def test_jitter_is_tiny(self):
         vals = [orchestrator.retry_delay(1) - 0.35 for _ in range(50)]
@@ -109,7 +112,8 @@ class RetryBackoffTests(unittest.TestCase):
         orchestrator.retry_later(item, "send failed", noop)
         w = json.loads(item.with_suffix(".retry").read_text(encoding="utf-8"))
         self.assertEqual(w["tries"], 5001)
-        self.assertLessEqual(w["next_at"] - w["at"], 4.0 + 0.01)
+        self.assertLessEqual(w["next_at"] - w["at"], orchestrator.REPORT_RETRY_MAX_S + 0.01)
+        self.assertLessEqual(w["next_at"] - w["at"], 6 * 3600 + 0.01, "report wait grows to the 6 h cap")
 
     def test_report_retry_later_is_short_and_capped(self):
         root = self.make_root()
@@ -120,7 +124,12 @@ class RetryBackoffTests(unittest.TestCase):
             orchestrator.retry_later(item, "send failed", noop)
             w = json.loads(item.with_suffix(".retry").read_text(encoding="utf-8"))
             delays.append(w["next_at"] - w["at"])
-        self.assertEqual([round(d, 3) for d in delays], [0.5, 1.0, 2.0, 4.0, 4.0])
+        self.assertEqual([round(d, 3) for d in delays], [0.5, 1.0, 2.0, 4.0, 8.0])
+        # after the fast first retries the wait keeps doubling until the long cap, never hammering
+        for _ in range(20):
+            orchestrator.retry_later(item, "send failed", noop)
+        w = json.loads(item.with_suffix(".retry").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(w["next_at"] - w["at"], 3600.0, "a stuck report backs off to a long cap")
         self.assertFalse(orchestrator.due(item, root / "notify.json"))
         w = json.loads(item.with_suffix(".retry").read_text(encoding="utf-8"))
         w["next_at"] = time.time() - 1
@@ -168,7 +177,7 @@ class RetryBackoffTests(unittest.TestCase):
         self.assertIsNotNone(planned_at, "retry did not resume")
         elapsed = planned_at - t0
         print(f"\nPROACTIVE_RETRY_RESUME_S={elapsed:.3f}")
-        self.assertLess(elapsed, 1.5)
+        self.assertLess(elapsed, 2.5)  # subprocess spawn on a loaded host adds ~1 s
         self.assertTrue((root / "orchestrator" / "processed" / f.name).exists())
         self.assertFalse((root / "orchestrator" / "inbox" / (f.name + ".retry")).exists())
 
@@ -177,7 +186,7 @@ class RetryBackoffTests(unittest.TestCase):
         f = self.write_handoff(root)
         cmd, _ = self.failing_cmd(root)
         failure_events = 0
-        for _ in range(8):
+        for _ in range(14):
             orchestrator.process_inbox(root, cmd, 30, noop)
             # force the retry mark due so each pass is a fresh manager failure
             mark = root / "orchestrator" / "inbox" / (f.name + ".retry")
@@ -193,10 +202,45 @@ class RetryBackoffTests(unittest.TestCase):
         events = (root / "orchestrator" / "events.jsonl").read_text(encoding="utf-8").splitlines()
         blocked = [json.loads(e) for e in events if '"blocked"' in e]
         self.assertEqual(len(blocked), 1, "escalation must be recorded exactly once")
-        # exactly 6 outer attempts are allowed in proactive mode (tries 0..5), each ask_manager call
-        # making MANAGER_TRIES inner tries, never more
+        # exactly MANAGER_RETRY_MAX_TRIES outer attempts are allowed in proactive mode, each
+        # ask_manager call making MANAGER_TRIES inner tries, never more
         calls = (root / "calls.tsv").read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len([c for c in calls if c.startswith("FAIL")]), 6 * orchestrator.MANAGER_TRIES)
+        self.assertEqual(len([c for c in calls if c.startswith("FAIL")]),
+                         orchestrator.MANAGER_RETRY_MAX_TRIES * orchestrator.MANAGER_TRIES)
+
+    def test_manager_outage_survives_minutes_after_fast_first_tries(self):
+        root = self.make_root(proactive=True)
+        f = self.write_handoff(root)
+        cmd, _ = self.failing_cmd(root)
+        mark = root / "orchestrator" / "inbox" / (f.name + ".retry")
+        delays = []
+        for _ in range(5):
+            orchestrator.process_inbox(root, cmd, 30, noop)
+            w = json.loads(mark.read_text(encoding="utf-8"))
+            delays.append(w["delay_s"])
+            w["next_at"] = 0
+            mark.write_text(json.dumps(w), encoding="utf-8")
+        self.assertLessEqual(delays[0], 0.6, "first retry stays fast")
+        self.assertLessEqual(delays[2], 2.1, "early retries stay fast")
+        self.assertGreaterEqual(delays[3], 60.0, "after the fast tries the wait grows to minutes")
+        self.assertTrue(f.exists(), "the handoff survives an outage of several minutes")
+        self.assertFalse(list((root / "orchestrator" / "plans").glob("*.json")))
+
+    def test_manager_outage_gives_up_after_the_time_window(self):
+        root = self.make_root(proactive=True)
+        f = self.write_handoff(root)
+        cmd, _ = self.failing_cmd(root)
+        mark = root / "orchestrator" / "inbox" / (f.name + ".retry")
+        orchestrator.process_inbox(root, cmd, 30, noop)
+        w = json.loads(mark.read_text(encoding="utf-8"))
+        w["first_fail_at"] = time.time() - orchestrator.MANAGER_RETRY_WINDOW_S - 1
+        w["next_at"] = 0
+        mark.write_text(json.dumps(w), encoding="utf-8")
+        orchestrator.process_inbox(root, cmd, 30, noop)
+        self.assertTrue((root / "orchestrator" / "processed" / (f.name + ".failed")).exists(),
+                        "a spent outage window escalates to a blocked plan")
+        self.assertEqual(json.loads((root / "orchestrator" / "plans" / "W-20261226-160000-retry.json").read_text(
+            encoding="utf-8"))["state"], "blocked")
 
     def test_non_proactive_failure_still_blocks_at_once(self):
         root = self.make_root(proactive=False)

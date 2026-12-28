@@ -272,6 +272,8 @@ class InboxWatcher:
         self._stop = threading.Event()
         self.last_snapshot = {}
         self._partial_cache = {}  # (name, mtime_ns, size) -> parsed-ok; skips re-reading unchanged files
+        self.busy_backoff = 0.0   # grows after a busy (124) tick so a hung tick cannot flood the log
+        self._busy_until = 0.0
 
     def request_stop(self):
         self._stop.set()
@@ -298,6 +300,15 @@ class InboxWatcher:
         self.ticks.append(rec)
         if len(self.ticks) > MAX_TICK_HISTORY:
             del self.ticks[:-MAX_TICK_HISTORY]
+        if rc == PIPELINE_BUSY_RC:
+            # Previous in-process tick still running: back off (1, 2, 4 ... 60 s) and log once
+            # per busy episode instead of a TICK rc=124 line on every sweep.
+            self.busy_backoff = min(60.0, max(1.0, 2.0 * self.busy_backoff))
+            self._busy_until = self.clock() + self.busy_backoff
+            self.log(f"TICK {self.total_ticks} ({reason}) rc={rc} busy; next try in {self.busy_backoff:g}s "
+                     f"{str(tail).strip()}"[:300])
+            return rec
+        self.busy_backoff = 0.0
         detail = f" {str(tail).strip()}" if rc else ""
         self.log(f"TICK {self.total_ticks} ({reason}) rc={rc} {rec['seconds']}s{detail}")
         return rec
@@ -394,33 +405,35 @@ class InboxWatcher:
                 self._wait(min(self.watch_poll, 0.2), stop_event)
                 snap2 = self.snapshot_fn(self.od / "inbox")
                 if snap2 != snap:
-                    self.last_snapshot = snap2
+                    # Changed while settling: keep the OLD last_snapshot so the next poll still
+                    # sees changed=True and does not lose the event until the next sweep.
                     continue
                 snap = snap2
-                # Snapshot is stable: remember it, so a settled non-actionable file (held claim,
-                # future retry, waiting duplicate) leaves changed False and the loop idles to sweep.
-                self.last_snapshot = snap
             # A file that does not parse yet and is younger than 1 s is still being written:
             # wait for it on EVERY path (watch, sweep and startup ticks). After 1 s an invalid
-            # handoff is processed and rejected.
+            # handoff is processed and rejected. last_snapshot is NOT updated before this check,
+            # so the change stays visible (changed=True) and ticks as soon as the file is old.
             if self._partial_inbox(time.time()):
                 self._wait(self.watch_poll, stop_event)
                 continue
             if changed:
-                self.last_snapshot = snap  # settled: do not re-scan every poll if not due yet
+                # Snapshot is stable: remember it, so a settled non-actionable file (held claim,
+                # future retry, waiting duplicate) leaves changed False and the loop idles to sweep.
+                self.last_snapshot = snap
             if self.stopping(stop_event):
                 break  # stop requested during a settle/partial wait: never start another tick
             due_now, soonest = actionable_state(self.od)
             sweep_due = now >= next_sweep
             # Only ask about pending work when a tick could actually follow: never on every 0.2 s poll.
             pending = self._has_pending() if (changed or sweep_due) else False
+            busy_ok = now >= self._busy_until
             blocked_due = False
             if now >= self.next_blocked:
                 blocked_due = self._has_blocked()
                 if not blocked_due:
                     # Nothing blocked: recheck on the slow cadence, never on every 0.2 s poll.
                     self.next_blocked = now + self.blocked_interval
-            if (due_now or pending or blocked_due) and (changed or sweep_due or blocked_due):
+            if (due_now or pending or blocked_due) and (changed or sweep_due or blocked_due) and busy_ok:
                 reason = "watch" if changed else ("blocked" if blocked_due and not sweep_due else "sweep")
                 self._tick(reason)
                 self.last_snapshot = self.snapshot_fn(self.od / "inbox")
@@ -432,6 +445,8 @@ class InboxWatcher:
                 next_sweep = self.clock() + self.sweep_interval
             timeout = self.watch_poll
             timeout = min(timeout, max(0.0, next_sweep - self.clock()))
+            if not busy_ok:
+                timeout = min(timeout, max(0.0, self._busy_until - now))
             if soonest is not None:
                 timeout = min(timeout, max(0.0, soonest - time.time()))
             self._wait(timeout, stop_event)
@@ -486,8 +501,6 @@ def run_watch(root, *, tick_interval=None, watch_poll=None, sweep_interval=None,
             log(f"could not clear stale inbox_watch.stop: {type(e).__name__}: {e}")
             lock.close()
             return 2
-    log("watcher ready")  # readiness signal after the stale-stop cleanup and lock (tests wait on this)
-
     def on_signal(signum, frame):
         watcher.request_stop()
 
@@ -500,6 +513,7 @@ def run_watch(root, *, tick_interval=None, watch_poll=None, sweep_interval=None,
             old[sig] = signal.signal(sig, on_signal)
         except (ValueError, OSError):
             pass
+    log("watcher ready")  # readiness signal only after the stale-stop cleanup, lock and handlers
     try:
         watcher.run(max_seconds=max_seconds, max_ticks=max_ticks, stop_event=stop_event)
     except KeyboardInterrupt:
