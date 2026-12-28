@@ -12,6 +12,17 @@ Modes:
   Repair - only fix what is unhealthy (clear stale lock/pid files, restart non-elevated)
   Start  - check, then repair if needed (used by the logon startup task)
 
+SkipGatewayStart:
+  When passed, this script never stops or launches the gateway (it only checks gateway
+  status and repairs the intake). The HermesGateway logon task is the single owner of
+  gateway launch, so worker startup passes -SkipGatewayStart and the two logon tasks
+  cannot race on gateway.pid / gateway.lock.
+
+Concurrency:
+  Start/Repair take a per-router named mutex (Local\HermesWorkerRuntime-<hash of RouterDir>).
+  If another instance holds it, the new one waits up to TimeoutSec for it, then re-checks
+  readiness instead of launching a second gateway/worker.
+
 Safety:
   * Refuses to run Start/Repair from an elevated token (exit 3, ELEVATED-REFUSED).
   * Never launches with -Verb RunAs / runas. Every child inherits this normal user token.
@@ -34,6 +45,7 @@ param(
   [int]$TimeoutSec = 25,
   [int]$StaleSec = 90,
   [switch]$SkipHttp,
+  [switch]$SkipGatewayStart,
   [switch]$Json
 )
 
@@ -238,12 +250,49 @@ function Stop-OwnedProcess([int]$ProcessId) {
   }
 }
 
+function ConvertTo-QuotedArgument([string]$Value) {
+  # Windows CommandLineToArgvW quoting: wrap in double quotes when the value has
+  # whitespace or a quote, and escape backslashes that precede a quote (or the
+  # closing quote) by doubling them.
+  if ($null -eq $Value -or $Value.Length -eq 0) { return '""' }
+  if ($Value -notmatch '[\s"]') { return $Value }
+  $sb = New-Object System.Text.StringBuilder
+  [void]$sb.Append([char]'"')
+  $backslashes = 0
+  foreach ($ch in $Value.ToCharArray()) {
+    if ($ch -eq [char]'\') {
+      $backslashes++
+      [void]$sb.Append([char]'\')
+    } elseif ($ch -eq [char]'"') {
+      [void]$sb.Append([char]'\', ($backslashes * 2 + 1))
+      [void]$sb.Append([char]'"')
+      $backslashes = 0
+    } else {
+      $backslashes = 0
+      [void]$sb.Append($ch)
+    }
+  }
+  if ($backslashes -gt 0) { [void]$sb.Append([char]'\', $backslashes) }
+  [void]$sb.Append([char]'"')
+  return $sb.ToString()
+}
+
+function Format-ArgumentString([string[]]$Values) {
+  # Start-Process -ArgumentList joins an array with spaces WITHOUT quoting, so a
+  # script or worker path with spaces would split into several arguments.
+  # Quote every element ourselves and pass one pre-quoted string.
+  $quoted = @()
+  foreach ($v in @($Values)) { $quoted += (ConvertTo-QuotedArgument ([string]$v)) }
+  return ($quoted -join ' ')
+}
+
 function Start-GatewayNonElevated {
   $launch = Get-GatewayLaunch
   if (-not $launch) { return @{ started = $false; error = 'gateway_launcher_missing' } }
   try {
-    $p = Start-Process -FilePath $launch.exe -ArgumentList $launch.args -WorkingDirectory $HermesHome -WindowStyle Hidden -PassThru
-    return @{ started = $true; pid = $p.Id; exe = $launch.exe; elevated_verb = $false }
+    $argString = Format-ArgumentString @($launch.args)
+    $p = Start-Process -FilePath $launch.exe -ArgumentList $argString -WorkingDirectory $HermesHome -WindowStyle Hidden -PassThru
+    return @{ started = $true; pid = $p.Id; exe = $launch.exe; args = $argString; elevated_verb = $false }
   } catch {
     return @{ started = $false; error = [string]$_.Exception.Message }
   }
@@ -255,8 +304,9 @@ function Start-WorkerNonElevated {
   if (-not (Test-Path -LiteralPath $script)) { return @{ started = $false; error = "worker_script_missing:$script" } }
   try {
     $argList = @($script) + @($WorkerScriptArgs)
-    $p = Start-Process -FilePath $PythonExe -ArgumentList $argList -WorkingDirectory $RouterDir -WindowStyle Hidden -PassThru
-    return @{ started = $true; pid = $p.Id; exe = $PythonExe; args = $argList; elevated_verb = $false }
+    $argString = Format-ArgumentString $argList
+    $p = Start-Process -FilePath $PythonExe -ArgumentList $argString -WorkingDirectory $RouterDir -WindowStyle Hidden -PassThru
+    return @{ started = $true; pid = $p.Id; exe = $PythonExe; args = $argString; elevated_verb = $false }
   } catch {
     return @{ started = $false; error = [string]$_.Exception.Message }
   }
@@ -272,23 +322,59 @@ if ($isElevated -and $Mode -ne 'Check') {
   exit 3
 }
 
+$runtimeLock = $null
+$runtimeLockHeld = $false
+$lockWaitTimedOut = $false
+if ($Mode -ne 'Check') {
+  $sha = [Security.Cryptography.SHA1]::Create()
+  $key = [Text.Encoding]::UTF8.GetBytes(([string]$RouterDir).ToLowerInvariant())
+  $hash = ([BitConverter]::ToString($sha.ComputeHash($key))).Replace('-', '').Substring(0, 12)
+  $mutexName = "Local\HermesWorkerRuntime-$hash"
+  try {
+    $runtimeLock = New-Object System.Threading.Mutex -ArgumentList $false, $mutexName
+    try { $runtimeLockHeld = $runtimeLock.WaitOne(0) }
+    catch [System.Threading.AbandonedMutexException] { $runtimeLockHeld = $true }
+    if (-not $runtimeLockHeld) {
+      # Another Start/Repair is working on this router dir: wait for it, then re-check.
+      $lockDeadline = (Get-Date).AddSeconds([Math]::Max(1, $TimeoutSec))
+      while (-not $runtimeLockHeld -and (Get-Date) -lt $lockDeadline) {
+        Start-Sleep -Milliseconds 300
+        try { $runtimeLockHeld = $runtimeLock.WaitOne(0) }
+        catch [System.Threading.AbandonedMutexException] { $runtimeLockHeld = $true }
+      }
+      if (-not $runtimeLockHeld) { $lockWaitTimedOut = $true }
+    }
+  } catch {
+    # Mutex setup failed (unexpected): fall through with no lock rather than skip repair.
+    $runtimeLockHeld = $true
+  }
+}
+
 $actions = New-Object System.Collections.Generic.List[string]
 $gw = Get-GatewayStatus
 $wk = Get-WorkerStatus
 
-if ($Mode -ne 'Check') {
+if ($Mode -ne 'Check' -and -not $runtimeLockHeld) {
+  $actions.Add('skipped_locked_by_other_instance')
+}
+
+if ($Mode -ne 'Check' -and $runtimeLockHeld) {
   if ($gw.stale_lock) {
     Remove-Item -LiteralPath $gw.stale_lock -Force -ErrorAction SilentlyContinue
     $actions.Add("removed_stale_lock:$($gw.stale_lock)")
   }
   if (-not $gw.ok) {
-    if ($gw.pid -gt 0 -and $gw.pid_alive) {
-      Stop-OwnedProcess $gw.pid
-      $actions.Add("stopped_unhealthy_gateway:$($gw.pid)")
+    if ($SkipGatewayStart) {
+      $actions.Add('gateway_repair_skipped_external_owner')
+    } else {
+      if ($gw.pid -gt 0 -and $gw.pid_alive) {
+        Stop-OwnedProcess $gw.pid
+        $actions.Add("stopped_unhealthy_gateway:$($gw.pid)")
+      }
+      $res = Start-GatewayNonElevated
+      if ($res.started) { $actions.Add("started_gateway_non_elevated:pid=$($res.pid)") }
+      else { $actions.Add("start_gateway_failed:$($res.error)") }
     }
-    $res = Start-GatewayNonElevated
-    if ($res.started) { $actions.Add("started_gateway_non_elevated:pid=$($res.pid)") }
-    else { $actions.Add("start_gateway_failed:$($res.error)") }
   }
   if ($wk.stale_pidfile) {
     Remove-Item -LiteralPath (Join-Path $RouterDir 'worker.pid') -Force -ErrorAction SilentlyContinue
@@ -309,15 +395,23 @@ if ($Mode -ne 'Check') {
       Start-Sleep -Milliseconds 600
       $gw = Get-GatewayStatus
       $wk = Get-WorkerStatus
-      if ($gw.ok -and $wk.ok) { break }
+      if ($wk.ok -and ($SkipGatewayStart -or $gw.ok)) { break }
     } while ((Get-Date) -lt $deadline)
   }
+}
+
+if ($runtimeLock) {
+  if ($runtimeLockHeld -and -not $lockWaitTimedOut) {
+    try { $runtimeLock.ReleaseMutex() } catch {}
+  }
+  try { $runtimeLock.Dispose() } catch {}
 }
 
 $result = @{
   ok = [bool]($gw.ok -and $wk.ok);
   host = $env:COMPUTERNAME; mode = $Mode; elevated = $isElevated; at = (Get-Date).ToString('o');
-  gateway = $gw; worker = $wk; actions = @($actions)
+  gateway = $gw; worker = $wk; actions = @($actions);
+  skip_gateway_start = [bool]$SkipGatewayStart; locked = ($Mode -ne 'Check' -and -not $runtimeLockHeld)
 }
 if ($Json) { $result | ConvertTo-Json -Depth 6 }
 else {

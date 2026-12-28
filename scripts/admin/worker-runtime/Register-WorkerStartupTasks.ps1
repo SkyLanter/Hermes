@@ -4,9 +4,14 @@ Register (or preview) the non-elevated worker startup tasks: gateway service + w
 
 .DESCRIPTION
 Creates two At-Logon scheduled tasks with RunLevel Limited (never Highest):
-  HermesGateway         - runs the Hermes gateway service launcher (vbs/exe) as the normal user
-  HermesWorkerStartup   - runs worker-startup.ps1 -Mode Start, which checks readiness and repairs dead
-                          gateway / intake non-elevated (never elevated, never clears a live lock)
+  HermesGateway         - SINGLE owner of gateway launch at logon: runs the Hermes gateway service
+                          launcher (vbs/exe) as the normal user
+  HermesWorkerStartup   - runs worker-startup.ps1 -Mode Start -SkipGatewayStart, which checks readiness
+                          and repairs ONLY the intake non-elevated (never elevated, never clears a live
+                          lock). It skips gateway start because HermesGateway owns it, so the two logon
+                          tasks cannot race on gateway.pid / gateway.lock.
+Do not install the startup VBS in the Startup folder: the two Limited tasks above are the only logon
+launchers (a third launcher would race with them).
 Also finds legacy elevated (Highest) tasks that launch worker.py or the gateway and disables them
 when -Apply is given (disable only, nothing is deleted).
 
@@ -36,7 +41,7 @@ $tasks = @(
   @{
     name = "${TaskPrefix}WorkerStartup";
     exe = 'powershell.exe';
-    args = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runtimeTarget`" -Mode Start -Json";
+    args = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runtimeTarget`" -Mode Start -SkipGatewayStart -Json";
     principal = @{ userId = $env:USERNAME; logonType = 'Interactive'; runLevel = 'Limited' }
   },
   @{
@@ -61,6 +66,7 @@ try {
 $plan = @{
   apply = [bool]$Apply; routerDir = $RouterDir; hermesHome = $HermesHome;
   runtimeSource = $runtimeSource; runtimeTarget = $runtimeTarget;
+  gatewayOwner = "${TaskPrefix}Gateway";
   tasks = $tasks; legacyElevatedTasks = $legacy
 }
 
