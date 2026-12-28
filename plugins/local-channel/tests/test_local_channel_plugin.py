@@ -79,10 +79,29 @@ class LocalChannelPluginTests(unittest.TestCase):
         self.assertTrue(self.registered["validate_config"](PlatformConfig(enabled=True)))
 
     def test_factory_builds_local_session_adapter(self):
-        adapter = self.registered["adapter_factory"](PlatformConfig(enabled=True))
+        given = PlatformConfig(enabled=True)
+        adapter = self.registered["adapter_factory"](given)
         self.assertIsInstance(adapter, LocalSessionAdapter)
         self.assertIs(adapter.platform, Platform.LOCAL)
         self.assertTrue(adapter.config.enabled)
+        self.assertIs(adapter.config, given, "the supplied platform config is kept, not replaced")
+
+    def test_gateway_create_adapter_binds_runner_for_authority(self):
+        from gateway.run import GatewayRunner
+
+        self._register_in_registry()
+        create = _gateway_method(GatewayRunner, "_create_adapter")
+        authority = types.SimpleNamespace(sessions={}, retired=False)
+        class _Runner:
+            config = types.SimpleNamespace(group_sessions_per_user=False, thread_sessions_per_user=False)
+            session_authorities = types.SimpleNamespace(active=lambda: authority)
+            _instantiate_adapter = _gateway_method(GatewayRunner, "_instantiate_adapter")
+
+        instance = _Runner()
+        adapter = create(instance, Platform.LOCAL, PlatformConfig(enabled=True))
+        self.assertIsNotNone(adapter)
+        self.assertIs(adapter.gateway_runner, instance)
+        self.assertIs(adapter.authority, authority)
 
     def test_enabled_local_startup_case_loads_adapter_through_reconcile_lookup(self):
         """An enabled platforms.local entry now resolves to an adapter instead of None."""
@@ -131,6 +150,11 @@ class LocalChannelPluginTests(unittest.TestCase):
 
         # The runtime restore path checks this exact identity before publishing a local session.
         self.assertTrue(isinstance(adapter, LocalSessionAdapter) and adapter.authority is authority)
+
+        # An explicit authority assignment is kept instead of being silently dropped.
+        other = types.SimpleNamespace(sessions={}, retired=True)
+        adapter.authority = other
+        self.assertIs(adapter.authority, other)
 
 
 if __name__ == "__main__":

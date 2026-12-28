@@ -46,20 +46,24 @@ class LocalChannelAdapter(LocalSessionAdapter):
     """
 
     def __init__(self, config: PlatformConfig | None = None):
-        BasePlatformAdapter.__init__(self, PlatformConfig(enabled=True), Platform.LOCAL)
+        BasePlatformAdapter.__init__(self, config or PlatformConfig(enabled=True), Platform.LOCAL)
         self.gateway_runner = None
         self.sources: dict = {}
         self.policies: dict = {}
+        self._authority_override = None
 
     @property
     def authority(self):
+        override = self._authority_override
+        if override is not None:
+            return override
         return _active_authority(self.gateway_runner)
 
     @authority.setter
     def authority(self, value):
-        # LocalSessionAdapter.__init__ assigns self.authority; this adapter is never
-        # constructed with one, so the setter is a no-op.
-        pass
+        # LocalSessionAdapter.__init__ assigns self.authority; keep an explicit value
+        # (e.g. a runtime restore) instead of silently dropping it.
+        self._authority_override = value
 
 
 def check_dependencies() -> bool:
