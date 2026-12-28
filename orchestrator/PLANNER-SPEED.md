@@ -192,20 +192,22 @@ a sub-second watch plus a reconciliation sweep:
   with a long sweep, busy (124) tick backoff, env None unsets and restores, second root
   refused while another root's tick is alive, locked rejected handoff move logs MOVE-ERR
   and does not drop a valid plan in the same batch.
-- `tests/test_manager_parallel_planning.py` (21 tests): prompt sizes, same plan JSON per
+- `tests/test_manager_parallel_planning.py` (24 tests): prompt sizes, same plan JSON per
   work id in sequential vs parallel, speedup, bounded concurrency, duplicate work id,
   per-item failure, pool fallback, atomic claim, CLI end to end, per-item prompt cleanup,
   sequential saves before the next call, parallel saves the fast plan while a slow call runs,
   pool item failures spend one manager round, parallel workers share one recent_work snapshot,
   a failed replace after save never re-plans (pool and fallback paths, move can fail
-  twice), shared snapshot test with more jobs than workers, same-goal different ids in
-  one batch planned once, failed plan save bounded and never re-asks the manager.
+  twice), shared snapshot test with more jobs than workers, dedup is by work id only
+  (same goal text with different work ids, same goal with different context, and a shared
+  fingerprint across different work ids each produce one plan per work id), failed plan
+  save bounded and never re-asks the manager.
 - `tests/test_retry_backoff.py` (12 tests): defaults and caps, config clamp, malformed
   non-dict config falls back to defaults, high-tries overflow clamp, report retry ladder,
   fast proactive mark, bounded retries escalate once, non-proactive blocks, outage
   survives minutes after fast tries, outage gives up after the time window.
 - Full suite: `PYTHONPATH=tests/stubs python -m unittest discover -s tests -p "test_*.py"`
-  ran 358 tests on NUC2 at 2026-12-28; 357 passed and 1 failed on a Windows temp-file unlink
+  ran 370 tests on NUC2 at 2026-12-28, OK. An earlier run hit one Windows temp-file unlink
   race in `tests/test_hyper_proactive.py` (`test_watch_inbox_real_time_arrival`, passes
   alone; the test file is not changed by this PR).
   `python -m unittest discover -s orchestrator/tests` ran 374 tests with

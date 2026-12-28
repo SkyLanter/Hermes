@@ -2192,26 +2192,9 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None, plan_c
                 continue
             jobs.append(e)
 
-        # Same goal or same fingerprint with a different work id in one batch: only the first
-        # (sorted) handoff is planned; the others are duplicates that move once its plan exists.
-        seen_fp, seen_goal = {}, {}
-        deduped = []
-        for e in jobs:
-            ins = e["ins"]
-            fp = str(ins.get("fingerprint") or "").strip().lower()
-            goal = " ".join(str(ins.get("goal") or "").split()).lower()
-            owner = seen_fp.get(fp) if fp else None
-            if owner is None and goal:
-                owner = seen_goal.get(goal)
-            if owner is not None:
-                e["action"], e["dup_of"] = "dup", owner
-                continue
-            if fp:
-                seen_fp[fp] = e["wid"]
-            if goal:
-                seen_goal[goal] = e["wid"]
-            deduped.append(e)
-        jobs = deduped
+        # Dedup is by work id only (above). Different work ids are always planned, even when
+        # their goal or fingerprint text happens to match: context, done_means, boss_words,
+        # label and idem_key may differ, and dropping one would lose a real job.
 
         results = {}   # wid -> (method, exc): only pool-setup failures retry sequentially
         saved_ids = set()

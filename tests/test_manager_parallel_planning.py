@@ -48,11 +48,12 @@ class Base(unittest.TestCase):
             self.write_handoff(root, f"{prefix}-{i+1}", f"job number {i+1}")
         return root
 
-    def write_handoff(self, root, wid, goal, fname=None):
+    def write_handoff(self, root, wid, goal, fname=None, **extra):
         d = root / "orchestrator" / "inbox"
         ins = {"schema": "hermes-work-instruction/1", "id": wid, "from": "test", "to": "orchestrator",
                "created": "2026-12-26T15:00:00", "fingerprint": "fp-" + wid, "idem_key": "",
                "goal": goal}
+        ins.update(extra)
         tmp = d / ((fname or wid) + ".json.tmp")
         tmp.write_text(json.dumps(ins), encoding="utf-8")
         os.replace(tmp, d / ((fname or wid) + ".json"))
@@ -453,18 +454,48 @@ class ParallelPlanning(Base):
         self.assertEqual(len(list((root / "test-queue").glob("*.md"))), 2)  # phase-1 work brief per job
 
 
-    def test_same_goal_different_ids_in_one_batch_planned_once(self):
+    def test_same_goal_different_ids_in_one_batch_both_planned(self):
+        # Dedup is by work id only: two work ids with identical goal text are two real jobs.
         root = self.make_root(0)
         self.write_handoff(root, "W-goal-1", "same goal text")
         self.write_handoff(root, "W-goal-2", "same goal text")
-        calls = root / "calls.tsv"
         cmd, calls = self.manager_cmd(root, delay=0.02)
         orchestrator.process_inbox(root, cmd, 30, noop, plan_concurrency=4)
         starts = [l for l in self.call_lines(calls) if l.startswith("START")]
-        self.assertEqual(len(starts), 1, "one manager call for same-goal jobs in one batch")
-        self.assertEqual(len(self.plan_rows(root)), 1, "only one plan is created for the same goal")
-        self.assertFalse((root / "orchestrator" / "inbox" / "W-goal-2.json").exists(),
-                         "the duplicate handoff moves on once the owner plan exists")
+        self.assertEqual(len(starts), 2, "each work id gets its own manager call")
+        self.assertEqual(len(self.plan_rows(root)), 2, "both same-goal work ids get a plan")
+        self.assertIn("W-goal-1.json", self.plan_rows(root))
+        self.assertIn("W-goal-2.json", self.plan_rows(root))
+        self.assertFalse((root / "orchestrator" / "inbox" / "W-goal-1.json").exists())
+        self.assertFalse((root / "orchestrator" / "inbox" / "W-goal-2.json").exists())
+
+    def test_same_goal_different_context_produces_two_plans(self):
+        # Same goal text, different context (different projects): both must be planned.
+        root = self.make_root(0)
+        self.write_handoff(root, "W-ctx-1", "fix the failing tests", context="project alpha",
+                           done_means="suite green in alpha", boss_words="fix alpha")
+        self.write_handoff(root, "W-ctx-2", "fix the failing tests", context="project beta",
+                           done_means="suite green in beta", boss_words="fix beta")
+        cmd, calls = self.manager_cmd(root, delay=0.02)
+        orchestrator.process_inbox(root, cmd, 30, noop, plan_concurrency=4)
+        starts = [l for l in self.call_lines(calls) if l.startswith("START")]
+        self.assertEqual(len(starts), 2, "same goal with different context must call the manager twice")
+        plans = self.plan_rows(root)
+        self.assertEqual(len(plans), 2, "same goal with different context must produce two plans")
+        self.assertIn("W-ctx-1.json", plans)
+        self.assertIn("W-ctx-2.json", plans)
+        self.assertEqual(len(list((root / "orchestrator" / "processed").glob("*.json"))), 2)
+
+    def test_same_fingerprint_different_work_ids_both_planned(self):
+        # A shared fingerprint must not merge two different work ids either.
+        root = self.make_root(0)
+        self.write_handoff(root, "W-fp-1", "goal one", fingerprint="shared-fp")
+        self.write_handoff(root, "W-fp-2", "goal two", fingerprint="shared-fp")
+        cmd, calls = self.manager_cmd(root, delay=0.02)
+        orchestrator.process_inbox(root, cmd, 30, noop, plan_concurrency=4)
+        starts = [l for l in self.call_lines(calls) if l.startswith("START")]
+        self.assertEqual(len(starts), 2, "shared fingerprint must not dedup distinct work ids")
+        self.assertEqual(len(self.plan_rows(root)), 2)
 
     def test_failed_plan_save_is_bounded_and_never_reasks_manager(self):
         root = self.make_root(1, "W-sv")
