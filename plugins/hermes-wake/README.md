@@ -142,3 +142,19 @@ Every fired wake must tell Boss something, even when he did not ask:
 The RESULTS headings cache in `FileNudgeSource` keys on `(mtime_ns, size)`. A same-length
 rewrite that lands inside one filesystem timestamp tick could be missed; the inbox scan is
 deliberately not cached so a new handoff always fires on the next poll.
+
+## Actionable wake decision (SILENT only on no change)
+
+A 2-minute timer tick is suppressed before any prompt when nothing real changed
+(`suppressed: no_change`, zero sink calls). The Claude limit file holds a `read_at_pt` poll
+stamp, so `_claude_limit` keeps only stable `key=value` fields and drops timestamp lines;
+a timestamp-only rewrite no longer looks like a change.
+
+When a wake does fire, `actionable_items(changes, snapshot, note, today)` classifies the real
+work waiting now: blocked or failed jobs, queued work, offline devices, due todos, inbox
+handoffs, new results and hyper items. With actionable items the prompt adds an
+`ACTIONABLE ITEMS` block that requires one real action first, then one plain line to Boss, and
+forbids `[SILENT]`. `meta["actionable"]` and the poll result carry the list.
+`tests/test_wake_actionable_silent.py` covers the actionable wake, the due todo plus offline
+device, the unchanged tick, the timestamp-only limit rewrite, a limit value change and the
+classifier.
