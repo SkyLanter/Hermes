@@ -17,6 +17,7 @@ HEALTH_MAX_AGE_S = 90.0
 MAX_RELAUNCH = 3
 RELAUNCH_BACKOFF_S = 0.0
 BAD_STATES = {"failed", "cancelled", "dropped", "parked", "review-failed", "needs-retard", "superseded"}
+RELAUNCH_STATES = {"failed", "review-failed", "needs-retard"}  # never cancelled/superseded/parked/dropped
 UNHEALTHY_WORDS = ("offline", "not used", "disabled", "down", "unreachable", "hold", "no room")
 HEAD_DEVICES = {"nuc", "nuc1", "scar", "acer", "main", "head"}
 
@@ -126,9 +127,9 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
         return []
     briefs = plan.get("briefs") or []
     if slots is not None:
-        room_limit = int(slots)
+        room_limit = int(slots)  # remaining NEW-brief budget for this tick (in-flight already spent it)
     elif workers:
-        room_limit = max(1, len(workers))
+        room_limit = max(1, len(workers)) * 14  # real per-worker cap (MAX_JOBS_PER_DEVICE)
     else:
         room_limit = len(briefs) + 1  # no router slot info (no status file): budget-limited only
     if room_limit <= 0:
@@ -148,7 +149,7 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
 
     in_flight = sum(1 for b in briefs
                     if b.get("queued") and not passed.get(b["stem"]) and eligible(b))
-    room = [max(0, room_limit - in_flight)]
+    room = [room_limit if slots is not None else max(0, room_limit - in_flight)]
     if room[0] <= 0:
         return []
     items = [b for b in briefs
@@ -164,6 +165,7 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
             if log:
                 log(f"QUEUED {b['stem']} (room {room[0]}/{room_limit})")
         b["queued"] = True
+        b["queued_at"] = now
         room[0] -= 1
         queued.append(b["stem"])
 
@@ -184,7 +186,7 @@ def plan_relaunches(plan: dict, states: dict, *, max_relaunches: int = MAX_RELAU
     stuck = {}
     for b in plan.get("briefs") or []:
         st = states.get(b["stem"])
-        if st not in BAD_STATES:
+        if st not in RELAUNCH_STATES:
             continue
         n = int(b.get("relaunches") or 0)
         if n >= max_relaunches:
