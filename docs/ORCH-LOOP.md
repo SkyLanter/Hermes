@@ -154,4 +154,4 @@ watchdog respawns a dead loop.
 | handoff latency gate | < 15 s | `test_new_handoff_planned_within_15s` |
 | lock heartbeat interval | 5 s | `orchestrator.py` `LOCK_HEARTBEAT_S` |
 | lock stale limit | 90 s | `orchestrator.py` `LOCK_STALE_S` |
-| lock recovery tests | 10 tests | `tests/test_orchestrator_lock_recovery.py` |
+| lock recovery tests | `tests/test_orchestrator_lock_recovery.py` (23 tests) and `tests/test_windows_lock_recovery_real.py` (3 Windows-only tests); see the unittest run for the current count | same files |

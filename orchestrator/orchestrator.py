@@ -788,25 +788,30 @@ class _LeaseClaim:
         self._held = False
 
     def _claim_stale(self, now: float):
-        """(stale, reason) for the current claim directory."""
+        """(stale, reason, observed_token) for the current claim directory.
+
+        observed_token identifies the exact claim that was judged stale, so the
+        reclamation can refuse to remove a newer live claim that replaced it.
+        """
         try:
             st = os.stat(self.claim_dir)
         except FileNotFoundError:
-            return True, "claim vanished"
+            return True, "claim vanished", None
         except OSError:
-            return False, ""
+            return False, "", None
         owner = None
         try:
             raw = (self.claim_dir / "owner.json").read_text(encoding="utf-8")
             owner = json.loads(raw)
         except (OSError, ValueError):
             owner = None
+        token = owner.get("token") if isinstance(owner, dict) else None
         if isinstance(owner, dict):
             pid = owner.get("pid")
             host = str(owner.get("host") or "")
             if not host or host.lower() == socket.gethostname().lower():
                 if not _lock_pid_alive(pid):
-                    return True, f"claim owner pid {pid} is not running"
+                    return True, f"claim owner pid {pid} is not running", token
             try:
                 age = now - float(owner.get("time") or 0)
             except (TypeError, ValueError):
@@ -814,15 +819,35 @@ class _LeaseClaim:
         else:
             age = now - st.st_mtime  # half-written or owner-less claim: judge by age only
         if age > LOCK_CLAIM_STALE_S:
-            return True, f"claim is {age:.0f}s old"
-        return False, ""
+            return True, f"claim is {age:.0f}s old", token
+        return False, "", token
 
-    def _clear_stale(self) -> bool:
+    def _clear_stale(self, expected_token=None) -> bool:
+        """Remove the stale claim only if it is still the exact claim that was observed.
+
+        The directory is renamed to a private name first, then its owner token is checked
+        against the observed token. If a newer live claim replaced the stale one in between
+        (the TOCTOU window), the live claim is renamed back and left untouched.
+        """
         moved = self.claim_dir.with_name(
             f".{self.claim_dir.name}.{os.getpid()}.{uuid.uuid4().hex}.stale")
         try:
             os.rename(self.claim_dir, moved)
         except OSError:
+            return False
+        try:
+            owner = json.loads((moved / "owner.json").read_text(encoding="utf-8"))
+            token = owner.get("token") if isinstance(owner, dict) else None
+        except (OSError, ValueError):
+            token = None
+        if token != expected_token or (token is None and (time.time() - moved.stat().st_mtime) <= LOCK_CLAIM_STALE_S):
+            # A different (newer) claim was moved: put it back and never delete it.
+            for _ in range(5):
+                try:
+                    os.rename(moved, self.claim_dir)
+                    return False
+                except OSError:
+                    time.sleep(0.01)
             return False
         shutil.rmtree(moved, ignore_errors=True)
         return True
@@ -836,9 +861,9 @@ class _LeaseClaim:
             except FileExistsError:
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"lease claim busy: {self.claim_dir}")
-                stale, _reason = self._claim_stale(time.time())
+                stale, _reason, seen_token = self._claim_stale(time.time())
                 if stale:
-                    self._clear_stale()
+                    self._clear_stale(seen_token)
                 time.sleep(0.01)
                 continue
             try:
@@ -1050,6 +1075,39 @@ class _LeaseLock:
                 _lease_release_if_token(self.path, self.token)
         except (OSError, TimeoutError):
             pass
+
+    def held(self) -> bool:
+        """True only while the live lease still holds our token.
+
+        Marks self.lost and returns False once another tick recovered the lease, so a
+        production tick can stop before its next state change or dispatch.
+        """
+        if self.lost:
+            return False
+        try:
+            ok = _lease_owned(self.path, self.token)
+        except (OSError, TimeoutError):
+            return True  # claim briefly busy: keep last known state, retry on next check
+        if not ok:
+            self.lost = True
+            return False
+        return True
+
+
+class _LeaseLost(RuntimeError):
+    """The tick no longer owns the orchestrator lease: stop before any further side effect."""
+
+
+def _check_abort(abort):
+    """Raise _LeaseLost when the abort callback (typically lock.held) reports the lease lost."""
+    if abort is not None and not abort():
+        raise _LeaseLost("orchestrator lease lost: another tick took over the lock")
+
+
+def _lease_abort(lock):
+    """abort callback for a lease lock, or None for a simple/fake lock without held()."""
+    held = getattr(lock, "held", None)
+    return held if callable(held) else None
 
 
 def acquire_lock(path: Path, log=None):
@@ -2133,9 +2191,10 @@ def queue_report(od: Path, wid: str, state: str, label, occurrence=0, kind=None,
     return True
 
 
-def send_reports(root: Path, log, cache=None, note=None):
+def send_reports(root: Path, log, cache=None, note=None, abort=None):
     """Never raises: reporting must not break the orchestrator. Appends to the vault note only."""
     try:
+        _check_abort(abort)
         try:
             hyper_proactive.emit_merged_reports(root / "orchestrator", root / "orchestrator" / "prs.json", log)
         except Exception:
@@ -2144,6 +2203,7 @@ def send_reports(root: Path, log, cache=None, note=None):
         since = report_since(od)
         review_cfg = review_settings(od, cache)
         for p in sorted((od / "plans").glob("*.json")):
+            _check_abort(abort)
             try:
                 plan = read_json(p, {}, cache=cache)
                 if plan.get("state") not in ("running", "done", "blocked", "already-done"):
@@ -2155,6 +2215,8 @@ def send_reports(root: Path, log, cache=None, note=None):
                         queue_report(od, plan["work_id"], asked=bool(plan.get("report_to_main")), note=note, **report)
             except Exception as e:
                 log(f"REPORT not appended for {p.name}: {type(e).__name__}: {e}")
+    except _LeaseLost:
+        raise
     except Exception as e:
         try:
             log(f"REPORT step failed: {type(e).__name__}: {e}")
@@ -2274,9 +2336,10 @@ def _safe_mtime(p: Path) -> float:
         return 0.0
 
 
-def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None):
+def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None, abort=None):
     od = root / "orchestrator"
     for f in sorted((od / "inbox").glob("*.json"), key=lambda p: (_safe_mtime(p), p.name)):
+        _check_abort(abort)
         if not f.exists():  # another run already moved it
             continue
         claim = claim_inbox_file(f)
@@ -2335,12 +2398,16 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None):
                         "state": "already-done" if dec["already_done"] else "running",
                         "briefs": [{**s, "stem": stem_for(wid, s["phase"], i), "queued": False}
                                    for i, s in enumerate(dec["subagents"], 1)]}
+                _check_abort(abort)
                 save_plan(root, plan)  # plan first, so a crash never re-decides or renames briefs
                 add_event(root, wid, plan["state"], f"{plan['count']} subagents: {dec['reason']}")
                 log(f"PLANNED {wid}: {plan['count']}")
+                _check_abort(abort)
                 if on_plan is not None:  # dispatch this new plan's ready pieces now, before the next inbox item
                     try:
                         on_plan()
+                    except _LeaseLost:
+                        raise
                     except Exception as e:
                         log(f"ADVANCE after plan {wid} failed: {type(e).__name__}: {e}")
             (od / "inbox" / (f.name + ".retry")).unlink(missing_ok=True)
@@ -2458,7 +2525,7 @@ def piece_ready(plan: dict, b: dict, passed: dict) -> bool:
     return all(passed.get(s) for s in dep_stems(plan, b))
 
 
-def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=None):
+def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=None, abort=None):
     """Queue the next due briefs and record finished or failed work.
 
     One tick reads through one TickCache: each plan, status.json, result.md and the reviewer
@@ -2467,7 +2534,11 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
 
     A piece that ended on an infrastructure glitch and left no genuine content verdict is requeued
     under a retry stem with backoff and a capped retry counter, instead of parking the plan blocked.
+
+    abort: optional callable; when it returns False (lease lost) _LeaseLost is raised before
+    any further plan state change or piece dispatch.
     """
+    _check_abort(abort)
     od = root / "orchestrator"
     if cache is None and FAST_PLANNER:
         cache = planner_speed.TickCache()
@@ -2481,6 +2552,7 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
     review_cfg = review_settings(od, cache) if active else None
     queued_total = 0
     for p, plan in active:
+        _check_abort(abort)
         prev = {"state": plan.get("state"), "occurrence": plan.get("occurrence")}  # for save_plan without re-reading
         review_gate.collect(plan, od / "reviews", stem_for, review_cfg)
         max_retries, base_delay, max_delay = piece_retry_config(od)
@@ -2577,6 +2649,7 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
                 if folders.get(b["stem"]) is not None and not passed.get(b["stem"]):
                     b["queued"] = True
             def _write_brief(b, target, _folders=folders, _passed=passed, _cache=cache, _plan=plan):
+                _check_abort(abort)
                 deps = dep_stems(_plan, b)
                 earlier = inline_results([_folders[s] for s in deps if _passed.get(s) and _folders.get(s)], cache=_cache)
                 atomic_write(target, brief_text(_plan, b, earlier + ([b["review_notes"]] if b.get("review_notes") else []), root))
@@ -2604,6 +2677,7 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
         if new_state != plan.get("state") or finished != plan.get("finished", 0) or note != plan.get("note", ""):
             add_event(root, plan["work_id"], new_state,
                       f"{finished}/{len(states)} passed gate and content check" + (f"; problem: {note}" if problems else ""))
+        _check_abort(abort)
         plan["state"], plan["finished"], plan["note"] = new_state, finished, note
         plan["waves_done"] = sorted(set(plan.get("waves_done") or []) | set(finished_waves(plan["briefs"], passed)))
         plan["results"] = [str(folders[s] / "result.md") for s, ok in passed.items() if ok and folders[s]]
@@ -2616,18 +2690,23 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
                 log(f"REVIEW-HOOK job_done failed for {plan.get('work_id')}: {type(e).__name__}: {e}")
 
     # Priority review loop: retry failed or stale launches on every tick (with backoff).
+    _check_abort(abort)
     try:
         review_loop_hook.tick(root, log=log)
+    except _LeaseLost:
+        raise
     except Exception as e:
         log(f"REVIEW-HOOK tick failed: {type(e).__name__}: {e}")
 
     # Hyper active host tick: wake report, provider order and auto workflow over the live files.
+    _check_abort(abort)
     hyper_wire.host_tick(root, queue, results_root, log=log, now=time.time())
     return queued_total
 
 
-def write_summary(root: Path, cache=None):
+def write_summary(root: Path, cache=None, abort=None):
     """No timestamp in the file, and written only when it changes, so a watcher can hash it."""
+    _check_abort(abort)
     lines = ["# Results for Hermes (written by the orchestrator)", "",
              "Result text is a worker's claim. Open result.md and check the proof before telling Boss.", ""]
     od = root / "orchestrator"
@@ -2664,6 +2743,7 @@ def write_summary(root: Path, cache=None):
         lines += [f"- result with a problem: {x}" for x in r.get("failed_results", [])]
         lines += [""]
     out, text = root / "orchestrator" / "RESULTS-FOR-HERMES.md", "\n".join(lines)
+    _check_abort(abort)
     if not out.exists() or out.read_text(encoding="utf-8") != text:
         atomic_write(out, text)
 
@@ -2718,12 +2798,19 @@ def tick_once(root: Path, *, live_queue: bool = False, manager_cmd=None, manager
         return 0
     try:
         for _ in range(20):
-            process_inbox(root, cmd, manager_timeout, log)
-            advance(root, queue, results_root, log, None)
-            write_summary(root)
-            send_reports(root, log)
+            _check_abort(_lease_abort(lock))
+            process_inbox(root, cmd, manager_timeout, log, abort=_lease_abort(lock),
+                          on_plan=lambda: advance(root, queue, results_root, log, abort=_lease_abort(lock)))
+            _check_abort(_lease_abort(lock))
+            advance(root, queue, results_root, log, None, abort=_lease_abort(lock))
+            _check_abort(_lease_abort(lock))
+            write_summary(root, abort=_lease_abort(lock))
+            _check_abort(_lease_abort(lock))
+            send_reports(root, log, abort=_lease_abort(lock))
             if not inbox_actionable(od):
                 break
+    except _LeaseLost as e:
+        log(f"{e}; aborting tick before any further dispatch")
     finally:
         lock.close()
     return 0
@@ -2775,19 +2862,24 @@ def main():
 
     lock_path = od / "orchestrator.lock"
 
-    def core_section(ctx, cache=None):
+    def core_section(ctx, cache=None, lock=None):
         """One planner pass: one shared TickCache, phase timings, one TICK record."""
         cache = cache or planner_speed.TickCache()
         timer = planner_speed.TickTimer()
+        abort = _lease_abort(lock) if lock is not None else None
+        _check_abort(abort)
         # Dispatch ready work before any slow manager call, then again as each inbox item plans.
-        advance(root, queue, results_root, log, ctx, cache=cache)
+        advance(root, queue, results_root, log, ctx, cache=cache, abort=abort)
         timer.mark("advance")
-        process_inbox(root, cmd, a.manager_timeout, log,
-                      on_plan=lambda: advance(root, queue, results_root, log, ctx, cache=cache))
+        _check_abort(abort)
+        process_inbox(root, cmd, a.manager_timeout, log, abort=abort,
+                      on_plan=lambda: advance(root, queue, results_root, log, ctx, cache=cache, abort=abort))
         timer.mark("inbox")
-        write_summary(root, cache=cache)
+        _check_abort(abort)
+        write_summary(root, cache=cache, abort=abort)
         timer.mark("summary")
-        send_reports(root, log, cache=cache)
+        _check_abort(abort)
+        send_reports(root, log, cache=cache, abort=abort)
         timer.mark("reports")
         planner_speed.finish_tick(od, timer, log=log, cache=cache)
         return cache
@@ -2800,9 +2892,11 @@ def main():
         try:
             # Loop so an instruction that arrives during a long manager call is not left behind.
             for _ in range(20):
-                cache = core_section(None)
+                cache = core_section(None, lock=lock)
                 if not inbox_actionable(od, cache=cache) and not hyper_proactive.watch_inbox(od / "inbox"):
                     break
+        except _LeaseLost as e:
+            log(f"{e}; aborting tick before any further dispatch")
         finally:
             lock.close()
         return 0
@@ -2847,19 +2941,27 @@ def main():
                 cache = planner_speed.TickCache()
                 timer = planner_speed.TickTimer()
                 bctx = step2_budget()
-                advance(root, queue, results_root, log, bctx, cache=cache)  # dispatch ready work before slow manager calls
+                abort = _lease_abort(lock)
+                _check_abort(abort)
+                advance(root, queue, results_root, log, bctx, cache=cache, abort=abort)  # dispatch ready work before slow manager calls
                 timer.mark("advance")
                 for _ in range(20):
-                    process_inbox(root, cmd, a.manager_timeout, log,
-                                  on_plan=lambda: advance(root, queue, results_root, log, bctx, cache=cache))
+                    _check_abort(abort)
+                    process_inbox(root, cmd, a.manager_timeout, log, abort=abort,
+                                  on_plan=lambda: advance(root, queue, results_root, log, bctx, cache=cache, abort=abort))
                     if not inbox_actionable(od, cache=cache):
                         break
                 timer.mark("inbox")
-                write_summary(root, cache=cache)
+                _check_abort(abort)
+                write_summary(root, cache=cache, abort=abort)
                 timer.mark("summary")
-                send_reports(root, log, cache=cache)
+                _check_abort(abort)
+                send_reports(root, log, cache=cache, abort=abort)
                 timer.mark("reports")
                 planner_speed.finish_tick(od, timer, log=log, cache=cache)
+            except _LeaseLost as e:
+                log(f"{e}; aborting tick before any further dispatch")
+                return 0
             finally:
                 lock.close()
             # A handoff that landed while the lock was held (for example during send_reports)
@@ -2881,6 +2983,8 @@ def main():
         try:
             cache = planner_speed.TickCache()
             timer = planner_speed.TickTimer()
+            abort = _lease_abort(lock)
+            _check_abort(abort)
             budget_after = obs["budget"] if obs else None
             if obs is not None:
                 try:
@@ -2896,13 +3000,19 @@ def main():
                 except Exception as e:
                     log(f"PROACTIVE budget refresh failed: {type(e).__name__}: {e}")
             timer.mark("brain")
-            advance(root, queue, results_root, log, {"budget": budget_after}, cache=cache)
+            _check_abort(abort)
+            advance(root, queue, results_root, log, {"budget": budget_after}, cache=cache, abort=abort)
             timer.mark("advance")
-            write_summary(root, cache=cache)
+            _check_abort(abort)
+            write_summary(root, cache=cache, abort=abort)
             timer.mark("summary")
-            send_reports(root, log, cache=cache)
+            _check_abort(abort)
+            send_reports(root, log, cache=cache, abort=abort)
             timer.mark("reports")
             planner_speed.finish_tick(od, timer, log=log, cache=cache)
+        except _LeaseLost as e:
+            log(f"{e}; aborting tick before any further dispatch")
+            return 0
         finally:
             lock.close()
         if not inbox_actionable(od, cache=cache) and not hyper_proactive.watch_inbox(od / "inbox"):

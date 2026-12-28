@@ -77,7 +77,7 @@ def read_lease(path, tries=100):
     for _ in range(tries):
         try:
             return json.loads(Path(path).read_text(encoding="utf-8"))
-        except (FileNotFoundError, ValueError):
+        except (FileNotFoundError, PermissionError, OSError, ValueError):
             time.sleep(0.01)
     raise AssertionError(f"lease file never readable: {path}")
 
@@ -190,6 +190,95 @@ class LeaseUnitTests(unittest.TestCase):
         self.path.write_text(json.dumps(successor), encoding="utf-8")
         lock.close()
         self.assertTrue(self.path.exists())
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["token"], "successor-token")
+
+    def test_held_reports_false_and_marks_lost_after_takeover(self):
+        lock = orch.acquire_lock(self.path)
+        self.assertIsNotNone(lock)
+        try:
+            self.assertTrue(lock.held())
+            successor = {"pid": os.getpid(), "host": socket.gethostname(),
+                         "token": "successor-token", "started": time.time(), "heartbeat": time.time()}
+            self.path.write_text(json.dumps(successor), encoding="utf-8")
+            self.assertFalse(lock.held())
+            self.assertTrue(lock.lost)
+        finally:
+            lock.close()
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["token"], "successor-token")
+
+    def _make_claim_dir(self, owner):
+        claim = orch._LeaseClaim(self.path)
+        claim.claim_dir.mkdir(parents=True, exist_ok=True)
+        if owner is not None:
+            (claim.claim_dir / "owner.json").write_text(json.dumps(owner), encoding="utf-8")
+        return claim
+
+    def test_claim_reclamation_removes_the_exact_observed_stale_claim(self):
+        claim = self._make_claim_dir({"pid": dead_pid(), "host": socket.gethostname(),
+                                      "token": "observed-old", "time": time.time() - 3600})
+        self.assertTrue(claim._clear_stale("observed-old"))
+        self.assertFalse(claim.claim_dir.exists())
+
+    def test_claim_reclamation_restores_a_newer_live_claim(self):
+        # TOCTOU: a waiter judged claim token "observed-old" stale, but another worker already
+        # replaced it with a live claim before the reclamation ran. The live claim must survive.
+        claim = self._make_claim_dir({"pid": os.getpid(), "host": socket.gethostname(),
+                                      "token": "live-new", "time": time.time()})
+        self.assertFalse(claim._clear_stale("observed-old"))
+        self.assertTrue(claim.claim_dir.exists(), "the live claim directory must be put back")
+        owner = json.loads((claim.claim_dir / "owner.json").read_text(encoding="utf-8"))
+        self.assertEqual(owner["token"], "live-new")
+
+    def test_claim_reclamation_race_keeps_one_live_claim(self):
+        # Several threads race to clear the same stale claim while a fresh live claim replaces it.
+        import threading
+        for _ in range(5):
+            if (self.path.with_name(self.path.name + ".claim.d")).exists():
+                __import__("shutil").rmtree(self.path.with_name(self.path.name + ".claim.d"), ignore_errors=True)
+            self._make_claim_dir({"pid": os.getpid(), "host": socket.gethostname(),
+                                  "token": "live-new", "time": time.time()})
+            results = []
+            def racer():
+                c = orch._LeaseClaim(self.path)
+                results.append(c._clear_stale("observed-old"))
+            ts = [threading.Thread(target=racer) for _ in range(6)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join(timeout=10)
+            self.assertFalse(any(results), results)  # no racer may delete the live claim
+            claim_dir = self.path.with_name(self.path.name + ".claim.d")
+            self.assertTrue((claim_dir / "owner.json").exists())
+            self.assertEqual(json.loads((claim_dir / "owner.json").read_text(encoding="utf-8"))["token"],
+                             "live-new")
+
+    def test_tick_once_aborts_without_planning_or_dispatching_after_lease_loss(self):
+        # Production path: the holder still holds its _LeaseLock object but another tick already
+        # recovered the lease file. The tick must refuse to plan or dispatch anything.
+        root = Path(self.tmp.name) / "tickroot"
+        od = root / "orchestrator"
+        for d in ("inbox", "plans", "processed"):
+            (od / d).mkdir(parents=True)
+        (od / "inbox" / "W-lost-1.json").write_text(json.dumps(
+            {"id": "W-lost-1", "to": "orchestrator", "goal": "must not dispatch", "label": "lost-test"}),
+            encoding="utf-8")
+        manager_cmd = [sys.executable, "-c", "import json; print(json.dumps(" + repr(DECISION) + "))"]
+        lock = orch.acquire_lock(self.path)
+        self.assertIsNotNone(lock)
+        try:
+            successor = {"pid": os.getpid(), "host": socket.gethostname(),
+                         "token": "successor-token", "started": time.time(), "heartbeat": time.time()}
+            self.path.write_text(json.dumps(successor), encoding="utf-8")
+            msgs = []
+            with mock.patch.object(orch, "acquire_lock", return_value=lock):
+                rc = orch.tick_once(root, manager_cmd=manager_cmd, log=msgs.append)
+            self.assertEqual(rc, 0)
+            self.assertTrue(any("lease lost" in m or "aborting tick" in m for m in msgs), msgs)
+            self.assertFalse((od / "plans" / "W-lost-1.json").exists())
+            queue = root / "test-queue"
+            self.assertEqual(list(queue.glob("*.md")) if queue.exists() else [], [])
+        finally:
+            lock.close()
         self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["token"], "successor-token")
 
 
