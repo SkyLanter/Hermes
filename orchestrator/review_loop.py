@@ -783,6 +783,9 @@ class LiveAdapters:
 
     def apply_fix(self, reviewer: str, pr: int, sha: str, findings: Sequence[str],
                   round_no: int) -> FixOutcome:
+        if not _is_hex_sha(sha):
+            raise LoopError("reviewed SHA %r is not a full 40 hex commit SHA; refusing to fix"
+                            % (sha,))
         branch = _run(["git", "rev-parse", "--abbrev-ref", "HEAD"], self.repo_dir, timeout=60)
         branch_name = branch.stdout.strip() if branch.returncode == 0 else ""
         if not branch_name or branch_name in ("HEAD", "main", "master"):
@@ -938,6 +941,14 @@ class LiveAdapters:
                               ", ".join(failed_ignored) or "none"))
             return detail, removed, kept
 
+        def _revert_raise(paths, message):
+            """Revert and always surface the revert outcome in the raised error."""
+            detail, removed, kept = _revert(paths)
+            raise LoopError("%s (%s; untracked protected files removed: %s; tracked protected "
+                            "files restored from %s: %s)"
+                            % (message, detail, ", ".join(removed) or "none",
+                               sha[:12], ", ".join(kept) or "none"))
+
         def _restore_paths_only(paths):
             """Restore protected paths without touching branch refs (branch was switched)."""
             removed, kept = [], []
@@ -998,13 +1009,11 @@ class LiveAdapters:
                     if _is_protected(p) and p not in touched and p not in ignored_hits_before]
         after = _run(["git", "rev-parse", "HEAD"], self.repo_dir, timeout=60)
         if after.returncode != 0 or not after.stdout.strip():
-            _revert(touched)
-            raise LoopError("git rev-parse HEAD failed after fixer: %s"
-                            % after.stderr.strip()[:200])
+            _revert_raise(touched, "git rev-parse HEAD failed after fixer: %s"
+                          % after.stderr.strip()[:200])
         after_sha = after.stdout.strip()
         if not _is_hex_sha(after_sha):
-            _revert(touched)
-            raise LoopError("git rev-parse HEAD returned %r after fixer" % after_sha)
+            _revert_raise(touched, "git rev-parse HEAD returned %r after fixer" % after_sha)
         if after_sha != sha:
             committed = _run(["git", "log", "--format=", "--name-only", "--no-renames", "-m", "-z",
                               "%s..%s" % (sha, after_sha)],
@@ -1088,19 +1097,41 @@ class LiveAdapters:
                 raise LoopError("commit failed: %s" % res.stderr.strip()[:200])
         head = _run(["git", "rev-parse", "HEAD"], self.repo_dir, timeout=60)
         if head.returncode != 0:
-            _revert([])
-            raise LoopError("git rev-parse HEAD failed: %s" % head.stderr.strip()[:200])
+            _revert_raise([], "git rev-parse HEAD failed: %s" % head.stderr.strip()[:200])
         new_sha = head.stdout.strip()
         if not _is_hex_sha(new_sha):
-            _revert([])
-            raise LoopError("git rev-parse HEAD returned %r before push" % new_sha)
-        touched_scan = _run(["git", "log", "--format=", "--name-only", "--no-renames", "-m", "-z",
-                             "%s..%s" % (sha, new_sha)],
-                            self.repo_dir, timeout=60)
-        if touched_scan.returncode != 0:
-            _revert([])
-            raise LoopError("git log scan failed: %s" % touched_scan.stderr.strip()[:200])
-        push_hits = [p for p in _z_paths(touched_scan.stdout) if _is_protected(p)]
+            _revert_raise([], "git rev-parse HEAD returned %r before push" % new_sha)
+        # The pushed range is everything on new_sha that the remote branch lacks, which is
+        # origin/<branch>..new_sha, not necessarily sha..new_sha. Refresh and verify the
+        # remote-tracking ref first; fail closed if it cannot be resolved.
+        fetch = _run(["git", "fetch", "origin", branch_name], self.repo_dir, timeout=120)
+        if fetch.returncode != 0:
+            _revert_raise([], "git fetch origin %s failed before push-range check: %s"
+                          % (branch_name, fetch.stderr.strip()[:200]))
+        remote_ref = _run(["git", "rev-parse", "--verify", "--quiet",
+                           "refs/remotes/origin/%s" % branch_name],
+                          self.repo_dir, timeout=60)
+        remote_sha = remote_ref.stdout.strip() if remote_ref.returncode == 0 else ""
+        if not _is_hex_sha(remote_sha):
+            _revert_raise([], "cannot verify remote-tracking ref origin/%s before push "
+                          "(found %r); refusing to push"
+                          % (branch_name, remote_sha[:40] or "none"))
+        scan_ranges = [("%s..%s" % (remote_sha, new_sha),
+                        "origin/%s..%s" % (branch_name, new_sha[:12]))]
+        if remote_sha != sha:
+            scan_ranges.append(("%s..%s" % (sha, new_sha),
+                                "reviewed range %s..%s" % (sha[:12], new_sha[:12])))
+        push_hits = []
+        for rng, label in scan_ranges:
+            touched_scan = _run(["git", "log", "--format=", "--name-only", "--no-renames",
+                                 "-m", "-z", rng],
+                                self.repo_dir, timeout=60)
+            if touched_scan.returncode != 0:
+                _revert_raise([], "git log scan %s failed: %s"
+                              % (label, touched_scan.stderr.strip()[:200]))
+            for p in _z_paths(touched_scan.stdout):
+                if _is_protected(p) and p not in push_hits:
+                    push_hits.append(p)
         if push_hits:
             detail, removed, kept = _revert(push_hits)
             raise LoopError("protected path(s) present in the commit about to be pushed: %s "
@@ -1111,9 +1142,9 @@ class LiveAdapters:
         branch_ref = _run(["git", "rev-parse", "--verify", "refs/heads/%s" % branch_name],
                           self.repo_dir, timeout=60)
         if branch_ref.returncode != 0 or branch_ref.stdout.strip() != new_sha:
-            _revert([])
-            raise LoopError("branch %s is not at %s before push (found %s)"
-                            % (branch_name, new_sha[:12], branch_ref.stdout.strip()[:12] or "none"))
+            _revert_raise([], "branch %s is not at %s before push (found %s)"
+                          % (branch_name, new_sha[:12],
+                             branch_ref.stdout.strip()[:12] or "none"))
         push = _run(["git", "push", "origin", branch_name], self.repo_dir, timeout=300)
         if push.returncode != 0:
             raise LoopError("git push failed: %s" % push.stderr.strip()[:300])

@@ -2185,5 +2185,108 @@ class HardeningTests(unittest.TestCase):
             self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
 
 
+    def test_apply_fix_rejects_unvalidated_range_start_sha(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, repo, remote, git, old_sha = self._repo(tmp)
+            adapters = review_loop.LiveAdapters(str(repo))
+            for bad in ("HEAD~1", old_sha[:12], old_sha + "..refs/heads/main", "--all", ""):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(review_loop.LoopError) as ctx:
+                        adapters.apply_fix("deepseek-1214", 7, bad, ("bug",), 1)
+                    self.assertIn("not a full 40 hex commit SHA", str(ctx.exception))
+            self.assertEqual(git(repo, "rev-parse", "HEAD"), old_sha)
+            self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
+
+    def test_apply_fix_pre_push_scan_uses_remote_tracking_range(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, repo, remote, git, base_sha = self._repo(tmp)
+            # Commit that adds a protected path, then a later commit that removes it: the
+            # protected file is inside origin/fixbranch..HEAD but not inside sha..HEAD.
+            (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            git(repo, "add", ".env")
+            git(repo, "commit", "-m", "add env")
+            git(repo, "rm", ".env")
+            (repo / "a.txt").write_text("two\n", encoding="utf-8")
+            git(repo, "add", "a.txt")
+            git(repo, "commit", "-m", "remove env")
+            reviewed_sha = git(repo, "rev-parse", "HEAD")
+            fixer = root / "fixer.py"
+            fixer.write_text("open('fixed.txt', 'w').write('fixed\\n')\n", encoding="utf-8")
+            template = '"%s" "%s"' % (
+                sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+
+            def fake_gh(repo_dir, gh_repo, args, timeout=90):
+                if "headRefName" in args:
+                    return "fixbranch\n"
+                if "headRefOid" in args:
+                    return git(repo, "rev-parse", "HEAD") + "\n"
+                return "diff --git a/a b/a\n"
+
+            adapters = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.apply_fix("deepseek-1214", 7, reviewed_sha, ("bug",), 1)
+            msg = str(ctx.exception)
+            self.assertIn("protected path(s) present in the commit about to be pushed", msg)
+            self.assertIn(".env", msg)
+            self.assertEqual(git(repo, "rev-parse", "HEAD"), reviewed_sha)
+            self.assertEqual(git(remote, "rev-parse", "fixbranch"), base_sha)
+
+    def test_apply_fix_push_scan_fails_closed_when_fetch_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, repo, remote, git, base_sha = self._repo(tmp)
+            fixer = root / "fixer.py"
+            fixer.write_text("open('fixed.txt', 'w').write('fixed\\n')\n", encoding="utf-8")
+            template = '"%s" "%s"' % (
+                sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+
+            def fake_gh(repo_dir, gh_repo, args, timeout=90):
+                if "headRefName" in args:
+                    return "fixbranch\n"
+                if "headRefOid" in args:
+                    return git(repo, "rev-parse", "HEAD") + "\n"
+                return "diff --git a/a b/a\n"
+
+            os.rename(str(remote), str(root / "remote-moved.git"))
+            adapters = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.apply_fix("deepseek-1214", 7, base_sha, ("bug",), 1)
+            self.assertIn("git fetch origin fixbranch failed before push-range check",
+                          str(ctx.exception))
+            self.assertEqual(git(repo, "rev-parse", "HEAD"), base_sha)
+
+    def test_apply_fix_reports_revert_failure_in_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, repo, remote, git, old_sha = self._repo(tmp)
+            fixer = root / "soul_fixer.py"
+            fixer.write_text("open('SOUL.md', 'w').write('changed\\n')\n", encoding="utf-8")
+            template = '"%s" "%s"' % (
+                sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+
+            def fake_gh(repo_dir, gh_repo, args, timeout=90):
+                if "headRefName" in args:
+                    return "fixbranch\n"
+                if "headRefOid" in args:
+                    return git(repo, "rev-parse", "HEAD") + "\n"
+                return "diff --git a/a b/a\n"
+
+            real_run = review_loop._run
+
+            def failing_reset(argv, cwd, timeout=1500, stdin_text=None):
+                if list(argv)[:3] == ["git", "reset", "--hard"]:
+                    return SimpleNamespace(returncode=1, stdout="", stderr="reset refused")
+                return real_run(argv, cwd, timeout=timeout, stdin_text=stdin_text)
+
+            adapters = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh), \
+                    mock.patch.object(review_loop, "_run", side_effect=failing_reset):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.apply_fix("deepseek-1214", 7, old_sha, ("bug",), 1)
+            self.assertIn("protected path", str(ctx.exception))
+            self.assertIn("reset FAILED", str(ctx.exception))
+            self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
+
+
 if __name__ == "__main__":
     unittest.main()
