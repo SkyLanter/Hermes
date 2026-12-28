@@ -111,7 +111,7 @@ machine and no network.
 | Print-only programs refused | 10 (`echo`, `printf`, `cat`, `true`, `false`, `:`, `yes`, `pwd`, `ls`, `dir`) | `PRINT_ONLY` |
 | Accepted Check result prefixes | 2 (`FAIL before, PASS after`; `PASS before, kept PASS after`) | `CHECK_RESULT_OK_RE` |
 | Exit code of the CLI | 0 ok, 1 gate refused, 2 usage | `_cli` |
-| Repo checks in this suite | 51 | `tests/test_handover_mode.py` |
+| Repo checks in this suite | 55 | `tests/test_handover_mode.py` |
 
 ## 7. Review response (PR #3 body review at f0c4d11)
 
@@ -122,9 +122,20 @@ machine and no network.
 | P3 | `orchestrator.py` hard imports `handover_mode`; deploy both files together | Fixed: guarded import raises a clear ImportError naming section 5 |
 | P3 | Contract-labelled lines skipped in the generic failed-check scan | Fixed: skipped only when the brief carries the contract (has_contract) |
 
+## 7b. Second review fixes (DeepSeek 1214, 2026-12-28)
+
+| Sev | Finding | Status |
+| --- | --- | --- |
+| P2 | The new reviewer skill named a Nebius writer and Opus/Neon reviewers | Fixed in `skills/code-review-loop/SKILL.md`: DeepSeek 1214 writer, Sonnet 5.6 reviewer, never Nebius |
+| P3 | `branch` sat in both `GIT_DENY` and `GIT_PRINT`, so the print entry was dead code | Fixed: `branch` removed from `GIT_PRINT`; T3d checks it is denied |
+| P3 | `test -f` with no path operand passed `check_command` | Fixed: a file test flag needs a non-flag operand token; T3c checks `test -f` and `[ -f ]` |
+| P3 | `python -m pip install ...` bypassed the read-only allowlist | Fixed: `DENY_MODULES` refuses `python -m pip`, `pip.*`, `venv`, `http.server`, `webbrowser`, `site`, `runpy`; T3c checks it |
+| P3 | `has_contract` depended on the exact template phrase | Fixed in ab1a52b: the marker line alone counts, a `Keep: yes` brief line is required for kept-PASS |
+| P3 | The gate re-runs the command text from result.md behind a denylist | Documented by design: the command allowlist above constrains what the gate may run |
+
 ## 8. Acceptance criteria
 
-- [x] Contract lines, marker, refusal rules and the gate are implemented as specced and covered by 53
+- [x] Contract lines, marker, refusal rules and the gate are implemented as specced and covered by 55
       repo checks.
 - [x] A brief without the marker keeps old behavior.
 - [x] One fixed acknowledgement line on new handoffs only.

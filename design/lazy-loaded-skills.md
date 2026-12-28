@@ -41,7 +41,7 @@ zero loss of skill access.
     directory) exit 2 with a JSON error.
 - `skills/skill-router/SKILL.md`: the one new visible entry. Tells the model to read
   `references/catalog-index.md` or call skills_list, then load by exact bare leaf name.
-- `tests/test_lazy_skills.py`: 24 stdlib unittest cases run against temp trees, plus a real-tree
+- `tests/test_lazy_skills.py`: 25 stdlib unittest cases run against temp trees, plus a real-tree
   end-to-end test that runs only when a live skills tree exists on the host and always on a
   temp copy.
 
@@ -123,7 +123,7 @@ token (26,661 / 4 = 6,665; the full pre-patch index was 26,857 / 4 = 6,714 token
 | Temp-copy apply | 318 files, 316 changed, 2 visible, 144 added_metadata_block, 108 added_hermes_line, 64 added_hermes_block | section 3 |
 | Catalog size | 57,803 bytes | section 3 |
 | NUC3 index chars before/after | 26,857 -> 196 (99.3 percent saved, 26,661 chars, 6,665 tokens at 4 chars/token) | section 3 |
-| Repo tests | 24 | `tests/test_lazy_skills.py` |
+| Repo tests | 25 | `tests/test_lazy_skills.py` |
 | Token assumption | 4 chars per token | section 3, stated assumption |
 
 ## 8. Review response (PR #3 body review at f0c4d11)
@@ -135,11 +135,20 @@ token (26,661 / 4 = 6,665; the full pre-patch index was 26,857 / 4 = 6,714 token
 | P3 | `under_roots` uses `abspath` instead of `realpath`, so a symlink could resolve outside the roots | Fixed: both sides resolve with realpath before the containment check |
 | P3 | Python not Rust | Answer in section 2 language note (no Rust runtime on hosts, pairs with Python host tooling, no third-party packages) |
 
+## 8b. Second review fixes (DeepSeek 1214, 2026-12-28)
+
+| Sev | Finding | Status |
+| --- | --- | --- |
+| P2 | The manifest was written once at the end and not atomically; an exception mid-loop left rewritten skills with no manifest entry | Fixed: `write_atomic` (temp file plus `os.replace`) and the manifest is saved after every changed file; test 25 checks a crash mid-loop |
+| P2 | The reviewer skill named a Nebius writer and Opus/Neon reviewers | Fixed in `skills/code-review-loop/SKILL.md`: DeepSeek V4.1 Flash 1214 through the smart router as writer, Sonnet 5.6 through the Claude CLI as reviewer, never Nebius |
+| P3 | Gate detection matched `fallback_for_tools:` anywhere in the frontmatter | Fixed in ab1a52b: `gate_in_hermes` counts only the key under `metadata.hermes` |
+| P3 | `fm_desc` returned `>` for a folded block description | Fixed: `>` and `|` block descriptions are joined; test 25 |
+
 ## 9. Acceptance criteria
 
 - [x] The tool implements apply, rollback, catalog and check with exit codes 0, 1 and 2 as specced.
 - [x] No existing SKILL.md is edited by the branch diff; the tool edits only when run.
 - [x] Measured savings recorded from the NUC3 and NUC2 runs (numbers ledger section 7).
-- [x] 24 repo tests pass; rollback restores every file byte exact.
+- [x] 25 repo tests pass; rollback restores every file byte exact.
 - [ ] P2 and the two P3 fixes above before any live rollout.
 - [x] Staged only, PR #3 draft and held, not merged, `SOUL.md` untouched.

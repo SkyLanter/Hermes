@@ -1,17 +1,15 @@
 ---
 name: code-review-loop
-description: DeepSeek/grok write, Opus+Neon review, fix loop.
+description: DeepSeek 1214 write, Sonnet 5.6 review, fix loop.
 platforms: [windows]
 ---
 # Code review loop (Boss's workflow). Hermes orchestrates and never writes code itself.
-Writers: PRIMARY DeepSeek V4.1 Flash 1017 on Nebius (regular, not -fast).
-  SECONDARY Cursor grok via `agent -p ... --model <grok> --output-format text` (Fast OFF);
-  use it only if DeepSeek is unavailable or Boss asks for it.
-Reviewers: Opus `claude -p "<prompt>" --model opus --effort medium --output-format text`;
-  Neon `agy -p "<prompt>" --model "Gemini 4 Neon (High)"`. Neon's view weighs more. Either may suggest edits.
+Writer: DeepSeek V4.1 Flash 1214 through the smart router (hermes chat -Q -m deepseek-v4.1-flash-1214). Never Nebius.
+Reviewer: Sonnet 5.6 through the Claude Code CLI subscription, `claude -p "<prompt>" --model claude-sonnet-5-6 --output-format text`.
+  A second lane (Neon via agy) is used only when Boss names it. No Opus unless Boss says so.
 1. Worktree per job: `git -C <repo> worktree add <repo>-wt<job> -b hermes/<job> origin/main`. Never commit to main.
-2. Write: DeepSeek in the worktree, `hermes -z "<brief>" --provider nebius-token-factory --model deepseek-ai/DeepSeek-V4.1-Flash-1017`
-   (or a delegate_task subagent on the same provider). The writer commits. Record the tip: `git rev-parse HEAD`.
+2. Write: DeepSeek V4.1 Flash 1214 in the worktree through the smart router (`hermes chat -Q -m deepseek-v4.1-flash-1214`,
+   or a subagent on the same model). The writer commits. Record the tip: `git rev-parse HEAD`.
 3. Packet in `<HOME>\cache\review<job>\`: tip.txt (SHA), diff.patch (`git diff origin/main...HEAD`; split by file if big),
    evidence.md (writer summary of 10 lines or fewer, plus a test summary of 20 lines or fewer).
 4. Review: both reviewers get the SAME packet for the SAME tip, read-only, each in its own fresh
@@ -40,6 +38,6 @@ Loop bound: a failed finding gets at most two fix-and-rerun rounds, then is repo
 Not proof: a skipped, mocked, filtered-to-zero or timed-out check; and a regression test that only ever passed on the new code (use the witness script when present).
 No secrets, keys or customer PII in prompts or packets.
 Stops: agy warning, verification, suspension or quota means stop all agy use and tell Boss. The startup line
-"not logged in… silent auth succeeded" is normal. On any Claude, Cursor or Nebius login, limit or billing error,
+"not logged in… silent auth succeeded" is normal. On any Claude or Cursor login, limit or billing error,
 stop that lane and quote the error. Never fall back to subscription-OAuth providers or proxies.
 Boss HARD rules: section A of the setup todo (verbatim). They apply to every run.

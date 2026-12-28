@@ -32,8 +32,9 @@ import time
 from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 
-BOUND_KEYS = ("metric", "target", "most", "keep", "folder", "budget")
-NUMBER_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+BOUND_KEYS = ("metric", "target", "most", "keep", "folder", "budget", "timeout_s")
+# accepts 42, 1,234.5, .5, 1e3, 1.5e-2 and a trailing percent sign
+NUMBER_RE = re.compile(r"[-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?%?")
 DEFAULT_HOME = r"C:\hermes\home"
 DEFAULT_VAULT = r"C:\Users\skyla\Documents\HermesVault"
 
@@ -113,6 +114,11 @@ def _bound(goal: dict) -> dict:
         budget = float(budget)
     except (TypeError, ValueError):
         pass
+    timeout = goal.get("timeout_s", 600)
+    try:
+        timeout = int(timeout)
+    except (TypeError, ValueError):
+        timeout = 600
     return {
         "metric": str(goal.get("metric") or ""),
         "target": target,
@@ -120,6 +126,7 @@ def _bound(goal: dict) -> dict:
         "keep": bool(goal.get("keep")),
         "folder": str(goal.get("folder") or ""),
         "budget": budget,
+        "timeout_s": timeout,
     }
 
 
@@ -260,7 +267,10 @@ def measure(goal: dict) -> float:
         raise RuntimeError("check printed no number")
     if not NUMBER_RE.fullmatch(last):
         raise RuntimeError("check printed not a number")
-    return float(last.replace(",", ""))
+    raw = last.replace(",", "")
+    if raw.endswith("%"):
+        raw = raw[:-1]
+    return float(raw)
 
 
 def is_drift(goal: dict, value: float) -> bool:

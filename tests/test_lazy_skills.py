@@ -423,6 +423,35 @@ class LazySkillsTests(unittest.TestCase):
         self.assertEqual(rc, 2, out)
 
 
+    def test_25_folded_description_and_manifest_saved_per_file(self):
+        # folded (>) description is joined in the catalog, not shown as ">"
+        write(self.root / "delta/folded/SKILL.md",
+              "---\nname: folded\ndescription: >\n  First line\n  second line.\n---\n\n# Folded\n")
+        self.apply()
+        rc, out, err = run("catalog", "--root", self.root, "--router", self.tmp / "router")
+        self.assertEqual(rc, 0, out + err)
+        cat = (self.tmp / "router" / "references" / "catalog-index.md").read_text(encoding="utf-8")
+        self.assertIn("- folded: First line second line.", cat)
+        self.assertNotIn("- folded: >", cat)
+        # no temp files are left beside the manifest
+        self.assertEqual([x.name for x in self.tmp.glob("manifest.json.*")], [])
+        # a crash mid-loop still leaves the manifest on disk for every file already rewritten
+        root2 = self.tmp / "crashroot"
+        write(root2 / "a_good/SKILL.md", PLAIN)
+        (root2 / "z_bad").mkdir(parents=True, exist_ok=True)
+        (root2 / "z_bad/SKILL.md").write_bytes(b"---\nname: bad\n---\n\xff\xfe\n")
+        man2 = self.tmp / "man2.json"
+        rc, out, err = run("apply", "--root", root2, "--manifest", man2)
+        self.assertNotEqual(rc, 0, out)
+        self.assertTrue(man2.is_file())
+        saved = json.loads(man2.read_text("utf-8"))
+        by_path = {e["path"].lower(): e for e in saved["entries"]}
+        good = root2 / "a_good/SKILL.md"
+        if "fallback_for_tools" in good.read_text("utf-8"):
+            e = by_path[str(good).lower()]
+            self.assertEqual(e["sha_after"], sha(good))
+
+
 @unittest.skipUnless(LIVE.exists(), "live skills tree not present on this host")
 class RealTreeStagedCopyTests(unittest.TestCase):
     def test_17_real_tree_end_to_end_on_staged_copy(self):

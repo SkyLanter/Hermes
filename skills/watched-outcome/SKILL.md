@@ -27,7 +27,7 @@ SOUL.md and the proactive playbook win over this skill.
 
 A watch is one entry in `C:\Users\skyla\Documents\HermesVault\06-SYSTEM\watched-outcomes.json`, added only after Boss approves it once. The runner is `C:\hermes\home\scripts\outcome_watch.py`, called by a local Hermes cron job with `no_agent=True` and `deliver=local`. It uses no model and sends no chat message.
 
-- The approval is bound to the metric, target, direction (`most`), keep flag, folder and budget. If any of those change, the watch stops opening work until Boss approves the new version. The runner marks `needs_approval` true and skips the check until it matches again.
+- The approval is bound to the metric, target, direction (`most`), keep flag, folder, budget and metric timeout (`timeout_s`). If any of those change, the watch stops opening work until Boss approves the new version. The runner marks `needs_approval` true and skips the check until it matches again.
 - The check must be one read-only command that prints the bare number on its last line. If it needs a script, keep it small and commit it in the project, then use its path as the metric. Write file paths with forward slashes.
 - Two consecutive out-of-range looks open one fix row `outcome-watch-<id>` in `Hermes\BOSS-QUEUE.md` and append one line to today's daily note. One out-of-range look alone opens nothing, and a failed or non-numeric check resets the streak to zero. No second fix opens while `fix_ref` is set.
 - The runner never starts a NUC 1 worker. The orchestrator picks up the queue row through the normal handoff path.

@@ -72,7 +72,10 @@ INLINE_CODE_FLAGS = {
     "cmd": ("/c", "/k"), "cmd.exe": ("/c", "/k"),
 }
 # git subcommands that only print, unless asked for an exit status.
-GIT_PRINT = {"log", "show", "diff", "status", "rev-parse", "branch", "ls-files", "grep", "describe", "remote", "config"}
+GIT_PRINT = {"log", "show", "diff", "status", "rev-parse", "ls-files", "grep", "describe", "remote", "config"}
+# Python modules that can change the machine or reach the network when run with -m.
+DENY_MODULES = {"pip", "ensurepip", "venv", "http.server", "webbrowser", "site", "runpy"}
+PYTHON_PROGS = {"python", "python3", "python.exe", "py"}
 # File test operators for test / [.
 FILE_TEST_FLAGS = {"-e", "-f", "-d", "-s", "-r", "-w", "-x", "-L", "-h", "-p", "-S", "-b", "-c", "-u", "-g", "-k"}
 
@@ -170,6 +173,12 @@ def check_command(cmd):
         low = a.lower()
         if low in flags:
             return False, f"Done when command is an inline script ({prog} {a})"
+    if prog in PYTHON_PROGS:
+        for i, a in enumerate(rest):
+            if a == "-m" and i + 1 < len(rest):
+                mod = rest[i + 1].lower()
+                if mod in DENY_MODULES or mod.startswith("pip."):
+                    return False, f"Done when command runs a module that can change the machine (python -m {rest[i + 1]})"
     if prog == "git":
         if rest and rest[0].startswith("-"):
             return False, f"Done when command uses a git global option (git {rest[0]})"
@@ -181,7 +190,13 @@ def check_command(cmd):
         if sub in GIT_PRINT and "--exit-code" not in rest and "--verify" not in rest:
             return False, f"Done when command only prints git output (git {sub})"
     if prog == "test" or prog == "[":
-        if not any(a in FILE_TEST_FLAGS for a in rest):
+        operand = False
+        for i, a in enumerate(rest):
+            if a in FILE_TEST_FLAGS and i + 1 < len(rest):
+                nxt = rest[i + 1]
+                if nxt != "]" and not nxt.startswith("-"):
+                    operand = True
+        if not operand:
             return False, "Done when command uses test without a file operand"
     return True, "ok"
 

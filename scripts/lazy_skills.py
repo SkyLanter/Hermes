@@ -42,6 +42,18 @@ def wr(p, text, bom):
     p.write_bytes((b"\xef\xbb\xbf" + d) if bom else d)
 
 
+def write_atomic(p, data):
+    """Write bytes via a sibling temp file and os.replace, so a crash never leaves a half file."""
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + f".tmp.{os.getpid()}")
+    tmp.write_bytes(data)
+    os.replace(str(tmp), str(p))
+
+
+def write_manifest(mp, man):
+    write_atomic(mp, json.dumps(man, indent=1).encode("utf-8"))
+
+
 def eol_of(ln):
     return "\r\n" if ln.endswith("\r\n") else NL if ln.endswith(NL) else ""
 
@@ -272,9 +284,12 @@ def cmd_apply(a):
                 known[str(p).lower()] = e
             wr(p, new, bom)
             e["sha_after"] = sha(p.read_bytes())
+            if mp:
+                # save after every changed file so a crash later in the loop never leaves
+                # rewritten skills with no manifest entry on disk
+                write_manifest(mp, man)
     if mp and not a["dry_run"]:
-        mp.parent.mkdir(parents=True, exist_ok=True)
-        mp.write_text(json.dumps(man, indent=1), "utf-8")
+        write_manifest(mp, man)
     print(json.dumps(rep))
     return 0
 
@@ -333,11 +348,22 @@ def cmd_rollback(a):
 
 
 def fm_desc(fm):
-    for ln in fm[1:]:
-        m = re.match(r"^description:\s*(.*)$", ln.rstrip("\r\n"))
+    lines = [ln.rstrip("\r\n") for ln in fm[1:]]
+    for i, ln in enumerate(lines):
+        m = re.match(r"^description:\s*(.*)$", ln)
         if not m:
             continue
         v = m.group(1).strip()
+        if v[:1] in (">", "|"):
+            # folded (>) or literal (|) block description: join the indented lines under it
+            parts = []
+            for nxt in lines[i + 1:]:
+                if not nxt.strip():
+                    continue
+                if not nxt.startswith((" ", "\t")):
+                    break
+                parts.append(nxt.strip())
+            return (" " if v[0] == ">" else "\n").join(parts)
         if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
             if v[0] == '"':
                 try:

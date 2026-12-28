@@ -120,7 +120,7 @@ One source per number; every copy in a doc, test or PR body must match the sourc
 | Reviewer SHA length | full 40 chars | `skills/code-review-loop/SKILL.md` |
 | Severity levels | 4 (P0 to P3), only P0/P1 blocking | `skills/code-review-loop/SKILL.md` |
 | Fix-and-re-run bound | 2 rounds per finding | `skills/code-review-loop/SKILL.md` |
-| Repo test total | 130 (24 + 53 + 21 + 32) | test files in section 8 |
+| Repo test total | 135 (25 + 55 + 21 + 34) | test files in section 8 |
 
 ## 7. Risks and rollback
 
@@ -147,9 +147,9 @@ and the one cron job if created).
 Commands from the repo root with system Python 3:
 
 - `python tests/test_omh7_steals.py` -> TOTAL 21 PASSED 21 FAILED 0
-- `python tests/test_lazy_skills.py` -> Ran 24 tests, OK
+- `python tests/test_lazy_skills.py` -> Ran 25 tests, OK
 - `python tests/test_handover_mode.py` -> TOTAL 38 PASSED 38 FAILED 0
-- `python tests/test_outcome_watch.py` -> Ran 32 tests, OK
+- `python tests/test_outcome_watch.py` -> Ran 34 tests, OK
 - `python -m py_compile` on the touched Python files -> OK
 - `MANIFEST.txt`: every listed sha256 and size matches the committed file; the Total line equals the
   entry count (checked by `tests/test_handover_mode.py` T9a and T9c).

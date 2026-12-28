@@ -17,7 +17,7 @@ Sources (spec):
 ## What it steals from OMH 7.0.0
 
 1. Approve once, bound to the terms. One `approval` fingerprint covers the metric command, target,
-   direction (`most`), keep flag, folder and budget. Any edit to one of those six breaks the yes: the next look marks
+   direction (`most`), keep flag, folder, budget and metric timeout (`timeout_s`). Any edit to one of those seven breaks the yes: the next look marks
    `needs_approval` true and skips the check until Boss says yes again. Wording edits and other fields do
    not break the yes.
 2. No-model look. `outcome_watch.py` runs the approved read-only check command, reads the bare number on
@@ -123,11 +123,11 @@ No step above was run in this job.
 Command: `python tests/test_outcome_watch.py` from the repo root. Word-for-word result is recorded in the
 job result.md. Covered checks:
 
-- fingerprint: 16 hex, stable, binds each of the six terms (including the direction), ignores wording and other fields, normalizes
+- fingerprint: 16 hex, stable, binds each of the seven terms (including the direction and timeout_s), ignores wording and other fields, normalizes
   equivalent numbers and flags, CLI prints object, list and stdin;
 - default paths are the staged live targets (`06-SYSTEM\watched-outcomes.json`, `Hermes\BOSS-QUEUE.md`,
   `01-DAILY`, `cache\scratch\outcome-watch.log`);
-- approval gate: unapproved goal never runs its command, editing any one of the six terms breaks the
+- approval gate: unapproved goal never runs its command, editing any one of the seven terms breaks the
   yes, re-approving runs again;
 - in-range run is silent and updates state; one drift look opens nothing; two looks open exactly one row
   and one daily line; four looks still one row; back in range keeps `fix_ref`; drift again still one row;
@@ -162,7 +162,7 @@ branch other than `todo/omh-big-steals` was touched. PR #3 is not merged.
 
 | Number | Value | Source (`scripts/outcome_watch.py` unless noted) |
 | --- | --- | --- |
-| Terms bound to one approval | 6 (`metric`, `target`, `most`, `keep`, `folder`, `budget`) | `BOUND_KEYS` |
+| Terms bound to one approval | 7 (`metric`, `target`, `most`, `keep`, `folder`, `budget`, `timeout_s`) | `BOUND_KEYS` |
 | Fingerprint length | first 16 hex chars of sha256 over sorted compact JSON of the bound terms | `fingerprint()` |
 | Out-of-range looks to open a fix row | 2 consecutive | `run` loop; tested |
 | Fix rows per watch | 1 while `fix_ref` is set | tested |
@@ -201,15 +201,23 @@ branch other than `todo/omh-big-steals` was touched. PR #3 is not merged.
 | P3 | Unescaped newlines in the queue row | Fixed: one_line flattens control characters in goal, metric and folder |
 | P3 | No lock between runs | Fixed: acquire_lock file lock, 900 s stale takeover (above the 600 s default measure timeout), removed in finally |
 | P3 | DST fallback boundary uses naive local time | Fixed: PacificFallback compares DST boundaries in UTC |
-| - | `tzdata` missing on Windows | Fixed in f0c4d11; test suite runs 32 OK |
+| - | `tzdata` missing on Windows | Fixed in f0c4d11; test suite runs 34 OK |
+
+## Second review fixes (DeepSeek 1214, 2026-12-28)
+
+| Sev | Finding | Status |
+| --- | --- | --- |
+| P2 | Lock takeover at 600 s could run a second watcher at the same time (stale_s equalled the 600 s measure timeout) | Fixed in ab1a52b: stale takeover is 900 s and the takeover re-checks the moved lock's age before replacing |
+| P3 | `timeout_s` was not in `BOUND_KEYS`, so changing it after approval did not break the yes | Fixed: `timeout_s` bound (default 600); test_fingerprint_is_stable_and_binds_each_of_the_six_terms now covers it |
+| P3 | `NUMBER_RE` rejected scientific notation and percent signs | Fixed: accepts `1e3`, `1.5e-2`, `12.5%`; MetricNumberTests added |
 
 ## Acceptance criteria
 
-- [x] Approve-once fingerprint binds all 6 terms; editing any one breaks the yes until Boss says yes again.
+- [x] Approve-once fingerprint binds all 7 terms; editing any one breaks the yes until Boss says yes again.
 - [x] No model call, no chat output, no worker start; silent log line per entry per look.
 - [x] Two consecutive out-of-range looks open exactly one fix row and one daily line; a failing or
       non-numeric check resets the streak.
 - [x] Queue append preserves existing rows byte for byte.
-- [x] 32 repo tests pass on Windows without `tzdata`.
+- [x] 34 repo tests pass on Windows without `tzdata`.
 - [x] Staged only, no live change; PR #3 open, draft, held, not merged; `SOUL.md` untouched.
 - [ ] P2 Windows path split and the queue newline guard before any live rollout.

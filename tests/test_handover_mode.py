@@ -116,6 +116,12 @@ try:
     bbad = [(c, hm.check_command(c)) for c in bad if hm.check_command(c)[0]]
     check("T3a_command_accepts_real_checks", not gbad, str(gbad))
     check("T3b_command_refuses_print_only_chains_inline", not bbad, str(bbad))
+    more_bad = ["test -f", "[ -f ]", "python -m pip install requests", "py -m pip --version",
+                "python -m venv .v"]
+    mbad = [(c, hm.check_command(c)) for c in more_bad if hm.check_command(c)[0]]
+    check("T3c_command_refuses_empty_test_operand_and_python_m_bypass", not mbad, str(mbad))
+    check("T3d_git_branch_is_denied_not_print_only",
+          "branch" not in hm.GIT_PRINT and hm.check_command("git branch")[0] is False)
 
     # T4 enforce_contract positive and negative
     check("T4a_good_contract_passes", hm.enforce_contract(GOOD_RESULT, "x\n" + hm.DONE_WHEN_BLOCK + "\ny") == (True, "ok"))

@@ -142,7 +142,7 @@ class FingerprintTests(unittest.TestCase):
         self.assertEqual(len(fp), 16)
         self.assertEqual(fp, ow.fingerprint(dict(g)))
         # non-bound fields never change the yes
-        for key, val in (("goal", "Changed wording"), ("id", "other"), ("approved", False), ("timeout_s", 9), ("note", "x")):
+        for key, val in (("goal", "Changed wording"), ("id", "other"), ("approved", False), ("note", "x")):
             self.assertEqual(fp, ow.fingerprint({**g, key: val}), key)
         # each bound term breaks the yes
         changes = {
@@ -152,6 +152,7 @@ class FingerprintTests(unittest.TestCase):
             "keep": False,
             "folder": "C:/other",
             "budget": 100,
+            "timeout_s": 9,
         }
         for key, val in changes.items():
             self.assertNotEqual(fp, ow.fingerprint({**g, key: val}), key)
@@ -586,6 +587,24 @@ class MetricGuardTests(unittest.TestCase):
         import inspect
         defaults = inspect.signature(ow.acquire_lock).parameters["stale_s"].default
         self.assertTrue(defaults is None or defaults > 600)
+
+
+class MetricNumberTests(unittest.TestCase):
+    def test_number_re_accepts_scientific_and_percent(self):
+        for good in ("42", "-3.5", "1,234.5", ".5", "1e3", "1.5e-2", "12.5%"):
+            self.assertTrue(ow.NUMBER_RE.fullmatch(good), good)
+        for bad in ("abc", "nan", "inf", "1 2", ""):
+            self.assertFalse(ow.NUMBER_RE.fullmatch(bad), bad)
+
+    def test_measure_parses_scientific_and_percent(self):
+        import tempfile
+        d = tempfile.mkdtemp(prefix="ow_num_")
+        script = Path(d) / "m.py"
+        script.write_text("print('1e3')\n", encoding="utf-8")
+        g = {"metric": "python m.py", "folder": d}
+        self.assertEqual(ow.measure(g), 1000.0)
+        script.write_text("print('12.5%')\n", encoding="utf-8")
+        self.assertEqual(ow.measure(g), 12.5)
 
 
 if __name__ == "__main__":
