@@ -598,12 +598,13 @@ class TestDispatcherParallel(unittest.TestCase):
             return True
 
         env.patch("push_brief", slow_push)
-        t0 = time.monotonic()
         d.tick()
-        elapsed = time.monotonic() - t0
         self.assertEqual(len(env.running()), 20, "every eligible piece launches in this pass")
+        # Overlap is the deterministic proof that the batch does not serialize per piece: a
+        # sequential throttle would keep state["now"] at 1 and never reach 4. No wall-clock bound
+        # here: thread scheduling time varies with host load (0.9s to 2.4s seen on NUC3), which
+        # made the old elapsed < 1.5s assertion flaky without saying anything about serialization.
         self.assertGreaterEqual(state["max"], 4, "pushes must overlap concurrently (saw max %d at once)" % state["max"])
-        self.assertLess(elapsed, 1.5, "20 pieces x 0.2s sequential would be 4s; batch must not serialize (%.2fs)" % elapsed)
 
     def test_56_one_batch_pass_launches_both_workers_up_to_cap_with_one_reading_each(self):
         cfg = make_cfg(DEV2, dispatch_wait_max_s=0.1)
