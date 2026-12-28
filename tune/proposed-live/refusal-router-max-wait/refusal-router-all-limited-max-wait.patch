@@ -1,0 +1,37 @@
+--- a/refusal-router/__init__.py
++++ b/refusal-router/__init__.py
+@@ -110,6 +110,7 @@
+     "log_snippets": False,
+     "error_cooldown_s": 120,
+     "all_limited_wait_s": 120,  # v1.9: every chain provider limited/full/paused -> wait this long and retry (never fall back)
++    "all_limited_max_wait_s": 1800,  # v2.1: total wait cap when all providers stay limited (0 = wait forever). Gives up with an error so the turn fails cleanly instead of sleeping for hours.
+     "rotation_mode": "off",  # v2.0: 'round_robin' spreads calls across every usable chain provider (shared counter file)
+     "limit_cooldown_minutes": 60,
+     "rate_limit_cooldown_minutes": 5,
+@@ -2093,6 +2094,9 @@
+         return through(f"active model {model}@{_host(base_url)} is not the router fallback or a trigger model", log=False)
+ 
+     wait_s = max(1.0, _num(cfg, "all_limited_wait_s", 120) or 120)
++    max_wait_s = max(0.0, _num(cfg, "all_limited_max_wait_s", 1800) or 0.0)
++    wait_started = time.monotonic()
++    waited_total = 0.0
+ 
+     def to_fallback(why: str = ""):
+         """Hand the call to the uncensored fallback: Hermes's own path when it already IS the active model,
+@@ -2225,6 +2229,16 @@
+                  f"-> retry in {wait_s:.0f}s (no fallback to {model})")
+             raise _RetryProviders("all-limited")
+         except _RetryProviders as e:
++            # v2.1: bounded all-limited wait. The retry loop used to sleep forever (120 s per pass, no cap),
++            # which left jobs idling with zero API calls when providers were limited for hours. Give up with
++            # an explicit error after all_limited_max_wait_s so the turn fails cleanly and the worker can retry.
++            waited_total += wait_s
++            if max_wait_s and waited_total > max_wait_s:
++                _log(f"{tag} GIVE-UP all providers still unavailable/limited ({e}) after {waited_total:.0f}s "
++                     f"(all_limited_max_wait_s={max_wait_s:.0f}s) -> failing this model call cleanly")
++                raise RuntimeError(
++                    f"refusal-router: all providers still limited after {waited_total:.0f}s "
++                    f"(max wait {max_wait_s:.0f}s); giving up instead of waiting forever")
+             if not _nap(wait_s):
+                 _log(f"{tag} INTERRUPTED while waiting for providers ({e}) -> handed to Hermes's interruptible path")
+                 return next_call(request)
