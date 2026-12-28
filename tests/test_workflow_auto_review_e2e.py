@@ -52,7 +52,7 @@ REVIEWED_MODELS = {
 }
 
 
-def make_signature(reviewer, verdict, sha, date_pt="2026-12-27 16:30", model=None,
+def make_signature(reviewer, verdict, sha, date_pt="2026-12-27 16:30 PT", model=None,
                    signed_off=None):
     meta = REVIEWER_META[reviewer]
     return (
@@ -528,7 +528,7 @@ class AutoReviewChainE2E(unittest.TestCase):
         sha = "d" * 40
         good = make_signature(DEEPSEEK, "PASS", sha)
         self.assertTrue(workflow_auto.review_passed(workflow_auto.parse_signature(good), sha))
-        bad_date = good.replace("Date (PT): 2026-12-27 16:30", "Date (PT): TBD")
+        bad_date = good.replace("Date (PT): 2026-12-27 16:30 PT", "Date (PT): TBD")
         parsed = workflow_auto.parse_signature(bad_date)
         self.assertNotIn("date", parsed)
         self.assertFalse(workflow_auto.review_passed(parsed, sha))
