@@ -51,6 +51,10 @@ finally:
             sys.modules.pop(_n, None)
         else:
             sys.modules[_n] = _old
+# Another test module may have imported orchestrator first with the shipped review_runner
+# (no busy/unsupported/launch). Swap in the stub so these tests see the same API.
+if not hasattr(orchestrator.review_runner, "busy"):
+    orchestrator.review_runner = _load_stub("review_runner")
 review_gate = orchestrator.review_gate
 
 import planner_speed  # noqa: E402
@@ -131,6 +135,14 @@ class TickCacheTests(TempCase):
         newer.mkdir()
         cache = planner_speed.TickCache()
         self.assertEqual(cache.results_index(results_root, [stem])[stem], newer)
+
+    def test_failed_read_is_not_cached_for_a_later_caller_default(self):
+        bad = self.tmp / "broken-plan.json"
+        bad.write_text("{not json", encoding="utf-8")
+        cache = planner_speed.TickCache()
+        self.assertIsNone(cache.read_json(bad, None))
+        self.assertEqual(cache.read_json(bad, {}), {},
+                         "a failed read must not poison a later caller with another default")
 
     def test_json_cache_hits_and_invalidates_on_change(self):
         p = self.tmp / "x.json"
@@ -281,14 +293,15 @@ class BackoffTests(TempCase):
         (od / "inbox" / "handoff-2.json").write_text(json.dumps(ins), encoding="utf-8")
         bad = [sys.executable, "-c", "import sys; sys.exit(3)"]
         mark = od / "inbox" / "handoff-2.json.retry"
-        for attempt in range(1, 6):
+        cap = orchestrator.MANAGER_RETRY_MAX_TRIES
+        for attempt in range(1, cap):
             if mark.exists():
                 w = json.loads(mark.read_text(encoding="utf-8"))
                 w["next_at"] = 0
                 mark.write_text(json.dumps(w), encoding="utf-8")
             orchestrator.process_inbox(root, bad, 30, lambda m: None)
             self.assertEqual(json.loads(mark.read_text(encoding="utf-8"))["tries"], attempt)
-        # sixth failure: the existing tries < 6 cap stops retries, marks failed and saves blocked
+        # the final failure: the bounded try cap stops retries, marks failed and saves blocked
         w = json.loads(mark.read_text(encoding="utf-8"))
         w["next_at"] = 0
         mark.write_text(json.dumps(w), encoding="utf-8")

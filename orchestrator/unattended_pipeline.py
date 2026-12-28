@@ -323,9 +323,11 @@ def run_dry_run(n_jobs: int = 9, out: str | None = None) -> dict:
                             ("LOG", tmp / "base" / "dispatcher.log")):
             orig[name] = getattr(disp, name)
             setattr(disp, name, value)
+        # Round 1 merge: main now treats local: true as the head NUC 1 (never takes jobs),
+        # so the two simulated workers use the ssh alias form like the dispatcher tests do.
         devices = {
-            "nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None},
-            "nuc3": {"local": True, "ram_gate_pct": 92, "max_jobs": None},
+            "nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None},
+            "nuc3": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None},
         }
         c = copy.deepcopy(disp.DEFAULT_CFG)
         c["devices"] = devices
