@@ -148,12 +148,34 @@ def _event_phrase(raw):
     pr_field = key in ("pr", "prs") or key.startswith("pr.") or key.startswith("prs.")
     if _is_negative_value(vlow):
         return ""
-    # Only finished outcomes count: skip "needs", "pending", "requested", "will be".
-    tentative = re.search(r"\b(?:needs?|need|pending|requested|request|ready for|awaiting|will be|to be|going to)\b", vlow)
-    if tentative:
+    # Judge each clause on its own, so a finished failure or block in one clause is still
+    # reported even when another clause is still tentative ("failed, needs a rerun").
+    found = []
+    for clause in re.split(r"[,;]|\bbut\b|\band\b", vlow):
+        phrase = _clause_event(clause.strip(), pr_field)
+        if phrase and phrase not in found:
+            found.append(phrase)
+    if found:
+        found.sort(key=lambda p: EVENT_PRIORITY.index(p) if p in EVENT_PRIORITY else len(EVENT_PRIORITY))
+        return found[0]
+    if re.search(r"\b(?:needs?|need|pending|requested|ready for|awaiting|will be|to be|going to)\b", vlow):
         return ""
-    # A finished resolution of a problem, error or conflict reads as fixed, not as a new failure,
-    # unless a separate failure remains in the same value.
+    phrase = _change_phrase(c)
+    if phrase in ("something changed", "something failed"):
+        return ""
+    if not pr_field and phrase.startswith("a pull request"):
+        return ""
+    return phrase
+
+
+def _clause_event(vlow, pr_field):
+    """Event phrase for one clause of a change value, or empty string."""
+    if not vlow or _is_negative_value(vlow):
+        return ""
+    # Only finished outcomes count: skip "needs", "pending", "requested", "will be".
+    if re.search(r"\b(?:needs?|need|pending|requested|ready for|awaiting|will be|to be|going to)\b", vlow):
+        return ""
+    # A finished resolution of a problem, error or conflict reads as fixed, not as a new failure.
     if re.search(r"\b(?:fixed|resolved|cleared)\b", vlow) and \
             re.search(r"\bproblem\b|\berror\b|\bissue\b|\bfail|\bbroken\b|\bconflict", vlow):
         rest = re.sub(r"\b(?:fixed|resolved|cleared|problem|error|issue|broken|conflict(?:s|ed)?)\b", " ", vlow)
@@ -173,12 +195,7 @@ def _event_phrase(raw):
             return "it is fixed"
     if pr_field and re.search(r"\breviewed\b|\bverdict\b", vlow):
         return "a pull request was reviewed"
-    phrase = _change_phrase(c)
-    if phrase in ("something changed", "something failed"):
-        return ""
-    if not pr_field and phrase.startswith("a pull request"):
-        return ""
-    return phrase
+    return ""
 
 
 EVENT_PRIORITY = ("something went wrong", "I am fixing it", "it is fixed",
@@ -1553,11 +1570,10 @@ class WakeEngine:
             "(keep Boss's priorities and all task details).\n"
             "5) TELL BOSS NOW (required, do not wait to be asked):\n"
             f"- This wake fired because: {progress}.\n"
-            "- If this wake has something to tell Boss, open your reply with ONE short plain line about "
-            "what changed or what you did (a merge, a verdict, a block, queue movement), in your own words. "
-            "Plain words only: no ids, no file paths, no costs, no lists. When a required plain line is "
-            "given below, use it exactly.\n"
-            + (f"- Never reply {SILENT}, never end with {SILENT}, and never stay silent on this wake.\n"
+            + (f"- Open your reply with ONE short plain line to Boss about what changed or what you did "
+               "(a merge, a verdict, a block, queue movement), in your own words. Plain words only: no ids, "
+               "no file paths, no costs, no lists. When a required plain line is given below, use it exactly.\n"
+               f"- Never reply {SILENT}, never end with {SILENT}, and never stay silent on this wake.\n"
                f"- Required plain line (no ids, no paths, no costs, no token counts, no raw report text): "
                f"{boss_line}\n" if boss_line else
                f"- No Boss event line this wake: if nothing is worth telling, reply exactly {SILENT}.\n")
