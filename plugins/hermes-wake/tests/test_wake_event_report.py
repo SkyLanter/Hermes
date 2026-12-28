@@ -121,6 +121,8 @@ class EventReportTest(B.EngineBase):
             ("jobs.state: open -> request failed", "something went wrong"),
             ("jobs.state: open -> merged", ""),
             ("jobs.state: open -> reviewed", ""),
+            ("jobs.state: blocked -> running", ""),
+            ("prs.state: merged -> open", ""),
             ("progress.state: a -> merged", ""),
             ("prs.state: open -> not merged", ""),
             ("nudge:handoff", ""),
@@ -182,7 +184,8 @@ class EventReportTest(B.EngineBase):
         prompt = e._build_prompt("timer", now[0], None, "", {}, [], "")
         self.assertNotIn("Required plain line", prompt)
         self.assertNotIn("Never reply [SILENT]", prompt)
-        self.assertIn("[SILENT]", prompt)
+        self.assertNotIn("worth telling", prompt)
+        self.assertIn("send Boss no line; reply exactly [SILENT]", prompt)
         prompt2 = e._build_prompt("timer", now[0], None, "", {}, ["prs.state: open -> merged"], "")
         self.assertIn("Required plain line", prompt2)
         self.assertIn("a pull request went through", prompt2)

@@ -1576,7 +1576,8 @@ class WakeEngine:
                f"- Never reply {SILENT}, never end with {SILENT}, and never stay silent on this wake.\n"
                f"- Required plain line (no ids, no paths, no costs, no token counts, no raw report text): "
                f"{boss_line}\n" if boss_line else
-               f"- No Boss event line this wake: if nothing is worth telling, reply exactly {SILENT}.\n")
+               f"- No Boss event line this wake: send Boss no line; reply exactly {SILENT}. "
+               f"Any required work can still be done before that reply.\n")
 
         )
 
