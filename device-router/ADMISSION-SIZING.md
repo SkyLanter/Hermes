@@ -74,10 +74,13 @@ covered jobs launched moments ago whose memory had not yet appeared in the live 
   non-positive values fall back/clamp, never ZeroDivisionError).
 - Input bounds: free-bytes fields are clamped to the worker's total RAM (`report_mem_gb`); when
   neither the report nor device config gives a total, the fallback is a conservative 8 GB (not
-  16 GB); `reserve_gb` must be finite and positive (else the 1.2 GB floor) and is bounded by the
+  16 GB); bool/non-finite/non-positive totals and `total_hint` are rejected (8 GB fallback);
+  `reserve_gb` must be finite and positive (else the 1.2 GB floor) and is bounded by the
   worker's total RAM; `gate` must be finite in (0, 100] (else 92%); `job_ram_gb` non-finite,
-  non-positive or unparseable falls back to 0.35 GB; numeric strings parse; `reserved_gb`
-  NaN/Inf counts as 0. `can_take()` uses the safe percent from `admission_sizing()`.
+  non-positive, bool or unparseable falls back to 0.35 GB (direct `admission_sizing` calls use
+  the same parser); numeric strings parse; `reserved_gb` NaN/Inf counts as 0. `can_take()` uses
+  the safe percent from `admission_sizing()`. `max_jobs` <= 0 or unparseable is a real zero cap
+  (fail closed), never unlimited; only `max_jobs: null` means RAM-sized admission only.
 - `has_live_worker()` with `wait_for_finish=False` returns True for an alive, eligible
   worker under its config cap (the #80 rule); with `wait_for_finish=True` it returns True
   only when a running job with a usable RAM reading can free RAM or a sized slot exists, so
@@ -96,6 +99,7 @@ covered jobs launched moments ago whose memory had not yet appeared in the live 
   release, churn TTL expiry, config sanitize, restart persistence, oscillation baseline,
   input bounds; round 4 tests 28-32 cover invalid ledger timestamps, non-finite persisted
   reservations, total-hint rescale, running job with unusable report, and rise/fall/exit/fall
-  release idempotence).
+  release idempotence; round 5 tests 33-37 cover max_jobs zero cap, dropped-report baseline,
+  bool totals/job_ram_gb, idle dropped worker wait, and exact gate-boundary slot counts).
 - Updated: existing tests that asserted the removed fixed 14 cap and "no reserve" rules
   (`test_parallel_dispatch.py`, `test_two_worker_memory_model.py`, `test_same_pass_launch.py`).

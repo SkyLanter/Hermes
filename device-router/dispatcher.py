@@ -208,20 +208,19 @@ def report_has_ram_reading(rep):
 def _report_total_gb(rep, total_hint=None):
     total = None
     for k in ("ram_total_gb", "mem_total_gb"):
+        v = rep.get(k)
+        if v is None or isinstance(v, bool):
+            continue
         try:
-            if rep.get(k) is not None:
-                total = float(rep[k])
-                if math.isfinite(total) and total > 0:
-                    break
-                total = None
+            total = float(v)
+            if math.isfinite(total) and total > 0:
+                break
+            total = None
         except (TypeError, ValueError):
             pass
     if total is None or total <= 0:
-        try:
-            total = float(total_hint) if total_hint else DEFAULT_RAM_TOTAL_GB
-        except (TypeError, ValueError):
-            total = DEFAULT_RAM_TOTAL_GB
-        if not math.isfinite(total) or total <= 0:
+        total = _config_number(total_hint)
+        if total is None or total <= 0:
             total = DEFAULT_RAM_TOTAL_GB
     return total
 
@@ -314,12 +313,10 @@ def admission_sizing(rep, reserve_gb=RAM_RESERVE_GB, job_ram_gb=DEFAULT_JOB_RAM_
     """
     rep = rep if isinstance(rep, dict) else {}
     # Validate job_ram_gb here too: direct callers bypass job_ram_gb_for, and a 0 divisor
-    # would raise ZeroDivisionError. Clamp to the same 0.05 GB floor.
-    try:
-        jram = float(job_ram_gb)
-        if not math.isfinite(jram):
-            jram = DEFAULT_JOB_RAM_GB
-    except (TypeError, ValueError):
+    # would raise ZeroDivisionError. Reject bool/non-finite/unparseable like job_ram_gb_for,
+    # then clamp to the same 0.05 GB floor.
+    jram = _config_number(job_ram_gb)
+    if jram is None:
         jram = DEFAULT_JOB_RAM_GB
     jram = max(0.05, jram)
     reserve = _sanitize_reserve(reserve_gb)
@@ -1262,7 +1259,9 @@ class D:
 
     # ---- launch / collect ---------------------------------------------------------------------------------
     def _config_job_cap(self, c, name):
-        """Optional explicit config max_jobs ceiling; None means admission is RAM-sized only."""
+        """Optional explicit config max_jobs ceiling; None means admission is RAM-sized only.
+        A parsed value <= 0 is a real zero cap (the worker takes no jobs); an unparseable value
+        fails closed as 0 instead of silently becoming unlimited."""
         dev = c.get("devices", {}).get(name) or {}
         mj = dev.get("max_jobs")
         if mj is None:
@@ -1270,8 +1269,8 @@ class D:
         try:
             mj = int(mj)
         except (TypeError, ValueError):
-            return None
-        return mj if mj > 0 else None
+            return 0
+        return mj if mj > 0 else 0
 
     def _prepare_launch(self, c, j, name):
         """Validate and prepare one launch (checks, retry supersede, key). No push, no state=running yet."""
@@ -2113,7 +2112,10 @@ class D:
             return report_has_ram_reading(rep)
         if rep is not None:
             return bool(report_has_ram_reading(rep) and self._sizing(c, name, rep)["slots"] > 0)
-        return bool(allow_dropped)
+        # wait_for_finish=True with zero running jobs and no cached report: nothing is known to
+        # free or admit, so do not spin the wait loop on a dropped report (the caller's explicit
+        # fallback refresh still re-reads once when it has launches to justify it).
+        return False
 
     def _dispatch_one_at_a_time(self, c, live_cfg_from_file=False):
         """Default one-at-a-time dispatch (real_ram_only rule: dispatch_one_at_a_time = true).

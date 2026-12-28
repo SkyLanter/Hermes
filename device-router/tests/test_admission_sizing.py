@@ -801,6 +801,74 @@ class Round4FixTests(unittest.TestCase):
         self.assertFalse(d.job_res_gb)
 
 
+class Round5FixTests(unittest.TestCase):
+    """DeepSeek review findings on head 166e965: max_jobs 0 cap, dropped-report baseline,
+    bool totals/job_ram_gb, idle dropped worker wait, exact boundary slot counts."""
+
+    def _env(self, jobs=None):
+        env = Env(SizeModel(50.0, 0.35), jobs if jobs is not None else [])
+        self.addCleanup(env.close)
+        return env
+
+    def test_33_max_jobs_zero_is_zero_cap_and_invalid_fails_closed(self):
+        env = self._env([])
+        d, cfg = env.d, env.cfg
+        d.reports["nuc2"] = {"worker_alive": True, "ram": 50.0, "ram_total_gb": 16.0, "at": time.time() + 100}
+        for bad, want in ((0, 0), (-3, 0), ("x", 0), (None, None), (3, 3)):
+            cfg["devices"]["nuc2"]["max_jobs"] = bad
+            self.assertEqual(d._config_job_cap(cfg, "nuc2"), want, bad)
+        cfg["devices"]["nuc2"]["max_jobs"] = 0
+        ok, why = d.can_take(cfg, "nuc2")
+        self.assertFalse(ok)
+        self.assertIn("max_jobs 0", why)
+
+    def test_34_drop_report_keeps_baseline_and_releases_on_lower_report(self):
+        env = self._env([])
+        d = env.d
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 8.0})
+        d.reserved_gb["nuc2"] = 0.70
+        d._drop_report("nuc2")
+        self.assertAlmostEqual(d.last_free_gb["nuc2"], 8.0, places=6)
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 7.65})
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.35, places=6)
+
+    def test_35_bool_totals_rejected(self):
+        for rep in ({"ram": 50.0, "ram_total_gb": True}, {"ram": 50.0, "mem_total_gb": True}):
+            total, free = disp.report_mem_gb(rep)
+            self.assertEqual(total, 8.0, rep)
+            self.assertEqual(free, 4.0, rep)
+        sz = disp.admission_sizing({"ram": 50.0}, total_hint=True)
+        self.assertEqual(sz["total_gb"], 8.0)
+        sz = disp.admission_sizing({"ram": 50.0, "ram_total_gb": True}, total_hint=True)
+        self.assertEqual(sz["total_gb"], 8.0)
+
+    def test_36_bool_job_ram_gb_rejected(self):
+        for bad in (True, False):
+            sz = disp.admission_sizing({"ram": 50.0, "ram_total_gb": 16.0}, job_ram_gb=bad)
+            self.assertEqual(sz["job_ram_gb"], 0.35, bad)
+
+    def test_37_idle_dropped_worker_not_waitable_and_exact_boundaries(self):
+        env = self._env([mkjob("w0")])
+        d, cfg = env.d, env.cfg
+        d.dropped_reports = {"nuc2"}
+        self.assertFalse(d.has_live_worker(cfg, wait_for_finish=True, include_dropped=True))
+        j = d.jobs["w0"]
+        j["state"] = "running"; j["device"] = "nuc2"
+        self.assertTrue(d.has_live_worker(cfg, wait_for_finish=True, include_dropped=True))
+        # Exact slot counts at the gate boundary for 8/16/32 GB workers (reserve 1.2, job 0.35).
+        expected = {
+            8.0: {50.0: 8, 89.0: 0, 90.0: 0, 91.9: 0, 92.0: 0},
+            16.0: {50.0: 19, 89.0: 1, 90.0: 0, 91.9: 0, 92.0: 0},
+            32.0: {50.0: 38, 89.0: 2, 90.0: 1, 91.9: 0, 92.0: 0},
+        }
+        for total, cases in expected.items():
+            for ram, slots in cases.items():
+                sz = disp.admission_sizing({"ram": ram, "ram_total_gb": total},
+                                           reserve_gb=1.2, job_ram_gb=0.35, gate=92.0)
+                self.assertEqual(sz["slots"], slots, (total, ram))
+                self.assertEqual(sz["allowed"], slots > 0, (total, ram))
+
+
 def main():
     print("dispatcher copy:", STAGED)
     print("dispatcher.py bytes:", (STAGED / "device-router" / "dispatcher.py").stat().st_size)
