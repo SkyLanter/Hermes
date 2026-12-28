@@ -505,7 +505,7 @@ class ReadyForQaState(DrainTestBase):
         eng = self.engine(gh2, ScriptedReviewers())
         eng.tick()
         self.assertEqual(eng.state["prs"]["116"]["status"], "merged")
-        self.assertEqual([r["event"] for r in reports], ["merged"])
+        self.assertEqual([r["event"] for r in reports], ["ready_to_merge", "merged"])
         events = [h["event"] for h in eng.state["prs"]["116"]["history"]]
         self.assertIn("ready_to_merge", events)
         self.assertIn("merged", events)
@@ -866,6 +866,70 @@ class ReadyForQaBossApproval(DrainTestBase):
         self.assertTrue(eng2.state["prs"]["605"]["conflict_confirm"])
         eng2.reset(605)
         self.assertFalse(eng2.state["prs"]["605"]["conflict_confirm"])
+
+    def _row_with_status(self, status):
+        rows = workflow_auto._approval_rows(approval_table(approval_row(701, SHA_A, status=status)))
+        self.assertEqual(len(rows), 1)
+        return rows[0]
+
+    def _assert_negative_status_never_approves(self, status):
+        ok, why = workflow_auto.approve_row_ok(self._row_with_status(status), 701, SHA_A, now=self.now)
+        self.assertFalse(ok, f"{status!r} must not count as approval: {why}")
+        gh = FakeGitHub([make_pr(701, SHA_A)])
+        gh.approval_text = lambda number, sha, pr=None, s=status: approval_table(
+            approval_row(number, sha, status=s))
+        eng = self.engine(gh, ScriptedReviewers())
+        self.settle(eng)
+        rec = eng.state["prs"]["701"]
+        self.assertEqual(rec["stage"], "ready_to_merge", status)
+        self.assertEqual(gh.merge_calls, [], status)
+
+    def test_32_approve_row_ok_rejects_unapproved(self):
+        self._assert_negative_status_never_approves("unapproved")
+
+    def test_33_approve_row_ok_rejects_disapproved(self):
+        self._assert_negative_status_never_approves("disapproved")
+
+    def test_34_approve_row_ok_rejects_not_approved_forms(self):
+        self._assert_negative_status_never_approves("not approved")
+        self._assert_negative_status_never_approves("notapproved")
+        self._assert_negative_status_never_approves("not-approved")
+
+    def test_35_approve_row_ok_accepts_genuine_approved_word(self):
+        ok, why = workflow_auto.approve_row_ok(self._row_with_status("approved"), 701, SHA_A, now=self.now)
+        self.assertTrue(ok, why)
+        self.assertEqual(why, "ok")
+        gh = FakeGitHub([make_pr(701, SHA_A)])
+        gh.approval_text = lambda number, sha, pr=None: approval_table(
+            approval_row(number, sha, status="approved"))
+        eng = self.engine(gh, ScriptedReviewers())
+        self.settle(eng)
+        self.assertEqual(eng.state["prs"]["701"]["status"], "merged")
+        self.assertEqual(gh.merge_calls, [(701, SHA_A)])
+
+    def test_36_report_fires_on_merge_conflict_and_ready_to_merge(self):
+        reports = []
+        gh = FakeGitHub([make_pr(702, SHA_A, conflict=True)])
+        gh.report = lambda payload: reports.append(payload)
+        gh.approval_text = lambda number, sha, pr=None: approval_table(
+            approval_row(number, sha, why="Boss confirms the conflict fix"))
+        reviewers = ScriptedReviewers({"deepseek": ["PASS", "PASS"], "sonnet": ["PASS", "PASS"]})
+        fixer = ScriptedFixer(gh, shas=[SHA_B])
+        eng = self.engine(gh, reviewers, fixer)
+        eng.tick()
+        rec = eng.state["prs"]["702"]
+        self.assertEqual(rec["status"], "merged")
+        events = [r["event"] for r in reports]
+        self.assertIn("merge_conflict", events)
+        self.assertIn("ready_to_merge", events)
+        self.assertLess(events.index("merge_conflict"), events.index("ready_to_merge"))
+        self.assertLess(events.index("ready_to_merge"), events.index("merged"))
+        conflict_payload = reports[events.index("merge_conflict")]
+        self.assertEqual(conflict_payload["number"], 702)
+        self.assertEqual(conflict_payload["head_sha"], SHA_A)
+        ready_payload = reports[events.index("ready_to_merge")]
+        self.assertEqual(ready_payload["number"], 702)
+        self.assertEqual(ready_payload["head_sha"], SHA_B)
 
 
 if __name__ == "__main__":

@@ -611,10 +611,14 @@ def approve_row_ok(row, number, sha, now=None, need_conflict=False):
     if len(head) < 7 or not any(head.startswith(t) or t.startswith(head) for t in tokens):
         return False, f"row {rid} does not name head {head[:12]}"
     status = str(row.get("status") or "").strip().lower()
-    if re.search(r"\b(no|denied|declined|rejected|closed|expired|pending|waiting|not approved)\b", status):
+    # Reject negative forms first, including prefix negatives ("unapproved",
+    # "disapproved") and joined forms ("notapproved") that contain "approved".
+    if re.search(r"\b(unapproved|disapproved|not[\s\-_]*approved|notapproved|no|denied|declined"
+                 r"|rejected|closed|expired|pending|waiting)\b", status):
         return False, f"row {rid} status is not an approval: {status[:60]}"
     approved = (re.search(rf"\byes\s+{rid}\b", status)
-                or "approved" in status or "boss ok" in status or "boss okay" in status)
+                or re.search(r"\bapproved\b", status)
+                or re.search(r"\bboss\s+ok(?:ay)?\b", status))
     if not approved:
         return False, f"row {rid} has no Boss approval (yes {rid} or approved)"
     if _approval_expired(row.get("expires"), now):
@@ -871,6 +875,8 @@ class ReadyForQaDrain:
         # HARD RULE: after a conflict fix the PR is never merged live until Boss confirms again.
         rec["conflict_confirm"] = True
         self._history(rec, "merge_conflict", reason)
+        # Boss's hard rule: tell him a conflict exists before anything merges.
+        self._report(rec, "merge_conflict")
         if _int(rec["fix_rounds"].get("merge"), 0) >= int(self.cfg["max_fix_rounds"]):
             return self._block(rec, f"merge conflict fix rounds cap ({self.cfg['max_fix_rounds']})", number)
         rec["fix_rounds"]["merge"] = _int(rec["fix_rounds"].get("merge"), 0) + 1
@@ -1045,6 +1051,7 @@ class ReadyForQaDrain:
             rec["stage"] = "ready_to_merge"
             rec["status"] = "ready"
             self._history(rec, "ready_to_merge", sha)
+            self._report(rec, "ready_to_merge")
             self._save()
             return {"event": "ready_to_merge", "detail": "both reviewers passed, ready to merge"}
         need_conflict = bool(rec.get("conflict_confirm"))
