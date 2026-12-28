@@ -57,6 +57,7 @@ WORKER = r"C:\AI\device-router\worker.py"
 # Hard safety ceilings. Config may make these stricter, never looser.
 RAM_GATE_MAX = 92.0        # the ONLY RAM gate/reserve constant: no job is launched at or above this live RAM percent
 MAX_JOBS_PER_DEVICE = 14   # hard cap of concurrent jobs on one worker
+PENDING_CONFIRM_S = 600.0  # pending name with no job entry this long: one fresh worker report, then requeue if still no job entry
 DISPATCH_WAIT_S = 0.25     # short wait between live RAM re-checks when all workers are full
 MAX_PUSH_PER_DEVICE = 6    # concurrent brief pushes per worker: below OpenSSH MaxStartups default 10
 DISPATCH_WAIT_MAX_S = 5.0  # cap on the wait loop per tick
@@ -603,6 +604,7 @@ class D:
         self.last_launch = st.get("last_launch", {})
         self.reports = {}
         self.down_since = {}
+        self.pending_confirm_since = {}  # job id -> first time seen pending with no job entry
         self.dropped_reports = set()
         self.last_status_post = 0
         for j in self.jobs.values():
@@ -1232,6 +1234,7 @@ class D:
         return len(launched)
 
     def requeue(self, c, j, why):
+        self.pending_confirm_since.pop(j.get("id"), None)
         if PAUSED.exists():
             self.pause_job(c, j, why)
             return
@@ -1305,6 +1308,23 @@ class D:
                 pending = rep.get("pending")
                 if (isinstance(pending, list) and j["key"] in pending
                         and self.pending_holds(name, j["key"], rep)):
+                    now = time.time()
+                    since = self.pending_confirm_since.get(j["id"])
+                    if since is None:
+                        self.pending_confirm_since[j["id"]] = now
+                        continue
+                    if now - since > PENDING_CONFIRM_S:
+                        # Safe fallback: a pending name with no job entry is never held forever.
+                        # Confirm with the worker using a fresh report; if it still has no job
+                        # entry for this key, requeue instead of waiting indefinitely.
+                        fresh = report(name, dev)
+                        if fresh is not None:
+                            self.reports[name] = fresh
+                            js2 = (fresh.get("jobs") or {}).get(j["key"])
+                            self.pending_confirm_since.pop(j["id"], None)
+                            if js2 is None:
+                                self.requeue(c, j, "pending stale after worker confirm")
+                            continue
                     continue
                 if time.time() - j["started"] > 120:
                     self.requeue(c, j, "job vanished on worker")
