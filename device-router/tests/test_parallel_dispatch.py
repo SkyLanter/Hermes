@@ -1985,6 +1985,33 @@ class TestConfigSanitize(unittest.TestCase):
         self.assertNotEqual(j["state"], "ready-for-qa", "huge pass_score must fail closed")
         self.assertEqual(j["state"], "needs-fix")
 
+    def test_95_review_window_absent_passes_null_or_zero_fail_closed_and_malformed_safe(self):
+        env = DispEnv(); self.addCleanup(env.restore)
+        env.patch("SHARED", env.tmp / "shared")
+        (env.tmp / "shared" / "j1").mkdir(parents=True, exist_ok=True)
+        cfg = make_cfg({"nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None}})
+        cfg["review"] = {"enabled": True, "mode": "hermes-self", "pass_score": 9, "min_loops": 5}
+        j = mkjob("j1")
+        j.update({"state": "needs-review", "device": "nuc2", "key": "k1", "attempts": [], "history": []})
+        d = env.install(cfg, [j], FakeReports({"nuc2": 50}))
+        d.self_review = lambda d_: (9.5, 5, "")
+        disp.D.review(d, cfg)
+        self.assertEqual(j["state"], "ready-for-qa", "absent max_loops means no upper cap and must pass")
+        for bad in (0, None, "abc", -3):
+            cfg2 = copy.deepcopy(cfg)
+            cfg2["review"] = {"enabled": True, "mode": "hermes-self", "pass_score": 9, "min_loops": 5, "max_loops": bad}
+            j.update({"state": "needs-review", "attempts": [], "history": []})
+            j.pop("reason", None); j.pop("needs_fix", None)
+            disp.D.review(d, cfg2)
+            self.assertEqual(j["state"], "needs-fix", "explicit max_loops %r must fail closed" % (bad,))
+        cfg3 = copy.deepcopy(cfg)
+        cfg3["review"] = {"enabled": True, "mode": "hermes-self", "pass_score": 9, "min_loops": "bad",
+                          "max_loops": "worse"}
+        j.update({"state": "needs-review", "attempts": [], "history": []})
+        j.pop("reason", None); j.pop("needs_fix", None)
+        disp.D.review(d, cfg3)
+        self.assertEqual(j["state"], "needs-fix", "malformed values must fail closed and never crash review")
+
     def test_84_kill_pid_refuses_forbidden_head_local_and_malformed_devices(self):
         env = DispEnv(); self.addCleanup(env.restore)
         calls = []

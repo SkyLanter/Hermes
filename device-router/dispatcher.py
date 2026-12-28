@@ -1903,8 +1903,17 @@ class D:
             pass_score = float(rc_cfg.get("pass_score", 9))
         except (TypeError, ValueError, OverflowError):
             pass_score = float("inf")  # malformed or huge limit fails closed, never crashes review
-        min_loops = int(rc_cfg.get("min_loops", 5))
-        max_loops = int(rc_cfg.get("max_loops", min_loops) or 0)
+        try:
+            min_loops = int(rc_cfg.get("min_loops", 5))
+        except (TypeError, ValueError, OverflowError):
+            min_loops = 5
+        if "max_loops" in rc_cfg:
+            try:
+                max_loops = int(rc_cfg.get("max_loops") or 0)
+            except (TypeError, ValueError, OverflowError):
+                max_loops = 0  # malformed upper window fails closed, never crashes review
+        else:
+            max_loops = min_loops  # absent upper window means no cap
         window_ok = max_loops >= min_loops
         if not window_ok:
             log(f"REVIEW-CONFIG window max_loops {max_loops} < min_loops {min_loops}: gate fails closed")
