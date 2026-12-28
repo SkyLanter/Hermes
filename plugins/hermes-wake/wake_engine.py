@@ -16,6 +16,7 @@ posts a visible line: only the hidden wake sink is called, and only with hidden 
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import heapq
 import json
@@ -1335,6 +1336,7 @@ class WakeEngine:
         scan_wake = bool(dec and dec.get("wake"))
         scan_exempt = (dec or {}).get("exempt") if scan_wake else None
         scan_summary = str((dec or {}).get("summary") or "")
+        hyper_backup = self._hyper_backup()
         hres = self._hyper_tick(snap, note, now)  # 2-minute hyper wake: act first, then report
         hyper_line = str((hres or {}).get("report") or "")
 
@@ -1359,8 +1361,9 @@ class WakeEngine:
             changes = other + ([scan_summary] if scan_wake and scan_summary else []) + ([hyper_line] if hyper_line else []) + tags
             if note_changed:
                 changes.append("wake_note")
-            return self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
-                              note=note, note_status=note_status, nudge_detail=",".join(tags))
+            res = self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
+                             note=note, note_status=note_status, nudge_detail=",".join(tags))
+            return self._after_timer_delivery(res, hyper_backup)
 
         changed, changes, _h = self.filter.diff(snap)
         if dec is not None:
@@ -1379,8 +1382,9 @@ class WakeEngine:
         if not changed:
             return self._suppressed("no_change", now, snap, note_status, note)
 
-        return self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
-                          note=note, note_status=note_status)
+        res = self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
+                         note=note, note_status=note_status)
+        return self._after_timer_delivery(res, hyper_backup)
 
     def _suppressed(self, why, now, snap, note_status, note=None):
         self.filter.commit(snap)
@@ -1396,6 +1400,30 @@ class WakeEngine:
 
     def _checked(self, snap):
         return sum(k in (snap or {}) for k in WATCHER_FIELDS) or len(snap or {})
+
+    def _hyper_backup(self):
+        """Hyper state before this tick's hyper work, so a refused delivery can be retried intact."""
+        h = getattr(self, "hyper", None)
+        return {"state": copy.deepcopy(self.hyper_state),
+                "handled": set(h.handled) if h is not None else set(),
+                "pending": list(h.pending) if h is not None else []}
+
+    def _restore_hyper(self, backup):
+        """Put hyper state back after a refused delivery so the hyper line is reported on retry."""
+        if not backup:
+            return
+        self.hyper_state = backup["state"]
+        h = getattr(self, "hyper", None)
+        if h is not None:
+            h.handled = set(backup["handled"])
+            h.pending = list(backup["pending"])
+
+    def _after_timer_delivery(self, res, hyper_backup):
+        """Restore hyper state when a timer wake delivery was refused and will be retried."""
+        if isinstance(res, dict) and res.get("delivery_failed"):
+            self._restore_hyper(hyper_backup)
+            self._save_state()
+        return res
 
     def _hyper_tick(self, snap, note, now):
         res = None
