@@ -148,6 +148,20 @@ class RealFailuresStillCaught(_CheckCase):
     def test_heading_real_failure(self):
         self.assertFails("Verdict: PASS\n\n## Test failed\n\nNothing else.\n", "heading reports failure")
 
+    def test_fail_fast_heading_is_not_a_failure(self):
+        # The retry cause: a passing report whose heading names the fail-fast feature.
+        self.assertPasses(
+            "Verdict: PASS\n\n"
+            "# result: o-4e8cd5d5f49a-p1s2, fail-fast needs-fix on dead dispatches\n\n"
+            "Body line.\n"
+        )
+        self.assertPasses("Verdict: PASS\n\n## fail-safe fallback\n\nBody.\n")
+        self.assertPasses("Verdict: PASS\n\ntest fail-fast passed; log in fail.py\n")
+
+    def test_fail_fast_heading_does_not_hide_real_failure(self):
+        self.assertFails("Verdict: PASS\n\n## fail-fast path failed\n\nBody.\n", "heading reports failure")
+        self.assertFails("Verdict: PASS\n\ntest failed\n", "failed check")
+
     def test_verdict_fail_line(self):
         self.assertFails("Verdict: FAIL: broke the build\n", "Verdict: FAIL")
 
