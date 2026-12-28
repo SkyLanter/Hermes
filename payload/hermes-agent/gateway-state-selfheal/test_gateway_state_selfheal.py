@@ -154,7 +154,10 @@ class LiveOwnerRecoveryTests(unittest.TestCase):
         self.assertEqual(kind, "ok")
         self.assertEqual(payload["gateway_state"], "running")
         self.assertEqual(payload["served_profiles"], self.live["served_profiles"])
-        self.assertEqual(payload["updated_at"], NOW)
+        # The snapshot's original updated_at is preserved so a stale snapshot still reads stale.
+        self.assertEqual(payload["updated_at"], self.live["updated_at"])
+        self.assertNotEqual(payload["updated_at"], NOW)
+        self.assertEqual(payload["healed_at"], NOW)
         self.assertEqual(payload["self_healed_from"], "missing")
 
     def test_corrupt_file_recovered_from_live_snapshot(self):
@@ -218,6 +221,27 @@ class LiveOwnerRecoveryTests(unittest.TestCase):
             self.home, snapshot=self.live, live_pid_check=lambda snap: None, now_iso=NOW)
         self.assertFalse(result["healed"])
         self.assertEqual(self.path.read_text(encoding="utf-8"), "{broken")
+
+    def test_stale_snapshot_stays_stale_after_recovery(self):
+        # A wedged gateway's snapshot keeps its old updated_at; healing does not refresh it.
+        stale = "2026-12-27T19:00:00+00:00"
+        snapshot = valid_record(hermes_home=str(self.home), updated_at=stale)
+        result = heal.recover_from_live_owner(
+            self.home, snapshot=snapshot, live_pid_check=self.live_ok, now_iso=NOW)
+        self.assertTrue(result["healed"])
+        _, payload = heal.classify_state(self.path)
+        self.assertEqual(payload["updated_at"], stale)
+        self.assertEqual(payload["healed_at"], NOW)
+
+    def test_corrupt_file_recovery_preserves_original_updated_at(self):
+        self.path.write_text("{broken", encoding="utf-8")
+        result = heal.recover_from_live_owner(
+            self.home, snapshot=self.live, live_pid_check=self.live_ok, now_iso=NOW)
+        self.assertTrue(result["healed"])
+        _, payload = heal.classify_state(self.path)
+        self.assertEqual(payload["updated_at"], self.live["updated_at"])
+        self.assertEqual(payload["healed_at"], NOW)
+        self.assertEqual(payload["self_healed_from"], "corrupt")
 
 
 class IdentifyServedProfilesTests(unittest.TestCase):
@@ -285,6 +309,20 @@ class IdentifyServedProfilesTests(unittest.TestCase):
         served = heal.served_profiles_for_identify(
             self.home, snapshot=self.snapshot, live_pid_check=self.live_ok, now_iso=NOW)
         self.assertTrue(self._matches(served))
+
+    def test_fallback_backfill_preserves_original_updated_at(self):
+        stale = "2026-12-27T18:30:00+00:00"
+        record = valid_record(hermes_home=str(self.home), updated_at=stale)
+        record.pop("served_profiles")
+        self.path.write_text(json.dumps(record), encoding="utf-8")
+        served = heal.served_profiles_for_identify(
+            self.home, snapshot=self.snapshot, live_pid_check=self.live_ok, now_iso=NOW)
+        self.assertTrue(self._matches(served))
+        _, payload = heal.classify_state(self.path)
+        self.assertEqual(payload["served_profiles"], served)
+        self.assertEqual(payload["updated_at"], stale)
+        self.assertNotEqual(payload["updated_at"], NOW)
+        self.assertEqual(payload["healed_at"], NOW)
 
 
 class AtomicWriteTests(unittest.TestCase):

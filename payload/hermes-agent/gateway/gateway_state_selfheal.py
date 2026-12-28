@@ -189,6 +189,8 @@ def recover_from_live_owner(
     (``None`` otherwise).  The file is written only when the snapshot is valid, its recorded
     home matches *home*, and the check proves that same pid is live.  Never fabricates a
     record: an unproven owner returns ``healed: False`` and leaves the file as it was.
+    The snapshot's ``updated_at`` is preserved unchanged so a stale snapshot still reads
+    stale to liveness readers; the heal time goes in ``healed_at``.
     """
     path = state_path(home)
     kind, _ = classify_state(path)
@@ -204,8 +206,12 @@ def recover_from_live_owner(
         live_pid = None
     if live_pid is None or live_pid != snapshot.get("pid"):
         return {"healed": False, "kind": kind, "reason": "owner_not_live", "path": str(path)}
+    # Keep the snapshot's original ``updated_at``: it is the writer's freshness stamp, and
+    # liveness readers treat a stamp older than 2x the 60 s tick as a dead or wedged writer.
+    # Re-stamping it here would make a wedged gateway's stale snapshot look freshly healthy.
+    # The heal itself is recorded separately in ``healed_at``.
     record = dict(snapshot)
-    record["updated_at"] = now_iso or _utc_now_iso()
+    record["healed_at"] = now_iso or _utc_now_iso()
     record["self_healed_from"] = kind
     (write_fn or atomic_write_json)(path, record)
     return {"healed": True, "kind": kind, "reason": "recovered_from_live_owner",
@@ -245,7 +251,9 @@ def served_profiles_for_identify(
         if live_pid is not None and live_pid == snapshot.get("pid") and isinstance(served, list):
             record = dict(payload)
             record["served_profiles"] = served
-            record["updated_at"] = now_iso or _utc_now_iso()
+            # Preserve the disk record's original ``updated_at`` (freshness stamp); mark the
+            # backfill with its own ``healed_at`` so liveness readers still see a stale writer.
+            record["healed_at"] = now_iso or _utc_now_iso()
             (write_fn or atomic_write_json)(state_path(home), record)
             return served
     return None
