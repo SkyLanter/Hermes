@@ -261,7 +261,24 @@ def scan(c, now=None, save=True):
             sf.parent.mkdir(parents=True, exist_ok=True)
             sf.write_text(json.dumps({"schema": S, "state": new, "checked_at_pt": dec["at"], "last_reason": reason}, sort_keys=True), encoding="utf-8")
         except OSError as e: dec["state_error"] = str(e)
+    else:
+        dec["_state"] = new  # computed snapshot; save_scan_state() persists it after delivery
     return dec
+
+
+def save_scan_state(c, dec):
+    """Persist the snapshot a save=False scan computed, without re-reading any source."""
+    new = (dec or {}).get("_state")
+    if not isinstance(new, dict):
+        return False
+    sf = Path(c.get("scan_state") or "wake-scan-state.json")
+    try:
+        sf.parent.mkdir(parents=True, exist_ok=True)
+        sf.write_text(json.dumps({"schema": S, "state": new, "checked_at_pt": (dec or {}).get("at", ""),
+                                  "last_reason": (dec or {}).get("reason", "")}, sort_keys=True), encoding="utf-8")
+        return True
+    except OSError:
+        return False
 def main(argv=None):
     a = list(sys.argv[1:] if argv is None else argv)
     c, now, state = {}, None, ""
