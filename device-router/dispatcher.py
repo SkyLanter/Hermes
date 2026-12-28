@@ -80,9 +80,9 @@ def is_forbidden(name, dev=None):
         if not n:
             return False
         compact = re.sub(r"[\s_]+", "-", n)
-        return bool(re.match(r"^(scar|acer)($|[.\-_])", compact))
+        return bool(re.match(r"^(scar|acer)($|[.\-_0-9])", compact))
 
-    return any(hit(n) for n in (name, dev.get("ssh"), dev.get("hostname")))
+    return any(hit(n) or is_forbidden_alias(n) for n in (name, dev.get("ssh"), dev.get("hostname")))
 # The head NUC 1 device coordinates only and never takes a dispatched job.
 HEAD_DEVICES = {"nuc", "nuc1", "nuc-1", "nuc_1", "head"}
 for _d in (QUEUE, BASE / "inbox", DROPPED):
@@ -107,8 +107,72 @@ DEFAULT_CFG = {
                       "script", "refactor", "test", "website", "heavy"],
     "max_retries": 2, "max_attempts": 2, "stall_flag_min": 45, "stall_kill_min": 90, "heartbeat_s": 60, "offline_requeue_s": 90, "job_timeout_min": 240,
     "slack": {"enabled": True, "target": "slack:C0CQTK01328", "progress_min": 10, "status_min": 30},
-    "review": {"enabled": True, "mode": "hermes-self", "pass_score": 9, "min_loops": 5, "max_loops": 2},
+    "review": {"enabled": True, "mode": "hermes-self", "pass_score": 9, "min_loops": 5, "max_loops": 5},
 }
+
+
+def norm_dev_token(s):
+    """Lowercase device token with spaces/underscores folded to dashes ('NUC 1' -> 'nuc-1')."""
+    return re.sub(r"[\s_]+", "-", str(s or "").strip().lower())
+
+
+def is_forbidden_alias(*names):
+    """True when any name/ssh/hostname token names Scar or Acer (exact, user@, port, FQDN or word, any case)."""
+    for n in names:
+        t = norm_dev_token(n)
+        t = re.sub(r"^[^@\s]+@", "", t)   # "skyla@scar" -> "scar"
+        t = re.sub(r":\d+$", "", t).rstrip(".")
+        if not t:
+            continue
+        for base in FORBIDDEN_DEVICES:
+            # scar, scar-1, scar.lan, scar2, my-scar; never scarlet
+            if re.search(r"(^|[^a-z])" + re.escape(base) + r"([^a-z]|$)", t):
+                return True
+    return False
+
+
+def _clamp_num(v, lo, hi, default):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return default
+    if f != f:  # NaN
+        return default
+    return max(lo, min(hi, f))
+
+
+def _clamp_floor(v, lo, hi, default):
+    """Clamp a hard safety floor up only; missing, non-numeric or below-floor values use the default."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return default
+    if f != f:  # NaN
+        return default
+    if f < lo:
+        return default
+    return max(lo, min(hi, f))
+
+
+def sanitize_cfg(c):
+    """Make config values safe: hard ceilings can only be tightened, never loosened, and the review
+    gate floors (pass_score 9, min_loops 5) can only be raised. Bad numbers fall back to the safe default."""
+    for dev in (c.get("devices") or {}).values():
+        if not isinstance(dev, dict):
+            continue
+        dev["ram_gate_pct"] = _clamp_floor(dev.get("ram_gate_pct", RAM_GATE_MAX), 0.0, RAM_GATE_MAX, RAM_GATE_MAX)
+        mj = dev.get("max_jobs")
+        if mj is not None:
+            # 0 is a valid drain setting (a worker that takes no jobs); -3 drains it too
+            dev["max_jobs"] = int(_clamp_num(mj, 0, MAX_JOBS_PER_DEVICE, MAX_JOBS_PER_DEVICE))
+    rv = c.get("review")
+    if isinstance(rv, dict):
+        rv["pass_score"] = _clamp_floor(rv.get("pass_score", 9), 9, 10, 9)
+        min_loops = int(_clamp_floor(rv.get("min_loops", 5), 5, 10, 5))
+        max_loops = int(_clamp_num(rv.get("max_loops", min_loops), 1, 10, min_loops))
+        rv["min_loops"] = min_loops
+        rv["max_loops"] = max(min_loops, max_loops)
+    return c
 
 
 def log(m):
@@ -145,7 +209,7 @@ def cfg():
                     c[k][k2] = v2
         else:
             c[k] = v
-    return c
+    return sanitize_cfg(c)
 
 
 NOWIN = 0x08000000
@@ -162,11 +226,17 @@ def run(cmd, timeout=40, inp=None):
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
 
 
-def report(name, dev):
+def remote_report_args(dev):
+    """Command for a remote worker report. Remote ssh lands in cmd.exe on Windows, so the
+    PowerShell call operator is wrapped in an explicit powershell -NoProfile -Command."""
     if dev.get("local"):
-        rc, out, err = run([sys.executable, WORKER, "--report"], 30)
-    else:
-        rc, out, err = run(SSH + [dev["ssh"], f"& '{PY_REMOTE}' {WORKER} --report"], 40)
+        return [sys.executable, WORKER, "--report"]
+    ps = f"& '{PY_REMOTE}' '{WORKER}' --report"
+    return SSH + [dev["ssh"], f'powershell -NoProfile -Command "{ps}"']
+
+
+def report(name, dev):
+    rc, out, err = run(remote_report_args(dev), 30 if dev.get("local") else 40)
     if rc != 0:
         return None
     try:
@@ -185,13 +255,14 @@ def push_brief(name, dev, key, src):
     if rc != 0:
         log(f"PUSH-FAIL {key} -> {name}: {err.strip()[:200]}")
         return False
-    rc, _, err = run(SSH + [dev["ssh"], f"Move-Item -Force C:\\AI\\device-router\\inbox\\{key}.tmp C:\\AI\\device-router\\inbox\\{key}.md"], 30)
+    ps = f"Move-Item -Force 'C:/AI/device-router/inbox/{key}.tmp' 'C:/AI/device-router/inbox/{key}.md'"
+    rc, _, err = run(SSH + [dev["ssh"], f'powershell -NoProfile -Command "{ps}"'], 30)
     return rc == 0
 
 
 def pull_results(name, dev, key, dest):
     dest.mkdir(parents=True, exist_ok=True)
-    files = ["output.txt", "result.md", "usage.json", "err.log"]
+    files = ["output.txt", "result.md", "status.json", "usage.json", "err.log"]
     if dev.get("local"):
         for f in files:
             s = Path(r"C:\AI\jobs-local") / key / f
@@ -616,7 +687,18 @@ class D:
         sj(STATEF, {"jobs": self.jobs, "last_launch": self.last_launch})
 
     def jstatus(self, j):
-        sj(SHARED / j["id"] / "status.json", {k: v for k, v in j.items() if k != "brief_path"})
+        path = SHARED / j["id"] / "status.json"
+        data = {k: v for k, v in j.items() if k != "brief_path"}
+        # The worker also writes status.json in the same folder; keep its self-review fields.
+        try:
+            old = json.loads(path.read_text(encoding="utf-8", errors="replace")) if path.exists() else {}
+            if isinstance(old, dict):
+                for k in ("self_score", "self_loops", "loops"):
+                    if k in old and k not in data:
+                        data[k] = old[k]
+        except Exception:
+            pass
+        sj(path, data)
 
     # ---- guards: heartbeat/stall, retry supersede, max attempts, dropped/parked ------------------------------------
     def live_pid(self, j):
@@ -905,6 +987,9 @@ class D:
 
         def alias(n):
             n = str(n or "").strip().lower()
+            n = re.sub(r"^[^@\s]+@", "", n)   # "skyla@nuc1" -> "nuc1"
+            n = re.sub(r":\d+$", "", n)        # "nuc1:22" -> "nuc1"
+            n = n.rstrip(".")
             if not n:
                 return False
             if n in HEAD_DEVICES:
@@ -913,15 +998,22 @@ class D:
             if compact in HEAD_DEVICES:  # "nuc 1", "nuc_1" -> nuc-1
                 return True
             # nuc1, nuc-1, nuc1.lan, nuc-1-pc; never nuc10 or nuc-10 (workers)
-            return bool(re.match(r"^nuc-?1($|[.-])", compact))
+            if re.match(r"^nuc-?1($|[.-])", compact):
+                return True
+            return bool(re.match(r"^head($|[-._0-9])", compact))  # head.nuc, head-1, head1
 
         if any(alias(n) for n in (name, dev.get("ssh"), dev.get("hostname"))):
             return True
         head_flag = dev.get("head")
-        if head_flag is True or str(head_flag).strip().lower() in ("true", "yes", "1", "head"):
+        if head_flag is True:
+            return True
+        if isinstance(head_flag, (int, float)) and not isinstance(head_flag, bool):
+            if head_flag != 0:
+                return True
+        if str(head_flag or "").strip().lower() in ("true", "yes", "on", "1", "head"):
             return True
         role = str(dev.get("role") or "").strip().lower()
-        return role == "head" or role.startswith("head ")
+        return bool(re.match(r"^head($|[\s_\-/0-9])", role))
 
     def can_take(self, c, name):
         dev = c["devices"].get(name)

@@ -1399,6 +1399,82 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         self.assertEqual(len(env.queued()), 1)
 
 
+
+# ======================================================================================
+# PR #6 review-fix port: alias guards, cfg floors, status.json preservation
+# ======================================================================================
+class TestReviewFixPort(unittest.TestCase):
+    def test_forbidden_alias_variants(self):
+        for s in ("scar", "Scar", "scar.lan", "scar2", "my-scar", "skyla@scar", "scar:22", "acer-pc", "ACER.LAN"):
+            self.assertTrue(disp.is_forbidden_alias(s), "%s must be forbidden" % s)
+        for s in ("scarlet", "acerage", "nuc2", "nuc3", ""):
+            self.assertFalse(disp.is_forbidden_alias(s), "%s must not be forbidden" % s)
+
+    def test_head_alias_variants(self):
+        devices = {"a": {"ssh": "skyla@nuc1", "ram_gate_pct": 92, "max_jobs": None},
+                   "b": {"ssh": "nuc1:22", "ram_gate_pct": 92, "max_jobs": None},
+                   "c": {"ssh": "nuc1.lan", "ram_gate_pct": 92, "max_jobs": None},
+                   "d": {"ssh": "head1", "ram_gate_pct": 92, "max_jobs": None},
+                   "e": {"ssh": "head-1", "ram_gate_pct": 92, "max_jobs": None},
+                   "f": {"ssh": "f", "role": "head1", "ram_gate_pct": 92, "max_jobs": None},
+                   "g": {"ssh": "g", "head": 1, "ram_gate_pct": 92, "max_jobs": None},
+                   "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None},
+                   "nuc3": {"ssh": "nuc3", "ram_gate_pct": 92, "max_jobs": None}}
+        env = DispEnv(); self.addCleanup(env.restore)
+        cfg = make_cfg(devices)
+        d = env.install(cfg, [], FakeReports({n: 50 for n in devices}))
+        for name in ("a", "b", "c", "d", "e", "f", "g"):
+            self.assertTrue(d.is_head(name, devices[name]), "%s must be head" % name)
+        for name in ("nuc2", "nuc3"):
+            self.assertFalse(d.is_head(name, devices[name]), "%s is a worker" % name)
+
+    def test_can_take_and_launch_refuse_forbidden_aliases(self):
+        devices = {"h1": {"ssh": "skyla@scar", "ram_gate_pct": 92, "max_jobs": None},
+                   "h2": {"hostname": "acer.lan", "ssh": "h2", "ram_gate_pct": 92, "max_jobs": None},
+                   "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None}}
+        env = DispEnv(); self.addCleanup(env.restore)
+        cfg = make_cfg(devices)
+        j = mkjob("j1")
+        d = env.install(cfg, [j], FakeReports({"h1": 5, "h2": 5, "nuc2": 50}))
+        d.reports = {n: {"at": time.time() + 5, "ram": 5, "worker_alive": True, "jobs": {}, "pending": []}
+                     for n in devices}
+        for name in ("h1", "h2"):
+            self.assertEqual(d.can_take(cfg, name), (False, "forbidden device"))
+            self.assertFalse(d.launch(cfg, j, name))
+        self.assertTrue(d.can_take(cfg, "nuc2")[0])
+
+    def test_sanitize_cfg_floors_and_caps(self):
+        c = {"devices": {"nuc2": {"local": True, "ram_gate_pct": 99, "max_jobs": 99},
+                         "nuc3": {"local": True, "ram_gate_pct": 80, "max_jobs": -3},
+                         "nuc4": {"local": True, "ram_gate_pct": "bad", "max_jobs": 0}},
+             "review": {"pass_score": 3, "min_loops": 1, "max_loops": 1}}
+        out = disp.sanitize_cfg(c)
+        self.assertEqual(out["devices"]["nuc2"]["ram_gate_pct"], 92.0)
+        self.assertEqual(out["devices"]["nuc2"]["max_jobs"], 14)
+        self.assertEqual(out["devices"]["nuc3"]["ram_gate_pct"], 80.0)
+        self.assertEqual(out["devices"]["nuc3"]["max_jobs"], 0)
+        self.assertEqual(out["devices"]["nuc4"]["ram_gate_pct"], 92)
+        self.assertEqual(out["review"]["pass_score"], 9)
+        self.assertEqual(out["review"]["min_loops"], 5)
+        self.assertEqual(out["review"]["max_loops"], 5)
+
+    def test_jstatus_keeps_worker_self_review_fields(self):
+        env = DispEnv(); self.addCleanup(env.restore)
+        d = env.install(make_cfg(DEV2), [], FakeReports({"nuc2": 50, "nuc3": 50}))
+        j = mkjob("j1")
+        d.jobs["j1"] = j
+        d.jstatus(j)
+        p = disp.SHARED / "j1" / "status.json"
+        data = json.loads(p.read_text(encoding="utf-8"))
+        data.update({"self_score": 9.5, "self_loops": 6, "loops": 6})
+        p.write_text(json.dumps(data), encoding="utf-8")
+        d.jstatus(j)
+        after = json.loads(p.read_text(encoding="utf-8"))
+        self.assertEqual(after.get("self_score"), 9.5)
+        self.assertEqual(after.get("self_loops"), 6)
+        self.assertEqual(after.get("loops"), 6)
+
+
 if __name__ == "__main__":
     print("dispatcher copy:", STAGED)
     print("dispatcher.py bytes:", (STAGED / "device-router" / "dispatcher.py").stat().st_size)

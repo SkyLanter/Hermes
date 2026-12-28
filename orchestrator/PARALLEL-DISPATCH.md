@@ -115,3 +115,25 @@ forbidden Scar/Acer.
   owns rejection, glob/folder/bracket overlaps, missing check, phase-1 check, phase-1 review work
   pieces, collapsed plan, atomic single + check, prompt wording, brief ownership line, manager
   retry and 3-try failure). Full orchestrator suite: 61 tests pass.
+
+
+## Review fixes ported onto current main (PR #6 leftover commits)
+
+The four post-merge review-fix commits on `todo/orchestrator-parallel` were rebased
+onto current main and re-applied to the rewritten dispatcher where still relevant:
+
+- `is_forbidden_alias` and `is_head` normalize `user@`, `:port`, trailing dot, spaces,
+  underscores and FQDN suffixes, so `skyla@scar`, `scar.lan`, `scar2`, `my-scar` and
+  `head1`/`head-1` are refused, while `scarlet` is not mistaken for Scar.
+- `cfg()` now runs `sanitize_cfg()`: RAM gate is capped at 92, `max_jobs` is clamped to
+  0..14 (0 = drain), and review gate floors can only be raised (`pass_score >= 9`,
+  `min_loops >= 5`, `max_loops >= min_loops`).
+- Remote worker report and brief move commands are wrapped in
+  `powershell -NoProfile -Command` because remote ssh lands in cmd.exe.
+- `refresh_reports` and `has_live_worker` skip forbidden and head devices.
+- `jstatus` keeps the worker's `self_score`, `self_loops` and `loops` fields when it
+  rewrites `status.json`, and `pull_results` copies `status.json` too.
+
+Skipped as superseded by current main: refusing selectable `local: true` workers and
+the review fix-loop window (current main runs tests with local workers and has no
+fix loop; fail-fast to needs-fix is the rule).

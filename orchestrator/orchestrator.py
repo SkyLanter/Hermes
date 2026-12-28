@@ -734,7 +734,7 @@ def validate(plan):
     if not 1 <= len(subs) <= MAX_SUBAGENTS:
         raise ValueError(f"need 1 to {MAX_SUBAGENTS} subagents, got {len(subs)}")
     out, seen = [], set()
-    for idx, s in enumerate(subs, 1):
+    for s in subs:
         piece = " ".join(str(s.get("piece", "")).split()) if isinstance(s, dict) else ""
         if not piece or piece.lower() in seen:
             raise ValueError("every piece must be non-empty and different")
