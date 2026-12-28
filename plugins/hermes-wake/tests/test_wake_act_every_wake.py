@@ -182,7 +182,9 @@ class WakeActEngineTest(unittest.TestCase):
             self.assertTrue(any("Wake act: relaunched job-9" in str(c) for c in out["changes"]))
             prompt = s.calls[0][0]
             self.assertIn("ACT FIRST ON THIS WAKE", prompt)
-            self.assertIn("ACT NOW: relaunch job-9", prompt)
+            # executor already ran the action: report only, never tell the wake turn to re-run it
+            self.assertNotIn("ACT NOW:", prompt)
+            self.assertIn("Wake act: relaunched job-9", prompt)
             self.assertIn(PLAYBOOK_MARKER, prompt)
             self.assertIn("[SILENT]", prompt)
 

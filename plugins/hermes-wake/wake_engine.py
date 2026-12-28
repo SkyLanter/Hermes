@@ -1592,9 +1592,22 @@ class WakeEngine:
                          f"{pb.get('excerpt') or '(playbook missing: read the vault playbook if you can)'}\n\n")
         act_lines = ("ACT FIRST ON THIS WAKE: read the wake playbook, check the results, the job board "
                      "and the queue, and take the next real action (retry, relaunch, dispatch, fix).\n")
-        if act:
-            act_lines += (f"ACT NOW: {la.get('instruction') or (str(act.get('kind')) + ' ' + str(act.get('target')))}"
-                          f" - {act.get('why', '')}\n")
+        need_act = bool(la.get("act_needed")) or bool(act and not act.get("executed"))
+        report = str(la.get("report") or act.get("report") or "").strip()
+        if need_act:
+            raw = str(la.get("instruction") or "").strip()
+            if not raw:
+                raw = f"{act.get('kind')} {act.get('target')}"
+                why = str(act.get("why") or "").strip()
+                if why:
+                    raw = f"{raw} ({why})"
+            # WakeActor already prefixes its instruction with ACT NOW: strip repeats, emit once.
+            while raw.upper().startswith("ACT NOW:"):
+                raw = raw[len("ACT NOW:"):].strip()
+            act_lines += f"ACT NOW: {raw}\n"
+        elif act and act.get("executed") and act.get("ok") and report:
+            # The wired executor already ran it: report only, never tell the wake turn to run it again.
+            act_lines += report + "\n"
         return (
             f"{WAKE_PREFIX}hidden {reason} {fmt_pt(now)}]\n"
             "You are waking inside your main chat session. This wake is hidden: no user or system "
@@ -1610,7 +1623,7 @@ class WakeEngine:
             "Task Details, Background Info and Last Session Notes sections of the wake note up to date "
             "(keep Boss's priorities and all task details).\n"
             f"{act_lines}"
-            "5) TELL BOSS NOW (required, do not wait to be asked):\n"
+            "6) TELL BOSS NOW (required, do not wait to be asked):\n"
             f"- This wake fired because: {progress}.\n"
             + (f"- Open your reply with ONE short plain line to Boss about what changed or what you did "
                "(a merge, a verdict, a block, queue movement), in your own words. Plain words only: no ids, "
