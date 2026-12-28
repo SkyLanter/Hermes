@@ -286,6 +286,14 @@ class LeaseUnitTests(unittest.TestCase):
         self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["token"], "successor-token")
 
 
+    def test_acquire_lock_verification_failure_releases_the_written_lease(self):
+        # If the post-write ownership check cannot run (claim timeout), acquire_lock must not
+        # leave its fresh lease record behind blocking later ticks.
+        self.path.write_text(lease_json(999999999, time.time() - 3600, token="dead-owner"), encoding="utf-8")
+        with mock.patch.object(orch, "_lease_owned", side_effect=TimeoutError("claim busy")):
+            self.assertIsNone(orch.acquire_lock(self.path))
+        self.assertFalse(self.path.exists(), "a failed verification must release the lease it wrote")
+
     def _block_lease_renames(self):
         """Emulate a legacy handle open without delete sharing (Windows): rename/replace of the lease fails."""
         lease = self.path

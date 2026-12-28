@@ -714,6 +714,12 @@ def _lease_write(path: Path, info: dict, expect_token=None):
     or heartbeat can never clobber a successor's lease.
     """
     text = json.dumps(info)
+    if expect_token is not None:
+        if not path.exists():
+            raise FileNotFoundError(str(path))
+        cur = _lease_read(path)
+        if not isinstance(cur, dict) or cur.get("token") != expect_token:
+            raise OSError("lease changed before write")
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     tmp.write_text(text, encoding="utf-8")
     try:
@@ -797,6 +803,14 @@ class _LeaseClaim:
         self._token = f"{os.getpid()}-{uuid.uuid4().hex}"
         self._held = False
 
+    def still_owned(self) -> bool:
+        """True only when the claim directory still carries this holder's token."""
+        try:
+            cur = json.loads((self.claim_dir / "owner.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return isinstance(cur, dict) and cur.get("token") == self._token
+
     def _claim_stale(self, now: float):
         """(stale, reason, observed_token) for the current claim directory.
 
@@ -839,6 +853,15 @@ class _LeaseClaim:
         against the observed token. If a newer live claim replaced the stale one in between
         (the TOCTOU window), the live claim is renamed back and left untouched.
         """
+        # Re-check that the claim still holds the exact observed token immediately before
+        # renaming it away, so a live claim that appeared after the stale check is left alone.
+        try:
+            pre = json.loads((self.claim_dir / "owner.json").read_text(encoding="utf-8"))
+            pre_token = pre.get("token") if isinstance(pre, dict) else None
+        except (OSError, ValueError):
+            pre_token = None
+        if pre_token != expected_token:
+            return False
         moved = self.claim_dir.with_name(
             f".{self.claim_dir.name}.{os.getpid()}.{uuid.uuid4().hex}.stale")
         try:
@@ -1087,7 +1110,9 @@ def _lease_release_if_token(path: Path, token: str) -> bool:
 
 def _lease_owned(path: Path, token: str) -> bool:
     """Token-verified read of the live lease, done under the claim lock."""
-    with _LeaseClaim(path):
+    with _LeaseClaim(path) as claim:
+        if not claim.still_owned():
+            return False
         cur = _lease_read(path)
         return bool(cur and cur.get("token") == token)
 
@@ -1107,7 +1132,9 @@ class _LeaseLock:
         interval = max(LOCK_HEARTBEAT_S, LOCK_HEARTBEAT_MIN_S)
         while not self._stop.wait(interval):
             try:
-                with _LeaseClaim(self.path):
+                with _LeaseClaim(self.path) as claim:
+                    if not claim.still_owned():
+                        continue
                     status = _lease_refresh_if_token(self.path, self.token)
                 if status == _REFRESH_LOST:
                     self.lost = True  # another tick recovered the lease; stop writing over it
@@ -1121,8 +1148,9 @@ class _LeaseLock:
         if self._thread.is_alive() and self._thread is not threading.current_thread():
             self._thread.join(timeout=1.0)
         try:
-            with _LeaseClaim(self.path):
-                _lease_release_if_token(self.path, self.token)
+            with _LeaseClaim(self.path) as claim:
+                if claim.still_owned():
+                    _lease_release_if_token(self.path, self.token)
         except (OSError, TimeoutError):
             pass
 
@@ -1212,7 +1240,9 @@ def acquire_lock(path: Path, log=None):
     token = f"{os.getpid()}-{uuid.uuid4().hex}"
     for _ in range(4):
         try:
-            with _LeaseClaim(path):
+            with _LeaseClaim(path) as claim:
+                if not claim.still_owned():
+                    return None  # our claim was reclaimed as stale before we touched the lease
                 now = time.time()
                 info = {"pid": os.getpid(), "host": socket.gethostname(), "token": token,
                         "started": now, "heartbeat": now}
@@ -1225,6 +1255,8 @@ def acquire_lock(path: Path, log=None):
                 # waiter or heartbeat can interleave between them.
                 stale, reason = _lease_stale(path, current, time.time())
                 if not stale:
+                    return None
+                if not claim.still_owned():
                     return None
                 if current is None and _legacy_byte_lock_held(path):
                     # A live old-version tick still owns the OLD OS byte lock. It is a live
@@ -1240,7 +1272,21 @@ def acquire_lock(path: Path, log=None):
                         log(f"could not recover stale orchestrator lock ({reason}): {type(e).__name__}: {e}")
                     return None
             # Re-read through the token-verified operation rather than trusting a plain read-back.
-            if _lease_owned(path, token):
+            try:
+                owned = _lease_owned(path, token)
+            except (OSError, TimeoutError):
+                # Could not verify ownership: release the record we just wrote so it never
+                # sits fresh on disk blocking later ticks.
+                try:
+                    with _LeaseClaim(path) as claim:
+                        if claim.still_owned():
+                            _lease_release_if_token(path, token)
+                except (OSError, TimeoutError):
+                    pass
+                if log is not None:
+                    log("could not verify recovered orchestrator lock; released it")
+                return None
+            if owned:
                 if log is not None:
                     log(f"recovered stale orchestrator lock ({reason}) and took over")
                 return _LeaseLock(path, token)
