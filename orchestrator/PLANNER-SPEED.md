@@ -162,9 +162,11 @@ a sub-second watch plus a reconciliation sweep:
 
 ## 6. Fast capped retry backoff (PR #24)
 
-- Report `retry_later` starts fast (0.5, 1, 2, 4 s) then keeps doubling up to the 6 h
-  cap (`REPORT_RETRY_MAX_S`), so a refused send is never hammered every few seconds
-  forever.
+- Report `retry_later` and `due` in `orchestrator/orchestrator.py` give a failed or
+  refused report a fast retry mark (0.5, 1, 2, 4 s) that then doubles up to the 6 h
+  cap (`REPORT_RETRY_MAX_S`); `pending_work` honours that mark. This tree defines and
+  tests the helpers only: the report sender that calls `retry_later` lives outside
+  `orchestrator/orchestrator.py` here (the copy in `tests/base_orchestrator.py` wires it).
 - Proactive manager-outage retry mark: the first three tries use `retry_delay` (base
   0.35 s, doubling to a 2.0 s cap, up to 0.25 s jitter, hard ceiling 5.0 s;
   `retry-config.json` values are clamped to the 5.0 s ceiling). Later tries wait 60, 120,
@@ -172,8 +174,9 @@ a sub-second watch plus a reconciliation sweep:
   (`MANAGER_RETRY_WINDOW_S`); after that one blocked plan and `.failed` handoff are
   recorded. The blocked plan is saved before the handoff is moved. A failed plan save
   with no plan file is routed through the same bounded handling, never re-asked on
-  every sweep. Same-goal or same-fingerprint handoffs with different ids in one batch
-  are planned once. `planner_speed.inbox_backoff_seconds` is kept for its existing tests.
+  every sweep. Dedup is by work id only: same-goal or same-fingerprint handoffs with
+  different ids in one batch are planned separately. `planner_speed.inbox_backoff_seconds`
+  is kept for its existing tests.
 
 ## Tests for PR #24 additions
 

@@ -35,7 +35,7 @@ d61039821a2b2d6ae51c441b8247be4a54096f19842ac5647bbb4869711f09c8    12380  docs/
 957cb6c273908c803985dd8359e3a3c9f3ff6837555dc9ff7dd08f8b304674c4    28451  helpers/job_report_gate.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 bc15b49ad0fbcc771939618d7322cd0117e367a153890f90ecc995ea502f885c    25877  helpers/tests/test_job_report_gate.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 9836339486a6c5f84936e1917594a58749980379b264711fbce14479e06deea0     8871  orchestrator/PARALLEL-DISPATCH.md  | origin/main ee04c75
-2d4f11fce5cf58ab0c9101ba99894d7af170cbe08be54215fbb454450c0aa1e2    14032  orchestrator/PLANNER-SPEED.md  | PR #24 seen_fp/seen_goal dedup removed (NUC2 2026-12-28)
+b1c4cdd5b1c52f944fe2a9c81a367f2984ee2728f54c85e82bb106fb6e75da84    14313  orchestrator/PLANNER-SPEED.md  | PR #24 doc fix: report retry helpers noted as helper-only, dedup-by-work-id wording corrected (NUC2 merge train 2026-12-28)
 c536c71dae9a69690fc2e284ebddb35309d099bd3deecbd0114c93f90e8c4fff     1753  orchestrator/RESULT-TEMPLATE.md  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 204ba7db34a7367c100617b750c2b2f1d747aa9bc4f904b0b57a628254362299     3542  orchestrator/fast_route.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 91fee905076a759df7e248abf24b6b50798e963046b48aa9509c059b0373a4fb     6873  orchestrator/handoff.py  | origin/main 8100b44 (main moved; file unchanged by PR #24)
