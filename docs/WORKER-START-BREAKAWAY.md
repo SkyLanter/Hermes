@@ -44,7 +44,10 @@ the same spawn without the flag succeeds.
   `HermesWorkerDesk` scheduled tasks for Boss. It does NOT unregister them by default.
   Unregistering needs both the explicit `-BossApprovedRemoveTasks` switch and a non-empty
   `-ApprovalRow` naming the `Hermes\APPROVALS.md` row that records Boss's OK. It does not
-  stop or start a running worker.
+  stop or start a running worker. Before copying, it reads the `pythonw.exe` and
+  `worker.py` paths from the launcher and prints a `WARNING: launcher path missing ...`
+  line for each path that does not exist, so a missing interpreter or worker is visible
+  instead of silently disabling startup.
 
 ## Not wired into worker.py yet
 
@@ -65,10 +68,13 @@ while it is absent, this doc must keep stating that the helper is not wired yet.
     python device-router/tests/test_worker_breakaway.py
 
 On Windows the test creates a real job object without breakaway and checks that the legacy
-spawn fails with WinError 5 and `spawn_worker_child()` succeeds with mode `in_job`. It also
+spawn fails with WinError 5, `is_in_job()` reports True inside the job, and
+`spawn_worker_child()` succeeds with mode `in_job`. It also
 runs the Startup launcher `.vbs` with `cscript.exe` against a stub `pythonw` stand-in and a
 stub `worker.py` in a temp folder, and checks the launch arguments, the working directory,
-that it fires once, and that nothing launches when `worker.py` is missing. On non-Windows
+that it fires once (append-only launch record), and that nothing launches when `worker.py`
+is missing. The installer tests cover the default list-only path, the missing-task branch,
+the missing-path warning, and the switch plus approval-row guard. On non-Windows
 hosts the job-object and `cscript` cases skip; flag logic and launcher file checks still run.
 
 ## Language note

@@ -19,6 +19,23 @@ $ErrorActionPreference = 'Stop'
 $startup = [Environment]::GetFolderPath('Startup')
 $src = Join-Path $PSScriptRoot '..\startup-vbs\AI-device-router-worker.vbs'
 $dst = Join-Path $startup 'AI-device-router-worker.vbs'
+
+# The launcher silently does nothing when its interpreter or worker.py is missing, so
+# verify the paths the VBS will use and warn clearly before installing it.
+$vbsText = Get-Content -LiteralPath $src -Raw
+$pyMatch = [regex]::Match($vbsText, 'py\s*=\s*"([^"]+)"')
+$workerMatch = [regex]::Match($vbsText, 'worker\s*=\s*"([^"]+)"')
+$launcherPaths = @()
+if ($pyMatch.Success) { $launcherPaths += $pyMatch.Groups[1].Value } else { Write-Output "WARNING: could not read the pythonw.exe path from the launcher VBS" }
+if ($workerMatch.Success) { $launcherPaths += $workerMatch.Groups[1].Value } else { Write-Output "WARNING: could not read the worker.py path from the launcher VBS" }
+foreach ($p in $launcherPaths) {
+    if (Test-Path -LiteralPath $p) {
+        Write-Output ("launcher path ok " + $p)
+    } else {
+        Write-Output ("WARNING: launcher path missing " + $p + " ; the Startup launcher will do nothing until it exists")
+    }
+}
+
 Copy-Item -LiteralPath $src -Destination $dst -Force
 Write-Output ("installed " + $dst)
 

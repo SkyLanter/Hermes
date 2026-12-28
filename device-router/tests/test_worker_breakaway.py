@@ -45,7 +45,7 @@ assigned = k.AssignProcessToJobObject(job, k.GetCurrentProcess())
 if not assigned:
     raise SystemExit("AssignProcessToJobObject failed: %d" % ctypes.get_last_error())
 mode = sys.argv[2]
-out = {"job_assigned": bool(assigned)}
+out = {"job_assigned": bool(assigned), "in_job": worker_launch.is_in_job()}
 if mode == "legacy":
     try:
         subprocess.Popen([sys.executable, "-c", "print(1)"], stdout=subprocess.PIPE,
@@ -79,6 +79,7 @@ class LegacyBreakawayFailure(unittest.TestCase):
     def test_legacy_popen_with_breakaway_fails_inside_task_job(self):
         out = run_probe("legacy")
         self.assertTrue(out["job_assigned"])
+        self.assertTrue(out["in_job"], "is_in_job() must be True inside the assigned job")
         self.assertEqual(out["legacy"], "error")
         self.assertEqual(out["winerror"], 5)
 
@@ -88,6 +89,7 @@ class FixedSpawnInsideTaskJob(unittest.TestCase):
     def test_spawn_worker_child_falls_back_and_child_runs(self):
         out = run_probe("fixed")
         self.assertTrue(out["job_assigned"])
+        self.assertTrue(out["in_job"], "is_in_job() must be True inside the assigned job")
         self.assertEqual(out["spawn_mode"], "in_job")
         self.assertEqual(out["returncode"], 0)
         self.assertEqual(out["stdout"], "child-ok")
@@ -151,6 +153,20 @@ class SpawnFlagLogic(unittest.TestCase):
         self.assertNotIn("creationflags", calls[0])
 
 
+class IsInJob(unittest.TestCase):
+    def test_is_in_job_false_off_windows(self):
+        orig = worker_launch.sys.platform
+        worker_launch.sys.platform = "linux"
+        try:
+            self.assertFalse(worker_launch.is_in_job())
+        finally:
+            worker_launch.sys.platform = orig
+
+    @unittest.skipUnless(WIN, "Windows job objects only")
+    def test_is_in_job_returns_bool_on_windows(self):
+        self.assertIsInstance(worker_launch.is_in_job(), bool)
+
+
 class ClaimAccuracy(unittest.TestCase):
     """Reviewer note 4: the PR must not claim spawn_worker_child() is active in worker.py."""
 
@@ -176,9 +192,19 @@ class ClaimAccuracy(unittest.TestCase):
 VBS = REPO / "scripts" / "admin" / "startup-vbs" / "AI-device-router-worker.vbs"
 
 
+def _vbs_code(text):
+    """VBS source with comment lines (leading apostrophe) removed."""
+    return "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("'"))
+
+
+def _ps1_code(text):
+    """PowerShell source with comment lines (leading #) removed."""
+    return "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+
+
 class StartPathFiles(unittest.TestCase):
     def test_startup_vbs_is_non_elevated_interactive_launch(self):
-        text = VBS.read_text(encoding="utf-8")
+        text = _vbs_code(VBS.read_text(encoding="utf-8"))
         low = text.lower()
         self.assertNotIn("runas", low)
         self.assertIn("shellexecute", low)
@@ -188,7 +214,7 @@ class StartPathFiles(unittest.TestCase):
 
     def test_startup_vbs_launches_worker_py_directly(self):
         # The launcher must not point at a worker-startup.ps1 that is not in this repo.
-        text = VBS.read_text(encoding="utf-8")
+        text = _vbs_code(VBS.read_text(encoding="utf-8"))
         low = text.lower()
         self.assertNotIn("worker-startup", low)
         self.assertNotIn(".ps1", low)
@@ -209,12 +235,12 @@ class StartPathFiles(unittest.TestCase):
             self.skipTest("cscript.exe not found")
         tmp = Path(tempfile.mkdtemp(prefix="vbs-launch-"))
         try:
-            record = tmp / "record.json"
+            record = tmp / "record.jsonl"
             rec = tmp / "rec.py"
             rec.write_text(
                 "import json, os, sys\n"
-                "json.dump({'argv': sys.argv[1:], 'cwd': os.getcwd()}, open(sys.argv[0] + '.out', 'w'))\n"
-                "open(r'" + str(record) + "', 'w').write(json.dumps({'argv': sys.argv[1:], 'cwd': os.getcwd()}))\n",
+                "with open(r'" + str(record) + "', 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps({'argv': sys.argv[1:], 'cwd': os.getcwd()}) + '\\n')\n",
                 encoding="utf-8",
             )
             stub = tmp / "stub_pythonw.bat"
@@ -239,15 +265,16 @@ class StartPathFiles(unittest.TestCase):
                                  capture_output=True, text=True, timeout=60)
             self.assertEqual(res.returncode, 0, res.stderr)
             deadline = time.time() + 20
-            while time.time() < deadline and not record.exists():
+            while time.time() < deadline and not (record.exists() and record.stat().st_size > 0):
                 time.sleep(0.2)
             self.assertTrue(record.exists(), "launcher did not start worker.py")
             time.sleep(1.5)  # catch a second launch if the launcher fires more than once
-            data = json.loads(record.read_text(encoding="utf-8"))
+            # rec.py appends one JSON line per launch: exactly one line means one launch.
+            lines = [l for l in record.read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertEqual(len(lines), 1, "launcher fired more than once: %r" % lines)
+            data = json.loads(lines[0])
             self.assertEqual(data["argv"], [str(worker)], "unexpected launch arguments")
             self.assertEqual(Path(data["cwd"]).resolve(), tmp.resolve(), "unexpected working directory")
-            # rec.py writes its .out beside itself once per launch: exactly one launch.
-            self.assertEqual(len(list(tmp.glob("rec.py.out*"))), 1, "launcher fired more than once")
 
             # Without worker.py the launcher must do nothing at all.
             record.unlink()
@@ -267,7 +294,7 @@ class StartPathFiles(unittest.TestCase):
                     time.sleep(0.3)
 
     def test_installer_installs_startup_launcher_and_never_auto_unregisters(self):
-        text = (REPO / "scripts" / "admin" / "worker-start" / "install-worker-start.ps1").read_text(encoding="utf-8")
+        text = _ps1_code((REPO / "scripts" / "admin" / "worker-start" / "install-worker-start.ps1").read_text(encoding="utf-8"))
         self.assertIn("HermesWorkerLimited", text)
         self.assertIn("HermesWorkerDesk", text)
         self.assertIn("AI-device-router-worker.vbs", text)
@@ -281,21 +308,24 @@ class StartPathFiles(unittest.TestCase):
         row_guard = text.index("IsNullOrWhiteSpace($ApprovalRow)")
         self.assertLess(switch_guard, unreg)
         self.assertLess(row_guard, unreg)
-        self.assertLess(row_guard, unreg)
         self.assertIn("LEFT IN PLACE (default)", text)
+        # The installer must verify the launcher paths exist and warn when they do not.
+        self.assertIn("Test-Path", text)
+        self.assertIn("WARNING: launcher path missing", text)
 
-    def _run_installer(self, *script_args):
+    def _run_installer(self, *script_args, env_extra=None, script_path=None):
         """Run the installer with mocked scheduled-task cmdlets in PowerShell."""
         ps = shutil.which("powershell") or shutil.which("pwsh")
         if not ps:
             self.skipTest("PowerShell not available on this host")
-        target = REPO / "scripts" / "admin" / "worker-start" / "install-worker-start.ps1"
+        target = script_path or (REPO / "scripts" / "admin" / "worker-start" / "install-worker-start.ps1")
         with tempfile.TemporaryDirectory() as tmp:
             harness = Path(tmp) / "harness.ps1"
             arg_line = " ".join(script_args)
             harness.write_text(
                 "function Copy-Item { param([string]$LiteralPath, [string]$Destination, [switch]$Force) }\n"
                 "function Get-ScheduledTask { [CmdletBinding()] param([string]$TaskName) "
+                "if ($env:MOCK_MISSING_TASKS -and (($env:MOCK_MISSING_TASKS -split ',') -contains $TaskName)) { return $null } "
                 "[pscustomobject]@{ TaskName = $TaskName } }\n"
                 "function Unregister-ScheduledTask { [CmdletBinding()] param([string]$TaskName, [switch]$Confirm) "
                 "Write-Output (\"MOCK-UNREGISTER \" + $TaskName) }\n"
@@ -305,9 +335,12 @@ class StartPathFiles(unittest.TestCase):
                 "Write-Output (\"EXITCODE=\" + $LASTEXITCODE)\n",
                 encoding="utf-8",
             )
+            env = os.environ.copy()
+            if env_extra:
+                env.update(env_extra)
             proc = subprocess.run(
                 [ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
-                capture_output=True, text=True, timeout=120,
+                capture_output=True, text=True, timeout=120, env=env,
             )
         return proc.returncode, proc.stdout + proc.stderr
 
@@ -318,6 +351,39 @@ class StartPathFiles(unittest.TestCase):
         self.assertIn("found legacy scheduled task HermesWorkerDesk", out)
         self.assertIn("LEFT IN PLACE (default): HermesWorkerLimited, HermesWorkerDesk", out)
         self.assertNotIn("MOCK-UNREGISTER", out)
+
+    def test_installer_reports_missing_task_branch(self):
+        code, out = self._run_installer(env_extra={"MOCK_MISSING_TASKS": "HermesWorkerDesk"})
+        self.assertEqual(code, 0)
+        self.assertIn("legacy scheduled task not present HermesWorkerDesk", out)
+        self.assertIn("LEFT IN PLACE (default): HermesWorkerLimited", out)
+        self.assertNotIn("MOCK-UNREGISTER", out)
+
+    def test_installer_reports_no_tasks_when_all_missing(self):
+        code, out = self._run_installer(
+            env_extra={"MOCK_MISSING_TASKS": "HermesWorkerLimited,HermesWorkerDesk"})
+        self.assertEqual(code, 0)
+        self.assertIn("legacy scheduled task not present HermesWorkerLimited", out)
+        self.assertIn("legacy scheduled task not present HermesWorkerDesk", out)
+        self.assertIn("No legacy scheduled tasks found. Nothing was unregistered.", out)
+        self.assertNotIn("MOCK-UNREGISTER", out)
+
+    def test_installer_warns_when_launcher_paths_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts" / "admin" / "worker-start").mkdir(parents=True)
+            (root / "scripts" / "admin" / "startup-vbs").mkdir(parents=True)
+            script = root / "scripts" / "admin" / "worker-start" / "install-worker-start.ps1"
+            shutil.copyfile(REPO / "scripts" / "admin" / "worker-start" / "install-worker-start.ps1", script)
+            (root / "scripts" / "admin" / "startup-vbs" / "AI-device-router-worker.vbs").write_text(
+                'py = "C:\\nonexistent-dir\\pythonw.exe"\r\n'
+                'worker = "C:\\nonexistent-dir\\worker.py"\r\n',
+                encoding="utf-8",
+            )
+            code, out = self._run_installer(script_path=script)
+        self.assertEqual(code, 0)
+        self.assertIn("WARNING: launcher path missing C:\\nonexistent-dir\\pythonw.exe", out)
+        self.assertIn("WARNING: launcher path missing C:\\nonexistent-dir\\worker.py", out)
 
     def test_installer_refuses_switch_without_approval_row(self):
         code, out = self._run_installer("-BossApprovedRemoveTasks")
