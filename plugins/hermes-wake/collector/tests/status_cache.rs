@@ -714,9 +714,8 @@ fn cache_identity_from_real_config_hits_and_misses() {
     let id_a = identity_for(&cfg, host);
 
     // First write stores the identity that produced the snapshot.
-    let (_s1, info1) = load_or_collect_for(Some(&cache), now, 1800, Some(&id_a), |n| {
-        mock_snap("a", n)
-    });
+    let (_s1, info1) =
+        load_or_collect_for(Some(&cache), now, 1800, Some(&id_a), |n| mock_snap("a", n));
     assert_eq!(info1.source, "live");
     assert!(!info1.hit);
 
