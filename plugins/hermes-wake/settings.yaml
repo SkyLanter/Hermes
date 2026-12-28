@@ -29,3 +29,5 @@ collector_config: ""
 collector_timeout_s: 15
 orchestrator_dir: ""
 hyper_handoff: true
+hyper_handled_ttl_seconds: 86400
+hyper_handled_max: 200

@@ -32,6 +32,10 @@ SILENT = "[SILENT]"
 PACIFIC = timezone(timedelta(hours=-8))
 PT_LABEL = "PT"
 DELIVERY_RETRY_SECONDS = 60
+HYPER_HANDLED_TTL_S = 24 * 3600   # handled keys older than this are forgotten
+HYPER_HANDLED_MAX = 200           # hard cap so wake.json cannot grow forever
+BOARD_HEADER = "| ID | Goal | Owner / where | Status | Updated | Due | Next check | Needs Boss? | Next step | Proof |"
+BOARD_SEP = "|---|---|---|---|---|---|---|---|---|---|"
 
 # Human-readable wake-change keys that are safe to name in the line to Boss.
 # Anything else (ids, cost tokens, paths, free text) maps to a generic phrase.
@@ -264,6 +268,8 @@ DEFAULTS = {
     "collector_timeout_s": 15,
     "orchestrator_dir": "",
     "hyper_handoff": True,
+    "hyper_handled_ttl_seconds": HYPER_HANDLED_TTL_S,
+    "hyper_handled_max": HYPER_HANDLED_MAX,
     "nudge_cooldown_seconds": 0, "turn_active_seconds": 30,
 }
 
@@ -1074,6 +1080,97 @@ def quiet_exemptions(note, snapshot, nudge_detail="", today=None):
 # engine
 # --------------------------------------------------------------------------- #
 
+def _load_hyper_module():
+    """The plugin's own hyper_proactive module. The orchestrator folder has a different
+    module with the same name on its path, so never trust a bare import that may pick it up."""
+    try:
+        import hyper_proactive as HP
+        if hasattr(HP, "HyperProactive"):
+            return HP
+    except ImportError:
+        pass
+    import importlib.util
+    path = Path(__file__).with_name("hyper_proactive.py")
+    spec = importlib.util.spec_from_file_location("hermes_wake_hyper_proactive", str(path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _append_board_row(path, wid, idem_key, goal, now, tz):
+    """Append one row to the job board table (JOBS.md). Never adds a second row for the
+    same idem_key. Returns True when the row is present (written or already there)."""
+    p = str(path or "").strip()
+    if not p:
+        return False
+    bp = Path(p)
+    text = _read_text(p)
+    lines = text.splitlines()
+    marker = str(idem_key)
+    for ln in lines:
+        if ln.strip().startswith("|") and marker and marker in ln:
+            return True  # one board row per handed-off incident
+    today = datetime.fromtimestamp(float(now), tz).date()
+    due = (today + timedelta(days=1)).isoformat()
+    cells = [str(wid), " ".join(str(goal or "").split()).replace("|", "/"),
+             "orchestrator (2-min wake handoff)", "queued (hyper handoff)",
+             today.isoformat(), due, due, "no",
+             "orchestrator plans and dispatches it from the inbox",
+             f"inbox file hyper-{wid}.json; idem {marker}"]
+    row = "| " + " | ".join(cells) + " |"
+    header_idx = last_idx = -1
+    for i, ln in enumerate(lines):
+        if ln.lstrip().startswith("|"):
+            low = ln.lower()
+            if header_idx == -1 and "id" in low and "next check" in low:
+                header_idx = i
+                last_idx = i
+            elif header_idx != -1 and i == last_idx + 1:
+                last_idx = i
+    if header_idx == -1:
+        while lines and not lines[-1].strip():
+            lines.pop()
+        lines.extend(["", BOARD_HEADER, BOARD_SEP, row, ""])
+    else:
+        lines.insert(last_idx + 1, row)
+    try:
+        bp.parent.mkdir(parents=True, exist_ok=True)
+        tmp = bp.with_name(bp.name + ".tmp")
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(tmp, bp)
+        return True
+    except OSError:
+        return False
+
+
+def _handoff_seen(inbox_dir, idem_key, fp, max_age_s):
+    """True when the same incident (stable idem_key or fingerprint) already has a handoff
+    waiting in the inbox, or one the orchestrator finished recently. Never keyed on the
+    timestamped file name, so re-acting in a later second cannot write a second instruction."""
+    d = Path(inbox_dir)
+    now = time.time()
+    for folder, pattern, check_age in ((d, "hyper-*.json", False),
+                                       (d.parent / "processed", "hyper-*.json", True)):
+        if not folder.is_dir():
+            continue
+        for f in sorted(folder.glob(pattern)):
+            if check_age:
+                try:
+                    if now - f.stat().st_mtime > max_age_s:
+                        continue
+                except OSError:
+                    continue
+            try:
+                old = json.loads(f.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(old, dict):
+                continue
+            if old.get("idem_key") == idem_key or (fp and old.get("fingerprint") == fp):
+                return True
+    return False
+
+
 def hyper_handoff_act(cfg):
     """Default hyper action: hand one plain instruction to the orchestrator inbox.
 
@@ -1090,26 +1187,48 @@ def hyper_handoff_act(cfg):
         "relaunch": "Job {t} looks blocked or failed. Check why and relaunch or re-route it now.",
         "start_next_todo": "Nothing is running and work is waiting. Start the next open todo {t} now.",
     }
+    done_means = {
+        "fix": "Worker gateway {t} reads healthy again in the next status check and result.md shows the check output.",
+        "relaunch": "Job {t} is running again or a fresh attempt is queued; result.md names the new job folder and the plan shows it queued or running.",
+        "start_next_todo": "The next open todo {t} has a job folder and a plan showing it queued or running.",
+    }
+    boss_words = {
+        "fix": "Automatic 2-minute wake found worker gateway {t} looks down or broken. Fix it now, without restarting any machine.",
+        "relaunch": "Automatic 2-minute wake found job {t} looks blocked or failed. Check why and get it running again now.",
+        "start_next_todo": "Automatic 2-minute wake found nothing running and work waiting. Start the next open todo {t} now.",
+    }
+    ttl = float((cfg or {}).get("hyper_handled_ttl_seconds") or HYPER_HANDLED_TTL_S)
 
     def act(kind, target):
-        template = goals.get(str(kind))
+        kind = str(kind)
+        template = goals.get(kind)
         if not template:
             return False
         d = Path(inbox)
         d.mkdir(parents=True, exist_ok=True)
-        fp = hashlib.sha1((str(kind) + ":" + str(target)).encode("utf-8")).hexdigest()
+        fp = hashlib.sha1((kind + ":" + str(target)).encode("utf-8")).hexdigest()
+        idem_key = f"hyper-{kind}-{target}"
+        if _handoff_seen(inbox, idem_key, fp, ttl):
+            return True  # the same incident already has a handoff: never write it twice
         now = datetime.now(timezone.utc)
-        wid = f"W-{now.astimezone(_tz((cfg or {}).get('note_tz_offset', -8))):%Y%m%d-%H%M%S}-{fp[:6]}"
+        tz = _tz((cfg or {}).get("note_tz_offset", -8))
+        base_wid = f"W-{now.astimezone(tz):%Y%m%d-%H%M%S}-{fp[:6]}"
+        wid, n = base_wid, 2
         path = d / ("hyper-" + wid + ".json")  # prefix: the wake nudge source skips our own files
-        if path.exists():
-            return True  # the same handoff is still waiting: never write it twice
+        while path.exists():  # a different incident claimed this id in the same second
+            wid = f"{base_wid}-{n}"
+            path = d / ("hyper-" + wid + ".json")
+            n += 1
+        goal = template.format(t=str(target))
         ins = {"schema": "hermes-work-instruction/1", "id": wid, "from": "hermes-wake-hyper",
                "to": "orchestrator", "created": now.isoformat(timespec="seconds"), "fingerprint": fp,
-               "idem_key": f"hyper-{kind}-{target}", "boss_words": "", "goal": template.format(t=str(target)),
-               "parts": [], "context": "sent by the 2-minute wake", "done_means": "", "priority": "high"}
+               "idem_key": idem_key, "boss_words": boss_words[kind].format(t=str(target)), "goal": goal,
+               "parts": [], "context": "sent by the 2-minute wake", "done_means": done_means[kind].format(t=str(target)),
+               "priority": "high"}
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(json.dumps(ins, indent=2), encoding="utf-8")
         os.replace(tmp, path)
+        _append_board_row((cfg or {}).get("jobs_md"), wid, idem_key, goal, time.time(), tz)
         return True
 
     return act
@@ -1151,7 +1270,9 @@ class WakeEngine:
         self._deferred_logged = set()
         self.hyper_state = {}
         self.last_report_marker = ""
-        self.hyper_handled = []
+        self.hyper_handled = {}       # key -> handled_at epoch (bounded: TTL + cap)
+        self.hyper_error = ""
+        self.hyper_errors = []
         self._load_state()
 
     def set_turn_active(self, active, now=None):
@@ -1191,8 +1312,15 @@ class WakeEngine:
         if isinstance(st.get("hyper_active"), dict):
             self.hyper_state = st["hyper_active"]
         self.last_report_marker = str(st.get("last_report_marker") or "")
-        if isinstance(st.get("hyper_handled"), list):
-            self.hyper_handled = [str(x) for x in (st.get("hyper_handled") or [])]
+        hh = st.get("hyper_handled")
+        ttl = float(self.cfg.get("hyper_handled_ttl_seconds") or HYPER_HANDLED_TTL_S)
+        cutoff = self.clock() - ttl
+        if isinstance(hh, dict):
+            self.hyper_handled = {str(k): float(v) for k, v in hh.items()
+                                  if isinstance(v, (int, float)) and float(v) >= cutoff}
+        elif isinstance(hh, list):
+            # legacy list form: keep the keys, stamped now so they still expire later
+            self.hyper_handled = {str(x): self.clock() for x in hh if str(x)}
 
     def _save_state(self):
         if not self.state_path:
@@ -1471,10 +1599,34 @@ class WakeEngine:
                 return Path(cand)
         return None
 
+    def _sync_hyper_handled(self, now):
+        """Persist handled keys with timestamps, expiring old ones and capping the total
+        so wake.json cannot grow forever. Keys the incident no longer reports are dropped."""
+        if getattr(self, "hyper", None) is None:
+            return
+        live = {str(k) for k in self.hyper.handled}
+        ttl = float(self.cfg.get("hyper_handled_ttl_seconds") or HYPER_HANDLED_TTL_S)
+        cap = int(self.cfg.get("hyper_handled_max") or HYPER_HANDLED_MAX)
+        cur = {str(k): float(v) for k, v in (self.hyper_handled or {}).items()}
+        cutoff = float(now) - ttl
+        out = {}
+        for k in live:
+            ts = cur.get(k, float(now))
+            if ts >= cutoff:
+                out[k] = ts
+        if len(out) > cap:
+            out = dict(sorted(out.items(), key=lambda kv: kv[1], reverse=True)[:cap])
+        self.hyper_handled = out
+        self.hyper.handled = set(out)
+        self._save_state()
+
+    def _hyper_module(self):
+        return _load_hyper_module()
+
     def _hyper_tick(self, snap, note, now):
         res = None
         try:
-            import hyper_proactive as HP
+            HP = _load_hyper_module()
             if not hasattr(self, "hyper"):
                 act = self.cfg.get("hyper_act")
                 verbs = None
@@ -1488,12 +1640,26 @@ class WakeEngine:
                                                tz_offset=self.cfg.get("note_tz_offset", -8), verbs=verbs) if self.cfg.get("hyper_proactive") else None
                 if self.hyper is not None and self.hyper_handled:
                     self.hyper.handled = set(self.hyper_handled)
-            res = self.hyper.tick(snap, note, now=now) if self.hyper else None
-            if self.hyper is not None and isinstance(res, dict):
-                # Persist handled keys so a restart never re-acts or re-reports the same incident.
-                self.hyper_handled = sorted(self.hyper.handled)
-        except Exception:
-            res = None
+            try:
+                res = self.hyper.tick(snap, note, now=now) if self.hyper else None
+            finally:
+                # Persist the handled set whatever tick returned (None, dict or a raise),
+                # so a restart never re-acts or loses track of an incident already handled.
+                if getattr(self, "hyper", None) is not None:
+                    self._sync_hyper_handled(now)
+        except Exception as exc:
+            # Never swallow a hyper failure as "nothing to do": record it and surface it
+            # in the wake report so a failed handoff is visible and retried, not hidden.
+            err = f"{type(exc).__name__}: {exc}"
+            self.hyper_error = err
+            self.hyper_errors = (list(getattr(self, "hyper_errors", []) or [])
+                                 + [{"at": fmt_pt(now), "error": err}])[-20:]
+            base = dict(res) if isinstance(res, dict) else {}
+            prev = str(base.get("report") or "")
+            line = "Hyper tick error: " + err
+            base["report"] = (prev + "; " + line) if prev else line
+            base["error"] = err
+            res = base
         # Hyper active wake: report every real snapshot change at once (state survives restarts).
         try:
             root = self._orchestrator_dir()
@@ -1508,8 +1674,8 @@ class WakeEngine:
                 line = "Hyper change: " + ", ".join(changed)
                 prev = str(res.get("report") or "")
                 res["report"] = (prev + "; " + line) if prev else line
-        except Exception:
-            pass
+        except Exception as exc:
+            self.hyper_error = f"hyper_active: {type(exc).__name__}: {exc}"
         return res
 
     # ---- one wake ---- #
@@ -1658,8 +1824,9 @@ class WakeEngine:
             "a) Read 01-RULES/PROACTIVE-PLAYBOOK.md.\n"
             "b) Check all of these yourself, live: the queue, both workers (nuc2 and nuc3), open PRs and "
             "failed or blocked pieces. Also check the todo list and goal progress.\n"
-            "c) If something is waiting, stuck or failed, ACT in this wake: relaunch the blocked piece, "
-            "re-route the work, dispatch the next item, or start the review. Reading or checking alone does not count.\n"
+            "c) If something is waiting, stuck or failed, ACT in this wake by handing it to the orchestrator "
+            "(the hyper handoff already does this when it fires). Never relaunch, re-route, dispatch the next item "
+            "or start a review inline yourself: the main chat only hands work off. Reading or checking alone does not count.\n"
             "d) Keep the Priority Todos, Task Details, Background Info and Last Session Notes sections of "
             "the wake note up to date (keep Boss's priorities and all task details).\n"
             "e) No spam: do not add extra lines. Follow step 5 below for the one required plain line to Boss.\n"
