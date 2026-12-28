@@ -189,10 +189,12 @@ Round 6 (DeepSeek 1214 FAIL fixes at head 8111c27):
     python -B -m unittest discover -s orchestrator/tests -p "test_*.py" -v
     python device-router/tests/test_parallel_dispatch.py
 
-Observed on the head that merged latest main into this branch: the orchestrator suite runs 374
-tests with one pre-existing main error in test_pr_review_loop
-(`test_review_cleans_prompt_dir_when_command_fails`, unrelated to this PR); the dispatcher suite
-(`device-router/tests/test_parallel_dispatch.py`) runs 128 tests, OK, covering parallel dispatch,
+Observed on the branch after merging latest main: the orchestrator suite runs 374 tests with one
+error in test_pr_review_loop (`test_review_cleans_prompt_dir_when_command_fails`, review_runner.command
+AttributeError under full discovery); the same command on latest main (5ad1c78) gives the identical
+374 tests, 1 error, so it is pre-existing and unrelated to this PR. The dispatcher suite
+(`device-router/tests/test_parallel_dispatch.py`) runs 129 tests, OK on the branch after the last
+code change, covering parallel dispatch,
 head-guard, forbidden-alias, local-device refusal, loopback, config-sanitize, remote-command,
 review-window and pull-failure paths, stdlib only. The CI workflow commands (dispatcher never-idle,
 same-pass parallel launch, RAM gate and gateway spawn, orchestrator self-loop, review signature,
