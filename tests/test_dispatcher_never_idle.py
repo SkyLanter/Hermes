@@ -208,7 +208,10 @@ class DispatchReadyTest(unittest.TestCase):
         c["primary"] = "testw"
         c["balance_devices"] = ["testw"]
         c["difficulty_map"] = {"hard": ["testw"], "easy": ["testw"]}
-        c["devices"]["testw"] = {"local": True, "ram_gate_pct": 92, "max_jobs": None}
+        # A remote worker (local devices are refused by the dispatcher since PR #34); push_brief is
+        # stubbed below so no ssh/scp is attempted.
+        c["devices"]["testw"] = {"local": False, "ssh": "testw", "hostname": "testw.invalid",
+                                 "ram_gate_pct": 92, "max_jobs": None}
         c["slack"]["enabled"] = False
         c["dispatch_wait_s"] = 0.02
         c["dispatch_wait_max_s"] = 5.0
@@ -233,6 +236,9 @@ class DispatchReadyTest(unittest.TestCase):
                     "at": time.time() + 0.001, "jobs": {}}
 
         mod.report = fake_report
+        orig_push_brief = mod.push_brief
+        mod.push_brief = lambda *a, **k: True  # no ssh/scp for the fake remote worker
+        self.addCleanup(setattr, mod, "push_brief", orig_push_brief)
         d.reports["testw"] = fake_report("testw", c["devices"]["testw"])
 
         stop = threading.Event()

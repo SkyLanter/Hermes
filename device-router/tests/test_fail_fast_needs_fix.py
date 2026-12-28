@@ -369,6 +369,7 @@ class TestReviewFailFast(unittest.TestCase):
 
     def test_passing_self_review_still_ready_for_qa(self):
         env, d, cfg, j, folder = self.make("Self-score: 9.5/10\nCompleted 5 loops\n")
+        cfg["review"] = dict(cfg["review"], max_loops=5)  # a 5/2 window is inconsistent and fails closed
         disp.D.review(d, cfg)
         self.assertEqual(j["state"], "ready-for-qa")
         self.assertNotIn("needs_fix", j)
