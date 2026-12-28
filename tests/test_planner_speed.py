@@ -132,6 +132,14 @@ class TickCacheTests(TempCase):
         cache = planner_speed.TickCache()
         self.assertEqual(cache.results_index(results_root, [stem])[stem], newer)
 
+    def test_failed_read_is_not_cached_for_a_later_caller_default(self):
+        bad = self.tmp / "broken-plan.json"
+        bad.write_text("{not json", encoding="utf-8")
+        cache = planner_speed.TickCache()
+        self.assertIsNone(cache.read_json(bad, None))
+        self.assertEqual(cache.read_json(bad, {}), {},
+                         "a failed read must not poison a later caller with another default")
+
     def test_json_cache_hits_and_invalidates_on_change(self):
         p = self.tmp / "x.json"
         p.write_text('{"a": 1}', encoding="utf-8")

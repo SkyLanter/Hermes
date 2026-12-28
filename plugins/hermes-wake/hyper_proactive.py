@@ -7,6 +7,13 @@ def txt(v): return " ".join(str(v or "").split())
 def bad(v):
  low = txt(v).lower()
  return low in ("off", "false", "no") or any(w in low for w in BROKEN)
+FORBIDDEN_NAMES = {"nuc", "nuc1", "nuc-1", "head", "main", "scar", "acer"}
+def hidden(name):
+ low = str(name or "").strip().lower().rsplit("@", 1)[-1]
+ if ":" in low and low.rsplit(":", 1)[-1].isdigit(): low = low.rsplit(":", 1)[0]
+ low = low.replace("_", "-")
+ if low in FORBIDDEN_NAMES: return True
+ return low.startswith(("scar", "acer", "head", "nuc-1", "nuc1"))
 def watch(s):
  """Worker gateways, job queue and open PRs from a watcher snapshot."""
  s = s if isinstance(s, dict) else {}
@@ -14,7 +21,7 @@ def watch(s):
  devs = (s.get("devices") or {}).get("devices") or {}
  raw = s.get("prs")
  items = (raw.get("items") if isinstance(raw, dict) else raw) or []
- return {"gateways": [{"name": str(k), "ok": not bad(v)} for k, v in sorted(devs.items())],
+ return {"gateways": [{"name": str(k), "ok": not bad(v)} for k, v in sorted(devs.items()) if not hidden(k)],
          "queue": [{"id": k[7:-6], "state": txt(v).lower()} for k, v in sorted(rw.items())
                    if k.startswith("jobdir:") and k.endswith(":state")],
          "prs": sorted({"#" + str(x).lstrip("#") for x in items if x not in (None, "")}),

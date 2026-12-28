@@ -53,5 +53,18 @@ class HyperTest(unittest.TestCase):
         self.assertEqual((got, wf.tick(SNAP({"nuc2": "offline"}))["reported"]), ([o["report"]], True))
 
 
+class HiddenDeviceTest(unittest.TestCase):
+    def test_head_and_forbidden_devices_are_never_watched_or_acted_on(self):
+        snap = SNAP({"nuc": "offline", "scar": "offline", "acer": "offline", "nuc1": "offline",
+                     "user@scar:22": "offline", "nuc2": "offline"})
+        v = HP.watch(snap)
+        self.assertEqual([g["name"] for g in v["gateways"]], ["nuc2"])
+        w, acted, _ = mk()
+        w.tick(snap)
+        self.assertEqual(acted, [("fix", "nuc2")])
+        self.assertEqual(HP.watch(SNAP({"nuc3": "on"})), {"gateways": [{"name": "nuc3", "ok": True}],
+                                                           "queue": [], "prs": ["#25"], "queued": 0})
+
+
 if __name__ == "__main__":
     unittest.main()
