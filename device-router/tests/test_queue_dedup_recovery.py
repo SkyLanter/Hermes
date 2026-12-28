@@ -67,6 +67,24 @@ class TestQueueDedup(unittest.TestCase):
         self.assertFalse(disp.syncthing_tmp_recoverable(p),
                          "intake adds stage: prototype, so the saved brief must still match")
 
+    def test_truncated_shared_40_char_prefix_does_not_strand_other_brief(self):
+        stem1 = "long-brief-name-that-exceeds-forty-chars-aa-v1"
+        stem2 = "long-brief-name-that-exceeds-forty-chars-aa-v2"
+        safe1 = "".join(ch if ch.isalnum() or ch in "_-" else "-" for ch in stem1)[:40]
+        self.assertEqual(safe1, "".join(ch if ch.isalnum() or ch in "_-" else "-" for ch in stem2)[:40])
+        self.job_dir("20261226-120000-" + safe1, brief="title: v1 different\n")
+        p = self.drop_tmp("~syncthing~" + stem2 + ".md.tmp", text="title: v2 different\n")
+        self.assertTrue(disp.syncthing_tmp_recoverable(p),
+                        "a truncated 40-char stem match alone must not block a different brief")
+
+    def test_identical_content_with_proto_header_from_title_skips_recovery(self):
+        text = "title: Snake prototype\ndifficulty: easy\n\n# Brief\nBuild it.\n"
+        saved = disp.ensure_proto_header(text, "snake")
+        self.job_dir("20261226-120000-snake", brief=saved)
+        p = self.drop_tmp("~syncthing~snake-copy.md.tmp", text=text)
+        self.assertFalse(disp.syncthing_tmp_recoverable(p),
+                         "identical brief whose saved copy differs only by stage: prototype must match")
+
     def test_unrelated_job_still_recovers(self):
         self.job_dir("20261226-120000-other-job", brief="title: other\n")
         p = self.drop_tmp("~syncthing~fresh-brief.md.tmp")

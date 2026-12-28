@@ -496,29 +496,28 @@ def _brief_already_dispatched(p, text, shared=None):
     inner = name[len(SYNCTHING_TMP_PREFIX):-len(SYNCTHING_TMP_SUFFIX)]
     stem = inner[:-3] if inner.lower().endswith(".md") else inner
     safe_stem = re.sub(r"[^A-Za-z0-9_-]", "-", stem)[:40]
-    want = " ".join(text.split())
-    try:
-        proto_want = " ".join(ensure_proto_header(text, stem).split())
-    except Exception:
-        proto_want = want
+    def flat(t):
+        # compare ignoring a leading "stage: prototype" line, which intake may add using the
+        # temp name, the title or the job id
+        t = re.sub(r"^\s*stage:\s*prototype\s*(?:\r?\n)+", "", str(t or "").lstrip(), flags=re.I)
+        return " ".join(t.split())
+    want = flat(text)
     stamp = r"^\d{8}-\d{6}-"
-    names = {stem, safe_stem}
-    exact = [re.compile(stamp + re.escape(n) + r"$") for n in names if n]
+    # Only an untruncated exact stem can match by name alone; a 40-char truncated/sanitized
+    # stem shared by two different briefs must fall through to the content comparison.
+    exact = [re.compile(stamp + re.escape(stem) + r"$")] if stem else []
     root = SHARED if shared is None else shared
     try:
         for d in root.iterdir():
             if not d.is_dir() or d.name in _SHARED_SKIP_DIRS:
                 continue
-            # Intake names the job folder <YYYYMMDD-HHMMSS>-<stem>; require an exact stem match
-            # after the timestamp so an unrelated job ending in the same words never blocks.
-            if d.name in names or any(rx.match(d.name) for rx in exact):
+            if d.name == stem or any(rx.match(d.name) for rx in exact):
                 return True
             b = d / "brief.md"
             if b.is_file():
                 try:
-                    have = " ".join(_brief_text(b).split())
-                    if have == want or have == proto_want:
-                        return True  # identical brief (or its proto-header form)
+                    if flat(_brief_text(b)) == want:
+                        return True
                 except OSError:
                     pass
     except OSError:
