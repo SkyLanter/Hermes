@@ -15,7 +15,7 @@ SIG = ("Reviewer: r1\nModel: opus\nCommit reviewed: {sha}\nDate (PT): 2026-12-26
 
 def pr(n=12, sha=SHA, **k):
     d = {"number": n, "state": "OPEN", "isDraft": False, "headRefOid": sha,
-         "boss_ok": True, "boss_ok_sha": sha}
+         "baseRefName": "main", "files": ["orchestrator/x.py"], "boss_ok": True, "boss_ok_sha": sha}
     d.update(k)
     return d
 
@@ -182,6 +182,14 @@ class WFTests(unittest.TestCase):
         r = RT([pr(20)], [plan()], {"20": sig()}, st, o, GO, now=100)
         # PR 20 already carries a PASS signature for this head, so no review is requested again.
         self.assertEqual(r, {"reviewed": [], "merged": [20], "relaunched": ["W-1"]})
+
+    def test_hyper_tick_passes_report_to_workflow(self):
+        msgs = []
+        r = HT({"jobs": 1}, {"sig": {"jobs": h._sig(1)}, "workflow": {"reviews": 5}}, 10, [], [],
+               lambda x: 0, lambda h_, i: None, [], {}, None, prs=[pr(12)], plans=[],
+               sigs={}, wf_ops=Ops(), wf_state={"reviews": 5}, report=msgs.append)
+        self.assertEqual(r["workflow"], {"reviewed": [], "merged": [], "relaunched": []})
+        self.assertTrue(any(m.startswith("WORKFLOW review ERROR ") for m in msgs), msgs)
 
     def test_lint(self):
         root = Path(__file__).resolve().parents[1]
