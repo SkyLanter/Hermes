@@ -88,7 +88,7 @@ def validate(r):
             raise ValueError("%s must not contain '|'" % k)
     out["reviewed_at"] = parse_ts(out["reviewed_at"]).isoformat(timespec="seconds")
     out.update(schema=SCHEMA, pr_number=pr, sha12=sha[:12], notes=r.get("notes"), pr_url=r.get("pr_url"),
-               dedupe_key="%s|%s|%s|%s|%s" % (out["repo"], sha[:12], out["reviewer_name"], out["reviewer_model"], out["verdict"]))
+               dedupe_key="%s|%s|%s|%s|%s|%s" % (out["repo"], sha[:12], out["reviewer_name"], out["reviewer_model"], out["verdict"], out["reviewed_at"]))
     return {k: out[k] for k in FIELDS}
 
 

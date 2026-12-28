@@ -71,9 +71,11 @@ amend_trailer=False, jobs_md=None, ledger_path=LEDGER_PATH, run=None)`:
 - Pacific times use the US post-2007 DST rule (no tzdata dependency).
 - Re-review order: tier UNREVIEWED (no record for this sha, including stale: same PR reviewed
   at an older sha) by `committed_at` ascending, then FAIL oldest `reviewed_at` first, then OK
-  oldest first. Times compare as real instants across offsets. A change is FAIL if any
-  matching record at that sha is FAIL (both reviewers must say OK for OK); equal timestamps
-  pick the last ledger line; a change without a repo never matches a record.
+  oldest first. Times compare as real instants across offsets. The newest matching record at
+  that sha (by `reviewed_at`, ties by ledger line) decides the tier: a reviewer's corrected OK
+  after an earlier FAIL takes effect, and a later FAIL takes effect again; a repeat verdict by
+  the same reviewer at a new `reviewed_at` appends as its own ledger row. A change without a
+  repo never matches a record.
 - Ledger append is one binary write under the lock and repairs a missing final newline
   instead of gluing the new record onto the last line. `--ledger` is required on the CLI
   `add` command so a bare command can never write the live ledger. All free text in the PR
