@@ -66,6 +66,8 @@ class Base(unittest.TestCase):
         self.res.mkdir()
         self.now = 10_000.0
         self.logs = []
+        # Healthy default surface: goals present. Missing-goals tests remove it explicitly.
+        self.write_goals()
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -338,6 +340,14 @@ class DispatcherAndGoalsTest(Base):
         rep3 = self.tick(config={"goals": str(self.root / "NOPE.md")})
         self.assertTrue(any(f["kind"] == "goals_missing" and not f["fixable"] for f in rep3["findings"]))
 
+    def test_missing_default_goals_is_unfixable_finding(self):
+        (self.root / "GOALS.md").unlink()
+        rep = self.tick()
+        self.assertTrue(any(f["kind"] == "goals_missing" and not f["fixable"] for f in rep["findings"]),
+                        rep["findings"])
+        self.assertFalse(rep["healthy"])
+        self.assertFalse(rep["smooth"])
+
 
 class ReviewBriefTextTest(Base):
     def test_review_brief_uses_sonnet_and_matches_hyper_wire(self):
@@ -528,6 +538,89 @@ class ResumeRouteGuardTest(Base):
         self.assertEqual(list(self.q.glob("*.md")), [], logs)
         self.assertEqual(ctx["budget"], 5)
         self.assertFalse(any(b.get("queued") for b in plan["briefs"]))
+
+
+class ReviewDoneSignatureTest(Base):
+    def test_done_json_without_passing_signature_is_relaunched(self):
+        sha = "a" * 40
+        d = self.res / f"o-old-pr-review-69-{sha[:8]}"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "done.json").write_text(json.dumps({"status": "complete"}), encoding="utf-8")
+        self.write_prs([{"number": 69, "state": "OPEN", "isDraft": False, "headRefOid": sha}])
+        calls = []
+        qdir = self.q
+
+        class Ops:
+            def review(self, number, sha_):
+                calls.append((number, sha_))
+                sh._review_brief(qdir, number, sha_, lambda m: None)
+        rep = self.tick(ops=Ops())
+        self.assertEqual(calls, [(69, sha)])
+        self.assertTrue(any(f["kind"] == "missing_review" for f in rep["findings"]))
+        (self.q / f"pr-review-69-{sha[:8]}.md").unlink()  # review ran and failed (done.json, no passing sig)
+        rep2 = self.tick(ops=Ops())  # cooldown: no relaunch yet
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(rep2["checks"]["prs"]["items"][0]["cooling"])
+        self.now += sh.REVIEW_COOLDOWN_S + 1
+        rep3 = self.tick(ops=Ops())  # cooldown over: the failed review is relaunched
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(any(f["kind"] == "missing_review" for f in rep3["findings"]))
+
+
+class BadConfigTest(Base):
+    def test_malformed_config_never_raises(self):
+        (self.od / "self-heal-config.json").write_text(json.dumps({
+            "lock_stale_s": "abc", "queue_stall_s": None, "gateway_stale_s": [],
+            "review_cooldown_s": {"x": 1}, "retry_marker_max_wait_s": "nan?",
+            "age_locks": "not-a-list", "gateways": {"nuc2": 123}, "locks": "x",
+        }), encoding="utf-8")
+        rep = self.tick()
+        self.assertIsNone(rep.get("error"), rep)
+        self.assertTrue(rep["checks"]["goals"]["ok"])
+        (self.od / "self-heal-config.json").write_text(
+            json.dumps({"age_locks": [123, {"a": 1}, None]}), encoding="utf-8")
+        rep2 = self.tick()
+        self.assertIsNone(rep2.get("error"), rep2)
+
+
+class LockRecheckTest(Base):
+    def test_lock_reacquired_during_scan_survives(self):
+        stale = self.od / "dispatch.lock"
+        stale.write_text(json.dumps({"pid": 999001}), encoding="utf-8")
+
+        def alive(pid):
+            if pid == 999001:
+                # another process reacquired the lock between scan and repair
+                stale.write_text(json.dumps({"pid": 4242}), encoding="utf-8")
+                return False
+            return True
+
+        rep = self.tick(alive=alive)
+        self.assertTrue(stale.exists())
+        self.assertEqual([r for r in rep["repairs"] if r["action"] == "clear_lock"], [])
+
+
+class BlockedRecheckTest(Base):
+    def test_blocked_piece_guard_recheck_skips_resume(self):
+        p = self.od / "plans" / "W-X.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"work_id": "W-X", "state": "blocked", "note": "worker timed out",
+                                 "count": 1, "briefs": []}), encoding="utf-8")
+        orig = sh._wf.relaunch_block_reason
+        calls = []
+
+        def fake(plan, rec, now):
+            calls.append(1)
+            return None if len(calls) == 1 else "limit reached"
+
+        sh._wf.relaunch_block_reason = fake
+        try:
+            rep = self.tick()
+        finally:
+            sh._wf.relaunch_block_reason = orig
+        self.assertEqual(json.loads(p.read_text(encoding="utf-8"))["state"], "blocked")
+        self.assertEqual([r for r in rep["repairs"] if r["action"] == "resume_piece"], [])
+        self.assertFalse((self.od / "hyper-state.json").exists())
 
 
 if __name__ == "__main__":

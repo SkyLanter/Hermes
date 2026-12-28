@@ -76,6 +76,14 @@ def _mtime(p):
         return 0.0
 
 
+def _cfg_float(value, default):
+    """Float config value or the default when unreadable (never raises)."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
+
+
 _PLAIN_PID_RE = re.compile(r"^(\d+)$")
 _CLAIM_PID_RE = re.compile(r"^(\d+)\s+\d+(?:\.\d+)?$")  # "<pid> <epoch timestamp>" inbox claim
 # Real PIDs stay far below epoch-timestamp magnitudes (current epoch seconds are 10 digits,
@@ -211,6 +219,14 @@ def _resolve(path, root):
     return p if p.is_absolute() else (Path(root) / p)
 
 
+def _file_fp(p):
+    """Fingerprint of a lock file (mtime_ns, raw bytes) to detect a reacquired lock."""
+    try:
+        return (Path(p).stat().st_mtime_ns, Path(p).read_bytes())
+    except OSError:
+        return None
+
+
 def _gateway_conf(name, conf, root):
     """Normalize a gateway entry into heartbeat, lock and pid paths."""
     if isinstance(conf, (str, Path)):
@@ -240,10 +256,10 @@ def _review_dir(results_root, number, sha):
 
 
 def _review_done(od, results_root, number, sha, sigs):
-    if _wf.review_passed((sigs or {}).get(str(number)) or {}, sha):
-        return True
-    d = _review_dir(results_root, number, sha)
-    return bool(d is not None and (d / "done.json").exists())
+    # Only a passing review signature for this head sha counts as reviewed. A finished
+    # review directory (done.json) with no passing signature is a failed review and must be
+    # relaunched after the cooldown, never treated as done.
+    return bool(_wf.review_passed((sigs or {}).get(str(number)) or {}, sha))
 
 
 def _review_active(queue, results_root, number, sha, now):
@@ -339,11 +355,11 @@ def tick(root, queue=None, results_root=None, log=None, now=None, *, config=None
         cfg = {}
     if isinstance(config, dict):
         cfg.update(config)
-    lock_stale_s = float(cfg.get("lock_stale_s", LOCK_STALE_S))
-    queue_stall_s = float(cfg.get("queue_stall_s", QUEUE_STALL_S))
-    gw_stale_s = float(cfg.get("gateway_stale_s", GATEWAY_STALE_S))
-    review_cd_s = float(cfg.get("review_cooldown_s", REVIEW_COOLDOWN_S))
-    max_wait_s = float(cfg.get("retry_marker_max_wait_s", RETRY_MARKER_MAX_WAIT_S))
+    lock_stale_s = _cfg_float(cfg.get("lock_stale_s", LOCK_STALE_S), LOCK_STALE_S)
+    queue_stall_s = _cfg_float(cfg.get("queue_stall_s", QUEUE_STALL_S), QUEUE_STALL_S)
+    gw_stale_s = _cfg_float(cfg.get("gateway_stale_s", GATEWAY_STALE_S), GATEWAY_STALE_S)
+    review_cd_s = _cfg_float(cfg.get("review_cooldown_s", REVIEW_COOLDOWN_S), REVIEW_COOLDOWN_S)
+    max_wait_s = _cfg_float(cfg.get("retry_marker_max_wait_s", RETRY_MARKER_MAX_WAIT_S), RETRY_MARKER_MAX_WAIT_S)
 
     state_path = od / "self-heal.json"
     st = _read_json(state_path, {}) or {}
@@ -373,11 +389,16 @@ def tick(root, queue=None, results_root=None, log=None, now=None, *, config=None
         return False  # no hook means no resume happened: never report a no-op as repaired
 
     age_lock_paths = set()
-    for entry in cfg.get("age_locks") or []:
-        try:
-            age_lock_paths.add(os.path.normcase(str(_resolve(entry, root).resolve())))
-        except OSError:
-            age_lock_paths.add(os.path.normcase(str(_resolve(entry, root))))
+    age_locks_cfg = cfg.get("age_locks")
+    if isinstance(age_locks_cfg, (list, tuple)):
+        for entry in age_locks_cfg:
+            try:
+                age_lock_paths.add(os.path.normcase(str(_resolve(entry, root).resolve())))
+            except Exception:
+                try:
+                    age_lock_paths.add(os.path.normcase(str(_resolve(entry, root))))
+                except Exception:
+                    continue
 
     try:
         # ---------- 1. stale locks (orchestrator, queue, inbox claims, configured) ----------
@@ -388,7 +409,7 @@ def tick(root, queue=None, results_root=None, log=None, now=None, *, config=None
             stale, why = _lock_stale(f, now, lock_stale_s, alive, allow_age=allow_age)
             lock_rows.append({"path": str(f), "stale": stale, "why": why})
             if stale:
-                lock_findings.append((f, why))
+                lock_findings.append((f, why, allow_age, _file_fp(f)))
                 finding("locks", "stale_lock", f"{f.name}: {why}", f, "clear_lock")
         checks["locks"] = {"ok": not lock_findings, "checked": len(lock_rows), "stale": len(lock_findings),
                            "files": lock_rows[:20]}
@@ -571,10 +592,9 @@ def tick(root, queue=None, results_root=None, log=None, now=None, *, config=None
         # ---------- 7. goals ----------
         goals = _goals_path(root, od, cfg)
         if goals is None or not goals.exists():
-            configured_missing = bool(cfg.get("goals"))
             checks["goals"] = {"ok": False, "path": str(goals) if goals else None, "status": "missing"}
-            if configured_missing:
-                finding("goals", "goals_missing", f"goals file not found: {goals}", goals, None, fixable=False)
+            finding("goals", "goals_missing", f"goals file not found: {goals or 'GOALS.md'}",
+                    goals, None, fixable=False)
         else:
             text = _read_text(goals)
             lines = [ln for ln in text.splitlines() if ln.strip()]
@@ -586,8 +606,16 @@ def tick(root, queue=None, results_root=None, log=None, now=None, *, config=None
                 finding("goals", "goals_empty", f"goals file is empty: {goals}", goals, None, fixable=False)
 
         # ---------- repairs ----------
-        # 1. clear stale locks (general and gateway)
-        for f, why in lock_findings:
+        # 1. clear stale locks (general and gateway); re-check each lock right before unlink
+        # so a lock released and reacquired between scan and repair is never deleted.
+        for f, why, allow_age, fp in lock_findings:
+            if _file_fp(f) != fp:
+                log(f"SELF-HEAL locks skip {f.name}: lock changed after scan")
+                continue
+            stale_now, why_now = _lock_stale(f, now, lock_stale_s, alive, allow_age=allow_age)
+            if not stale_now:
+                log(f"SELF-HEAL locks skip {f.name}: {why_now}")
+                continue
             ok = False
             try:
                 f.unlink(missing_ok=True)
@@ -597,10 +625,16 @@ def tick(root, queue=None, results_root=None, log=None, now=None, *, config=None
             repaired("locks", "clear_lock", ok, why, f)
         for name, kind, detail, path, action in gw_findings:
             if action == "clear_lock" and path is not None:
+                gp = Path(path)
+                if gp.exists():
+                    stale_now, why_now = _lock_stale(gp, now, lock_stale_s, alive, allow_age=True)
+                    if not stale_now:
+                        log(f"SELF-HEAL gateways:{name} skip clear_lock: {why_now}")
+                        continue
                 ok = False
                 try:
-                    Path(path).unlink(missing_ok=True)
-                    ok = not Path(path).exists()
+                    gp.unlink(missing_ok=True)
+                    ok = not gp.exists()
                 except OSError as e:
                     detail = f"{detail}; unlink failed: {e}"
                 repaired(f"gateways:{name}", "clear_lock", ok, detail, path)
@@ -641,29 +675,37 @@ def tick(root, queue=None, results_root=None, log=None, now=None, *, config=None
         for p, pl in transient_blocked:
             wid = str(pl.get("work_id"))
             ok = False
+            detail = f"{wid} transient block reset to running: {pl.get('note') or 'transient'}"
             try:
-                fresh = _read_json(p, {}) or {}
-                fresh["state"] = "running"
-                fresh["note"] = ""
-                fresh.setdefault("self_heal", []).append({"at": now, "action": "resume_piece", "reason": "transient block"})
-                _write_json(p, fresh)
-                ok = (_read_json(p, {}) or {}).get("state") == "running"
+                fresh = _read_json(p, None)
+                if not isinstance(fresh, dict) or fresh.get("work_id") != wid or fresh.get("state") != "blocked":
+                    log(f"SELF-HEAL pieces skip {wid}: plan changed after scan")
+                    continue
                 rec = relaunches.get(wid) or {}
+                if _wf.relaunch_block_reason(fresh, rec, now) is not None:
+                    log(f"SELF-HEAL pieces skip {wid}: relaunch guard no longer passes")
+                    continue
+                rec = dict(rec) if isinstance(rec, dict) else {}
                 rec["count"] = _wf._int(rec.get("count"), 0) + 1
                 rec["at"] = now
                 relaunches[wid] = rec
                 hst = _read_json(od / "hyper-state.json", {}) or {}
                 if not isinstance(hst, dict):
                     hst = {}
-                wfs = hst.setdefault("workflow", {})
+                wfs = hst.get("workflow")
                 if not isinstance(wfs, dict):
                     wfs = {}
                     hst["workflow"] = wfs
                 wfs["relaunches"] = relaunches
-                _write_json(od / "hyper-state.json", hst)
+                _write_json(od / "hyper-state.json", hst)  # save the cap count before flipping state
+                fresh["state"] = "running"
+                fresh["note"] = ""
+                fresh.setdefault("self_heal", []).append({"at": now, "action": "resume_piece", "reason": "transient block"})
+                _write_json(p, fresh)
+                ok = (_read_json(p, {}) or {}).get("state") == "running"
             except Exception as e:
-                pl["note"] = f"resume failed: {e}"
-            repaired("pieces", "resume_piece", ok, f"{wid} transient block reset to running: {pl.get('note') or 'transient'}", p)
+                detail = f"{wid} resume failed: {type(e).__name__}: {e}"
+            repaired("pieces", "resume_piece", ok, detail, p)
         # 5. missing review trigger
         for num, sha in missing_reviews:
             ok = False

@@ -14,7 +14,11 @@ a callback the resume repair is reported `ok=False`, never a no-op success.
 Lock pid parsing accepts only JSON `{"pid": N}`, a bare integer pid file, or the inbox claim form
 `<pid> <timestamp>`; dependency lockfiles and timestamps are never read as pids (a bare integer
 above the 4194304 pid ceiling, such as an epoch timestamp, is rejected). Config
-`age_locks` entries are resolved to paths before matching. `dispatcher_log.ok` is false only
+`age_locks` entries are resolved to paths before matching, and malformed config values fall back
+to defaults instead of raising. Each lock is re-checked right before unlink so a lock reacquired
+between scan and repair is kept, and a blocked plan is re-read and re-guarded before resume.
+A failed review (review dir with `done.json` but no passing signature for the head sha) is
+relaunched after the review cooldown. `dispatcher_log.ok` is false only
 while a finding is open, so a cooldown after a repair reads green.
 
 ## What every tick inspects
@@ -65,15 +69,18 @@ never age-cleared.
 
 ## Tests
 
-`python -m unittest tests.test_self_heal -v` (23 tests). Simulated failures prove
+`python -m unittest tests.test_self_heal -v` (28 tests). Simulated failures prove
 detection and repair with logs for: queue stall, stuck retry marker, stale lock with live
-holder kept, configured `age_locks` string matching, pid parsing (dependency lockfiles and
-timestamps never cleared), stale gateway heartbeat/pid/lock, transient blocked piece vs sticky
-and capped piece, missing review trigger, review brief text (Sonnet 5.6 shared template),
-review launch cooldown, dispatcher log error and cooldown, no-callback resume reported failed,
-goals checks, bad input, resume route shared slot cap and budget guard, resume route fresh
-health vs stale snapshot, and real `orchestrator.advance()` runs that repair a queue stall and
-a stale lock and prove the resume callback fires.
+holder kept and lock reacquired between scan and repair, configured `age_locks` string
+matching, pid parsing (dependency lockfiles and timestamps never cleared), stale gateway
+heartbeat/pid/lock, transient blocked piece vs sticky and capped piece (plus the guard
+re-checked right before resume), missing review trigger, failed review dir with no passing
+signature relaunched after cooldown, review brief text (Sonnet 5.6 shared template), review
+launch cooldown, dispatcher log error and cooldown, no-callback resume reported failed,
+goals checks including default missing GOALS.md, malformed config never raising, bad input,
+resume route shared slot cap and budget guard, resume route fresh health vs stale snapshot,
+and real `orchestrator.advance()` runs that repair a queue stall and a stale lock and prove
+the resume callback fires.
 
 ## Language rule
 
