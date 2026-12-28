@@ -186,9 +186,12 @@ class EventReportTest(B.EngineBase):
         self.assertNotIn("Never reply [SILENT]", prompt)
         self.assertNotIn("worth telling", prompt)
         self.assertIn("send Boss no line; reply exactly [SILENT]", prompt)
+        self.assertNotIn("on an unchanged tick the engine stays", prompt)
         prompt2 = e._build_prompt("timer", now[0], None, "", {}, ["prs.state: open -> merged"], "")
         self.assertIn("Required plain line", prompt2)
         self.assertIn("a pull request went through", prompt2)
+        self.assertIn("on an unchanged tick the engine stays [SILENT] and sends nothing", prompt2)
+        self.assertIn("This wake fired, so it has a real change or action to report", prompt2)
 
     def test_8_same_text_different_state_both_fire(self):
         now = [B.pt_ts(20, 0)]
