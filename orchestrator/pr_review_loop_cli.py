@@ -168,8 +168,9 @@ def default_config(script_dir):
             data = {}
         for rv in data.get("reviewers") or []:
             name = str(rv.get("name") or "").lower()
-            key = ("deepseek" if "deepseek" in name else
-                   "opus" if "opus" in name or "claude" in name or "sonnet" in name else None)
+            model = str(rv.get("model") or "").lower()
+            key = ("deepseek" if any(w in name or w in model for w in ("deepseek",)) else
+                   "opus" if any(w in name or w in model for w in ("opus", "sonnet", "claude")) else None)
             if key and key not in cfg.get("reviewers", {}):
                 cfg.setdefault("reviewers", {})[key] = dict(rv)
     return cfg
@@ -185,7 +186,7 @@ class LiveAdapters:
 
     # -- PR state --------------------------------------------------------
     def get_pr(self, number):
-        fields = "number,title,state,isDraft,headRefOid,mergedAt,mergeCommit,body,author,comments,statusCheckRollup"
+        fields = "number,title,state,isDraft,headRefOid,mergedAt,mergeCommit,mergeable,mergeStateStatus,body,author,comments,statusCheckRollup"
         out = _gh(["pr", "view", str(number), "--repo", self.repo, "--json", fields])
         try:
             pr = json.loads(out)
@@ -229,6 +230,8 @@ class LiveAdapters:
             "merge_commit": merge_sha,
             # Full PR body: when no predone_report_file is configured the PR body is the
             # predone report, and the sha256 must cover the whole text the reviewer sees.
+            "mergeable": pr.get("mergeable"),
+            "mergeStateStatus": pr.get("mergeStateStatus") or "",
             "body": str(pr.get("body") or ""),
             "checks": checks,
             "boss_ok": bool(boss_sha),

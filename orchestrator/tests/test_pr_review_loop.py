@@ -34,6 +34,7 @@ def _pr(sha, number=12):
         "number": number, "title": "Test PR", "state": "OPEN", "isDraft": False,
         "headRefOid": sha, "merged": False, "checks": [{"name": "ci", "conclusion": "SUCCESS"}],
         "boss_ok": True, "boss_ok_sha": sha, "body": "",
+        "mergeable": True, "mergeStateStatus": "CLEAN",
     }
 
 
@@ -716,6 +717,7 @@ class LiveAdapterTests(unittest.TestCase):
     def _pr_json(self, body="", author="SkyLanter", comments=None):
         return json.dumps({"number": 42, "title": "T", "state": "OPEN", "isDraft": False,
                            "headRefOid": SHA_A, "mergedAt": None, "body": body,
+                           "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
                            "author": {"login": author}, "comments": comments or [],
                            "statusCheckRollup": []})
 
