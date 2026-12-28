@@ -1,5 +1,5 @@
 diff --git a/tune/proposed-live/dispatcher-merge-plan.md b/tune/proposed-live/dispatcher-merge-plan.md
-index ea94e0e..75c7581 100644
+index ea94e0e..ed99467 100644
 --- a/tune/proposed-live/dispatcher-merge-plan.md
 +++ b/tune/proposed-live/dispatcher-merge-plan.md
 @@ -1,2274 +1,2274 @@
@@ -4097,7 +4097,7 @@ index ea94e0e..75c7581 100644
 +## 12. Authoritative worker deployment (C-3) - the ONE worker step (NUC + laptops)
 +
 +This is the only place the live worker is deployed (the old separate Batch C worker-patch step is gone). Source: `tune\proposed-live\worker-reconciled.py` (repo-B7 `tune-B7` integrating `tune` at `d16a236`, synced by B7d2; body sha256
-+`18d3833f5e8701861188440bef1c33669bc4e2ff76e590a900eaba9e5d0b27e0`). It is a TEST-COPY source with test path
++`fd64c8018cd1bf977aa827a64ee2b26638a908b0c672f06d6ac3986178d9d5a1`). It is a TEST-COPY source with test path
 +constants, so a small path rewrite (same pairs as the dispatcher) builds the LIVE file; the generated file is
 +identical on all three machines (same sha256 `$workerLiveHash`, printed in 12.1). NUC and laptops replace
 +`C:\AI\device-router\worker.py`; `worker.json` gains `job_profile=hermes-slave` (NUC: 12.2, laptops: the setup
@@ -4108,7 +4108,7 @@ index ea94e0e..75c7581 100644
 +
 +```powershell
 +$srcW = 'C:\AI\shared\hermes-tuning\repo\tune\proposed-live\worker-reconciled.py'
-+$wantW = '847cd469afc037f39bc357174ff36080fb46f09376325cdf889537ca42d303a3'   # section 16 source hash
++$wantW = '86265e65a6a7f622ca00aa7b840c5f146e2d9374b77c2d03ae294ffd80203b76'   # section 16 source hash
 +$gotW = (Get-FileHash $srcW -Algorithm SHA256).Hash.ToLower()
 +if ($gotW -ne $wantW) { throw "worker-reconciled.py source hash mismatch: $gotW" }
 +$t = [System.IO.File]::ReadAllText($srcW, [System.Text.Encoding]::UTF8)
@@ -4545,7 +4545,7 @@ index ea94e0e..75c7581 100644
 +- `tune\test-dispatcher\config.json` = `534cfce211ae6c5f77cd26c320be7df574fe65761edbe7524129d087a3d40b31` (test config, NOT copied live)
 +- `tune\proposed-live\build-live-dispatcher.ps1` = `ea068e693bb17a7e66eaa8e5d1e7a1f54d5d192067f99feb2630c4db4ef9d90c`
 +- `tune\templates\examples\game-build-example.md` = `9f75c853ee999612a7ed573c311f86e8ce410ca37700a4cb476d7403c5798b9f`
-+- `tune\proposed-live\worker-reconciled.py` = `847cd469afc037f39bc357174ff36080fb46f09376325cdf889537ca42d303a3` (body sha256 `18d3833f5e8701861188440bef1c33669bc4e2ff76e590a900eaba9e5d0b27e0`)
++- `tune\proposed-live\worker-reconciled.py` = `86265e65a6a7f622ca00aa7b840c5f146e2d9374b77c2d03ae294ffd80203b76` (body sha256 `fd64c8018cd1bf977aa827a64ee2b26638a908b0c672f06d6ac3986178d9d5a1`)
 +- `repo-B\tune\tools-b\jobtypes.py` = `1b08d251fd7cd27089ea44c9d819fa93a7cecdd950c8db2cd88dcbf8df64fe85` (live `C:\AI\device-router\tools\jobtypes.py`, section 12.1b)
 +- `repo-B\tune\config-b\job-types.json` = `6c8623395461f922d0fb3ecfe14e90babf2693c1fd524e6fb799b2c3c6e5c2d9` (live `C:\AI\device-router\tools\job-types.json`, section 12.1b)
 +- `tune\test-dispatcher\swarm.py` = `3747f3a9142590c6e3750539d27eb09d1dac9f0c85c91fa095a85ac73dfc4a57`
@@ -4652,7 +4652,7 @@ index 0000000..5a20dfd
 +print(json.dumps({"ok":ok,"tests":[res]},indent=1))
 +sys.exit(0 if ok else 1)
 diff --git a/tune/proposed-live/worker-reconciled.py b/tune/proposed-live/worker-reconciled.py
-index 29e3671..9596238 100644
+index 29e3671..e7170e5 100644
 --- a/tune/proposed-live/worker-reconciled.py
 +++ b/tune/proposed-live/worker-reconciled.py
 @@ -1,9 +1,9 @@
@@ -4665,7 +4665,7 @@ index 29e3671..9596238 100644
 -# Source of truth is repo-B7 tune-B7. Edit the source and regenerate this copy.
 -# [R1-B] RECONCILED worker: ONE worker.py with B4/B4b/B5 hooks + C3 resolve_job_profile + C5 profile allowlist + B2 configurable tool paths.
 +# 5ba177ed0c392211c3192bf49e2042a21db2584f0b1096384f972dbf120dfe29
-+# Source of truth is repo-B7 tune-B7. Edit the source and regenerate this copy. sha256:18d3833f5e8701861188440bef1c33669bc4e2ff76e590a900eaba9e5d0b27e0
++# Source of truth is repo-B7 tune-B7. Edit the source and regenerate this copy. sha256:fd64c8018cd1bf977aa827a64ee2b26638a908b0c672f06d6ac3986178d9d5a1
 +# [R1-B] RECONCILED worker# [R1-B] RECONCILED worker: ONE worker.py with B4/B4b/B5 hooks + C3 resolve_job_profile + C5 profile allowlist + B2 configurable tool paths.
  # Single source: repo-B tune/test-dispatcher/worker.py; copied to repo tune/proposed-live/worker-reconciled.py only (never a second edit).
  # TEST COPY defaults below; at merge worker.json sets hermes_home/profile (hermes-slave) and tools_dir (live default C:\AI\device-router\tools).
@@ -5279,15 +5279,16 @@ index 29e3671..9596238 100644
              RUNNING_TREE[key] = tree2
              meta["tree"] = tree2
              s.update({"state": "running", "pid": p2.pid, "reasoning_retry": tries + 1})
-@@ -1178,6 +1684,7 @@ PROVIDER_PINS = {
+@@ -1178,6 +1684,8 @@ PROVIDER_PINS = {
      "openkodo": {"cli_provider": "openkodo", "cli_model": "deepseek-v4.1-flash-1214"},
      "opencode_go": {"cli_provider": "opencode-go", "cli_model": "deepseek-v4.1-flash"},
      "goat": {"cli_provider": "commandcode", "cli_model": "deepseek/deepseek-v4.1-flash"},
 +    "ollama": {"cli_provider": "ollama-cloud", "cli_model": "deepseek-v4.1-flash:1214"},
++    "vercel": {"cli_provider": "custom:vercel", "cli_model": "deepseek-v4.1-flash-1214"},
  }
  REFUSED_PROVIDERS = ("nebius",)  # Boss rule: never Nebius
  
-@@ -1219,7 +1726,13 @@ def read_provider_pin(d):
+@@ -1219,7 +1727,13 @@ def read_provider_pin(d):
  def build_hermes_cmd(cfg: dict, brief_text: str, d) -> list:
      """Exact hermes argv for one job: always -p <job_profile> (never the default profile)."""
      prof = resolve_job_profile(cfg)
@@ -5302,7 +5303,7 @@ index 29e3671..9596238 100644
      pin = read_provider_pin(d)  # [B7d] dispatcher-chosen provider pin (swarm sub-jobs); None = router decides
      if pin:
          cmd += ["--provider", pin["cli_provider"], "-m", pin["cli_model"]]  # never --api-key: keys stay in the profile
-@@ -1312,6 +1825,17 @@ def start_job(key: str, brief: Path, cfg: dict) -> bool:
+@@ -1312,6 +1826,17 @@ def start_job(key: str, brief: Path, cfg: dict) -> bool:
      if dst_brief.exists():
          dst_brief.unlink()  # retry after a hold: replace the previous copy
      shutil.move(str(brief), str(dst_brief))
@@ -5320,7 +5321,7 @@ index 29e3671..9596238 100644
      # Safety sweep at job start: kill any descendant left over from an earlier run of this job folder.
      try:
          _stale = proc_tree.sweep_job_dir(str(d))
-@@ -1322,12 +1846,16 @@ def start_job(key: str, brief: Path, cfg: dict) -> bool:
+@@ -1322,12 +1847,16 @@ def start_job(key: str, brief: Path, cfg: dict) -> bool:
      out = open(d / "output.txt", "wb"); err = open(d / "err.log", "wb")
      # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP (+ CREATE_SUSPENDED on Windows until the Job Object is assigned)
      p = subprocess.Popen(cmd, cwd=str(d / "work"), env=env, stdout=out, stderr=err, stdin=subprocess.DEVNULL,
@@ -5339,7 +5340,7 @@ index 29e3671..9596238 100644
      RUNNING[key] = p
      RUNNING_TREE[key] = tree
      RUNNING_META[key] = {"cfg": cfg, "cmd": cmd, "cwd": str(d / "work"), "env": env, "d": d, "profile": profile,
-@@ -1408,12 +1936,25 @@ def job_exit_cleanup(key: str, reason: str = "exit") -> dict:
+@@ -1408,12 +1937,25 @@ def job_exit_cleanup(key: str, reason: str = "exit") -> dict:
          return {"error": repr(e)}
  
  
@@ -5365,7 +5366,7 @@ index 29e3671..9596238 100644
              init_heartbeat(f.stem, age_from_activity=True)
              log(f"ADOPT {f.stem} pid={s.get('pid')}")
      last_clean = 0.0
-@@ -1440,6 +1981,13 @@ def loop() -> None:
+@@ -1440,6 +1982,13 @@ def loop() -> None:
              pass
          for key, p in list(RUNNING.items()):
              rc = p.poll()
@@ -5379,7 +5380,7 @@ index 29e3671..9596238 100644
              if rc is not None:
                  # Process tree cleanup on EVERY exit: success, failure, crash, or before a B5 retry/hold.
                  job_exit_cleanup(key, f"exit={rc}")
-@@ -1450,6 +1998,7 @@ def loop() -> None:
+@@ -1450,6 +1999,7 @@ def loop() -> None:
                  if rc != 0 and s.get("state") == "held":
                      RUNNING.pop(key, None)
                      RUNNING_META.pop(key, None)
@@ -5387,7 +5388,7 @@ index 29e3671..9596238 100644
                      forget_heartbeat(key)
                      continue
                  s.update({"state": "done" if rc == 0 else "failed", "exit": rc, "ended": time.time()})
-@@ -1457,13 +2006,24 @@ def loop() -> None:
+@@ -1457,13 +2007,24 @@ def loop() -> None:
                  save_json(STATE / f"{key}.json", s)
                  RUNNING.pop(key, None)
                  RUNNING_META.pop(key, None)
@@ -5412,7 +5413,7 @@ index 29e3671..9596238 100644
              if not pid_alive(pid):
                  try:
                      proc_tree.cleanup_job_tree(pid, job_dir=str(JOBS / key))  # adopted job ended: sweep its leftovers
-@@ -1474,8 +2034,12 @@ def loop() -> None:
+@@ -1474,8 +2035,12 @@ def loop() -> None:
                  finish_swarm_io(key, s)  # [B7y] same handoff/collection for an adopted job
                  save_json(STATE / f"{key}.json", s)
                  ADOPTED.pop(key, None)
@@ -5425,6 +5426,71 @@ index 29e3671..9596238 100644
                  try:
                      title_job_sessions(key, load_json(CFG, {}).get("hermes_home", r"C:\hermes\home"), float(s.get("started") or time.time()))
                  except Exception:
+diff --git a/tune/test-dispatcher/proc_tree.py b/tune/test-dispatcher/proc_tree.py
+index c6cd352..39c95c2 100644
+--- a/tune/test-dispatcher/proc_tree.py
++++ b/tune/test-dispatcher/proc_tree.py
+@@ -48,6 +48,9 @@ def _run_real(argv, timeout=15, text=False):
+ CREATE_SUSPENDED = 0x00000004
+ CREATE_NEW_PROCESS_GROUP = 0x00000200
+ CREATE_NO_WINDOW = 0x08000000
++CREATE_BREAKAWAY_FROM_JOB = 0x01000000
++JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x00000800
++JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK = 0x00001000
+ JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+ JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+ STILL_ACTIVE = 259
+@@ -105,6 +108,11 @@ if IS_WIN:
+     _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+     _k32.GetExitCodeProcess.restype = wintypes.BOOL
+     _k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
++    _k32.IsProcessInJob.restype = wintypes.BOOL
++    _k32.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
++    _k32.GetCurrentProcess.restype = wintypes.HANDLE
++    _k32.QueryInformationJobObject.restype = wintypes.BOOL
++    _k32.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+     _ntdll.NtResumeProcess.restype = ctypes.c_long
+     _ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+ 
+@@ -152,10 +160,36 @@ def _create_job():
+     return job
+ 
+ 
++def _breakaway_allowed():
++    """True when the current process may use CREATE_BREAKAWAY_FROM_JOB: it is not in a job, or the
++    job allows breakaway. CreateProcess fails with ERROR_ACCESS_DENIED (5) otherwise."""
++    if not IS_WIN:
++        return True
++    try:
++        in_job = wintypes.BOOL(False)
++        if not _k32.IsProcessInJob(_k32.GetCurrentProcess(), None, ctypes.byref(in_job)):
++            return False
++        if not in_job.value:
++            return True
++        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
++        if not _k32.QueryInformationJobObject(None, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
++                                              ctypes.byref(info), ctypes.sizeof(info), None):
++            return False
++        flags = int(info.BasicLimitInformation.LimitFlags)
++        return bool(flags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK))
++    except Exception:
++        return False
++
++
+ def prepare_flags(base_flags):
+-    """Add CREATE_SUSPENDED on Windows so the job can be assigned before it spawns children."""
++    """Add CREATE_SUSPENDED on Windows so the job can be assigned before it spawns children.
++    Drops CREATE_BREAKAWAY_FROM_JOB when the current process is in a job that does not allow
++    breakaway (CreateProcess would fail with WinError 5 there)."""
+     if IS_WIN:
+-        return int(base_flags) | CREATE_SUSPENDED
++        flags = int(base_flags)
++        if flags & CREATE_BREAKAWAY_FROM_JOB and not _breakaway_allowed():
++            flags &= ~CREATE_BREAKAWAY_FROM_JOB
++        return flags | CREATE_SUSPENDED
+     return int(base_flags)
+ 
+ 
 diff --git a/tune/test-dispatcher/tests/test_worker_stall_timeout.py b/tune/test-dispatcher/tests/test_worker_stall_timeout.py
 new file mode 100644
 index 0000000..b0d8d92
@@ -6085,7 +6151,7 @@ index 0000000..b0d8d92
 +if __name__ == "__main__":
 +    sys.exit(main())
 diff --git a/tune/test-dispatcher/worker.py b/tune/test-dispatcher/worker.py
-index 68753b7..c0320ed 100644
+index 68753b7..4c14cca 100644
 --- a/tune/test-dispatcher/worker.py
 +++ b/tune/test-dispatcher/worker.py
 @@ -48,6 +48,22 @@ HB_RECENT_ON_ADOPT = 120.0
@@ -6697,15 +6763,16 @@ index 68753b7..c0320ed 100644
              RUNNING_TREE[key] = tree2
              meta["tree"] = tree2
              s.update({"state": "running", "pid": p2.pid, "reasoning_retry": tries + 1})
-@@ -1173,6 +1679,7 @@ PROVIDER_PINS = {
+@@ -1173,6 +1679,8 @@ PROVIDER_PINS = {
      "openkodo": {"cli_provider": "openkodo", "cli_model": "deepseek-v4.1-flash-1214"},
      "opencode_go": {"cli_provider": "opencode-go", "cli_model": "deepseek-v4.1-flash"},
      "goat": {"cli_provider": "commandcode", "cli_model": "deepseek/deepseek-v4.1-flash"},
 +    "ollama": {"cli_provider": "ollama-cloud", "cli_model": "deepseek-v4.1-flash:1214"},
++    "vercel": {"cli_provider": "custom:vercel", "cli_model": "deepseek-v4.1-flash-1214"},
  }
  REFUSED_PROVIDERS = ("nebius",)  # Boss rule: never Nebius
  
-@@ -1214,7 +1721,13 @@ def read_provider_pin(d):
+@@ -1214,7 +1722,13 @@ def read_provider_pin(d):
  def build_hermes_cmd(cfg: dict, brief_text: str, d) -> list:
      """Exact hermes argv for one job: always -p <job_profile> (never the default profile)."""
      prof = resolve_job_profile(cfg)
@@ -6720,7 +6787,7 @@ index 68753b7..c0320ed 100644
      pin = read_provider_pin(d)  # [B7d] dispatcher-chosen provider pin (swarm sub-jobs); None = router decides
      if pin:
          cmd += ["--provider", pin["cli_provider"], "-m", pin["cli_model"]]  # never --api-key: keys stay in the profile
-@@ -1307,6 +1820,17 @@ def start_job(key: str, brief: Path, cfg: dict) -> bool:
+@@ -1307,6 +1821,17 @@ def start_job(key: str, brief: Path, cfg: dict) -> bool:
      if dst_brief.exists():
          dst_brief.unlink()  # retry after a hold: replace the previous copy
      shutil.move(str(brief), str(dst_brief))
@@ -6738,7 +6805,7 @@ index 68753b7..c0320ed 100644
      # Safety sweep at job start: kill any descendant left over from an earlier run of this job folder.
      try:
          _stale = proc_tree.sweep_job_dir(str(d))
-@@ -1317,12 +1841,16 @@ def start_job(key: str, brief: Path, cfg: dict) -> bool:
+@@ -1317,12 +1842,16 @@ def start_job(key: str, brief: Path, cfg: dict) -> bool:
      out = open(d / "output.txt", "wb"); err = open(d / "err.log", "wb")
      # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP (+ CREATE_SUSPENDED on Windows until the Job Object is assigned)
      p = subprocess.Popen(cmd, cwd=str(d / "work"), env=env, stdout=out, stderr=err, stdin=subprocess.DEVNULL,
@@ -6757,7 +6824,7 @@ index 68753b7..c0320ed 100644
      RUNNING[key] = p
      RUNNING_TREE[key] = tree
      RUNNING_META[key] = {"cfg": cfg, "cmd": cmd, "cwd": str(d / "work"), "env": env, "d": d, "profile": profile,
-@@ -1403,12 +1931,25 @@ def job_exit_cleanup(key: str, reason: str = "exit") -> dict:
+@@ -1403,12 +1932,25 @@ def job_exit_cleanup(key: str, reason: str = "exit") -> dict:
          return {"error": repr(e)}
  
  
@@ -6783,7 +6850,7 @@ index 68753b7..c0320ed 100644
              init_heartbeat(f.stem, age_from_activity=True)
              log(f"ADOPT {f.stem} pid={s.get('pid')}")
      last_clean = 0.0
-@@ -1435,6 +1976,13 @@ def loop() -> None:
+@@ -1435,6 +1977,13 @@ def loop() -> None:
              pass
          for key, p in list(RUNNING.items()):
              rc = p.poll()
@@ -6797,7 +6864,7 @@ index 68753b7..c0320ed 100644
              if rc is not None:
                  # Process tree cleanup on EVERY exit: success, failure, crash, or before a B5 retry/hold.
                  job_exit_cleanup(key, f"exit={rc}")
-@@ -1445,6 +1993,7 @@ def loop() -> None:
+@@ -1445,6 +1994,7 @@ def loop() -> None:
                  if rc != 0 and s.get("state") == "held":
                      RUNNING.pop(key, None)
                      RUNNING_META.pop(key, None)
@@ -6805,7 +6872,7 @@ index 68753b7..c0320ed 100644
                      forget_heartbeat(key)
                      continue
                  s.update({"state": "done" if rc == 0 else "failed", "exit": rc, "ended": time.time()})
-@@ -1452,13 +2001,24 @@ def loop() -> None:
+@@ -1452,13 +2002,24 @@ def loop() -> None:
                  save_json(STATE / f"{key}.json", s)
                  RUNNING.pop(key, None)
                  RUNNING_META.pop(key, None)
@@ -6830,7 +6897,7 @@ index 68753b7..c0320ed 100644
              if not pid_alive(pid):
                  try:
                      proc_tree.cleanup_job_tree(pid, job_dir=str(JOBS / key))  # adopted job ended: sweep its leftovers
-@@ -1469,8 +2029,12 @@ def loop() -> None:
+@@ -1469,8 +2030,12 @@ def loop() -> None:
                  finish_swarm_io(key, s)  # [B7y] same handoff/collection for an adopted job
                  save_json(STATE / f"{key}.json", s)
                  ADOPTED.pop(key, None)

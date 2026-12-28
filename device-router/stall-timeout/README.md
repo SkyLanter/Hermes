@@ -16,7 +16,9 @@ Contents:
   ("Your request was not processed...") left by a killed attempt, so a relaunched attempt stays guarded;
   persistent hold cycles across requeues ending in a terminal parked state (STALL-PARK, no requeue);
   adopted jobs killed and requeued; kill-failure and exit-race gates; live-only delta carried
-  (ctx196/ctx196b/ollama/low reasoning); proc_tree job-object cleanup.
+  (ctx196/ctx196b/ollama/low reasoning/vercel provider pin); proc_tree job-object cleanup, and
+  prepare_flags drops CREATE_BREAKAWAY_FROM_JOB when the current process is in a job that does not
+  allow breakaway (test_reap_tree passes inside job objects).
 - refusal-router max-wait patch (all_limited_max_wait_s, default 1800 s) and its test.
 - test_worker_stall_timeout.py: 6/6 pass on the fixed worker (adds the interrupt-copy regression test),
   0/2 on the unfixed live worker.
