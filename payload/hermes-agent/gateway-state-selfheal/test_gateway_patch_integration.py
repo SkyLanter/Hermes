@@ -220,5 +220,100 @@ class InstallerApplyTests(unittest.TestCase):
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
 
 
+class InstallerReadOnlyTests(unittest.TestCase):
+    """Note 4: --check must write nothing, apply must not leave .pyc, rollback cleans bytecode."""
+
+    def setUp(self):
+        self.tree = find_agent_tree()
+        if self.tree is None:
+            self.skipTest("no hermes-agent gateway tree on this host and HERMES_AGENT_ROOT is unset")
+        self._tmp = tempfile.TemporaryDirectory()
+        self.target = Path(self._tmp.name) / "target"
+        (self.target / "gateway").mkdir(parents=True)
+        self.originals = {}
+        for name in FILES:
+            src = self.tree / "gateway" / name
+            dst = self.target / "gateway" / name
+            shutil.copy2(src, dst)
+            self.originals[name] = dst.read_bytes()
+        self.installer = HERE / "install_gateway_state_selfheal.py"
+        self.module_dir = MODULE.parent
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _snapshot(self, root):
+        return sorted(
+            str(p.relative_to(root)) for p in Path(root).rglob("*")
+            if p.is_file() and "__pycache__" not in p.parts
+        )
+
+    def _pycache_files(self, root):
+        return sorted(
+            str(p) for p in Path(root).rglob("*")
+            if p.is_file() and p.suffix in (".pyc", ".pyo")
+        )
+
+    def _run(self, *args):
+        return subprocess.run(
+            [sys.executable, str(self.installer), "--hermes-agent", str(self.target), *args],
+            capture_output=True, text=True, timeout=120)
+
+    def test_check_writes_nothing_into_source_trees(self):
+        before_target = self._snapshot(self.target)
+        before_module = self._snapshot(self.module_dir)
+        before_pyc = self._pycache_files(self.target) + self._pycache_files(self.module_dir)
+        proc = self._run("--check")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self._snapshot(self.target), before_target)
+        self.assertEqual(self._snapshot(self.module_dir), before_module)
+        self.assertEqual(self._pycache_files(self.target) + self._pycache_files(self.module_dir), before_pyc)
+        self.assertFalse((self.target / "gateway" / "__pycache__").exists())
+
+    def test_check_fails_on_syntax_error_without_writing_bytecode(self):
+        bad_dir = Path(self._tmp.name) / "badmodule" / "gateway"
+        bad_dir.mkdir(parents=True)
+        bad_module = bad_dir / "gateway_state_selfheal.py"
+        bad_module.write_text("def broken(:\n    pass\n", encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, str(self.installer), "--hermes-agent", str(self.target),
+             "--module", str(bad_module), "--check"],
+            capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("does not compile", proc.stdout)
+        self.assertEqual(self._pycache_files(bad_dir.parent), [])
+        self.assertFalse((bad_dir / "__pycache__").exists())
+
+    def test_apply_success_leaves_no_bytecode_in_target(self):
+        proc = self._run("--i-have-boss-ok")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self._pycache_files(self.target), [])
+        self.assertFalse((self.target / "gateway" / "__pycache__").exists())
+
+    def test_rollback_removes_generated_bytecode_and_restores_files(self):
+        import importlib.util
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("installer_under_test", self.installer)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        def fake_compile(path):
+            cache = Path(path).parent / "__pycache__"
+            cache.mkdir(exist_ok=True)
+            pyc = cache / (Path(path).stem + ".cpython-314.pyc")
+            pyc.write_bytes(b"generated")
+            raise RuntimeError("simulated compile failure")
+
+        with mock.patch.object(mod, "_compile_verified", fake_compile):
+            ok, messages = mod.apply(self.target, HERE / "gateway_state_selfheal.patch", MODULE)
+        self.assertFalse(ok)
+        self.assertIn("rolled back", messages[0])
+        self.assertEqual(self._pycache_files(self.target), [])
+        self.assertFalse((self.target / "gateway" / "__pycache__").exists())
+        for name, data in self.originals.items():
+            self.assertEqual((self.target / "gateway" / name).read_bytes(), data, name)
+        self.assertFalse((self.target / "gateway" / "gateway_state_selfheal.py").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

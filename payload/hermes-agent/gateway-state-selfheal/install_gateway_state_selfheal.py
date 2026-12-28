@@ -18,6 +18,7 @@ a compiled language would add a build step for a deployment helper.
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 import py_compile
 import shutil
@@ -31,6 +32,53 @@ DEFAULT_PATCH = HERE / "gateway_state_selfheal.patch"
 DEFAULT_MODULE = HERE.parent / "gateway" / "gateway_state_selfheal.py"
 PATCHED_FILES = ("gateway/status.py", "gateway/control_socket.py", "gateway/run_startup.py")
 INSTALLED_MODULE = "gateway/gateway_state_selfheal.py"
+
+
+def _syntax_check(path: Path) -> None:
+    """Parse a Python file in memory. Never writes bytecode into the source tree."""
+    ast.parse(path.read_bytes(), filename=str(path))
+
+
+def _compile_verified(path: Path) -> None:
+    """Compile to a throwaway cfile in a temp dir, so the live tree gets no .pyc."""
+    with tempfile.TemporaryDirectory() as cdir:
+        cfile = os.path.join(cdir, Path(path).name + "c")
+        py_compile.compile(str(path), cfile=cfile, doraise=True)
+
+
+def _bytecode_files(target: Path, rels) -> set[Path]:
+    """Existing .pyc files a compile of these modules could have created."""
+    found: set[Path] = set()
+    for rel in rels:
+        source = target / rel
+        cache = source.parent / "__pycache__"
+        if cache.is_dir():
+            found.update(cache.glob(source.stem + ".*.pyc"))
+            found.update(cache.glob(source.stem + ".*.pyo"))
+        legacy = source.parent / (source.stem + ".pyc")
+        if legacy.is_file():
+            found.add(legacy)
+    return found
+
+
+def _remove_new_bytecode(target: Path, rels, before: set[Path]) -> list[Path]:
+    """Delete any bytecode generated for these modules since the before snapshot."""
+    removed: list[Path] = []
+    for pyc in sorted(_bytecode_files(target, rels) - before):
+        try:
+            pyc.unlink()
+            removed.append(pyc)
+        except OSError:
+            pass
+    for rel in rels:
+        cache = (target / rel).parent / "__pycache__"
+        if cache.is_dir():
+            try:
+                if not any(cache.iterdir()):
+                    cache.rmdir()
+            except OSError:
+                pass
+    return removed
 
 
 def _patch_cmd(target: Path, patch: Path, *, reverse: bool = False, dry_run: bool = False) -> list[str]:
@@ -66,8 +114,8 @@ def check(target: Path, patch: Path, module: Path) -> tuple[bool, list[str]]:
     if problems:
         return False, problems
     try:
-        py_compile.compile(str(module), doraise=True)
-    except py_compile.PyCompileError as exc:
+        _syntax_check(module)
+    except (SyntaxError, ValueError) as exc:
         problems.append(f"module does not compile: {exc}")
         return False, problems
     dry = _run(_patch_cmd(target, patch, dry_run=True), target)
@@ -81,10 +129,12 @@ def apply(target: Path, patch: Path, module: Path) -> tuple[bool, list[str]]:
     if not ok:
         return False, problems
     messages: list[str] = []
+    touched = PATCHED_FILES + (INSTALLED_MODULE,)
+    before_bytecode = _bytecode_files(target, touched)
     with tempfile.TemporaryDirectory() as backup_dir:
         backups: list[tuple[Path, Path]] = []
         backup_root = Path(backup_dir)
-        for rel in PATCHED_FILES + (INSTALLED_MODULE,):
+        for rel in touched:
             dst = target / rel
             if dst.is_file():
                 saved = backup_root / rel
@@ -99,8 +149,8 @@ def apply(target: Path, patch: Path, module: Path) -> tuple[bool, list[str]]:
             result = _run(_patch_cmd(target, patch), target)
             if result.returncode != 0:
                 raise RuntimeError(f"patch failed: {result.stdout}{result.stderr}")
-            for rel in PATCHED_FILES + (INSTALLED_MODULE,):
-                py_compile.compile(str(target / rel), doraise=True)
+            for rel in touched:
+                _compile_verified(target / rel)
             reverse = _run(_patch_cmd(target, patch, reverse=True, dry_run=True), target)
             if reverse.returncode != 0:
                 raise RuntimeError(f"patched files do not match the patch: {reverse.stdout}{reverse.stderr}")
@@ -112,6 +162,7 @@ def apply(target: Path, patch: Path, module: Path) -> tuple[bool, list[str]]:
                         dst.unlink()
                 elif saved.exists():
                     shutil.copy2(saved, dst)
+            _remove_new_bytecode(target, touched, before_bytecode)
             return False, [f"apply failed, rolled back: {exc}"]
     return True, messages
 
