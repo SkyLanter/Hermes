@@ -95,20 +95,38 @@ class InboxTickTests(unittest.TestCase):
             # Batch fake manager: no interpreter start cost, so latency numbers measure the
             # watcher/tick path, not Python startup jitter on a busy host.
             bat = root / "fake_manager.cmd"
+            plan = json.dumps({
+                "already_done": False, "atomic": True,
+                "reason": "fake atomic plan for inbox tick tests",
+                "subagents": [
+                    {"piece": "do the thing", "done_means": "proof", "kind": "coding",
+                     "phase": 1, "owns": ["work/"]},
+                    {"piece": "check the thing", "done_means": "verdict written",
+                     "kind": "review", "phase": 2, "needs": [1], "check": True,
+                     "owns": ["qa/check/"]},
+                ],
+            })
             bat.write_text(
                 "@echo off\r\n"
                 'echo call>>"%1"\r\n'
-                'echo {"already_done": false, "reason": "fake plan", "subagents": '
-                '[{"piece": "do the thing", "done_means": "proof", "kind": "coding", "phase": 1}]}\r\n',
+                f'echo {plan}\r\n',
                 encoding="utf-8")
             return ["cmd", "/c", str(bat), str(counter)], counter
         script = root / "fake_manager.py"
         script.write_text(
             "import json, sys\n"
             "with open(sys.argv[1], 'a', encoding='utf-8') as fh:\n"
-            "    fh.write('call\\n')\n"
-            "print(json.dumps({'already_done': False, 'reason': 'fake plan', 'subagents': [\n"
-            "    {'piece': 'do the thing', 'done_means': 'proof', 'kind': 'coding', 'phase': 1}]}))\n",
+            "    print('call', file=fh)\n"
+            "plan = {'already_done': False, 'atomic': True,\n"
+            "        'reason': 'fake atomic plan for inbox tick tests',\n"
+            "        'subagents': [\n"
+            "            {'piece': 'do the thing', 'done_means': 'proof', 'kind': 'coding',\n"
+            "             'phase': 1, 'owns': ['work/']},\n"
+            "            {'piece': 'check the thing', 'done_means': 'verdict written',\n"
+            "             'kind': 'review', 'phase': 2, 'needs': [1], 'check': True,\n"
+            "             'owns': ['qa/check/']},\n"
+            "        ]}\n"
+            "print(json.dumps(plan))\n",
             encoding="utf-8")
         return [sys.executable, str(script), str(counter)], counter
 
@@ -517,21 +535,24 @@ class InboxTickTests(unittest.TestCase):
         self.assertEqual(rc2, 124)
         self.assertIn("timed out", tail2)
 
-    # 13. rejected handoff still queues its report
+    # 13. rejected handoff still queues its report (the report note, never chat)
     def test_rejected_handoff_queues_report(self):
         root = self.make_root()
         od = root / "orchestrator"
         mgr, _counter = self.make_manager(root)
+        note = root / "report-note.md"
+        (od / "report-note.txt").write_text(str(note), encoding="utf-8")
         (od / "notify.json").write_text("{}", encoding="utf-8")
         bad = od / "inbox" / "bad.json"
         bad.write_text(json.dumps({"id": "not-an-id!", "to": "orchestrator",
                                    "goal": "x", "report_to_main": True, "label": "bad one"}),
                        encoding="utf-8")
         orchestrator.process_inbox(root, mgr, 20, noop)
-        reports = list((od / "reports").glob("*.json"))
-        self.assertTrue(reports, "rejected handoff did not queue a report")
-        body = json.loads(reports[0].read_text(encoding="utf-8"))
-        self.assertEqual(body.get("state"), "rejected")
+        self.assertTrue(note.exists(), "rejected handoff did not queue a report")
+        lines = [ln for ln in note.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("| bad | blocked |", lines[0])
+        self.assertIn("bad one", lines[0])
 
 
 if __name__ == "__main__":

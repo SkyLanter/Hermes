@@ -92,7 +92,8 @@ class LiveAdapters:
 
     # -- PR state --------------------------------------------------------
     def get_pr(self, number):
-        fields = "number,title,state,isDraft,headRefOid,mergedAt,mergeCommit,body,author,comments,statusCheckRollup"
+        fields = ("number,title,state,isDraft,headRefOid,baseRefName,mergeable,mergeStateStatus,"
+                  "mergedAt,mergeCommit,body,author,comments,statusCheckRollup")
         out = _gh(["pr", "view", str(number), "--repo", self.repo, "--json", fields])
         try:
             pr = json.loads(out)
@@ -131,6 +132,9 @@ class LiveAdapters:
             "state": pr.get("state") or "OPEN",
             "isDraft": bool(pr.get("isDraft")),
             "headRefOid": pr.get("headRefOid") or "",
+            "baseRefName": pr.get("baseRefName"),
+            "mergeable": pr.get("mergeable"),
+            "mergeStateStatus": pr.get("mergeStateStatus"),
             "merged": bool(pr.get("mergedAt")),
             "mergedAt": pr.get("mergedAt"),
             "merge_commit": merge_sha,
