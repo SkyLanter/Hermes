@@ -26,12 +26,14 @@ MAX_SUBAGENTS = 28  # 14 jobs per worker x 2 workers (NUC 2 + NUC 3); excess bri
 MANAGER_TRIES = 3
 RESULT_CAP = 6000
 GOOD = {"ready-for-qa", "done"}
-BAD = {"failed", "cancelled", "dropped", "parked", "review-failed", "needs-retard", "needs-fix", "superseded"}
-# ---- auto-requeue for infrastructure glitches (scheduler only) ----
+BAD = {"failed", "cancelled", "dropped", "blocked", "parked", "review-failed", "needs-retard", "needs-fix", "superseded"}
+# ---- auto-requeue for worker stops and blocked pieces (scheduler only) ----
 _now = time.time
-# Only true worker/infra stops are retried. review-failed, needs-retard, blocked, parked and
-# superseded are deliberate outcomes and stay with the review/block gate, never auto-requeued.
-INFRA_STATES = {"failed", "cancelled", "dropped"}
+# Failed, cancelled, dropped and blocked pieces go back to the workers in a loop with a retry cap.
+# A genuine Verdict: FAIL line is a content verdict and is never retried (see piece_failure);
+# review-failed, needs-retard, parked and superseded are deliberate outcomes that stay with the
+# review/block gate, never auto-requeued.
+INFRA_STATES = {"failed", "cancelled", "dropped", "blocked"}
 PIECE_RETRY_MAX = 3
 PIECE_RETRY_HARD_CAP = 10
 PIECE_RETRY_BASE_DELAY = 60.0
@@ -654,6 +656,65 @@ def acquire_lock(path: Path):
     return fh
 
 
+# A tick that finds the lock busy waits for the holder instead of exiting: a handoff that lands
+# while a run is finishing must not sit until the next wake. Kept under the 1 minute wake period.
+LOCK_WAIT_S = 55.0
+LOCK_POLL_S = 0.2
+
+
+def acquire_lock_wait(path: Path, timeout_s: float = None, poll_s: float = LOCK_POLL_S, log=None,
+                      clock=time.monotonic, sleep=time.sleep):
+    """acquire_lock() retried until the deadline. The lock handle, or None if a live run still holds it.
+
+    The OS lock stays the only source of truth: nothing is held while waiting, and a holder's lock
+    is never judged stale, deleted or overwritten.
+    """
+    lock = acquire_lock(path)
+    if lock is not None:
+        return lock
+    budget = LOCK_WAIT_S if timeout_s is None else timeout_s
+    log = log or (lambda msg: None)
+    start = clock()
+    deadline = start + budget
+    log(f"lock busy, waiting up to {budget:g}s for the current holder")
+    while True:
+        left = deadline - clock()
+        if left <= 0:
+            log(f"another orchestrator run holds the lock after waiting {clock() - start:.0f}s; "
+                "exiting (only ONE orchestrator)")
+            return None
+        sleep(min(poll_s, left))
+        lock = acquire_lock(path)
+        if lock is not None:
+            log(f"lock acquired after waiting {clock() - start:.1f}s")
+            return lock
+
+
+def release_lock(lock):
+    """Explicitly unlock and close a tick lock handle. Safe on None and safe to call twice.
+
+    The OS releases the byte lock when the process exits or crashes, but unlocking first makes a
+    finished tick give the lock back at once on both Windows and POSIX instead of relying on the
+    close path. Nothing here deletes the lock file, so there is never a stale-lock file to guess at.
+    """
+    if lock is None:
+        return
+    try:
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_UN)
+    except (AttributeError, OSError, ValueError):
+        pass
+    try:
+        lock.close()
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
 def extract_plan(text: str):
     dec, found = json.JSONDecoder(), None
     for m in re.finditer(r"\{", text):
@@ -1166,6 +1227,7 @@ SOUL RULE (Boss 12/24): SOUL.md is locked. Never edit, overwrite, rewrite, appen
 
 No overthinking or looping. The completion contract appended below says what proof is required.
 """
+    # PR #20 piece 2: no avoid lock, avoid_device hints are never written into a brief.
     return fleet_text(text, root)
 
 
@@ -2259,9 +2321,8 @@ def tick_once(root: Path, *, live_queue: bool = False, manager_cmd=None, manager
         cmd = json.loads(manager_cmd)
     else:
         cmd = DEFAULT_MANAGER
-    lock = acquire_lock(od / "orchestrator.lock")
+    lock = acquire_lock_wait(od / "orchestrator.lock", log=log)
     if lock is None:
-        log("another orchestrator run holds the lock; exiting (only ONE orchestrator)")
         return 0
     try:
         for _ in range(20):
@@ -2272,7 +2333,7 @@ def tick_once(root: Path, *, live_queue: bool = False, manager_cmd=None, manager
             if not inbox_actionable(od):
                 break
     finally:
-        lock.close()
+        release_lock(lock)
     return 0
 
 
@@ -2340,9 +2401,8 @@ def main():
         return cache
 
     if not proactive_on(root):
-        lock = acquire_lock(lock_path)
+        lock = acquire_lock_wait(lock_path, log=log)
         if lock is None:
-            log("another orchestrator run holds the lock; exiting (only ONE orchestrator)")
             return 0
         try:
             # Loop so an instruction that arrives during a long manager call is not left behind.
@@ -2351,7 +2411,7 @@ def main():
                 if not inbox_actionable(od, cache=cache) and not hyper_proactive.watch_inbox(od / "inbox"):
                     break
         finally:
-            lock.close()
+            release_lock(lock)
         return 0
 
     # ---- proactive-v2: brain runs OUTSIDE the orchestrator lock, behind a lease ----
@@ -2384,13 +2444,12 @@ def main():
                 return {"budget": 0}
 
         for _attempt in range(20):
-            lock = acquire_lock(lock_path)
+            lock = acquire_lock_wait(lock_path, log=log)
             if lock is None:
-                log("another orchestrator run holds the lock; exiting (only ONE orchestrator)")
                 return 0
             try:
                 # Drain the inbox while holding the lock: a handoff that arrived during the
-                # previous think() would otherwise exit on lock busy and wait for a whole brain call.
+                # previous think() would otherwise wait for a whole brain call.
                 cache = planner_speed.TickCache()
                 timer = planner_speed.TickTimer()
                 bctx = step2_budget()
@@ -2408,7 +2467,7 @@ def main():
                 timer.mark("reports")
                 planner_speed.finish_tick(od, timer, log=log, cache=cache)
             finally:
-                lock.close()
+                release_lock(lock)
             # A handoff that landed while the lock was held (for example during send_reports)
             # must be drained before think(), not after a whole brain call.
             if not inbox_actionable(od, cache=cache):
@@ -2422,7 +2481,7 @@ def main():
                 log(f"PROACTIVE think failed: {type(e).__name__}: {e}")
                 actions, source = [], "idle"
         # 4. critical section: re-check preconditions, apply actions, queue with the real budget
-        lock = acquire_lock(lock_path)
+        lock = acquire_lock_wait(lock_path, log=log)
         if lock is None:
             return 0
         try:
@@ -2451,7 +2510,7 @@ def main():
             timer.mark("reports")
             planner_speed.finish_tick(od, timer, log=log, cache=cache)
         finally:
-            lock.close()
+            release_lock(lock)
         if not inbox_actionable(od, cache=cache) and not hyper_proactive.watch_inbox(od / "inbox"):
             break
     return 0

@@ -9,6 +9,7 @@ merge, plus the fix-round cap, verdict parsing, the CLI parser and the report fi
 """
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -336,6 +337,11 @@ class CapsAndErrors(unittest.TestCase):
         self.assertEqual(res.status, "merged")
         self.assertEqual(res.sha, SHA2)
         self.assertEqual(res.rounds, 3)
+        self.assertEqual(h.merges, [(33, SHA2)])
+        self.assertIn(("review", DEEPSEEK, SHA2, 2), h.events)
+        self.assertTrue(any(e[:3] == ("review", OPUS, SHA2) for e in h.events))
+        self.assertGreaterEqual(
+            [e for e in h.events if e[0] == "resolve"].count(("resolve", 33)), 2)
 
     def test_empty_reviewers_rejected(self):
         with self.assertRaises(ValueError):
@@ -512,7 +518,7 @@ class LiveAdapterTests(unittest.TestCase):
 
         adapters = review_loop.LiveAdapters(".")
         adapters.resolve_head = lambda pr: SHA1
-        with mock.patch.object(review_loop, "_gh", return_value="diff --git a/x b/x\n"):
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review("diff --git a/x b/x\n")):
             with mock.patch.object(review_loop, "_run", side_effect=fake_run):
                 out = adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
         self.assertEqual(out.verdict, FAIL)
@@ -1835,6 +1841,348 @@ class FixerGuardAndState(unittest.TestCase):
             self.assertIn("rounds=5 findings_fixed=1 sha=" + SHA_MERGED, r2.report_line)
             saved = json.loads(Path(state_file).read_text(encoding="utf-8"))
             self.assertNotIn("12", saved["prs"])
+
+
+class HardeningTests(unittest.TestCase):
+    def test_noop_fix_does_not_credit_or_persist_findings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = str(Path(tmp) / "state.json")
+            loop = review_loop.ReviewLoop(
+                pr=12,
+                resolve_head=lambda pr: SHA1,
+                run_reviewer=lambda reviewer, pr, sha, rnd: "REVIEW: FIX",
+                apply_fix=lambda reviewer, pr, sha, findings, rnd: review_loop.FixOutcome(
+                    sha=SHA1, findings_fixed=4),
+                merge=lambda pr, sha: SHA1,
+                max_fix_rounds=2,
+                write_report=lambda line: None,
+                state_file=state_file,
+            )
+            res = loop.run()
+            self.assertEqual(res.status, "failed")
+            self.assertEqual(res.findings_fixed, 0)
+            self.assertIn("made no changes", res.report_line)
+            saved = review_loop.load_state(state_file)
+            self.assertEqual(saved["prs"].get("12", {}).get("fixes", 0), 0)
+
+    def test_fix_sha_must_be_full_hex(self):
+        for bad in ("abc123", "z" * 40, "a" * 39):
+            with self.assertRaises(review_loop.LoopError):
+                review_loop._as_fix(bad, ["f"])
+            with self.assertRaises(review_loop.LoopError):
+                review_loop._as_fix({"sha": bad}, ["f"])
+            with self.assertRaises(review_loop.LoopError):
+                review_loop._as_fix((bad, 1), ["f"])
+            with self.assertRaises(review_loop.LoopError):
+                review_loop._as_fix(review_loop.FixOutcome(sha=bad), ["f"])
+        ok = review_loop._as_fix({"sha": SHA2, "findings_fixed": 2}, ["f"])
+        self.assertEqual(ok.sha, SHA2)
+        self.assertEqual(ok.findings_fixed, 2)
+
+    def test_run_blocks_bad_sha_from_fix_adapter(self):
+        loop = review_loop.ReviewLoop(
+            pr=12,
+            resolve_head=lambda pr: SHA1,
+            run_reviewer=lambda reviewer, pr, sha, rnd: "REVIEW: FIX",
+            apply_fix=lambda reviewer, pr, sha, findings, rnd: review_loop.FixOutcome(
+                sha="deadbeef", findings_fixed=1),
+            merge=lambda pr, sha: SHA1,
+            max_fix_rounds=2,
+            write_report=lambda line: None,
+        )
+        res = loop.run()
+        self.assertEqual(res.status, "failed")
+        self.assertIn("not a verified 40 hex commit SHA", res.report_line)
+        self.assertEqual(res.findings_fixed, 0)
+
+    def test_fill_rejects_missing_placeholder(self):
+        with self.assertRaises(review_loop.LoopError):
+            review_loop._fill("tool {missing}", {"pr": 1})
+
+    def test_fill_keeps_embedded_quotes(self):
+        argv = review_loop._fill('tool --opt="a b" --x="y" {sha}', {"sha": "s"})
+        self.assertEqual(argv, ["tool", "--opt=a b", "--x=y", "s"])
+
+    @unittest.skipUnless(os.name == "nt", "windows backslash template split")
+    def test_fill_keeps_windows_backslash_path(self):
+        argv = review_loop._fill(
+            'tool "C:\\tools\\claude.exe" C:\\plain\\x.exe --unterminated=keep {sha}',
+            {"sha": "s"})
+        self.assertEqual(argv[1], "C:\\tools\\claude.exe")
+        self.assertEqual(argv[2], "C:\\plain\\x.exe")
+
+    def test_fill_unterminated_quote_is_loop_error(self):
+        with self.assertRaises(review_loop.LoopError):
+            review_loop._fill('tool "unterminated {sha}', {"sha": "s"})
+
+    def test_reviewer_rejects_protected_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = Path(tmp).parent / "outside_env_probe.txt"
+            try:
+                os.symlink(str(outside), str(Path(tmp) / ".env"))
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks not available on this host")
+            adapters = review_loop.LiveAdapters(tmp)
+            adapters.resolve_head = lambda pr: SHA1
+            reviewer_calls = []
+
+            def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+                if argv[:2] == ["git", "rev-parse"]:
+                    return SimpleNamespace(returncode=0, stdout=SHA1 + "\n", stderr="")
+                if argv[:2] == ["git", "status"]:
+                    return SimpleNamespace(returncode=0, stdout="!! .env\0", stderr="")
+                reviewer_calls.append(argv)
+                return SimpleNamespace(returncode=0, stdout="REVIEW: PASS\n", stderr="")
+
+            with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
+                with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+                    with self.assertRaises(review_loop.LoopError) as ctx:
+                        adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
+            self.assertIn("is a symlink; refusing to review", str(ctx.exception))
+            self.assertEqual(reviewer_calls, [])
+
+    def test_reviewer_runs_in_empty_workdir(self):
+        adapters = review_loop.LiveAdapters(".")
+        adapters.resolve_head = lambda pr: SHA1
+        seen = {}
+
+        def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            if argv[:2] == ["git", "rev-parse"]:
+                return SimpleNamespace(returncode=0, stdout=SHA1 + "\n", stderr="")
+            if argv[:2] == ["git", "status"]:
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            seen["cwd"] = cwd
+            seen["entries"] = os.listdir(cwd)
+            return SimpleNamespace(returncode=0, stdout="REVIEW: PASS\n", stderr="")
+
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
+            with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+                adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
+        self.assertNotEqual(Path(seen["cwd"]).resolve(), Path(".").resolve())
+        self.assertEqual(seen["entries"], [])
+        self.assertFalse(Path(seen["cwd"]).exists())
+
+    def test_reviewer_rejects_non_main_base(self):
+        adapters = review_loop.LiveAdapters(".")
+        adapters.resolve_head = lambda pr: SHA1
+
+        def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            if "nameWithOwner" in args:
+                return "SkyLanter/Hermes\n"
+            if "baseRefName" in args:
+                return "release-branch\n"
+            return "diff\n"
+
+        with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+            with mock.patch.object(review_loop, "_run") as run:
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
+        self.assertIn("bound to base main", str(ctx.exception))
+        run.assert_not_called()
+
+    def test_reviewer_ignored_file_change_blocks(self):
+        adapters = review_loop.LiveAdapters(".")
+        adapters.resolve_head = lambda pr: SHA1
+        calls = {"status": 0}
+
+        def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            if argv[:2] == ["git", "rev-parse"]:
+                return SimpleNamespace(returncode=0, stdout=SHA1 + "\n", stderr="")
+            if argv[:2] == ["git", "status"]:
+                calls["status"] += 1
+                out = "" if calls["status"] == 1 else "!! .env\0"
+                return SimpleNamespace(returncode=0, stdout=out, stderr="")
+            return SimpleNamespace(returncode=0, stdout="REVIEW: PASS\n", stderr="")
+
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
+            with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
+        self.assertIn("changed the checkout during review", str(ctx.exception))
+
+    def test_reviewer_git_state_detects_status_code_change(self):
+        adapters = review_loop.LiveAdapters(".")
+        adapters.resolve_head = lambda pr: SHA1
+        calls = {"status": 0}
+
+        def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            if argv[:2] == ["git", "rev-parse"]:
+                return SimpleNamespace(returncode=0, stdout=SHA1 + "\n", stderr="")
+            if argv[:2] == ["git", "status"]:
+                calls["status"] += 1
+                out = " M a.txt\0" if calls["status"] == 1 else " D a.txt\0"
+                return SimpleNamespace(returncode=0, stdout=out, stderr="")
+            return SimpleNamespace(returncode=0, stdout="REVIEW: PASS\n", stderr="")
+
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
+            with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
+        self.assertIn("changed the checkout during review", str(ctx.exception))
+
+    def test_reviewer_ignored_file_content_change_blocks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".env").write_text("A=1\n", encoding="utf-8")
+            adapters = review_loop.LiveAdapters(tmp)
+            adapters.resolve_head = lambda pr: SHA1
+
+            def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+                if argv[:2] == ["git", "rev-parse"]:
+                    return SimpleNamespace(returncode=0, stdout=SHA1 + "\n", stderr="")
+                if argv[:2] == ["git", "status"]:
+                    return SimpleNamespace(returncode=0, stdout="!! .env\0", stderr="")
+                (Path(tmp) / ".env").write_text("CHANGED\n", encoding="utf-8")
+                return SimpleNamespace(returncode=0, stdout="REVIEW: PASS\n", stderr="")
+
+            with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
+                with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+                    with self.assertRaises(review_loop.LoopError) as ctx:
+                        adapters.run_reviewer("deepseek-1214", 12, SHA1, 1)
+        self.assertIn("changed the checkout during review", str(ctx.exception))
+
+    _repo = FixerGuardAndState._repo
+
+    def test_preexisting_ignored_symlink_rejected_before_fixer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, repo, remote, git, old_sha = self._repo(tmp, gitignore=".env\n")
+            outside = root / "outside.txt"
+            outside.write_text("OUT\n", encoding="utf-8")
+            try:
+                os.symlink(str(outside), str(repo / ".env"))
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks not available on this host")
+            marker = root / "ran.txt"
+            fixer = root / "fixer.py"
+            fixer.write_text("open(%r, 'w').write('x')\n"
+                             % str(marker).replace("\\", "/"), encoding="utf-8")
+            template = '"%s" "%s"' % (
+                sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+
+            def fake_gh(repo_dir, gh_repo, args, timeout=90):
+                if "headRefName" in args:
+                    return "fixbranch\n"
+                if "headRefOid" in args:
+                    return git(repo, "rev-parse", "HEAD") + "\n"
+                return "diff --git a/a b/a\n"
+
+            adapters = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.apply_fix("deepseek-1214", 7, old_sha, ("bug",), 1)
+            self.assertIn("cannot safely guard", str(ctx.exception))
+            self.assertFalse(marker.exists())
+            self.assertTrue((repo / ".env").is_symlink())
+
+    def test_fixer_replacing_ignored_env_with_symlink_restores_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, repo, remote, git, old_sha = self._repo(tmp, gitignore=".env\n")
+            (repo / ".env").write_text("LOCAL=1\n", encoding="utf-8")
+            outside = root / "outside.txt"
+            outside.write_text("OUT\n", encoding="utf-8")
+            try:
+                os.symlink(str(outside), str(root / "probe_link"))
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks not available on this host")
+            (root / "probe_link").unlink()
+            fixer = root / "swap_env.py"
+            fixer.write_text(
+                "import os\nos.remove('.env')\nos.symlink(%r, '.env')\n"
+                % str(outside).replace("\\", "/"), encoding="utf-8")
+            template = '"%s" "%s"' % (
+                sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+
+            def fake_gh(repo_dir, gh_repo, args, timeout=90):
+                if "headRefName" in args:
+                    return "fixbranch\n"
+                if "headRefOid" in args:
+                    return git(repo, "rev-parse", "HEAD") + "\n"
+                return "diff --git a/a b/a\n"
+
+            adapters = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.apply_fix("deepseek-1214", 7, old_sha, ("bug",), 1)
+            self.assertIn("preexisting protected file", str(ctx.exception))
+            self.assertFalse((repo / ".env").is_symlink())
+            self.assertEqual((repo / ".env").read_text(encoding="utf-8"), "LOCAL=1\n")
+            self.assertEqual(outside.read_text(encoding="utf-8"), "OUT\n")
+            self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
+
+    def test_merge_rejects_malformed_readback_oid(self):
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
+        adapters.resolve_head = lambda pr: SHA1
+        payload = json.dumps({"state": "MERGED", "mergedAt": "2026-12-26T10:00:00Z",
+                              "mergeCommit": {"oid": "not-a-sha"}, "headRefOid": SHA1})
+
+        def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            if "state" in args:
+                return "OPEN\n"
+            if "baseRefName" in args:
+                return "main\n"
+            return payload
+
+        with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                returncode=0, stdout="", stderr="")):
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                with mock.patch.object(review_loop.time, "sleep"):
+                    out = adapters.merge(12, SHA1)
+        self.assertFalse(out.merged)
+        self.assertIsNone(out.sha)
+        self.assertIn("not a verified 40 hex", out.reason)
+
+    def test_fixer_planted_symlink_to_soul_is_unlinked_not_followed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            remote = root / "remote.git"
+            outside = root / "secret.txt"
+            outside.write_text("keep\n", encoding="utf-8")
+            repo.mkdir()
+
+            def git(cwd, *args):
+                res = subprocess.run(["git", *args], cwd=str(cwd),
+                                     capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                return res.stdout.strip()
+
+            git(root, "init", "--bare", str(remote))
+            git(repo, "init", "-b", "fixbranch")
+            git(repo, "config", "user.email", "test@example.com")
+            git(repo, "config", "user.name", "Test")
+            (repo / "a.txt").write_text("one\n", encoding="utf-8")
+            git(repo, "add", "a.txt")
+            git(repo, "commit", "-m", "base")
+            old_sha = git(repo, "rev-parse", "HEAD")
+            git(repo, "remote", "add", "origin", str(remote))
+            git(repo, "push", "-u", "origin", "fixbranch")
+            try:
+                os.symlink(str(outside), str(repo / "SOUL.md"))
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks not available on this host")
+            (repo / "SOUL.md").unlink()
+            fixer = root / "symlinker.py"
+            fixer.write_text(
+                "import os\nos.symlink(%r, 'SOUL.md')\nopen('fixed.txt', 'w').write('x\\n')\n"
+                % str(outside).replace("\\", "/"), encoding="utf-8")
+            template = '"%s" "%s"' % (
+                sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+
+            def fake_gh(repo_dir, gh_repo, args, timeout=90):
+                if "headRefName" in args:
+                    return "fixbranch\n"
+                if "headRefOid" in args:
+                    return git(repo, "rev-parse", "HEAD") + "\n"
+                return "diff --git a/a b/a\n"
+
+            adapters = review_loop.LiveAdapters(str(repo), fix_cmd=template)
+            with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.apply_fix("deepseek-1214", 7, old_sha, ("bug",), 1)
+            self.assertIn("SOUL.md", str(ctx.exception))
+            self.assertFalse((repo / "SOUL.md").is_symlink())
+            self.assertFalse((repo / "SOUL.md").exists())
+            self.assertEqual(outside.read_text(encoding="utf-8"), "keep\n")
+            self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
 
 
 if __name__ == "__main__":
