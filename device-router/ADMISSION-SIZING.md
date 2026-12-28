@@ -80,7 +80,8 @@ covered jobs launched moments ago whose memory had not yet appeared in the live 
 
 - New: `device-router/tests/test_admission_sizing.py` (pure sizing calc, 1.2 GB reserve
   floor, reservations, report bytes, live dispatch above the old 14 cap; review-fix tests
-  11-21 cover missing/unparseable ram, failure-path reservation retention, total hints on
-  8/32 GB workers, wait_for_finish, job-exit release, oscillation baseline, input bounds).
+  11-24 cover missing/unparseable ram, failure-path reservation retention, total hints on
+  8/32 GB workers, wait_for_finish, job-exit release, quick-fail and small-drop ledger
+  release, oscillation baseline, input bounds).
 - Updated: existing tests that asserted the removed fixed 14 cap and "no reserve" rules
   (`test_parallel_dispatch.py`, `test_two_worker_memory_model.py`, `test_same_pass_launch.py`).

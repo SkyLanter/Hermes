@@ -529,6 +529,74 @@ class Round3FixTests(unittest.TestCase):
         d._release_job_reservation(jb)
         self.assertNotIn("nuc2", d.reserved_gb)
 
+    def test_22_quick_fail_releases_ledger_and_never_ratchets(self):
+        # A job that dies before any reading sees its memory used to leave its whole 0.35 GB
+        # reservation behind; repeat 40 quick-fail cycles and admission must still be full.
+        env = self._env([mkjob("seed")])
+        d, cfg = env.d, env.cfg
+        env.model.allocate = lambda: None  # no memory ever shows up in a reading
+        base = disp.admission_sizing({"ram": 50.0, "ram_total_gb": 16.0}, reserve_gb=1.2, job_ram_gb=0.35)
+        self.assertEqual(base["slots"], 19)
+        for i in range(40):
+            jid = "q%02d" % i
+            j = mkjob(jid, queued_at=1000 + i)
+            d.jobs[jid] = j
+            d.reports["nuc2"] = {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 8.0,
+                                 "worker_alive": True, "at": time.time() + 1000 + i}
+            self.assertTrue(d.launch(cfg, j, "nuc2"), jid)
+            self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.35, places=6)
+            self.assertIn(jid, d.job_res_gb)
+            # Quick fail: job exits before any reading caught its memory.
+            d.fail_job(cfg, j, "quick fail before first reading")
+            self.assertNotIn("nuc2", d.reserved_gb)
+            self.assertNotIn(jid, d.job_res_gb)
+        self.assertEqual(d._sizing(cfg, "nuc2")["slots"], 19,
+                         "40 quick-fail cycles must not shrink admission")
+        d.reports["nuc2"]["at"] = time.time() + 5000
+        ok, why = d.can_take(cfg, "nuc2")
+        self.assertTrue(ok, why)
+
+    def test_23_small_drop_releases_observed_part_and_finish_releases_remainder(self):
+        # A job really uses 0.15 GB of its 0.35 GB reservation. The reading releases only the
+        # observed 0.15 GB; the job finishing releases the remaining 0.20 GB so nothing stays.
+        env = self._env([])
+        d, cfg = env.d, env.cfg
+        env.model.allocate = lambda: None
+        free = 8.0
+        for i in range(10):
+            jid = "s%02d" % i
+            j = mkjob(jid, queued_at=2000 + i)
+            d.jobs[jid] = j
+            d.reports["nuc2"] = {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": free,
+                                 "worker_alive": True, "at": time.time() + 2000 + i}
+            self.assertTrue(d.launch(cfg, j, "nuc2"), jid)
+            self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.35, places=6)
+            free = round(free - 0.15, 4)
+            d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": free,
+                                   "worker_alive": True, "at": time.time() + 3000 + i})
+            self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.20, places=6)
+            self.assertAlmostEqual(d.job_res_gb[jid]["gb"], 0.20, places=6)
+            j["state"] = "done"
+            d._release_job_reservation(j)
+            self.assertNotIn("nuc2", d.reserved_gb)
+            self.assertFalse(d.job_res_gb)
+            rep = {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": free}
+            self.assertEqual(d._sizing(cfg, "nuc2")["slots"],
+                             disp.admission_sizing(rep, reserve_gb=1.2, job_ram_gb=0.35)["slots"], jid)
+
+    def test_24_collected_finished_job_reconciles_without_explicit_release(self):
+        # The collect path sets the job state to done/failed; even if the explicit release call
+        # is missed, the next sizing pass reconciles the ledger by job id.
+        env = self._env([mkjob("c0")])
+        d, cfg = env.d, env.cfg
+        d.reports["nuc2"] = {"ram": 50.0, "ram_total_gb": 16.0, "worker_alive": True, "at": time.time() + 100}
+        self.assertTrue(d.launch(cfg, d.jobs["c0"], "nuc2"))
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.35, places=6)
+        d.jobs["c0"]["state"] = "done"  # collected as finished, no explicit release called
+        self.assertEqual(d._sizing(cfg, "nuc2")["slots"], 19)
+        self.assertNotIn("nuc2", d.reserved_gb)
+        self.assertFalse(d.job_res_gb)
+
     def test_20_baseline_does_not_rise_while_reservations_outstanding(self):
         env = self._env([])
         d = env.d
