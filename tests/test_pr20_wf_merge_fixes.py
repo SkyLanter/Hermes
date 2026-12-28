@@ -6,15 +6,19 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "orchestrator"))
 import workflow_auto as w
+import review_chain as rc
 
 SHA = "a" * 40
-SIG = ("Reviewer: r1\nModel: opus\nCommit reviewed: {sha}\nDate (PT): 2026-12-26 03:00\n"
-       "Verdict: PASS\nSigned-off: r1")
-SIGMAP = lambda: {"12": w.parse_signature(SIG.format(sha=SHA))}
+# The merge gate now needs BOTH required reviewer PASS signatures on the same head SHA.
+SIGMAP = lambda: {"12": [
+    rc.parse_signature(rc.make_signature("deepseek-1214", SHA, "PASS", now=0)),
+    rc.parse_signature(rc.make_signature("sonnet-5.6", SHA, "PASS", now=0)),
+]}
 
 
 def pr(**k):
     d = {"number": 12, "state": "OPEN", "isDraft": False, "headRefOid": SHA, "baseRefName": "main",
+         "mergeable": "MERGEABLE",
          "files": ["orchestrator/x.py"], "boss_ok": True, "boss_ok_sha": SHA}
     d.update(k)
     return d
@@ -82,7 +86,7 @@ class MergeGuardTests(unittest.TestCase):
 
     def test_run_tick_keeps_completed_merges_when_stage_raises_later(self):
         msgs = []
-        def fake_merge(prs_, sigs_, st_, gh_, checks_for_=None, now_=None, merged_out=None):
+        def fake_merge(prs_, sigs_, st_, gh_, checks_for_=None, now_=None, merged_out=None, **kw):
             if merged_out is not None:
                 merged_out.append(12)
             raise RuntimeError("late boom")
