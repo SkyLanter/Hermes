@@ -10,6 +10,10 @@ Creates two At-Logon scheduled tasks with RunLevel Limited (never Highest):
                           and repairs ONLY the intake non-elevated (never elevated, never clears a live
                           lock). It skips gateway start because HermesGateway owns it, so the two logon
                           tasks cannot race on gateway.pid / gateway.lock.
+                          worker-startup.ps1 is a copy of this repo's Start-WorkerRuntime.ps1 (made by
+                          -Apply from -WorkerStartupSource, which defaults to Start-WorkerRuntime.ps1
+                          next to this script). That file's param block declares -SkipGatewayStart and
+                          handles -Mode Start, so the registered command line is valid for it.
 Do not install the startup VBS in the Startup folder: the two Limited tasks above are the only logon
 launchers (a third launcher would race with them).
 Also finds legacy elevated (Highest) tasks that launch worker.py or the gateway and disables them
@@ -75,6 +79,12 @@ if ($Apply) {
   if (-not (Test-Path -LiteralPath $RouterDir)) { New-Item -ItemType Directory -Path $RouterDir -Force | Out-Null }
   if ([IO.Path]::GetFullPath($runtimeSource) -ne [IO.Path]::GetFullPath($runtimeTarget)) {
     Copy-Item -LiteralPath $runtimeSource -Destination $runtimeTarget -Force
+  }
+  # worker-startup.ps1 is now a byte copy of Start-WorkerRuntime.ps1, so confirm it declares the
+  # switches the HermesWorkerStartup task passes (the task fails on an unknown parameter).
+  $runtimeText = Get-Content -LiteralPath $runtimeTarget -Raw
+  foreach ($sw in @('SkipGatewayStart', "'Check', 'Repair', 'Start'")) {
+    if ($runtimeText -notmatch [regex]::Escape($sw)) { throw "runtime script missing expected parameter $sw : $runtimeTarget" }
   }
   foreach ($t in $tasks) {
     if ($t.name -like '*Gateway' -and -not (Test-Path -LiteralPath $vbs)) {

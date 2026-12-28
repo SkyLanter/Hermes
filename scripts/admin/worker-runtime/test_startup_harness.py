@@ -14,10 +14,16 @@ Hermes gateway and device-router worker):
   4. A killed intake with missing heartbeat is detected and Repair restores pid + fresh heartbeat.
   5. A dropped brief in inbox/ is accepted automatically (state/<name>.json accepted=true) with
      no manual step.
-  6. Register-WorkerStartupTasks.ps1 plans only Limited (non-elevated) tasks and the startup VBS
-     contains no runas / Verb RunAs.
+  6. Register-WorkerStartupTasks.ps1 plans only Limited (non-elevated) tasks, HermesWorkerStartup
+     passes -SkipGatewayStart, and the startup VBS contains no runas / Verb RunAs and passes
+     -SkipGatewayStart too.
   7. Live host check (NUC 2 / NUC 3 only, skipped elsewhere): the real gateway and worker on this
      machine are ready and non-elevated.
+  8. The exact registered HermesWorkerStartup command line, run through an installed copy named
+     worker-startup.ps1 with -SkipGatewayStart: worker starts, gateway is not launched, and
+     gateway_repair_skipped_external_owner is recorded.
+  9. With -SkipGatewayStart an externally owned gateway that comes up a few seconds late: the
+     script waits for it (no launch) and still exits 0 with ok=true.
 """
 import json
 import os
@@ -27,6 +33,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -72,17 +79,22 @@ class Sandbox:
         self.home.mkdir(parents=True)
         self.port = free_port()
         self.pids = []
+        self.procs = []
 
-    def ps(self, mode, extra=""):
+    def sandbox_args(self, timeout_sec=20):
         gw_args = "@(%s)" % ",".join(ps_quote(a) for a in [
             str(HERE / "stub_gateway.py"), "--home", str(self.home), "--port", str(self.port)])
         wk_args = "@(%s)" % ",".join(ps_quote(a) for a in ["--dir", str(self.router)])
-        cmd = ("& %s -Mode %s -RouterDir %s -HermesHome %s -PythonExe %s -WorkerScript %s "
-               "-WorkerScriptArgs %s -GatewayLauncher %s -GatewayLauncherArgs %s "
-               "-GatewayUrl %s -TimeoutSec 20 -StaleSec 60 -Json %s; exit $LASTEXITCODE") % (
-            ps_quote(PS1), mode, ps_quote(self.router), ps_quote(self.home), ps_quote(sys.executable),
+        return ("-RouterDir %s -HermesHome %s -PythonExe %s -WorkerScript %s "
+                "-WorkerScriptArgs %s -GatewayLauncher %s -GatewayLauncherArgs %s "
+                "-GatewayUrl %s -TimeoutSec %d -StaleSec 60") % (
+            ps_quote(self.router), ps_quote(self.home), ps_quote(sys.executable),
             ps_quote(HERE / "stub_worker.py"), wk_args, ps_quote(sys.executable), gw_args,
-            ps_quote("http://127.0.0.1:%d/api/status" % self.port), extra)
+            ps_quote("http://127.0.0.1:%d/api/status" % self.port), timeout_sec)
+
+    def ps(self, mode, extra=""):
+        cmd = ("& %s -Mode %s %s -Json %s; exit $LASTEXITCODE") % (
+            ps_quote(PS1), mode, self.sandbox_args(), extra)
         r = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
                            capture_output=True, text=True, timeout=120)
         out = r.stdout or ""
@@ -91,6 +103,12 @@ class Sandbox:
         return r.returncode, data, out + (r.stderr or "")
 
     def cleanup(self):
+        for p in self.procs:
+            try:
+                p.terminate()
+                p.wait(timeout=5)
+            except Exception:
+                pass
         for f in (self.router / "worker.pid",):
             try:
                 kill_pid(int(f.read_text().strip()))
@@ -196,22 +214,95 @@ class TestWorkerStartupHarness(unittest.TestCase):
         self.assertEqual(rc, 0, log)
         self.assertTrue(data["ok"], data)
 
-    def test_06_register_plan_is_limited_and_vbs_is_not_elevated(self):
+    def register_plan(self):
         cmd = "& %s -Json; exit $LASTEXITCODE" % ps_quote(REG)
         r = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        plan = json.loads(r.stdout[r.stdout.index("{"):r.stdout.rindex("}") + 1])
+        return json.loads(r.stdout[r.stdout.index("{"):r.stdout.rindex("}") + 1])
+
+    def test_06_register_plan_is_limited_and_vbs_is_not_elevated(self):
+        plan = self.register_plan()
         self.assertEqual(len(plan["tasks"]), 2, plan)
         for t in plan["tasks"]:
             self.assertEqual(t["principal"]["runLevel"], "Limited", t)
             self.assertEqual(t["principal"]["logonType"], "Interactive", t)
             self.assertNotRegex((t["exe"] + " " + t["args"]).lower(), r"runas|verb")
+        worker_task = [t for t in plan["tasks"] if t["name"].endswith("WorkerStartup")][0]
+        self.assertIn("-Mode Start", worker_task["args"])
+        self.assertIn("-SkipGatewayStart", worker_task["args"])
+        self.assertIn("-Json", worker_task["args"])
+        self.assertEqual(plan["gatewayOwner"], "HermesGateway")
         vbs_text = VBS.read_text(encoding="utf-8", errors="replace").lower()
         self.assertNotIn("runas", vbs_text)
         self.assertNotIn("verb runas", vbs_text)
         self.assertIn("worker-startup.ps1", vbs_text)
+        self.assertIn("-skipgatewaystart", vbs_text)
         self.assertIsInstance(plan["legacyElevatedTasks"], list)
+
+    def test_08_registered_worker_startup_command_via_worker_startup_ps1(self):
+        # Install Start-WorkerRuntime.ps1 under the name the logon task runs, then run the
+        # registered HermesWorkerStartup command line (with sandbox paths appended).
+        plan = self.register_plan()
+        task = [t for t in plan["tasks"] if t["name"].endswith("WorkerStartup")][0]
+        self.assertIn("-SkipGatewayStart", task["args"], task)
+        installed = self.sb.root / "worker-startup.ps1"
+        shutil.copyfile(PS1, installed)
+        # The task runs worker-startup.ps1 with its default worker path (RouterDir\worker.py),
+        # so point a sandbox worker.py wrapper at the stub. Scalar overrides only (no arrays).
+        (self.sb.router / "worker.py").write_text(
+            "import runpy, sys\n"
+            "sys.argv = [sys.argv[0], '--dir', %r]\n"
+            "runpy.run_path(%r, run_name='__main__')\n" % (str(self.sb.router), str(HERE / "stub_worker.py")),
+            encoding="utf-8")
+        args = task["args"].replace('"' + plan["runtimeTarget"] + '"', '"' + str(installed) + '"')
+        self.assertIn(str(installed), args)
+        self.assertIn("-Mode Start -SkipGatewayStart -Json", args)
+        overrides = ("-RouterDir %s -HermesHome %s -PythonExe %s -GatewayUrl %s -TimeoutSec 4 -StaleSec 60") % (
+            ps_quote(self.sb.router), ps_quote(self.sb.home), ps_quote(sys.executable),
+            ps_quote("http://127.0.0.1:%d/api/status" % self.sb.port))
+        cmd = "& %s %s %s; exit $LASTEXITCODE" % (ps_quote(task["exe"]), args, overrides)
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
+                           capture_output=True, text=True, timeout=120)
+        m = re.search(r"\{.*\}", r.stdout or "", re.S)
+        self.assertTrue(m, "no JSON from the installed worker-startup.ps1: " + (r.stdout or "") + (r.stderr or ""))
+        data = json.loads(m.group(0))
+        self.assertEqual(r.returncode, 0, data)
+        self.assertTrue(data["skip_gateway_start"], data)
+        self.assertTrue(data["ok"], data)
+        self.assertTrue(data["worker_ready"], data)
+        self.assertFalse(data["gateway_ready"], data["gateway"])
+        actions = data["actions"]
+        self.assertIn("gateway_repair_skipped_external_owner", actions, actions)
+        self.assertTrue(any(a.startswith("started_worker_non_elevated") for a in actions), actions)
+        self.assertFalse(any(a.startswith("started_gateway") for a in actions), actions)
+        self.assertFalse(any(a.startswith("stopped_unhealthy_gateway") for a in actions), actions)
+        self.assertFalse((self.sb.home / "gateway_started.json").exists(), "gateway must not be launched")
+        self.assertFalse((self.sb.home / "gateway.pid").exists(), "gateway must not be launched")
+        wk_launch = json.loads((self.sb.router / "worker_started.json").read_text())
+        self.assertIs(wk_launch["elevated"], False)
+
+    def test_09_skip_gateway_start_waits_for_external_gateway(self):
+        def bring_up():
+            time.sleep(4)
+            self.sb.procs.append(subprocess.Popen(
+                [sys.executable, str(HERE / "stub_gateway.py"),
+                 "--home", str(self.sb.home), "--port", str(self.sb.port)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        threading.Thread(target=bring_up, daemon=True).start()
+        t0 = time.time()
+        rc, data, log = self.sb.ps("Start", extra="-SkipGatewayStart")
+        elapsed = time.time() - t0
+        self.assertEqual(rc, 0, log)
+        self.assertTrue(data["ok"], data)
+        self.assertTrue(data["skip_gateway_start"], data)
+        self.assertTrue(data["gateway_ready"], data["gateway"])
+        self.assertTrue(data["worker_ready"], data)
+        self.assertFalse(any(a.startswith("started_gateway") for a in data["actions"]), data["actions"])
+        self.assertTrue(any(a.startswith("started_worker_non_elevated") for a in data["actions"]), data["actions"])
+        self.assertGreaterEqual(elapsed, 3.5, "script must wait for the externally owned gateway")
+        if self.sb.procs:
+            self.assertEqual(data["gateway"]["pid"], self.sb.procs[0].pid, "gateway came from the external launcher")
 
 
 @unittest.skipUnless(IS_WIN, "Windows-only live host check")

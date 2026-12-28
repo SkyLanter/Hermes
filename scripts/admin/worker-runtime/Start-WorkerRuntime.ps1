@@ -16,7 +16,14 @@ SkipGatewayStart:
   When passed, this script never stops or launches the gateway (it only checks gateway
   status and repairs the intake). The HermesGateway logon task is the single owner of
   gateway launch, so worker startup passes -SkipGatewayStart and the two logon tasks
-  cannot race on gateway.pid / gateway.lock.
+  cannot race on gateway.pid / gateway.lock. With -SkipGatewayStart the script still
+  waits up to TimeoutSec for the externally owned gateway to become ready, then bases
+  ok/exit on the worker alone and reports the gateway state in gateway_ready.
+
+Installed name:
+  Register-WorkerStartupTasks.ps1 -Apply copies this file to <RouterDir>\worker-startup.ps1,
+  so the logon task command worker-startup.ps1 -Mode Start -SkipGatewayStart -Json runs
+  this exact param block and switch.
 
 Concurrency:
   Start/Repair take a per-router named mutex (Local\HermesWorkerRuntime-<hash of RouterDir>).
@@ -389,13 +396,18 @@ if ($Mode -ne 'Check' -and $runtimeLockHeld) {
     if ($res.started) { $actions.Add("started_worker_non_elevated:pid=$($res.pid)") }
     else { $actions.Add("start_worker_failed:$($res.error)") }
   }
-  if ($actions.Count -gt 0 -and $Mode -in @('Repair', 'Start')) {
+  $needsWait = ($Mode -in @('Repair', 'Start')) -and
+               ($actions.Count -gt 0 -or ($SkipGatewayStart -and -not $gw.ok))
+  if ($needsWait) {
+    # Wait for both to be ready. With -SkipGatewayStart the gateway is never launched,
+    # but the HermesGateway logon task may still be starting it, so wait for it up to
+    # TimeoutSec too.
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     do {
+      if ($wk.ok -and $gw.ok) { break }
       Start-Sleep -Milliseconds 600
       $gw = Get-GatewayStatus
       $wk = Get-WorkerStatus
-      if ($wk.ok -and ($SkipGatewayStart -or $gw.ok)) { break }
     } while ((Get-Date) -lt $deadline)
   }
 }
@@ -407,15 +419,24 @@ if ($runtimeLock) {
   try { $runtimeLock.Dispose() } catch {}
 }
 
+$gatewayReady = [bool]$gw.ok
+$workerReady = [bool]$wk.ok
+# With -SkipGatewayStart the gateway is owned by the HermesGateway logon task, so this
+# run's ok/exit is based on the worker alone; gateway state is reported in gateway_ready.
+$overallOk = if ($SkipGatewayStart) { $workerReady } else { ($gatewayReady -and $workerReady) }
 $result = @{
-  ok = [bool]($gw.ok -and $wk.ok);
+  ok = [bool]$overallOk;
   host = $env:COMPUTERNAME; mode = $Mode; elevated = $isElevated; at = (Get-Date).ToString('o');
   gateway = $gw; worker = $wk; actions = @($actions);
+  gateway_ready = $gatewayReady; worker_ready = $workerReady;
+  gateway_owned_externally = [bool]$SkipGatewayStart;
   skip_gateway_start = [bool]$SkipGatewayStart; locked = ($Mode -ne 'Check' -and -not $runtimeLockHeld)
 }
 if ($Json) { $result | ConvertTo-Json -Depth 6 }
 else {
-  $line = if ($result.ok) { 'READY' } else { 'UNHEALTHY' }
+  $line = if ($result.ok) {
+    if ($SkipGatewayStart -and -not $gatewayReady) { 'WORKER-READY gateway-pending-external-owner' } else { 'READY' }
+  } else { 'UNHEALTHY' }
   Write-Output ("$line gateway=" + ($(if ($gw.ok) { 'ok' } else { $gw.reasons -join ',' })) +
                 " worker=" + ($(if ($wk.ok) { 'ok' } else { $wk.reasons -join ',' })))
   foreach ($a in $actions) { Write-Output ("action: $a") }
