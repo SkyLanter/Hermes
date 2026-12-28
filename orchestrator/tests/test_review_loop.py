@@ -1939,6 +1939,17 @@ class SignatureWritingAndStrictSha(unittest.TestCase):
         # a truncated sha argument is not accepted either, even against a matching body
         self.assertIsNotNone(review_loop.review_signature_problem(_sig_body(SHA1[:12]), SHA1[:12]))
 
+    def test_render_signature_preserves_description_labels_and_adds_missing_heading(self):
+        body = "Model: keep\nVerdict: keep\n\nPR text"
+        signed = review_loop.render_review_signature(body, SHA1, date_pt="2026-12-28 01:00 PT")
+        self.assertIn("Model: keep", signed)
+        self.assertIn("Verdict: keep", signed)
+        self.assertIn("## Review signature", signed)
+        self.assertIsNone(review_loop.review_signature_problem(signed, SHA1))
+        empty = review_loop.render_review_signature("", SHA1, date_pt="2026-12-28 01:00 PT")
+        self.assertIn("## Review signature", empty)
+        self.assertIsNone(review_loop.review_signature_problem(empty, SHA1))
+
     def test_render_review_signature_fills_block_and_passes_check(self):
         body = "PR text\n\n## Review signature\n\nReviewer: DeepSeek 1214 + Sonnet 5.6\nVerdict: PENDING\n"
         signed = review_loop.render_review_signature(body, SHA1, date_pt="2026-12-28 01:00 PT")

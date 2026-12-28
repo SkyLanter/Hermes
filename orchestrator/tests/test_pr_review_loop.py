@@ -1031,6 +1031,49 @@ class PersistenceTests(LoopTestBase):
         self.assertEqual([c for c in self.fake.calls if c[0] == "sign_review"], [])
         self.assertEqual(self.fake.prs[12]["body"], _sig_body(SHA_A))
 
+    def test_description_labels_above_heading_are_preserved_and_body_without_heading_gets_one(self):
+        body = "Model: keep me\nVerdict: keep this too\n\nDescription text."
+        signed = eng.render_review_signature(body, "DeepSeek 1214 + Sonnet 5.6",
+                                             "deepseek-v4.1-flash-1214 + sonnet-5.6", SHA_A)
+        self.assertIn("Model: keep me", signed)
+        self.assertIn("Verdict: keep this too", signed)
+        self.assertIn("## Review signature", signed)
+        self.assertIsNone(eng.review_signature_problem(signed, SHA_A))
+        empty = eng.render_review_signature("", "DeepSeek 1214 + Sonnet 5.6",
+                                            "deepseek-v4.1-flash-1214 + sonnet-5.6", SHA_A)
+        self.assertIn("## Review signature", empty)
+        self.assertIsNone(eng.review_signature_problem(empty, SHA_A))
+
+    def test_explicit_fix_verdict_is_not_overwritten_at_merge_stage(self):
+        state = eng.empty_state()
+        rec = eng.new_record("SkyLanter/Hermes", 12, "T")
+        rec.update(head_sha=SHA_A, stage="merge", status="pending")
+        rec["deepseek"].update(sha=SHA_A, verdict="pass")
+        rec["sonnet"].update(sha=SHA_A, verdict="pass")
+        state["prs"]["12"] = rec
+        eng.save_state(self.state_path, state)
+        self.fake.prs[12]["body"] = _sig_body(SHA_A).replace("PASS", "FIX")
+        loop = self.make_loop(merge_policy="boss_ok")
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("verdict is not PASS", res["blocked_reason"])
+        self.assertEqual([c for c in self.fake.calls if c[0] == "sign_review"], [])
+        self.assertEqual(self.merges(), [])
+
+    def test_legacy_opus_fix_stage_goes_back_to_review(self):
+        state = eng.empty_state()
+        rec = eng.new_record("SkyLanter/Hermes", 12, "old")
+        rec.update(head_sha=SHA_A, stage="opus_fix", status="pending")
+        rec["deepseek"].update(sha=SHA_A, verdict="fail")
+        rec.pop("sonnet")
+        rec["opus"] = {"sha": SHA_A, "verdict": None, "attempts": 1, "fix_rounds": 0,
+                       "fix_attempts": 0, "notes": "", "last_error": None}
+        state["prs"]["12"] = rec
+        eng.save_state(self.state_path, state)
+        got = eng.load_state(self.state_path)["prs"]["12"]
+        self.assertEqual(got["stage"], "deepseek_review")
+        self.assertEqual(got["status"], "pending")
+
     def test_state_file_written_and_resumed_without_repeating_review(self):
         self.fake.pass_at("deepseek")
         self.fake.pass_at("sonnet")

@@ -358,7 +358,8 @@ class ReviewLoop:
                 if index == len(self.reviewers) - 1:
                     # Every reviewer passed on this exact head SHA. Write the PASS review
                     # signature the merge gate requires; a failed write blocks, never advances.
-                    if self.sign_review is not None and self.merge_policy == "boss_ok":
+                    if self.sign_review is not None and self.merge_policy == "boss_ok" \
+                            and tuple(self.reviewers) == tuple(REVIEWERS):
                         try:
                             self.sign_review(self.pr, sha)
                         except Exception as exc:
@@ -657,44 +658,73 @@ def _z_paths(text: str) -> list:
 
 SIGNATURE_FIELDS = ("Reviewer", "Model", "Commit reviewed", "Date (PT)", "Verdict", "Signed-off")
 SIGNATURE_PLACEHOLDERS = frozenset({"", "todo", "tbd", "n/a", "na", "none", "pending"})
+_SIG_HEADING_RE = re.compile(r"(?im)^[ \t]*##[ \t]*Review signature[ \t]*$")
+
+
+def _split_signature_section(text: str):
+    """Split text into (text through heading, section body, tail after next heading)."""
+    m = _SIG_HEADING_RE.search(text)
+    if not m:
+        return None, None, None
+    start = m.end()
+    nxt = re.search(r"(?m)^[ \t]*#{1,6}[ \t]+\S", text[start:])
+    end = start + nxt.start() if nxt else len(text)
+    return text[:start], text[start:end], text[end:]
 
 
 def parse_review_signature(body: Any) -> dict:
-    """Read the PR body's Review signature block into a {field: value} dict."""
+    """Read the PR body's Review signature section into a {field: value} dict.
+    Only labels inside the '## Review signature' section are matched."""
     text = str(body or "")
+    _, section, _ = _split_signature_section(text)
+    if section is None:
+        return {}
     out = {}
     for label in SIGNATURE_FIELDS:
-        m = re.search(r"(?im)^[ \t]*" + re.escape(label) + r"[ \t]*:[ \t]*(.*)$", text)
+        m = re.search(r"(?im)^[ \t]*" + re.escape(label) + r"[ \t]*:[ \t]*(.*)$", section)
         if m:
             out[label] = m.group(1).strip()
     return out
 
 
 def fill_review_signature(body: Any, fields: Mapping[str, str]) -> str:
-    """Return body with the Review signature block fields filled; appends the block when absent."""
+    """Return body with the Review signature section fields filled; appends the section when absent."""
     text = str(body or "")
+    head, section, tail = _split_signature_section(text)
+    if section is None:
+        if text and not text.endswith("\n"):
+            text += "\n"
+        head = text + ("\n" if text else "") + "## Review signature\n"
+        section = "\n"
+        tail = ""
     for label in SIGNATURE_FIELDS:
         value = str((fields or {}).get(label) or "").strip()
         if not value:
             continue
         pat = re.compile(r"(?im)^([ \t]*" + re.escape(label) + r"[ \t]*:).*$")
-        if pat.search(text):
-            text = pat.sub(lambda m, v=value: "%s %s" % (m.group(1), v), text, count=1)
+        if pat.search(section):
+            section = pat.sub(lambda m, v=value: "%s %s" % (m.group(1), v), section, count=1)
         else:
-            if not text.endswith("\n"):
-                text += "\n"
-            text += "%s: %s\n" % (label, value)
-    if "## Review signature" not in text and not any(
-            line.strip().lower().startswith("reviewer:") for line in text.splitlines()):
-        text = "## Review signature\n\n" + text
-    return text
+            if not section.endswith("\n"):
+                section += "\n"
+            section += "%s: %s\n" % (label, value)
+    return head + section + tail
+
+
+def _now_pt_str() -> str:
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("America/Los_Angeles")
+    except Exception:
+        tz = timezone(timedelta(hours=-8))
+    return datetime.now(tz).strftime("%Y-%m-%d %H:%M PT")
 
 
 def render_review_signature(body: Any, sha: str, date_pt: Optional[str] = None,
                             reviewer: str = "DeepSeek 1214 + Sonnet 5.6",
                             model: str = "deepseek-v4.1-flash-1214 + sonnet-5.6") -> str:
     """Fill the PR body's Review signature block with a PASS signature for this head SHA."""
-    now_pt = date_pt or datetime.now(timezone(timedelta(hours=-8))).strftime("%Y-%m-%d %H:%M PT")
+    now_pt = date_pt or _now_pt_str()
     return fill_review_signature(body, {
         "Reviewer": reviewer, "Model": model, "Commit reviewed": str(sha or "").strip().lower(),
         "Date (PT)": now_pt, "Verdict": "PASS", "Signed-off": reviewer,

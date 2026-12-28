@@ -80,7 +80,7 @@ def default_config(script_dir):
         for rv in data.get("reviewers") or []:
             name = str(rv.get("name") or "").lower()
             key = ("deepseek" if "deepseek" in name else
-                   "sonnet" if ("sonnet" in name or "opus" in name or "claude" in name) else None)
+                   "sonnet" if "sonnet" in name else None)  # never map opus/claude onto sonnet
             if key and key not in cfg.get("reviewers", {}):
                 cfg.setdefault("reviewers", {})[key] = dict(rv)
     # merge_policy is NEVER read from reviewer.json: one file edit would flip every PR's merge
@@ -164,8 +164,15 @@ class LiveAdapters:
             raise AdapterError(f"PR #{number} head is {pre_sha[:12] or 'unknown'}, "
                                f"not the reviewed SHA {want[:12]}; refusing to sign")
         rv_cfg = self.cfg.get("reviewers") or {}
-        ds = (rv_cfg.get("deepseek") or {}).get("model") or "deepseek-v4.1-flash-1214"
-        sn = (rv_cfg.get("sonnet") or {}).get("model") or "sonnet-5.6"
+        ds_cfg = rv_cfg.get("deepseek") or {}
+        sn_cfg = rv_cfg.get("sonnet") or {}
+        ds = ds_cfg.get("model") or "deepseek-v4.1-flash-1214"
+        sn = sn_cfg.get("model") or "sonnet-5.6"
+        # The signature certifies DeepSeek 1214 and Sonnet 5.6: refuse to sign when the
+        # configured reviewers are anything else.
+        if ds != "deepseek-v4.1-flash-1214" or sn != "sonnet-5.6":
+            raise AdapterError(f"refusing to sign: configured reviewers {ds!r} + {sn!r} "
+                               "are not the required deepseek-v4.1-flash-1214 + sonnet-5.6")
         # Render from the FRESH body read immediately before the edit so no newer PR body
         # edit (for example a Boss OK line) is overwritten.
         body = engine.render_review_signature(
