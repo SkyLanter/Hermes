@@ -146,6 +146,26 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: "3.12"
+          python-version: "3.14"
+      # The patched-import integration tests need a real hermes-agent gateway tree (the PR only
+      # carries the patch and the self-heal module). Clone the upstream tree at a pinned commit
+      # and point HERMES_AGENT_ROOT at it, so those tests execute on hosted CI instead of skipping.
+      - name: Check out hermes-agent gateway tree (pinned)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: c762b1a57d6a37b6cafa0aca3e25be81946ea732
+          path: .ci/hermes-agent
+          persist-credentials: false
+      - name: Install gateway import dependencies
+        run: python -m pip install --disable-pip-version-check ruamel.yaml packaging python-dotenv pyyaml
       - name: Run gateway state self-heal tests
-        run: python -m unittest discover -s payload/hermes-agent/gateway-state-selfheal -p "test_*.py" -v
+        env:
+          HERMES_AGENT_ROOT: ${{ github.workspace }}/.ci/hermes-agent
+        run: |
+          set -euo pipefail
+          python -m unittest discover -s payload/hermes-agent/gateway-state-selfheal -p "test_*.py" -v 2>&1 | tee selfheal-tests.log
+          if grep -q "skipped" selfheal-tests.log; then
+            echo "gateway-state-selfheal tests were skipped; the hermes-agent gateway tree under HERMES_AGENT_ROOT is required" >&2
+            exit 1
+          fi
