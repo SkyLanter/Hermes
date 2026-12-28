@@ -15,7 +15,8 @@ SIG = ("Reviewer: r1\nModel: opus\nCommit reviewed: {sha}\nDate (PT): 2026-12-26
 
 def pr(n=12, sha=SHA, **k):
     d = {"number": n, "state": "OPEN", "isDraft": False, "headRefOid": sha,
-         "baseRefName": "main", "files": ["orchestrator/x.py"], "boss_ok": True, "boss_ok_sha": sha}
+         "baseRefName": "main", "files": ["orchestrator/x.py"], "boss_ok": True, "boss_ok_sha": sha,
+         "mergeable": True, "mergeStateStatus": "CLEAN"}
     d.update(k)
     return d
 

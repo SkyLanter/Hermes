@@ -737,6 +737,7 @@ class LiveAdapterTests(unittest.TestCase):
     def _pr_json(self, body="", author="SkyLanter", comments=None):
         return json.dumps({"number": 42, "title": "T", "state": "OPEN", "isDraft": False,
                            "headRefOid": SHA_A, "mergedAt": None, "body": body,
+                           "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
                            "author": {"login": author}, "comments": comments or [],
                            "statusCheckRollup": []})
 
@@ -822,6 +823,75 @@ class LiveAdapterTests(unittest.TestCase):
         self.assertEqual(seen["argv"][:3], ["gh", "pr", "edit"])
         self.assertIn(body, signed)
         self.assertIn("Verdict: PASS", signed)
+        self.assertIsNone(self.cli.engine.review_signature_problem(signed, SHA_A))
+
+    def test_sign_review_keeps_body_edit_made_after_tick_start(self):
+        from unittest import mock
+        stale = "Body captured at tick start\n"
+        fresh = stale + f"Boss OK: {SHA_A}\n"
+        pr = self._get_pr(self._pr_json(body=stale, author="SkyLanter"))
+        seen = {}
+
+        class R:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def fake_run(argv, timeout, cwd=None, stdin_text=None, env=None):
+            seen["stdin"] = stdin_text
+            return R()
+
+        calls = {"n": 0}
+
+        def fake_gh(args, timeout=90):
+            if "body,headRefOid" in args:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return json.dumps({"body": fresh, "headRefOid": SHA_A})
+                return json.dumps({"body": seen.get("stdin") or "", "headRefOid": SHA_A})
+            return json.dumps({"headRefOid": SHA_A})
+
+        with mock.patch.object(self.cli, "_gh", fake_gh), \
+                mock.patch.object(self.cli, "_run", fake_run):
+            res = self.ad.sign_review(42, SHA_A, {"verdict": "pass"}, pr)
+        self.assertTrue(res["signed"])
+        signed = seen["stdin"]
+        self.assertIn("Boss OK: " + SHA_A, signed)
+        self.assertIsNone(self.cli.engine.review_signature_problem(signed, SHA_A))
+
+    def test_sign_review_long_fresh_body_signature_found(self):
+        from unittest import mock
+        fresh = "y" * 25000 + "\nTAIL-AFTER-CAP\n"
+        self.assertGreater(len(fresh), 20000)
+        pr = self._get_pr(self._pr_json(body="short stale body"))
+        seen = {}
+
+        class R:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def fake_run(argv, timeout, cwd=None, stdin_text=None, env=None):
+            seen["stdin"] = stdin_text
+            return R()
+
+        calls = {"n": 0}
+
+        def fake_gh(args, timeout=90):
+            if "body,headRefOid" in args:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return json.dumps({"body": fresh, "headRefOid": SHA_A})
+                return json.dumps({"body": seen.get("stdin") or "", "headRefOid": SHA_A})
+            return json.dumps({"headRefOid": SHA_A})
+
+        with mock.patch.object(self.cli, "_gh", fake_gh), \
+                mock.patch.object(self.cli, "_run", fake_run):
+            res = self.ad.sign_review(42, SHA_A, {"verdict": "pass"}, pr)
+        self.assertTrue(res["signed"])
+        signed = seen["stdin"]
+        self.assertGreater(len(signed), 20000)
+        self.assertIn("TAIL-AFTER-CAP", signed)
         self.assertIsNone(self.cli.engine.review_signature_problem(signed, SHA_A))
 
     def test_review_prompt_gets_capped_body_copy(self):

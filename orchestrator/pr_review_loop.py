@@ -40,6 +40,42 @@ SIGNATURE_FIELDS = ("Reviewer", "Model", "Commit reviewed", "Date (PT)", "Verdic
 SIGNATURE_PLACEHOLDERS = frozenset({"", "todo", "tbd", "n/a", "na", "none", "pending"})
 
 
+def merge_conflict(pr):
+    """True when the PR says the branch conflicts; a conflict is never merged.
+
+    GitHub returns the string enum "MERGEABLE", "CONFLICTING" or "UNKNOWN". Older
+    callers pass the boolean False, so both shapes are treated as a conflict.
+    mergeStateStatus UNKNOWN/DIRTY is not treated as a conflict: it waits instead.
+    """
+    if not isinstance(pr, dict):
+        return False
+    mergeable = pr.get("mergeable")
+    if mergeable is False:
+        return True
+    if str(mergeable).strip().upper() == "CONFLICTING":
+        return True
+    return bool(pr.get("has_conflict") or pr.get("conflict"))
+
+
+def mergeability_unknown(pr):
+    """True when GitHub has not reported a usable mergeable answer yet (wait, never block)."""
+    if not isinstance(pr, dict):
+        return True
+    mergeable = pr.get("mergeable")
+    if isinstance(mergeable, bool):
+        if mergeable is False:
+            return False  # explicit conflict (handled by merge_conflict)
+        state = "MERGEABLE"
+    else:
+        state = str(mergeable or "").strip().upper()
+    if state == "CONFLICTING":
+        return False
+    if state != "MERGEABLE":
+        return True
+    merge_state = str(pr.get("mergeStateStatus") or "").strip().upper()
+    return merge_state in ("UNKNOWN", "DIRTY")
+
+
 _SIG_HEADING_RE = re.compile(r"(?im)^[ \t]*##[ \t]*Review signature[ \t]*$")
 
 
@@ -387,23 +423,10 @@ def merge_gate_reason(rec, pr, sha, cfg):
         if not checks or not all(str(c.get("conclusion") or "").upper() in ("SUCCESS", "SKIPPED", "NEUTRAL")
                                  for c in checks):
             return "checks not green"
-    mergeable = pr.get("mergeable")
-    if mergeable is True:
-        mergeable_state = "MERGEABLE"
-    elif mergeable is False:
-        mergeable_state = "CONFLICTING"
-    else:
-        mergeable_state = str(mergeable or "").strip().upper()
-    if mergeable_state in ("", "UNKNOWN"):
-        # GitHub reports UNKNOWN while it computes mergeability: wait and retry, never block.
-        return "mergeable status unknown"
-    if mergeable_state == "CONFLICTING":
+    if merge_conflict(pr):
         return "merge conflict: PR is not mergeable"
-    if mergeable_state != "MERGEABLE":
-        return "mergeable status unknown"
-    merge_state = str(pr.get("mergeStateStatus") or "").strip().upper()
-    if merge_state in ("UNKNOWN", "DIRTY"):
-        # mergeStateStatus UNKNOWN/DIRTY is ambiguous while GitHub settles: wait, never block.
+    if mergeability_unknown(pr):
+        # GitHub reports UNKNOWN (or False/DIRTY) while it computes mergeability: wait, never block.
         return "mergeable status unknown"
     sig_problem = review_signature_problem(pr.get("body"), sha)
     if sig_problem:
