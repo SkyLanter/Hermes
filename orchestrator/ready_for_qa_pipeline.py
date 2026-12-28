@@ -16,7 +16,8 @@ Rules enforced here:
   current head SHA. A missing, incomplete, stale, wrong-model or out-of-order
   signature never merges.
 - A PR in conflict (mergeable false / DIRTY / CONFLICTING / conflict flag) is
-  held and reported, never merged, even when both reviews passed.
+  sent back to fix and then re-reviewed, never merged while conflicting, even
+  when both reviews passed.
 - A FAIL verdict sends the piece back to the fix stage; the chain re-enters at
   DeepSeek on the new head SHA.
 - Merge needs no Boss OK: the two valid PASS signatures are the gate.
@@ -270,7 +271,8 @@ def evaluate(piece, pr, signatures, checks=None, cfg=None):
         result["reason"] = "head sha missing"
         return result
     if merge_conflict(pr):
-        result["action"] = "hold_conflict"
+        # A merge conflict routes the piece back to fix, then re-review, with no human step.
+        result["action"] = "send_back"
         result["reason"] = "merge conflict"
         result["report"] = True
         return result
@@ -390,3 +392,126 @@ def run_tick(items, signatures, ops, checks_for=None, cfg=None, report=None):
         except Exception as exc:
             out["held"].append({"pr": number, "action": "error", "reason": f"{type(exc).__name__}: {exc}"})
     return out
+
+def drive(piece, pr, signatures, ops, checks_for=None, cfg=None, log=None, max_steps=20):
+    """Run the automatic ready-for-qa chain with real ops until merge or hold.
+
+    No human step: DeepSeek 1214 review, then Sonnet 5.6 review on the same head SHA,
+    then the merge gate. A FAIL verdict or a merge conflict calls ops.fix, takes the
+    new head SHA and re-enters at DeepSeek. Review launches return the new signature
+    (dict or signature text) or None when the review has not finished yet.
+
+    ops: .review(number, sha, reviewer), .fix(number, sha, findings), .merge(number, sha),
+         optional .get_pr(number), optional .conflict_reason(number, sha).
+    Returns {"status": ..., "steps": [...], "history": [...], "head_sha": ..., "merged": bool}.
+    """
+    cfg = cfg or {}
+    pr = dict(pr) if isinstance(pr, dict) else {}
+    number = pr.get("number", piece.get("pr_number"))
+    history = []
+    steps = []
+    merged_sha = None
+
+    def emit(entry):
+        steps.append(entry)
+        line = "step %d: %s%s%s" % (
+            len(steps), entry.get("action"),
+            (" " + entry["reviewer"]) if entry.get("reviewer") else "",
+            (" - " + str(entry["reason"])) if entry.get("reason") else "")
+        history.append(line)
+        if log:
+            try:
+                log(line)
+            except Exception:
+                pass
+
+    for _ in range(max_steps):
+        decision = evaluate(piece, pr, signatures, checks_for(number, str(pr.get("headRefOid") or ""))
+                            if checks_for and number is not None else None, cfg)
+        action = decision["action"]
+        sha = decision.get("head_sha") or str(pr.get("headRefOid") or "")
+        if action == "done":
+            emit({"action": "done", "reason": decision.get("reason")})
+            return {"status": "merged", "merged": True, "steps": steps, "history": history,
+                    "head_sha": sha, "merged_sha": pr.get("mergeCommit") or pr.get("mergedAt")}
+        if action == "wait":
+            emit({"action": "wait", "reason": decision.get("reason"), "head_sha": sha})
+            return {"status": "wait", "merged": False, "steps": steps, "history": history, "head_sha": sha}
+        if action == "run_review":
+            reviewer = decision.get("reviewer")
+            emit({"action": "review", "reviewer": reviewer, "head_sha": sha, "reason": decision.get("reason")})
+            sig = ops.review(number, sha, reviewer)
+            if sig is None:
+                return {"status": "wait", "merged": False, "steps": steps, "history": history, "head_sha": sha}
+            sigs = signatures.setdefault(str(number), {}) if isinstance(signatures, dict) else {}
+            if isinstance(signatures, dict) and str(number) in signatures and not isinstance(signatures[str(number)], dict):
+                signatures[str(number)] = sigs = {}
+            sigs[reviewer] = sig
+            continue
+        if action == "send_back":
+            reason = decision.get("reason") or "review failed"
+            emit({"action": "send_back", "reviewer": decision.get("reviewer"), "head_sha": sha, "reason": reason})
+            new_sha = (ops.fix(number, sha, [reason]) or "").strip()
+            if not new_sha or new_sha == sha:
+                return {"status": "error", "merged": False, "steps": steps, "history": history,
+                        "head_sha": sha, "reason": "fix produced no new head sha"}
+            pr["headRefOid"] = new_sha
+            signatures.pop(str(number), None)
+            if hasattr(ops, "get_pr"):
+                try:
+                    fresh = ops.get_pr(number) or {}
+                    if isinstance(fresh, dict):
+                        pr.update(fresh)
+                except Exception:
+                    pass
+            pr["headRefOid"] = new_sha
+            pr["state"] = "OPEN"
+            pr["merged"] = False
+            emit({"action": "fix", "head_sha": new_sha, "reason": "new head %s" % new_sha[:12]})
+            continue
+        if action == "merge":
+            emit({"action": "merge", "head_sha": sha})
+            try:
+                res = ops.merge(number, sha) or {}
+            except Exception as exc:
+                res = {"merged": False, "reason": "%s: %s" % (type(exc).__name__, exc)}
+            confirmed = bool(res.get("merged"))
+            if confirmed and hasattr(ops, "get_pr"):
+                after = ops.get_pr(number) or {}
+                confirmed = bool(after.get("merged") or str(after.get("state") or "").upper() == "MERGED")
+            if confirmed:
+                emit({"action": "merged", "head_sha": sha})
+                return {"status": "merged", "merged": True, "steps": steps, "history": history,
+                        "head_sha": sha, "merged_sha": res.get("merged_sha") or res.get("sha")}
+            reason = str(res.get("reason") or "merge not confirmed")
+            if "conflict" in reason.lower():
+                emit({"action": "send_back", "head_sha": sha, "reason": reason})
+                new_sha = (ops.fix(number, sha, [reason]) or "").strip()
+                if not new_sha or new_sha == sha:
+                    return {"status": "error", "merged": False, "steps": steps, "history": history,
+                            "head_sha": sha, "reason": "conflict fix produced no new head sha"}
+                pr["headRefOid"] = new_sha
+                signatures.pop(str(number), None)
+                if hasattr(ops, "get_pr"):
+                    try:
+                        fresh = ops.get_pr(number) or {}
+                        if isinstance(fresh, dict):
+                            pr.update(fresh)
+                    except Exception:
+                        pass
+                pr["headRefOid"] = new_sha
+                pr["state"] = "OPEN"
+                pr["merged"] = False
+                emit({"action": "fix", "head_sha": new_sha, "reason": "conflict fix new head %s" % new_sha[:12]})
+                continue
+            return {"status": "held", "merged": False, "steps": steps, "history": history,
+                    "head_sha": sha, "reason": reason}
+        if action in ("hold_conflict", "hold_invalid_signature"):
+            emit({"action": action, "head_sha": sha, "reason": decision.get("reason")})
+            return {"status": "held", "merged": False, "steps": steps, "history": history,
+                    "head_sha": sha, "reason": decision.get("reason")}
+        emit({"action": action, "head_sha": sha, "reason": decision.get("reason")})
+        return {"status": "held", "merged": False, "steps": steps, "history": history,
+                "head_sha": sha, "reason": decision.get("reason")}
+    return {"status": "held", "merged": False, "steps": steps, "history": history,
+            "head_sha": str(pr.get("headRefOid") or ""), "reason": "max steps reached"}

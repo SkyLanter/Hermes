@@ -62,6 +62,11 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 PASS = "PASS"
 FAIL = "FAIL"
 REVIEWERS = ("deepseek-1214", "opus-5.6")
+# Automatic ready-for-qa chain (no human step): DeepSeek 1214, then Sonnet 5.6.
+AUTO_REVIEWERS = ("deepseek-1214", "sonnet-5.6")
+DEFAULT_REVIEWER_CMD_2_SONNET = (
+    'claude -p --model claude-sonnet-5-6 --tools "" --strict-mcp-config --no-session-persistence'
+)
 DIFF_CAP = 120_000
 PROMPT_HEAD = (
     "You are the Reviewer. No tools. Check the pull request diff for bugs, missed "
@@ -275,6 +280,8 @@ class ReviewLoop:
         reviewers: Sequence[str] = REVIEWERS,
         write_report: Optional[Callable[[str], None]] = None,
         state_file: Optional[str] = None,
+        auto_chain: bool = False,
+        conflict_reason_fn: Optional[Callable[[int, str], Optional[str]]] = None,
     ) -> None:
         self.pr = int(pr)
         self.resolve_head = resolve_head
@@ -287,6 +294,8 @@ class ReviewLoop:
             raise ValueError("both reviewers are required; a single reviewer never merges")
         self.write_report = write_report
         self.state_file = state_file
+        self.auto_chain = bool(auto_chain)
+        self.conflict_reason_fn = conflict_reason_fn
 
     def _failed(self, sha: Optional[str], rounds: int, fixes: int, line: str,
                 history: list) -> LoopResult:
@@ -344,33 +353,55 @@ class ReviewLoop:
                                         "PR #%d blocked: head moved from %s to %s after %s passed"
                                         % (self.pr, sha[:12], (live_now or "unknown")[:12], name),
                                         history)
+                go_fix = False
                 if index == len(self.reviewers) - 1:
                     # Every reviewer passed on this exact head SHA.
-                    try:
-                        merged = _as_merge(self.merge(self.pr, sha), sha)
-                    except Exception as exc:
-                        return self._failed(sha, rounds, fixes,
-                                            "PR #%d blocked: merge failed for %s: %s"
-                                            % (self.pr, sha[:12], exc), history)
-                    if not merged.merged or not merged.sha:
-                        return self._failed(sha, rounds, fixes,
-                                            "PR #%d blocked: merge failed for %s: %s"
-                                            % (self.pr, sha[:12], merged.reason or "not merged"),
-                                            history)
-                    line = "PR #%d merged: rounds=%d findings_fixed=%d sha=%s" % (
-                        self.pr, rounds, fixes, merged.sha)
-                    history.append(line)
-                    if self.state_file:
-                        state["prs"].pop(str(self.pr), None)
-                        save_state(self.state_file, state)
-                    if self.write_report:
+                    conflict = None
+                    if self.auto_chain and self.conflict_reason_fn:
                         try:
-                            self.write_report(line)
-                        except Exception:
-                            pass
-                    return LoopResult(self.pr, "merged", merged.sha, rounds, fixes, line, history)
-                index += 1
-                continue
+                            conflict = self.conflict_reason_fn(self.pr, sha)
+                        except Exception as exc:
+                            conflict = "conflict check failed: %s" % exc
+                    if conflict:
+                        # Merge conflict routes the piece back to fix, then re-review.
+                        history.append("round %d: merge conflict on %s -> fix and re-review"
+                                       % (rounds, sha[:12]))
+                        outcome = ReviewOutcome(FAIL, ("merge conflict: %s" % conflict,))
+                        go_fix = True
+                    else:
+                        try:
+                            merged = _as_merge(self.merge(self.pr, sha), sha)
+                        except Exception as exc:
+                            return self._failed(sha, rounds, fixes,
+                                                "PR #%d blocked: merge failed for %s: %s"
+                                                % (self.pr, sha[:12], exc), history)
+                        if merged.merged and merged.sha:
+                            line = "PR #%d merged: rounds=%d findings_fixed=%d sha=%s" % (
+                                self.pr, rounds, fixes, merged.sha)
+                            history.append(line)
+                            if self.state_file:
+                                state["prs"].pop(str(self.pr), None)
+                                save_state(self.state_file, state)
+                            if self.write_report:
+                                try:
+                                    self.write_report(line)
+                                except Exception:
+                                    pass
+                            return LoopResult(self.pr, "merged", merged.sha, rounds, fixes, line, history)
+                        reason = merged.reason or "not merged"
+                        if self.auto_chain and "conflict" in str(reason).lower():
+                            # Merge step saw a conflict: fix and re-review, no human step.
+                            history.append("round %d: merge conflict at merge step on %s -> fix and re-review"
+                                           % (rounds, sha[:12]))
+                            outcome = ReviewOutcome(FAIL, ("merge conflict: %s" % reason,))
+                            go_fix = True
+                        else:
+                            return self._failed(sha, rounds, fixes,
+                                                "PR #%d blocked: merge failed for %s: %s"
+                                                % (self.pr, sha[:12], reason), history)
+                if not go_fix:
+                    index += 1
+                    continue
 
             # FAIL: fix and re-review, bounded by max_fix_rounds.
             if fix_rounds >= self.max_fix_rounds:
@@ -641,13 +672,15 @@ class LiveAdapters:
                  reviewer_cmds: Optional[Mapping[str, str]] = None,
                  fix_cmd: Optional[str] = None, merge_cmd: Optional[str] = None,
                  review_timeout: int = 1500, fix_timeout: int = 1800,
-                 boss_ok_sha: str = "") -> None:
+                 boss_ok_sha: str = "", auto_chain: bool = False) -> None:
         self.boss_ok_sha = str(boss_ok_sha or "").strip().lower()
+        self.auto_chain = bool(auto_chain)
         self.repo_dir = repo_dir
         self.gh_repo = gh_repo or ""
         self.reviewer_cmds = dict(reviewer_cmds or {
             "deepseek-1214": DEFAULT_REVIEWER_CMD_1,
             "opus-5.6": DEFAULT_REVIEWER_CMD_2,
+            "sonnet-5.6": DEFAULT_REVIEWER_CMD_2_SONNET,
         })
         self.fix_cmd = fix_cmd or DEFAULT_FIX_CMD
         self.merge_cmd = merge_cmd or DEFAULT_MERGE_CMD
@@ -1130,14 +1163,36 @@ class LiveAdapters:
         fixed = len(findings) if new_sha != sha else 0
         return FixOutcome(sha=new_sha, findings_fixed=fixed)
 
+    def conflict_reason(self, pr: int, sha: str) -> Optional[str]:
+        """Merge conflict reason for the PR at this head (None when it merges cleanly)."""
+        out = _gh(self.repo_dir, self.gh_repo,
+                  ["pr", "view", str(pr), "--json", "mergeable,mergeStateStatus"])
+        try:
+            data = json.loads(out)
+        except ValueError:
+            return None
+        mergeable = data.get("mergeable")
+        state = str(data.get("mergeStateStatus") or "").strip().upper()
+        if mergeable is False or str(mergeable).strip().upper() == "CONFLICTING" or state in ("DIRTY", "CONFLICTING"):
+            return "PR #%d conflicts with main (mergeable=%s, mergeStateStatus=%s)" % (
+                pr, mergeable, state or "unknown")
+        return None
+
     def merge(self, pr: int, sha: str) -> MergeOutcome:
         # Boss OK gate: never merge without Boss naming this exact full 40 hex head SHA.
-        ok = self.boss_ok_sha
+        # The automatic ready-for-qa chain (auto_chain) replaces the human gate with
+        # the two valid reviewer signatures on the same head SHA plus a conflict check.
         cur = str(sha or "").strip().lower()
-        if not ok or not _is_hex_sha(ok) or cur != ok:
-            return MergeOutcome(False, None,
-                                "merge blocked: Boss OK naming this exact full head SHA is required "
-                                "(--boss-ok-sha <40 hex sha> or REVIEW_LOOP_BOSS_OK_SHA)")
+        if not self.auto_chain:
+            ok = self.boss_ok_sha
+            if not ok or not _is_hex_sha(ok) or cur != ok:
+                return MergeOutcome(False, None,
+                                    "merge blocked: Boss OK naming this exact full head SHA is required "
+                                    "(--boss-ok-sha <40 hex sha> or REVIEW_LOOP_BOSS_OK_SHA)")
+        else:
+            conflict = self.conflict_reason(pr, sha)
+            if conflict:
+                return MergeOutcome(False, None, "merge conflict: %s" % conflict)
         live = (self.resolve_head(pr) or "").strip()
         if live != sha:
             return MergeOutcome(False, None,
@@ -1269,6 +1324,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="argv template for the merge step")
     parser.add_argument("--boss-ok-sha", default=os.environ.get("REVIEW_LOOP_BOSS_OK_SHA", ""),
                         help="head SHA Boss approved for merge (required before any merge runs)")
+    parser.add_argument("--auto-chain", action="store_true",
+                        default=os.environ.get("REVIEW_LOOP_AUTO_CHAIN", "") not in ("", "0", "false", "False"),
+                        help="ready-for-qa auto chain: DeepSeek 1214 then Sonnet 5.6 on the same "
+                             "head SHA, merge on both PASS with no Boss OK, fix and re-review on "
+                             "FAIL or merge conflict")
     parser.add_argument("--report-file", default="", help="append the report line to this file")
     parser.add_argument("--state-file",
                         default=os.environ.get("REVIEW_LOOP_STATE_FILE", ""),
@@ -1289,13 +1349,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not Path(args.repo).is_dir():
         print("review_loop: --repo not a directory: %s" % args.repo, file=sys.stderr)
         return 1
+    reviewers = AUTO_REVIEWERS if args.auto_chain else REVIEWERS
+    cmd2 = args.reviewer_cmd_2
+    if args.auto_chain and cmd2 == DEFAULT_REVIEWER_CMD_2:
+        cmd2 = DEFAULT_REVIEWER_CMD_2_SONNET  # Sonnet 5.6 replaces Opus 5.6 in the auto chain
     adapters = LiveAdapters(
         repo_dir=args.repo,
         gh_repo=args.gh_repo,
-        reviewer_cmds={REVIEWERS[0]: args.reviewer_cmd_1, REVIEWERS[1]: args.reviewer_cmd_2},
+        reviewer_cmds={reviewers[0]: args.reviewer_cmd_1, reviewers[1]: cmd2},
         fix_cmd=args.fix_cmd,
         merge_cmd=args.merge_cmd,
         boss_ok_sha=args.boss_ok_sha,
+        auto_chain=args.auto_chain,
     )
     state_file = args.state_file or default_state_file(args.repo)
     loop = ReviewLoop(
@@ -1305,8 +1370,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         apply_fix=adapters.apply_fix,
         merge=adapters.merge,
         max_fix_rounds=args.max_fix_rounds,
+        reviewers=reviewers,
         write_report=report_appender(args.report_file),
         state_file=state_file,
+        auto_chain=args.auto_chain,
+        conflict_reason_fn=adapters.conflict_reason if args.auto_chain else None,
     )
     result = loop.run()
     if result.status != "merged":

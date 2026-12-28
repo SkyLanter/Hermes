@@ -576,19 +576,19 @@ def trigger_review_loop(pr, *, repo_dir=None, state_root=None, roster=None, conf
         base["reason"] = "not priority"
         return base
     if _merge_conflict(pr_view):
+        # A merge conflict routes the piece back to fix and re-review (no human step):
+        # record the conflict in state and launch the auto chain, whose fixer resolves it.
         at = time.time() if now is None else now
         spath = _state_path(state_root, config)
         state, err = _load_state(spath)
         if state is not None and number is not None:
             state.setdefault("holds", {})[pending_key(repo, number)] = {
-                "pr": number, "repo": repo, "event": event, "reason": "merge conflict",
+                "pr": number, "repo": repo, "event": event, "reason": "merge conflict; fix and re-review",
                 "at": at, "mergeable": pr_view.get("mergeable"),
                 "mergeStateStatus": pr_view.get("mergeStateStatus")}
             _save_state(spath, state)
         if log:
-            log(f"REVIEW-HOOK pr #{number} {event}: merge conflict; held, not launched")
-        base["reason"] = "merge conflict"
-        return base
+            log(f"REVIEW-HOOK pr #{number} {event}: merge conflict; launching fix and re-review")
     at = time.time() if now is None else now
     spath = _state_path(state_root, config)
     sha = pr_sha(pr_view) or ((info or {}).get("sha") or "") or (sha_lookup or lookup_head_sha)(repo, number)
@@ -659,7 +659,7 @@ def trigger_review_loop(pr, *, repo_dir=None, state_root=None, roster=None, conf
     _save_state(spath, state)
     try:
         res = (launcher or _launch_detached)(argv, cwd=str(repo_dir), log_path=log_path,
-                                             timeout_s=int(config.get("timeout_s") or 1800))
+                                             timeout_s=int(config.get("timeout_s") or 1800)) or {}
         pid = int(res.get("pid")) if res.get("pid") else None
         rc = res.get("rc")
         rec.update(status="started", pid=pid, rc=rc, log=res.get("log") or log_path, started_at=at)

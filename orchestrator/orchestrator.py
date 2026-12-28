@@ -2158,9 +2158,13 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
         save_plan(root, plan, old=prev, cache=cache)
         if new_state == "done" and prev.get("state") != "done":  # post-job path: auto-start review loop
             try:
-                review_loop_hook.on_job_done(root, plan, log=log)
+                # Every piece that finishes at ready-for-qa enters the automatic chain
+                # (DeepSeek 1214 then Sonnet 5.6 then merge gate), not only priority PRs.
+                for done_pr in plan.get("opened_prs") or []:
+                    if isinstance(done_pr, dict):
+                        review_loop_hook.on_ready_for_qa(root, done_pr, log=log)
             except Exception as e:
-                log(f"REVIEW-HOOK job_done failed for {plan.get('work_id')}: {type(e).__name__}: {e}")
+                log(f"REVIEW-HOOK ready_for_qa failed for {plan.get('work_id')}: {type(e).__name__}: {e}")
 
     # Priority review loop: retry failed or stale launches on every tick (with backoff).
     try:
