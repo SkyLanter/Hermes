@@ -148,12 +148,14 @@ class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
 def spawn_job_process(cmd, cwd, env, stdout=None, stderr=None):
     """Popen a job process, falling back without CREATE_BREAKAWAY_FROM_JOB when the worker itself runs
     inside a job that forbids breakaway (WinError 5 Access is denied), instead of failing every launch."""
+    flags = CREATE_FLAGS if os.name == "nt" else 0
     try:
         return subprocess.Popen(cmd, cwd=cwd, env=env, stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL,
-                                creationflags=CREATE_FLAGS)
+                                creationflags=flags)
     except PermissionError:
+        retry_flags = (CREATE_FLAGS & ~BREAKAWAY_FLAG) if os.name == "nt" else 0
         return subprocess.Popen(cmd, cwd=cwd, env=env, stdout=stdout, stderr=stderr, stdin=subprocess.DEVNULL,
-                                creationflags=CREATE_FLAGS & ~BREAKAWAY_FLAG)
+                                creationflags=retry_flags)
 
 
 def create_process_job(pid) -> int:

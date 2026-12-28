@@ -297,6 +297,7 @@ class TestWindowsProcessLifecycle(WorkerLifecycleBase):
 
 
 class TestLifecycleLogic(WorkerLifecycleBase):
+    @unittest.skipUnless(WIN, "Windows Job Objects required")
     def test_k_spawn_job_process_survives_restricted_parent_job(self):
         w = self.w
         proc = w.spawn_job_process([sys.executable, "-c", "print(42)"], str(self.tmp), dict(os.environ), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
