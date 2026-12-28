@@ -181,17 +181,10 @@ def register(ctx):
     recent_messages = {}
 
     def _llm_event_id(text):
-        # If the unclaimed gateway event was already delivered, this LLM call may be a
-        # new same-text message (must not be lost): mint a fresh id instead of pairing.
-        hit = recent_messages.get(_msg_hash(text))
-        force_new = False
-        guard = getattr(engine, "guard", None)
-        if hit and hit[2] is None and guard is not None:
-            try:
-                force_new = bool(guard.is_seen(hit[1]))
-            except Exception:
-                force_new = False
-        return _msg_event_id(text, recent=recent_messages, role="llm", force_new=force_new)
+        # Keep the id stable: if the engine already delivered or consumed the gateway
+        # event before this LLM hook runs, reusing its id lets the guard drop the second
+        # nudge instead of firing an extra wake for the same message.
+        return _msg_event_id(text, recent=recent_messages, role="llm")
 
     def pre_llm_call(user_message=None, platform=None, **_kw):
         try:

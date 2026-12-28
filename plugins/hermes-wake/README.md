@@ -76,14 +76,15 @@ What is new and what is a guard on existing behavior:
    kept as is and covered by a regression test.
 3. New fix: quiet-hour exemptions fire once per source per PT quiet night. Keys (todo id
    + due date + night date, background id + text hash + night date, session line text +
-   night date, snapshot flag) are kept in `quiet_exempt_seen` in insertion order
+   night date, snapshot flag + night date) are kept in `quiet_exempt_seen` in insertion order
    (newest 512) and persisted across restart, so an old overdue todo or stale "finished
    report" line no longer wakes every tick; a still-open todo wakes once on the next
    night. The night date is the PT date the quiet window started (`quiet_night_anchor`),
    so 23:30 and 00:30 PT in the same quiet window share one key and a source wakes at
    most once across midnight. Keys are
-   recorded only after a successful delivery, so a refused wake is retried. A flag key is
-   cleared and saved when the flag turns off, so true -> false -> true wakes again even
+   recorded only after a successful delivery, so a refused wake is retried. A still-true
+   snapshot flag wakes once per PT night like the other sources. Flag keys (for all nights)
+   are cleared and saved when the flag turns off, so true -> false -> true wakes again even
    after reload. A session line key ignores the heading, so the engine's own wake
    write-back repeating a line under a new "(wake)" heading stays quiet the same night.
    A new due item, changed item or new flag still wakes once.
@@ -91,12 +92,13 @@ What is new and what is a guard on existing behavior:
    timestamp nonce. The gateway hook creates the id and the LLM hook claims it (pairing
    window 300 s). A repeated gateway receipt after the earlier id was claimed, or later
    than 10 s, gets a fresh id; an LLM-only repeat later than 10 s after its claim is a
-   new event too. An unclaimed gateway id that the engine already delivered is not
-   paired, so a new same-text LLM-only message is never swallowed as a duplicate.
+   new event too. The LLM hook always reuses the gateway id while it is unclaimed, even
+   when the engine already delivered or consumed that gateway event, so the guard drops
+   the second nudge and one message never causes an extra wake.
    "todo" or "subs" sent again is a new event instead of a permanent duplicate (main's
    content hash dropped repeats forever). One-argument calls use a module-level cache
    pruned to 64 entries.
-5. Regression tests: `tests/test_wake_event_reporting.py` (37 cases). On main before the
+5. Regression tests: `tests/test_wake_event_reporting.py` (38 cases). On main before the
    fix the quiet-exemption and boss-message cases fail or error; deferred, burst,
    consumed-nudge, duplicate-log, failed-delivery and bounded-log cases pass on main too
    and guard that behavior. The nudge path marks an event seen only after a successful

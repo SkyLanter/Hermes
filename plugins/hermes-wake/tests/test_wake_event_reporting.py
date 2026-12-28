@@ -498,6 +498,8 @@ class QuietExemptionRepeatTest(EventBase):
         after_midnight = e.poll()
         self.assertFalse(after_midnight["fired"])
         self.assertEqual(after_midnight["suppressed"], "quiet_hours")
+        now[0] = pt_ts(0, 30, day=26)
+        self.assertFalse(e.poll()["fired"])
         now[0] = pt_ts(1, 0, day=26)
         self.assertFalse(e.poll()["fired"])
         now[0] = pt_ts(6, 30, day=26)
@@ -532,6 +534,31 @@ class QuietExemptionRepeatTest(EventBase):
         self.assertIn("quiet_exemption:finished_report", second["changes"])
         self.assertEqual(len(self.sink.calls), 2)
 
+    def test_snapshot_flag_wakes_once_per_night_across_midnight(self):
+        snap = dict(self.snap, quiet_exempt={"finished_report": True})
+        now = [pt_ts(23, 30)]
+        e = self.eng(now, snap=snap)
+        e.poll()
+        now[0] += 300
+        first = e.poll()
+        self.assertTrue(first["fired"])
+        self.assertIn("quiet_exemption:finished_report", first["changes"])
+        # Same quiet night after midnight: the flag is still true but the night key is used.
+        now[0] = pt_ts(0, 30, day=26)
+        after_midnight = e.poll()
+        self.assertFalse(after_midnight["fired"])
+        self.assertEqual(after_midnight["suppressed"], "quiet_hours")
+        # Next PT night: the still-true flag wakes once again, then stays quiet.
+        now[0] = pt_ts(23, 30, day=26)
+        second_night = e.poll()
+        self.assertTrue(second_night["fired"])
+        self.assertIn("quiet_exemption:finished_report", second_night["changes"])
+        now[0] += 300
+        self.assertFalse(e.poll()["fired"])
+        now[0] = pt_ts(0, 30, day=27)
+        self.assertFalse(e.poll()["fired"])
+        self.assertEqual(len(self.sink.calls), 2)
+
     def test_popped_snapshot_flag_persists_across_reload(self):
         class PopOnlyEngine(E.WakeEngine):
             def _suppressed(self, *args, **kwargs):
@@ -555,7 +582,8 @@ class QuietExemptionRepeatTest(EventBase):
         now[0] += 300
         self.assertFalse(e.poll()["fired"])
         saved = json.loads(Path(state).read_text(encoding="utf-8"))["quiet_exempt_seen"]
-        self.assertNotIn("flag:finished_report", saved)
+        self.assertFalse([k for k in saved if str(k).startswith("flag:finished_report")],
+                         "flag key for every night must be cleared when the flag turns off")
         # Reload with the flag true again: true -> false -> true must wake again.
         snap["quiet_exempt"] = {"finished_report": True}
         now[0] += 300
@@ -772,7 +800,7 @@ class LlmHookRepeatTest(unittest.TestCase):
         self.assertEqual(len(ids), 2)
         self.assertNotEqual(ids[0], ids[1])
 
-    def test_unclaimed_gateway_id_already_seen_not_reused_by_llm_only_message(self):
+    def test_delivered_gateway_id_reused_by_llm_hook_so_no_second_wake(self):
         seen = set()
 
         class _Guard:
@@ -782,13 +810,13 @@ class LlmHookRepeatTest(unittest.TestCase):
         self.engine.guard = _Guard()
         self.gw(event=_HookEvent("todo"))
         first = self.ids()[0]
-        seen.add(first)  # gateway nudge for the first message was already delivered
+        seen.add(first)  # gateway nudge for the same message already delivered by the engine
         self.now[0] = 1100.0
-        self.llm(user_message="todo")  # new same-text message whose gateway hook did not run
+        self.llm(user_message="todo")  # LLM hook for that same message runs after delivery
         ids = self.ids()
         self.assertEqual(len(ids), 2)
-        self.assertNotEqual(ids[0], ids[1],
-                            "an already delivered gateway id must not swallow a new LLM-only message")
+        self.assertEqual(ids[0], ids[1],
+                         "same message must keep one id so the guard drops the second nudge")
 
     def test_llm_hook_retry_inside_10s_reuses_id(self):
         self.llm(user_message="todo")

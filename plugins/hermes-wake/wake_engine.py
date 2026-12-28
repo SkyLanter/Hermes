@@ -1047,29 +1047,47 @@ def quiet_night_anchor(today, quiet_start_hour=22, quiet_end_hour=7):
     return day
 
 
+def _pop_key_prefix(mapping, prefix):
+    """Drop every key equal to `prefix` or starting with `prefix:` (all night dates)."""
+    popped = False
+    for key in list(mapping):
+        k = str(key)
+        if k == prefix or k.startswith(prefix + ":"):
+            mapping.pop(key, None)
+            popped = True
+    return popped
+
+
 def quiet_exemption_entries(note, snapshot, nudge_detail="", today=None,
-                            quiet_start_hour=22, quiet_end_hour=7):
+                            quiet_start_hour=22, quiet_end_hour=7, night_day=None):
     """Return (tag, key) pairs for quiet-hour exemptions.
 
     The key names one persistent source (a todo id + due date, a background item
     id + text hash, a snapshot flag), so the engine can fire each exemption wake
     once and not every timer tick for the rest of the night. A key of None marks a
     one-shot source (scan decision, nudge detail) that the caller already consumed.
-    `today` may be a date or a datetime; a datetime is anchored to the quiet night
-    so 23:30 and 00:30 PT share one key.
+    `today` is the real PT calendar date used for the `due <= today` check (a date
+    or a datetime; its calendar date is used). The keys use a separate `night_day`
+    date, the PT date the quiet night started, so 23:30 and 00:30 PT in one quiet
+    window share a key and a source wakes at most once across midnight. When
+    `night_day` is omitted it is anchored from a datetime `today` (or equals a
+    date `today`).
     """
     entries = []
     today = today or date.today()
     cal_today = today.date() if isinstance(today, datetime) else today
-    night_day = quiet_night_anchor(today, quiet_start_hour, quiet_end_hour)
-    today_iso = night_day.isoformat()  # PT quiet-night anchor: one wake per night across midnight
+    if night_day is None:
+        night_day = quiet_night_anchor(today, quiet_start_hour, quiet_end_hour)
+    elif isinstance(night_day, datetime):
+        night_day = night_day.date()
+    night_iso = night_day.isoformat()  # PT quiet-night anchor: one wake per night across midnight
     snap = snapshot if isinstance(snapshot, dict) else {}
     exempt = snap.get("quiet_exempt") or snap.get("exemptions") or {}
     if isinstance(exempt, dict):
         if exempt.get("finished_report"):
-            entries.append(("quiet_exemption:finished_report", "flag:finished_report"))
+            entries.append(("quiet_exemption:finished_report", "flag:finished_report:%s" % night_iso))
         if exempt.get("due_item"):
-            entries.append(("quiet_exemption:due_item", "flag:due_item"))
+            entries.append(("quiet_exemption:due_item", "flag:due_item:%s" % night_iso))
     blob = str(nudge_detail or "").lower()
     if "finished report" in blob:
         entries.append(("quiet_exemption:finished_report", None))
@@ -1080,7 +1098,7 @@ def quiet_exemption_entries(note, snapshot, nudge_detail="", today=None,
             text = str(getattr(b, "text", ""))
             if "finished report" in text.lower():
                 entries.append(("quiet_exemption:finished_report",
-                                "bg:%s:%s:%s" % (getattr(b, "id", ""), _sha(text, 12), today_iso)))
+                                "bg:%s:%s:%s" % (getattr(b, "id", ""), _sha(text, 12), night_iso)))
         for sn in getattr(note, "session_notes", []) or []:
             # Key each matching line by its text and PT date, not by its session heading:
             # an engine write-back that repeats a line under a new "(wake)" / "(timer)"
@@ -1090,7 +1108,7 @@ def quiet_exemption_entries(note, snapshot, nudge_detail="", today=None,
                 line_text = str(line)
                 if "finished report" in line_text.lower():
                     entries.append(("quiet_exemption:finished_report",
-                                    "session:%s:%s" % (_sha(line_text.strip(), 16), today_iso)))
+                                    "session:%s:%s" % (_sha(line_text.strip(), 16), night_iso)))
         for todo in getattr(note, "todos", []) or []:
             due = str(getattr(todo, "due", "none"))
             status = str(getattr(todo, "status", "open"))
@@ -1098,7 +1116,7 @@ def quiet_exemption_entries(note, snapshot, nudge_detail="", today=None,
                 try:
                     if date.fromisoformat(due) <= cal_today:
                         entries.append(("quiet_exemption:due_item",
-                                        "due:%s:%s:%s" % (getattr(todo, "id", ""), due, today_iso)))
+                                        "due:%s:%s:%s" % (getattr(todo, "id", ""), due, night_iso)))
                 except ValueError:
                     pass
     return entries
@@ -1417,10 +1435,10 @@ class WakeEngine:
         flagged = False
         if isinstance(exempt_now, dict):
             if not exempt_now.get("finished_report"):
-                if self.quiet_exempt_seen.pop("flag:finished_report", None) is not None:
+                if _pop_key_prefix(self.quiet_exempt_seen, "flag:finished_report"):
                     flagged = True
             if not exempt_now.get("due_item"):
-                if self.quiet_exempt_seen.pop("flag:due_item", None) is not None:
+                if _pop_key_prefix(self.quiet_exempt_seen, "flag:due_item"):
                     flagged = True
         if flagged:
             # A cleared flag is new state again: drop the last report marker so
@@ -1437,8 +1455,11 @@ class WakeEngine:
             # timer tick for the whole night with nothing new to report.
             tags = []
             new_keys = []
+            pt = pt_now(now)
+            night_day = quiet_night_anchor(pt, self.cfg["quiet_start_hour"],
+                                           self.cfg["quiet_end_hour"])
             for tag, key in quiet_exemption_entries(
-                    note, snap, today=pt_now(now),
+                    note, snap, today=pt.date(), night_day=night_day,
                     quiet_start_hour=self.cfg["quiet_start_hour"],
                     quiet_end_hour=self.cfg["quiet_end_hour"]):
                 if key is not None and key in self.quiet_exempt_seen:
