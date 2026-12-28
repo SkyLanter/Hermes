@@ -289,13 +289,21 @@ def rereview_order(changes, records=None):
                "reviewer_model": None, "verdict": None, "reviewed_at": None, "age_days": None,
                "stale": stale}
         if match:
-            # Latest verdict at this sha wins: a corrected OK after an older FAIL takes effect,
-            # and a later FAIL overrides an older OK. Equal timestamps: last ledger row wins.
-            latest = max(match, key=lambda m: (m[0], m[1]))[2]
+            # Latest verdict per reviewer at this sha wins: a reviewer's own corrected OK
+            # replaces their older FAIL, but one reviewer's OK cannot cancel another
+            # reviewer's FAIL. Equal timestamps: last ledger row wins.
+            per_reviewer = {}
+            for m in match:
+                who = (m[2]["reviewer_name"], m[2]["reviewer_model"])
+                if who not in per_reviewer or (m[0], m[1]) > (per_reviewer[who][0], per_reviewer[who][1]):
+                    per_reviewer[who] = m
+            latest_rows = list(per_reviewer.values())
+            fails = [m for m in latest_rows if m[2]["verdict"] == "FAIL"]
+            shown = max(fails or latest_rows, key=lambda m: (m[0], m[1]))[2]
             for k in ("reviewer_name", "reviewer_model", "verdict", "reviewed_at"):
-                row[k] = latest[k]
-            row["tier"] = "FAIL" if latest["verdict"] == "FAIL" else "OK"
-            row["age_days"] = max(0, int((now - parse_ts(latest["reviewed_at"])).total_seconds() // 86400))
+                row[k] = shown[k]
+            row["tier"] = "FAIL" if fails else "OK"
+            row["age_days"] = max(0, int((now - parse_ts(shown["reviewed_at"])).total_seconds() // 86400))
         out.append(row)
         src[id(row)] = c
 
