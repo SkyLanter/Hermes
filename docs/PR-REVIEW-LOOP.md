@@ -89,7 +89,7 @@ A PASS only counts for the exact commit SHA that was reviewed. Every review resu
 must name the SHA it was asked to review; a verdict naming any other SHA (or no SHA)
 is a stale review and is discarded (it counts toward `max_review_attempts`). Any push
 (by the fixer or by a person) moves the head SHA and invalidates both reviewers, so
-the loop restarts at `deepseek_review`. Opus only starts when DeepSeek has PASSed the
+the loop restarts at `deepseek_review`. The Sonnet 5.6 reviewer only starts when DeepSeek has PASSed the
 current head SHA.
 
 ## Stage and status
@@ -118,14 +118,14 @@ fix or `reset`).
 | `require_checks` | true | All status checks must be SUCCESS, SKIPPED or NEUTRAL and at least one check must exist. |
 | `priority_prs` | 12,13,15,20,24,25,26,27,28 | PR numbers the loop handles when `--prs` is not given. |
 | `repo` | `""` | `owner/name`, e.g. `SkyLanter/Hermes`. |
-| `reviewers` | from `orchestrator/reviewer.json` | deepseek and opus reviewer settings (provider, model, cli, ssh_host). |
+| `reviewers` | from `orchestrator/reviewer.json` | deepseek and second-slot (opus key, Sonnet 5.6) reviewer settings (provider, model, cli, ssh_host). |
 | `fix_commands` | `{}` | Per reviewer argv template for the fixer. Without one, a FAIL blocks with "fixer unavailable". |
 | `report_file` | `<state>.reports.jsonl` | Where `report` appends one JSON line per merged or blocked PR. |
 | `predone_report_file` | `""` | Optional path template (`{number}`, `{sha}`) for the predone report the order gate records before the first review; empty uses the PR body. |
 
 Merge is called only when all of these hold: PR open and not draft, DeepSeek PASS on
-the head SHA, Opus PASS on the same head SHA, DeepSeek SHA equals Opus SHA equals the
-current head SHA, checks green, Boss OK on that SHA (when policy is `boss_ok`), and
+the head SHA, Sonnet 5.6 PASS on the same head SHA, DeepSeek SHA equals the Sonnet 5.6
+SHA equals the current head SHA, checks green, Boss OK on that SHA (when policy is `boss_ok`), and
 merge attempts remain. A merge is confirmed by re-reading the PR; an unconfirmed merge
 counts as a failed attempt.
 
@@ -286,10 +286,10 @@ python -m unittest discover -s orchestrator/tests -p "test_pr_review_loop.py" -v
 ```
 
 81 tests cover: full PASS path on both reviewers and same SHA, DeepSeek FAIL then
-fix push then re-review, Opus FAIL then fix push returning to DeepSeek on the new
+fix push then re-review, Sonnet 5.6 FAIL then fix push returning to DeepSeek on the new
 SHA, stale/wrong-SHA verdict rejection, head change between reviews and after a review
 error, every merge gate
-(draft, checks, Boss OK for the exact SHA, opus/deepseek SHA mismatch, refused auto
+(draft, checks, Boss OK for the exact SHA, second-slot/deepseek SHA mismatch, refused auto
 policy blocking cleanly), Boss OK author filtering, diff-cap refusal, prompt-dir and fixer
 notes cleanup, state lock concurrency/stale-takeover/heartbeat/reset/unreadable-lock and
 fresh-state read, retry caps (fix rounds, fix attempts, review attempts, merge attempts,
