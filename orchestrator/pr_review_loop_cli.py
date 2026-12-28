@@ -47,6 +47,84 @@ def _echoed_report_sha(text):
     return match.group(1).lower() if match else None
 
 
+def _json_events(stdout):
+    """Parse a JSON document or JSONL event stream from a reviewer CLI into dicts."""
+    text = (stdout or "").strip()
+    if not text:
+        return []
+    try:
+        whole = json.loads(text)
+    except ValueError:
+        whole = None
+    if isinstance(whole, dict):
+        return [whole]
+    events = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            events.append(obj)
+    return events
+
+
+def _served_model_from_events(events):
+    """The model the transport itself reports as having served the reply, or None.
+
+    Sources: the "modelUsage" map of a claude-cli json result and a top-level "model"
+    field (hermes stream-json system/init event, claude-cli json result). Config values
+    are never used. When several models were used in one run (a fallback), their joined
+    names are returned so the exact-match gate refuses the verdict instead of picking one.
+    """
+    for ev in events:
+        usage = ev.get("modelUsage")
+        if isinstance(usage, dict) and usage:
+            names = sorted(str(k).strip().lower() for k in usage if str(k).strip())
+            if names:
+                return ",".join(names) if len(names) > 1 else names[0]
+        model = ev.get("model")
+        if isinstance(model, str) and model.strip():
+            return model.strip().lower()
+    return None
+
+
+def _review_text_from_events(events):
+    """The reviewer's final answer text from parsed CLI events, or ''."""
+    deltas = []
+    final = None
+    for ev in events:
+        if isinstance(ev.get("result"), str):
+            final = ev["result"]
+        if ev.get("type") == "result" and isinstance(ev.get("text"), str):
+            final = ev["text"]
+        elif ev.get("type") == "text" and isinstance(ev.get("text"), str):
+            deltas.append(ev["text"])
+    return final if final is not None else "".join(deltas)
+
+
+def _review_runner_module():
+    """The real review_runner.py beside this script.
+
+    Another test module may leave a stub named "review_runner" in sys.modules; a module
+    without `command` is not the real runner, so load the file beside this script directly.
+    """
+    mod = sys.modules.get("review_runner")
+    if mod is not None and callable(getattr(mod, "command", None)):
+        return mod
+    path = HERE / "review_runner.py"
+    if not path.exists():
+        raise AdapterError("review_runner.py must sit beside this script")
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("_prloop_review_runner", str(path))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 class AdapterError(RuntimeError):
     pass
 
@@ -85,7 +163,8 @@ def default_config(script_dir):
             data = {}
         for rv in data.get("reviewers") or []:
             name = str(rv.get("name") or "").lower()
-            key = "deepseek" if "deepseek" in name else "opus" if "opus" in name or "claude" in name else None
+            key = ("deepseek" if "deepseek" in name else
+                   "opus" if "opus" in name or "claude" in name or "sonnet" in name else None)
             if key and key not in cfg.get("reviewers", {}):
                 cfg.setdefault("reviewers", {})[key] = dict(rv)
     return cfg
@@ -189,9 +268,15 @@ class LiveAdapters:
             "cli": rv.get("cli"),
             "ssh_host": rv.get("ssh_host"),
         }
+        # Ask the transport for machine-readable output that names the model that served
+        # the reply; the verdict model is never taken from config.
+        if rv.get("provider") == "claude-cli":
+            settings["output_format"] = "json"
+        elif rv.get("provider") != "codex-cli":
+            settings["output_format"] = "stream-json"
         try:
-            import review_runner
-        except ImportError as exc:
+            review_runner = _review_runner_module()
+        except Exception as exc:
             raise AdapterError("review_runner.py must sit beside this script") from exc
         prompt_dir = None
         prompt_file = None
@@ -215,13 +300,20 @@ class LiveAdapters:
         head_now = str(self.get_pr(number).get("headRefOid") or "")
         if head_now.lower() != sha.lower():
             return {"verdict": "stale", "sha": head_now, "detail": "head moved during review", "why": "head moved"}
-        text = (p.stdout or "").strip()
+        raw = (p.stdout or "").strip()
+        events = _json_events(raw)
+        text = (_review_text_from_events(events) if events else raw).strip()
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        base_out = {"sha": sha, "model": rv.get("model"),
+        served_model = _served_model_from_events(events)
+        base_out = {"sha": sha, "model": served_model,
                     "report_sha256": _echoed_report_sha(text)}
         if p.returncode != 0 or not lines:
             return {**base_out, "verdict": "error", "detail": text[-4000:],
                     "why": f"reviewer exit {p.returncode}: {(p.stderr or '').strip()[:200]}"}
+        if served_model is None:
+            return {**base_out, "verdict": "error", "detail": text[-4000:],
+                    "why": "reviewer transport did not report the serving model; "
+                           "refusing to record the configured model"}
         if lines[-1] == "REVIEW: PASS":
             verdict, detail = "pass", text[-4000:]
         elif lines[-1] == "REVIEW: FIX":

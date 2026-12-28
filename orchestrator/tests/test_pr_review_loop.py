@@ -1180,3 +1180,187 @@ class CliTickTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class ReviewerConfigAgreementTests(unittest.TestCase):
+    """The real orchestrator/reviewer.json must match the gate pins and reach merge."""
+
+    def _cfg(self):
+        import pr_review_loop_cli as cli
+        cfg = cli.default_config(ORCH)
+        cfg["report_file"] = ""
+        cfg["predone_report_file"] = ""
+        cfg["repo"] = "SkyLanter/Hermes"
+        return cfg
+
+    def test_real_reviewer_json_matches_gate_model_pins(self):
+        rvs = self._cfg()["reviewers"]
+        self.assertIn("deepseek", rvs)
+        self.assertIn("opus", rvs)
+        self.assertEqual(rvs["deepseek"]["model"].lower(), rro.MODELS[rro.DEEPSEEK])
+        self.assertEqual(rvs["opus"]["model"].lower(), rro.MODELS[rro.SONNET])
+        self.assertEqual(rvs["opus"]["provider"], "claude-cli")
+        self.assertEqual(rvs["deepseek"]["provider"], "custom:openkodo")
+
+    def _drive(self, served_override=None):
+        import re as _re
+        import pr_review_loop_cli as cli
+        from unittest import mock
+        cfg = self._cfg()
+        ad = cli.LiveAdapters("SkyLanter/Hermes", cfg)
+        sha = SHA_A
+        state = {"merged": False}
+
+        def fake_gh(args, timeout=90):
+            if args[:2] == ["pr", "view"]:
+                merged = state["merged"]
+                return json.dumps({
+                    "number": 12, "title": "T", "state": "MERGED" if merged else "OPEN",
+                    "isDraft": False, "headRefOid": sha,
+                    "mergedAt": "2026-12-28T00:00:00Z" if merged else None,
+                    "mergeCommit": {"oid": SHA_B} if merged else None,
+                    "body": "Predone report body for the gate.",
+                    "author": {"login": "SkyLanter"},
+                    "comments": [{"author": {"login": "SkyLanter"}, "body": f"Boss OK: {sha}"}],
+                    "statusCheckRollup": [{"name": "ci", "conclusion": "SUCCESS"}],
+                })
+            if args[:2] == ["pr", "diff"]:
+                return "diff --git a/x b/x\n+ok\n"
+            if args[:2] == ["pr", "merge"]:
+                state["merged"] = True
+                return ""
+            raise AssertionError(f"unexpected gh args {args}")
+
+        def fake_run(argv, timeout, cwd=None, stdin_text=None, env=None):
+            class R:
+                returncode = 0
+                stderr = ""
+                stdout = ""
+            if str(argv[0]).lower() == "gh":
+                R.stdout = fake_gh(list(argv[1:]))
+                return R()
+            hermes = "hermes" in str(argv[0]).lower()
+            if hermes:
+                i = argv.index("--query-file")
+                prompt = Path(argv[i + 1]).read_text(encoding="utf-8")
+            else:
+                prompt = stdin_text or ""
+            digest = _re.search(r"Predone report sha256: ([0-9a-f]{64})", prompt).group(1)
+            body = f"Reviewed.\nREPORT-SHA256: {digest}\nREVIEW: PASS\n"
+            if hermes:
+                served = (served_override or {}).get("deepseek", rro.MODELS[rro.DEEPSEEK])
+                R.stdout = (json.dumps({"type": "system", "subtype": "init", "model": served}) + "\n"
+                            + json.dumps({"type": "result", "text": body}) + "\n")
+            else:
+                served = (served_override or {}).get("opus", rro.MODELS[rro.SONNET])
+                R.stdout = json.dumps({"type": "result", "result": body,
+                                       "modelUsage": {served: {"inputTokens": 1}}})
+            return R()
+
+        d = tempfile.mkdtemp(prefix="prloop-cfg-")
+        loop = eng.PrReviewLoop(Path(d) / "state.json", ad, cfg)
+        with mock.patch.object(cli, "_gh", fake_gh), mock.patch.object(cli, "_run", fake_run):
+            for _ in range(10):
+                res = loop.tick([12])
+                if res["prs"][0]["stage"] in ("done", "blocked"):
+                    break
+        return loop, res, state
+
+    def test_real_config_reaches_merge_with_fake_transport(self):
+        loop, res, state = self._drive()
+        self.assertEqual(res["prs"][0]["stage"], "done", res)
+        self.assertTrue(state["merged"])
+        gate = loop.state["prs"]["12"]["report_order"]
+        self.assertEqual(gate["stage"], rro.DONE)
+        self.assertEqual([r["model"] for r in gate["reviews"]],
+                         [rro.MODELS[rro.DEEPSEEK], rro.MODELS[rro.SONNET]])
+
+    def test_different_serving_model_is_refused_by_gate(self):
+        loop, res, state = self._drive(served_override={"opus": "claude-opus-5-6"})
+        self.assertEqual(res["prs"][0]["stage"], "blocked", res)
+        self.assertIn("opus review attempts cap", res["prs"][0]["blocked_reason"])
+        self.assertFalse(state["merged"])
+        gate = loop.state["prs"]["12"]["report_order"]
+        self.assertEqual(gate["stage"], rro.AWAIT_SONNET)
+        self.assertEqual([r["model"] for r in gate["reviews"]], [rro.MODELS[rro.DEEPSEEK]])
+        hist = " ".join(h["detail"] for h in loop.state["prs"]["12"]["history"])
+        self.assertIn("does not match", hist)
+
+
+class ServedModelMetadataTests(unittest.TestCase):
+    """LiveAdapters.review reads the serving model from transport metadata, never config."""
+
+    def setUp(self):
+        import pr_review_loop_cli as cli
+        self.cli = cli
+
+    def _review(self, reviewer, rv, out_text, prompt_capture=None):
+        from unittest import mock
+        ad = self.cli.LiveAdapters("SkyLanter/Hermes", {"reviewers": {reviewer: rv}})
+
+        class R:
+            returncode = 0
+            stderr = ""
+            stdout = out_text
+
+        def fake_run(argv, timeout, cwd=None, stdin_text=None, env=None):
+            if prompt_capture is not None:
+                prompt_capture.append(argv)
+            return R()
+
+        def fake_gh(args, timeout=90):
+            if args[:2] == ["pr", "view"]:
+                return json.dumps({"headRefOid": SHA_A})
+            return "diff --git a/x b/x\n+ok\n"
+        with mock.patch.object(self.cli, "_gh", fake_gh), \
+                mock.patch.object(self.cli, "_run", fake_run):
+            return ad.review(reviewer, 42, SHA_A, {"title": "T", "body": "",
+                                                    "report_sha256": "a" * 64, "report_round": 1})
+
+    def _text(self, digest="a" * 64):
+        return f"Reviewed.\nREPORT-SHA256: {digest}\nREVIEW: PASS\n"
+
+    def test_hermes_stream_json_model_is_used(self):
+        argv_seen = []
+        rv = {"provider": "custom:openkodo", "model": "deepseek-v4.1-flash-1214", "cli": "hermes"}
+        out = (json.dumps({"type": "system", "subtype": "init", "model": "deepseek-v4.1-flash-1214"})
+               + "\n" + json.dumps({"type": "result", "text": self._text()}) + "\n")
+        res = self._review("deepseek", rv, out, argv_seen)
+        self.assertEqual(res["verdict"], "pass", res)
+        self.assertEqual(res["model"], "deepseek-v4.1-flash-1214")
+        self.assertEqual(res["report_sha256"], "a" * 64)
+        self.assertIn("--format", argv_seen[0])
+        self.assertIn("stream-json", argv_seen[0])
+
+    def test_claude_json_model_usage_model_is_used(self):
+        argv_seen = []
+        rv = {"provider": "claude-cli", "model": "claude-sonnet-5-6", "cli": "claude"}
+        out = json.dumps({"type": "result", "result": self._text(),
+                          "modelUsage": {"claude-sonnet-5-6": {"inputTokens": 1}}})
+        res = self._review("opus", rv, out, argv_seen)
+        self.assertEqual(res["verdict"], "pass", res)
+        self.assertEqual(res["model"], "claude-sonnet-5-6")
+        self.assertIn("--output-format", argv_seen[0])
+        self.assertIn("json", argv_seen[0])
+
+    def test_fallback_model_in_model_usage_is_refused_not_picked(self):
+        rv = {"provider": "claude-cli", "model": "claude-sonnet-5-6", "cli": "claude"}
+        out = json.dumps({"type": "result", "result": self._text(),
+                          "modelUsage": {"claude-sonnet-5-6": {}, "claude-opus-5-6": {}}})
+        res = self._review("opus", rv, out)
+        self.assertEqual(res["verdict"], "pass", res)
+        self.assertEqual(res["model"], "claude-opus-5-6,claude-sonnet-5-6")
+
+    def test_plain_text_without_model_metadata_is_refused(self):
+        rv = {"provider": "custom:openkodo", "model": "deepseek-v4.1-flash-1214", "cli": "hermes"}
+        res = self._review("deepseek", rv, self._text())
+        self.assertEqual(res["verdict"], "error", res)
+        self.assertIsNone(res["model"])
+        self.assertIn("did not report the serving model", res["why"])
+
+    def test_config_model_is_not_used_when_transport_reports_another(self):
+        rv = {"provider": "custom:openkodo", "model": "deepseek-v4.1-flash-1214", "cli": "hermes"}
+        out = (json.dumps({"type": "system", "subtype": "init", "model": "deepseek-v4.1-flash"})
+               + "\n" + json.dumps({"type": "result", "text": self._text()}) + "\n")
+        res = self._review("deepseek", rv, out)
+        self.assertEqual(res["model"], "deepseek-v4.1-flash")

@@ -255,7 +255,7 @@ class Shipped(Base):
         self.assertEqual([r["name"] for r in rs], ["deepseek-1214", "opus-5.6"])
         self.assertEqual((rs[0]["provider"], rs[0]["model"], rs[0]["cli"]),
                          ("custom:openkodo", "deepseek-v4.1-flash-1214", "hermes"))
-        self.assertEqual((rs[1]["provider"], rs[1]["model"]), ("claude-cli", "opus-5.6"))
+        self.assertEqual((rs[1]["provider"], rs[1]["model"]), ("claude-cli", "claude-sonnet-5-6"))
 
     def test_hermes_reviewer_uses_query_file(self):
         import review_runner
@@ -975,7 +975,7 @@ class OpusClaudeCliOnly(Base):
             rs = reviewer_slot.reviewers_of(reviewer_slot.apply_choice(shipped, model, provider))
             self.assertEqual(rs[1]["name"], "opus-5.6")
             self.assertEqual((rs[1]["provider"], rs[1]["model"], rs[1]["cli"]),
-                             ("claude-cli", "opus-5.6", reviewer_slot.CLAUDE_EXE))
+                             ("claude-cli", "claude-sonnet-5-6", reviewer_slot.CLAUDE_EXE))
             self.assertFalse(any(r["provider"] != "claude-cli" and reviewer_slot.CLAUDE_RE.match(r["model"])
                                  for r in rs))
 

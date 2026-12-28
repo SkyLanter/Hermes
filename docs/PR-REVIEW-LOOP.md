@@ -55,6 +55,34 @@ DeepSeek 1214 review, `opus_review` is the Sonnet 5.6 review on the same head SH
 the same predone report, and `merge` runs only after both gate reviews PASS on the
 live head SHA.
 
+Config agreement: `orchestrator/reviewer.json` is the real config for the live loop.
+Its second slot is named `opus-5.6` (the historical slot name) with provider `claude-cli`
+and model `claude-sonnet-5-6`, which is exactly the gate's pinned Sonnet 5.6 model; its
+first slot is `deepseek-1214` with model `deepseek-v4.1-flash-1214`. A test loads the real
+`orchestrator/reviewer.json` through `default_config` and drives both reviews through the
+gate to a confirmed merge with a fake transport, so a config/pin drift fails the tests.
+If the Sonnet pin ever needs to change, the gate (`MODELS` in
+`orchestrator/report_review_order.py`) and `orchestrator/reviewer.json` must change in the
+same PR.
+
+Where the verdict `model` comes from: the live adapter never copies the configured model.
+It asks the transport for machine-readable output (`claude -p ... --output-format json`
+for claude-cli; `hermes chat ... --format stream-json` for the Hermes provider) and reads
+the model the transport reports: the `modelUsage` map (or top-level `model`) of the
+claude-cli JSON result, or the `model` field of the hermes stream-json `system/init`
+event. If the transport reports several models in one run (a fallback happened) the
+names are joined and the gate refuses the mismatch. If the transport reports no model
+metadata (for example `codex-cli`, which has no metadata flag here), the review returns
+`verdict: error` with "reviewer transport did not report the serving model" and the gate
+records nothing; it is never recorded as the pinned model.
+
+A PR whose reviews were recorded before this gate existed has no `report_order` gate
+state. If such a PR is still in a review stage, the engine starts a fresh gate at
+`await_report`: it needs a predone report and both gate reviews again. If it is already
+at the merge stage, `_do_merge` blocks it with "report review order refused merge: report
+review order state missing" and does not call the merge adapter; `reset` clears the gate
+state and restarts the PR at `deepseek_review` so it can pass through the gate normally.
+
 ## Same-SHA rule
 
 A PASS only counts for the exact commit SHA that was reviewed. Every review result
@@ -207,10 +235,14 @@ Adapter object contract (methods the engine calls):
   GitHub account (`boss_login`, default `SkyLanter`): the PR body when Boss authored the
   PR, or a comment written by that login. Any other author is ignored.
 - `gh pr diff` plus `review_runner.command()` to run DeepSeek 1214 through
-  `hermes chat` and Opus 5.6 through the Claude Code CLI (`claude -p --model ...`),
-  prompt asking for a `REPORT-SHA256: <64hex>` line naming the predone report and
-  ending in `REVIEW: PASS` or `REVIEW: FIX`; a reply without the echoed
-  `REPORT-SHA256` line or with the wrong model is refused as `verdict: error`. A diff larger than `DIFF_CAP`
+  `hermes chat` and Sonnet 5.6 (`claude-sonnet-5-6`) through the Claude Code CLI
+  (`claude -p --model ... --output-format json`), prompt asking for a
+  `REPORT-SHA256: <64hex>` line naming the predone report and ending in
+  `REVIEW: PASS` or `REVIEW: FIX`. The result `model` is read from the transport's own
+  metadata (`modelUsage`/`model` in the claude-cli JSON result, `model` in the hermes
+  stream-json init event), never from config; a reply without the echoed `REPORT-SHA256`
+  line, without serving-model metadata, or with the wrong model is refused as
+  `verdict: error`. A diff larger than `DIFF_CAP`
   (180,000 chars) is refused with `verdict: error` (never reviewed truncated). The PR
   head is re-read after the review; if it moved, the result is returned with the new SHA
   and discarded by the same-SHA check.
@@ -253,7 +285,7 @@ CLI.
 python -m unittest discover -s orchestrator/tests -p "test_pr_review_loop.py" -v
 ```
 
-73 tests cover: full PASS path on both reviewers and same SHA, DeepSeek FAIL then
+81 tests cover: full PASS path on both reviewers and same SHA, DeepSeek FAIL then
 fix push then re-review, Opus FAIL then fix push returning to DeepSeek on the new
 SHA, stale/wrong-SHA verdict rejection, head change between reviews and after a review
 error, every merge gate
@@ -267,4 +299,9 @@ oid), report-once, manual reset, multiple PRs, CLI contract helpers, tick exit c
 (0 progressing, 2 blocked, 1 usage error), and the report review order gate: review
 held until the report is predone, report sha256 and round passed to the reviewer,
 verdict refused for a wrong model or a stale report hash, and the loop refusing an
-out-of-order, incomplete or missing gate merge without calling the merge adapter.
+out-of-order, incomplete or missing gate merge without calling the merge adapter, the
+real `orchestrator/reviewer.json` agreeing with the gate model pins and reaching a
+confirmed merge through the real live adapters with a fake transport, a different
+serving model being refused by the gate, and the adapter reading the serving model from
+transport metadata (hermes stream-json init, claude-cli JSON `modelUsage`, joined names
+on fallback) and refusing output with no model metadata instead of using config.

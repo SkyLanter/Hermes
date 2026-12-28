@@ -68,6 +68,20 @@ review on the same head SHA and the same report, and `merge` requires
 `check_merge_ready(gate_state, live_head_sha)` in addition to the existing merge gate
 (checks, Boss OK on the head SHA).
 
+The repo config matches this pin: `orchestrator/reviewer.json` has the second slot
+(named `opus-5.6`, provider `claude-cli`) with model `claude-sonnet-5-6`, and the
+first slot `deepseek-1214` with model `deepseek-v4.1-flash-1214`. A test in
+`orchestrator/tests/test_pr_review_loop.py` loads the real `reviewer.json` and takes
+both reviews through the gate to merge with a fake transport. The live adapters record
+the model the transport reports in its output metadata (claude-cli JSON `modelUsage`,
+hermes stream-json init `model`); a review with no serving-model metadata is refused,
+never recorded as the configured model.
+
+A PR reviewed before this gate has no gate state: in a review stage it restarts at
+`await_report` (predone report, then DeepSeek, then Sonnet); at the merge stage the
+engine blocks with "report review order refused merge: report review order state
+missing" and `reset` restarts it through the gate.
+
 ## State file (`hermes-report-review-order/1`)
 
 ```json
