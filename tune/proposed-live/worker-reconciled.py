@@ -1,9 +1,9 @@
-# [B7d2] Synced from repo-B7 tune/test-dispatcher/worker.py on tune-B7 (2026-12-28, process-tree cleanup).
-# This proposed-live copy includes Scar admission, heartbeat fields, provider pins, swarm I/O and job tree kill.
+# [B7d2] Synced from repo-B7 tune/test-dispatcher/worker.py on tune-B7 integrating tune d16a236 (2026-12-17, B7h fixes).
+# This proposed-live copy includes Scar admission, heartbeat fields, provider pins and swarm I/O.
 # Body (all lines after this 5-line header) is byte-identical to that repo-B7 file, sha256:
-# 72592d307bef70972d834f8d82b8831380444d6f627769b015ed6fddb91190e6
+# 7a34020f45ccf8861cedd15b63b0107458f87511e3d24bdddd081d2f836982d1
 # Source of truth is repo-B7 tune-B7. Edit the source and regenerate this copy.
-# [R1-B] RECONCILED worker: ONE worker.py with B4/B4b/B5 hooks + C3 resolve_job_profile + C5 profile allowlist + B2 configurable tool paths.
+# [R1-B] RECONCILED worker# [R1-B] RECONCILED worker: ONE worker.py with B4/B4b/B5 hooks + C3 resolve_job_profile + C5 profile allowlist + B2 configurable tool paths.
 # Single source: repo-B tune/test-dispatcher/worker.py; copied to repo tune/proposed-live/worker-reconciled.py only (never a second edit).
 # TEST COPY defaults below; at merge worker.json sets hermes_home/profile (hermes-slave) and tools_dir (live default C:\AI\device-router\tools).
 # TEST COPY (hermes tuning) - runs every job in profile hermes-tune; inbox/state under test-dispatcher.
@@ -27,10 +27,6 @@ import hashlib
 import tempfile
 import ctypes, json, os, re, subprocess, sys, time, shutil, sqlite3, threading
 from pathlib import Path
-_HERE = str(Path(__file__).resolve().parent)
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
-import proc_tree  # shared job process-tree cleanup (Job Object + taskkill /T /F + sweep)
 try:
     import psutil
 except Exception:
@@ -52,6 +48,14 @@ HB_SCAN_EVERY = 15.0
 HB_RECENT_ON_ADOPT = 120.0
 HEARTBEAT_ACTIVITY = {}
 HEARTBEAT_SCAN_AT = {}
+
+# Stall guard: a running job that makes no progress (no file writes, no session activity, no child IO)
+# for STALL_TIMEOUT_S is killed (process tree) and relaunched, up to STALL_MAX_RETRIES times; after that
+# it is HELD and its brief is requeued. Defaults can be overridden by env or worker.json.
+STALL_TIMEOUT_S = float(os.environ.get("HERMES_WORKER_STALL_S") or 300.0)
+STALL_MAX_RETRIES = int(float(os.environ.get("HERMES_WORKER_STALL_RETRIES") or 2))
+STALL_BACKOFF_S = float(os.environ.get("HERMES_WORKER_STALL_BACKOFF_S") or 600.0)
+STALL_PROGRESS = {}  # key -> timestamp of the last observed progress of the current attempt
 
 
 class MEMSTAT(ctypes.Structure):
@@ -552,6 +556,159 @@ def forget_heartbeat(key: str) -> None:
     HEARTBEAT_SCAN_AT.pop(key, None)
 
 
+def _stall_cfg(cfg: dict = None) -> tuple:
+    """(timeout_s, max_retries, backoff_s): env wins, then worker.json keys, then module defaults."""
+    cfg = cfg if isinstance(cfg, dict) else {}
+
+    def _num(env_name, cfg_key, default):
+        v = os.environ.get(env_name)
+        if v not in (None, ""):
+            try:
+                return float(v)
+            except ValueError:
+                pass
+        v = cfg.get(cfg_key)
+        if v not in (None, ""):
+            try:
+                return float(v)
+            except ValueError:
+                pass
+        return float(default)
+
+    timeout_s = _num("HERMES_WORKER_STALL_S", "stall_timeout_s", STALL_TIMEOUT_S)
+    retries = int(_num("HERMES_WORKER_STALL_RETRIES", "stall_max_retries", STALL_MAX_RETRIES))
+    backoff_s = _num("HERMES_WORKER_STALL_BACKOFF_S", "stall_backoff_s", STALL_BACKOFF_S)
+    return timeout_s, max(0, retries), max(0.0, backoff_s)
+
+
+def kill_pid_tree(pid, timeout_s: float = 10.0) -> bool:
+    """Kill a process and its children (the hung hermes CLI closes its websocket, which interrupts
+    the router wait). Returns True when the root pid is confirmed gone."""
+    try:
+        pid = int(pid or 0)
+    except Exception:
+        return True
+    if not pid or not pid_alive(pid):
+        return True
+    try:
+        if psutil is not None:
+            try:
+                root = psutil.Process(pid)
+                procs = root.children(recursive=True) + [root]
+            except Exception:
+                procs = []
+            for q in procs:
+                try:
+                    q.kill()
+                except Exception:
+                    pass
+            if procs:
+                try:
+                    psutil.wait_procs(procs, timeout=timeout_s)
+                except Exception:
+                    pass
+        else:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True,
+                           timeout=30, creationflags=0x08000000)
+    except Exception:
+        pass
+    end = time.time() + timeout_s
+    while time.time() < end:
+        if not pid_alive(pid):
+            return True
+        time.sleep(0.1)
+    return not pid_alive(pid)
+
+
+def check_stall(key: str, p) -> bool:
+    """If the running job made no progress for longer than the stall timeout, kill its process tree
+    and relaunch (stall_retry += 1, up to max retries); after the last retry HOLD it and requeue the
+    brief. Returns True when the caller must not touch the old process/state any more."""
+    meta = RUNNING_META.get(key)
+    if not meta:
+        return False
+    d = meta.get("d") or (JOBS / key)
+    cfg = meta.get("cfg") or {}
+    hh = cfg.get("hermes_home") or load_json(CFG, {}).get("hermes_home", r"C:\hermes\home")
+    timeout_s, max_retries, backoff_s = _stall_cfg(cfg)
+    now = time.time()
+    s = load_json(STATE / f"{key}.json", {})
+    # progress = newest file/session write in the job's folders or an actively writing child process
+    try:
+        newest = activity_all(key, d, hh, use_cache=False)  # fresh: a cached value would hide live progress
+    except Exception:
+        newest = 0.0
+    prog = max(float(STALL_PROGRESS.get(key) or 0.0), float(newest or 0.0))
+    started = float(s.get("started") or 0.0)
+    if started and s.get("pid") == getattr(p, "pid", None):
+        prog = max(prog, started)
+    try:
+        writer_recent, last_write = child_write_state(key, getattr(p, "pid", 0))
+    except Exception:
+        writer_recent, last_write = False, 0.0
+    if last_write:
+        prog = max(prog, float(last_write))
+    if writer_recent:
+        prog = max(prog, now)
+    STALL_PROGRESS[key] = prog
+    if prog <= 0.0 or now - prog <= timeout_s:
+        return False
+    if (d / "result.md").exists():
+        return False
+    old_pid = getattr(p, "pid", 0)
+    killed = kill_pid_tree(old_pid)
+    try:
+        p.wait(timeout=5)
+    except Exception:
+        pass
+    tries = int(s.get("stall_retry") or 0)
+    silent = now - prog
+    log(f"STALL {key} no progress for {silent:.0f}s (timeout {timeout_s:.0f}s) pid={old_pid} killed={killed} retries={tries}/{max_retries}")
+    if tries < max_retries:
+        cmd = list(meta.get("cmd") or [])
+        try:
+            out = open(d / "output.txt", "ab"); err = open(d / "err.log", "ab")
+            try:
+                p2 = subprocess.Popen(cmd, cwd=meta["cwd"], env=meta["env"], stdout=out, stderr=err,
+                                      stdin=subprocess.DEVNULL, creationflags=0x08000000 | 0x00000200)
+            finally:
+                out.close(); err.close()
+        except Exception as e:
+            log(f"STALL-RETRY-FAIL {key}: {type(e).__name__}: {e}")
+            p2 = None
+        if p2 is not None:
+            now2 = time.time()
+            s.update({"state": "running", "pid": p2.pid, "started": now2, "stall_retry": tries + 1,
+                      "worker_pid": os.getpid()})
+            s.pop("hold_reason", None); s.pop("retry_after", None)
+            save_json(STATE / f"{key}.json", s)
+            RUNNING[key] = p2
+            RUNNING_META[key] = meta
+            STALL_PROGRESS[key] = now2
+            forget_heartbeat(key)
+            init_heartbeat(key)
+            log(f"STALL-RETRY {key} {tries + 1}/{max_retries} old_pid={old_pid} new_pid={p2.pid} (timeout {timeout_s:.0f}s)")
+            return True
+    # retries exhausted (or relaunch failed): HOLD and put the brief back in the inbox
+    until = time.time() + backoff_s
+    s.update({"state": "held", "ended": time.time(), "stall_retry": tries,
+              "hold_reason": f"stall timeout: no progress for {timeout_s:.0f}s after {tries} retries",
+              "retry_after": until})
+    save_json(STATE / f"{key}.json", s)
+    inbox_brief = INBOX / f"{key}.md"
+    try:
+        if not inbox_brief.exists() and (d / "brief.md").exists():
+            shutil.copyfile(d / "brief.md", inbox_brief)
+    except Exception as e:
+        log(f"STALL-HOLD-REQUEUE-ERR {key}: {type(e).__name__}: {e}")
+    RUNNING.pop(key, None)
+    RUNNING_META.pop(key, None)
+    STALL_PROGRESS.pop(key, None)
+    forget_heartbeat(key)
+    log(f"STALL-HOLD {key}: {tries} retries exhausted, job HELD, brief requeued, next try after {time.strftime('%H:%M:%S', time.localtime(until))}")
+    return True
+
+
 SCAR_MINIMUM = ("UnrealEditor", "UnrealEditor-Cmd", "UE4Editor", "UE5Editor",
                 "UnrealBuildTool", "ShaderCompileWorker", "CrashReportClientEditor", "blender")
 
@@ -964,7 +1121,6 @@ def build_job_prompt(d, brief_text: str, cfg: dict = None) -> str:
 
 # ---- end session titles 
 RUNNING: dict = {}
-RUNNING_TREE: dict = {}  # key -> proc_tree.ProcessTree (Job Object) for the running job
 ADOPTED: dict = {}  # jobs started by an earlier worker process that are still alive: key -> pid
 RUNNING_META: dict = {}  # [B5/R1-B B4] key -> argv/cwd/env for the max-preserving retry/hold path
 
@@ -1117,13 +1273,10 @@ def _b5_hold_after_reject(key: str, s: dict) -> bool:
         if tries < B5_MAX_REASONING_RETRIES and scar_busy(meta.get("cfg") or {}) is False:
             out = open(d / "output.txt", "ab"); err = open(d / "err.log", "ab")
             p2 = subprocess.Popen(cmd, cwd=meta["cwd"], env=meta["env"], stdout=out, stderr=err,
-                                  stdin=subprocess.DEVNULL,
-                                  creationflags=proc_tree.prepare_flags(0x08000000 | 0x00000200))
+                                  stdin=subprocess.DEVNULL, creationflags=0x08000000 | 0x00000200)
             out.close(); err.close()
-            tree2 = proc_tree.attach(p2, str(d), log=lambda m: log(f"TREE {key}: {m}"))
             RUNNING[key] = p2
-            RUNNING_TREE[key] = tree2
-            meta["tree"] = tree2
+            STALL_PROGRESS[key] = time.time()
             s.update({"state": "running", "pid": p2.pid, "reasoning_retry": tries + 1})
             save_json(STATE / f"{key}.json", s)
             log(f"REASONING {key} provider rejected reasoning_effort -> retry {tries + 1}/{B5_MAX_REASONING_RETRIES} WITH --reasoning max (flag kept)")
@@ -1312,26 +1465,16 @@ def start_job(key: str, brief: Path, cfg: dict) -> bool:
     if dst_brief.exists():
         dst_brief.unlink()  # retry after a hold: replace the previous copy
     shutil.move(str(brief), str(dst_brief))
-    # Safety sweep at job start: kill any descendant left over from an earlier run of this job folder.
-    try:
-        _stale = proc_tree.sweep_job_dir(str(d))
-        if _stale:
-            log(f"SWEEP {key}: killed {len(_stale)} orphan process(es) at job start: {_stale}")
-    except Exception as e:
-        log(f"SWEEP-ERR {key}: {e!r}")
     out = open(d / "output.txt", "wb"); err = open(d / "err.log", "wb")
-    # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP (+ CREATE_SUSPENDED on Windows until the Job Object is assigned)
     p = subprocess.Popen(cmd, cwd=str(d / "work"), env=env, stdout=out, stderr=err, stdin=subprocess.DEVNULL,
-                         creationflags=proc_tree.prepare_flags(0x08000000 | 0x00000200))
+                         creationflags=0x08000000 | 0x00000200)  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
     out.close(); err.close()
-    tree = proc_tree.attach(p, str(d), log=lambda m: log(f"TREE {key}: {m}"))  # Job Object: whole tree dies with the job
     save_json(STATE / f"{key}.json", {"state": "running", "pid": p.pid, "started": time.time(), "ram_at_start": ram_pct(),
                                       "worker_pid": os.getpid(), "profile": profile})
     init_heartbeat(key)
+    STALL_PROGRESS[key] = time.time()
     RUNNING[key] = p
-    RUNNING_TREE[key] = tree
-    RUNNING_META[key] = {"cfg": cfg, "cmd": cmd, "cwd": str(d / "work"), "env": env, "d": d, "profile": profile,
-                         "tree": tree}  # [B5] fallback retry
+    RUNNING_META[key] = {"cfg": cfg, "cmd": cmd, "cwd": str(d / "work"), "env": env, "d": d, "profile": profile}  # [B5] fallback retry
     schedule_job_title(key, env["HERMES_HOME"], time.time())
     log(f"START {key} pid={p.pid} ram={ram_pct()}% difficulty={'hard' if hard else 'easy'} profile={profile}")
     return True
@@ -1381,33 +1524,6 @@ def print_cmd(argv: list) -> int:
     return 0
 
 
-def job_exit_cleanup(key: str, reason: str = "exit") -> dict:
-    """Kill the WHOLE process tree of a job that just ended (success, failure, timeout, cancel, crash).
-
-    The main job process is already dead here; the Job Object TerminateJobObject kills every child and
-    grandchild it started, including processes re-parented after the parent exited (taskkill /T on a dead
-    parent cannot). Falls back to taskkill /F per pid plus a job-folder sweep when no Job Object exists."""
-    tree = RUNNING_TREE.pop(key, None)
-    meta = RUNNING_META.get(key)
-    if isinstance(meta, dict):
-        if tree is None:
-            tree = meta.pop("tree", None)
-        else:
-            meta.pop("tree", None)
-    try:
-        if tree is not None:
-            res = tree.terminate(log=lambda m: log(f"TREE {key}: {m}"))
-        else:
-            s = load_json(STATE / f"{key}.json", {})
-            res = proc_tree.cleanup_job_tree(s.get("pid"), job_dir=str(JOBS / key))
-        res["swept"] = res.get("swept") or []
-        log(f"TREE-CLEAN {key} ({reason}) pid={res.get('pid')} job_object={res.get('job_object')} swept={res.get('swept')}")
-        return res
-    except Exception as e:
-        log(f"TREE-CLEAN-ERR {key}: {e!r}")
-        return {"error": repr(e)}
-
-
 def loop() -> None:
     log("worker started pid=%d" % os.getpid())
     for f in STATE.glob("*.json"):
@@ -1440,9 +1556,14 @@ def loop() -> None:
             pass
         for key, p in list(RUNNING.items()):
             rc = p.poll()
+            if rc is None:
+                # stall guard: a silent stuck first model call is killed and relaunched here, never left idle
+                try:
+                    if check_stall(key, p):
+                        continue
+                except Exception as e:
+                    log(f"STALL-ERR {key}: {type(e).__name__}: {e}")
             if rc is not None:
-                # Process tree cleanup on EVERY exit: success, failure, crash, or before a B5 retry/hold.
-                job_exit_cleanup(key, f"exit={rc}")
                 s = load_json(STATE / f"{key}.json", {})
                 # [R1-B B4] provider rejected reasoning_effort -> retry WITH --reasoning max, then HOLD; never strip max
                 if rc != 0 and _b5_hold_after_reject(key, s):
@@ -1450,6 +1571,7 @@ def loop() -> None:
                 if rc != 0 and s.get("state") == "held":
                     RUNNING.pop(key, None)
                     RUNNING_META.pop(key, None)
+                    STALL_PROGRESS.pop(key, None)
                     forget_heartbeat(key)
                     continue
                 s.update({"state": "done" if rc == 0 else "failed", "exit": rc, "ended": time.time()})
@@ -1457,6 +1579,7 @@ def loop() -> None:
                 save_json(STATE / f"{key}.json", s)
                 RUNNING.pop(key, None)
                 RUNNING_META.pop(key, None)
+                STALL_PROGRESS.pop(key, None)
                 forget_heartbeat(key)
                 log(f"END {key} exit={rc}")
                 try:
@@ -1465,15 +1588,12 @@ def loop() -> None:
                     pass
         for key, pid in list(ADOPTED.items()):
             if not pid_alive(pid):
-                try:
-                    proc_tree.cleanup_job_tree(pid, job_dir=str(JOBS / key))  # adopted job ended: sweep its leftovers
-                except Exception as e:
-                    log(f"TREE-CLEAN-ERR {key}: {e!r}")
                 s = load_json(STATE / f"{key}.json", {})
                 s.update({"state": "done", "exit": None, "ended": time.time()})
                 finish_swarm_io(key, s)  # [B7y] same handoff/collection for an adopted job
                 save_json(STATE / f"{key}.json", s)
                 ADOPTED.pop(key, None)
+                STALL_PROGRESS.pop(key, None)
                 forget_heartbeat(key)
                 log(f"END {key} (adopted, exit unknown)")
                 try:
