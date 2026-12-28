@@ -67,6 +67,7 @@ class CtxHost:
 
     def inject_hidden(self, text):
         key = getattr(self.ctx, "config", {}).get("session_key") or ""
+        self.last_error = ""
         try:
             if key:
                 ok = bool(self.ctx.inject_message(text, session_key=key, hidden=True))
@@ -77,6 +78,11 @@ class CtxHost:
             # report delivery_failed and retry instead of treating the wake as delivered.
             self.refused += 1
             self.last_error = "core inject_message does not accept hidden=True"
+            return False
+        except Exception as exc:
+            # Any other host error is a refusal too, with its own cause recorded.
+            self.refused += 1
+            self.last_error = type(exc).__name__
             return False
         if not ok:
             self.refused += 1

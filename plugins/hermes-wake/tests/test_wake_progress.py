@@ -274,6 +274,43 @@ class WakeProgressTest(B.EngineBase):
         self.assertEqual(out["suppressed"], "delivery_failed")
         self.assertEqual(out["retry_in"], 900.0)
 
+    def test_15_boss_message_during_active_turn_is_consumed_handoff_kept(self):
+        sink = B.Sink(ok=True)
+        now = [B.pt_ts(20, 0)]
+        e = self.engine_for(sink, now)
+        e.poll()
+        before = len(e.history)
+        e.set_turn_active(True, now[0])
+        e.nudge("boss_message:hi", "boss message")
+        e.nudge("handoff:h1.json", "handoff")
+        e.pending[-1]["kind"] = "handoff"
+        now[0] += 1
+        out = e.poll()
+        self.assertFalse(out["fired"])
+        self.assertEqual([p["id"] for p in e.pending], ["handoff:h1.json"])
+        e.set_turn_active(False)
+        now[0] += 2
+        out2 = e.poll()
+        self.assertTrue(out2["fired"])
+        self.assertIn("handoff:h1.json", out2["reason"])
+        self.assertEqual(len(sink.calls), 1)
+        self.assertGreater(len(e.history), before)
+
+    def test_16_repeated_blocked_polls_record_deferral_once(self):
+        sink = B.Sink(ok=True)
+        now = [B.pt_ts(20, 0)]
+        e = self.engine_for(sink, now)
+        e.poll()
+        e.set_turn_active(True, now[0])
+        e.nudge("handoff:h2.json", "handoff")
+        e.pending[-1]["kind"] = "handoff"
+        before = len(e.history)
+        for i in range(3):
+            now[0] += 1
+            r = e.poll()
+            self.assertEqual(r["suppressed"], "turn_active")
+        self.assertEqual(len(e.history), before + 1)
+
 
 if __name__ == "__main__":
     unittest.main()

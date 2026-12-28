@@ -993,6 +993,7 @@ class WakeEngine:
         self.turn_active, self.turn_active_since = False, None
         self.delivery_retry_at = 0.0
         self.delivery_failures = 0
+        self._deferred_logged = set()
         self.hyper_state = {}
         self._load_state()
 
@@ -1177,19 +1178,30 @@ class WakeEngine:
                     # never drops the other nudges collected in the same poll.
                     if idx + 1 < len(events):
                         self.pending.extend(events[idx + 1:])
+                    self._deferred_logged = {k for k in self._deferred_logged if k[0] != ev["id"]}
                     return self._fire(f"nudge:{ev['id']}", now, False,
                                       nudge_detail=ev.get("detail", ""), event_id=ev["id"],
                                       event_kind=ev.get("kind", "direct"))
                 why = "turn_active" if busy else "nudge_cooldown"
-                # Not fired yet: keep the event pending and let a later poll try it again,
-                # so cooldown or a busy turn never consumes a nudge.
-                self.guard.seen_events.pop(ev["id"], None)
-                if not any(str(p.get("id")) == str(ev["id"]) for p in self.pending):
-                    self.pending.append({"id": ev["id"], "detail": ev.get("detail", ""),
-                                         "kind": ev.get("kind", "direct")})
+                kind = ev.get("kind", "direct")
+                if why == "turn_active" and kind in ("boss_message", "direct", "timer"):
+                    # The active turn already handles Boss's message/direct nudge: consume it
+                    # so no extra wake fires after the turn has answered.
+                    self._deferred_logged = {k for k in self._deferred_logged if k[0] != ev["id"]}
+                else:
+                    # Not fired yet: keep the event pending and let a later poll try it again,
+                    # so cooldown or a busy turn never consumes a handoff or result nudge.
+                    self.guard.seen_events.pop(ev["id"], None)
+                    if not any(str(p.get("id")) == str(ev["id"]) for p in self.pending):
+                        self.pending.append({"id": ev["id"], "detail": ev.get("detail", ""),
+                                             "kind": kind})
             blocked = {"fired": False, "reason": f"nudge:{ev['id']}", "suppressed": why, "changes": [],
                        "at": fmt_pt(now), "injected": False, "hidden": True, "sink_calls": self.sink_calls}
-            self.history.append(dict(blocked))
+            # Log a deferral once per (event, reason), not on every poll while it stays blocked.
+            dkey = (ev["id"], why)
+            if dkey not in self._deferred_logged:
+                self._deferred_logged.add(dkey)
+                self.history.append(dict(blocked))
         if blocked is not None:
             self._save_state()
             return blocked

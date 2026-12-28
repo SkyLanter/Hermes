@@ -244,6 +244,29 @@ class PluginEntryTest(PluginBase):
         self.assertIn("hidden", res["host"].last_error)
         self.assertEqual(r["delivery_error"], "core inject_message does not accept hidden=True")
 
+    def test_10_ctx_host_reports_error_on_exception_and_clears_stale(self):
+        W = load_plugin()
+
+        class Ctx:
+            config = {"session_key": ""}
+
+            def __init__(self):
+                self.mode = "typeerror"
+
+            def inject_message(self, text, **kw):
+                if self.mode == "typeerror":
+                    raise TypeError("no hidden")
+                raise RuntimeError("boom")
+
+        ctx = Ctx()
+        h = W.CtxHost(ctx)
+        self.assertFalse(h.inject_hidden("x"))
+        self.assertIn("hidden", h.last_error)
+        ctx.mode = "runtime"
+        self.assertFalse(h.inject_hidden("x"))
+        self.assertEqual(h.last_error, "RuntimeError")
+        self.assertEqual(h.refused, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
