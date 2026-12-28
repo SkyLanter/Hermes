@@ -384,7 +384,14 @@ class TestJobDirAndQuietBroken(Base):
         import wake_note as WN
         state = Path(self.t.name) / "engine-nudge-scan.json"
         calls = []
-        eng = E.WakeEngine(lambda p, m: calls.append(m) or True, cfg=self.cfg, note_module=WN, state_path=state)
+        prompt_text = []
+        flat = lambda c: {"manager_results": [], "latest_results": []}
+        def sink(p, m):
+            calls.append(m)
+            prompt_text.append(p)
+            return True
+        eng = E.WakeEngine(sink, cfg=self.cfg, note_module=WN, state_path=state,
+                           snapshot_provider=flat)
         eng.prime(NOON)
         self.edit(self.results, "4/9", "5/9")
         eng.nudge("boss_message:s", "hi")
@@ -392,7 +399,31 @@ class TestJobDirAndQuietBroken(Base):
         self.assertTrue(res.get("fired"))
         self.assertTrue(any("5/9" in str(c) for c in res.get("changes", [])),
                         "the nudge wake must carry the scan milestone instead of discarding it")
+        self.assertIn("5/9", prompt_text[-1], "the scan milestone must reach the prompt text")
         self.assertEqual(len(calls), 1)
+
+    def test_engine_nudge_wake_refused_delivery_retries_scan_milestone(self):
+        import wake_engine as E
+        import wake_note as WN
+        state = Path(self.t.name) / "engine-nudge-refused.json"
+        state_ok = {"ok": False}
+        prompt_text = []
+        flat = lambda c: {"manager_results": [], "latest_results": []}
+        def sink(p, m):
+            prompt_text.append(p)
+            return state_ok["ok"]
+        eng = E.WakeEngine(sink, cfg=self.cfg, note_module=WN, state_path=state,
+                           snapshot_provider=flat)
+        eng.prime(NOON)
+        self.edit(self.results, "4/9", "5/9")
+        eng.nudge("boss_message:f", "hi")
+        res = eng.poll(NOON + 1)
+        self.assertEqual(res.get("suppressed"), "delivery_failed")
+        state_ok["ok"] = True
+        res2 = eng.poll(NOON + 61)
+        self.assertTrue(res2.get("fired"))
+        self.assertIn("5/9", prompt_text[-1],
+                      "a refused nudge delivery must retry with the scan milestone still pending")
 
     def test_raw_text_diff_lines_are_not_broken(self):
         import wake_engine as E
