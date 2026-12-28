@@ -114,6 +114,7 @@ class LockReleaseCase(unittest.TestCase):
         code = ("import json; print(json.dumps(" + repr(DECISION) + "))")
         env = dict(os.environ)
         env["PYTHONPATH"] = str(STUBS)
+        env["ORCH_LOCK_STALE_S"] = "3600"  # live holder must be respected regardless of the default window
         p = subprocess.Popen([sys.executable, str(ORCH), "--root", str(self.root), "--manager-cmd",
                               json.dumps([sys.executable, "-c", code]), "--manager-timeout", "30"],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)

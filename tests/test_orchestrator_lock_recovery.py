@@ -270,10 +270,14 @@ class LeaseUnitTests(unittest.TestCase):
                          "token": "successor-token", "started": time.time(), "heartbeat": time.time()}
             self.path.write_text(json.dumps(successor), encoding="utf-8")
             msgs = []
-            with mock.patch.object(orch, "acquire_lock", return_value=lock):
+            with mock.patch.object(orch, "acquire_lock", return_value=lock), \
+                    mock.patch.object(orch, "advance") as adv, \
+                    mock.patch.object(orch, "process_inbox") as pin:
                 rc = orch.tick_once(root, manager_cmd=manager_cmd, log=msgs.append)
             self.assertEqual(rc, 0)
             self.assertTrue(any("lease lost" in m or "aborting tick" in m for m in msgs), msgs)
+            self.assertEqual(adv.call_count, 0, "advance must not run after the lease is lost")
+            self.assertEqual(pin.call_count, 0, "process_inbox must not run after the lease is lost")
             self.assertFalse((od / "plans" / "W-lost-1.json").exists())
             queue = root / "test-queue"
             self.assertEqual(list(queue.glob("*.md")) if queue.exists() else [], [])
@@ -300,10 +304,12 @@ class LeaseUnitTests(unittest.TestCase):
         return [mock.patch.object(orch.os, "rename", side_effect=blocked_rename),
                 mock.patch.object(orch.os, "replace", side_effect=blocked_replace)]
 
-    def test_recovered_held_open_legacy_lock_heartbeat_keeps_advancing(self):
-        # A recovered legacy lock whose file is still held open without delete sharing: the rename
-        # heartbeat fails, so the in-place token-verified fallback must keep the lease fresh past
-        # the stale limit instead of marking it lost.
+    def test_mocked_rename_blocked_heartbeat_uses_in_place_fallback(self):
+        # Mocks os.rename/os.replace for the lease path to emulate a legacy handle open without
+        # delete sharing. The real Windows held-open behavior is proven in
+        # tests/test_windows_lock_recovery_real.py; this test pins the fallback: the rename
+        # heartbeat fails, so the in-place token-verified path must run and keep the lease fresh
+        # past the stale limit instead of marking it lost.
         orch.LOCK_HEARTBEAT_S = 0.05
         # Generous stale window: a loaded CI host can starve the heartbeat thread for a few
         # hundred ms, and a 0.4s window made this test flaky there. 1.0s still proves the
@@ -316,22 +322,29 @@ class LeaseUnitTests(unittest.TestCase):
             for p in patches:
                 p.start()
             try:
-                lock = orch.acquire_lock(self.path)
-                self.assertIsNotNone(lock)
-                try:
-                    first = read_lease(self.path)
-                    self.assertEqual(first["token"], lock.token)
-                    time.sleep(1.4)  # well past LOCK_STALE_S
-                    second = read_lease(self.path)
-                    self.assertGreater(second["heartbeat"], first["heartbeat"] + 0.9)
-                    self.assertEqual(second["token"], lock.token)
-                    self.assertNotEqual(second["token"], "old-token")
-                    self.assertFalse(lock.lost, "heartbeat must not mark a recovered held-open lease lost")
-                    self.assertTrue(lock._thread.is_alive())
-                    # Still fresh: a second waiter must be refused while the in-place heartbeat runs.
-                    self.assertIsNone(orch.acquire_lock(self.path))
-                finally:
-                    lock.close()
+                with mock.patch.object(orch, "_lease_write",
+                                       wraps=orch._lease_write) as inplace:
+                    lock = orch.acquire_lock(self.path)
+                    self.assertIsNotNone(lock)
+                    try:
+                        first = read_lease(self.path)
+                        self.assertEqual(first["token"], lock.token)
+                        time.sleep(1.4)  # well past LOCK_STALE_S
+                        self.assertGreater(inplace.call_count, 0,
+                                           "no lease write ran; the fallback was never exercised")
+                        inplace_args = [c.kwargs.get("expect_token") for c in inplace.call_args_list]
+                        self.assertTrue(any(t == lock.token for t in inplace_args),
+                                        "heartbeat writes must be token-checked: %r" % (inplace_args,))
+                        second = read_lease(self.path)
+                        self.assertGreater(second["heartbeat"], first["heartbeat"] + 0.9)
+                        self.assertEqual(second["token"], lock.token)
+                        self.assertNotEqual(second["token"], "old-token")
+                        self.assertFalse(lock.lost, "heartbeat must not mark a recovered held-open lease lost")
+                        self.assertTrue(lock._thread.is_alive())
+                        # Still fresh: a second waiter must be refused while the in-place heartbeat runs.
+                        self.assertIsNone(orch.acquire_lock(self.path))
+                    finally:
+                        lock.close()
             finally:
                 for p in patches:
                     p.stop()

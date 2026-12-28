@@ -706,8 +706,13 @@ def _lease_read(path: Path):
     return data if isinstance(data, dict) else None
 
 
-def _lease_write(path: Path, info: dict):
-    """Replace the lease record atomically when possible, in place when a stale holder holds the file open."""
+def _lease_write(path: Path, info: dict, expect_token=None):
+    """Replace the lease record atomically when possible, in place when a stale holder holds the file open.
+
+    Caller holds the claim lock. When expect_token is given, the in-place fallback re-reads the
+    record it is about to overwrite and refuses to write if the token changed, so a recovery
+    or heartbeat can never clobber a successor's lease.
+    """
     text = json.dumps(info)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     tmp.write_text(text, encoding="utf-8")
@@ -715,6 +720,10 @@ def _lease_write(path: Path, info: dict):
         os.replace(tmp, path)
     except OSError:
         try:
+            if expect_token is not None:
+                cur = _lease_read(path)
+                if not isinstance(cur, dict) or cur.get("token") != expect_token:
+                    raise OSError("lease changed before in-place write")
             with open(path, "r+", encoding="utf-8") as fh:
                 fh.seek(0)
                 fh.write(text)
@@ -762,6 +771,7 @@ def _lease_stale(path: Path, info, now: float):
         beat = float(info.get("heartbeat") or info.get("started") or 0)
     except (TypeError, ValueError):
         beat = 0.0
+    beat = min(beat, now)  # a clock-skewed future heartbeat must not extend the stale window
     age = now - beat
     if age > LOCK_STALE_S:
         return True, f"owner pid {pid} heartbeat is {age:.0f}s old"
@@ -921,6 +931,20 @@ class _LeaseClaim:
                 return False
             except OSError:
                 if time.monotonic() >= deadline:
+                    # A reader still holds owner.json open (Windows): never leave a fresh-looking
+                    # claim owned by this live pid. Mark it stale immediately so the next claim
+                    # can reclaim it instead of waiting LOCK_CLAIM_STALE_S, then try to remove it.
+                    try:
+                        stale_owner = {"pid": -1, "host": socket.gethostname(),
+                                       "token": self._token, "time": 0}
+                        (self.claim_dir / "owner.json").write_text(json.dumps(stale_owner), encoding="utf-8")
+                    except OSError:
+                        pass
+                    try:
+                        os.utime(self.claim_dir, (0, 0))
+                    except OSError:
+                        pass
+                    shutil.rmtree(self.claim_dir, ignore_errors=True)
                     return False
                 time.sleep(0.005)
         shutil.rmtree(moved, ignore_errors=True)
@@ -948,10 +972,17 @@ def _lease_relink(moved: Path, path: Path) -> bool:
             except OSError:
                 pass
             return True
+        # Never clobber a lease that appeared between the exists() check and the write:
+        # create the destination atomically with O_EXCL and copy the record into it.
         try:
-            os.rename(str(moved), str(path))
+            dst_fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except OSError:
             return False  # leave the moved copy on disk instead of losing the record
+        try:
+            with os.fdopen(dst_fd, "wb") as out:
+                out.write(moved.read_bytes())
+        except OSError:
+            return False
     try:
         moved.unlink()
     except OSError:
@@ -971,16 +1002,21 @@ def _lease_refresh_in_place(path: Path, token: str) -> str:
     file cannot be renamed or replaced, for example a legacy tick that still holds the file
     open without delete sharing on Windows. Returns _REFRESH_OK, _REFRESH_LOST or _REFRESH_ERROR.
     """
-    try:
-        raw = path.read_text(encoding="utf-8", errors="replace").strip()
-    except FileNotFoundError:
-        return _REFRESH_LOST
-    except OSError:
-        return _REFRESH_ERROR
-    try:
-        cur = json.loads(raw) if raw else None
-    except ValueError:
-        cur = None
+    cur = None
+    for attempt in range(3):
+        try:
+            raw = path.read_text(encoding="utf-8", errors="replace").strip()
+        except FileNotFoundError:
+            return _REFRESH_LOST
+        except OSError:
+            return _REFRESH_ERROR
+        try:
+            cur = json.loads(raw) if raw else None
+        except ValueError:
+            cur = None
+        if isinstance(cur, dict) or attempt == 2:
+            break
+        time.sleep(0.02)  # a concurrent in-place write can be seen half-written; retry briefly
     if not isinstance(cur, dict) or cur.get("token") != token:
         return _REFRESH_LOST
     info = dict(cur)
@@ -1002,69 +1038,51 @@ def _lease_refresh_in_place(path: Path, token: str) -> str:
 def _lease_refresh_if_token(path: Path, token: str) -> str:
     """Heartbeat update that only touches a lease still holding token, atomically.
 
-    Caller holds the claim lock. The lease file is renamed to a unique name, the moved
-    record's token is verified, and only then is a refreshed record written back, so a
-    read-then-replace can never overwrite a successor's lease. When the token does not
-    match, the moved record is relinked so the successor's lease is never lost.
-
-    When the rename fails because the file cannot be moved (a legacy process holds it open
-    without delete sharing), a token-verified in-place rewrite is tried instead. Returns
-    _REFRESH_OK, _REFRESH_LOST (token mismatch or lease gone) or _REFRESH_ERROR (I/O
-    failure, so the caller retries on the next beat instead of giving the lease up).
+    Caller holds the claim lock, so no other claim-holder can interleave between the token
+    check and the write. The lease is never renamed away: the refreshed record is written to
+    a temp file and moved over the lease, so a crash leaves either the old record or the new
+    one, never a missing lease. When the file cannot be replaced (a legacy process holds it
+    open without delete sharing on Windows), a token-verified in-place rewrite is used.
+    Returns _REFRESH_OK, _REFRESH_LOST (token mismatch or lease gone) or _REFRESH_ERROR
+    (I/O failure, so the caller retries on the next beat instead of giving the lease up).
     """
-    moved = _lease_moved_name(path, "beat")
     try:
-        os.rename(str(path), str(moved))
+        cur = _lease_read(path)
+    except OSError:
+        return _REFRESH_ERROR
+    if cur is None:
+        if not path.exists():
+            return _REFRESH_LOST
+        return _lease_refresh_in_place(path, token)
+    if cur.get("token") != token:
+        return _REFRESH_LOST
+    info = dict(cur)
+    info["heartbeat"] = time.time()
+    try:
+        _lease_write(path, info, expect_token=token)
     except FileNotFoundError:
         return _REFRESH_LOST
     except OSError:
-        return _lease_refresh_in_place(path, token)
-    try:
-        cur = _lease_read(moved)
-        if not cur:
-            _lease_relink(moved, path)
-            return _lease_refresh_in_place(path, token) if path.exists() else _REFRESH_LOST
-        if cur.get("token") != token:
-            _lease_relink(moved, path)
-            return _REFRESH_LOST
-        info = dict(cur)
-        info["heartbeat"] = time.time()
-        _lease_write(path, info)
-        try:
-            moved.unlink()
-        except OSError:
-            pass
-        return _REFRESH_OK
-    except OSError:
-        _lease_relink(moved, path)
         return _REFRESH_ERROR
+    return _REFRESH_OK
 
 
 def _lease_release_if_token(path: Path, token: str) -> bool:
-    """Release the lease only when it still holds token, atomically.
+    """Release the lease only when it still holds token.
 
-    Caller holds the claim lock. The lease file is renamed to a unique name first, the
-    moved record's token is verified, and only a matching record is deleted. A successor's
-    lease is relinked, never unlinked.
+    Caller holds the claim lock, so the token check and the unlink cannot interleave with
+    another claim-holder. A successor's lease is never touched. When a legacy handle still
+    holds the file open without delete sharing the unlink fails and False is returned; the
+    record stays and is recovered by the next tick after the holder is gone.
     """
-    moved = _lease_moved_name(path, "release")
-    try:
-        os.rename(str(path), str(moved))
-    except OSError:
+    cur = _lease_read(path)
+    if not isinstance(cur, dict) or cur.get("token") != token:
         return False
     try:
-        cur = _lease_read(moved)
-        if cur and cur.get("token") == token:
-            try:
-                moved.unlink()
-            except OSError:
-                pass
-            return True
-        _lease_relink(moved, path)
-        return False
+        path.unlink()
     except OSError:
-        _lease_relink(moved, path)
         return False
+    return True
 
 
 def _lease_owned(path: Path, token: str) -> bool:
@@ -1175,11 +1193,14 @@ def acquire_lock(path: Path, log=None):
                 if not path.exists():
                     continue  # released between create and read: try again
                 current = _lease_read(path)
+                # The stale check and the write both happen inside this claim, so no other
+                # waiter or heartbeat can interleave between them.
                 stale, reason = _lease_stale(path, current, time.time())
                 if not stale:
                     return None
+                expect = current.get("token") if isinstance(current, dict) else None
                 try:
-                    _lease_write(path, info)
+                    _lease_write(path, info, expect_token=expect)
                 except OSError as e:
                     if log is not None:
                         log(f"could not recover stale orchestrator lock ({reason}): {type(e).__name__}: {e}")

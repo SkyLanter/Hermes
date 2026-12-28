@@ -88,7 +88,7 @@ def dispatch_open(queue, workers, room, start, log=None):
             try:
                 start(host, item)
             except Exception as exc:
-                if type(exc).__name__ == "_LeaseLost":
+                if any(c.__name__ == "_LeaseLost" for c in type(exc).__mro__):
                     raise  # the tick no longer owns the orchestrator lease: stop dispatching
                 if log:
                     log(f"DISPATCH ERROR {host} {type(exc).__name__}")
