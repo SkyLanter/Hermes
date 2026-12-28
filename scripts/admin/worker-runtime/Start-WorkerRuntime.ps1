@@ -153,6 +153,7 @@ function Test-GatewayHttp {
 }
 
 function Get-GatewayStatus {
+  param([switch]$SkipGatewayStart)
   $reasons = New-Object System.Collections.Generic.List[string]
   $statePath = Join-Path $HermesHome 'gateway_state.json'
   $pidPath = Join-Path $HermesHome 'gateway.pid'
@@ -187,7 +188,9 @@ function Get-GatewayStatus {
   $http = Test-GatewayHttp
   if ($http.probed -and -not $http.ok) { $reasons.Add('gateway_http_unreachable') }
   $staleLock = $null
-  if (Test-Path -LiteralPath $lockPath) {
+  # Under -SkipGatewayStart gateway.lock is never touched at all: the HermesGateway logon
+  # task is its single owner, so this script neither reads nor removes it.
+  if (-not $SkipGatewayStart -and (Test-Path -LiteralPath $lockPath)) {
     # A lock whose pid cannot be parsed (partial write by a just-started gateway, empty
     # file, extra text) is retried briefly, then treated as unknown / possibly live and
     # reported as gateway_lock_pid_unreadable, never as stale.
@@ -205,7 +208,7 @@ function Get-GatewayStatus {
         }
       }
       if ($lockPid -gt 0 -or -not (Test-Path -LiteralPath $lockPath)) { break }
-      Start-Sleep -Milliseconds 50
+      if ($attempt -lt 2) { Start-Sleep -Milliseconds 50 }
     }
     if ($lockPid -le 0) {
       if (Test-Path -LiteralPath $lockPath) { $reasons.Add('gateway_lock_pid_unreadable') }
@@ -481,7 +484,7 @@ if ($Mode -ne 'Check') {
 }
 
 $actions = New-Object System.Collections.Generic.List[string]
-$gw = Get-GatewayStatus
+$gw = Get-GatewayStatus -SkipGatewayStart:$SkipGatewayStart
 $wk = Get-WorkerStatus
 
 if ($Mode -ne 'Check' -and -not $runtimeLockHeld) {
@@ -502,7 +505,7 @@ if ($Mode -ne 'Check' -and $runtimeLockHeld) {
     do {
       if ($wk.ok -and $gw.ok) { break }
       Start-Sleep -Milliseconds 600
-      $gw = Get-GatewayStatus
+      $gw = Get-GatewayStatus -SkipGatewayStart:$SkipGatewayStart
       $wk = Get-WorkerStatus
     } while ((Get-Date) -lt $deadline)
   }
