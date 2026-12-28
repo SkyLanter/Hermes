@@ -755,19 +755,6 @@ def measured_ram_pct(rep):
     return float(v)
 
 
-def measured_ram_pct(rep):
-    """The real measured RAM percent from a worker report, or None when there is no real reading.
-
-    Only rep["ram"] counts, and only as a number from 0 to 100. There is deliberately no fallback to
-    estimate, projection, reserve or pending fields.
-    """
-    v = (rep or {}).get("ram")
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
-        return None
-    if not 0 <= v <= 100:  # also rejects NaN and infinity
-        return None
-    return float(v)
-
 class D:
     def __init__(self):
         st = lj(STATEF, {})
@@ -1980,10 +1967,17 @@ class D:
         return got
 
     def has_live_worker(self, c, wait_for_finish=False, include_dropped=False):
-        """True when a worker that may take a job is alive AND can open room (or is running work that
-        may finish and free RAM) under its RAM sizing or explicit config cap, so a short wait makes
-        sense. A worker with zero running jobs and no sized slot (at/over the gate) cannot change in a
-        short wait, even with wait_for_finish=True, so the wait loop does not spin for it.
+        """True when a short wait for RAM to free makes sense for some alive worker under its config
+        max_jobs cap.
+
+        wait_for_finish=False (the default, used by the batch dispatch_ready wait loop): keeps the
+        #80 gate-only rule unchanged -- any alive, eligible worker under its config cap counts, so
+        the loop re-reads RAM after the wait and retries queued pieces.
+
+        wait_for_finish=True (used by the one-at-a-time wait loop after a launch): a worker with zero
+        running jobs cannot finish anything and a reading at/over the gate with no sized slot cannot
+        open room, so it does NOT count unless running > 0 or a sized slot > 0. This stops the loop
+        spinning for dispatch_wait_max_s after a launch.
 
         include_dropped=True also counts an eligible worker whose report was dropped by a failed push
         this tick: it is re-read once during the wait (never repeatedly), so a single worker whose first
@@ -1992,16 +1986,17 @@ class D:
         for name, rep in self.reports.items():
             if not (rep or {}).get("worker_alive"):
                 continue
-            if self._eligible_wait_worker(c, name, rep=rep):
+            if self._eligible_wait_worker(c, name, rep=rep, wait_for_finish=wait_for_finish):
                 return True
         for name in dropped:
             if name in self.reports:
                 continue  # has a live report already checked above
-            if self._eligible_wait_worker(c, name, rep=None, allow_dropped=True):
+            if self._eligible_wait_worker(c, name, rep=None, allow_dropped=True,
+                                          wait_for_finish=wait_for_finish):
                 return True
         return False
 
-    def _eligible_wait_worker(self, c, name, rep=None, allow_dropped=False):
+    def _eligible_wait_worker(self, c, name, rep=None, allow_dropped=False, wait_for_finish=False):
         if name not in c.get("devices", {}):
             return False  # device removed from live config
         dev = c.get("devices", {}).get(name) or {}
@@ -2011,11 +2006,10 @@ class D:
         running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
         if mj is not None and running >= mj:
             return False
-        # Waiting can open room when a job is already running (it may finish and free RAM) or
-        # when the live reading is under the gate and the RAM sizing admits another piece.
-        # A worker with zero running jobs at/over the gate and no sized slot cannot change in a
-        # short wait, so the loop does not re-probe it (also for wait_for_finish=True: a worker
-        # with running == 0 will not finish anything, so there is nothing to wait for).
+        if not wait_for_finish:
+            # Earlier (#80 gate-only) behaviour for non-wait callers: alive and under the config cap.
+            return True
+        # wait_for_finish=True: only wait for a worker that can actually change in a short wait.
         if running > 0:
             return True
         if rep is not None:

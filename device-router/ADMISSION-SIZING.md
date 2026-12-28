@@ -38,9 +38,12 @@ covered jobs launched moments ago whose memory had not yet appeared in the live 
 - `can_take()` now refuses with `admission full: free X GB, floor Y GB (...)` instead of
   `max_jobs 14`. Config `max_jobs` remains an optional explicit ceiling; the fixed 14
   ceiling is removed.
-- `has_live_worker()` waits only when a running job can free RAM or a sized slot exists;
-  a worker with no running jobs at/over the gate stops the wait loop (also fixes the
-  previously failing `test_03` in `test_same_pass_launch.py`).
+- `has_live_worker(c, wait_for_finish=False)` keeps the #80 gate-only rule: any alive,
+  eligible worker under its config cap counts, so the batch wait loop re-reads RAM after
+  the sleep and retries the queued piece. With `wait_for_finish=True` (one-at-a-time wait
+  loop after a launch) a worker counts only when running > 0 or a sized slot > 0, so an
+  idle worker at/over the gate stops the wait loop instead of spinning for
+  `dispatch_wait_max_s`.
 - Failure paths (`launch()` push_brief failure, batch failure, failed worker read in
   `refresh_reports`, and `_set_report(name, None)`) call `_drop_report(name)`, which drops
   only the cached report and never pops `reserved_gb`.
@@ -68,8 +71,10 @@ covered jobs launched moments ago whose memory had not yet appeared in the live 
   `reserve_gb` must be finite and positive (else the 1.2 GB floor) and is bounded by the
   worker's total RAM; `gate` must be finite in (0, 100] (else 92%); `reserved_gb` NaN/Inf
   counts as 0. `can_take()` uses the safe percent from `admission_sizing()`.
-- `has_live_worker()` returns True only when a running job can free RAM or a sized slot
-  exists; an idle worker at/over the gate returns False even with `wait_for_finish=True`.
+- `has_live_worker()` with `wait_for_finish=False` returns True for an alive, eligible
+  worker under its config cap (the #80 rule); with `wait_for_finish=True` it returns True
+  only when a running job can free RAM or a sized slot exists, so an idle worker at/over
+  the gate returns False (round 2 finding 3).
 
 ## Tests
 

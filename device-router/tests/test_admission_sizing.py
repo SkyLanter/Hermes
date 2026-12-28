@@ -383,7 +383,11 @@ class Round2FixTests(unittest.TestCase):
             self.assertFalse(ok, rep)
             self.assertIn("RAM", why)
             self.assertIn("93.75", why)
-            self.assertFalse(d.has_live_worker(cfg), rep)
+            # Non-wait callers keep the #80 gate-only rule: an alive, eligible worker under its
+            # cap still counts (reviewer note 1); only wait_for_finish=True needs a running job
+            # or a sized slot.
+            self.assertTrue(d.has_live_worker(cfg), rep)
+            self.assertTrue(d.has_live_worker(cfg, wait_for_finish=False), rep)
             self.assertFalse(d.has_live_worker(cfg, wait_for_finish=True), rep)
 
     def test_17_set_report_uses_total_hint_for_8gb_and_32gb_workers(self):
@@ -432,7 +436,11 @@ class Round2FixTests(unittest.TestCase):
         # Zero running jobs, reading at/over the 92% gate: must not claim the wait loop can open room.
         d.reports["nuc2"] = {"worker_alive": True, "ram": 95.0, "ram_total_gb": 16.0, "at": 10.0}
         self.assertFalse(d.has_live_worker(cfg, wait_for_finish=True))
-        self.assertFalse(d.has_live_worker(cfg, wait_for_finish=False))
+        # wait_for_finish=False keeps the earlier #80 rule: alive, eligible, under the cap -> True
+        # (reviewer note 1: only the wait_for_finish=True branch changed). It makes the non-wait
+        # dispatch wait loop re-read RAM after its sleep and retry the queued piece, never fail it.
+        self.assertTrue(d.has_live_worker(cfg, wait_for_finish=False))
+        self.assertTrue(d.has_live_worker(cfg))
         # Same from free bytes only with a non-numeric ram field (0.5 GB free on 16 GB = 96.9%).
         d.reports["nuc2"] = {"worker_alive": True, "ram": None, "mem_free_gb": 0.5,
                              "ram_total_gb": 16.0, "at": 10.0}
@@ -448,18 +456,23 @@ class Round2FixTests(unittest.TestCase):
         d.jobs.pop("j0")
         d.reports["nuc2"] = {"worker_alive": True, "ram": 50.0, "ram_total_gb": 16.0, "at": 10.0}
         self.assertTrue(d.has_live_worker(cfg, wait_for_finish=True))
-        # The one-at-a-time wait loop exits at once instead of spinning for dispatch_wait_max_s.
+        # Caller behaviour after restoring the earlier (#80) non-wait rule: with launches == 0 the
+        # one-at-a-time wait loop passes wait_for_finish=False, so an alive idle worker at 95% still
+        # counts and the loop waits up to dispatch_wait_max_s, re-reading RAM each pass, then gives
+        # up. It never fails, reroutes or parks the queued job (it stays queued for the next tick).
         env.patch("report", lambda name, dev: {"worker_alive": True, "ram": 95.0,
                                                "ram_total_gb": 16.0, "at": time.time() + 100})
         d.reports["nuc2"] = {"worker_alive": True, "ram": 95.0, "ram_total_gb": 16.0, "at": 10.0}
         d.jobs["j1"] = mkjob("j1", queued_at=1001)
         cfg["dispatch_wait_s"] = 0.05
-        cfg["dispatch_wait_max_s"] = 5.0
+        cfg["dispatch_wait_max_s"] = 0.3
         t0 = time.monotonic()
         launches = d._dispatch_one_at_a_time(cfg)
         elapsed = time.monotonic() - t0
         self.assertEqual(launches, 0)
-        self.assertLess(elapsed, 1.0, "wait loop spun without a running job: %.2fs" % elapsed)
+        self.assertGreaterEqual(elapsed, 0.25, "non-wait wait loop should wait up to wait_max")
+        self.assertLess(elapsed, 2.5, "wait loop overran dispatch_wait_max_s: %.2fs" % elapsed)
+        self.assertEqual(d.jobs["j1"]["state"], "queued", "queued job must stay queued, not failed or parked")
 
 
 class Round3FixTests(unittest.TestCase):
