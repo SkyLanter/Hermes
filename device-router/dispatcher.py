@@ -744,8 +744,13 @@ class D:
 
     def supersede_older(self, c, new_j):
         slug = new_j.get("game") or derive_game_slug(new_j.get("title", ""), new_j.get("id", ""))
+        new_at = float(new_j.get("queued_at") or 0)
         for oid, o in list(self.jobs.items()):
             if oid == new_j["id"]:
+                continue
+            # Only a job older than the retry may be superseded: an older retry must never cancel
+            # a newer job for the same game on its next tick.
+            if float(o.get("queued_at") or 0) >= new_at:
                 continue
             if o.get("state") in ("queued", "running") and job_matches_slug(o, slug):
                 self.cancel_job(c, o, "superseded", f"superseded by retry {new_j['id']}", notify=True)
