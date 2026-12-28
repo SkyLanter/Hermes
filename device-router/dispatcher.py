@@ -80,11 +80,12 @@ def is_forbidden(name, dev=None):
         if not n:
             return False
         compact = re.sub(r"[\s_]+", "-", n)
-        return bool(re.match(r"^(scar|acer)($|[.\-_])", compact))
+        # scar, scar-1, scar.lan, scar2, my-scar; never scarlet
+        return bool(re.search(r"(^|[^a-z])(scar|acer)([^a-z]|$)", compact))
 
     return any(hit(n) for n in (name, dev.get("ssh"), dev.get("hostname")))
 # The head NUC 1 device coordinates only and never takes a dispatched job.
-HEAD_DEVICES = {"nuc", "nuc1", "nuc-1", "nuc_1", "head"}
+HEAD_DEVICES = {"nuc", "nuc1", "nuc-1", "nuc_1", "head", "head1", "head-1"}
 for _d in (QUEUE, BASE / "inbox", DROPPED):
     _d.mkdir(parents=True, exist_ok=True)
 
@@ -173,6 +174,19 @@ def report(name, dev):
         rep = json.loads(out.strip().splitlines()[-1]); rep["at"] = time.time(); return rep
     except Exception:
         return None
+
+
+def _clamp_floor(v, lo, hi, default):
+    """Clamp a hard safety floor up only; missing, non-numeric or below-floor values use the default."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return default
+    if f != f:  # NaN
+        return default
+    if f < lo:
+        return default
+    return max(lo, min(hi, f))
 
 
 def push_brief(name, dev, key, src):
@@ -698,7 +712,18 @@ class D:
             pass
 
     def jstatus(self, j):
-        sj(SHARED / j["id"] / "status.json", {k: v for k, v in j.items() if k != "brief_path"})
+        path = SHARED / j["id"] / "status.json"
+        data = {k: v for k, v in j.items() if k != "brief_path"}
+        # The worker also writes status.json in the same folder; keep its self-review fields.
+        try:
+            old = json.loads(path.read_text(encoding="utf-8", errors="replace")) if path.exists() else {}
+            if isinstance(old, dict):
+                for k in ("self_score", "self_loops", "loops"):
+                    if k in old and k not in data:
+                        data[k] = old[k]
+        except Exception:
+            pass
+        sj(path, data)
 
     # ---- guards: heartbeat/stall, retry supersede, max attempts, dropped/parked ------------------------------------
     def live_pid(self, j):
@@ -1029,8 +1054,8 @@ class D:
                 return True
             if compact == "nuc" or compact.startswith("nuc."):
                 return True  # nuc, nuc.lan, nuc.local
-            # nuc1, nuc-1, nuc1.lan, nuc-1-pc; never nuc10 or nuc-10 (workers)
-            return bool(re.match(r"^nuc-?1($|[.-])", compact))
+            # nuc1, nuc-1, nuc1.lan, nuc-1-pc, head1; never nuc10 or nuc-10 (workers)
+            return bool(re.match(r"^(nuc|head)-?1($|[.-])", compact))
 
         if any(alias(n) for n in (name, dev.get("ssh"), dev.get("hostname"))):
             return True
@@ -1120,10 +1145,17 @@ class D:
 
     # ---- launch / collect ---------------------------------------------------------------------------------
     def _job_cap(self, c, name):
-        """Hard job cap for a worker: config max_jobs clamped to MAX_JOBS_PER_DEVICE (14)."""
+        """Hard job cap for a worker: config max_jobs clamped to MAX_JOBS_PER_DEVICE (14).
+        0 (or below) is a valid drain setting: that worker takes no jobs."""
         dev = c.get("devices", {}).get(name) or {}
         mj = dev.get("max_jobs")
-        return MAX_JOBS_PER_DEVICE if mj is None else min(int(mj), MAX_JOBS_PER_DEVICE)
+        if mj is None:
+            return MAX_JOBS_PER_DEVICE
+        try:
+            mj = int(mj)
+        except (TypeError, ValueError):
+            return MAX_JOBS_PER_DEVICE
+        return max(0, min(mj, MAX_JOBS_PER_DEVICE))
 
     def _prepare_launch(self, c, j, name):
         """Validate and prepare one launch (checks, retry supersede, key). No push, no state=running yet."""
@@ -1683,7 +1715,7 @@ class D:
         j["review_score"] = score
         j.pop("review_note", None)
         proto = self.is_prototype(j, d)
-        pass_score = 7 if proto else int(rc_cfg.get("pass_score", 8))
+        pass_score = 7 if proto else int(_clamp_floor(rc_cfg.get("pass_score", 9), 9, 10, 9))
         if score >= pass_score:
             j["state"] = "ready-for-qa"
             slack(c, f"[device-router] REVIEW PASS {j['title']}: {reviewer} {score}/10 - ready for Retard QA", j)
@@ -1747,8 +1779,8 @@ class D:
             return
         if int(rc_cfg.get("max_loops", 0) or 0) > 0:
             log("REVIEW-CONFIG max_loops is not used: fail-fast needs-fix has no fix loop")
-        pass_score = float(rc_cfg.get("pass_score", 9))
-        min_loops = int(rc_cfg.get("min_loops", 5))
+        pass_score = float(_clamp_floor(rc_cfg.get("pass_score", 9), 9, 10, 9))
+        min_loops = int(_clamp_floor(rc_cfg.get("min_loops", 5), 5, 10, 5))
         for j in [x for x in self.jobs.values() if x["state"] == "needs-review"]:
             d = SHARED / j["id"]
             score, loops, note = self.self_review(d)

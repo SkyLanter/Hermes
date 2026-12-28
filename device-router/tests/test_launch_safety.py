@@ -203,5 +203,45 @@ class Round2Tests(unittest.TestCase):
         self.assertEqual(j["state"], "launching")
 
 
+class PostMergeFixTests(unittest.TestCase):
+    def setUp(self):
+        self.env = Env()
+        self.addCleanup(self.env.restore)
+
+    def test_forbidden_word_forms(self):
+        self.assertTrue(disp.is_forbidden("my-scar"))
+        self.assertTrue(disp.is_forbidden("scar2"))
+        self.assertTrue(disp.is_forbidden("scar.lan"))
+        self.assertFalse(disp.is_forbidden("scarlet"))
+
+    def test_head1_is_head(self):
+        d = self.env.d([])
+        self.assertTrue(d.is_head("head1"))
+        self.assertTrue(d.is_head("skyla@head1"))
+
+    def test_clamp_floor_only_raises(self):
+        self.assertEqual(disp._clamp_floor("pass", 9, 10, 9), 9)
+        self.assertEqual(disp._clamp_floor(3, 9, 10, 9), 9)
+        self.assertEqual(disp._clamp_floor(10, 9, 10, 9), 10)
+        self.assertEqual(disp._clamp_floor(float("nan"), 5, 10, 5), 5)
+
+    def test_max_jobs_zero_drains(self):
+        d = self.env.d([])
+        c = {"devices": {"nuc2": {"max_jobs": 0}}}
+        self.assertEqual(d._job_cap(c, "nuc2"), 0)
+        c = {"devices": {"nuc2": {"max_jobs": -3}}}
+        self.assertEqual(d._job_cap(c, "nuc2"), 0)
+
+    def test_jstatus_keeps_worker_self_review_fields(self):
+        j = mkjob("j1")
+        d = self.env.d([j])
+        status = self.env.tmp / "shared" / "j1" / "status.json"
+        status.write_text(json.dumps({"self_score": 9.5, "self_loops": 5, "loops": 5}), encoding="utf-8")
+        d.jstatus(j)
+        data = json.loads(status.read_text(encoding="utf-8"))
+        self.assertEqual(data["self_score"], 9.5)
+        self.assertEqual(data["self_loops"], 5)
+
+
 if __name__ == "__main__":
     unittest.main()
