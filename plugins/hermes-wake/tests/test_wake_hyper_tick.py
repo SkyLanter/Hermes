@@ -225,6 +225,81 @@ class HyperTickTest(unittest.TestCase):
             saved = json.loads(state.read_text(encoding="utf-8"))
             self.assertIn("gateway:nuc3", saved["hyper_handled"])
 
+    def test_hyper_tick_act_exception_surfaces_and_retries(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            state = d / "state" / "wake.json"
+            calls = []
+            failed = set()
+            def act(kind, target):
+                calls.append((kind, target))
+                if (kind, target) == ("fix", "nuc3") and not failed:
+                    failed.add("nuc3")
+                    raise OSError("disk full writing inbox")
+                return True
+            cfg = cfg_for(d, hyper_act=act)
+            e = E.WakeEngine(Sink(), cfg=cfg, clock=lambda: 1000.0,
+                             snapshot_provider=lambda c: json.loads(json.dumps(OPEN_SNAP)),
+                             state_path=str(state))
+            snap = e._ensure_fields(dict(OPEN_SNAP))
+            # tick 1: the fix act raises, the failure is recorded and shown on the wake
+            res1 = e._hyper_tick(snap, None, 1000.0)
+            self.assertIn("Hyper tick error", res1["report"])
+            self.assertIn("OSError: disk full writing inbox", res1["report"])
+            self.assertIn("disk full writing inbox", e.hyper_error)
+            self.assertTrue(e.hyper_errors)
+            self.assertNotIn("gateway:nuc3", e.hyper.handled)
+            self.assertEqual(len(calls), 2)  # failed fix, then the relaunch still went through
+            # the failed action stayed unhandled across the state save, so tick 2 retries it
+            saved = json.loads(state.read_text(encoding="utf-8"))
+            self.assertNotIn("gateway:nuc3", saved["hyper_handled"])
+            res2 = e._hyper_tick(snap, None, 1120.0)
+            self.assertEqual(len(calls), 3)
+            self.assertIn("gateway:nuc3", e.hyper.handled)
+            self.assertIn("Hyper:", res2["report"])
+            self.assertNotIn("Hyper tick error", res2["report"])
+            self.assertIn("gateway:nuc3", json.loads(state.read_text(encoding="utf-8"))["hyper_handled"])
+            # a clean third tick does not repeat the handled action
+            res3 = e._hyper_tick(snap, None, 1240.0)
+            self.assertFalse(res3.get("report"))
+            self.assertEqual(len(calls), 3)
+
+    def test_real_handoff_write_error_surfaces_and_retries(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inbox = d / "inbox"
+            inbox.write_text("not a directory", encoding="utf-8")
+            e = E.WakeEngine(Sink(), cfg=cfg_for(d), clock=lambda: 1000.0,
+                             snapshot_provider=lambda c: json.loads(json.dumps(OPEN_SNAP)),
+                             state_path=str(d / "state" / "wake.json"))
+            snap = e._ensure_fields(dict(OPEN_SNAP))
+            res1 = e._hyper_tick(snap, None, 1000.0)
+            self.assertIn("Hyper tick error", res1["report"])
+            self.assertIn("FileExistsError", res1["report"])
+            self.assertFalse(any(k.startswith("gateway:") or k.startswith("job:") for k in e.hyper.handled))
+            # fix the broken inbox path: the next tick retries the same handoff and succeeds
+            inbox.unlink()
+            inbox.mkdir()
+            res2 = e._hyper_tick(snap, None, 1120.0)
+            self.assertNotIn("Hyper tick error", res2["report"])
+            files = list(inbox.glob("hyper-*.json"))
+            self.assertEqual(len(files), 2)
+            self.assertIn("gateway:nuc3", e.hyper.handled)
+            self.assertEqual(len(board_rows(d / "JOBS.md")), 2)
+
+    def test_hyper_tick_failed_action_not_reported_as_success(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            cfg = cfg_for(d, hyper_act=lambda kind, target: False)
+            e = E.WakeEngine(Sink(), cfg=cfg, clock=lambda: 1000.0,
+                             snapshot_provider=lambda c: json.loads(json.dumps(OPEN_SNAP)),
+                             state_path=str(d / "state" / "wake.json"))
+            res = e._hyper_tick(e._ensure_fields(dict(OPEN_SNAP)), None, 1000.0)
+            self.assertIn("relaunch failed for W-20261227-000001-abcdef", res["report"])
+            self.assertIn("fix failed for nuc3", res["report"])
+            self.assertNotIn("handed ", res["report"])
+            self.assertEqual(e.hyper.handled, set())
+
     def test_hyper_tick_persists_handled_even_when_tick_raises_or_returns_none(self):
         HP = E._load_hyper_module()
         with tempfile.TemporaryDirectory() as td:

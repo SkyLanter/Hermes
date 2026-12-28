@@ -1653,6 +1653,18 @@ class WakeEngine:
     def _hyper_module(self):
         return _load_hyper_module()
 
+    def _hyper_error_result(self, err, now, res=None):
+        """Record a hyper failure and add a short, visible error line to the wake result."""
+        self.hyper_error = err
+        self.hyper_errors = (list(getattr(self, "hyper_errors", []) or [])
+                             + [{"at": fmt_pt(now), "error": err}])[-20:]
+        base = dict(res) if isinstance(res, dict) else {}
+        prev = str(base.get("report") or "")
+        line = "Hyper tick error: " + err
+        base["report"] = (prev + "; " + line) if prev else line
+        base["error"] = err
+        return base
+
     def _hyper_tick(self, snap, note, now):
         res = None
         before_handled = set(self.hyper.handled) if getattr(self, "hyper", None) is not None else None
@@ -1679,6 +1691,12 @@ class WakeEngine:
                 if getattr(self, "hyper", None) is not None and before_handled is not None:
                     self.hyper.handled = before_handled
                 raise
+            else:
+                # HyperProactive keeps act exceptions as failed (unhandled) actions; surface them
+                # here so a broken handoff is never swallowed as "nothing to report".
+                act_errs = [str(e) for e in (getattr(self.hyper, "last_errors", None) or []) if str(e)]
+                if act_errs:
+                    res = self._hyper_error_result("; ".join(act_errs), now, res)
             finally:
                 # Persist the handled set whatever tick returned (None, dict or a raise),
                 # so a restart never re-acts or loses track of an incident already handled.
@@ -1687,16 +1705,7 @@ class WakeEngine:
         except Exception as exc:
             # Never swallow a hyper failure as "nothing to do": record it and surface it
             # in the wake report so a failed handoff is visible and retried, not hidden.
-            err = f"{type(exc).__name__}: {exc}"
-            self.hyper_error = err
-            self.hyper_errors = (list(getattr(self, "hyper_errors", []) or [])
-                                 + [{"at": fmt_pt(now), "error": err}])[-20:]
-            base = dict(res) if isinstance(res, dict) else {}
-            prev = str(base.get("report") or "")
-            line = "Hyper tick error: " + err
-            base["report"] = (prev + "; " + line) if prev else line
-            base["error"] = err
-            res = base
+            res = self._hyper_error_result(f"{type(exc).__name__}: {exc}", now, res)
         # Hyper active wake: report every real snapshot change at once (state survives restarts).
         try:
             root = self._orchestrator_dir()
