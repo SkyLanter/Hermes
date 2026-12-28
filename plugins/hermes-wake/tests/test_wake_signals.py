@@ -379,6 +379,21 @@ class TestJobDirAndQuietBroken(Base):
         self.assertFalse(res.get("fired")); self.assertEqual(res.get("suppressed"), "no_change")
         self.assertEqual(len(calls), 1)
 
+    def test_engine_nudge_wake_folds_scan_change_into_prompt(self):
+        import wake_engine as E
+        import wake_note as WN
+        state = Path(self.t.name) / "engine-nudge-scan.json"
+        calls = []
+        eng = E.WakeEngine(lambda p, m: calls.append(m) or True, cfg=self.cfg, note_module=WN, state_path=state)
+        eng.prime(NOON)
+        self.edit(self.results, "4/9", "5/9")
+        eng.nudge("boss_message:s", "hi")
+        res = eng.poll(NOON + 1)
+        self.assertTrue(res.get("fired"))
+        self.assertTrue(any("5/9" in str(c) for c in res.get("changes", [])),
+                        "the nudge wake must carry the scan milestone instead of discarding it")
+        self.assertEqual(len(calls), 1)
+
     def test_raw_text_diff_lines_are_not_broken(self):
         import wake_engine as E
         for c in ("resultwatch.job:W-1:head: (absent) -> retry failed tests",

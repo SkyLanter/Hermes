@@ -1448,6 +1448,13 @@ class WakeEngine:
                 changes.append("wake_note")
 
         changes = list(changes) or [f"nudge:{event_id or 'direct'}"]
+        if not is_timer:
+            # A nudge wake also runs the wake_signals scan; fold its milestone summary into this
+            # wake's changes so a job state change reaches the prompt instead of being marked seen.
+            dec = self._scan(now)
+            scan_summary = str((dec or {}).get("summary") or "")
+            if dec and dec.get("wake") and scan_summary:
+                changes.append(scan_summary)
         if not is_timer and in_quiet_hours(now, self.cfg["quiet_start_hour"], self.cfg["quiet_end_hour"]):
             # Disclosed for review F1-1: direct nudge path adds the same quiet_exemption:broken
             # label the timer path already adds, so a broken change is never hidden by quiet hours.
@@ -1522,8 +1529,6 @@ class WakeEngine:
             note, now, reason, changes, checked=self._checked(snapshot), spoke=ok)
         # refresh baselines so our own write is not seen as a change next tick
         self.filter.commit(snapshot)
-        if not is_timer:
-            self._scan(now)  # a nudge wake also consumes the scan milestones it delivered
         self.guard.record_wake(now)
         self.last_note_hash = self.notes.note_hash(note)
         self.last_report_marker = marker
