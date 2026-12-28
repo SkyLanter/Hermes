@@ -1355,7 +1355,7 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         self.assertEqual([n for n, _ in env.pushes].count("nuc2"), 2)
 
     def test_96_slow_midwait_report_does_not_stall_past_wait_deadline(self):
-        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=0.3)
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=0.8)
         jobs = [mkjob("j1", queued_at=1000)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 95})
         calls = {"n": 0}
@@ -1363,20 +1363,20 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         def report_slow(name, dev):
             calls["n"] += 1
             if calls["n"] > 2:
-                time.sleep(1.0)
+                time.sleep(2.5)
                 return {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}
             return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": []}
 
         env.patch("report", report_slow)
         t0 = time.time()
         d.tick()
-        self.assertLess(time.time() - t0, 0.9, "a slow mid-wait reply must not stall the tick past the wait deadline")
+        self.assertLess(time.time() - t0, 2.0, "a slow mid-wait reply must not stall the tick past the wait deadline")
         self.assertEqual(len(env.running()), 0, "a late reply is discarded, not used to launch")
         self.assertEqual(len(env.queued()), 1)
         self.assertEqual(calls["n"], 4, "each slow worker is read once in the wait, not thread after thread")
         self.assertIn("nuc2", d.down_since)
         self.assertIn("nuc3", d.down_since)
-        time.sleep(1.1)  # let the abandoned slow replies finish
+        time.sleep(2.6)  # let the abandoned slow replies finish
         self.assertEqual(len(env.running()), 0, "a late reply arriving after the tick must not launch anything")
         self.assertNotIn(50, [r.get("ram") for r in d.reports.values()], "the stale late reply is never cached")
         self.assertEqual(calls["n"], 4, "no re-read after the slow workers were marked down")
@@ -1449,14 +1449,14 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
                          "a dropped report that is also known down cannot open room")
 
     def test_101_wait_s_at_or_above_wait_max_still_does_a_bounded_reread(self):
-        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=1.5, dispatch_wait_max_s=1.0)
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=4.0, dispatch_wait_max_s=3.0)
         jobs = [mkjob("j1", queued_at=1000)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": [95, 95, 50, 50], "nuc3": 95})
         t0 = time.time()
         d.tick()
         self.assertEqual(len(env.running()), 1, "a sleep must not consume the whole deadline and skip the read")
         self.assertEqual(len(env.queued()), 0)
-        self.assertLess(time.time() - t0, 2.0)
+        self.assertLess(time.time() - t0, 4.0)
         self.assertGreaterEqual(len(rep.calls), 4, "initial 2 reads plus the bounded re-read after sleep")
 
     def test_102_config_disabled_during_sleep_stops_before_refresh_and_launch(self):

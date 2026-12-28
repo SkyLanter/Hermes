@@ -1593,14 +1593,24 @@ class D:
             try:
                 fut_names = {ex.submit(_one, n): n for n in names}
                 done, pending = wait_futures(fut_names, timeout=max(0.0, float(timeout_s)))
-                got = [f.result() for f in fut_names if f in done]
-                # A timed-out read is marked down and its stale reply is discarded, so the next wait pass
-                # never starts thread after thread for the same slow or hung worker.
-                for f in pending:
-                    n = fut_names[f]
-                    self.down_since.setdefault(n, time.time())
-                    self.reports.pop(n, None)
-                    getattr(self, "dropped_reports", set()).discard(n)
+                # Mark timed-out reads down first so a later exception from one finished reply can
+                # never skip cleanup of the others. A tiny near-deadline timeout is treated as "no fresh
+                # reading", not as a worker outage.
+                if float(timeout_s) >= 0.5:
+                    for f in pending:
+                        n = fut_names[f]
+                        self.down_since.setdefault(n, time.time())
+                        self.reports.pop(n, None)
+                        getattr(self, "dropped_reports", set()).discard(n)
+                got = []
+                for f in fut_names:
+                    if f not in done:
+                        continue
+                    try:
+                        got.append(f.result())
+                    except Exception as e:
+                        log(f"REPORT-ERR {fut_names[f]}: {e!r}")
+                        got.append((fut_names[f], None))
             finally:
                 ex.shutdown(wait=False, cancel_futures=True)
         elif len(names) > 1:
@@ -1680,6 +1690,11 @@ class D:
             c = live_cfg()
             if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
                 return launches
+            # Timing values are live-editable too: apply a lowered wait_s now and never extend past
+            # the original deadline (a lowered wait_max pulls the deadline in).
+            wait_s = max(0.0, _num(c.get("dispatch_wait_s"), DISPATCH_WAIT_S))
+            live_wait_max = min(max(0.0, _num(c.get("dispatch_wait_max_s"), DISPATCH_WAIT_MAX_S)), 30.0)
+            deadline = min(deadline, time.monotonic() + live_wait_max)
             queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
                             key=lambda x: x.get("queued_at", 0))
             if not queued:
@@ -1765,6 +1780,10 @@ class D:
             c = live_cfg()
             if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
                 return launches
+            # Timing values are live-editable too (same rule as the one-at-a-time path).
+            wait_s = max(0.0, _num(c.get("dispatch_wait_s"), DISPATCH_WAIT_S))
+            live_wait_max = min(max(0.0, _num(c.get("dispatch_wait_max_s"), DISPATCH_WAIT_MAX_S)), 30.0)
+            deadline = min(deadline, time.monotonic() + live_wait_max)
             queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
                             key=lambda x: x.get("queued_at", 0))
             if not queued:
@@ -1787,6 +1806,21 @@ class D:
                 c = live_cfg()
                 if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
                     return launches
+                # Rebuild assignments against the fresh config so a device removed, disabled, made
+                # forbidden/head or capped during the wait is never launched on.
+                fresh = []
+                extra2 = {}
+                for j in queued:
+                    if j["id"] in failed_ids:
+                        continue
+                    name = self._pick_in_batch(c, j, extra2)
+                    if not name:
+                        continue
+                    fresh.append((j, name))
+                    extra2[name] = extra2.get(name, 0) + 1
+                assignments = fresh
+                if not assignments:
+                    return launches  # live config change removed every eligible device; next tick reads again
                 n = self.launch_batch(c, assignments)
                 launches += n
                 failed_ids.update(getattr(self, "_batch_failed", []) or [])
