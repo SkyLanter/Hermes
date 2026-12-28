@@ -57,9 +57,6 @@ What to do about it:
 - On a successful fallback the CLI prints the warning to stderr and appends it to
   `logs/gateway-stdio.log` when that file exists, so an operator can see the gateway is
   running inside the parent job.
-- On a successful fallback the CLI prints the warning to stderr and appends it to
-  `logs/gateway-stdio.log` when that file exists, so an operator can see the gateway is
-  running inside the parent job.
 
 ## Files
 
