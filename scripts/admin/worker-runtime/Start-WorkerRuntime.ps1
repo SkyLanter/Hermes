@@ -13,12 +13,13 @@ Modes:
   Start  - check, then repair if needed (used by the logon startup task)
 
 SkipGatewayStart:
-  When passed, this script never stops or launches the gateway (it only checks gateway
-  status and repairs the intake). The HermesGateway logon task is the single owner of
-  gateway launch, so worker startup passes -SkipGatewayStart and the two logon tasks
-  cannot race on gateway.pid / gateway.lock. With -SkipGatewayStart the script still
-  waits up to TimeoutSec for the externally owned gateway to become ready, then bases
-  ok/exit on the worker alone and reports the gateway state in gateway_ready.
+  When passed, this script never stops, launches or edits the gateway (it only checks
+  gateway status and repairs the intake), and it never removes or modifies gateway.lock.
+  The HermesGateway logon task is the single owner of gateway launch, so worker startup
+  passes -SkipGatewayStart and the two logon tasks cannot race on gateway.pid /
+  gateway.lock. With -SkipGatewayStart the script still waits up to TimeoutSec for the
+  externally owned gateway to become ready, then bases ok/exit on the worker alone and
+  reports the gateway state in gateway_ready.
 
 Installed name:
   Register-WorkerStartupTasks.ps1 -Apply copies this file to <RouterDir>\worker-startup.ps1,
@@ -34,6 +35,11 @@ Safety:
   * Refuses to run Start/Repair from an elevated token (exit 3, ELEVATED-REFUSED).
   * Never launches with -Verb RunAs / runas. Every child inherits this normal user token.
   * Never clears a lock or pid file whose owner pid is still alive.
+  * A gateway.lock whose pid cannot be parsed is retried briefly, then reported as
+    gateway_lock_pid_unreadable (unknown / possibly live) and never treated as stale.
+  * An elevated target process is never killed or relaunched: repair reports
+    stop_failed_elevated:<role>:<pid> and skips the launch. "stopped_unhealthy_*" is
+    logged only after the process is confirmed gone.
 
 Exit: 0 ready, 1 unhealthy after the run, 3 refused (elevated).
 #>
@@ -182,13 +188,30 @@ function Get-GatewayStatus {
   if ($http.probed -and -not $http.ok) { $reasons.Add('gateway_http_unreachable') }
   $staleLock = $null
   if (Test-Path -LiteralPath $lockPath) {
-    $lockData = Read-JsonFile $lockPath
+    # A lock whose pid cannot be parsed (partial write by a just-started gateway, empty
+    # file, extra text) is retried briefly, then treated as unknown / possibly live and
+    # reported as gateway_lock_pid_unreadable, never as stale.
     $lockPid = 0
-    if ($lockData -and $lockData.pid) { try { $lockPid = [int]$lockData.pid } catch { $lockPid = 0 } }
-    if ($lockPid -le 0) {
-      try { $lockPid = [int](Get-Content -LiteralPath $lockPath -Raw -ErrorAction Stop).Trim() } catch { $lockPid = 0 }
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+      $lockPid = 0
+      if (Test-Path -LiteralPath $lockPath) {
+        $lockData = Read-JsonFile $lockPath
+        if ($lockData -and $lockData.pid) { try { $lockPid = [int]$lockData.pid } catch { $lockPid = 0 } }
+        if ($lockPid -le 0) {
+          try {
+            $rawLock = Get-Content -LiteralPath $lockPath -Raw -ErrorAction Stop
+            if ($rawLock -and $rawLock.Trim().Length -gt 0) { $lockPid = [int]$rawLock.Trim() }
+          } catch { $lockPid = 0 }
+        }
+      }
+      if ($lockPid -gt 0 -or -not (Test-Path -LiteralPath $lockPath)) { break }
+      Start-Sleep -Milliseconds 50
     }
-    if ($lockPid -le 0 -or -not (Get-PidAlive $lockPid)) { $staleLock = $lockPath }
+    if ($lockPid -le 0) {
+      if (Test-Path -LiteralPath $lockPath) { $reasons.Add('gateway_lock_pid_unreadable') }
+    } elseif (-not (Get-PidAlive $lockPid)) {
+      $staleLock = $lockPath
+    }
   }
   return @{
     ok = ($reasons.Count -eq 0); reasons = @($reasons); pid = $procId; pid_alive = $alive;
@@ -252,9 +275,107 @@ function Get-GatewayLaunch {
 }
 
 function Stop-OwnedProcess([int]$ProcessId) {
-  if ($ProcessId -gt 0 -and (Get-PidAlive $ProcessId)) {
-    try { Stop-Process -Id $ProcessId -Force -ErrorAction Stop } catch {}
+  # Returns $true only when the process is confirmed gone.
+  if ($ProcessId -le 0) { return $true }
+  if (-not (Get-PidAlive $ProcessId)) { return $true }
+  try { Stop-Process -Id $ProcessId -Force -ErrorAction Stop } catch {}
+  $deadline = (Get-Date).AddMilliseconds(4000)
+  while ((Get-Date) -lt $deadline) {
+    if (-not (Get-PidAlive $ProcessId)) { return $true }
+    Start-Sleep -Milliseconds 200
   }
+  return (-not (Get-PidAlive $ProcessId))
+}
+
+function Invoke-RuntimeRepair {
+  # Repair plan + execution. Testable with mock status objects and start/stop scriptblocks.
+  # Returns the list of action strings.
+  param(
+    $Gateway,
+    $Worker,
+    [bool]$SkipGatewayStart,
+    [string]$RouterDir,
+    [string]$HermesHome,
+    [scriptblock]$StartGateway = $null,
+    [scriptblock]$StartWorker = $null,
+    [scriptblock]$StopProcess = $null
+  )
+  $actions = New-Object System.Collections.Generic.List[string]
+  $doStartGateway = if ($StartGateway) { $StartGateway } else { ${function:Start-GatewayNonElevated} }
+  $doStartWorker = if ($StartWorker) { $StartWorker } else { ${function:Start-WorkerNonElevated} }
+  $doStop = if ($StopProcess) { $StopProcess } else { ${function:Stop-OwnedProcess} }
+
+  # Under -SkipGatewayStart gateway.lock is never removed or modified (the single owner
+  # is the HermesGateway logon task).
+  if (-not $SkipGatewayStart -and $Gateway.stale_lock) {
+    Remove-Item -LiteralPath $Gateway.stale_lock -Force -ErrorAction SilentlyContinue
+    $actions.Add("removed_stale_lock:$($Gateway.stale_lock)")
+  }
+  if (-not $Gateway.ok) {
+    if ($SkipGatewayStart) {
+      $actions.Add('gateway_repair_skipped_external_owner')
+    } else {
+      $canStartGateway = $true
+      if ($Gateway.pid -gt 0 -and $Gateway.pid_alive) {
+        if ($Gateway.elevated -eq $true) {
+          # A medium-integrity token cannot kill a high-integrity process: do not try,
+          # do not relaunch a second copy, report a blocker instead.
+          $actions.Add("stop_failed_elevated:gateway:$($Gateway.pid)")
+          $canStartGateway = $false
+        } else {
+          $gone = [bool](& $doStop ([int]$Gateway.pid))
+          if ($gone) {
+            $actions.Add("stopped_unhealthy_gateway:$($Gateway.pid)")
+          } else {
+            $actions.Add("stop_failed:gateway:$($Gateway.pid)")
+            $canStartGateway = $false
+          }
+        }
+      }
+      if ($canStartGateway) {
+        $res = & $doStartGateway
+        if ($res -and $res.started) { $actions.Add("started_gateway_non_elevated:pid=$($res.pid)") }
+        else {
+          $err = if ($res) { $res.error } else { 'unknown' }
+          $actions.Add("start_gateway_failed:$err")
+        }
+      } else {
+        $actions.Add('gateway_launch_skipped_process_alive')
+      }
+    }
+  }
+  if ($Worker.stale_pidfile) {
+    Remove-Item -LiteralPath (Join-Path $RouterDir 'worker.pid') -Force -ErrorAction SilentlyContinue
+    $actions.Add('removed_stale_worker_pid')
+  }
+  if (-not $Worker.ok) {
+    $canStartWorker = $true
+    if ($Worker.pid -gt 0 -and $Worker.pid_alive) {
+      if ($Worker.elevated -eq $true) {
+        $actions.Add("stop_failed_elevated:worker:$($Worker.pid)")
+        $canStartWorker = $false
+      } else {
+        $gone = [bool](& $doStop ([int]$Worker.pid))
+        if ($gone) {
+          $actions.Add("stopped_unhealthy_worker:$($Worker.pid)")
+        } else {
+          $actions.Add("stop_failed:worker:$($Worker.pid)")
+          $canStartWorker = $false
+        }
+      }
+    }
+    if ($canStartWorker) {
+      $res = & $doStartWorker
+      if ($res -and $res.started) { $actions.Add("started_worker_non_elevated:pid=$($res.pid)") }
+      else {
+        $err = if ($res) { $res.error } else { 'unknown' }
+        $actions.Add("start_worker_failed:$err")
+      }
+    } else {
+      $actions.Add('worker_launch_skipped_process_alive')
+    }
+  }
+  return @($actions)
 }
 
 function ConvertTo-QuotedArgument([string]$Value) {
@@ -268,18 +389,19 @@ function ConvertTo-QuotedArgument([string]$Value) {
   $backslashes = 0
   foreach ($ch in $Value.ToCharArray()) {
     if ($ch -eq [char]'\') {
+      # Count only; emit them when the quote or the closing quote is reached.
       $backslashes++
-      [void]$sb.Append([char]'\')
     } elseif ($ch -eq [char]'"') {
       [void]$sb.Append([char]'\', ($backslashes * 2 + 1))
       [void]$sb.Append([char]'"')
       $backslashes = 0
     } else {
+      if ($backslashes -gt 0) { [void]$sb.Append([char]'\', $backslashes) }
       $backslashes = 0
       [void]$sb.Append($ch)
     }
   }
-  if ($backslashes -gt 0) { [void]$sb.Append([char]'\', $backslashes) }
+  if ($backslashes -gt 0) { [void]$sb.Append([char]'\', ($backslashes * 2)) }
   [void]$sb.Append([char]'"')
   return $sb.ToString()
 }
@@ -366,36 +488,9 @@ if ($Mode -ne 'Check' -and -not $runtimeLockHeld) {
 }
 
 if ($Mode -ne 'Check' -and $runtimeLockHeld) {
-  if ($gw.stale_lock) {
-    Remove-Item -LiteralPath $gw.stale_lock -Force -ErrorAction SilentlyContinue
-    $actions.Add("removed_stale_lock:$($gw.stale_lock)")
-  }
-  if (-not $gw.ok) {
-    if ($SkipGatewayStart) {
-      $actions.Add('gateway_repair_skipped_external_owner')
-    } else {
-      if ($gw.pid -gt 0 -and $gw.pid_alive) {
-        Stop-OwnedProcess $gw.pid
-        $actions.Add("stopped_unhealthy_gateway:$($gw.pid)")
-      }
-      $res = Start-GatewayNonElevated
-      if ($res.started) { $actions.Add("started_gateway_non_elevated:pid=$($res.pid)") }
-      else { $actions.Add("start_gateway_failed:$($res.error)") }
-    }
-  }
-  if ($wk.stale_pidfile) {
-    Remove-Item -LiteralPath (Join-Path $RouterDir 'worker.pid') -Force -ErrorAction SilentlyContinue
-    $actions.Add('removed_stale_worker_pid')
-  }
-  if (-not $wk.ok) {
-    if ($wk.pid -gt 0 -and $wk.pid_alive) {
-      Stop-OwnedProcess $wk.pid
-      $actions.Add("stopped_unhealthy_worker:$($wk.pid)")
-    }
-    $res = Start-WorkerNonElevated
-    if ($res.started) { $actions.Add("started_worker_non_elevated:pid=$($res.pid)") }
-    else { $actions.Add("start_worker_failed:$($res.error)") }
-  }
+  $repairActions = Invoke-RuntimeRepair -Gateway $gw -Worker $wk -SkipGatewayStart ([bool]$SkipGatewayStart) `
+    -RouterDir $RouterDir -HermesHome $HermesHome
+  foreach ($a in $repairActions) { $actions.Add([string]$a) }
   $needsWait = ($Mode -in @('Repair', 'Start')) -and
                ($actions.Count -gt 0 -or ($SkipGatewayStart -and -not $gw.ok))
   if ($needsWait) {

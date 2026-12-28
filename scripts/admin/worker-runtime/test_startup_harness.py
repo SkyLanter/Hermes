@@ -68,6 +68,44 @@ def alive(pid):
     return str(pid) in (r.stdout or "")
 
 
+
+def quote_arg_reference(value):
+    """CommandLineToArgvW quoting reference: 2n+1 backslashes before a quote, 2n before closing quote."""
+    if value is None or len(value) == 0:
+        return '""'
+    if not re.search(r'[\s"]', value):
+        return value
+    out = ['"']
+    bs = 0
+    for ch in value:
+        if ch == "\\":
+            bs += 1
+        elif ch == '"':
+            out.append("\\" * (2 * bs + 1) + '"')
+            bs = 0
+        else:
+            out.append("\\" * bs + ch)
+            bs = 0
+    out.append("\\" * (2 * bs) + '"')
+    return "".join(out)
+
+
+def ps_functions_file(sandbox, ps1_path=None):
+    """Write the function prelude of Start-WorkerRuntime.ps1 (everything before main) to a file
+    so tests can call its functions directly without running the main body."""
+    text = (ps1_path or PS1).read_text(encoding="utf-8")
+    idx = text.index("$isElevated = Get-IsElevated")
+    out = sandbox.root / "psfuncs.ps1"
+    out.write_text(text[:idx], encoding="utf-8")
+    return out
+
+
+def run_ps(cmd, timeout=120):
+    r = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
+                       capture_output=True, text=True, timeout=timeout)
+    return r.returncode, (r.stdout or ""), (r.stderr or "")
+
+
 class Sandbox:
     def __init__(self):
         scratch = os.environ.get("TMPDIR") or None
@@ -303,6 +341,122 @@ class TestWorkerStartupHarness(unittest.TestCase):
         self.assertGreaterEqual(elapsed, 3.5, "script must wait for the externally owned gateway")
         if self.sb.procs:
             self.assertEqual(data["gateway"]["pid"], self.sb.procs[0].pid, "gateway came from the external launcher")
+
+
+    def test_10_quote_argument_edge_cases(self):
+        fn = ps_functions_file(self.sb)
+        cases = [
+            "plain",
+            "has space",
+            'a"b',
+            'a\\"b',
+            'two\\\\"x',
+            "tab\there",
+            "ab c\\",
+            "ab c\\\\",
+            'x y\\"z q',
+            "C:\\Program Files\\Tool\\",
+            'q"uote \\" mid',
+            "end\\",
+            'one \\" and two \\\\" end',
+        ]
+        lines = [". %s" % ps_quote(fn), "$out = @{}"]
+        for i, v in enumerate(cases):
+            lines.append("$out['c%d'] = ConvertTo-QuotedArgument %s" % (i, ps_quote(v)))
+        lines.append("$out | ConvertTo-Json -Compress")
+        rc, out, err = run_ps("; ".join(lines))
+        self.assertEqual(rc, 0, out + err)
+        m = re.search(r"\{.*\}", out, re.S)
+        self.assertTrue(m, out + err)
+        got = json.loads(m.group(0))
+        for i, v in enumerate(cases):
+            self.assertEqual(got["c%d" % i], quote_arg_reference(v),
+                             "input %r quoted wrongly" % v)
+
+    def test_11_skip_gateway_start_never_touches_gateway_lock(self):
+        lock = self.sb.home / "gateway.lock"
+        content = json.dumps({"pid": 999999})
+        lock.write_text(content, encoding="utf-8")
+        rc, data, log = self.sb.ps("Start", extra="-SkipGatewayStart")
+        self.assertEqual(rc, 0, log)
+        self.assertTrue(data["ok"], data)
+        self.assertTrue(lock.exists(), "with -SkipGatewayStart the lock must never be deleted")
+        self.assertEqual(lock.read_text(encoding="utf-8"), content, "gateway.lock must not be modified")
+        self.assertFalse(any(a.startswith("removed_stale_lock") for a in data["actions"]), data["actions"])
+
+    def test_12_unreadable_gateway_lock_is_unknown_not_stale(self):
+        lock = self.sb.home / "gateway.lock"
+        # Partial write / garbage while a live gateway may be writing it.
+        raw = '{"pid": '
+        lock.write_text(raw, encoding="utf-8")
+        rc, data, log = self.sb.ps("Check")
+        gw = data["gateway"]
+        self.assertIsNone(gw["stale_lock"], "unreadable lock must not be marked stale: %s" % gw)
+        self.assertIn("gateway_lock_pid_unreadable", gw["reasons"], gw)
+        # SkipGatewayStart must leave even an unreadable lock untouched.
+        rc, data, log = self.sb.ps("Start", extra="-SkipGatewayStart")
+        self.assertEqual(rc, 0, log)
+        self.assertTrue(lock.exists(), "unreadable lock must not be removed")
+        self.assertEqual(lock.read_text(encoding="utf-8"), raw, "unreadable lock must not be modified")
+
+    def test_13_elevated_process_emits_stop_failed_elevated_blocker(self):
+        fn = ps_functions_file(self.sb)
+        alive_pid = os.getpid()
+        lock = self.sb.root / "plan-lock.lock"
+        lock.write_text('{"pid": 999999}', encoding="utf-8")
+        script = "\n".join([
+            ". %s" % ps_quote(fn),
+            "$script:starts = 0; $script:stops = 0",
+            "$sa = { $script:starts++; return @{ started = $true; pid = 4321 } }",
+            "$sw = { $script:starts++; return @{ started = $true; pid = 4322 } }",
+            "$sp = { param($p) $script:stops++; return $true }",
+            "$spfail = { param($p) $script:stops++; return $false }",
+            # elevated gateway
+            "$gw = [pscustomobject]@{ ok = $false; pid = %d; pid_alive = $true; elevated = $true; reasons = @('gateway_elevated'); stale_lock = $null }" % alive_pid,
+            "$wk = [pscustomobject]@{ ok = $true; pid = 0; pid_alive = $false; elevated = $null; reasons = @(); stale_pidfile = $false }",
+            "$a1 = @(Invoke-RuntimeRepair -Gateway $gw -Worker $wk -SkipGatewayStart $false -RouterDir %s -HermesHome %s -StartGateway $sa -StartWorker $sw -StopProcess $sp)" % (ps_quote(self.sb.router), ps_quote(self.sb.home)),
+            "$starts1 = $script:starts; $stops1 = $script:stops; $script:starts = 0; $script:stops = 0",
+            # elevated worker
+            "$gw2 = [pscustomobject]@{ ok = $true; pid = 0; pid_alive = $false; elevated = $null; reasons = @(); stale_lock = $null }",
+            "$wk2 = [pscustomobject]@{ ok = $false; pid = %d; pid_alive = $true; elevated = $true; reasons = @('worker_elevated'); stale_pidfile = $false }" % alive_pid,
+            "$a2 = @(Invoke-RuntimeRepair -Gateway $gw2 -Worker $wk2 -SkipGatewayStart $false -RouterDir %s -HermesHome %s -StartGateway $sa -StartWorker $sw -StopProcess $sp)" % (ps_quote(self.sb.router), ps_quote(self.sb.home)),
+            "$starts2 = $script:starts; $stops2 = $script:stops; $script:starts = 0; $script:stops = 0",
+            # non-elevated stop that fails to kill: no false stopped_ log and no relaunch
+            "$gw3 = [pscustomobject]@{ ok = $false; pid = %d; pid_alive = $true; elevated = $false; reasons = @('gateway_state_stale'); stale_lock = $null }" % alive_pid,
+            "$a3 = @(Invoke-RuntimeRepair -Gateway $gw3 -Worker $wk -SkipGatewayStart $false -RouterDir %s -HermesHome %s -StartGateway $sa -StartWorker $sw -StopProcess $spfail)" % (ps_quote(self.sb.router), ps_quote(self.sb.home)),
+            "$starts3 = $script:starts; $stops3 = $script:stops; $script:starts = 0; $script:stops = 0",
+            # SkipGatewayStart must not remove a stale lock in the repair plan
+            "$gw4 = [pscustomobject]@{ ok = $false; pid = 0; pid_alive = $false; elevated = $null; reasons = @('gateway_no_pid','gateway_state_missing'); stale_lock = %s }" % ps_quote(str(lock)),
+            "$a4 = @(Invoke-RuntimeRepair -Gateway $gw4 -Worker $wk -SkipGatewayStart $true -RouterDir %s -HermesHome %s -StartGateway $sa -StartWorker $sw -StopProcess $sp)" % (ps_quote(self.sb.router), ps_quote(self.sb.home)),
+            "$obj = @{ a1 = $a1; a2 = $a2; a3 = $a3; a4 = $a4; starts1 = $starts1; stops1 = $stops1; starts2 = $starts2; stops2 = $stops2; starts3 = $starts3; stops3 = $stops3; lock_exists = (Test-Path -LiteralPath %s) }" % ps_quote(str(lock)),
+            "$obj | ConvertTo-Json -Depth 5 -Compress",
+        ])
+        rc, out, err = run_ps(script)
+        self.assertEqual(rc, 0, out + err)
+        m = re.search(r"\{.*\}", out, re.S)
+        self.assertTrue(m, out + err)
+        d = json.loads(m.group(0))
+        a1 = d["a1"] if isinstance(d["a1"], list) else [d["a1"]]
+        self.assertIn("stop_failed_elevated:gateway:%d" % alive_pid, a1)
+        self.assertFalse(any(a.startswith("stopped_unhealthy_gateway") for a in a1), a1)
+        self.assertFalse(any(a.startswith("started_gateway") for a in a1), a1)
+        self.assertEqual(d["starts1"], 0, a1)
+        self.assertEqual(d["stops1"], 0, a1)
+        a2 = d["a2"] if isinstance(d["a2"], list) else [d["a2"]]
+        self.assertIn("stop_failed_elevated:worker:%d" % alive_pid, a2)
+        self.assertFalse(any(a.startswith("stopped_unhealthy_worker") for a in a2), a2)
+        self.assertFalse(any(a.startswith("started_worker") for a in a2), a2)
+        self.assertEqual(d["starts2"], 0, a2)
+        self.assertEqual(d["stops2"], 0, a2)
+        a3 = d["a3"] if isinstance(d["a3"], list) else [d["a3"]]
+        self.assertFalse(any(a.startswith("stopped_unhealthy_gateway") for a in a3), a3)
+        self.assertFalse(any(a.startswith("started_gateway") for a in a3), a3)
+        self.assertTrue(any(a.startswith("stop_failed:gateway:%d" % alive_pid) for a in a3), a3)
+        self.assertEqual(d["starts3"], 0, a3)
+        a4 = d["a4"] if isinstance(d["a4"], list) else [d["a4"]]
+        self.assertFalse(any(a.startswith("removed_stale_lock") for a in a4), a4)
+        self.assertIn("gateway_repair_skipped_external_owner", a4)
+        self.assertTrue(d["lock_exists"], "SkipGatewayStart plan must not remove gateway.lock")
 
 
 @unittest.skipUnless(IS_WIN, "Windows-only live host check")
