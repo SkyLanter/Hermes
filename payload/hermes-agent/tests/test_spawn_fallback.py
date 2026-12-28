@@ -58,12 +58,16 @@ class SpawnFallbackTest(unittest.TestCase):
     def tearDown(self):
         sf.subprocess = self._orig
 
-    def _run(self, fake, on_fallback=None, platform="win32"):
+    def _run(self, fake, on_fallback=None, platform="win32", parent_in_job=True,
+             detach_kwargs=None):
         sf.subprocess = fake
+        if detach_kwargs is None:
+            detach_kwargs = {"creationflags": DETACH_FLAGS}
         return sf.spawn_detached_with_fallback(
             ["python.exe", "-m", "hermes_cli.main", "gateway", "run"],
-            cwd="C:/root", env=self.env, stdio="LOG", detach_kwargs={"creationflags": DETACH_FLAGS},
-            fallback_flags=FALLBACK_FLAGS, on_fallback=on_fallback, platform=platform)
+            cwd="C:/root", env=self.env, stdio="LOG", detach_kwargs=detach_kwargs,
+            fallback_flags=FALLBACK_FLAGS, on_fallback=on_fallback, platform=platform,
+            parent_in_job=parent_in_job)
 
     def test_detached_launch_succeeds_first_time_without_retry(self):
         fake = FakeSubprocess(failures=0)
@@ -111,6 +115,36 @@ class SpawnFallbackTest(unittest.TestCase):
         with self.assertRaises(OSError):
             self._run(fake, platform="linux")
         self.assertEqual(len(fake.calls), 1)
+
+    def test_retry_keeps_every_original_kwarg_except_creationflags(self):
+        fake = FakeSubprocess(failures=1, winerror=5)
+        startupinfo = object()
+        original = {"creationflags": DETACH_FLAGS, "startupinfo": startupinfo,
+                    "start_new_session": False}
+        self.assertEqual(self._run(fake, detach_kwargs=original), "CHILD")
+        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual(fake.calls[0]["creationflags"], DETACH_FLAGS)
+        self.assertEqual(fake.calls[1]["creationflags"], FALLBACK_FLAGS)
+        self.assertIs(fake.calls[1]["startupinfo"], startupinfo)
+        self.assertEqual(fake.calls[1]["start_new_session"], False)
+        # the caller's dict is not mutated
+        self.assertEqual(original["creationflags"], DETACH_FLAGS)
+
+    def test_access_denied_outside_a_job_object_keeps_raw_reason(self):
+        fake = FakeSubprocess(failures=1, winerror=5)
+        called = []
+        with self.assertRaises(OSError) as ctx:
+            self._run(fake, on_fallback=lambda: called.append(1), parent_in_job=False)
+        self.assertEqual(ctx.exception.winerror, 5)
+        self.assertEqual(str(ctx.exception), "Access is denied")
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(called, [])
+
+    def test_reason_mapping_only_for_job_object_refusal(self):
+        exc = access_denied(5)
+        self.assertTrue(sf.is_job_object_breakaway_refusal(exc, parent_in_job=True))
+        self.assertFalse(sf.is_job_object_breakaway_refusal(exc, parent_in_job=False))
+        self.assertFalse(sf.is_job_object_breakaway_refusal(access_denied(2), parent_in_job=True))
 
 
 class RuntimeStartErrorStub(Exception):
@@ -231,6 +265,7 @@ class GatewayStartFallbackTest(unittest.TestCase):
         self._patches = [
             mock.patch.object(subprocess, "Popen", self.popen),
             mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(sf, "process_in_job_object", lambda: True),
         ]
         for patcher in self._patches:
             patcher.start()
