@@ -230,3 +230,24 @@ transient get_pr errors), report retry after failure, fixer unavailable, state p
 and resume, corrupt state, lease busy/expiry, closed and already-merged PRs (merge commit
 oid), report-once, manual reset, multiple PRs, CLI contract helpers, and tick exit codes
 (0 progressing, 2 blocked, 1 usage error).
+
+## Scope clarification: the review-loop component paths
+
+The review-loop component is these three paths, all under `orchestrator/`:
+
+- `orchestrator/workflow_auto.py` (the merge gate: `merge_block_reason`, `merge_conflict`, signature checks)
+- `orchestrator/pr_review_loop.py` (the durable per-PR review state machine)
+- `orchestrator/pr_review_loop_cli.py` (the CLI and live adapters)
+
+They are not orchestrator dispatch/routing. Dispatch, brief planning and handoff live in
+`orchestrator.py`, `hyper_proactive.py` and `handoff.py`. A review-loop piece may edit the
+three review-loop paths; a dispatch piece should not.
+
+## Known pre-existing error outside the merge gate
+
+In a full `python -m unittest discover -s orchestrator/tests -p "test_*.py"` run (374 tests),
+`test_pr_review_loop.LiveAdapterTests.test_review_cleans_prompt_dir_when_command_fails` errors with
+`AttributeError: module 'review_runner' has no attribute 'command'`. It reproduces identically on
+baseline 53f5acc and on main 892e8f2, so it is a pre-existing review-loop failure, not caused by
+dispatch or merge-gate changes. The in-scope suites pass clean on main: `tests/` 447 OK,
+`ci_lint.py` ok, `secret_scan.py` 0 hits.
