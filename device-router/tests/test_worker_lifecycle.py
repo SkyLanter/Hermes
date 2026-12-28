@@ -24,6 +24,9 @@ Covers:
   O. a brief that keeps failing to launch gets a failed state and is set aside (not deleted)
   P. finalize keeps the key in RUNNING when the state save fails
   Q. the PowerShell CIM sweep fallback follows the same owner-scoped rules
+  R. an adopted job whose root exits before cleanup still has its orphaned child swept (recorded tree)
+  S. an unexpected start_job exception is counted per key and does not shelve the brief on try 1
+  T. an unexpected start_job exception repeated to the limit writes a failed state and sets aside
 """
 import ctypes
 import importlib.util
@@ -358,6 +361,42 @@ class TestWindowsProcessLifecycle(WorkerLifecycleBase):
         self.assertTrue(wait_dead(child), "PowerShell fallback must kill this job's orphan child")
         self.assertTrue(w.pid_alive(oth.pid), "PowerShell fallback must spare another running job")
 
+    @unittest.skipUnless(WIN, "Windows PowerShell CIM sweep required")
+    def test_r_adopted_job_orphan_swept_after_root_exits(self):
+        w = self.w
+        key = "wc-adopt-orphan-1"
+        childpid_file = self.tmp / "adopt_orphan.childpid"
+        hold_scr = self._write_script("adopt_orphan_root.py",
+            "import subprocess, sys, time, pathlib\n"
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+            "pathlib.Path(sys.argv[1]).write_text(str(p.pid))\n"
+            "time.sleep(120)\n")
+        root = subprocess.Popen([sys.executable, str(hold_scr), str(childpid_file)])
+        self.procs.append(root)
+        end = time.time() + 15
+        while not childpid_file.exists() and time.time() < end:
+            time.sleep(0.05)
+        self.assertTrue(childpid_file.exists(), "orphan root never wrote child pid")
+        child = int(childpid_file.read_text())
+        self.pids_to_kill.extend([root.pid, child])
+        w.save_json(w.STATE / (key + ".json"), {"state": "running", "pid": root.pid, "started": time.time() - 30})
+        adopted = w.adopt_running_jobs()
+        self.assertIn(key, adopted)
+        st = w.load_json(w.STATE / (key + ".json"), {})
+        recorded = {int(x[0]) for x in st.get("tree", [])}
+        self.assertIn(child, recorded, "adopted job must record its live descendants (pid + creation time)")
+        # the root exits on its own BEFORE cleanup; the child (system python outside the job folder,
+        # no folder path in its command line) is an orphan with a dead parent
+        kill_pid(root.pid)
+        self.assertTrue(wait_dead(root.pid))
+        self.assertTrue(w.pid_alive(child), "child must still be alive before its job is finalized")
+        w.poll_adopted()
+        self.assertTrue(wait_dead(child), "orphaned child of an adopted job must be swept via the recorded tree")
+        st = w.load_json(w.STATE / (key + ".json"), {})
+        self.assertEqual(st.get("state"), "done")
+        self.assertGreaterEqual(st.get("cleanup", {}).get("swept", 0), 1)
+        self.assertNotIn(key, w.ADOPTED)
+
     @unittest.skipUnless(WIN, "Windows Job Objects and PowerShell CIM required")
     def test_l_job_survives_worker_exit_and_is_adopted(self):
         w = self.w
@@ -533,6 +572,55 @@ class TestLifecycleLogic(WorkerLifecycleBase):
         self.assertFalse(bad.exists(), "brief must be moved out of the inbox after max attempts")
         aside = w.INBOX / "set-aside" / (key + ".md")
         self.assertTrue(aside.exists(), "brief must be set aside, never deleted")
+        self.assertNotIn(key, w.LAUNCH_ATTEMPTS)
+
+    def test_s_start_job_exception_counted_once_keeps_brief_in_inbox(self):
+        w = self.w
+        (w.CFG).write_text(json.dumps(self.cfg), encoding="utf-8")
+        bad_key, good_key = "wc-startexc-1", "wc-startexc-good-1"
+        bad = self._brief(bad_key)
+        os.utime(bad, (time.time() - 20, time.time() - 20))
+        good = self._brief(good_key)
+        real_start = w.start_job
+        state = {"raised": 0}
+        def flaky_start_job(key, b, cfg):
+            if key == bad_key:
+                state["raised"] += 1
+                raise RuntimeError("transient locked file")
+            return real_start(key, b, cfg)
+        w.start_job = flaky_start_job
+        w.build_hermes_cmd = lambda cfg, text, d: [sys.executable, "-c", "import time; time.sleep(30)"]
+        w.run_cycle()
+        self.assertEqual(state["raised"], 1)
+        self.assertTrue(bad.exists(), "brief must stay in the inbox after one unexpected start_job error")
+        self.assertEqual(w.LAUNCH_ATTEMPTS.get(bad_key), 1)
+        self.assertFalse((w.STATE / (bad_key + ".json")).exists(),
+                         "no failed state may be written before the attempt limit")
+        self.assertIn(good_key, w.RUNNING, "the next good brief must still start in the same cycle")
+        p = w.RUNNING.pop(good_key)
+        p.kill()
+        try:
+            p.wait(timeout=5)
+        except Exception:
+            pass
+
+    def test_t_start_job_exception_set_aside_at_limit(self):
+        w = self.w
+        (w.CFG).write_text(json.dumps(self.cfg), encoding="utf-8")
+        key = "wc-startexc-2"
+        bad = self._brief(key)
+        def always_raise(k, b, cfg):
+            raise RuntimeError("persistent locked file")
+        w.start_job = always_raise
+        for i in range(w.LAUNCH_FAIL_MAX - 1):
+            w.run_cycle()
+            self.assertTrue(bad.exists(), "brief must stay in the inbox before the limit")
+            self.assertFalse((w.STATE / (key + ".json")).exists())
+        w.run_cycle()
+        st = w.load_json(w.STATE / (key + ".json"), {})
+        self.assertEqual(st.get("state"), "failed")
+        self.assertFalse(bad.exists(), "brief must leave the inbox at the limit")
+        self.assertTrue((w.INBOX / "set-aside" / (key + ".md")).exists(), "brief must be set aside, never deleted")
         self.assertNotIn(key, w.LAUNCH_ATTEMPTS)
 
     def test_p_finalize_keeps_running_key_when_state_save_fails(self):

@@ -1617,6 +1617,7 @@ def start_job(key: str, brief: Path, cfg: dict) -> bool:
             pass
         return False
     init_heartbeat(key)
+    _record_job_tree(key, p.pid, snapshot=False)
     LAUNCH_ATTEMPTS.pop(key, None)
     RUNNING[key] = p
     RUNNING_META[key] = {"cfg": cfg, "cmd": cmd, "cwd": str(d / "work"), "env": env, "d": d, "profile": profile}  # [B5] fallback retry
@@ -1669,13 +1670,140 @@ def print_cmd(argv: list) -> int:
     return 0
 
 
-def _reap_with_psutil(root: int, excl: list, m1: str, m2: str) -> int:
+TREE_SNAP_EVERY_S = 30.0
+_TREE_SNAP: dict = {}  # key -> last tree snapshot time (throttle for adopted-job snapshots)
+TREE_CTIME_TOL_S = 2.0  # recorded pid must still have (about) the same creation time: guards against PID reuse
+
+
+def _snapshot_tree(root) -> list:
+    """[[pid, create_time], ...] of root and every live descendant right now (Windows only).
+    Uses psutil when available, else PowerShell CIM. Empty list on any error."""
+    try:
+        root = int(root or 0)
+    except Exception:
+        root = 0
+    if not root or os.name != "nt":
+        return []
+    if psutil is not None:
+        try:
+            procs = list(psutil.process_iter(["pid", "ppid", "create_time"]))
+            children, times = {}, {}
+            for p in procs:
+                try:
+                    info = p.info
+                    pid = int(info.get("pid") or 0)
+                    ppid = int(info.get("ppid") or 0)
+                    times[pid] = round(float(info.get("create_time") or 0), 3)
+                except Exception:
+                    continue
+                children.setdefault(ppid, []).append(pid)
+            seen = {root}
+            stack = [root]
+            while stack:
+                cur = stack.pop()
+                for c in children.get(cur, ()):
+                    if c not in seen:
+                        seen.add(c)
+                        stack.append(c)
+            return [[pid, times.get(pid, 0.0)] for pid in sorted(seen)]
+        except Exception:
+            return []
+    ps = ("$ErrorActionPreference='SilentlyContinue'; $root=" + str(root) + "; "
+          "$all=@(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CreationDate); "
+          "$set=@{}; $set[$root]=$true; $ch=$true; while($ch){ $ch=$false; foreach($p in $all){ "
+          "$pp=[int]$p.ParentProcessId; $id=[int]$p.ProcessId; "
+          "if($pp -ne 0 -and $set.ContainsKey($pp) -and -not $set.ContainsKey($id)){ $set[$id]=$true; $ch=$true } } }; "
+          "$epoch=(New-Object DateTime(1970,1,1,0,0,0,[DateTimeKind]::Utc)); "
+          "foreach($p in $all){ $id=[int]$p.ProcessId; if($set.ContainsKey($id)){ $cd=$p.CreationDate; "
+          "if($cd -isnot [datetime]){ $cd=[Management.ManagementDateTimeConverter]::ToDateTime([string]$cd) }; "
+          "$ct=$cd.ToUniversalTime().Subtract($epoch).TotalSeconds; "
+          "Write-Output ('{0} {1}' -f $id, [math]::Round($ct,3)) } }")
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=60)
+        out = []
+        for line in (r.stdout or "").splitlines():
+            parts = line.split()
+            if len(parts) == 2:
+                try:
+                    out.append([int(parts[0]), float(parts[1])])
+                except Exception:
+                    pass
+        return out
+    except Exception:
+        return []
+
+
+def _job_tree(key: str) -> list:
+    """Recorded [[pid, create_time], ...] for this key's process tree (state file 'tree')."""
+    try:
+        s = load_json(STATE / f"{key}.json", {})
+        tree = s.get("tree") if isinstance(s, dict) else None
+        out = []
+        if isinstance(tree, list):
+            for item in tree:
+                try:
+                    if isinstance(item, (list, tuple)) and len(item) == 2:
+                        out.append([int(item[0]), float(item[1] or 0)])
+                except Exception:
+                    pass
+        return out
+    except Exception:
+        return []
+
+
+def _record_job_tree(key: str, pid, snapshot: bool = True) -> list:
+    """Merge a snapshot of this job's live process tree into its state file ('tree'). An adopted job
+    has no job object handle, so if its root exits before cleanup, its recorded descendants (pid +
+    creation time) are what still identifies the orphans safely. The full snapshot costs a CIM query
+    when psutil is missing, so start_job records only the root pid (snapshot=False) and the full tree
+    is taken at adoption and refreshed while the adopted root is alive. Limitation: a descendant
+    spawned after the last snapshot is only caught by the job-folder executable rule; a root that
+    exits while the worker is down (before adoption) leaves only the last recorded tree."""
+    if snapshot:
+        snap = _snapshot_tree(pid)
+    else:
+        try:
+            snap = [[int(pid), 0.0]] if pid else []
+        except Exception:
+            snap = []
+    _TREE_SNAP[key] = time.time()
+    if not snap:
+        return _job_tree(key)
+    try:
+        p = STATE / f"{key}.json"
+        s = load_json(p, {})
+        if not isinstance(s, dict):
+            return []
+        old = s.get("tree") if isinstance(s.get("tree"), list) else []
+        merged = {}
+        for item in list(old) + list(snap):
+            try:
+                k = int(item[0])
+            except Exception:
+                continue
+            try:
+                t = float(item[1] or 0)
+            except Exception:
+                t = 0.0
+            if k not in merged or t:
+                merged[k] = t
+        new = [[k, merged[k]] for k in sorted(merged)]
+        if new != old:
+            s["tree"] = new
+            save_json(p, s)
+        return new
+    except Exception:
+        return _job_tree(key)
+
+
+def _reap_with_psutil(root: int, excl: list, m1: str, m2: str, tree=None) -> int:
     """Fast path of reap_job_python when psutil is available (same ownership rules as the PowerShell
-    fallback): own root pid + descendants, or executable path inside the job folder; never anything
-    in excl or descended from excl, never this process."""
+    fallback): own root pid + descendants, recorded tree pids whose creation time still matches, or
+    executable path inside the job folder; never anything in excl or descended from excl, never this
+    process."""
     me = os.getpid()
     try:
-        procs = list(psutil.process_iter(["pid", "ppid", "exe"]))
+        procs = list(psutil.process_iter(["pid", "ppid", "exe", "create_time"]))
     except Exception:
         return 0
     children = {}
@@ -1699,7 +1827,20 @@ def _reap_with_psutil(root: int, excl: list, m1: str, m2: str) -> int:
                     seen.add(c)
                     stack.append(c)
         return seen
-    own = desc([root] if root else [])
+    own_seeds = set([root] if root else [])
+    for item in (tree or []):
+        try:
+            tpid, tct = int(item[0]), float(item[1] or 0)
+        except Exception:
+            continue
+        info = by_pid.get(tpid)
+        if info is not None:
+            try:
+                if not tct or abs(float(info.get("create_time") or 0) - tct) <= TREE_CTIME_TOL_S:
+                    own_seeds.add(tpid)
+            except Exception:
+                pass
+    own = desc(own_seeds)
     blocked = desc(excl) | {me}
     targets = []
     for pid, info in by_pid.items():
@@ -1742,11 +1883,19 @@ def _sweep_excluded_roots(key: str) -> list:
             if f.stem == key:
                 continue
             s = load_json(f, {})
-            if isinstance(s, dict) and s.get("state") == "running" and s.get("pid"):
-                try:
-                    roots.add(int(s["pid"]))
-                except Exception:
-                    pass
+            if isinstance(s, dict) and s.get("state") == "running":
+                if s.get("pid"):
+                    try:
+                        roots.add(int(s["pid"]))
+                    except Exception:
+                        pass
+                tree = s.get("tree")
+                if isinstance(tree, list):
+                    for item in tree:
+                        try:
+                            roots.add(int(item[0]))
+                        except Exception:
+                            pass
     except Exception:
         pass
     return sorted(roots)
@@ -1756,9 +1905,10 @@ def reap_job_python(key: str, pid=None) -> int:
     """Owner-scoped fallback sweep for jobs the worker did not launch itself (adopted after a restart) or
     where the job object could not be attached. Kills only processes that BELONG to this job:
     the recorded root pid and its descendants (process tree) or executables inside this job's folder.
+    Also kills recorded tree descendants (pid + matching creation time) after the root has exited.
     Never matches a bare argument mention (another job's brief may name this folder), never a key
-    substring, and never the PIDs or descendants of any other running/adopted job (their memory entries
-    or live 'running' state files). Returns the number of processes stopped."""
+    substring, and never the PIDs or descendants of any other running/adopted job (their memory entries,
+    live 'running' state files or recorded trees). Returns the number of processes stopped."""
     try:
         if os.name != "nt":
             return 0
@@ -1769,21 +1919,30 @@ def reap_job_python(key: str, pid=None) -> int:
             root = int(pid or 0)
         except Exception:
             root = 0
+        tree = _job_tree(key)
         excl = [x for x in _sweep_excluded_roots(key) if x != root]
         m1 = str(JOBS / key) + os.sep
         m2 = m1.replace("\\", "/")
         if psutil is not None:
-            return _reap_with_psutil(root, excl, m1.casefold(), m2.casefold())
+            return _reap_with_psutil(root, excl, m1.casefold(), m2.casefold(), tree)
         excl_ps = "@(" + ",".join(str(x) for x in excl) + ")"
+        tree_ps = "@(" + ",".join("(@(%d,%.3f))" % (int(t[0]), float(t[1] or 0)) for t in tree) + ")"
         # $PID excludes this PowerShell process itself: its own command line carries the marker text.
         ps = ("$ErrorActionPreference='SilentlyContinue'; $me=$PID; "
               "$m1='" + m1.replace("'", "''") + "'; $m2='" + m2.replace("'", "''") + "'; "
-              f"$root={root}; $excl={excl_ps}; "
-              "$all=@(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine); "
+              f"$root={root}; $excl={excl_ps}; $tree={tree_ps}; "
+              "$epoch=(New-Object DateTime(1970,1,1,0,0,0,[DateTimeKind]::Utc)); "
+              "$all=@(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine,CreationDate); "
               "function Desc($seeds){ $set=@{}; foreach($s in $seeds){ if($s -and ([int]$s) -ne 0){ $set[[int]$s]=$true } }; "
               "$ch=$true; while($ch){ $ch=$false; foreach($p in $all){ $pp=[int]$p.ParentProcessId; $id=[int]$p.ProcessId; "
               "if($pp -ne 0 -and $set.ContainsKey($pp) -and -not $set.ContainsKey($id)){ $set[$id]=$true; $ch=$true } } }; return $set }; "
-              "$own=Desc @($root); $ex=Desc $excl; "
+              "$own=Desc @($root); "
+              "foreach($t in $tree){ $tid=[int]$t[0]; $tct=[double]$t[1]; "
+              "$tp=$all | Where-Object { [int]$_.ProcessId -eq $tid } | Select-Object -First 1; "
+              "if($tp){ $cd=$tp.CreationDate; if($cd -isnot [datetime]){ $cd=[Management.ManagementDateTimeConverter]::ToDateTime([string]$cd) }; "
+              "$ct=$cd.ToUniversalTime().Subtract($epoch).TotalSeconds; "
+              "if($tct -eq 0 -or [math]::Abs($ct-$tct) -le 2){ $own[$tid]=$true } } }; "
+              "$own=Desc @($own.Keys); $ex=Desc $excl; "
               "$procs=@($all | Where-Object { $id=[int]$_.ProcessId; $id -ne $me -and -not $ex.ContainsKey($id) -and ("
               "$own.ContainsKey($id) -or ($_.ExecutablePath -and ($_.ExecutablePath.StartsWith($m1,[StringComparison]::OrdinalIgnoreCase) -or "
               "$_.ExecutablePath.StartsWith($m2,[StringComparison]::OrdinalIgnoreCase))) ) }); "
@@ -1907,6 +2066,10 @@ def poll_adopted() -> None:
         try:
             if not pid_alive(pid):
                 finalize_adopted_job(key, pid)
+            elif time.time() - _TREE_SNAP.get(key, 0) >= TREE_SNAP_EVERY_S:
+                # refresh the recorded tree while the adopted root is alive, so children it spawned
+                # after adoption are still identified if the root exits before cleanup
+                _record_job_tree(key, pid)
         except Exception as e:
             log(f"ADOPT-FINALIZE-ERR {key}: {type(e).__name__}: {e}")
 
@@ -1981,11 +2144,18 @@ def run_cycle() -> None:
                 log(f"CONFIG-FAIL {b.stem}: {e}; brief stays queued")
                 break
             except Exception as e:
+                # unexpected exception from start_job: count it per key exactly like a launch failure
+                # (a transient locked file or disk fault must not shelve a good brief); only after
+                # LAUNCH_FAIL_MAX tries get a failed state and set the brief aside, and keep looking
+                # at the briefs behind it meanwhile.
                 log(f"START-FAIL {b.stem}: {e!r}")
-                try:
-                    set_aside_failed_brief(b.stem, b, f"start failed: {e!r}")
-                except Exception as e2:
-                    log(f"START-FAIL-ASIDE-ERR {b.stem}: {type(e2).__name__}: {e2}")
+                LAUNCH_ATTEMPTS[b.stem] = LAUNCH_ATTEMPTS.get(b.stem, 0) + 1
+                n = LAUNCH_ATTEMPTS.get(b.stem, 0)
+                if n >= LAUNCH_FAIL_MAX:
+                    try:
+                        set_aside_failed_brief(b.stem, b, f"start failed {n} times: {e!r}")
+                    except Exception as e2:
+                        log(f"START-FAIL-ASIDE-ERR {b.stem}: {type(e2).__name__}: {e2}")
                 continue  # this brief is specific-broken; keep looking at the others
             if ok:
                 LAUNCH_ATTEMPTS.pop(b.stem, None)
@@ -2032,6 +2202,7 @@ def adopt_running_jobs() -> list:
         if isinstance(s, dict) and s.get("state") == "running" and pid_alive(s.get("pid", 0)):
             ADOPTED[f.stem] = s.get("pid"); s["worker_pid"] = os.getpid(); save_json(f, s)
             init_heartbeat(f.stem, age_from_activity=True)
+            _record_job_tree(f.stem, s.get("pid"))
             log(f"ADOPT {f.stem} pid={s.get('pid')}")
             adopted.append(f.stem)
     return adopted
