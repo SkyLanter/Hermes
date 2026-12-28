@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """CLI and live adapters for the automatic ready-for-qa drain (workflow_auto.ReadyForQaDrain).
 
-A PR carrying the ready-for-qa label is driven with no human step:
-DeepSeek 1214 review -> Sonnet 5.6 review on the SAME head SHA -> merge after
-both PASS. A FAIL or a merge conflict loops back to the fixer and re-review.
+A PR carrying the ready-for-qa label is driven through:
+DeepSeek 1214 review -> Sonnet 5.6 review on the SAME head SHA -> ready_to_merge.
+The drain NEVER merges on its own: a merge needs a Boss approval row in
+APPROVALS.md naming this PR and exact head SHA (approvals_file below). A FAIL
+or a merge conflict loops back to the fixer and re-review; after a conflict fix
+the approval row must also confirm the conflict. Held PRs #9-#15 never merge.
 
   python orchestrator/ready_for_qa_drain_cli.py tick   --repo SkyLanter/Hermes --state <state.json> [--config <cfg.json>] [--prs 12,13] [--max-steps N]
   python orchestrator/ready_for_qa_drain_cli.py status --state <state.json>
@@ -266,6 +269,7 @@ def default_config(script_dir):
     cfg["claimed_prs"] = []
     cfg["report_file"] = ""
     cfg["jobs_dir"] = r"C:\AI\shared\jobs"
+    cfg["approvals_file"] = r"C:\Users\skyla\Documents\HermesVault\Hermes\APPROVALS.md"
     cfg["reviewers"] = {
         "deepseek": {
             "name": "deepseek-1214", "provider": "custom:openkodo",
@@ -449,6 +453,8 @@ class LiveAdapters:
         }
 
     def merge(self, number, sha, pr):
+        if int(number) in engine.HELD_PRS:
+            return {"merged": False, "error": f"held PR #{int(number)}: Boss call only"}
         p = _run(["gh", "pr", "merge", str(number), "--repo", self.repo, "--squash",
                   "--match-head-commit", sha], timeout=120)
         if p.returncode != 0:

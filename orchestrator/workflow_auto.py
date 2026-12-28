@@ -399,16 +399,21 @@ def run_tick(prs, plans, sigs, st, ops, checks_for=None, now=None, report=None):
 
 
 # ---------------------------------------------------------------------------
-# Ready-for-qa drain (zero human steps)
+# Ready-for-qa drain (one Boss OK before every merge)
 #
-# A ready-for-qa item (PR carrying the ready-for-qa label) is driven without
-# any human step through: DeepSeek 1214 review -> Sonnet 5.6 review on the
-# SAME head SHA -> merge. A FAIL from either reviewer, or a merge conflict,
-# sends the item to the fixer; the fixer pushes a new head SHA, which
-# invalidates every earlier signature, so the item re-enters at DeepSeek.
+# A ready-for-qa item (PR carrying the ready-for-qa label) is driven through
+# DeepSeek 1214 review -> Sonnet 5.6 review on the SAME head SHA -> stage
+# "ready_to_merge". The drain NEVER merges on its own: a merge needs an
+# explicit Boss approval row in APPROVALS.md that names this PR number and
+# this exact head SHA (or an adapter approval_text hook). A FAIL from either
+# reviewer, or a merge conflict, sends the item to the fixer; the fixer pushes
+# a new head SHA, which invalidates every earlier signature, so the item
+# re-enters at DeepSeek. After a merge conflict fix the approval row must also
+# confirm the conflict again (HARD RULE: a conflicting PR is never merged live
+# until Boss confirms again). Held PRs #9-#15 never merge here: Boss call only.
 # A PASS is accepted only when the signature parses with parse_signature and
 # passes review_passed for the exact head SHA and names the reviewer's own
-# model. Only after both reviewers PASS the same SHA does the merge run.
+# model.
 # ---------------------------------------------------------------------------
 
 READY_QA_SCHEMA = "hermes-ready-for-qa-drain/1"
@@ -437,10 +442,14 @@ DRAIN_CONFIG = {
     "require_checks": True,
     "lock_stale_s": 7200,
     "max_steps_per_tick": 40,
+    "approvals_file": "",
 }
+# PRs #9-#15 are a Boss call only: the drain never merges them, even with the
+# ready-for-qa label and a Boss approval row.
+HELD_PRS = frozenset(range(9, 16))
 DRAIN_STAGES = (
     "deepseek_review", "deepseek_fix", "sonnet_review", "sonnet_fix",
-    "merge", "merge_fix", "done", "blocked",
+    "ready_to_merge", "merge", "merge_fix", "done", "blocked",
 )
 CHECKS_OK = ("SUCCESS", "SKIPPED", "NEUTRAL")
 
@@ -547,6 +556,89 @@ def reviewer_pass(signature, reviewer, sha):
     return name.startswith(meta["reviewer"].split()[0].lower())
 
 
+def _approval_rows(text):
+    """Rows of the APPROVALS.md table: | # | Action | Why | Cost | Expires | Status |."""
+    rows = []
+    for line in str(text or "").splitlines():
+        s = line.strip()
+        if not s.startswith("|"):
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if len(cells) < 6 or not re.match(r"^\d+$", cells[0]):
+            continue
+        rows.append({
+            "id": cells[0],
+            "action": cells[1],
+            "details": " | ".join(cells[2:5]),
+            "expires": cells[4],
+            "status": " | ".join(cells[5:]),
+        })
+    return rows
+
+
+def _approval_expired(expires, now):
+    """True when the row's Expires cell is past. Unparseable expiry counts as expired."""
+    cell = str(expires or "").strip()
+    if not cell:
+        return True
+    low = cell.lower()
+    if low in ("never", "none", "no expiry"):
+        return False
+    m = re.search(r"(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}))?", cell)
+    if not m:
+        return True
+    try:
+        stamp = time.strptime(m.group(1) + " " + (m.group(2) or "23:59"), "%Y-%m-%d %H:%M")
+    except ValueError:
+        return True
+    # Times are PT (UTC-8): convert the PT wall clock to unix time.
+    deadline = time.mktime(stamp) - time.timezone + 8 * 3600
+    return float(now) > deadline
+
+
+def approve_row_ok(row, number, sha, now=None, need_conflict=False):
+    """(ok, why) for one APPROVALS.md row against this PR number and head SHA."""
+    now = _nw(now)
+    rid = str(row.get("id") or "")
+    text = " | ".join(str(row.get(k) or "") for k in ("action", "details", "status"))
+    low_text = text.lower()
+    # Names this PR number (e.g. "PR #101" or "#101").
+    if not re.search(rf"(?i)(?:pr\s*#?|#){int(number)}(?![0-9])", text):
+        return False, f"row {rid} does not name PR #{int(number)}"
+    # Names this exact head SHA (full or 7+ char prefix).
+    head = str(sha or "").strip().lower()
+    tokens = [t.lower() for t in re.findall(r"[0-9a-fA-F]{7,40}", text)]
+    if len(head) < 7 or not any(head.startswith(t) or t.startswith(head) for t in tokens):
+        return False, f"row {rid} does not name head {head[:12]}"
+    status = str(row.get("status") or "").strip().lower()
+    if re.search(r"\b(no|denied|declined|rejected|closed|expired|pending|waiting|not approved)\b", status):
+        return False, f"row {rid} status is not an approval: {status[:60]}"
+    approved = (re.search(rf"\byes\s+{rid}\b", status)
+                or "approved" in status or "boss ok" in status or "boss okay" in status)
+    if not approved:
+        return False, f"row {rid} has no Boss approval (yes {rid} or approved)"
+    if _approval_expired(row.get("expires"), now):
+        return False, f"row {rid} is expired"
+    if need_conflict and "conflict" not in low_text:
+        return False, f"row {rid} must confirm the conflict again (Boss HARD RULE)"
+    return True, "ok"
+
+
+def approve_rows_decision(text, number, sha, now=None, need_conflict=False):
+    """(ok, why) for a whole APPROVALS.md text: True only when one row approves this merge."""
+    rows = _approval_rows(text)
+    if not rows:
+        return False, "no approval rows"
+    why = "no matching approval row"
+    for row in rows:
+        ok, msg = approve_row_ok(row, number, sha, now=now, need_conflict=need_conflict)
+        if ok:
+            return True, f"row {row['id']}"
+        if "does not name" not in msg:
+            why = msg
+    return False, why
+
+
 def _new_drain_record(repo, number, title="", sha=""):
     return {
         "repo": repo,
@@ -565,6 +657,7 @@ def _new_drain_record(repo, number, title="", sha=""):
         "transient_errors": 0,
         "blocked_reason": None,
         "merged_sha": None,
+        "conflict_confirm": False,
         "history": [],
         "created_at": None,
         "updated_at": None,
@@ -775,6 +868,8 @@ class ReadyForQaDrain:
         return str(pr.get("mergeable") or "").strip().upper() == "CONFLICTING"
 
     def _route_conflict(self, rec, number, pr, sha, reason):
+        # HARD RULE: after a conflict fix the PR is never merged live until Boss confirms again.
+        rec["conflict_confirm"] = True
         self._history(rec, "merge_conflict", reason)
         if _int(rec["fix_rounds"].get("merge"), 0) >= int(self.cfg["max_fix_rounds"]):
             return self._block(rec, f"merge conflict fix rounds cap ({self.cfg['max_fix_rounds']})", number)
@@ -905,7 +1000,25 @@ class ReadyForQaDrain:
         self._save()
         return {"event": f"{reviewer}_fix_error", "detail": err, "wait": True}
 
+    def _approval_text(self, number, sha, pr):
+        """Raw approval source text: adapter approval_text hook first, else approvals_file."""
+        fn = getattr(self.adapters, "approval_text", None) if self.adapters is not None else None
+        if fn is not None:
+            try:
+                return str(fn(number, sha, pr) or "")
+            except Exception:
+                return ""
+        path = str(self.cfg.get("approvals_file") or "")
+        if path:
+            try:
+                return Path(path).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return ""
+        return ""
+
     def _merge(self, rec, number, pr, sha):
+        if int(number) in HELD_PRS:
+            return self._block(rec, f"held PR #{int(number)}: Boss call only", number)
         if str(pr.get("baseRefName") or "main") != "main":
             return self._block(rec, "base branch is not main", number)
         if pr.get("isDraft"):
@@ -928,6 +1041,25 @@ class ReadyForQaDrain:
             return {"event": "reroute", "detail": "no sonnet 5.6 pass on head sha"}
         if self._is_conflict(pr):
             return self._route_conflict(rec, number, pr, sha, "PR is not mergeable (merge conflict)")
+        if rec["stage"] == "merge":
+            rec["stage"] = "ready_to_merge"
+            rec["status"] = "ready"
+            self._history(rec, "ready_to_merge", sha)
+            self._save()
+            return {"event": "ready_to_merge", "detail": "both reviewers passed, ready to merge"}
+        need_conflict = bool(rec.get("conflict_confirm"))
+        approval_text = self._approval_text(number, sha, pr)
+        if not approval_text:
+            rec["status"] = "ready"
+            self._history(rec, "awaiting_boss_approval", "no approval source configured")
+            self._save()
+            return {"event": "awaiting_boss_approval", "detail": "no Boss approval source configured", "wait": True}
+        ok, why = approve_rows_decision(approval_text, number, sha, now=self._t(), need_conflict=need_conflict)
+        if not ok:
+            rec["status"] = "ready"
+            self._history(rec, "awaiting_boss_approval", why)
+            self._save()
+            return {"event": "awaiting_boss_approval", "detail": why, "wait": True}
         if str(pr.get("mergeable") or "").strip().upper() == "UNKNOWN":
             return {"event": "mergeable_wait", "detail": "GitHub is still computing mergeability", "wait": True}
         if self.cfg.get("require_checks", True):
@@ -964,6 +1096,7 @@ class ReadyForQaDrain:
             if after.get("merged") or str(after.get("state") or "").upper() == "MERGED":
                 rec["stage"] = "done"
                 rec["status"] = "merged"
+                rec["conflict_confirm"] = False
                 rec["merged_sha"] = str(res.get("merge_sha") or after.get("merge_commit") or sha)
                 self._history(rec, "merged", f"{sha} -> {rec['merged_sha']}")
                 self._report(rec, "merged")
@@ -1027,7 +1160,7 @@ class ReadyForQaDrain:
             return self._review(rec, number, pr, sha, stage.split("_", 1)[0])
         if stage in ("deepseek_fix", "sonnet_fix", "merge_fix"):
             return self._fix(rec, number, pr, sha, stage.split("_", 1)[0])
-        if stage == "merge":
+        if stage in ("merge", "ready_to_merge"):
             return self._merge(rec, number, pr, sha)
         return self._block(rec, f"unknown stage {stage}", number)
 
@@ -1098,6 +1231,7 @@ class ReadyForQaDrain:
             rec["fix_attempts"] = {"deepseek": 0, "sonnet": 0, "merge": 0}
             rec["merge_attempts"] = 0
             rec["transient_errors"] = 0
+            rec["conflict_confirm"] = False
             self.state = state
             self._history(rec, "manual_reset", rec.get("head_sha") or "")
             self._save()

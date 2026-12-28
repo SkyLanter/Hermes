@@ -50,6 +50,17 @@ def signature_text(reviewer, verdict, sha, model=None, signed_off=None, reviewer
     ]) + "\n"
 
 
+def approval_row(number, sha, row_id=1, status="yes 1", expires="2099-01-01 00:00",
+                 action=None, why="merge approved"):
+    return (f"| {row_id} | {action if action is not None else f'merge PR #{int(number)} at {sha}'} "
+            f"| {why} | $0 | {expires} | {status} |")
+
+
+def approval_table(*rows):
+    return ("| # | Action | Why | Cost | Expires | Status |\n"
+            "|---|---|---|---|---|---|\n" + "\n".join(rows) + "\n")
+
+
 def make_pr(number, sha=SHA_A, title=None, labels=("ready-for-qa",), conflict=False,
             mergeable="MERGEABLE", checks=("SUCCESS",), draft=False):
     return {
@@ -97,6 +108,10 @@ class FakeGitHub:
 
     def review(self, reviewer, number, sha, pr):
         return self.reviewers.review(reviewer, number, sha, pr)
+
+    def approval_text(self, number, sha, pr=None):
+        """Default: Boss already approved this exact PR and head SHA (row 1, yes 1)."""
+        return approval_table(approval_row(number, sha))
 
     def merge(self, number, sha, pr):
         number = int(number)
@@ -223,7 +238,7 @@ class ReadyForQaHappyPath(DrainTestBase):
         self.assertEqual(gh.merge_calls, [(101, SHA_A)])
         self.assertEqual(fixer.calls, [])
         self.assertEqual(rec["events"] if "events" in rec else [h["event"] for h in rec["history"]],
-                         ["ready_for_qa", "deepseek_pass", "sonnet_pass", "merged"])
+                         ["ready_for_qa", "deepseek_pass", "sonnet_pass", "ready_to_merge", "merged"])
         # Real production parser accepts both signatures for the merged head.
         for rv in ("deepseek", "sonnet"):
             parsed = workflow_auto.parse_signature(rec["sigs"][rv])
@@ -303,6 +318,8 @@ class ReadyForQaFailLoops(DrainTestBase):
 class ReadyForQaConflicts(DrainTestBase):
     def test_06_merge_conflict_loops_back_to_fix_and_re_reviews(self):
         gh = FakeGitHub([make_pr(105, SHA_A, conflict=True)])
+        gh.approval_text = lambda number, sha, pr=None: approval_table(
+            approval_row(number, sha, why="Boss confirms the conflict fix"))
         reviewers = ScriptedReviewers({"deepseek": ["PASS", "PASS"], "sonnet": ["PASS", "PASS"]})
         fixer = ScriptedFixer(gh, shas=[SHA_B])
         eng = self.engine(gh, reviewers, fixer)
@@ -321,6 +338,8 @@ class ReadyForQaConflicts(DrainTestBase):
         pr = make_pr(106, SHA_A)
         pr["conflict_at_merge"] = True
         gh = FakeGitHub([pr])
+        gh.approval_text = lambda number, sha, pr=None: approval_table(
+            approval_row(number, sha, why="Boss confirms the conflict fix"))
         reviewers = ScriptedReviewers({"deepseek": ["PASS", "PASS"], "sonnet": ["PASS", "PASS"]})
         fixer = ScriptedFixer(gh, shas=[SHA_B])
         eng = self.engine(gh, reviewers, fixer)
@@ -423,7 +442,7 @@ class ReadyForQaState(DrainTestBase):
         reviewers = ScriptedReviewers()
         eng = self.engine(gh, reviewers)
         eng.tick()
-        self.assertEqual(eng.state["prs"]["112"]["stage"], "merge")
+        self.assertEqual(eng.state["prs"]["112"]["stage"], "ready_to_merge")
         self.assertEqual(gh.merge_calls, [])
         gh.set_checks(112, "SUCCESS")
         eng.tick()
@@ -473,7 +492,7 @@ class ReadyForQaState(DrainTestBase):
         with self.assertRaises(workflow_auto.DrainStateError):
             workflow_auto.ReadyForQaDrain(bad, gh)
 
-    def test_16_reports_merged_once_and_no_boss_ok_required(self):
+    def test_16_reports_merged_once_with_boss_approval(self):
         gh = FakeGitHub([make_pr(116, SHA_A)])
         reports = []
 
@@ -487,7 +506,9 @@ class ReadyForQaState(DrainTestBase):
         eng.tick()
         self.assertEqual(eng.state["prs"]["116"]["status"], "merged")
         self.assertEqual([r["event"] for r in reports], ["merged"])
-        self.assertNotIn("boss_ok", eng.state["prs"]["116"])
+        events = [h["event"] for h in eng.state["prs"]["116"]["history"]]
+        self.assertIn("ready_to_merge", events)
+        self.assertIn("merged", events)
 
 
 class ReadyForQaCli(DrainTestBase):
@@ -499,6 +520,7 @@ class ReadyForQaCli(DrainTestBase):
         self.assertEqual(cfg["reviewers"]["sonnet"]["model"], "claude-sonnet-5-6")
         self.assertEqual(cfg["label"], "ready-for-qa")
         self.assertTrue(cfg["require_checks"])
+        self.assertTrue(cfg["approvals_file"].endswith("APPROVALS.md"))
         self.assertEqual(sorted(cfg["reviewers"]), ["deepseek", "sonnet"])
 
     def test_18_cli_picks_up_ready_for_qa_jobs_and_status_runs(self):
@@ -547,7 +569,7 @@ class ReadyForQaSelectionDetails(DrainTestBase):
         gh = FakeGitHub([pr])
         eng = self.engine(gh, ScriptedReviewers())
         eng.tick()
-        self.assertEqual(eng.state["prs"]["304"]["stage"], "merge")
+        self.assertEqual(eng.state["prs"]["304"]["stage"], "ready_to_merge")
         self.assertEqual(gh.merge_calls, [])
         gh.prs[304]["mergeable"] = "MERGEABLE"
         eng.tick()
@@ -562,8 +584,8 @@ class ReadyForQaIsolation(DrainTestBase):
         for _ in range(4):
             eng.tick()
         rec = eng.state["prs"]["401"]
-        self.assertEqual(rec["stage"], "merge")
-        self.assertEqual(rec["status"], "pending")
+        self.assertEqual(rec["stage"], "ready_to_merge")
+        self.assertEqual(rec["status"], "ready")
         self.assertEqual(gh.merge_calls, [])
 
     def test_23_one_blocked_pr_does_not_stop_another_merging(self):
@@ -758,6 +780,92 @@ class ReadyForQaReviewSignature(unittest.TestCase):
         res, _, _ = self._run_adapter_review("deepseek", other_sha, sha=SHA_A)
         self.assertEqual(res["verdict"], "error")
         self.assertEqual(res["signature"], "")
+
+
+class ReadyForQaBossApproval(DrainTestBase):
+    """The drain never merges without a fresh Boss approval row for this PR and exact head SHA."""
+
+    def test_28_no_boss_approval_stops_at_ready_to_merge(self):
+        gh = FakeGitHub([make_pr(601, SHA_A)])
+        gh.approval_text = lambda number, sha, pr=None: ""
+        eng = self.engine(gh, ScriptedReviewers())
+        self.settle(eng)
+        rec = eng.state["prs"]["601"]
+        self.assertEqual(rec["stage"], "ready_to_merge")
+        self.assertEqual(rec["status"], "ready")
+        self.assertEqual(gh.merge_calls, [])
+        # Wrong PR, wrong SHA, expired, denied and pending rows never approve.
+        bad_rows = [
+            approval_row(602, SHA_A),
+            approval_row(601, SHA_B),
+            approval_row(601, SHA_A, expires="2020-01-01 00:00"),
+            approval_row(601, SHA_A, status="no 1"),
+            approval_row(601, SHA_A, status="pending"),
+            approval_row(601, SHA_A, status="yes 2"),
+        ]
+        for row in bad_rows:
+            gh.approval_text = lambda number, sha, pr=None, r=row: approval_table(r)
+            eng.tick()
+            self.assertEqual(eng.state["prs"]["601"]["stage"], "ready_to_merge", row)
+            self.assertEqual(gh.merge_calls, [], row)
+        # A yes row for this row id, this PR and this exact SHA merges.
+        gh.approval_text = lambda number, sha, pr=None: approval_table(
+            approval_row(601, SHA_A, status="yes 1"))
+        eng.tick()
+        self.assertEqual(eng.state["prs"]["601"]["status"], "merged")
+        self.assertEqual(gh.merge_calls, [(601, SHA_A)])
+
+    def test_29_held_prs_never_merge_even_with_label_and_yes_row(self):
+        self.assertEqual(workflow_auto.HELD_PRS, frozenset(range(9, 16)))
+        gh = FakeGitHub([make_pr(12, SHA_A), make_pr(15, SHA_A)])
+        eng = self.engine(gh, ScriptedReviewers())
+        self.settle(eng)
+        for n in (12, 15):
+            rec = eng.state["prs"][str(n)]
+            self.assertEqual(rec["stage"], "blocked")
+            self.assertEqual(rec["blocked_reason"], f"held PR #{n}: Boss call only")
+        self.assertEqual(gh.merge_calls, [])
+
+    def test_30_conflict_fix_needs_conflict_confirmation_row(self):
+        gh = FakeGitHub([make_pr(603, SHA_A, conflict=True)])
+        reviewers = ScriptedReviewers({"deepseek": ["PASS", "PASS"], "sonnet": ["PASS", "PASS"]})
+        fixer = ScriptedFixer(gh, shas=[SHA_B])
+        gh.approval_text = lambda number, sha, pr=None: approval_table(approval_row(number, sha))
+        eng = self.engine(gh, reviewers, fixer)
+        self.settle(eng)
+        rec = eng.state["prs"]["603"]
+        self.assertEqual(rec["stage"], "ready_to_merge")
+        self.assertTrue(rec["conflict_confirm"])
+        self.assertEqual(gh.merge_calls, [])
+        self.assertEqual(fixer.calls[0][0], "merge")
+        # A fresh row naming "conflict" lets the confirmed merge go through.
+        gh.approval_text = lambda number, sha, pr=None: approval_table(
+            approval_row(number, sha, why="Boss confirms the conflict fix"))
+        eng.tick()
+        rec = eng.state["prs"]["603"]
+        self.assertEqual(rec["status"], "merged")
+        self.assertFalse(rec["conflict_confirm"])
+        self.assertEqual(gh.merge_calls, [(603, SHA_B)])
+
+    def test_31_approvals_file_config_is_read_and_manual_reset_clears_conflict(self):
+        gh = FakeGitHub([make_pr(604, SHA_A)])
+        gh.approval_text = None
+        approvals = Path(self.tmp.name) / "APPROVALS.md"
+        approvals.write_text(approval_table(approval_row(604, SHA_A, status="boss ok, approved")),
+                             encoding="utf-8")
+        eng = self.engine(gh, ScriptedReviewers(), config={"approvals_file": str(approvals)})
+        self.settle(eng)
+        self.assertEqual(eng.state["prs"]["604"]["status"], "merged")
+        self.assertEqual(gh.merge_calls, [(604, SHA_A)])
+        # Manual reset clears the conflict reconfirm flag for a fresh run.
+        gh2 = FakeGitHub([make_pr(605, SHA_A, conflict=True)])
+        reviewers = ScriptedReviewers({"deepseek": ["PASS", "PASS"], "sonnet": ["PASS", "PASS"]})
+        fixer = ScriptedFixer(gh2, shas=[SHA_B])
+        eng2 = self.engine(gh2, reviewers, fixer)
+        self.settle(eng2)
+        self.assertTrue(eng2.state["prs"]["605"]["conflict_confirm"])
+        eng2.reset(605)
+        self.assertFalse(eng2.state["prs"]["605"]["conflict_confirm"])
 
 
 if __name__ == "__main__":
