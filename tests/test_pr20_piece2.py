@@ -1,4 +1,14 @@
-"""PR #20 piece 2/4 tests: dispatch as room opens, instant pickup, no avoid lock."""
+"""PR #20 piece 2/4 follow-up tests: dispatch as room opens, instant pickup, no avoid lock.
+
+The behavior shipped earlier on main (PR #36 merged, head ec74bdfe, rebased from 6ea98e39).
+These tests are written so each one fails if that behavior is reverted:
+- advance with no explicit budget must take its slot count from the router status file
+  (one piece per ready worker), hold the second piece while the first is in flight, and
+  queue the next piece in the same tick room opens;
+- fast_pickup must drain the inbox, remove the consumed file, and keep watching the
+  wait window; watch_inbox must wake as soon as an instruction lands;
+- a piece whose avoid_device/avoid list names the only ready worker must still be queued.
+"""
 import json, os, sys, tempfile, time, types, unittest
 from pathlib import Path
 SRC = Path(__file__).resolve().parents[1] / "orchestrator"
@@ -41,10 +51,10 @@ def _load_orchestrator():
 orc = _load_orchestrator()
 
 
-def _status(root):
+def _status(root, devices=None):
+    devices = devices or {"nuc2": "70% RAM, 0 jobs", "nuc": "50% RAM, head"}
     p = root / "device-router-status.json"
-    p.write_text(json.dumps({"enabled": True, "devices": {"nuc2": "70% RAM, 0 jobs", "nuc": "50% RAM, head"}}),
-                 encoding="utf-8")
+    p.write_text(json.dumps({"enabled": True, "devices": devices}), encoding="utf-8")
 
 
 def _plan(n=3):
@@ -53,14 +63,32 @@ def _plan(n=3):
          "done_means": "proof", "avoid_device": "nuc2", "avoid": ["nuc2", "nuc3"]} for i in range(1, n + 1)]}
 
 
+def _mark_done(results, stem, device="nuc2"):
+    d = results / f"20261226-job-{stem}"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "status.json").write_text(json.dumps({"state": "done", "device": device}), encoding="utf-8")
+    (d / "result.md").write_text("Verdict: PASS\n", encoding="utf-8")
+
+
 class NoAvoidLockTest(unittest.TestCase):
-    def test_brief_text_drops_avoid_hints(self):
-        plan = {"work_id": "W-P2", "goal": "g", "context": "", "boss_words": "", "priority": "normal"}
-        b = {"stem": "o-p2-p1s1", "kind": "coding", "phase": 1, "piece": "p", "done_means": "d",
-             "avoid_device": "nuc2", "avoid": ["nuc2"]}
-        text = orc.brief_text(plan, b, [])
-        self.assertNotIn("avoid_device", text)
-        self.assertFalse(any(line.startswith("avoid") for line in text.splitlines()))
+    def test_advance_queues_piece_whose_avoid_names_the_only_ready_worker(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "orchestrator" / "plans").mkdir(parents=True)
+            queue, results = root / "test-queue", root / "test-results"
+            queue.mkdir()
+            results.mkdir()
+            # nuc2 is the only ready worker and nuc is the head: the piece avoids nuc2 and nuc3.
+            _status(root, {"nuc2": "70% RAM, 0 jobs", "nuc": "50% RAM, head"})
+            plan = _plan(1)
+            (root / "orchestrator" / "plans" / "W-P2.json").write_text(json.dumps(plan), encoding="utf-8")
+            logs = []
+            # No ctx budget: the slot count must come from the router status file.
+            self.assertEqual(orc.advance(root, queue, results, logs.append), 1)
+            self.assertEqual([p.stem for p in queue.glob("*.md")], ["o-p2-p1s1"])
+            txt = (queue / "o-p2-p1s1.md").read_text(encoding="utf-8")
+            self.assertNotIn("avoid_device", txt)
+            self.assertFalse(any(line.startswith("avoid") for line in txt.splitlines()))
 
     def test_dispatch_ready_ignores_avoid_marks(self):
         with tempfile.TemporaryDirectory() as td:
@@ -74,36 +102,122 @@ class NoAvoidLockTest(unittest.TestCase):
 
 
 class RoomOpensTest(unittest.TestCase):
-    def test_advance_dispatches_one_piece_as_room_opens(self):
+    def _setup(self, td, n=3):
+        root = Path(td)
+        (root / "orchestrator" / "plans").mkdir(parents=True)
+        queue, results = root / "test-queue", root / "test-results"
+        queue.mkdir()
+        results.mkdir()
+        _status(root)
+        (root / "orchestrator" / "plans" / "W-P2.json").write_text(json.dumps(_plan(n)), encoding="utf-8")
+        return root, queue, results
+
+    def test_advance_dispatches_one_piece_at_a_time_as_room_opens(self):
+        with tempfile.TemporaryDirectory() as td:
+            root, queue, results = self._setup(td)
+            logs = []
+            # No ctx budget: room comes from the status file (one ready worker nuc2 = one slot).
+            self.assertEqual(orc.advance(root, queue, results, logs.append), 1)
+            self.assertEqual([p.stem for p in queue.glob("*.md")], ["o-p2-p1s1"])
+            # While p1s1 is in flight the next piece must stay held even with another tick.
+            self.assertEqual(orc.advance(root, queue, results, logs.append), 0)
+            self.assertEqual([p.stem for p in queue.glob("*.md")], ["o-p2-p1s1"])
+            # Room opens -> the next piece is queued in the same tick, one at a time.
+            _mark_done(results, "o-p2-p1s1")
+            self.assertEqual(orc.advance(root, queue, results, logs.append), 1)
+            self.assertEqual(sorted(p.stem for p in queue.glob("*.md")), ["o-p2-p1s1", "o-p2-p1s2"])
+            # And p1s3 still waits for p1s2.
+            self.assertEqual(orc.advance(root, queue, results, logs.append), 0)
+
+    def test_advance_with_two_ready_workers_opens_two_slots(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "orchestrator" / "plans").mkdir(parents=True)
             queue, results = root / "test-queue", root / "test-results"
             queue.mkdir()
             results.mkdir()
-            _status(root)
-            plan = _plan(3)
-            (root / "orchestrator" / "plans" / "W-P2.json").write_text(json.dumps(plan), encoding="utf-8")
-            logs = []
-            self.assertEqual(orc.advance(root, queue, results, logs.append, {"budget": 1}), 1)
-            self.assertEqual([p.stem for p in queue.glob("*.md")], ["o-p2-p1s1"])
-            txt = (queue / "o-p2-p1s1.md").read_text(encoding="utf-8")
-            self.assertNotIn("avoid_device", txt)
-            # room opens -> next piece picked up at once, still one at a time
-            d = results / "20261226-job-o-p2-p1s1"
-            d.mkdir()
-            (d / "status.json").write_text(json.dumps({"state": "done", "device": "nuc2"}), encoding="utf-8")
-            (d / "result.md").write_text("Verdict: PASS\n", encoding="utf-8")
-            self.assertEqual(orc.advance(root, queue, results, logs.append, {"budget": 1}), 1)
+            _status(root, {"nuc2": "70% RAM, 0 jobs", "nuc3": "60% RAM, 0 jobs"})
+            (root / "orchestrator" / "plans" / "W-P2.json").write_text(json.dumps(_plan(3)), encoding="utf-8")
+            self.assertEqual(orc.advance(root, queue, results, lambda m: None), 2)
             self.assertEqual(sorted(p.stem for p in queue.glob("*.md")), ["o-p2-p1s1", "o-p2-p1s2"])
 
-    def test_fast_pickup_takes_queued_work_at_once(self):
+
+class InstantPickupTest(unittest.TestCase):
+    def test_fast_pickup_drains_inbox_and_consumes_the_file(self):
         with tempfile.TemporaryDirectory() as td:
             od = Path(td)
-            (od / "inbox").mkdir()
-            (od / "inbox" / "W-1.json").write_text("{}", encoding="utf-8")
-            self.assertTrue(hp.inbox_ready(od / "inbox"))
-            self.assertEqual(hp.fast_pickup(od, lambda: None, wait_s=0), 1)
+            inbox = od / "inbox"
+            inbox.mkdir()
+            f = inbox / "W-1.json"
+            f.write_text("{}", encoding="utf-8")
+            calls = []
+
+            def drain():
+                calls.append("drain")
+                f.unlink(missing_ok=True)
+
+            self.assertEqual(hp.fast_pickup(od, drain, wait_s=0), 1)
+            self.assertEqual(len(calls), 1)
+            self.assertFalse(f.exists())
+
+    def test_fast_pickup_watches_wait_window_and_drains_new_arrival(self):
+        with tempfile.TemporaryDirectory() as td:
+            od = Path(td)
+            inbox = od / "inbox"
+            inbox.mkdir()
+            now = [0.0]
+            drained = []
+            sent = [False]
+
+            def clock():
+                return now[0]
+
+            def sleep(s):
+                now[0] += s
+                if now[0] >= 1.0 and not sent[0]:
+                    sent[0] = True
+                    (inbox / "W-2.json").write_text("{}", encoding="utf-8")
+
+            def drain():
+                drained.append(sorted(p.name for p in inbox.glob("*.json")))
+                for p in inbox.glob("*.json"):
+                    p.unlink()
+
+            self.assertEqual(hp.fast_pickup(od, drain, wait_s=3, poll_s=0.5, clock=clock, sleep=sleep), 1)
+            self.assertEqual(drained, [["W-2.json"]])
+            self.assertEqual(list(inbox.glob("*.json")), [])
+
+    def test_watch_inbox_returns_true_as_soon_as_work_lands(self):
+        with tempfile.TemporaryDirectory() as td:
+            inbox = Path(td) / "inbox"
+            inbox.mkdir()
+            now = [0.0]
+
+            def clock():
+                return now[0]
+
+            def sleep(s):
+                now[0] += s
+                if now[0] >= 0.5:
+                    (inbox / "W-3.json").write_text("{}", encoding="utf-8")
+
+            self.assertTrue(hp.watch_inbox(inbox, wait_s=3, poll_s=0.5, clock=clock, sleep=sleep))
+            self.assertAlmostEqual(now[0], 0.5)
+
+    def test_watch_inbox_returns_false_at_deadline_when_nothing_lands(self):
+        with tempfile.TemporaryDirectory() as td:
+            inbox = Path(td) / "inbox"
+            inbox.mkdir()
+            now = [0.0]
+
+            def clock():
+                return now[0]
+
+            def sleep(s):
+                now[0] += s
+
+            self.assertFalse(hp.watch_inbox(inbox, wait_s=1, poll_s=0.5, clock=clock, sleep=sleep))
+            self.assertAlmostEqual(now[0], 1.0)
 
 
 if __name__ == "__main__":
