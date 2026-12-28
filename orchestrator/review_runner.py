@@ -271,5 +271,83 @@ def start(root: Path, plan: dict, settings: dict, out_path: Path):
                      creationflags=flags, close_fds=True)
 
 
+# ---- API the orchestrator advance() loop calls through review_gate -------------------------------
+
+def busy(reviews_dir):
+    """True when a review run inside reviews_dir is still in flight.
+
+    A run in progress leaves its ``<stem>.out.tmp`` output (or a ``<stem>.lock``) beside the
+    finished ``<stem>.out.json``; a finished output alone is not busy.
+    """
+    d = Path(reviews_dir)
+    try:
+        if not d.is_dir():
+            return False
+        for p in d.iterdir():
+            if p.is_file() and (p.name.endswith(".out.tmp") or p.name.endswith(".lock")
+                                or p.name.endswith(".running")):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def unsupported(cfg, reviewer=None):
+    """Why these reviewer settings must not run, or None.
+
+    Accepts either one reviewer entry or a settings bundle with ``reviewers`` (the shape
+    reviewer_slot.reviewers_of normalizes) and reports the first unusable entry.
+    """
+    target = reviewer if isinstance(reviewer, dict) else cfg
+    if not isinstance(target, dict):
+        return "reviewer settings missing"
+    try:
+        if "reviewers" in target or ("provider" not in target and "model" not in target):
+            entries = reviewer_slot.reviewers_of(target)
+        else:
+            entries = [target]
+    except Exception as e:
+        return f"{type(e).__name__}: {e}"
+    if not entries:
+        return "no reviewers configured"
+    for rv in entries:
+        why = reviewer_slot.unsupported(rv)
+        if why:
+            return why
+    return None
+
+
+def _default_settings():
+    p = Path(__file__).with_name("reviewer.json")
+    try:
+        return json.loads(p.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return {"enabled": False}
+
+
+def launch(od, plan, folders=None, settings=None, starter=None):
+    """Start a detached review for plan under od/reviews; returns the output path or None.
+
+    With review disabled (the shipped default) or no reviewers it does nothing. The review_gate
+    module owns verdict collection; launch only starts the runner it accepted.
+    """
+    settings = _default_settings() if settings is None else settings
+    if not isinstance(settings, dict) or not settings.get("enabled"):
+        return None
+    try:
+        reviewers = reviewer_slot.reviewers_of(settings)
+    except Exception:
+        return None
+    if not reviewers:
+        return None
+    od = Path(od)
+    reviews = od / "reviews"
+    reviews.mkdir(parents=True, exist_ok=True)
+    stem = str(plan.get("stem") or plan.get("name") or "plan")
+    out = reviews / (stem + ".out.json")
+    (starter or start)(od, plan, settings, out)
+    return out
+
+
 if __name__ == "__main__":
     run(*sys.argv[1:4])
