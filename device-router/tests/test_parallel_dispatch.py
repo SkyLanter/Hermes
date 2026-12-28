@@ -1402,6 +1402,323 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         self.assertEqual(len(env.running()), 0, "a late reply is discarded, not used to launch")
         self.assertEqual(len(env.queued()), 1)
 
+    def test_97_batch_launch_stops_when_enabled_flips_false_mid_wait(self):
+        cfg = make_cfg(DEV2, batch_launch=True, dispatch_wait_s=0.01, dispatch_wait_max_s=2.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 95})
+        calls = {"rep": 0, "off": False}
+
+        def cfg_live():
+            c2 = copy.deepcopy(cfg)
+            if calls["off"]:
+                c2["enabled"] = False
+            return c2
+
+        def report_and_flip(name, dev):
+            calls["rep"] += 1
+            if calls["rep"] >= 3:
+                calls["off"] = True
+                return {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}
+            return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": []}
+
+        env.patch("cfg", cfg_live)
+        env.patch("report", report_and_flip)
+        t0 = time.time()
+        d.tick()
+        self.assertLess(time.time() - t0, 1.2, "batch wait must stop as soon as enabled flips false")
+        self.assertEqual(len(env.running()), 0, "no batch launch after enabled:false")
+        self.assertEqual(len(env.queued()), 1)
+
+    def test_98_batch_launch_stops_when_stop_file_appears_before_launch(self):
+        cfg = make_cfg(DEV2, batch_launch=True, dispatch_wait_s=0.01, dispatch_wait_max_s=2.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
+        orig_pick = disp.D._pick_in_batch
+
+        def pick_and_stop(self_, c, j, extra):
+            (env.tmp / "base" / "STOP").write_text("stop", encoding="utf-8")
+            return orig_pick(self_, c, j, extra)
+
+        with mock.patch.object(disp.D, "_pick_in_batch", pick_and_stop):
+            d.tick()
+        self.assertEqual(len(env.running()), 0, "STOP appearing before the batch launch must stop it")
+        self.assertEqual(len(env.queued()), 1)
+        self.assertEqual(env.pushes, [])
+
+    def test_99_batch_launch_rebuilds_assignments_on_fresh_config_removed_device(self):
+        cfg = make_cfg(DEV2, batch_launch=True, dispatch_wait_s=0.01, dispatch_wait_max_s=0.2)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 50})
+        state = {"removed": False}
+
+        def cfg_live():
+            c2 = copy.deepcopy(cfg)
+            if state["removed"]:
+                c2["devices"].pop("nuc3", None)
+            return c2
+
+        orig_pick = disp.D._pick_in_batch
+
+        def pick_and_remove(self_, c, j, extra):
+            name = orig_pick(self_, c, j, extra)
+            state["removed"] = True
+            return name
+
+        env.patch("cfg", cfg_live)
+        with mock.patch.object(disp.D, "_pick_in_batch", pick_and_remove):
+            d.tick()
+        self.assertEqual(len(env.running()), 0, "removed device must not be launched on")
+        self.assertEqual(env.pushes, [])
+        self.assertEqual(len(env.queued()), 1)
+
+    def test_100_batch_launch_cfg_read_failure_fails_closed(self):
+        cfg = make_cfg(DEV2, batch_launch=True, dispatch_wait_s=0.01, dispatch_wait_max_s=0.5)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 95})
+        state = {"calls": 0, "broken": False}
+
+        def cfg_live():
+            if state["broken"]:
+                raise RuntimeError("config.json unreadable")
+            return copy.deepcopy(cfg)
+
+        def report_and_break(name, dev):
+            state["calls"] += 1
+            if state["calls"] >= 3:
+                state["broken"] = True
+                return {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}
+            return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": []}
+
+        env.patch("cfg", cfg_live)
+        env.patch("report", report_and_break)
+        d.tick()
+        self.assertEqual(len(env.running()), 0, "an unreadable live config must not fall back to stale config")
+        self.assertEqual(len(env.queued()), 1)
+
+    def test_101_one_at_a_time_cfg_read_failure_fails_closed(self):
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=0.5)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 95})
+        state = {"calls": 0, "broken": False}
+
+        def cfg_live():
+            if state["broken"]:
+                raise RuntimeError("config.json unreadable")
+            return copy.deepcopy(cfg)
+
+        def report_and_break(name, dev):
+            state["calls"] += 1
+            if state["calls"] >= 3:
+                state["broken"] = True
+                return {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}
+            return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": []}
+
+        env.patch("cfg", cfg_live)
+        env.patch("report", report_and_break)
+        d.tick()
+        self.assertEqual(len(env.running()), 0, "an unreadable live config must not fall back to stale config")
+        self.assertEqual(len(env.queued()), 1)
+
+    def test_102_bounded_read_marks_timed_out_worker_down_and_is_single_flight(self):
+        cfg = make_cfg(DEV2, batch_launch=False)
+        env, d, rep = self.make(cfg, [], {"nuc2": 50, "nuc3": 95})
+        state = {"nuc2": 0}
+
+        def slow_report(name, dev):
+            if name == "nuc2":
+                state["nuc2"] += 1
+                time.sleep(0.5)
+                return {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}
+            return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": []}
+
+        env.patch("report", slow_report)
+        d.refresh_reports(cfg, only_alive=True, wait_candidates=True, timeout_s=0.05)
+        self.assertIn("nuc2", d.down_since, "a timed-out worker lands in down_since")
+        self.assertEqual(state["nuc2"], 1)
+        # A second wait pass skips the timed-out worker (only_alive) and does not start another read.
+        d.refresh_reports(cfg, only_alive=True, wait_candidates=True, timeout_s=0.05)
+        self.assertEqual(state["nuc2"], 1, "timed-out worker is not re-read on the next wait pass")
+        # Even with down_since cleared, single-flight blocks a second read while the first is in flight.
+        d.down_since.clear()
+        d.refresh_reports(cfg, only_alive=True, wait_candidates=True, timeout_s=0.05)
+        self.assertEqual(state["nuc2"], 1, "no second bounded read while the first is still in flight")
+        time.sleep(0.6)
+        self.assertNotIn("nuc2", getattr(d, "_inflight_reads", set()), "in-flight mark clears when the read ends")
+        # Recovery: a worker marked down is cleared by the next successful unbounded read.
+        def fast_report(name, dev):
+            return {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}
+
+        d.down_since["nuc2"] = time.time()
+        env.patch("report", fast_report)
+        d.refresh_reports(cfg)
+        self.assertNotIn("nuc2", d.down_since, "a successful read clears the down mark")
+        d.jobs["j9"] = mkjob("j9", queued_at=2000)
+        d.dispatch_ready(cfg, live_cfg_from_file=False)
+        self.assertEqual(len(env.running("nuc2")), 1, "recovered worker takes the next piece")
+
+    def test_103_batch_launch_keeps_waiting_after_device_removed_and_launches_on_other_worker(self):
+        cfg = make_cfg(DEV2, batch_launch=True, dispatch_wait_s=0.01, dispatch_wait_max_s=1.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 50})
+        state = {"removed": False, "read": 0}
+
+        def cfg_live():
+            c2 = copy.deepcopy(cfg)
+            if state["removed"]:
+                c2["devices"].pop("nuc3", None)
+            return c2
+
+        orig_pick = disp.D._pick_in_batch
+
+        def pick_and_remove(self_, c, j, extra):
+            name = orig_pick(self_, c, j, extra)
+            state["removed"] = True
+            return name
+
+        def report_and_free(name, dev):
+            state["read"] += 1
+            if name == "nuc2" and state["removed"] and state["read"] >= 3:
+                return {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}
+            return {"worker_alive": True, "ram": 95 if name == "nuc2" else 50, "at": time.time(), "pending": []}
+
+        env.patch("cfg", cfg_live)
+        env.patch("report", report_and_free)
+        with mock.patch.object(disp.D, "_pick_in_batch", pick_and_remove):
+            d.tick()
+        self.assertEqual(len(env.running("nuc2")), 1, "j1 launches on nuc2 in the same tick once room opens")
+        self.assertEqual(len(env.queued()), 0)
+
+    def test_104_batch_launch_turned_off_mid_wait_is_honored(self):
+        cfg = make_cfg(DEV2, batch_launch=True, dispatch_wait_s=0.01, dispatch_wait_max_s=2.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 95})
+        state = {"calls": 0, "batch_off": False}
+
+        def cfg_live():
+            c2 = copy.deepcopy(cfg)
+            if state["batch_off"]:
+                c2["batch_launch"] = False
+            return c2
+
+        def report_and_off(name, dev):
+            state["calls"] += 1
+            if state["calls"] >= 3:
+                state["batch_off"] = True
+                return {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}
+            return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": []}
+
+        env.patch("cfg", cfg_live)
+        env.patch("report", report_and_off)
+        t0 = time.time()
+        d.tick()
+        self.assertLess(time.time() - t0, 1.2, "batch wait stops as soon as batch_launch flips false")
+        self.assertEqual(len(env.running()), 0, "an old-mode batch must not launch after the flag flips")
+        self.assertEqual(len(env.queued()), 1)
+        # Next tick runs the one-at-a-time default and launches the single piece.
+        d.tick()
+        self.assertEqual(len(env.running()), 1)
+        self.assertEqual(len(env.queued()), 0)
+
+    def test_105_batch_launch_turned_off_before_launch_is_honored(self):
+        cfg = make_cfg(DEV2, batch_launch=True, dispatch_wait_s=0.01, dispatch_wait_max_s=1.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
+        state = {"off": False}
+
+        def cfg_live():
+            c2 = copy.deepcopy(cfg)
+            if state["off"]:
+                c2["batch_launch"] = False
+            return c2
+
+        orig_pick = disp.D._pick_in_batch
+
+        def pick_and_off(self_, c, j, extra):
+            name = orig_pick(self_, c, j, extra)
+            state["off"] = True
+            return name
+
+        env.patch("cfg", cfg_live)
+        with mock.patch.object(disp.D, "_pick_in_batch", pick_and_off):
+            d.tick()
+        self.assertEqual(len(env.running()), 0, "batch_launch false before launch must stop this pass")
+        self.assertEqual(env.pushes, [])
+        self.assertEqual(len(env.queued()), 1)
+
+    def test_107_batch_launch_aborts_when_stop_appears_during_second_assignment_pass(self):
+        cfg = make_cfg(DEV2, batch_launch=True, dispatch_wait_s=0.01, dispatch_wait_max_s=1.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
+        state = {"picks": 0, "launched": 0}
+        orig_pick = disp.D._pick_in_batch
+
+        def pick_and_stop_second_pass(self_, c, j, extra):
+            state["picks"] += 1
+            name = orig_pick(self_, c, j, extra)
+            if state["picks"] == 2:
+                # STOP appears during the second assignment rebuild, after the first recheck.
+                (env.tmp / "base" / "STOP").write_text("stop", encoding="utf-8")
+            return name
+
+        def counting_launch_batch(self_, c, assignments):
+            state["launched"] += 1
+            return 0
+
+        with mock.patch.object(disp.D, "_pick_in_batch", pick_and_stop_second_pass), \
+                mock.patch.object(disp.D, "launch_batch", counting_launch_batch):
+            d.tick()
+        self.assertEqual(state["picks"], 2, "the second assignment pass ran before the launch check")
+        self.assertEqual(state["launched"], 0, "launch_batch must never be called after STOP in the second pass")
+        self.assertEqual(env.pushes, [])
+        self.assertEqual(len(env.running()), 0)
+        self.assertEqual(len(env.queued()), 1)
+
+    def test_108_batch_launch_aborts_when_config_changes_during_second_assignment_pass(self):
+        cfg = make_cfg(DEV2, batch_launch=True, dispatch_wait_s=0.01, dispatch_wait_max_s=1.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
+        state = {"picks": 0, "removed": False}
+
+        def cfg_live():
+            c2 = copy.deepcopy(cfg)
+            if state["removed"]:
+                c2["devices"].pop("nuc3", None)
+            return c2
+
+        orig_pick = disp.D._pick_in_batch
+
+        def pick_and_change_second_pass(self_, c, j, extra):
+            state["picks"] += 1
+            name = orig_pick(self_, c, j, extra)
+            if state["picks"] == 2:
+                # Config changes during the second assignment rebuild, after the first recheck.
+                state["removed"] = True
+            return name
+
+        env.patch("cfg", cfg_live)
+        with mock.patch.object(disp.D, "_pick_in_batch", pick_and_change_second_pass):
+            d.tick()
+        self.assertEqual(state["picks"], 2, "the second assignment pass ran before the launch check")
+        self.assertEqual(env.pushes, [], "a config change during the second pass must abort before launch_batch")
+        self.assertEqual(len(env.running()), 0)
+        self.assertEqual(len(env.queued()), 1)
+
+    def test_106_bounded_read_marks_raising_device_down_without_skipping_others(self):
+        cfg = make_cfg(DEV2, batch_launch=False)
+        env, d, rep = self.make(cfg, [], {"nuc2": 50, "nuc3": 95})
+
+        def mixed_report(name, dev):
+            if name == "nuc3":
+                raise RuntimeError("report blew up")
+            time.sleep(0.5)
+            return {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}
+
+        env.patch("report", mixed_report)
+        got = d.refresh_reports(cfg, only_alive=True, wait_candidates=True, timeout_s=0.05)
+        self.assertEqual(got, [], "a raising report is logged and not applied")
+        self.assertIn("nuc2", d.down_since, "the timed-out device is still marked down")
+        self.assertIn("nuc3", d.down_since, "the raising device is marked down too")
+
 
 # ======================================================================================
 # Head guard fix round 1 (reviewer note 1): local:true is head, user@ and :port forms

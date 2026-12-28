@@ -1630,17 +1630,47 @@ class D:
         def _one(name):
             return name, report(name, c["devices"].get(name, {}))
 
+        # Single-flight per device: a bounded read that timed out keeps its worker thread until the
+        # subprocess timeout fires (shutdown(wait=False) cannot stop a running future). Never start a
+        # second bounded read for a device while its previous bounded read is still in flight; an
+        # unbounded read still runs so a recovered worker is always re-read.
+        inflight = getattr(self, "_inflight_reads", None)
+        if inflight is None:
+            inflight = self._inflight_reads = set()
+        pending_names = []
+        if timeout_s is not None:
+            names = [n for n in names if n not in inflight]
         if not names:
             got = []
         elif len(names) == 1 and timeout_s is None:
             got = [_one(names[0])]
         elif timeout_s is not None:
-            # Bounded read: do not wait past timeout_s; unfinished replies are ignored, not applied.
+            # Bounded read: do not wait past timeout_s; unfinished replies are ignored, not applied
+            # and their devices are marked unavailable for the rest of the tick (down_since).
             ex = ThreadPoolExecutor(max_workers=len(names))
+            fut_to_name = {}
             try:
-                futs = [ex.submit(_one, n) for n in names]
-                done, _pending = wait_futures(futs, timeout=max(0.0, float(timeout_s)))
-                got = [f.result() for f in futs if f in done]
+                for n in names:
+                    fut = ex.submit(_one, n)
+                    fut_to_name[fut] = n
+                    inflight.add(n)
+                    fut.add_done_callback(lambda _f, _n=n: inflight.discard(_n))
+                futs = list(fut_to_name)
+                done, pending = wait_futures(futs, timeout=max(0.0, float(timeout_s)))
+                pending_names = [fut_to_name[f] for f in pending]
+                # Mark timed-out devices before collecting results: a raising report must not skip it.
+                for n in pending_names:
+                    self.down_since.setdefault(n, time.time())
+                for f in pending:
+                    f.cancel()
+                got = []
+                for f in futs:
+                    if f in done:
+                        try:
+                            got.append(f.result())
+                        except Exception as e:
+                            self.down_since.setdefault(fut_to_name[f], time.time())
+                            log(f"REPORT-ERR {fut_to_name[f]}: {e!r}")
             finally:
                 ex.shutdown(wait=False, cancel_futures=True)
         elif len(names) > 1:
@@ -1708,17 +1738,19 @@ class D:
             # Production tick() passes live_cfg_from_file=True so every pass re-reads config.json: a device
             # removed, disabled or given a lower gate during the wait takes effect at once. A direct caller
             # (a one-off dispatch_ready(cfg) in tests) keeps the config it passed.
+            # Fail CLOSED: if the live config cannot be read or is not a dict, return None and abort the
+            # dispatch instead of reusing stale enabled/device/gate values.
             if not live_cfg_from_file:
                 return base_cfg
             try:
                 live = cfg()
             except Exception:
-                return base_cfg
-            return live if isinstance(live, dict) else base_cfg
+                return None
+            return live if isinstance(live, dict) else None
 
         while True:
             c = live_cfg()
-            if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
+            if c is None or PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
                 return launches
             queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
                             key=lambda x: x.get("queued_at", 0))
@@ -1731,7 +1763,7 @@ class D:
                 # Recheck the kill switch before every launch attempt: several slow failed launches in one
                 # pass must not let a later job launch after STOP/PAUSED or enabled:false appears.
                 c = live_cfg()
-                if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
+                if c is None or PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
                     return launches
                 name = self.pick(c, j)
                 if not name:
@@ -1778,28 +1810,75 @@ class D:
         """
         if not c.get("batch_launch", False):
             return self._dispatch_one_at_a_time(c, live_cfg_from_file=live_cfg_from_file)
+        base_cfg = c
+
+        def live_cfg():
+            # Same live re-read contract as _dispatch_one_at_a_time: production tick() passes
+            # live_cfg_from_file=True, so every wait pass and every batch launch re-reads config.json and
+            # a device removed, disabled or a kill switch flipped during the wait takes effect at once.
+            # Fail CLOSED: an unreadable or non-dict live config aborts this batch pass (None).
+            if not live_cfg_from_file:
+                return base_cfg
+            try:
+                live = cfg()
+            except Exception:
+                return None
+            return live if isinstance(live, dict) else None
+
+        def kill_switch(cfg_now):
+            return cfg_now is None or PAUSED.exists() or (BASE / "STOP").exists() or not cfg_now.get("enabled", True)
+
         wait_s = max(0.0, _num(c.get("dispatch_wait_s"), DISPATCH_WAIT_S))
         wait_max = min(max(0.0, _num(c.get("dispatch_wait_max_s"), DISPATCH_WAIT_MAX_S)), 30.0)
         deadline = time.monotonic() + wait_max
         launches = 0
         failed_ids = set()
+
+        def assignments_for(cfg_now, queued):
+            # Batch every eligible queued piece for each worker in this pass (no RAM projection: use the
+            # live reading we have, respecting only the hard 14-job cap and the 92% gate checked by can_take).
+            out, extra = [], {}
+            for j in queued:
+                if j["id"] in failed_ids:
+                    continue  # a push that already failed this tick waits for the next tick, no tight retry
+                name = self._pick_in_batch(cfg_now, j, extra)
+                if not name:
+                    continue
+                out.append((j, name))
+                extra[name] = extra.get(name, 0) + 1
+            return out
+
         while True:
+            c = live_cfg()
+            if kill_switch(c):
+                return launches
+            if not c.get("batch_launch", False):
+                return launches  # operator turned batch mode off mid-wait; next tick uses one-at-a-time
             queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
                             key=lambda x: x.get("queued_at", 0))
             if not queued:
                 return launches
-            # Batch every eligible queued piece for each worker in this pass (no RAM projection: use the live
-            # reading we have, respecting only the hard 14-job cap and the 92% gate already checked by can_take).
-            assignments = []
-            extra = {}
-            for j in queued:
-                if j["id"] in failed_ids:
-                    continue  # a push that already failed this tick waits for the next tick, no tight retry
-                name = self._pick_in_batch(c, j, extra)
-                if not name:
-                    continue
-                assignments.append((j, name))
-                extra[name] = extra.get(name, 0) + 1
+            assignments = assignments_for(c, queued)
+            if assignments:
+                # Re-read live config and recheck the kill switch right before the actual batch launch:
+                # a slow pick or report must not let STOP/PAUSED/enabled:false (or a removed/disabled
+                # device) through. Assignments are rebuilt on the fresh config.
+                c = live_cfg()
+                if kill_switch(c):
+                    return launches
+                if not c.get("batch_launch", False):
+                    return launches
+                assignments = assignments_for(c, queued)
+                if assignments:
+                    # Recheck once more after rebuilding assignments: STOP/PAUSED, enabled:false or a
+                    # change to the live config that landed during that second assignment pass must
+                    # abort this pass before launch_batch() (next tick rebuilds everything fresh).
+                    fresh = live_cfg()
+                    if kill_switch(fresh):
+                        return launches
+                    if fresh != c or not fresh.get("batch_launch", False):
+                        return launches
+                    c = fresh
             if assignments:
                 n = self.launch_batch(c, assignments)
                 launches += n
