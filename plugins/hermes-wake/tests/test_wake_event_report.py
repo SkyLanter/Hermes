@@ -101,8 +101,17 @@ class EventReportTest(B.EngineBase):
             ("prs.state: open -> blocked", "a pull request is blocked"),
             ("prs.state: open -> merge conflict", "a pull request is blocked"),
             ("prs.state: open -> merge failed", "something went wrong"),
-            ("prs.state: open -> ready to merge", "something changed"),
-            ("prs.state: open -> not fixed", "something changed"),
+            ("prs.state: open -> ready to merge", ""),
+            ("prs.state: open -> needs review", ""),
+            ("prs.state: open -> review requested", ""),
+            ("prs.state: open -> verdict pending", ""),
+            ("prs.state: open -> needs fixing", ""),
+            ("prs.state: open -> will be fixed", ""),
+            ("prs.state: open -> not fixed", ""),
+            ("jobs.state: running -> blocked", "something is blocked"),
+            ("prs.state: open -> conflict resolved", "something is blocked"),
+            ("nudge:handoff", ""),
+            ("nudge:result", ""),
         ]
         for raw, want in cases:
             self.assertEqual(E.boss_event_line([raw]), want, raw)
@@ -116,8 +125,8 @@ class EventReportTest(B.EngineBase):
         ]
         for raw in noisy:
             line = E.boss_event_line([raw])
-            self.assertTrue(line)
-            self.assertIsNone(FORBIDDEN.search(line), line)
+            if line:
+                self.assertIsNone(FORBIDDEN.search(line), line)
 
     def test_5_persisted_marker_suppresses_repeat_after_reload(self):
         now = [B.pt_ts(20, 0)]
@@ -136,7 +145,7 @@ class EventReportTest(B.EngineBase):
         e2 = E.WakeEngine(sink2, cfg=self.cfg, clock=lambda: now[0], note_module=B.WN,
                           snapshot_provider=lambda c: dict(self.snap), state_path=str(state_path))
         now[0] += 300
-        repeat = e2._fire("timer", now[0], True, snapshot=dict(self.snap),
+        repeat = e2._fire("timer", now[0], True, snapshot=e._ensure_fields(e._collect_snapshot()),
                           changes=list(first["changes"]))
         self.assertFalse(repeat["fired"])
         self.assertEqual(repeat["suppressed"], "repeat_state")
@@ -150,7 +159,7 @@ class EventReportTest(B.EngineBase):
         second = e._fire("nudge:ev-2", now[0] + 120, False, changes=["nudge:handoff"], event_id="ev-2")
         self.assertTrue(first["fired"])
         self.assertTrue(second["fired"])
-        self.assertEqual(second["boss_line"], "new work in the queue")
+        self.assertEqual(second["boss_line"], "")
         self.assertEqual(len(self.sink.calls), 2)
 
     def test_7_prompt_without_event_line_has_no_required_line(self):
@@ -158,9 +167,36 @@ class EventReportTest(B.EngineBase):
         e = self.engine_for(self.sink, now)
         prompt = e._build_prompt("timer", now[0], None, "", {}, [], "")
         self.assertNotIn("Required plain line", prompt)
+        self.assertNotIn("Never reply [SILENT]", prompt)
+        self.assertIn("[SILENT]", prompt)
         prompt2 = e._build_prompt("timer", now[0], None, "", {}, ["prs.state: open -> merged"], "")
         self.assertIn("Required plain line", prompt2)
         self.assertIn("a pull request went through", prompt2)
+
+    def test_8_same_text_different_state_both_fire(self):
+        now = [B.pt_ts(20, 0)]
+        e = self.engine_for(self.sink, now)
+        e.poll()  # prime baseline
+        snap1 = dict(self.snap, prs={"items": [{"number": 58, "state": "merged"}]})
+        snap2 = dict(self.snap, prs={"items": [{"number": 59, "state": "merged"}]})
+        first = e._fire("timer", now[0] + 900, True, snapshot=snap1,
+                        changes=["prs.state: open -> merged"])
+        second = e._fire("timer", now[0] + 1800, True, snapshot=snap2,
+                         changes=["prs.state: open -> merged"])
+        self.assertTrue(first["fired"])
+        self.assertTrue(second["fired"])
+        self.assertEqual(first["boss_line"], "a pull request went through")
+
+    def test_9_failure_phrase_is_not_cut_by_three_phrase_cap(self):
+        line = E.boss_event_line([
+            "prs.state: a -> merged",
+            "prs.state: b -> reviewed",
+            "prs.state: c -> blocked",
+            "jobs.state: x -> problem",
+        ])
+        parts = line.split("; ")
+        self.assertEqual(len(parts), 3)
+        self.assertEqual(parts[0], "something went wrong")
 
 
 if __name__ == "__main__":

@@ -131,13 +131,10 @@ def _event_phrase(raw):
         return "I am back online"
     if low.startswith("nudge:"):
         kind = (low.split(":", 2)[1] if low.count(":") >= 1 else "").replace(" ", "_")
-        if kind == "handoff":
-            return "new work in the queue"
-        if kind == "result":
-            return "a job result came in"
         if kind in ("boss_message", "direct", "timer"):
             return "new activity"
-        return "something new came in"
+        # Job handoff and result nudges are not problem, fix or PR progress: no Boss line.
+        return ""
     if low.startswith("quiet_exemption:broken"):
         return "something went wrong"
     if " -> " in c:
@@ -147,23 +144,37 @@ def _event_phrase(raw):
     else:
         new_val = c
     vlow = new_val.strip().lower()
+    key = c.split(":", 1)[0].strip().lower()
+    pr_field = key.startswith("pr")
     if not _is_negative_value(vlow):
         # Report failures first so "fixing failed" is never read as "I am fixing it".
         if re.search(r"\bproblem\b|\bfail(?:s|ed|ure|ing)?\b|\bbroken\b|\berror\b|\bemergency\b", vlow):
             return "something went wrong"
-        if re.search(r"\bblocked\b|\bconflict(?:s|ed|ing)?\b", vlow):
+        # Only finished outcomes count: skip "needs", "pending", "requested", "will be".
+        tentative = re.search(r"\b(?:needs?|need|pending|requested|request|ready for|awaiting|will be|to be|going to)\b", vlow)
+        if tentative:
+            return ""
+        if pr_field and re.search(r"\bblocked\b|\bconflict(?:s|ed|ing)?\b", vlow) \
+                and not re.search(r"\bresolved\b", vlow):
             return "a pull request is blocked"
-        if re.search(r"\bfix(?:ing|ed)?\b", vlow):
+        if re.search(r"\bfix(?:ing|ed)\b|\bfix started\b|\bstart(?:ed|ing)? (?:the )?fix(?:ing)?\b", vlow):
             if re.search(r"\bstart(?:ed|ing)?\b", vlow) or re.search(r"\bfixing\b", vlow):
                 return "I am fixing it"
             if re.search(r"\bfixed\b", vlow):
                 return "it is fixed"
-        if re.search(r"\breview(?:ed)?\b|\bverdict\b", vlow):
+        if pr_field and re.search(r"\breviewed\b|\bverdict\b", vlow):
             return "a pull request was reviewed"
-        if re.search(r"\bmerged\b", vlow):
+        if pr_field and re.search(r"\bmerged\b", vlow):
             return "a pull request went through"
     phrase = _change_phrase(c)
-    return phrase or "something changed"
+    if phrase in ("something changed", "something failed"):
+        return ""
+    return phrase
+
+
+EVENT_PRIORITY = ("something went wrong", "I am fixing it", "it is fixed",
+                  "a pull request is blocked", "a pull request was reviewed",
+                  "a pull request went through")
 
 
 def boss_event_line(changes):
@@ -173,12 +184,14 @@ def boss_event_line(changes):
         phrase = _event_phrase(raw)
         if phrase and phrase not in seen:
             seen.append(phrase)
+    seen.sort(key=lambda p: EVENT_PRIORITY.index(p) if p in EVENT_PRIORITY else len(EVENT_PRIORITY))
     return "; ".join(seen[:3])
 
 
-def report_marker(changes, event_id=""):
+def report_marker(changes, event_id="", state=""):
     """Stable persisted marker for the reported state so repeats stay silent."""
-    return stable_hash({"changes": [str(c) for c in (changes or [])], "event_id": str(event_id or "")})
+    return stable_hash({"changes": [str(c) for c in (changes or [])], "event_id": str(event_id or ""),
+                        "state": str(state or "")})
 
 
 # Keys that tick for noise reasons and must never count as a real change.
@@ -1418,7 +1431,8 @@ class WakeEngine:
         results = _read_text(self.cfg.get("results"), int(self.cfg["max_results_chars"]))
         progress = boss_progress_line(changes)
         boss_line = boss_event_line(changes)
-        marker = report_marker(changes, event_id)
+        state_key = stable_hash(normalize(snapshot)) if snapshot else ""
+        marker = report_marker(changes, event_id, state=state_key)
         if is_timer and boss_line and marker and marker == self.last_report_marker:
             # Event-driven: the timer state did not change since the last delivered line.
             # Nudge and restart wakes are keyed by their own event id and never suppressed here.
@@ -1530,12 +1544,14 @@ class WakeEngine:
             "(keep Boss's priorities and all task details).\n"
             "5) TELL BOSS NOW (required, do not wait to be asked):\n"
             f"- This wake fired because: {progress}.\n"
-            "- Open your reply with ONE short plain line to Boss about what changed or what you did "
-            "(a merge, a verdict, a block, queue movement), in your own words. Plain words only: no ids, "
-            "no file paths, no costs, no lists. When a required plain line is given below, use it exactly.\n"
-            f"- Never reply {SILENT}, never end with {SILENT}, and never stay silent on this wake.\n"
-            + (f"- Required plain line (no ids, no paths, no costs, no token counts, no raw report text): "
-               f"{boss_line}\n" if boss_line else "")
+            "- If this wake has something to tell Boss, open your reply with ONE short plain line about "
+            "what changed or what you did (a merge, a verdict, a block, queue movement), in your own words. "
+            "Plain words only: no ids, no file paths, no costs, no lists. When a required plain line is "
+            "given below, use it exactly.\n"
+            + (f"- Never reply {SILENT}, never end with {SILENT}, and never stay silent on this wake.\n"
+               f"- Required plain line (no ids, no paths, no costs, no token counts, no raw report text): "
+               f"{boss_line}\n" if boss_line else
+               f"- No Boss event line this wake: if nothing is worth telling, reply exactly {SILENT}.\n")
 
         )
 

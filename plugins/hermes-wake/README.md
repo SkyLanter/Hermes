@@ -135,7 +135,12 @@ keyed by their own event id and always fire. Event lines come from a fixed phras
 (`boss_event_line`), never raw report text, so ids, paths, costs and token counts cannot leak.
 The phrases are: "something went wrong" for a problem or failed step, "I am fixing it" for a
 fix started, "it is fixed", "a pull request was reviewed", "a pull request went through" (only
-the word merged), "a pull request is blocked". Tests: `tests/test_wake_event_report.py`
+the word merged), "a pull request is blocked". Only finished outcomes count, so "needs",
+"pending", "requested" and "will be" lines stay empty. Job handoff and result nudges produce no
+Boss event line and the prompt then allows an [SILENT] reply. The repeat marker also hashes the
+normalized snapshot, so two different states that share the same change text both fire. When
+more than three phrases apply, failures and fixes are kept first. Tests:
+`tests/test_wake_event_report.py`
 (changed state emits the plain line, unchanged state emits nothing, marker persistence, no
 leaks, distinct nudge events both fire) and `tests/test_wake_progress.py`.
 
