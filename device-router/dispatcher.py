@@ -197,41 +197,65 @@ def pull_results(name, dev, key, dest):
     """
     dest.mkdir(parents=True, exist_ok=True)
     files = ["output.txt", "result.md", "usage.json", "err.log"]
+    required = ("output.txt", "result.md")
+    errors = []
     for f in files:
         try:
             (dest / f).unlink()
-        except OSError:
+        except FileNotFoundError:
             pass
-    errors = []
+        except OSError:
+            # An old file that cannot be removed could pass as this attempt's result: report it.
+            errors.append(f)
     if dev.get("local"):
         src = Path(r"C:\AI\jobs-local") / key
         if not src.is_dir():
-            return list(files)
+            for f in required:
+                if f not in errors:
+                    errors.append(f)
+            return errors
         for f in files:
+            if f in errors:
+                continue  # stale file still in place; never copy onto it
             s = src / f
             if s.exists():
                 try:
                     shutil.copyfile(s, dest / f)
                 except OSError:
-                    errors.append(f)
+                    if f in required:
+                        errors.append(f)
         return errors
     for f in files:
+        if f in errors:
+            continue
         rc, _, _ = run(["scp", "-q", "-o", "BatchMode=yes", f"{dev['ssh']}:C:/AI/jobs-local/{key}/{f}", str(dest / f)], 60)
-        if rc != 0 and not (dest / f).exists():
-            errors.append(f)
+        if rc != 0:
+            # A failed or interrupted copy never counts, even if a partial file exists.
+            try:
+                (dest / f).unlink()
+            except OSError:
+                pass
+            if f in required:
+                errors.append(f)
     return errors
 
 
 def brief_on_device(name, dev, key):
-    """True when the brief for `key` is in the device inbox (used to resolve uncertain launches)."""
+    """True when the brief for `key` is on the device, False when definitely absent, None when unknown.
+
+    An SSH probe failure is unknown (None), never absent, so an uncertain launch is never requeued
+    on a failed probe and cannot run on two workers.
+    """
     if not key:
         return False
     if dev.get("local"):
         return (BASE / "inbox" / (key + ".md")).exists()
     if not dev.get("ssh"):
-        return False
+        return None
     rc, out, _ = run(SSH + [dev["ssh"], f"if (Test-Path 'C:\\AI\\device-router\\inbox\\{key}.md') {{ 'YES' }} else {{ 'NO' }}"], 30)
-    return rc == 0 and "YES" in (out or "")
+    if rc != 0:
+        return None
+    return "YES" in (out or "")
 
 
 def slack(c, text, job=None):
@@ -838,6 +862,8 @@ class D:
                     continue  # still being written / synced
             except OSError:
                 continue
+            if any(j.get("queue_source") == f.name for j in self.jobs.values()):
+                continue  # already ingested; the queue file could not be removed yet
             jid = time.strftime("%Y%m%d-%H%M%S-") + re.sub(r"[^A-Za-z0-9_-]", "-", f.stem)[:40]
             d = SHARED / jid
             d.mkdir(parents=True, exist_ok=True)
@@ -855,7 +881,7 @@ class D:
                 stage = "prototype" if "proto" in (jid + " " + str(title or f.stem)).lower() else _stage_of(text)
             else:
                 stage = _stage_of(text)
-            j = {"id": jid, "title": title or f.stem, "difficulty": diff, "review": review, "notify": notify,
+            j = {"id": jid, "title": title or f.stem, "queue_source": f.name, "difficulty": diff, "review": review, "notify": notify,
                  "state": "queued", "attempt": 0, "counted_attempts": 0, "retries": 0, "review_loops": 0, "stage": stage, "queued_at": time.time(),
                  "game": derive_game_slug(title or f.stem, jid), "history": [], "attempts": []}
             stall_sec = parse_stall_sec(text)
@@ -866,7 +892,10 @@ class D:
                 j["thread"] = "slack:C0CQTK01328:" + m.group(1)
             self.jobs[jid] = j
             self.jstatus(j)
-            f.unlink(missing_ok=True)  # only after the job is recoverable from dispatcher-state.json
+            try:
+                f.unlink(missing_ok=True)  # only after the job is recoverable from dispatcher-state.json
+            except OSError as e:
+                log(f"UNLINK-RETRY {f.name}: {e!r}")
             log(f"QUEUED {jid} difficulty={diff} review={review} game={j['game']}")
             if is_retry_job(j):
                 self.supersede_older(c, j)
@@ -1108,15 +1137,16 @@ class D:
         return {"key": new_key, "attempt": attempt_total, "old_counted": old_counted,
                 "review_launch": review_launch}
 
-    def _mark_launching(self, c, j, name, prep):
+    def _mark_launching(self, c, j, name, prep, save=True):
         """Persist the launch intent before pushing so an uncertain push never lets another worker pick it."""
         j["launching"] = {"device": name, "key": prep["key"], "attempt": prep["attempt"],
                           "prev_key": j.get("key"), "prev_device": j.get("device"), "at": time.time()}
         j["state"] = "launching"
         j["device"] = name
         j["key"] = prep["key"]
-        self.jstatus(j)
-        self.save()
+        if save:
+            self.jstatus(j)
+            self.save()
 
     def _reconcile_launching_job(self, c, j):
         """Resolve a launch stuck in 'launching': confirm the brief on its device or requeue it."""
@@ -1124,7 +1154,19 @@ class D:
         name = lz.get("device") or j.get("device")
         key = lz.get("key") or j.get("key")
         dev = (c.get("devices") or {}).get(name) or {}
-        if name and key and brief_on_device(name, dev, key):
+        present = brief_on_device(name, dev, key) if (name and key) else False
+        if present is None:
+            log(f"LAUNCH-UNKNOWN {j['id']} on {name} key={key}: probe failed, keeping launching state")
+            return False
+        if present is False:
+            rep = self.reports.get(name) or {}
+            try:
+                in_report = key in (rep.get("pending") or []) or key in (rep.get("jobs") or {})
+            except Exception:
+                in_report = False
+            if in_report:
+                present = True
+        if present:
             j.pop("launching", None)
             j["attempt"] = int(lz.get("attempt") or j.get("attempt") or 1)
             if j.get("review_loop_pending"):
@@ -1142,6 +1184,7 @@ class D:
             self.jstatus(j)
             self.save()
             return True
+        # Only a confirmed absent brief goes back to the queue; unknown kept the launching state above.
         j.pop("launching", None)
         j["state"] = "queued"
         j["key"] = lz.get("prev_key")
@@ -1167,7 +1210,8 @@ class D:
             if j.get("state") != "paused":
                 continue
             j["state"] = "queued"
-            j["queued_at"] = time.time()
+            # Keep the original queued_at so a resumed old retry never looks newer than newer work.
+            j["counted_attempts"] = max(0, int(j.get("counted_attempts", 0)) - 1)
             j.pop("paused_at", None)
             j.pop("paused_reason", None)
             j["history"].append({"t": time.time(), "event": "resumed", "device": j.get("device"), "key": j.get("key")})
@@ -1238,7 +1282,11 @@ class D:
         if not items:
             return 0
         for _j, _name, _dev, _prep in items:
-            self._mark_launching(c, _j, _name, _prep)
+            self._mark_launching(c, _j, _name, _prep, save=False)
+        try:
+            self.save()  # one state write for the whole batch of launch intents
+        except Exception:
+            pass
         t0 = time.monotonic()
 
         def _push(it):
@@ -1481,17 +1529,18 @@ class D:
                     slack(c, f"[device-router] still running {j['title']} on {name.upper()} ({mins} min)", j)
                 continue
             dest = SHARED / j["id"]
-            pull_errs = pull_results(name, dev, j["key"], dest)
+            pull_errs = pull_results(name, dev, j["key"], dest) or []
             out = (dest / "output.txt").read_text(encoding="utf-8", errors="replace").strip() if (dest / "output.txt").exists() else ""
             if PAUSED.exists() and not (st == "done" and out):
                 # Work that already finished with output is collected, not stranded in paused.
                 self.pause_job(c, j, f"hustle paused; worker state={st} exit={js.get('exit')}")
                 continue
-            if st == "done" and not out and pull_errs:
+            required_errs = [f for f in pull_errs if f == "output.txt" or (f == "result.md" and j.get("review"))]
+            if st == "done" and required_errs:
                 since = j.get("pull_fail_since")
                 if not since:
                     j["pull_fail_since"] = time.time()
-                    log(f"PULL-RETRY {j['id']} on {name}: {','.join(pull_errs)}; retrying copy")
+                    log(f"PULL-RETRY {j['id']} on {name}: {','.join(required_errs)}; retrying copy")
                     continue
                 if time.time() - since < 180:
                     continue

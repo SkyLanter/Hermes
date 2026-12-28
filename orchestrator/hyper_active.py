@@ -72,42 +72,42 @@ def dispatch_open(queue, workers, room, start, log=None):
     failure is reported through log() when one is given.
     """
     started = []
-    deferred = []
-    while True:
-        progress = False
-        for worker in workers:
-            if not isinstance(worker, dict):
+    carry = []  # items that failed on an earlier worker, still to try on the next one
+    for worker in workers:
+        if not isinstance(worker, dict):
+            continue
+        # Check every identity field; a worker with no known host, or any restricted one, is refused.
+        names = [str(worker[k]) for k in ("host", "name", "device", "machine", "target") if worker.get(k)]
+        if not names or any(wf.is_restricted_host(n) for n in names):
+            continue  # NUC 1, the Scar and the Acer never get dispatched work
+        host = names[0]
+        try:
+            left = int(room(worker))  # room is read once per worker per pass
+        except Exception:
+            continue
+        if carry:
+            queue.extend(carry)
+            carry = []
+        failed_here = []
+        while left > 0 and queue:
+            item = queue.pop(0)
+            if not isinstance(item, dict):
+                if log:
+                    log(f"DISPATCH SKIP non-dict item {type(item).__name__}")
                 continue
-            # Check every identity field; a worker with no known host, or any restricted one, is refused.
-            names = [str(worker[k]) for k in ("host", "name", "device", "machine", "target") if worker.get(k)]
-            if not names or any(wf.is_restricted_host(n) for n in names):
-                continue  # NUC 1, the Scar and the Acer never get dispatched work
-            host = names[0]
             try:
-                left = int(room(worker))
-            except Exception:
+                start(host, item)
+            except Exception as exc:
+                if log:
+                    log(f"DISPATCH ERROR {host} {type(exc).__name__}")
+                failed_here.append(item)  # later items proceed and the next worker may take it
                 continue
-            while left > 0 and queue:
-                item = queue.pop(0)
-                if not isinstance(item, dict):
-                    if log:
-                        log(f"DISPATCH SKIP non-dict item {type(item).__name__}")
-                    continue
-                try:
-                    start(host, item)
-                except Exception as exc:
-                    if log:
-                        log(f"DISPATCH ERROR {host} {type(exc).__name__}")
-                    deferred.append(item)
-                    continue
-                started.append((host, item.get("id") or item.get("stem")))
-                left -= 1
-                progress = True
-        if deferred:
-            queue.extend(deferred)
-            deferred = []
-        if not progress or not queue:
-            break
+            started.append((host, item.get("id") or item.get("stem")))
+            left -= 1
+        if failed_here:
+            carry = failed_here
+    if carry:
+        queue.extend(carry)
     return started
 
 

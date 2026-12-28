@@ -180,5 +180,27 @@ class IntakeUnlinkOrderTests(unittest.TestCase):
         self.assertNotIn("f.unlink()\n            diff", block)
 
 
+class Round2Tests(unittest.TestCase):
+    def setUp(self):
+        self.env = Env()
+        self.addCleanup(self.env.restore)
+
+    def test_resume_keeps_queued_at_and_undoes_counted_attempt(self):
+        j = mkjob("r", state="paused", queued_at=100, counted_attempts=2)
+        d = self.env.d([j])
+        d.resume_paused({"devices": {}})
+        self.assertEqual(j["state"], "queued")
+        self.assertEqual(j["queued_at"], 100)
+        self.assertEqual(j["counted_attempts"], 1)
+
+    def test_unknown_probe_keeps_launching_state(self):
+        j = mkjob("j3", queued_at=100)
+        d = self.env.d([j])
+        d._mark_launching({"devices": {}}, j, "nuc2", {"key": "j3__a1", "attempt": 1})
+        ok = d._reconcile_launching_job({"devices": {"nuc2": {"ssh": None}}}, j)
+        self.assertFalse(ok)
+        self.assertEqual(j["state"], "launching")
+
+
 if __name__ == "__main__":
     unittest.main()

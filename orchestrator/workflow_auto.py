@@ -176,6 +176,12 @@ def auto_review(prs, st, go, now=None, done=None, active=None, sigs=None):
         if sig is None:
             sig = (sigs or {}).get(number)  # callers key signatures by PR number or its string
         if verdict_at_head(sig or {}, sha):
+            # A completed verdict exists for this head: record it as done so a stale "running"
+            # record can never block the merge guard forever.
+            cur = reviews.get(str(number))
+            if not (isinstance(cur, dict) and cur.get("sha") == sha and cur.get("status") in ("done", "pass", "fix", "merged")):
+                reviews[str(number)] = {"sha": sha, "status": "done", "at": now,
+                                        "attempts": (cur or {}).get("attempts", 1) if isinstance(cur, dict) else 1}
             continue
         rec = reviews.get(str(number)) or {}
         if not isinstance(rec, dict):
@@ -331,8 +337,11 @@ def auto_merge(prs, sigs, st, gh, checks_for=None, now=None, merged_out=None):
         sig = (sigs or {}).get(str(number))
         revs = st.get("reviews")
         rev = revs.get(str(number)) if isinstance(revs, dict) else None
-        if isinstance(rev, dict) and rev.get("sha") == sha and rev.get("status") in ("running", "fix"):
-            continue  # the recorded review state for this head is still running or needs a fix
+        if isinstance(rev, dict) and rev.get("sha") == sha:
+            if rev.get("status") == "fix":
+                continue  # the recorded review for this head needs a fix
+            if rev.get("status") == "running" and now - _num(rev.get("at"), 0) < REVIEW_RUNNING_TIMEOUT_S:
+                continue  # a fresh review is still running for this head
         if _gate_reason(pr, rec, sig, now):
             continue
         checks = None
