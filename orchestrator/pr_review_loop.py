@@ -7,7 +7,7 @@ Loop per PR (both reviewers must PASS the exact same head SHA before merge):
            |
          PASS (same SHA)
            v
-    opus_review ----FAIL----> opus_fix (commit+push) --> deepseek_review (new head SHA)
+    sonnet_review ----FAIL----> sonnet_fix (commit+push) --> deepseek_review (new head SHA)
            |
          PASS (same SHA as DeepSeek)
            v
@@ -30,8 +30,8 @@ import time
 from pathlib import Path
 
 STATE_SCHEMA = "hermes-pr-review-loop/1"
-REVIEWERS = ("deepseek", "opus")
-STAGES = ("deepseek_review", "deepseek_fix", "opus_review", "opus_fix", "merge", "done", "blocked")
+REVIEWERS = ("deepseek", "sonnet")
+STAGES = ("deepseek_review", "deepseek_fix", "sonnet_review", "sonnet_fix", "merge", "done", "blocked")
 MERGE_WAIT_REASONS = frozenset({"draft", "checks not green", "no boss ok on head sha"})
 
 DEFAULT_CONFIG = {
@@ -42,7 +42,7 @@ DEFAULT_CONFIG = {
     "max_transient_errors": 5,
     "stale_lease_s": 3600,  # above fix_timeout_s (1800); a lease covers one adapter call
     "lock_stale_s": 7200,   # above review_timeout_s + fix_timeout_s (3300); refreshed each step
-    "merge_policy": "boss_ok",  # Boss OK naming the exact head SHA is always required; "auto" is refused
+    "merge_policy": "boss_ok",  # "boss_ok": Boss OK naming the exact head SHA; "two_reviewers": both reviewers PASS the same head SHA and checks are green, no human step; anything else is refused
     "require_checks": True,
     "priority_prs": [12, 13, 15, 20, 24, 25, 26, 27, 28],
     "repo": "",
@@ -161,7 +161,7 @@ def new_record(repo, number, title=""):
         "status": "pending",
         "blocked_reason": None,
         "deepseek": _new_reviewer(),
-        "opus": _new_reviewer(),
+        "sonnet": _new_reviewer(),
         "merge": {"attempts": 0, "last_error": None, "merged_sha": None},
         "lease": None,
         "transient_errors": 0,
@@ -193,6 +193,33 @@ def empty_state(now=None):
     }
 
 
+LEGACY_STAGES = {"opus_review": "sonnet_review", "opus_fix": "sonnet_fix"}
+
+
+def _migrate_legacy(state):
+    """Move a pre-Sonnet state record onto the sonnet slot in place (slot key, stages, events)."""
+    for rec in state.get("prs", {}).values():
+        if not isinstance(rec, dict):
+            continue
+        if "opus" in rec and "sonnet" not in rec:
+            rec["sonnet"] = rec.pop("opus")
+        elif "opus" in rec:
+            rec.pop("opus", None)
+        if rec.get("stage") in LEGACY_STAGES:
+            rec["stage"] = LEGACY_STAGES[rec["stage"]]
+        lease = rec.get("lease")
+        if isinstance(lease, dict) and lease.get("stage") in LEGACY_STAGES:
+            lease["stage"] = LEGACY_STAGES[lease["stage"]]
+        for h in rec.get("history") or []:
+            if isinstance(h, dict):
+                if h.get("stage") in LEGACY_STAGES:
+                    h["stage"] = LEGACY_STAGES[h["stage"]]
+                ev = h.get("event")
+                if isinstance(ev, str) and ev.startswith("opus_"):
+                    h["event"] = "sonnet_" + ev[len("opus_"):]
+    return state
+
+
 def load_state(path):
     """Load the state file. Missing file gives a fresh state; corrupt content raises StateError."""
     p = Path(path)
@@ -205,6 +232,7 @@ def load_state(path):
         raise StateError(f"state file {p} is unreadable: {exc}") from exc
     if not isinstance(data, dict) or data.get("schema") != STATE_SCHEMA or not isinstance(data.get("prs"), dict):
         raise StateError(f"state file {p} does not match schema {STATE_SCHEMA}")
+    _migrate_legacy(data)
     return data
 
 
@@ -227,11 +255,11 @@ def merge_gate_reason(rec, pr, sha, cfg):
         return "draft"
     if not sha or str(pr.get("headRefOid") or "") != sha:
         return "head sha mismatch"
-    ds, op = rec["deepseek"], rec["opus"]
+    ds, op = rec["deepseek"], rec["sonnet"]
     if ds["verdict"] != "pass" or str(ds["sha"] or "") != sha:
         return "no deepseek pass on head sha"
     if op["verdict"] != "pass" or str(op["sha"] or "") != sha:
-        return "no opus pass on head sha"
+        return "no sonnet pass on head sha"
     if str(ds["sha"] or "") != str(op["sha"] or ""):
         return "review sha mismatch"
     if cfg.get("require_checks", True):
@@ -240,10 +268,11 @@ def merge_gate_reason(rec, pr, sha, cfg):
                                  for c in checks):
             return "checks not green"
     policy = str(cfg.get("merge_policy") or "boss_ok")
-    if policy != "boss_ok":
-        return f"unknown merge policy {policy}"  # only boss_ok exists; there is no bypass
-    if pr.get("boss_ok") is not True or str(pr.get("boss_ok_sha") or "").lower() != sha.lower():
-        return "no boss ok on head sha"
+    if policy == "boss_ok":
+        if pr.get("boss_ok") is not True or str(pr.get("boss_ok_sha") or "").lower() != sha.lower():
+            return "no boss ok on head sha"
+    elif policy != "two_reviewers":
+        return f"unknown merge policy {policy}"  # only boss_ok and two_reviewers exist; there is no silent bypass
     return None
 
 
@@ -296,7 +325,7 @@ class PrReviewLoop:
             "head_sha": rec.get("head_sha"),
             "blocked_reason": rec.get("blocked_reason"),
             "deepseek": {"sha": rec["deepseek"]["sha"], "verdict": rec["deepseek"]["verdict"]},
-            "opus": {"sha": rec["opus"]["sha"], "verdict": rec["opus"]["verdict"]},
+            "sonnet": {"sha": rec["sonnet"]["sha"], "verdict": rec["sonnet"]["verdict"]},
             "merged_sha": rec["merge"].get("merged_sha"),
         }
         try:
@@ -329,7 +358,7 @@ class PrReviewLoop:
         rec["lease"] = None
 
     def _active_reviewer(self, stage):
-        return "opus" if stage.startswith("opus") else "deepseek"
+        return "sonnet" if stage.startswith("sonnet") else "deepseek"
 
     # -- main entry ------------------------------------------------------
     def tick(self, numbers):
@@ -366,7 +395,7 @@ class PrReviewLoop:
                 if rec is None:
                     summaries.append({"number": number, "repo": self.cfg.get("repo") or "", "stage": None,
                                       "status": "busy", "head_sha": None, "blocked_reason": None,
-                                      "deepseek": None, "opus": None, "merge": None, "step": step})
+                                      "deepseek": None, "sonnet": None, "merge": None, "step": step})
                 else:
                     summaries.append(self._summary(rec, step))
             return {"ok": True, "busy": True, "detail": str(exc), "updated_at": _iso(self._t()),
@@ -399,7 +428,7 @@ class PrReviewLoop:
                 rec["head_sha"] = ""
                 rec["transient_errors"] = 0
                 rec["deepseek"] = _new_reviewer()
-                rec["opus"] = _new_reviewer()
+                rec["sonnet"] = _new_reviewer()
                 rec["merge"] = {"attempts": 0, "last_error": None, "merged_sha": None}
                 rec["reported"] = {"merged": False, "blocked": False}
                 rec.pop("last_report_error", None)
@@ -471,37 +500,37 @@ class PrReviewLoop:
             if (old_sha and old_sha != sha) or (rec["deepseek"]["sha"] and rec["deepseek"]["sha"] != sha):
                 self._reset_for_head(rec)
                 self._history(rec, "head_changed", f"{old_sha} -> {sha}")
-        elif rec["stage"] in ("deepseek_fix", "opus_review", "opus_fix", "merge"):
+        elif rec["stage"] in ("deepseek_fix", "sonnet_review", "sonnet_fix", "merge"):
             if old_sha and old_sha != sha:
                 self._reset_for_head(rec)
                 rec["stage"] = "deepseek_review"
                 rec["status"] = "pending"
                 self._history(rec, "head_changed", f"{old_sha} -> {sha}")
-        if rec["stage"] in ("deepseek_review", "opus_review"):
+        if rec["stage"] in ("deepseek_review", "sonnet_review"):
             return self._do_review(rec, number, pr, sha)
-        if rec["stage"] in ("deepseek_fix", "opus_fix"):
+        if rec["stage"] in ("deepseek_fix", "sonnet_fix"):
             return self._do_fix(rec, number, pr, sha)
         if rec["stage"] == "merge":
             return self._do_merge(rec, number, pr, sha)
         return self._block(rec, f"unknown stage {rec['stage']}")
 
     def _count_crash(self, rec, stage):
-        if stage in ("deepseek_review", "opus_review"):
-            rv = "deepseek" if stage == "deepseek_review" else "opus"
+        if stage in ("deepseek_review", "sonnet_review"):
+            rv = "deepseek" if stage == "deepseek_review" else "sonnet"
             rec[rv]["attempts"] += 1
-        elif stage in ("deepseek_fix", "opus_fix"):
-            rv = "deepseek" if stage == "deepseek_fix" else "opus"
+        elif stage in ("deepseek_fix", "sonnet_fix"):
+            rv = "deepseek" if stage == "deepseek_fix" else "sonnet"
             rec[rv]["fix_attempts"] += 1
         elif stage == "merge":
             rec["merge"]["attempts"] += 1
 
     def _do_review(self, rec, number, pr, sha):
-        rv = "deepseek" if rec["stage"] == "deepseek_review" else "opus"
+        rv = "deepseek" if rec["stage"] == "deepseek_review" else "sonnet"
         r = rec[rv]
         cfg = self.cfg
         if r["attempts"] >= int(cfg["max_review_attempts"]):
             return self._block(rec, f"{rv} review attempts cap ({cfg['max_review_attempts']})")
-        if rv == "opus":
+        if rv == "sonnet":
             ds = rec["deepseek"]
             if ds["verdict"] != "pass" or str(ds["sha"] or "") != sha:
                 rec["stage"] = "deepseek_review"
@@ -535,7 +564,7 @@ class PrReviewLoop:
             r.update(sha=sha, verdict=verdict, last_error=None)
             if verdict == "pass":
                 r["notes"] = ""
-                rec["stage"] = "opus_review" if rv == "deepseek" else "merge"
+                rec["stage"] = "sonnet_review" if rv == "deepseek" else "merge"
                 rec["status"] = "pending"
                 self._history(rec, f"{rv}_pass", sha)
                 return {"event": f"{rv}_pass", "detail": sha}
@@ -544,7 +573,7 @@ class PrReviewLoop:
                 return self._block(rec, f"{rv} fix rounds cap ({cfg['max_fix_rounds']})")
             r["fix_rounds"] += 1
             r["fix_attempts"] = 0
-            rec["stage"] = "deepseek_fix" if rv == "deepseek" else "opus_fix"
+            rec["stage"] = "deepseek_fix" if rv == "deepseek" else "sonnet_fix"
             rec["status"] = "pending"
             self._history(rec, f"{rv}_fail_fix_requested", f"round {r['fix_rounds']} sha {sha}")
             return {"event": f"{rv}_fail", "detail": sha}
@@ -556,7 +585,7 @@ class PrReviewLoop:
         return {"event": f"{rv}_review_error", "detail": r["last_error"]}
 
     def _do_fix(self, rec, number, pr, sha):
-        rv = "deepseek" if rec["stage"] == "deepseek_fix" else "opus"
+        rv = "deepseek" if rec["stage"] == "deepseek_fix" else "sonnet"
         r = rec[rv]
         cfg = self.cfg
         if r["fix_attempts"] >= int(cfg["max_fix_attempts"]):
@@ -650,7 +679,7 @@ class PrReviewLoop:
             "head_sha": rec.get("head_sha"),
             "blocked_reason": rec.get("blocked_reason"),
             "deepseek": {k: rec["deepseek"][k] for k in ("sha", "verdict", "attempts", "fix_rounds")},
-            "opus": {k: rec["opus"][k] for k in ("sha", "verdict", "attempts", "fix_rounds")},
+            "sonnet": {k: rec["sonnet"][k] for k in ("sha", "verdict", "attempts", "fix_rounds")},
             "merge": {"attempts": rec["merge"]["attempts"], "merged_sha": rec["merge"]["merged_sha"]},
             "step": step,
         }

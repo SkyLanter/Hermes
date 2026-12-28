@@ -41,8 +41,8 @@ class FakeAdapters:
 
     def __init__(self, sha=SHA_A, number=12):
         self.prs = {number: _pr(sha, number)}
-        self.review_q = {"deepseek": [], "opus": []}
-        self.fix_q = {"deepseek": [], "opus": []}
+        self.review_q = {"deepseek": [], "sonnet": []}
+        self.fix_q = {"deepseek": [], "sonnet": []}
         self.merge_q = []
         self.calls = []
         self.report_calls = []
@@ -150,13 +150,13 @@ class LoopTestBase(unittest.TestCase):
 class HappyPathTests(LoopTestBase):
     def test_pass_both_reviewers_same_sha_then_merge_and_report(self):
         self.fake.pass_at("deepseek")
-        self.fake.pass_at("opus")
+        self.fake.pass_at("sonnet")
         loop = self.make_loop()
         res = self.run_until(loop)
         self.assertEqual(res["stage"], "done")
         self.assertEqual(res["status"], "done")
         self.assertEqual(self.reviews("deepseek"), [("review", "deepseek", 12, SHA_A)])
-        self.assertEqual(self.reviews("opus"), [("review", "opus", 12, SHA_A)])
+        self.assertEqual(self.reviews("sonnet"), [("review", "sonnet", 12, SHA_A)])
         self.assertEqual(self.merges(), [("merge", 12, SHA_A)])
         self.assertEqual(len(self.fake.report_calls), 1)
         self.assertEqual(self.fake.report_calls[0]["event"], "merged")
@@ -166,13 +166,13 @@ class HappyPathTests(LoopTestBase):
         self.fake.fail_at("deepseek", notes="rename the helper")
         self.fake.fix_q["deepseek"].append(self.fake.push_to(SHA_B))
         self.fake.pass_at("deepseek")  # on SHA_B
-        self.fake.pass_at("opus")      # on SHA_B
+        self.fake.pass_at("sonnet")      # on SHA_B
         loop = self.make_loop()
         res = self.run_until(loop)
         self.assertEqual(res["stage"], "done")
         self.assertEqual(self.reviews("deepseek"), [
             ("review", "deepseek", 12, SHA_A), ("review", "deepseek", 12, SHA_B)])
-        self.assertEqual(self.reviews("opus"), [("review", "opus", 12, SHA_B)])
+        self.assertEqual(self.reviews("sonnet"), [("review", "sonnet", 12, SHA_B)])
         fixes = [c for c in self.fake.calls if c[0] == "fix"]
         self.assertEqual(len(fixes), 1)
         self.assertEqual(fixes[0][1:4], ("deepseek", 12, SHA_A))
@@ -180,17 +180,17 @@ class HappyPathTests(LoopTestBase):
         self.assertEqual(self.merges(), [("merge", 12, SHA_B)])
         self.assertEqual(res["head_sha"], SHA_B)
 
-    def test_opus_fail_fix_pushes_new_sha_and_returns_to_deepseek(self):
+    def test_sonnet_fail_fix_pushes_new_sha_and_returns_to_deepseek(self):
         self.fake.pass_at("deepseek")   # SHA_A
-        self.fake.fail_at("opus", notes="whoops")
-        self.fake.fix_q["opus"].append(self.fake.push_to(SHA_B))
+        self.fake.fail_at("sonnet", notes="whoops")
+        self.fake.fix_q["sonnet"].append(self.fake.push_to(SHA_B))
         self.fake.pass_at("deepseek")   # SHA_B
-        self.fake.pass_at("opus")       # SHA_B
+        self.fake.pass_at("sonnet")       # SHA_B
         loop = self.make_loop()
-        # tick 1: deepseek pass A; tick 2: opus fail A -> opus_fix; tick 3: fix pushes B -> deepseek_review
+        # tick 1: deepseek pass A; tick 2: sonnet fail A -> sonnet_fix; tick 3: fix pushes B -> deepseek_review
         self.step(loop)  # deepseek pass
-        self.step(loop)  # opus fail -> opus_fix
-        self.assertEqual(loop.state["prs"]["12"]["stage"], "opus_fix")
+        self.step(loop)  # sonnet fail -> sonnet_fix
+        self.assertEqual(loop.state["prs"]["12"]["stage"], "sonnet_fix")
         self.step(loop)  # fix push B
         rec = loop.state["prs"]["12"]
         self.assertEqual(rec["stage"], "deepseek_review")
@@ -201,8 +201,8 @@ class HappyPathTests(LoopTestBase):
         self.assertEqual(res["stage"], "done")
         self.assertEqual(self.reviews("deepseek"), [
             ("review", "deepseek", 12, SHA_A), ("review", "deepseek", 12, SHA_B)])
-        self.assertEqual(self.reviews("opus"), [
-            ("review", "opus", 12, SHA_A), ("review", "opus", 12, SHA_B)])
+        self.assertEqual(self.reviews("sonnet"), [
+            ("review", "sonnet", 12, SHA_A), ("review", "sonnet", 12, SHA_B)])
         self.assertEqual(self.merges(), [("merge", 12, SHA_B)])
 
 
@@ -210,7 +210,7 @@ class SameShaTests(LoopTestBase):
     def test_verdict_for_other_sha_is_stale_and_never_recorded(self):
         self.fake.pass_at("deepseek", sha="f" * 40)
         self.fake.pass_at("deepseek", sha=SHA_A)
-        self.fake.pass_at("opus")
+        self.fake.pass_at("sonnet")
         loop = self.make_loop()
         first = self.step(loop)
         self.assertEqual(first["step"]["event"], "stale_review")
@@ -221,31 +221,31 @@ class SameShaTests(LoopTestBase):
         self.assertEqual(res["stage"], "done")
         self.assertEqual(self.merges(), [("merge", 12, SHA_A)])
 
-    def test_head_change_before_opus_resets_and_rereviews_deepseek(self):
+    def test_head_change_before_sonnet_resets_and_rereviews_deepseek(self):
         self.fake.pass_at("deepseek")  # SHA_A
         loop = self.make_loop()
         self.step(loop)
-        self.assertEqual(loop.state["prs"]["12"]["stage"], "opus_review")
+        self.assertEqual(loop.state["prs"]["12"]["stage"], "sonnet_review")
         self.fake.prs[12]["headRefOid"] = SHA_B
         self.fake.prs[12]["boss_ok_sha"] = SHA_B
         self.fake.pass_at("deepseek")  # SHA_B
-        self.fake.pass_at("opus")      # SHA_B
+        self.fake.pass_at("sonnet")      # SHA_B
         res = self.run_until(loop)
         self.assertEqual(res["stage"], "done")
         self.assertEqual(self.reviews("deepseek"), [
             ("review", "deepseek", 12, SHA_A), ("review", "deepseek", 12, SHA_B)])
-        self.assertEqual(self.reviews("opus"), [("review", "opus", 12, SHA_B)])
+        self.assertEqual(self.reviews("sonnet"), [("review", "sonnet", 12, SHA_B)])
         self.assertEqual(self.merges(), [("merge", 12, SHA_B)])
         events = [h["event"] for h in loop.state["prs"]["12"]["history"]]
         self.assertIn("head_changed", events)
 
-    def test_merge_blocked_when_opus_pass_is_for_wrong_sha(self):
+    def test_merge_blocked_when_sonnet_pass_is_for_wrong_sha(self):
         loop = self.make_loop()
         rec = eng.new_record("SkyLanter/Hermes", 12)
         rec["head_sha"] = SHA_A
         rec["stage"] = "merge"
         rec["deepseek"].update(sha=SHA_A, verdict="pass")
-        rec["opus"].update(sha=SHA_B, verdict="pass")
+        rec["sonnet"].update(sha=SHA_B, verdict="pass")
         loop.state["prs"]["12"] = rec
         self.fake.pass_at("deepseek")
         res = self.step(loop)
@@ -259,7 +259,7 @@ class SameShaTests(LoopTestBase):
         rec["head_sha"] = SHA_A
         rec["stage"] = "merge"
         rec["deepseek"].update(sha=SHA_B, verdict="pass")
-        rec["opus"].update(sha=SHA_A, verdict="pass")
+        rec["sonnet"].update(sha=SHA_A, verdict="pass")
         loop.state["prs"]["12"] = rec
         self.fake.pass_at("deepseek")
         res = self.step(loop)
@@ -280,7 +280,7 @@ class SameShaTests(LoopTestBase):
 class MergeGatingTests(LoopTestBase):
     def _advance_to_merge(self, loop):
         self.fake.pass_at("deepseek")
-        self.fake.pass_at("opus")
+        self.fake.pass_at("sonnet")
         self.step(loop)
         self.step(loop)
         rec = loop.state["prs"]["12"]
@@ -333,6 +333,37 @@ class MergeGatingTests(LoopTestBase):
         self.assertEqual(res["stage"], "done")
         self.assertEqual(self.merges(), [("merge", 12, SHA_A)])
 
+    def test_two_reviewers_policy_merges_with_zero_human_steps(self):
+        loop = self.make_loop(merge_policy="two_reviewers")
+        self.fake.prs[12]["boss_ok"] = False
+        self.fake.prs[12]["boss_ok_sha"] = ""
+        self.fake.pass_at("deepseek")
+        self.fake.pass_at("sonnet")
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(res["status"], "done")
+        self.assertEqual(self.reviews("deepseek"), [("review", "deepseek", 12, SHA_A)])
+        self.assertEqual(self.reviews("sonnet"), [("review", "sonnet", 12, SHA_A)])
+        self.assertEqual(self.merges(), [("merge", 12, SHA_A)])
+        self.assertEqual(res["sonnet"]["sha"], SHA_A)
+
+    def test_two_reviewers_policy_still_waits_for_green_checks_and_same_sha(self):
+        loop = self.make_loop(merge_policy="two_reviewers")
+        self.fake.prs[12]["boss_ok"] = False
+        self.fake.prs[12]["checks"] = [{"name": "ci", "conclusion": "FAILURE"}]
+        self.fake.pass_at("deepseek")
+        self.fake.pass_at("sonnet")
+        self.step(loop)
+        self.step(loop)
+        res = self.step(loop)
+        self.assertEqual(res["status"], "waiting")
+        self.assertEqual(res["step"]["detail"], "checks not green")
+        self.assertEqual(self.merges(), [])
+        self.fake.prs[12]["checks"] = [{"name": "ci", "conclusion": "SUCCESS"}]
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(self.merges(), [("merge", 12, SHA_A)])
+
     def test_auto_policy_is_refused_and_blocks_without_merge(self):
         loop = self.make_loop(merge_policy="auto")
         self._advance_to_merge(loop)
@@ -342,7 +373,7 @@ class MergeGatingTests(LoopTestBase):
         self.assertIn("unknown merge policy", res["blocked_reason"])
         self.assertEqual(self.merges(), [])
         self.assertEqual(self.reviews("deepseek"), [("review", "deepseek", 12, SHA_A)])
-        self.assertEqual(self.reviews("opus"), [("review", "opus", 12, SHA_A)])
+        self.assertEqual(self.reviews("sonnet"), [("review", "sonnet", 12, SHA_A)])
 
     def test_unknown_policy_blocks_on_first_tick_without_any_calls(self):
         loop = self.make_loop(merge_policy="auto")
@@ -350,7 +381,7 @@ class MergeGatingTests(LoopTestBase):
         rec["head_sha"] = SHA_A
         rec["stage"] = "merge"
         rec["deepseek"].update(sha=SHA_A, verdict="pass")
-        rec["opus"].update(sha=SHA_A, verdict="pass")
+        rec["sonnet"].update(sha=SHA_A, verdict="pass")
         loop.state["prs"]["12"] = rec
         res = self.step(loop)
         self.assertEqual(res["stage"], "blocked")
@@ -392,7 +423,7 @@ class ConcurrencyTests(LoopTestBase):
             return {"verdict": "pass"}
 
         self.fake.review_q["deepseek"].append(deeps)
-        self.fake.pass_at("opus")
+        self.fake.pass_at("sonnet")
         res = self.run_until(loop1)
         self.assertEqual(seen.get("busy"), True)
         self.assertEqual(seen.get("event"), "busy")
@@ -470,7 +501,7 @@ class ConcurrencyTests(LoopTestBase):
         self.fake.prs[12]["headRefOid"] = SHA_B
         self.fake.prs[12]["boss_ok_sha"] = SHA_B
         self.fake.pass_at("deepseek")  # SHA_B
-        self.fake.pass_at("opus")      # SHA_B
+        self.fake.pass_at("sonnet")      # SHA_B
         res = self.run_until(loop)
         self.assertEqual(res["stage"], "done")
         self.assertEqual(res["deepseek"]["attempts"], 1)  # attempts restarted for the new SHA
@@ -554,7 +585,7 @@ class GetPrRetryTests(LoopTestBase):
 
         self.fake.get_pr = flaky
         self.fake.pass_at("deepseek")
-        self.fake.pass_at("opus")
+        self.fake.pass_at("sonnet")
         loop = self.make_loop(max_transient_errors=5)
         first = self.step(loop)
         self.assertEqual(first["step"]["event"], "get_pr_error")
@@ -624,12 +655,12 @@ class LiveAdapterTests(unittest.TestCase):
     def test_review_cleans_prompt_dir_when_command_fails(self):
         import tempfile as tf
         ad = self.cli.LiveAdapters("SkyLanter/Hermes", {"reviewers": {
-            "opus": {"provider": "custom:openkodo", "model": "opus-5.6", "cli": "claude"}}})
+            "sonnet": {"provider": "custom:openkodo", "model": "sonnet-5.6", "cli": "claude"}}})
         before = set(Path(tf.gettempdir()).glob("prloop-*"))
         from unittest import mock
         with mock.patch.object(self.cli, "_gh", lambda args, timeout=90: "diff"):
             with self.assertRaises(self.cli.AdapterError):
-                ad.review("opus", 42, SHA_A, {"title": "T", "body": ""})
+                ad.review("sonnet", 42, SHA_A, {"title": "T", "body": ""})
         after = set(Path(tf.gettempdir()).glob("prloop-*"))
         self.assertEqual(after - before, set())
 
@@ -709,36 +740,62 @@ class RetryCapTests(LoopTestBase):
         loop = self.make_loop(max_review_attempts=3)
         self.fake.review_q["deepseek"] = [RuntimeError("once"), {"verdict": "error", "why": "twice"},
                                           {"verdict": "pass"}]
-        self.fake.pass_at("opus")
+        self.fake.pass_at("sonnet")
         res = self.run_until(loop)
         self.assertEqual(res["stage"], "done")
         self.assertEqual(len(self.reviews("deepseek")), 3)
 
-    def test_opus_fix_rounds_cap_blocks(self):
+    def test_sonnet_fix_rounds_cap_blocks(self):
         loop = self.make_loop(max_fix_rounds=1)
         self.fake.review_q["deepseek"] = [{"verdict": "pass"}, {"verdict": "pass"}]
-        self.fake.review_q["opus"] = [
+        self.fake.review_q["sonnet"] = [
             {"verdict": "fail", "detail": "bad"},
             {"verdict": "fail", "detail": "still bad"},
         ]
-        self.fake.fix_q["opus"] = [self.fake.push_to(SHA_B)]
+        self.fake.fix_q["sonnet"] = [self.fake.push_to(SHA_B)]
         res = self.run_until(loop)
         self.assertEqual(res["stage"], "blocked")
-        self.assertIn("opus fix rounds cap (1)", res["blocked_reason"])
-        self.assertEqual(len([c for c in self.fake.calls if c[0] == "fix" and c[1] == "opus"]), 1)
+        self.assertIn("sonnet fix rounds cap (1)", res["blocked_reason"])
+        self.assertEqual(len([c for c in self.fake.calls if c[0] == "fix" and c[1] == "sonnet"]), 1)
         self.assertEqual(self.merges(), [])
 
 
 class PersistenceTests(LoopTestBase):
+    def test_legacy_opus_state_is_migrated_to_sonnet_slot(self):
+        self.state_path.write_text(json.dumps({
+            "schema": eng.STATE_SCHEMA, "version": 1, "updated_at": "2026-12-26T00:00:00Z",
+            "prs": {"12": {
+                "repo": "SkyLanter/Hermes", "number": 12, "title": "old", "head_sha": SHA_A,
+                "stage": "opus_review", "status": "pending", "blocked_reason": None,
+                "deepseek": {"sha": SHA_A, "verdict": "pass", "attempts": 1, "fix_rounds": 0,
+                             "fix_attempts": 0, "notes": "", "last_error": None},
+                "opus": {"sha": None, "verdict": None, "attempts": 0, "fix_rounds": 0,
+                         "fix_attempts": 0, "notes": "", "last_error": None},
+                "merge": {"attempts": 0, "last_error": None, "merged_sha": None},
+                "lease": {"stage": "opus_review", "sha": SHA_A, "at": 0},
+                "transient_errors": 0, "reported": {"merged": False, "blocked": False},
+                "history": [{"at": "x", "stage": "opus_review", "event": "opus_pass", "detail": ""}],
+                "created_at": "x", "updated_at": "x",
+            }},
+        }), encoding="utf-8")
+        loaded = eng.load_state(self.state_path)
+        rec = loaded["prs"]["12"]
+        self.assertNotIn("opus", rec)
+        self.assertIn("sonnet", rec)
+        self.assertEqual(rec["stage"], "sonnet_review")
+        self.assertEqual(rec["lease"]["stage"], "sonnet_review")
+        self.assertEqual(rec["history"][0]["stage"], "sonnet_review")
+        self.assertEqual(rec["history"][0]["event"], "sonnet_pass")
+
     def test_state_file_written_and_resumed_without_repeating_review(self):
         self.fake.pass_at("deepseek")
-        self.fake.pass_at("opus")
+        self.fake.pass_at("sonnet")
         loop1 = self.make_loop()
         self.step(loop1)
         self.assertTrue(self.state_path.exists())
         saved = json.loads(self.state_path.read_text(encoding="utf-8"))
         self.assertEqual(saved["schema"], eng.STATE_SCHEMA)
-        self.assertEqual(saved["prs"]["12"]["stage"], "opus_review")
+        self.assertEqual(saved["prs"]["12"]["stage"], "sonnet_review")
         self.assertEqual(saved["prs"]["12"]["deepseek"]["verdict"], "pass")
         self.assertEqual(saved["prs"]["12"]["deepseek"]["sha"], SHA_A)
         self.assertEqual(len(self.reviews("deepseek")), 1)
@@ -747,7 +804,7 @@ class PersistenceTests(LoopTestBase):
         res = self.run_until(loop2)
         self.assertEqual(res["stage"], "done")
         self.assertEqual(len(self.reviews("deepseek")), 1)  # not re-run after resume
-        self.assertEqual(len(self.reviews("opus")), 1)
+        self.assertEqual(len(self.reviews("sonnet")), 1)
         self.assertEqual(self.merges(), [("merge", 12, SHA_A)])
 
     def test_counters_persist_across_restart(self):
@@ -786,7 +843,7 @@ class PersistenceTests(LoopTestBase):
         self.assertEqual(res["step"]["event"], "busy")
         self.assertEqual(self.reviews("deepseek"), [])
         self.now[0] = 1200.0
-        self.fake.pass_at("opus")
+        self.fake.pass_at("sonnet")
         res = self.step(loop)
         self.assertEqual(res["step"]["event"], "deepseek_pass")
         rec = loop.state["prs"]["12"]
@@ -860,7 +917,7 @@ class LifecycleTests(LoopTestBase):
         self.assertEqual(out["stage"], "deepseek_review")
         self.assertIsNone(out["blocked_reason"])
         self.fake.pass_at("deepseek")
-        self.fake.pass_at("opus")
+        self.fake.pass_at("sonnet")
         res = self.run_until(loop)
         self.assertEqual(res["stage"], "done")
         self.assertEqual(self.merges(), [("merge", 12, SHA_A)])
@@ -869,12 +926,12 @@ class LifecycleTests(LoopTestBase):
     def test_multiple_prs_are_independent(self):
         self.fake.prs[13] = _pr(SHA_A, 13)
         self.fake.pass_at("deepseek")
-        self.fake.pass_at("opus")
+        self.fake.pass_at("sonnet")
         loop = self.make_loop(priority_prs=[12, 13])
         # only PR 12 has a scripted pass; PR 13 errors and eventually blocks
         res = loop.tick([12, 13])
         by_num = {p["number"]: p for p in res["prs"]}
-        self.assertEqual(by_num[12]["stage"], "opus_review")
+        self.assertEqual(by_num[12]["stage"], "sonnet_review")
         self.assertEqual(by_num[13]["stage"], "deepseek_review")
         self.assertEqual(by_num[13]["deepseek"]["attempts"], 1)
         rec13 = loop.state["prs"]["13"]
@@ -883,7 +940,7 @@ class LifecycleTests(LoopTestBase):
         out = self.step(loop, 13)
         self.assertEqual(out["stage"], "blocked")
         # PR 12 is unaffected and can still finish
-        self.fake.pass_at("opus")
+        self.fake.pass_at("sonnet")
         res = self.run_until(loop, 12)
         self.assertEqual(res["stage"], "done")
 
@@ -899,7 +956,7 @@ class LifecycleTests(LoopTestBase):
         loop = self.make_loop()
         res = self.step(loop)
         for key in ("number", "repo", "stage", "status", "head_sha", "blocked_reason",
-                    "deepseek", "opus", "merge", "step"):
+                    "deepseek", "sonnet", "merge", "step"):
             self.assertIn(key, res)
         self.assertEqual(res["repo"], "SkyLanter/Hermes")
         self.assertEqual(res["deepseek"]["sha"], SHA_A)
@@ -915,8 +972,11 @@ class CliContractTests(LoopTestBase):
     def test_default_config_reads_reviewer_json_names(self):
         cfg = self.cli.default_config(ORCH)
         self.assertIn("deepseek", cfg.get("reviewers", {}))
+        self.assertIn("sonnet", cfg.get("reviewers", {}))
         self.assertEqual(cfg["reviewers"]["deepseek"]["model"], "deepseek-v4.1-flash-1214")
-        self.assertEqual(cfg["merge_policy"], "boss_ok")
+        self.assertEqual(cfg["reviewers"]["sonnet"]["model"], "sonnet-5.6")
+        self.assertEqual(cfg["reviewers"]["sonnet"]["provider"], "claude-cli")
+        self.assertEqual(cfg["merge_policy"], "two_reviewers")
         self.assertIn(12, cfg["priority_prs"])
 
     def test_status_reads_saved_state(self):
@@ -944,18 +1004,28 @@ class CliContractTests(LoopTestBase):
         rec = eng.new_record("r", 1)
         rec["head_sha"] = SHA_A
         rec["deepseek"].update(sha=SHA_A, verdict="pass")
-        rec["opus"].update(sha=SHA_A, verdict="pass")
+        rec["sonnet"].update(sha=SHA_A, verdict="pass")
         pr = _pr(SHA_A)
         cfg = {"require_checks": True, "merge_policy": "boss_ok"}
         self.assertIsNone(eng.merge_gate_reason(rec, pr, SHA_A, cfg))
         self.assertEqual(eng.merge_gate_reason(rec, pr, SHA_B, cfg), "head sha mismatch")
-        rec["opus"]["sha"] = SHA_B
-        self.assertEqual(eng.merge_gate_reason(rec, pr, SHA_A, cfg), "no opus pass on head sha")
-        rec["opus"].update(sha=SHA_A, verdict="fail")
-        self.assertEqual(eng.merge_gate_reason(rec, pr, SHA_A, cfg), "no opus pass on head sha")
-        rec["opus"].update(sha=SHA_A, verdict="pass")
+        rec["sonnet"]["sha"] = SHA_B
+        self.assertEqual(eng.merge_gate_reason(rec, pr, SHA_A, cfg), "no sonnet pass on head sha")
+        rec["sonnet"].update(sha=SHA_A, verdict="fail")
+        self.assertEqual(eng.merge_gate_reason(rec, pr, SHA_A, cfg), "no sonnet pass on head sha")
+        rec["sonnet"].update(sha=SHA_A, verdict="pass")
         self.assertEqual(eng.merge_gate_reason(rec, pr, SHA_A, {"require_checks": True, "merge_policy": "weird"}),
                          "unknown merge policy weird")
+        pr_noboss = dict(pr, boss_ok=False, boss_ok_sha="")
+        self.assertEqual(eng.merge_gate_reason(rec, pr_noboss, SHA_A,
+                                               {"require_checks": True, "merge_policy": "boss_ok"}),
+                         "no boss ok on head sha")
+        self.assertIsNone(eng.merge_gate_reason(rec, pr_noboss, SHA_A,
+                                                {"require_checks": True, "merge_policy": "two_reviewers"}))
+        rec["sonnet"]["sha"] = SHA_B
+        self.assertEqual(eng.merge_gate_reason(rec, pr_noboss, SHA_A,
+                                               {"require_checks": True, "merge_policy": "two_reviewers"}),
+                         "no sonnet pass on head sha")
 
 
 class CliTickTests(unittest.TestCase):
@@ -986,14 +1056,14 @@ class CliTickTests(unittest.TestCase):
 
     def test_tick_exit_0_when_progressing(self):
         self.fake.pass_at("deepseek")
-        self.fake.pass_at("opus")
+        self.fake.pass_at("sonnet")
         code = self.run_cli(["tick", "--repo", "SkyLanter/Hermes", "--state", str(self.state_path),
                              "--prs", "12"], self.fake)
         self.assertEqual(code, 0)
         data = json.loads(self.out.getvalue())
         self.assertTrue(data["ok"])
         self.assertEqual(data["blocked"], [])
-        self.assertEqual(data["prs"][0]["stage"], "opus_review")
+        self.assertEqual(data["prs"][0]["stage"], "sonnet_review")
 
     def test_tick_exit_2_when_blocked(self):
         self.fake.review_q["deepseek"] = [RuntimeError("x")] * 3

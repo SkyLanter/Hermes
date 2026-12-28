@@ -3,17 +3,18 @@
   "enabled": true,
   "roster": "priority_review_roster.json",
   "events": ["pr_opened", "job_done"],
+  "merge_policy": "two_reviewers",
   "state_file": "orchestrator/review_loop_hook_state.json",
   "loop_cli": [
     {
-      "engine": "review_loop",
-      "script": "orchestrator/review_loop.py",
-      "command": ["{python}", "orchestrator/review_loop.py", "--pr", "{pr}", "--gh-repo", "{repo}"]
-    },
-    {
       "engine": "pr_review_loop_cli",
       "script": "orchestrator/pr_review_loop_cli.py",
-      "command": ["{python}", "orchestrator/pr_review_loop_cli.py", "tick", "--repo", "{repo}", "--prs", "{pr}", "--state", "{loop_state}"]
+      "command": ["{python}", "orchestrator/pr_review_loop_cli.py", "tick", "--repo", "{repo}", "--prs", "{pr}", "--state", "{loop_state}", "--config", "orchestrator/priority_review_workflow.json"]
+    },
+    {
+      "engine": "review_loop",
+      "script": "orchestrator/review_loop.py",
+      "command": ["{python}", "orchestrator/review_loop.py", "--pr", "{pr}", "--gh-repo", "{repo}", "--merge-policy", "two_reviewers"]
     }
   ],
   "loop_state": "C:/AI/orchestrator/state/pr-review-loop.json",

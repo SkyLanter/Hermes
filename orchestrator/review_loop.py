@@ -5,11 +5,12 @@ Loop for one PR:
   1. Resolve the PR head SHA.
   2. Reviewer 1 (deepseek-1214, DeepSeek V4.1 Flash 1214) reviews that exact SHA.
   3. On FAIL: apply or dispatch a fix, push, resolve the new head SHA, re-review.
-  4. On PASS: Reviewer 2 (opus-5.6, Opus 5.6) reviews the same head SHA.
+  4. On PASS: Reviewer 2 (sonnet-5.6, Sonnet 5.6) reviews the same head SHA.
   5. On FAIL: apply or dispatch a fix, push, resolve the new head SHA, and start
      again from Reviewer 1 so both reviewers pass on the same head SHA.
-  6. Both PASS on the same SHA, and Boss has named that SHA (--boss-ok-sha or
-     REVIEW_LOOP_BOSS_OK_SHA): merge the PR live and write one report line with
+  6. Both PASS on the same SHA: merge the PR live when the merge policy is two_reviewers
+     (zero human step), or when the policy is boss_ok and Boss has named that SHA
+     (--boss-ok-sha or REVIEW_LOOP_BOSS_OK_SHA). Write one report line with
      the PR number, review rounds, findings fixed and the final merged SHA.
 
 CLI:
@@ -59,7 +60,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 PASS = "PASS"
 FAIL = "FAIL"
-REVIEWERS = ("deepseek-1214", "opus-5.6")
+REVIEWERS = ("deepseek-1214", "sonnet-5.6")
 DIFF_CAP = 120_000
 PROMPT_HEAD = (
     "You are the Reviewer. No tools. Check the pull request diff for bugs, missed "
@@ -82,7 +83,7 @@ DEFAULT_REVIEWER_CMD_1 = (
     "--query-file {prompt_file}"
 )
 DEFAULT_REVIEWER_CMD_2 = (
-    'claude -p --model claude-opus-5-6 --tools "" --strict-mcp-config --no-session-persistence'
+    'claude -p --model claude-sonnet-5-6 --tools "" --strict-mcp-config --no-session-persistence'
 )
 DEFAULT_FIX_CMD = (
     "hermes chat -Q --provider custom:openkodo -m deepseek-v4.1-flash-1214 "
@@ -570,13 +571,14 @@ class LiveAdapters:
                  reviewer_cmds: Optional[Mapping[str, str]] = None,
                  fix_cmd: Optional[str] = None, merge_cmd: Optional[str] = None,
                  review_timeout: int = 1500, fix_timeout: int = 1800,
-                 boss_ok_sha: str = "") -> None:
+                 boss_ok_sha: str = "", merge_policy: str = "boss_ok") -> None:
         self.boss_ok_sha = str(boss_ok_sha or "").strip().lower()
+        self.merge_policy = str(merge_policy or "boss_ok").strip()
         self.repo_dir = repo_dir
         self.gh_repo = gh_repo or ""
         self.reviewer_cmds = dict(reviewer_cmds or {
             "deepseek-1214": DEFAULT_REVIEWER_CMD_1,
-            "opus-5.6": DEFAULT_REVIEWER_CMD_2,
+            "sonnet-5.6": DEFAULT_REVIEWER_CMD_2,
         })
         self.fix_cmd = fix_cmd or DEFAULT_FIX_CMD
         self.merge_cmd = merge_cmd or DEFAULT_MERGE_CMD
@@ -945,10 +947,15 @@ class LiveAdapters:
         # Boss OK gate: never merge without Boss naming this exact full 40 hex head SHA.
         ok = self.boss_ok_sha
         cur = str(sha or "").strip().lower()
-        if not ok or not _is_hex_sha(ok) or cur != ok:
+        if self.merge_policy == "boss_ok":
+            if not ok or not _is_hex_sha(ok) or cur != ok:
+                return MergeOutcome(False, None,
+                                    "merge blocked: Boss OK naming this exact full head SHA is required "
+                                    "(--boss-ok-sha <40 hex sha> or REVIEW_LOOP_BOSS_OK_SHA)")
+        elif self.merge_policy != "two_reviewers":
             return MergeOutcome(False, None,
-                                "merge blocked: Boss OK naming this exact full head SHA is required "
-                                "(--boss-ok-sha <40 hex sha> or REVIEW_LOOP_BOSS_OK_SHA)")
+                                "merge blocked: unknown merge policy %r (boss_ok or two_reviewers)"
+                                % self.merge_policy)
         live = (self.resolve_head(pr) or "").strip()
         if live != sha:
             return MergeOutcome(False, None,
@@ -1060,7 +1067,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="review_loop.py",
         description="Automatic review-fix-merge loop for one PR: DeepSeek 1214 review, "
-                    "fix on FAIL, Opus 5.6 on the same head SHA, fix on FAIL, merge when both PASS.")
+                    "fix on FAIL, Sonnet 5.6 on the same head SHA, fix on FAIL, merge when both PASS.")
     parser.add_argument("--pr", type=int, required=True, help="pull request number")
     parser.add_argument("--repo", default=".", help="path to the git checkout (default: .)")
     parser.add_argument("--gh-repo", default="", help="optional owner/name for gh --repo")
@@ -1069,13 +1076,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--reviewer-cmd-1", default=os.environ.get("REVIEW_LOOP_CMD_1", DEFAULT_REVIEWER_CMD_1),
                         help="argv template for reviewer 1 (deepseek-1214)")
     parser.add_argument("--reviewer-cmd-2", default=os.environ.get("REVIEW_LOOP_CMD_2", DEFAULT_REVIEWER_CMD_2),
-                        help="argv template for reviewer 2 (opus-5.6)")
+                        help="argv template for reviewer 2 (sonnet-5.6)")
     parser.add_argument("--fix-cmd", default=os.environ.get("REVIEW_LOOP_FIX_CMD", DEFAULT_FIX_CMD),
                         help="argv template for the fixer")
     parser.add_argument("--merge-cmd", default=os.environ.get("REVIEW_LOOP_MERGE_CMD", DEFAULT_MERGE_CMD),
                         help="argv template for the merge step")
     parser.add_argument("--boss-ok-sha", default=os.environ.get("REVIEW_LOOP_BOSS_OK_SHA", ""),
                         help="head SHA Boss approved for merge (required before any merge runs)")
+    parser.add_argument("--merge-policy",
+                        default=os.environ.get("REVIEW_LOOP_MERGE_POLICY", "boss_ok"),
+                        help="boss_ok (default) requires --boss-ok-sha naming the head SHA; "
+                             "two_reviewers merges after both reviewers PASS the same head SHA")
     parser.add_argument("--report-file", default="", help="append the report line to this file")
     parser.add_argument("--state-file",
                         default=os.environ.get("REVIEW_LOOP_STATE_FILE", ""),
@@ -1093,6 +1104,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.max_fix_rounds < 0:
         print("review_loop: --max-fix-rounds must be 0 or more", file=sys.stderr)
         return 1
+    if args.merge_policy not in ("boss_ok", "two_reviewers"):
+        print("review_loop: --merge-policy must be boss_ok or two_reviewers", file=sys.stderr)
+        return 1
     if not Path(args.repo).is_dir():
         print("review_loop: --repo not a directory: %s" % args.repo, file=sys.stderr)
         return 1
@@ -1103,6 +1117,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         fix_cmd=args.fix_cmd,
         merge_cmd=args.merge_cmd,
         boss_ok_sha=args.boss_ok_sha,
+        merge_policy=args.merge_policy,
     )
     state_file = args.state_file or default_state_file(args.repo)
     loop = ReviewLoop(

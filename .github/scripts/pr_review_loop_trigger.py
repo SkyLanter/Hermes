@@ -35,7 +35,7 @@ TRIGGER_SCHEMA = "hermes-pr-review-loop-trigger/1"
 ENGINE_CLI = "orchestrator/pr_review_loop_cli.py"
 ENGINE_CONTRACT = "docs/PR-REVIEW-LOOP.md"
 STATE_SCHEMA = "hermes-pr-review-loop/1"
-REVIEWERS = ["deepseek", "opus"]
+REVIEWERS = ["deepseek", "sonnet"]
 DEFAULT_PRIORITY = [12, 13, 15, 20, 24, 25, 26, 27, 28]
 DEFAULT_STATE = "C:/AI/orchestrator/state/pr-review-loop.json"
 TRIGGER_ACTIONS = ("opened", "synchronize", "reopened", "ready_for_review")
@@ -198,7 +198,7 @@ def _reviewer_clis_available(config_path: str) -> tuple[bool, str]:
         return False, "deepseek_cli_missing:hermes"
     claude_cli = os.environ.get("PR_REVIEW_LOOP_CLAUDE_CLI") or "claude"
     if not Path(claude_cli).is_file() and not shutil.which(claude_cli):
-        return False, "opus_cli_missing:claude"
+        return False, "sonnet_cli_missing:claude"
     return True, ""
 
 

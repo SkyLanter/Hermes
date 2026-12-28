@@ -252,10 +252,10 @@ class Shipped(Base):
         self.assertIs(cfg["require_all"], True)
         self.assertIs(cfg["loop_on_no"], True)
         rs = reviewer_slot.reviewers_of(cfg)
-        self.assertEqual([r["name"] for r in rs], ["deepseek-1214", "opus-5.6"])
+        self.assertEqual([r["name"] for r in rs], ["deepseek-1214", "sonnet-5.6"])
         self.assertEqual((rs[0]["provider"], rs[0]["model"], rs[0]["cli"]),
                          ("custom:openkodo", "deepseek-v4.1-flash-1214", "hermes"))
-        self.assertEqual((rs[1]["provider"], rs[1]["model"]), ("claude-cli", "opus-5.6"))
+        self.assertEqual((rs[1]["provider"], rs[1]["model"]), ("claude-cli", "sonnet-5.6"))
 
     def test_hermes_reviewer_uses_query_file(self):
         import review_runner
@@ -317,9 +317,9 @@ class Shipped(Base):
         first = new["reviewers"][0]
         self.assertEqual((first["provider"], first["model"], first["cli"]),
                          ("claude-cli", "opus", reviewer_slot.CLAUDE_EXE))
-        self.assertEqual(new["reviewers"][1]["name"], "opus-5.6")
+        self.assertEqual(new["reviewers"][1]["name"], "sonnet-5.6")
         on = reviewer_slot.line_for(dict(cfg, enabled=True))
-        self.assertIn("2 reviewers (deepseek-1214, opus-5.6)", on)
+        self.assertIn("2 reviewers (deepseek-1214, sonnet-5.6)", on)
         self.assertNotIn("can't review", on)
 
     def test_off_works_with_malformed_reviewers(self):
@@ -432,7 +432,7 @@ class Shipped(Base):
         x = reviewer_slot.apply_choice(cfg, None, "codex-cli", None)
         first = x["reviewers"][0]
         self.assertEqual((first["provider"], first["model"], first["cli"]), ("codex-cli", "codex", "codex"))
-        self.assertEqual(x["reviewers"][1]["name"], "opus-5.6")
+        self.assertEqual(x["reviewers"][1]["name"], "sonnet-5.6")
 
     def test_opus_command_uses_canonical_model_id(self):
         import review_runner
@@ -476,7 +476,7 @@ class Shipped(Base):
         def start(root, plan, settings, out_path):
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps({"status": "ok", "text": "x\nREVIEW: PASS",
-                "verdicts": ["deepseek-1214", "opus-5.6"]}), encoding="utf-8")
+                "verdicts": ["deepseek-1214", "sonnet-5.6"]}), encoding="utf-8")
 
         a = reviewer_gate.gate(self.root, plan, start, lambda m: None, lambda *a: None, now=100.0)
         b = reviewer_gate.gate(self.root, plan, start, lambda m: None, lambda *a: None, now=101.0)
@@ -932,8 +932,8 @@ class OpusClaudeCliOnly(Base):
 
     def test_opus_rejected_on_every_non_claude_provider(self):
         import reviewer_slot
-        for prov, model in (("custom:openkodo", "opus-5.6"), ("custom:openkodo", "claude-opus-5-6"),
-                            ("opencode-go", "opus-5.6"), ("commandcode", "claude-opus-5-6"),
+        for prov, model in (("custom:openkodo", "sonnet-5.6"), ("custom:openkodo", "claude-opus-5-6"),
+                            ("opencode-go", "sonnet-5.6"), ("commandcode", "claude-opus-5-6"),
                             ("custom:vercel", "opus")):
             self.assertFalse(reviewer_slot.model_fits(model, prov), (model, prov))
             raw = dict(NEW, reviewers=[dict(R1, provider=prov, model=model)])
@@ -953,7 +953,7 @@ class OpusClaudeCliOnly(Base):
 
     def test_legacy_opus_on_openkodo_refused(self):
         import reviewer_slot
-        cfg = dict(LEGACY, provider="custom:openkodo", model="opus-5.6")
+        cfg = dict(LEGACY, provider="custom:openkodo", model="sonnet-5.6")
         with self.assertRaises(ValueError) as cm:
             reviewer_slot.load(self.cfgfile(cfg))
         self.assertIn("claude-cli", str(cm.exception))
@@ -973,9 +973,9 @@ class OpusClaudeCliOnly(Base):
                      "use deepseek on opencode-go as reviewer"):
             action, model, provider = reviewer_slot.parse(text)
             rs = reviewer_slot.reviewers_of(reviewer_slot.apply_choice(shipped, model, provider))
-            self.assertEqual(rs[1]["name"], "opus-5.6")
+            self.assertEqual(rs[1]["name"], "sonnet-5.6")
             self.assertEqual((rs[1]["provider"], rs[1]["model"], rs[1]["cli"]),
-                             ("claude-cli", "opus-5.6", reviewer_slot.CLAUDE_EXE))
+                             ("claude-cli", "sonnet-5.6", reviewer_slot.CLAUDE_EXE))
             self.assertFalse(any(r["provider"] != "claude-cli" and reviewer_slot.CLAUDE_RE.match(r["model"])
                                  for r in rs))
 

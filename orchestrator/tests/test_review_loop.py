@@ -41,7 +41,7 @@ SHA2 = "2" * 40
 SHA3 = "3" * 40
 SHA_MERGED = "9" * 40
 DEEPSEEK = "deepseek-1214"
-OPUS = "opus-5.6"
+OPUS = "sonnet-5.6"
 
 
 def gh_for_review(diff_text="diff\n"):
@@ -208,7 +208,7 @@ class FailThenPass(unittest.TestCase):
 
 
 class SecondReviewerFailThenPass(unittest.TestCase):
-    def test_opus_fail_fix_then_both_pass_on_new_sha(self):
+    def test_sonnet_fail_fix_then_both_pass_on_new_sha(self):
         h = Harness({
             SHA1: {DEEPSEEK: PASS, OPUS: ReviewOutcome(FAIL, ("typo in message",))},
             SHA2: {DEEPSEEK: PASS, OPUS: PASS},
@@ -418,11 +418,11 @@ class CliContract(unittest.TestCase):
         self.assertIn("{prompt_file}", args.reviewer_cmd_1)
         self.assertIn("claude", args.reviewer_cmd_2)
         self.assertIn("--match-head-commit", args.merge_cmd)
-        # reviewer 1 runs with tools disabled; reviewer 2 is pinned to the exact Opus 5.6 id
+        # reviewer 1 runs with tools disabled; reviewer 2 is pinned to the exact Sonnet 5.6 id
         self.assertIn('-t ""', args.reviewer_cmd_1)
         self.assertIn("-m deepseek-v4.1-flash-1214", args.reviewer_cmd_1)
         self.assertIn('--tools ""', args.reviewer_cmd_2)
-        self.assertIn("--model claude-opus-5-6", args.reviewer_cmd_2)
+        self.assertIn("--model claude-sonnet-5-6", args.reviewer_cmd_2)
         self.assertNotIn('--tools ""', args.reviewer_cmd_1.replace('-t ""', ""))
         self.assertNotIn('-t ""', args.fix_cmd)
 
@@ -482,7 +482,7 @@ class CliContract(unittest.TestCase):
 class LiveAdapterTests(unittest.TestCase):
     def test_fill_keeps_quoted_empty_and_spaces(self):
         argv = review_loop._fill(
-            'claude -p --model opus --tools "" --prompt {prompt_file}',
+            'claude -p --model sonnet --tools "" --prompt {prompt_file}',
             {"prompt_file": "C:/a b/p.md"})
         self.assertEqual(argv[-1], "C:/a b/p.md")
         self.assertIn("", argv)
@@ -540,7 +540,7 @@ class LiveAdapterTests(unittest.TestCase):
         with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
             with mock.patch.object(review_loop, "_run", side_effect=fake_run):
                 with self.assertRaises(review_loop.LoopError) as ctx:
-                    adapters.run_reviewer("opus-5.6", 12, SHA1, 2)
+                    adapters.run_reviewer("sonnet-5.6", 12, SHA1, 2)
         self.assertIn("exited 3", str(ctx.exception))
 
     def test_run_reviewer_tree_mutation_blocks(self):
@@ -1316,6 +1316,22 @@ class LiveAdapterTests(unittest.TestCase):
         self.assertFalse(out.merged)
         self.assertIn("Boss OK", out.reason)
         run.assert_not_called()
+
+    def test_merge_two_reviewers_policy_needs_no_boss_ok(self):
+        adapters = review_loop.LiveAdapters(".", merge_policy="two_reviewers")
+        adapters.resolve_head = lambda pr: SHA1
+        payload = json.dumps({"state": "MERGED", "mergedAt": "2026-12-26T10:00:00Z",
+                              "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA1})
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_merge_fake(payload=payload)):
+            with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                    returncode=0, stdout="", stderr="")):
+                out = adapters.merge(12, SHA1)
+        self.assertTrue(out.merged)
+
+    def test_cli_merge_policy_flag_defaults_to_boss_ok(self):
+        self.assertEqual(review_loop.build_parser().parse_args(["--pr", "12"]).merge_policy, "boss_ok")
+        self.assertEqual(review_loop.build_parser().parse_args(
+            ["--pr", "12", "--merge-policy", "two_reviewers"]).merge_policy, "two_reviewers")
 
     def test_merge_mapping_without_explicit_merged_key_blocks(self):
         out = review_loop._as_merge({"error": "rate limited"}, SHA1)

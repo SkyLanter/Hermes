@@ -76,9 +76,13 @@ def default_config(script_dir):
             data = {}
         for rv in data.get("reviewers") or []:
             name = str(rv.get("name") or "").lower()
-            key = "deepseek" if "deepseek" in name else "opus" if "opus" in name or "claude" in name else None
+            key = ("deepseek" if "deepseek" in name else
+                   "sonnet" if ("sonnet" in name or "opus" in name or "claude" in name) else None)
             if key and key not in cfg.get("reviewers", {}):
                 cfg.setdefault("reviewers", {})[key] = dict(rv)
+        policy = data.get("merge_policy")
+        if isinstance(policy, str) and policy.strip():
+            cfg["merge_policy"] = policy.strip()
     return cfg
 
 

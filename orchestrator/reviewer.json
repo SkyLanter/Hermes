@@ -4,12 +4,13 @@
   "loop_on_no": true,
   "reviewers": [
     {"name": "deepseek-1214", "provider": "custom:openkodo", "model": "deepseek-v4.1-flash-1214", "cli": "hermes"},
-    {"name": "opus-5.6", "provider": "claude-cli", "model": "opus-5.6", "cli": "C:\\Users\\skyla\\.local\\bin\\claude.exe"}
+    {"name": "sonnet-5.6", "provider": "claude-cli", "model": "sonnet-5.6", "cli": "C:\\Users\\skyla\\.local\\bin\\claude.exe"}
   ],
   "fallback_model": null,
   "auto_review_scope": "code-pr-tuning",
   "when_limit_hit": "queue-until-reset",
   "max_fix_rounds": 3,
-  "updated_at": "2026-12-26T01:40:00-08:00",
-  "updated_by": "worker-reviewer-slots"
+  "merge_policy": "two_reviewers",
+  "updated_at": "2026-12-27T15:00:00-08:00",
+  "updated_by": "zero-human-pipeline"
 }

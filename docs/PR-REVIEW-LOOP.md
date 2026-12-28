@@ -13,8 +13,8 @@ deepseek_review (DeepSeek 1214 on head SHA)
   |  FAIL -> deepseek_fix (apply fixes, commit, push) -> deepseek_review on the NEW head SHA
   |  PASS (same SHA)
   v
-opus_review (Opus 5.6 through the Claude Code CLI on the SAME head SHA)
-  |  FAIL -> opus_fix (apply fixes, commit, push) -> deepseek_review on the NEW head SHA
+sonnet_review (Sonnet 5.6 through the Claude Code CLI on the SAME head SHA)
+  |  FAIL -> sonnet_fix (apply fixes, commit, push) -> deepseek_review on the NEW head SHA
   |  PASS (same SHA as DeepSeek)
   v
 merge (gated) -> done -> report
@@ -26,12 +26,12 @@ A PASS only counts for the exact commit SHA that was reviewed. Every review resu
 must name the SHA it was asked to review; a verdict naming any other SHA (or no SHA)
 is a stale review and is discarded (it counts toward `max_review_attempts`). Any push
 (by the fixer or by a person) moves the head SHA and invalidates both reviewers, so
-the loop restarts at `deepseek_review`. Opus only starts when DeepSeek has PASSed the
+the loop restarts at `deepseek_review`. Sonnet only starts when DeepSeek has PASSed the
 current head SHA.
 
 ## Stage and status
 
-Stages: `deepseek_review`, `deepseek_fix`, `opus_review`, `opus_fix`, `merge`, `done`,
+Stages: `deepseek_review`, `deepseek_fix`, `sonnet_review`, `sonnet_fix`, `merge`, `done`,
 `blocked`.
 
 Status: `pending` (ready for the next step), `running` (an action is in flight, the
@@ -51,16 +51,16 @@ fix or `reset`).
 | `stale_lease_s` | 3600 | A `running` lease older than this (above `fix_timeout_s` 1800) is treated as a crashed step and counts as one attempt. Fresh leases are skipped (`busy`). |
 | `lock_stale_s` | 7200 | Age after which the tick's exclusive state lock file is treated as left by a crashed tick and taken over (above `review_timeout_s` + `fix_timeout_s` = 3300; the lock is refreshed as a heartbeat each step and around every adapter call). |
 | `boss_login` | `"SkyLanter"` | The only GitHub login whose PR body or comment `Boss OK: <sha>` line counts as Boss's OK. |
-| `merge_policy` | `boss_ok` | Boss OK naming the exact head SHA is required on every merge; any value other than `boss_ok` blocks the PR at the merge gate (`unknown merge policy`) and never merges or re-reviews. |
+| `merge_policy` | `boss_ok` | `boss_ok`: Boss OK naming the exact head SHA is required on every merge. `two_reviewers`: zero-human-step pipeline, merge once both reviewers PASS the same head SHA and checks are green (no Boss OK). Any other value blocks the PR at the merge gate (`unknown merge policy`) and never merges or re-reviews. |
 | `require_checks` | true | All status checks must be SUCCESS, SKIPPED or NEUTRAL and at least one check must exist. |
 | `priority_prs` | 12,13,15,20,24,25,26,27,28 | PR numbers the loop handles when `--prs` is not given. |
 | `repo` | `""` | `owner/name`, e.g. `SkyLanter/Hermes`. |
-| `reviewers` | from `orchestrator/reviewer.json` | deepseek and opus reviewer settings (provider, model, cli, ssh_host). |
+| `reviewers` | from `orchestrator/reviewer.json` | deepseek and sonnet reviewer settings (provider, model, cli, ssh_host). |
 | `fix_commands` | `{}` | Per reviewer argv template for the fixer. Without one, a FAIL blocks with "fixer unavailable". |
 | `report_file` | `<state>.reports.jsonl` | Where `report` appends one JSON line per merged or blocked PR. |
 
 Merge is called only when all of these hold: PR open and not draft, DeepSeek PASS on
-the head SHA, Opus PASS on the same head SHA, DeepSeek SHA equals Opus SHA equals the
+the head SHA, Sonnet PASS on the same head SHA, DeepSeek SHA equals Sonnet SHA equals the
 current head SHA, checks green, Boss OK on that SHA (when policy is `boss_ok`), and
 merge attempts remain. A merge is confirmed by re-reading the PR; an unconfirmed merge
 counts as a failed attempt.
@@ -77,11 +77,11 @@ One JSON file, schema `hermes-pr-review-loop/1`:
   "prs": {
     "12": {
       "repo": "SkyLanter/Hermes", "number": 12, "title": "...",
-      "head_sha": "<sha>", "stage": "opus_review", "status": "pending",
+      "head_sha": "<sha>", "stage": "sonnet_review", "status": "pending",
       "blocked_reason": null,
       "deepseek": {"sha": "<sha>", "verdict": "pass", "attempts": 1, "fix_rounds": 0,
                    "fix_attempts": 0, "notes": "", "last_error": null},
-      "opus": {"sha": null, "verdict": null, "attempts": 0, "fix_rounds": 0,
+      "sonnet": {"sha": null, "verdict": null, "attempts": 0, "fix_rounds": 0,
                "fix_attempts": 0, "notes": "", "last_error": null},
       "merge": {"attempts": 0, "last_error": null, "merged_sha": null},
       "lease": null,
@@ -133,7 +133,7 @@ python orchestrator/pr_review_loop_cli.py reset  --state <state.json> --pr 12
 
 - `tick`: one step per listed PR. Run it on a loop (cron or orchestrator tick, every
   1 to 5 minutes) until every PR is `done` or `blocked`. stdout is one JSON object
-  with `prs: [{number, stage, status, head_sha, blocked_reason, deepseek, opus, merge, step}]`
+  with `prs: [{number, stage, status, head_sha, blocked_reason, deepseek, sonnet, merge, step}]`
   and `blocked: [numbers]`. Exit code 0 = no PR blocked, 2 = at least one PR blocked,
   1 = usage, config, state or gh error (JSON `{"ok": false, "error": "..."}`).
 - `plan`: read-only. Lists which of the requested priority PRs are open and their
@@ -169,7 +169,7 @@ Adapter object contract (methods the engine calls):
   GitHub account (`boss_login`, default `SkyLanter`): the PR body when Boss authored the
   PR, or a comment written by that login. Any other author is ignored.
 - `gh pr diff` plus `review_runner.command()` to run DeepSeek 1214 through
-  `hermes chat` and Opus 5.6 through the Claude Code CLI (`claude -p --model ...`),
+  `hermes chat` and Sonnet 5.6 through the Claude Code CLI (`claude -p --model ...`),
   prompt ending in `REVIEW: PASS` or `REVIEW: FIX`. A diff larger than `DIFF_CAP`
   (180,000 chars) is refused with `verdict: error` (never reviewed truncated). The PR
   head is re-read after the review; if it moved, the result is returned with the new SHA
@@ -214,10 +214,10 @@ python -m unittest discover -s orchestrator/tests -p "test_pr_review_loop.py" -v
 ```
 
 62 tests cover: full PASS path on both reviewers and same SHA, DeepSeek FAIL then
-fix push then re-review, Opus FAIL then fix push returning to DeepSeek on the new
+fix push then re-review, Sonnet FAIL then fix push returning to DeepSeek on the new
 SHA, stale/wrong-SHA verdict rejection, head change between reviews and after a review
 error, every merge gate
-(draft, checks, Boss OK for the exact SHA, opus/deepseek SHA mismatch, refused auto
+(draft, checks, Boss OK for the exact SHA, sonnet/deepseek SHA mismatch, refused auto
 policy blocking cleanly), Boss OK author filtering, diff-cap refusal, prompt-dir and fixer
 notes cleanup, state lock concurrency/stale-takeover/heartbeat/reset/unreadable-lock and
 fresh-state read, retry caps (fix rounds, fix attempts, review attempts, merge attempts,

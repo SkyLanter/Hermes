@@ -2,7 +2,7 @@ name: PR review loop auto trigger
 
 # Every PR opened or updated against main enters the automatic review-fix loop
 # without anyone asking: DeepSeek 1214 review -> fix and re-review on FAIL ->
-# Opus 5.6 review on the same head SHA -> fix and re-review on FAIL -> gated
+# Sonnet 5.6 review on the same head SHA -> fix and re-review on FAIL -> gated
 # merge when both PASS. Contract: docs/PR-REVIEW-LOOP.md.
 #
 # Both jobs run on GitHub-hosted ubuntu-latest only and check out the trusted base
