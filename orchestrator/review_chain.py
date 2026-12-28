@@ -333,7 +333,11 @@ def route_piece(pr, sigs, st, ops, checks=None, now=None, repo=None) -> dict:
 
     ops: callables review(reviewer, number, sha), send_back(number, sha, reason),
     merge(number, sha) -> truthy merged or dict {merged, sha, reason}. State is
-    recorded per repo/pr/sha so repeated ticks are idempotent.
+    recorded per repo/pr/sha so repeated ticks are idempotent. A review that was
+    dispatched and is still in flight (status reviewing for the same reviewer on
+    the same head sha) is not dispatched again and does not add to attempts. It is
+    re-dispatched only once the review finishes (a PASS moves to the next reviewer,
+    a FAIL sends back) or the head sha changes (a new state key).
     """
     now = time.time() if now is None else now
     step = next_step(pr, sigs, checks=checks, now=now)
@@ -347,6 +351,10 @@ def route_piece(pr, sigs, st, ops, checks=None, now=None, repo=None) -> dict:
                                  "attempts": 0, "history": []})
     if rec.get("status") in ("merged", "sent_back") and rec.get("action") == step["action"]:
         return dict(step, done=False, reason="already " + rec["status"])
+    if (step["action"] == "review" and rec.get("status") == "reviewing"
+            and rec.get("reviewer") == step.get("reviewer")):
+        # Review already dispatched for this reviewer on this head sha: in flight.
+        return dict(step, done=False, reason="review in flight")
     rec["attempts"] = int(rec.get("attempts") or 0) + 1
     rec["at"] = now
     rec["action"] = step["action"]

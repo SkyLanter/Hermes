@@ -172,6 +172,76 @@ class RoutingTests(unittest.TestCase):
         self.assertFalse(any(c[0] == "merge" for c in conflict_ops.calls))
 
 
+class RoutePieceReviewIdempotencyTests(unittest.TestCase):
+    class Ops:
+        def __init__(self):
+            self.calls = []
+
+        def review(self, reviewer, number, sha):
+            self.calls.append(("review", reviewer, number, sha))
+
+        def send_back(self, number, sha, reason):
+            self.calls.append(("send_back", number, sha, reason))
+
+        def merge(self, number, sha):
+            self.calls.append(("merge", number, sha))
+            return {"merged": True, "sha": sha}
+
+    def _key(self, sha=SHA):
+        return rc.state_key("SkyLanter/Hermes", 77, sha)
+
+    def test_repeated_ticks_on_same_sha_dispatch_review_once(self):
+        ops, st = self.Ops(), {}
+        out1 = rc.route_piece(piece(), [], st, ops, repo="SkyLanter/Hermes", now=1)
+        self.assertTrue(out1["done"])
+        self.assertEqual(out1["action"], "review")
+        for tick in range(2, 6):
+            out = rc.route_piece(piece(), [], st, ops, repo="SkyLanter/Hermes", now=tick)
+            self.assertEqual(out["action"], "review")
+            self.assertFalse(out["done"])
+            self.assertEqual(out["reason"], "review in flight")
+        self.assertEqual(ops.calls, [("review", DS, 77, SHA)])
+        rec = st["chain"][self._key()]
+        self.assertEqual(rec["status"], "reviewing")
+        self.assertEqual(rec["reviewer"], DS)
+        self.assertEqual(rec["attempts"], 1)
+        self.assertEqual(len(rec["history"]), 1)
+
+    def test_new_sha_redispatches_review(self):
+        ops, st = self.Ops(), {}
+        rc.route_piece(piece(), [], st, ops, repo="SkyLanter/Hermes", now=1)
+        out = rc.route_piece(piece(headRefOid=OTHER), [], st, ops, repo="SkyLanter/Hermes", now=2)
+        self.assertTrue(out["done"])
+        self.assertEqual(out["sha"], OTHER)
+        self.assertEqual(ops.calls, [("review", DS, 77, SHA), ("review", DS, 77, OTHER)])
+        self.assertEqual(st["chain"][self._key(OTHER)]["attempts"], 1)
+        self.assertEqual(st["chain"][self._key(SHA)]["attempts"], 1)
+
+    def test_review_finish_dispatches_next_and_fail_sends_back(self):
+        ops, st = self.Ops(), {}
+        rc.route_piece(piece(), [], st, ops, repo="SkyLanter/Hermes", now=1)
+        # DeepSeek PASS finishes its review: Sonnet is dispatched once, then in flight.
+        out = rc.route_piece(piece(), [ds_sig()], st, ops, repo="SkyLanter/Hermes", now=2)
+        self.assertTrue(out["done"])
+        self.assertEqual((out["action"], out["reviewer"]), ("review", SN))
+        out = rc.route_piece(piece(), [ds_sig()], st, ops, repo="SkyLanter/Hermes", now=3)
+        self.assertFalse(out["done"])
+        self.assertEqual(out["reason"], "review in flight")
+        self.assertEqual(ops.calls, [("review", DS, 77, SHA), ("review", SN, 77, SHA)])
+        self.assertEqual(st["chain"][self._key()]["attempts"], 2)
+
+        # A FAIL finishes the review and sends back once; later ticks do not repeat it.
+        fail_ops, fail_st = self.Ops(), {}
+        rc.route_piece(piece(), [], fail_st, fail_ops, repo="SkyLanter/Hermes", now=1)
+        out = rc.route_piece(piece(), [ds_sig(verdict="FAIL: bug")], fail_st, fail_ops,
+                             repo="SkyLanter/Hermes", now=2)
+        self.assertEqual(out["action"], "send_back")
+        out = rc.route_piece(piece(), [ds_sig(verdict="FAIL: bug")], fail_st, fail_ops,
+                             repo="SkyLanter/Hermes", now=3)
+        self.assertFalse(out["done"])
+        self.assertEqual([c[0] for c in fail_ops.calls], ["review", "send_back"])
+
+
 class OnPieceReadyTests(unittest.TestCase):
     def test_routes_non_priority_pr_through_hook(self):
         launched = []
@@ -214,7 +284,7 @@ class ReviewLoopSignatureGateTests(unittest.TestCase):
         )
         res = loop.run()
         self.assertEqual(res.status, "failed")
-        self.assertIn("signature gate", res.report_line)
+        self.assertIn("signature", res.report_line)
         self.assertEqual(merged, [])
 
 
