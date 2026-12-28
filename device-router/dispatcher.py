@@ -1839,6 +1839,16 @@ class D:
                 if not c.get("batch_launch", False):
                     return launches
                 assignments = assignments_for(c, queued)
+                if assignments:
+                    # Recheck once more after rebuilding assignments: STOP/PAUSED, enabled:false or a
+                    # change to the live config that landed during that second assignment pass must
+                    # abort this pass before launch_batch() (next tick rebuilds everything fresh).
+                    fresh = live_cfg()
+                    if kill_switch(fresh):
+                        return launches
+                    if fresh != c or not fresh.get("batch_launch", False):
+                        return launches
+                    c = fresh
             if assignments:
                 n = self.launch_batch(c, assignments)
                 launches += n

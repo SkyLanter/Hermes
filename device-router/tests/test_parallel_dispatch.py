@@ -1641,6 +1641,64 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         self.assertEqual(env.pushes, [])
         self.assertEqual(len(env.queued()), 1)
 
+    def test_107_batch_launch_aborts_when_stop_appears_during_second_assignment_pass(self):
+        cfg = make_cfg(DEV2, batch_launch=True, dispatch_wait_s=0.01, dispatch_wait_max_s=1.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
+        state = {"picks": 0, "launched": 0}
+        orig_pick = disp.D._pick_in_batch
+
+        def pick_and_stop_second_pass(self_, c, j, extra):
+            state["picks"] += 1
+            name = orig_pick(self_, c, j, extra)
+            if state["picks"] == 2:
+                # STOP appears during the second assignment rebuild, after the first recheck.
+                (env.tmp / "base" / "STOP").write_text("stop", encoding="utf-8")
+            return name
+
+        def counting_launch_batch(self_, c, assignments):
+            state["launched"] += 1
+            return 0
+
+        with mock.patch.object(disp.D, "_pick_in_batch", pick_and_stop_second_pass), \
+                mock.patch.object(disp.D, "launch_batch", counting_launch_batch):
+            d.tick()
+        self.assertEqual(state["picks"], 2, "the second assignment pass ran before the launch check")
+        self.assertEqual(state["launched"], 0, "launch_batch must never be called after STOP in the second pass")
+        self.assertEqual(env.pushes, [])
+        self.assertEqual(len(env.running()), 0)
+        self.assertEqual(len(env.queued()), 1)
+
+    def test_108_batch_launch_aborts_when_config_changes_during_second_assignment_pass(self):
+        cfg = make_cfg(DEV2, batch_launch=True, dispatch_wait_s=0.01, dispatch_wait_max_s=1.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
+        state = {"picks": 0, "removed": False}
+
+        def cfg_live():
+            c2 = copy.deepcopy(cfg)
+            if state["removed"]:
+                c2["devices"].pop("nuc3", None)
+            return c2
+
+        orig_pick = disp.D._pick_in_batch
+
+        def pick_and_change_second_pass(self_, c, j, extra):
+            state["picks"] += 1
+            name = orig_pick(self_, c, j, extra)
+            if state["picks"] == 2:
+                # Config changes during the second assignment rebuild, after the first recheck.
+                state["removed"] = True
+            return name
+
+        env.patch("cfg", cfg_live)
+        with mock.patch.object(disp.D, "_pick_in_batch", pick_and_change_second_pass):
+            d.tick()
+        self.assertEqual(state["picks"], 2, "the second assignment pass ran before the launch check")
+        self.assertEqual(env.pushes, [], "a config change during the second pass must abort before launch_batch")
+        self.assertEqual(len(env.running()), 0)
+        self.assertEqual(len(env.queued()), 1)
+
     def test_106_bounded_read_marks_raising_device_down_without_skipping_others(self):
         cfg = make_cfg(DEV2, batch_launch=False)
         env, d, rep = self.make(cfg, [], {"nuc2": 50, "nuc3": 95})
