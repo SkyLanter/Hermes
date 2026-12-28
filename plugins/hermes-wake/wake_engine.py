@@ -1494,6 +1494,8 @@ class WakeEngine:
             "(a merge, a verdict, a block, queue movement), in your own words. Plain words only: no ids, "
             "no file paths, no costs, no lists.\n"
             f"- Never reply {SILENT}, never end with {SILENT}, and never stay silent on this wake.\n"
+            f"- Nothing real changed means no wake at all: on an unchanged tick the engine stays "
+            f"{SILENT} and sends nothing. This wake fired, so it has a real change or action to report.\n"
 
         )
 
