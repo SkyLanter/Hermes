@@ -574,5 +574,43 @@ class CliTest(unittest.TestCase):
         self.assertEqual(out["promises"], ["build the nightly check"])
 
 
+class ReviewerFixRound2Test(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state = self.root / "state.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_unfinished_job_is_not_classified_failed_or_reported(self):
+        self.assertEqual(gate.classify_job(None, ""), gate.STATUS_UNFINISHED)
+        self.assertEqual(gate.classify_job({}, "still running"), gate.STATUS_UNFINISHED)
+        self.assertEqual(gate.classify_job({"status": "running"}, ""), gate.STATUS_UNFINISHED)
+        d = self.root / "job"
+        d.mkdir()
+        (d / "result.md").write_text("work in progress\n", encoding="utf-8")
+        g = gate.ReportGate(self.state)
+        summary, dec = g.report_job_dir(d, now=T0)
+        self.assertEqual(summary.status, gate.STATUS_UNFINISHED)
+        self.assertFalse(dec.send)
+        self.assertNotIn(summary.job_id, g.state["reports"])
+        (d / "result.md").write_text("Verdict: PASS\n\nAll done.\n", encoding="utf-8")
+        summary2, dec2 = g.report_job_dir(d, now=T0)
+        self.assertEqual(summary2.status, gate.STATUS_FINISHED)
+        self.assertTrue(dec2.send)
+
+    def test_bulleted_promise_marker_outside_section(self):
+        found = gate.find_promises("- Promise: ship the nightly check tomorrow\n")
+        self.assertEqual([p.text for p in found], ["ship the nightly check tomorrow"])
+
+    def test_alert_hash_does_not_collide_on_stripped_paths(self):
+        g = gate.ReportGate(self.state)
+        d1 = g.send_alert("k1", "Backup failed at C:\\AI\\a\\run.ps1", now=T0)
+        d2 = g.send_alert("k2", "Backup failed at C:\\AI\\b\\run.ps1", now=T0 + timedelta(minutes=1))
+        self.assertTrue(d1.send)
+        self.assertTrue(d2.send)
+
+
 if __name__ == "__main__":
     unittest.main()
