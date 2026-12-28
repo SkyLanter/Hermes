@@ -11,19 +11,24 @@ Covers:
   4. gateway state not running -> reported
   5. http probe false -> reported
   6. live lock owner is never flagged stale; dead lock owner is flagged and removed by plan
+  6b. unparseable/empty lock is retried, then reported unknown/live (never stale/removed)
   7. dead worker pid -> reported with stale_pidfile and plan clears it + starts worker
   8. stale worker heartbeat -> reported
   9. missing inbox -> reported
   10. recovery plan commands contain no elevated verb (no runas/RunAs/Verb)
   11. CLI returns 0 when healthy and 2 when unhealthy with JSON output
+  12. CLI probes GET /api/status and reports gateway_http_unreachable on non-200 / down
 """
 import ctypes
+import http.server
 import importlib.util
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timezone
@@ -79,6 +84,52 @@ def dead_pid():
     raise RuntimeError("could not find a dead pid")
 
 
+class StatusServer:
+    """Tiny local HTTP server for CLI /api/status probe tests. status 0 = pick free port, no server."""
+
+    def __init__(self, status=200):
+        self.status = status
+        self.httpd = None
+
+    def __enter__(self):
+        server = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                server.last_path = self.path
+                self.send_response(server.status)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, fmt, *args):
+                pass
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        return self
+
+    @property
+    def url(self):
+        return "http://127.0.0.1:%d/api/status" % self.httpd.server_address[1]
+
+    def __exit__(self, *exc):
+        if self.httpd is not None:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+            self.thread.join(timeout=5)
+        return False
+
+
+def closed_port_url():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return "http://127.0.0.1:%d/api/status" % port
+
+
 class TestGatewayHealth(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -125,6 +176,48 @@ class TestGatewayHealth(unittest.TestCase):
         self.assertIsNone(res_live["stale_lock"], "a live lock owner must never be cleared")
         res_dead = gr.gateway_health(home, now=self.now, alive_fn=alive_only({4242}), http_ok=True)
         self.assertEqual(res_dead["stale_lock"], str(home / "gateway.lock"))
+
+    def test_06b_unparseable_lock_unknown_not_stale(self):
+        # Partial write / garbage lock content: owner may be alive, never mark stale.
+        for content in ('{"pid": 4', "not-a-pid", "", '{"pid": 0}'):
+            with self.subTest(content=content):
+                home = make_home(self.base / ("c%d" % abs(hash(content))), now=self.now, lock_pid=None)
+                (home / "gateway.lock").write_text(content, encoding="utf-8")
+                res = gr.gateway_health(home, now=self.now, alive_fn=alive_only({4242}),
+                                        http_ok=True, lock_retry_attempts=2, lock_retry_delay=0.01)
+                self.assertIsNone(res["stale_lock"], "unreadable lock must not be scheduled for removal")
+                self.assertIn("gateway_lock_pid_unreadable", res["reasons"])
+                self.assertFalse(res["ok"])
+
+    def test_06c_unreadable_lock_never_in_recovery_plan(self):
+        home = make_home(self.base, now=self.now, lock_pid=None)
+        (home / "gateway.lock").write_text('{"pid": 4', encoding="utf-8")
+        rdir = make_router(self.base, now=self.now)
+        res = gr.check_all(rdir, home, now=self.now, alive_fn=alive_only({4242, 5151}),
+                           http_ok=True, include_plan=True, lock_retry_attempts=2, lock_retry_delay=0.01)
+        plan_blob = json.dumps(res["recovery_plan"])
+        self.assertNotIn("gateway.lock", plan_blob)
+        self.assertNotIn("remove_stale_file", [a["action"] for a in res["recovery_plan"] if "lock" in str(a.get("path", ""))])
+
+    def test_06d_unparseable_lock_retried_until_valid(self):
+        home = make_home(self.base, now=self.now, lock_pid=None)
+        lock = home / "gateway.lock"
+        lock.write_text("", encoding="utf-8")
+
+        def finish_write():
+            time.sleep(0.08)
+            lock.write_text(json.dumps({"pid": 4242}), encoding="utf-8")
+
+        t = threading.Thread(target=finish_write)
+        t.start()
+        try:
+            res = gr.gateway_health(home, now=self.now, alive_fn=alive_only({4242}),
+                                    http_ok=True, lock_retry_attempts=10, lock_retry_delay=0.03)
+        finally:
+            t.join(timeout=5)
+        self.assertTrue(res["ok"], res)
+        self.assertIsNone(res["stale_lock"])
+        self.assertNotIn("gateway_lock_pid_unreadable", res["reasons"])
 
 
 class TestWorkerIntake(unittest.TestCase):
@@ -206,7 +299,8 @@ class TestRecoveryPlanAndCli(unittest.TestCase):
         home = make_home(self.base, now=time.time(), pid=dead, lock_pid=dead)
         rdir = make_router(self.base, now=time.time(), pid=dead)
         alive = subprocess.run([sys.executable, str(MOD_PATH), "--router-dir", str(rdir),
-                                "--hermes-home", str(home), "--json"], capture_output=True, text=True)
+                                "--hermes-home", str(home), "--gateway-status-url", closed_port_url(),
+                                "--http-timeout", "1", "--json"], capture_output=True, text=True)
         self.assertEqual(alive.returncode, 2, alive.stdout + alive.stderr)
         data = json.loads(alive.stdout)
         self.assertFalse(data["ok"])
@@ -214,15 +308,46 @@ class TestRecoveryPlanAndCli(unittest.TestCase):
         self.assertIn("worker_pid_dead:%s" % dead, data["worker"]["reasons"])
 
     def test_13b_cli_healthy_exit_zero(self):
-        # The current process pid is always alive, so this path is deterministic too.
+        # The current process pid is always alive; a local HTTP 200 stands in for /api/status.
+        me = os.getpid()
+        home = make_home(self.base, now=time.time(), pid=me, lock_pid=me)
+        rdir = make_router(self.base, now=time.time(), pid=me)
+        with StatusServer(200) as srv:
+            res = subprocess.run([sys.executable, str(MOD_PATH), "--router-dir", str(rdir),
+                                  "--hermes-home", str(home), "--gateway-status-url", srv.url,
+                                  "--json"], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        data = json.loads(res.stdout)
+        self.assertTrue(data["ok"], data)
+        self.assertNotIn("gateway_http_unreachable", data["gateway"]["reasons"])
+
+    def test_13c_cli_http_down_reports_unreachable(self):
         me = os.getpid()
         home = make_home(self.base, now=time.time(), pid=me, lock_pid=me)
         rdir = make_router(self.base, now=time.time(), pid=me)
         res = subprocess.run([sys.executable, str(MOD_PATH), "--router-dir", str(rdir),
-                              "--hermes-home", str(home), "--json"], capture_output=True, text=True)
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                              "--hermes-home", str(home), "--gateway-status-url", closed_port_url(),
+                              "--http-timeout", "1", "--json"], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
         data = json.loads(res.stdout)
-        self.assertTrue(data["ok"], data)
+        self.assertFalse(data["ok"])
+        self.assertTrue(data["gateway"]["ok"] is False)
+        self.assertIn("gateway_http_unreachable", data["gateway"]["reasons"])
+        self.assertTrue(data["worker"]["ok"], data["worker"])
+
+    def test_13d_cli_http_non_200_reports_unreachable(self):
+        me = os.getpid()
+        home = make_home(self.base, now=time.time(), pid=me, lock_pid=me)
+        rdir = make_router(self.base, now=time.time(), pid=me)
+        for status in (500, 503, 404):
+            with self.subTest(status=status), StatusServer(status) as srv:
+                res = subprocess.run([sys.executable, str(MOD_PATH), "--router-dir", str(rdir),
+                                      "--hermes-home", str(home), "--gateway-status-url", srv.url,
+                                      "--http-timeout", "1", "--json"], capture_output=True, text=True)
+                data = json.loads(res.stdout)
+                self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                self.assertIn("gateway_http_unreachable", data["gateway"]["reasons"])
+                self.assertEqual(srv.last_path, "/api/status")
 
     def test_14_live_but_unhealthy_worker_stops_before_start(self):
         home = make_home(self.base, now=self.now)

@@ -19,10 +19,13 @@ import json
 import os
 import sys
 import time
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_MAX_AGE_S = 90.0
+DEFAULT_GATEWAY_PORT = 9120
+DEFAULT_GATEWAY_STATUS_URL = "http://127.0.0.1:%d/api/status" % DEFAULT_GATEWAY_PORT
 
 
 _WIN_KERNEL32 = None
@@ -122,10 +125,47 @@ def _pid_from_pidfile(path: Path):
         return None
 
 
-def gateway_health(hermes_home, now=None, max_age_s=DEFAULT_MAX_AGE_S, alive_fn=None, http_ok=None):
+def _read_lock_pid(lock_path: Path):
+    """Read the owner pid from gateway.lock: JSON {"pid": N} or a plain integer.
+
+    Returns None when the file exists but no positive pid can be parsed.
+    """
+    lock_data = _read_json(lock_path)
+    if isinstance(lock_data, dict) and lock_data.get("pid") is not None:
+        try:
+            pid = int(lock_data["pid"])
+            return pid if pid > 0 else None
+        except Exception:
+            return None
+    try:
+        pid = int(Path(lock_path).read_text(encoding="utf-8-sig").strip())
+        return pid if pid > 0 else None
+    except Exception:
+        return None
+
+
+def probe_gateway_http(url=None, timeout=2.0):
+    """GET the gateway /api/status endpoint (stdlib only). True only on HTTP 200."""
+    url = url or DEFAULT_GATEWAY_STATUS_URL
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            code = getattr(resp, "status", None)
+            if code is None:
+                code = resp.getcode()
+            return int(code) == 200
+    except Exception:
+        return False
+
+
+def gateway_health(hermes_home, now=None, max_age_s=DEFAULT_MAX_AGE_S, alive_fn=None, http_ok=None,
+                   lock_retry_attempts=3, lock_retry_delay=0.05):
     """Inspect the Hermes gateway signals under hermes_home.
 
     http_ok: optional bool already probed by the caller (None = not probed).
+    An existing gateway.lock whose owner pid cannot be parsed (for example a partial
+    write by a just-started gateway) is retried briefly, then treated as unknown /
+    possibly live (reason gateway_lock_pid_unreadable) and never reported as stale.
     Returns {"ok", "reasons", "pid", "stale_lock", "state_age_s"}.
     """
     home = Path(hermes_home)
@@ -166,19 +206,20 @@ def gateway_health(hermes_home, now=None, max_age_s=DEFAULT_MAX_AGE_S, alive_fn=
     stale_lock = None
     lock_path = home / "gateway.lock"
     if lock_path.exists():
-        lock_pid = None
-        lock_data = _read_json(lock_path)
-        if isinstance(lock_data, dict) and lock_data.get("pid") is not None:
-            try:
-                lock_pid = int(lock_data["pid"])
-            except Exception:
-                lock_pid = None
-        else:
-            try:
-                lock_pid = int(lock_path.read_text(encoding="utf-8").strip())
-            except Exception:
-                lock_pid = None
-        if lock_pid is None or not alive(lock_pid):
+        lock_pid = _read_lock_pid(lock_path)
+        attempts = max(1, int(lock_retry_attempts))
+        for _ in range(attempts - 1):
+            if lock_pid is not None or not lock_path.exists():
+                break
+            if lock_retry_delay and lock_retry_delay > 0:
+                time.sleep(lock_retry_delay)
+            lock_pid = _read_lock_pid(lock_path)
+        if lock_pid is None:
+            if lock_path.exists():
+                # Owner pid unreadable (empty or partial write by a live gateway):
+                # unknown / possibly live, never schedule the lock for removal.
+                reasons.append("gateway_lock_pid_unreadable")
+        elif not alive(lock_pid):
             stale_lock = str(lock_path)
     return {
         "ok": not reasons,
@@ -304,8 +345,10 @@ def recovery_plan(gateway, worker, router_dir, hermes_home, python_exe=None):
 
 
 def check_all(router_dir, hermes_home, now=None, max_age_s=DEFAULT_MAX_AGE_S, alive_fn=None,
-              http_ok=None, python_exe=None, include_plan=False):
-    gw = gateway_health(hermes_home, now=now, max_age_s=max_age_s, alive_fn=alive_fn, http_ok=http_ok)
+              http_ok=None, python_exe=None, include_plan=False,
+              lock_retry_attempts=3, lock_retry_delay=0.05):
+    gw = gateway_health(hermes_home, now=now, max_age_s=max_age_s, alive_fn=alive_fn, http_ok=http_ok,
+                        lock_retry_attempts=lock_retry_attempts, lock_retry_delay=lock_retry_delay)
     wk = worker_intake_health(router_dir, now=now, max_age_s=max_age_s, alive_fn=alive_fn)
     out = {"ok": gw["ok"] and wk["ok"], "gateway": gw, "worker": wk}
     if include_plan:
@@ -318,10 +361,15 @@ def main(argv=None):
     ap.add_argument("--router-dir", default=r"C:\AI\device-router")
     ap.add_argument("--hermes-home", default=r"C:\hermes\home")
     ap.add_argument("--max-age", type=float, default=DEFAULT_MAX_AGE_S)
+    ap.add_argument("--gateway-status-url", default=DEFAULT_GATEWAY_STATUS_URL,
+                    help="gateway HTTP readiness endpoint (GET /api/status, must return 200)")
+    ap.add_argument("--http-timeout", type=float, default=2.0)
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--plan", action="store_true")
     args = ap.parse_args(argv)
-    result = check_all(args.router_dir, args.hermes_home, max_age_s=args.max_age, include_plan=args.plan)
+    http_ok = probe_gateway_http(args.gateway_status_url, timeout=args.http_timeout)
+    result = check_all(args.router_dir, args.hermes_home, max_age_s=args.max_age,
+                       http_ok=http_ok, include_plan=args.plan)
     if args.json:
         print(json.dumps(result, indent=2))
     else:
