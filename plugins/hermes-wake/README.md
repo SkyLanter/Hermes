@@ -153,8 +153,8 @@ Every fired wake still must tell Boss something, even when he did not ask:
   nudge event pending (keeping the event's original kind), returns `suppressed: delivery_failed`
   with `delivery_error` and `retry_in`, and retries with a doubling backoff from
   `delivery_retry_seconds` (60 s, 120 s, 240 s, capped at 900 s). `CtxHost` records
-  `last_error` and `refused` when a core lacks the hidden seam instead of treating the wake as
-  delivered.
+  `last_error` and `refused` when the core refuses the injection, and `fallback_injections`
+  when the core takes no `hidden` keyword and the plain plugin injection was used.
 - `tests/test_wake_progress.py` is a contract test: its simulated wake turn reads the
   progress point from the prompt and echoes it, and the test asserts the prompt requires one
   plain line, forbids `[SILENT]` on that turn, and emits the line.

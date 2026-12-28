@@ -39,7 +39,18 @@ Current main, before these changes (commit 518fd62):
     OK
     EXIT=0
 
-Branch (after these changes): see logs/branch-full-tests.txt result recorded in result.md.
+Branch (after these changes, commit cf7e430):
+    python -m unittest discover -s tests
+    Ran 341 tests in 180.812s
+    OK
+    EXIT=0
+
+## Repo lint and secret scan on the branch (after the LF fix)
+
+    python .github/scripts/ci_lint.py .
+    lint ok: 107 python files compiled, 10 yaml files parsed, 217 tracked files checked
+    python .github/scripts/secret_scan.py
+    secret scan ok: 217 tracked files, 217 text files scanned, 0 hits
 
 ## Installed plugin state (read-only check on this worker host, 2026-12-28 PT)
 
