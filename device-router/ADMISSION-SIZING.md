@@ -49,14 +49,18 @@ covered jobs launched moments ago whose memory had not yet appeared in the live 
   only the cached report and never pops `reserved_gb`.
 - Reservations are held per job (`D.job_res_gb`: job id -> device + outstanding GB + launch time)
   and persisted in dispatcher-state.json (`save()`), rebuilt into `reserved_gb` on start.
-  Released two ways: (1) a free-RAM drop against a real usable report in `_set_report`, and
-  (2) when the job leaves running (`_release_job_reservation` on done, failed, needs-fix,
-  requeued, stalled, cancelled, dropped, paused) or after `RESERVATION_TTL_S` = 60 s warm-up
-  (`_reconcile_job_reservations` in `_sizing`). A job that finishes early, uses less than its
-  reservation, or gets replaced in churn never leaves a reservation stuck.
+  Persisted entries are sanitized on load: non-finite, negative or unparseable sizes are skipped
+  and dropped from the ledger. Released two ways: (1) a free-RAM drop against a real usable
+  report in `_set_report`, and (2) when the job leaves running (`_release_job_reservation` on
+  done, failed, needs-fix, requeued, stalled, cancelled, dropped, paused) or after
+  `RESERVATION_TTL_S` = 60 s warm-up (`_reconcile_job_reservations` in `_sizing`; a missing,
+  non-numeric or non-finite timestamp counts as expired). A job that finishes early, uses less
+  than its reservation, or gets replaced in churn never leaves a reservation stuck.
 - The release baseline `D.last_free_gb` never rises while reservations are outstanding
   (`min(base, new_free)`), so a RAM rise followed by a fall cannot release the same
-  reservation twice; the baseline resets once the reservation reaches zero.
+  reservation twice; the baseline resets once the reservation reaches zero. The baseline also
+  records its total-RAM basis (`D.last_free_meta`): a percent-derived baseline is rescaled when
+  the device total/hint changes, so both sides of the drop use the same total.
 - `_set_report` derives the device `ram_total_gb` hint (arg or config) and passes the same
   hint to `report_mem_gb` for both the new report and the previous baseline, so percent-only
   reports release the right amount on 8 GB and 32 GB workers.
@@ -76,8 +80,9 @@ covered jobs launched moments ago whose memory had not yet appeared in the live 
   NaN/Inf counts as 0. `can_take()` uses the safe percent from `admission_sizing()`.
 - `has_live_worker()` with `wait_for_finish=False` returns True for an alive, eligible
   worker under its config cap (the #80 rule); with `wait_for_finish=True` it returns True
-  only when a running job can free RAM or a sized slot exists, so an idle worker at/over
-  the gate returns False (round 2 finding 3).
+  only when a running job with a usable RAM reading can free RAM or a sized slot exists, so
+  an idle worker at/over the gate or a worker with an unusable report returns False (round 2
+  finding 3, round 4 finding 5).
 - The one-at-a-time wait-loop fallback refresh uses the remaining deadline as `timeout_s`,
   `only_alive` + `wait_candidates`, skips and records failed ids, and rechecks PAUSED/STOP/enabled
   before every launch.
@@ -89,6 +94,8 @@ covered jobs launched moments ago whose memory had not yet appeared in the live 
   11-27 cover missing/unparseable ram, failure-path reservation retention, total hints on
   8/32 GB workers, wait_for_finish, job-exit release, quick-fail and small-drop ledger
   release, churn TTL expiry, config sanitize, restart persistence, oscillation baseline,
-  input bounds).
+  input bounds; round 4 tests 28-32 cover invalid ledger timestamps, non-finite persisted
+  reservations, total-hint rescale, running job with unusable report, and rise/fall/exit/fall
+  release idempotence).
 - Updated: existing tests that asserted the removed fixed 14 cap and "no reserve" rules
   (`test_parallel_dispatch.py`, `test_two_worker_memory_model.py`, `test_same_pass_launch.py`).

@@ -709,6 +709,98 @@ class Round3FixTests(unittest.TestCase):
         self.assertAlmostEqual(d2.reserved_gb["nuc2"], 0.35, places=6)
 
 
+class Round4FixTests(unittest.TestCase):
+    """DeepSeek review findings on head d1694d6: missing/invalid ledger timestamps, non-finite
+    persisted reservations, total-hint change between readings, running job with unusable report,
+    and rise -> fall -> exit -> fall release idempotence."""
+
+    def _env(self, jobs=None):
+        env = Env(SizeModel(50.0, 0.35), jobs if jobs is not None else [])
+        self.addCleanup(env.close)
+        return env
+
+    def test_28_reconcile_expires_missing_or_invalid_timestamp(self):
+        env = self._env([])
+        d, cfg = env.d, env.cfg
+        for bad_t in (None, "bad", float("nan"), float("inf")):
+            j = mkjob("t_%r" % (bad_t,))
+            j["state"] = "running"
+            d.jobs[j["id"]] = j
+            d._reserve_for_job(cfg, j, "nuc2")
+            self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.35, places=6)
+            d.job_res_gb[j["id"]]["t"] = bad_t
+            d._reconcile_job_reservations()
+            self.assertNotIn("nuc2", d.reserved_gb, bad_t)
+            self.assertNotIn(j["id"], d.job_res_gb, bad_t)
+
+    def test_29_init_skips_nonfinite_persisted_reservations(self):
+        env = self._env([])
+        state = {
+            "jobs": {}, "last_launch": {},
+            "job_res_gb": {
+                "ok": {"device": "nuc2", "gb": 0.35, "t": time.time()},
+                "inf": {"device": "nuc2", "gb": float("inf"), "t": time.time()},
+                "nan": {"device": "nuc2", "gb": float("nan"), "t": time.time()},
+                "neg": {"device": "nuc2", "gb": -2.0, "t": time.time()},
+                "bad": {"device": "nuc2", "gb": "x", "t": time.time()},
+            },
+        }
+        (env.tmp / "base" / "dispatcher-state.json").write_text(
+            __import__("json").dumps(state), encoding="utf-8")
+        d2 = disp.D()
+        self.assertEqual(list(d2.job_res_gb.keys()), ["ok"])
+        self.assertAlmostEqual(d2.reserved_gb["nuc2"], 0.35, places=6)
+
+    def test_30_set_report_rescales_baseline_when_total_hint_changes(self):
+        env = self._env([])
+        d = env.d
+        d._set_report("nuc2", {"ram": 50.0, "worker_alive": True}, total_hint=16.0)
+        self.assertAlmostEqual(d.last_free_gb["nuc2"], 8.0, places=6)
+        d.reserved_gb["nuc2"] = 1.05
+        # Same 50% reading, now on an 8 GB basis: free 4.0, baseline rescaled 8.0 -> 4.0, no drop.
+        d._set_report("nuc2", {"ram": 50.0, "worker_alive": True}, total_hint=8.0)
+        self.assertAlmostEqual(d.last_free_gb["nuc2"], 4.0, places=6)
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 1.05, places=6)
+        # 60% on 8 GB = 3.2 free: real 0.8 GB drop releases 0.8.
+        d._set_report("nuc2", {"ram": 60.0, "worker_alive": True}, total_hint=8.0)
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.25, places=6)
+
+    def test_31_has_live_worker_running_job_with_unusable_report_false(self):
+        env = self._env([mkjob("r0")])
+        d, cfg = env.d, env.cfg
+        j = d.jobs["r0"]
+        j["state"] = "running"; j["device"] = "nuc2"
+        d.reports["nuc2"] = {"worker_alive": True, "ram": None, "at": 10.0}
+        self.assertFalse(d.has_live_worker(cfg, wait_for_finish=True))
+        d.reports["nuc2"] = {"worker_alive": True, "ram": 95.0, "ram_total_gb": 16.0, "at": 10.0}
+        self.assertTrue(d.has_live_worker(cfg, wait_for_finish=True))
+
+    def test_32_rise_fall_exit_fall_no_double_release(self):
+        env = self._env([mkjob("x0")])
+        d = env.d
+        j = d.jobs["x0"]
+        j["state"] = "running"; j["device"] = "nuc2"
+        d.job_res_gb = {"x0": {"device": "nuc2", "gb": 0.70, "t": time.time()}}
+        d.reserved_gb = {"nuc2": 0.70}
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 8.0})
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 7.65})
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.35, places=6)
+        self.assertAlmostEqual(d.job_res_gb["x0"]["gb"], 0.35, places=6)
+        # Rise while reservations outstanding: baseline must not rise, no release.
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 8.0})
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.35, places=6)
+        self.assertAlmostEqual(d.last_free_gb["nuc2"], 7.65, places=6)
+        # Job exits: remaining 0.35 released once, ledger empty.
+        j["state"] = "done"
+        d._reconcile_job_reservations()
+        self.assertNotIn("nuc2", d.reserved_gb)
+        self.assertFalse(d.job_res_gb)
+        # Another fall after exit must not release anything or go negative.
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 7.0})
+        self.assertNotIn("nuc2", d.reserved_gb)
+        self.assertFalse(d.job_res_gb)
+
+
 def main():
     print("dispatcher copy:", STAGED)
     print("dispatcher.py bytes:", (STAGED / "device-router" / "dispatcher.py").stat().st_size)

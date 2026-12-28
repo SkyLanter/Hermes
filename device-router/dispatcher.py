@@ -796,13 +796,20 @@ class D:
         self.reports = {}
         self.job_res_gb = st.get("job_res_gb", {}) if isinstance(st.get("job_res_gb"), dict) else {}
         self.reserved_gb = {}                   # device -> admitted job RAM not yet visible in a live reading
-        for ent in self.job_res_gb.values():
+        clean_ledger = {}
+        for jid, ent in self.job_res_gb.items():
+            if not isinstance(ent, dict):
+                continue
             try:
                 dev = ent.get("device"); gb = float(ent.get("gb") or 0.0)
             except (AttributeError, TypeError, ValueError):
                 continue
-            if dev and gb > 0:
+            # Persisted state is untrusted input: skip non-finite/negative sizes so an inf or NaN
+            # entry can never make reserved_gb infinite (and unreleasable).
+            if dev and math.isfinite(gb) and gb > 0:
+                clean_ledger[jid] = ent
                 self.reserved_gb[dev] = self.reserved_gb.get(dev, 0.0) + gb
+        self.job_res_gb = clean_ledger
         self.down_since = {}
         self.dropped_reports = set()
         self.last_status_post = 0
@@ -1379,12 +1386,13 @@ class D:
             j = jobs.get(jid)
             ent = ledger.get(jid) or {}
             t = ent.get("t")
-            expired = False
-            if t is not None:
-                try:
-                    expired = (now - float(t)) > RESERVATION_TTL_S
-                except (TypeError, ValueError):
-                    expired = False
+            # A missing, non-numeric or non-finite timestamp cannot prove the entry is fresh, so
+            # treat it as expired: a corrupted persisted entry must never hold a reservation forever.
+            try:
+                tf = float(t)
+                expired = (not math.isfinite(tf)) or (now - tf) > RESERVATION_TTL_S
+            except (TypeError, ValueError):
+                expired = True
             if j is None or j.get("state") != "running" or expired:
                 self._release_job_reservation(jid)
 
@@ -1921,6 +1929,8 @@ class D:
             return
         if not hasattr(self, "last_free_gb"):
             self.last_free_gb = {}
+        if not hasattr(self, "last_free_meta"):
+            self.last_free_meta = {}
         # Only a real, usable report can release reservations, measured against the last usable
         # free-RAM reading on this worker (kept across dropped or unusable reports).
         if report_has_ram_reading(rep):
@@ -1931,12 +1941,29 @@ class D:
                     hint = dev.get("ram_total_gb")
                 except Exception:
                     hint = None
-            _, nf = report_mem_gb(rep, hint)
+            total, nf = report_mem_gb(rep, hint)
+            src = "bytes" if _explicit_free_gb(rep) is not None else "pct"
             base = self.last_free_gb.get(name)
+            base_meta = self.last_free_meta.get(name) or {}
             if base is None:
                 prev = self.reports.get(name)
                 if prev is not None and report_has_ram_reading(prev):
-                    _, base = report_mem_gb(prev, hint)
+                    prev_total, base = report_mem_gb(prev, hint)
+                    prev_src = "bytes" if _explicit_free_gb(prev) is not None else "pct"
+                    base_meta = {"total": prev_total, "src": prev_src}
+            if base is not None:
+                # Keep both sides of the drop on the same total-RAM basis: a percent-derived
+                # baseline is rescaled when the device total/hint changes; an explicit-bytes
+                # baseline is already absolute GB.
+                old_total = base_meta.get("total")
+                try:
+                    old_total = float(old_total) if old_total is not None else None
+                except (TypeError, ValueError):
+                    old_total = None
+                if (old_total and old_total > 0 and abs(old_total - total) > 1e-9
+                        and base_meta.get("src") == "pct"):
+                    base = max(0.0, min(total, base * total / old_total))
+                    base_meta = {"total": total, "src": "pct"}
             if base is not None and self.reserved_gb.get(name, 0.0) > 0:
                 cur = self.reserved_gb.get(name, 0.0)
                 drop = max(0.0, base - nf)
@@ -1952,9 +1979,15 @@ class D:
             # must not let a later fall release the same reservation again (RAM oscillation).
             still = self.reserved_gb.get(name, 0.0)
             if still > 0 and base is not None:
-                self.last_free_gb[name] = min(base, nf)
+                if base <= nf:
+                    self.last_free_gb[name] = base
+                    self.last_free_meta[name] = base_meta or {"total": total, "src": src}
+                else:
+                    self.last_free_gb[name] = nf
+                    self.last_free_meta[name] = {"total": total, "src": src}
             else:
                 self.last_free_gb[name] = nf
+                self.last_free_meta[name] = {"total": total, "src": src}
         self.reports[name] = rep
 
     def _drop_report(self, name):
@@ -2073,11 +2106,11 @@ class D:
             return True
         # wait_for_finish=True: only wait for a worker that can actually change in a short wait.
         if running > 0:
-            if wait_for_finish:
-                return True  # the running job may finish and free RAM during the wait
-            if rep is not None:
-                return bool(report_has_ram_reading(rep) and self._sizing(c, name, rep)["slots"] > 0)
-            return False
+            if rep is None:
+                return bool(allow_dropped)  # dropped report is re-read once during the wait
+            # A running job can free room, but only when the report carries a usable RAM reading;
+            # an unusable report cannot admit anything after the wait, so do not spin on it.
+            return report_has_ram_reading(rep)
         if rep is not None:
             return bool(report_has_ram_reading(rep) and self._sizing(c, name, rep)["slots"] > 0)
         return bool(allow_dropped)
