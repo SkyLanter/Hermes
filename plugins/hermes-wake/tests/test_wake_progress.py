@@ -262,6 +262,18 @@ class WakeProgressTest(B.EngineBase):
         self.assertEqual(second["reason"], "restart")
         self.assertFalse(e.restart_pending)
 
+    def test_14_many_delivery_failures_cap_backoff_without_overflow(self):
+        sink = B.Sink(ok=False)
+        now = [B.pt_ts(20, 0)]
+        e = self.engine_for(sink, now)
+        e.poll()
+        e.delivery_failures = 2000
+        e.nudge("boss_message:many", "boss message")
+        now[0] += 1
+        out = e.poll()
+        self.assertEqual(out["suppressed"], "delivery_failed")
+        self.assertEqual(out["retry_in"], 900.0)
+
 
 if __name__ == "__main__":
     unittest.main()

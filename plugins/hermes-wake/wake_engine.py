@@ -1356,7 +1356,7 @@ class WakeEngine:
             # core never retries every minute forever.
             base = float(self.cfg.get("delivery_retry_seconds") or DELIVERY_RETRY_SECONDS)
             self.delivery_failures += 1
-            retry = min(base * (2 ** (self.delivery_failures - 1)), 900.0)
+            retry = min(base * (2 ** min(self.delivery_failures - 1, 20)), 900.0)
             self.delivery_retry_at = now + retry
             err = ""
             try:
