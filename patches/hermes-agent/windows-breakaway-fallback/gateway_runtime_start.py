@@ -10,7 +10,6 @@ import sys
 
 from hermes_cli._subprocess_compat import (
     _WINDOWS_GATEWAY_BREAKAWAY_ENV,
-    windows_detach_flags_without_breakaway,
     windows_detach_popen_kwargs,
 )
 from hermes_cli.gateway_launchd_runtime import GatewayJob, start_gateway_job
@@ -28,6 +27,23 @@ reap_in_background = getattr(
     "reap_in_background",
     _noop_reap_in_background,
 )
+
+_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+
+
+def _windows_detach_flags_without_breakaway() -> int:
+    """Detach flags with no job breakaway, guarded for installs whose compat module lacks the helper.
+
+    Version drift must never stop this module from importing: if
+    ``hermes_cli._subprocess_compat.windows_detach_flags_without_breakaway`` is missing, strip
+    ``CREATE_BREAKAWAY_FROM_JOB`` from the normal detach flags locally.
+    """
+    compat = importlib.import_module("hermes_cli._subprocess_compat")
+    helper = getattr(compat, "windows_detach_flags_without_breakaway", None)
+    if helper is not None:
+        return helper()
+    kwargs = windows_detach_popen_kwargs()
+    return kwargs.get("creationflags", 0) & ~_CREATE_BREAKAWAY_FROM_JOB
 
 
 # A detached gateway claiming any of these believes the service launched it: it skips the
@@ -140,7 +156,11 @@ def on_demand_run_flags(sessions_only: bool = False) -> tuple[str, ...]:
 
 def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: bool = False,
                             force: bool = False, sessions_only: bool = False) -> subprocess.Popen | GatewayJob:
-    """Request a daemon, not readiness. Refuse Windows no-breakaway fallback.
+    """Request a daemon, not readiness.
+
+    On Windows, if the detached spawn is refused with access denied (WinError 5) because the
+    parent job object forbids ``CREATE_BREAKAWAY_FROM_JOB``, retry once without the breakaway
+    bit so the gateway starts inside the parent job instead of failing the start.
 
     No --replace, persistence, login changes, elevation, shell, or inherited stdio.
     The gateway runtime's own exclusive ownership fence arbitrates racing starts.
@@ -205,6 +225,11 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
         except OSError as exc:
             if sys.platform != "win32":
                 raise RuntimeStartError("spawn_failed", detail=os_refusal(exc)) from exc
+            # Only the job object's breakaway refusal (access denied) can be cured by dropping
+            # CREATE_BREAKAWAY_FROM_JOB. Any other spawn error (missing interpreter, bad path,
+            # WinError 2) is reported at once, never retried or blamed on breakaway.
+            if not _is_breakaway_access_denied(exc):
+                raise RuntimeStartError("spawn_failed", detail=os_refusal(exc)) from exc
             # Windows may deny CREATE_BREAKAWAY_FROM_JOB (WinError 5) when the parent sits in a
             # job object such as a worker job under Task Scheduler. Retry once without the
             # breakaway bit so the gateway still starts inside the parent's job.
@@ -213,14 +238,26 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
                 child = subprocess.Popen(command, cwd=root, env=env, close_fds=True,
                                          stdin=subprocess.DEVNULL, stdout=output, stderr=output,
                                          # detached-spawn: ok, same launch without breakaway
-                                         creationflags=windows_detach_flags_without_breakaway())
+                                         creationflags=_windows_detach_flags_without_breakaway())
             except OSError as exc2:
-                raise RuntimeStartError("windows_breakaway_unavailable",
-                                        detail=os_refusal(exc2)) from exc2
+                first = os_refusal(exc) or "breakaway refused"
+                second = os_refusal(exc2) or "unknown error"
+                raise RuntimeStartError(
+                    "windows_breakaway_unavailable",
+                    detail=f"breakaway refused ({first}); retry without breakaway also failed ({second})",
+                ) from exc2
     # The caller only polls the daemon while it starts. A dashboard or attached client can outlive
     # an idle-exit daemon, which would then stay a zombie of that client.
     reap_in_background(child)
     return child
+
+
+def _is_breakaway_access_denied(exc: OSError) -> bool:
+    """True only for Windows' access-denied refusal of ``CREATE_BREAKAWAY_FROM_JOB``."""
+    if getattr(exc, "winerror", None) == 5:
+        return True
+    detail = (getattr(exc, "strerror", None) or str(exc) or "").lower()
+    return "access is denied" in detail
 
 
 def os_refusal(exc: OSError) -> str | None:

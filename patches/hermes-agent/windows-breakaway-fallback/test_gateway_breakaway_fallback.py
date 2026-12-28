@@ -39,20 +39,25 @@ def _mod(name: str, **attrs) -> types.ModuleType:
     return m
 
 
-def build_stubs() -> dict[str, types.ModuleType]:
+def build_stubs(*, with_helper: bool = True) -> dict[str, types.ModuleType]:
     stubs: dict[str, types.ModuleType] = {}
     pkg_names = ["hermes_cli", "gateway", "terminal_backends"]
     for name in pkg_names:
         pkg = types.ModuleType(name)
         pkg.__path__ = []
         stubs[name] = pkg
-    stubs["hermes_cli._subprocess_compat"] = _mod(
-        "hermes_cli._subprocess_compat",
+    compat_attrs = dict(
         _WINDOWS_GATEWAY_BREAKAWAY_ENV="_HERMES_GATEWAY_BREAKAWAY",
         windows_detach_popen_kwargs=lambda: {"creationflags": BREAKAWAY_FLAG},
-        windows_detach_flags_without_breakaway=lambda: FALLBACK_FLAGS,
         reap_in_background=lambda _proc: None,
     )
+    if with_helper:
+        compat_attrs["windows_detach_flags_without_breakaway"] = lambda: FALLBACK_FLAGS
+    else:
+        compat_attrs["windows_detach_popen_kwargs"] = lambda: {
+            "creationflags": BREAKAWAY_FLAG | FALLBACK_FLAGS
+        }
+    stubs["hermes_cli._subprocess_compat"] = _mod("hermes_cli._subprocess_compat", **compat_attrs)
     stubs["hermes_cli.gateway_launchd_runtime"] = _mod(
         "hermes_cli.gateway_launchd_runtime", GatewayJob=object, start_gateway_job=lambda *a, **k: None
     )
@@ -105,8 +110,8 @@ class BreakawayFallbackTest(unittest.TestCase):
         exc.winerror = 5
         return exc
 
-    def _run(self, platform: str, popen):
-        stubs = build_stubs()
+    def _run(self, platform: str, popen, *, with_helper: bool = True):
+        stubs = build_stubs(with_helper=with_helper)
         saved = {k: sys.modules.get(k) for k in stubs}
         try:
             module = load_module(stubs)
@@ -165,8 +170,36 @@ class BreakawayFallbackTest(unittest.TestCase):
         _result, error, calls = self._run("win32", popen)
         self.assertIsNotNone(error)
         self.assertEqual(error.reason, "windows_breakaway_unavailable")
+        self.assertIn("breakaway refused", error.detail or "")
         self.assertIn("WinError 5", error.detail or "")
+        self.assertIn("retry without breakaway also failed", error.detail or "")
+        self.assertIsInstance(error.__cause__, PermissionError)
         self.assertEqual(len(calls), 2)
+
+    def test_windows_non_access_denied_error_raises_spawn_failed_without_retry(self):
+        def popen(_argv, _kwargs):
+            exc = FileNotFoundError(2, "The system cannot find the file specified")
+            exc.winerror = 2
+            raise exc
+
+        _result, error, calls = self._run("win32", popen)
+        self.assertIsNotNone(error)
+        self.assertEqual(error.reason, "spawn_failed")
+        self.assertIn("WinError 2", error.detail or "")
+        self.assertEqual(len(calls), 1)
+
+    def test_helper_missing_imports_and_strips_breakaway_from_normal_flags(self):
+        def popen(_argv, kwargs):
+            flags = kwargs.get("creationflags", 0)
+            if flags & BREAKAWAY_FLAG:
+                raise self._denied()
+            return FakeProc()
+
+        result, error, calls = self._run("win32", popen, with_helper=False)
+        self.assertIsNone(error)
+        self.assertIsInstance(result, FakeProc)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]["kwargs"]["creationflags"], FALLBACK_FLAGS & ~BREAKAWAY_FLAG)
 
     def test_first_spawn_success_does_not_retry(self):
         result, error, calls = self._run("win32", lambda _argv, _kwargs: FakeProc())
