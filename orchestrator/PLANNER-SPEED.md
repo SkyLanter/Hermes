@@ -122,8 +122,9 @@ a sub-second watch plus a reconciliation sweep:
   is reclaimed too; a claim held by a live process is not actionable (no busy loop).
   Duplicate work ids are planned once.
 - Watcher cadence: the 1 s reconciliation sweep also ticks while a plan is RUNNING or a
-  report is due (`orchestrator.pending_work`), so finished results advance the next phase,
-  summaries and queued report sends run even with an empty inbox. The pending check runs only
+  report is due (`orchestrator.pending_work`), so finished results advance the next phase
+  and summaries run even with an empty inbox. An unsent, due item in `orchestrator/reports`
+  also triggers a tick, but nothing in this tree sends it. The pending check runs only
   when a tick could follow (snapshot changed or sweep due), never on every 0.2 s poll.
   BLOCKED plans are revisited at a slow cadence (`BLOCKED_TICK_INTERVAL_S = 30`,
   `blocked_interval`), never every second: one stuck blocked plan no longer ticks and logs
@@ -165,8 +166,9 @@ a sub-second watch plus a reconciliation sweep:
 - `retry_later` in `orchestrator/orchestrator.py` writes a report retry mark (0.5, 1,
   2, 4 s, then doubling to the 6 h cap `REPORT_RETRY_MAX_S`); `due` and `pending_work`
   honour it. These are tested helpers only: nothing in production calls `retry_later`,
-  and `send_reports` only appends to the vault note. `tests/base_orchestrator.py` is an
-  older baseline with its own 60 s-based `retry_later`.
+  and `send_reports` only appends to the vault note and queues merged-PR items into
+  `orchestrator/reports`; nothing in this tree delivers them. `tests/base_orchestrator.py`
+  is an older baseline with its own 60 s-based `retry_later`.
 - Proactive manager-outage retry mark: the first three tries use `retry_delay` (base
   0.35 s, doubling to a 2.0 s cap, up to 0.25 s jitter, hard ceiling 5.0 s;
   `retry-config.json` values are clamped to the 5.0 s ceiling). Later tries wait 60, 120,
