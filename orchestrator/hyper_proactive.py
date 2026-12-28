@@ -25,8 +25,13 @@ MAX_JOBS_PER_DEVICE = 14
 RAM_GATE_PCT = 92.0
 # A queue file younger than this may still be syncing or waiting for the dispatcher intake; anything
 # older has been passed over by intake and is a stale orphan that must not hold a worker slot.
-# Matches QUEUE_SETTLE_S in device-router/dispatcher.py.
-QUEUE_SETTLE_S = 3.0
+# Imported from the single shared source device-router/queue_settle.py (dispatcher uses the same).
+import importlib.util as _importlib_util
+_QUEUE_SETTLE_FILE = Path(__file__).resolve().parents[1] / "device-router" / "queue_settle.py"
+_queue_settle_spec = _importlib_util.spec_from_file_location("queue_settle", str(_QUEUE_SETTLE_FILE))
+_queue_settle_mod = _importlib_util.module_from_spec(_queue_settle_spec)
+_queue_settle_spec.loader.exec_module(_queue_settle_mod)
+QUEUE_SETTLE_S = _queue_settle_mod.QUEUE_SETTLE_S
 _RAM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%\s*ram", re.I)
 _JOBS_RE = re.compile(r"(\d+)\s*jobs?\b", re.I)
 
@@ -219,6 +224,7 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
         return bool(stem) and not passed.get(stem) and stem not in retired and stem not in exhausted
 
     in_flight_stems = {b["stem"] for b in briefs if b.get("queued") and _live(b["stem"])}
+    counted_file_stems = set()  # queue files counted in in_flight (fresh, live, reserved a slot)
     try:
         for f in Path(queue).glob("*.md"):
             if not _live(f.stem):
@@ -232,6 +238,7 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
                 # over (stale or orphaned file), so it is not queued work and never holds a slot.
                 continue
             in_flight_stems.add(f.stem)
+            counted_file_stems.add(f.stem)
     except OSError:
         pass
     in_flight = len(in_flight_stems)
@@ -246,9 +253,11 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
 
     def _start(host, b):
         target = Path(queue) / (b["stem"] + ".md")
-        if target.exists():
+        if target.exists() and b["stem"] in counted_file_stems:
             b["queued"] = True
-            return  # already in the queue: its slot was already reserved, never count it twice
+            return  # fresh file counted in in_flight: its slot was already reserved, never count it twice
+        # Missing file, or a stale/uncounted leftover that held no slot: write (overwrite) it and
+        # take a slot so the piece is actually queued and its room is decremented.
         write_brief(b, target)
         if log:
             log(f"QUEUED {b['stem']} (room {room[0]}/{room_limit})")

@@ -277,6 +277,75 @@ class DispatchTest(unittest.TestCase):
             self.assertEqual(out, ["o-x-p1s1"])  # stale orphan file did not consume the only slot
             self.assertEqual(len(list(q.glob("*.md"))), 2)
 
+    def test_stale_queue_file_for_live_piece_is_rewritten_and_dispatched(self):
+        with tempfile.TemporaryDirectory() as td:
+            q = Path(td)
+            target = q / "o-x-p1s1.md"
+            target.write_text("stale old brief", encoding="utf-8")
+            old = time.time() - hp.QUEUE_SETTLE_S - 60
+            os.utime(target, (old, old))
+            plan = self._plan(2)
+            health = {"ok": True, "workers": ["nuc2"], "why": "ok"}
+            calls = []
+
+            def writer(b, t):
+                calls.append(b["stem"])
+                t.write_text("brief " + b["stem"], encoding="utf-8")
+
+            out = hp.dispatch_ready(plan, {}, q, writer, slots=1, health=health)
+            self.assertEqual(out, ["o-x-p1s1"])
+            self.assertEqual(calls, ["o-x-p1s1"])
+            self.assertEqual(target.read_text(encoding="utf-8"), "brief o-x-p1s1")
+            self.assertTrue(plan["briefs"][0]["queued"])
+            self.assertFalse((q / "o-x-p1s2.md").exists())  # room was decremented: one slot only
+
+    def test_fresh_in_flight_queue_file_early_returns_without_rewrite(self):
+        with tempfile.TemporaryDirectory() as td:
+            q = Path(td)
+            target = q / "o-x-p1s1.md"
+            target.write_text("existing live brief", encoding="utf-8")
+            plan = self._plan(1)
+            health = {"ok": True, "workers": ["nuc2"], "why": "ok"}
+            calls = []
+
+            def writer(b, t):
+                calls.append(b["stem"])
+                t.write_text("brief " + b["stem"], encoding="utf-8")
+
+            out = hp.dispatch_ready(plan, {}, q, writer, slots=2, health=health)
+            self.assertEqual(out, [])  # p1 already in flight: early return, no new queue entry
+            self.assertEqual(calls, [])
+            self.assertEqual(target.read_text(encoding="utf-8"), "existing live brief")
+            self.assertTrue(plan["briefs"][0]["queued"])
+            self.assertEqual(list(q.glob("*.md")), [target])
+
+    def test_settle_threshold_derives_from_shared_constant(self):
+        import importlib.util, inspect
+        repo = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location("settle_const", str(repo / "device-router" / "queue_settle.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(hp.QUEUE_SETTLE_S, mod.QUEUE_SETTLE_S)
+        self.assertIn("from queue_settle import QUEUE_SETTLE_S",
+                      (repo / "device-router" / "dispatcher.py").read_text(encoding="utf-8"))
+        self.assertNotRegex(inspect.getsource(hp), r"QUEUE_SETTLE_S\s*=\s*3\.0")
+        with tempfile.TemporaryDirectory() as td:
+            q = Path(td)
+            f = q / "o-x-p1s1.md"
+            f.write_text("waiting", encoding="utf-8")
+            plan = self._plan(1)
+            health = {"ok": True, "workers": ["nuc2"], "why": "ok"}
+            mtime = time.time()
+            os.utime(f, (mtime, mtime))
+            inside = mtime + hp.QUEUE_SETTLE_S - 0.5
+            self.assertEqual(hp.dispatch_ready(plan, {}, q, lambda b, t: t.write_text("x"),
+                                               slots=1, health=health, now=inside), [])
+            os.utime(f, (mtime, mtime))
+            outside = mtime + hp.QUEUE_SETTLE_S + 0.5
+            out = hp.dispatch_ready(plan, {}, q, lambda b, t: t.write_text("x"),
+                                    slots=1, health=health, now=outside)
+            self.assertEqual(out, ["o-x-p1s1"])
+
     def test_live_queue_file_from_another_plan_still_reserves_a_slot(self):
         with tempfile.TemporaryDirectory() as td:
             q = Path(td)
