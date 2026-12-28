@@ -9,13 +9,24 @@ import sys
 
 from hermes_cli._subprocess_compat import (
     _WINDOWS_GATEWAY_BREAKAWAY_ENV,
-    windows_detach_flags_without_breakaway,
     windows_detach_popen_kwargs,
 )
 from hermes_cli.gateway_launchd_runtime import GatewayJob, start_gateway_job
 from hermes_cli.gateway_runtime_service import RuntimeStartError, remaining
 from hermes_cli._spawn_fallback import spawn_detached_with_fallback
 from hermes_cli._startup_fast import project_root_str
+
+
+# Windows CREATE_BREAKAWAY_FROM_JOB: the bit a job object without
+# JOB_OBJECT_LIMIT_BREAKAWAY_OK refuses with WinError 5. Cleared locally from
+# windows_detach_popen_kwargs() so this module imports against a base
+# _subprocess_compat that has no windows_detach_flags_without_breakaway helper.
+_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+
+
+def _fallback_detach_flags(detach_kwargs: dict) -> int:
+    """``detach_kwargs["creationflags"]`` with CREATE_BREAKAWAY_FROM_JOB cleared."""
+    return int(detach_kwargs.get("creationflags", 0)) & ~_CREATE_BREAKAWAY_FROM_JOB
 
 
 def _noop_reap_in_background(_proc: subprocess.Popen) -> None:
@@ -203,10 +214,11 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
             # Windows may refuse CREATE_BREAKAWAY_FROM_JOB (WinError 5) when the parent sits
             # in a job object without JOB_OBJECT_LIMIT_BREAKAWAY_OK (device-router worker
             # jobs); the helper retries once without the breakaway bit, inside that job.
+            detach_kwargs = windows_detach_popen_kwargs()
             child = spawn_detached_with_fallback(
                 command, cwd=root, env=env, stdio=output,
-                detach_kwargs=windows_detach_popen_kwargs(),
-                fallback_flags=windows_detach_flags_without_breakaway(),
+                detach_kwargs=detach_kwargs,
+                fallback_flags=_fallback_detach_flags(detach_kwargs),
                 on_fallback=lambda: env.__setitem__(_WINDOWS_GATEWAY_BREAKAWAY_ENV, "0"))
         except OSError as exc:
             # WinError 5 that survived the fallback means the job refused even the in-job launch.
