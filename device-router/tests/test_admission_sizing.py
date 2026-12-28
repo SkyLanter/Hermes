@@ -356,6 +356,112 @@ class ReviewFixTests(unittest.TestCase):
         self.assertAlmostEqual(d.reserved_gb.get("nuc2", 0.0), 0.70, places=6)
 
 
+class Round2FixTests(unittest.TestCase):
+    """Round 2 DeepSeek review findings on PR 98: safe ram parse in can_take/has_live_worker,
+    total-hint consistency in _set_report, and wait_for_finish with zero running jobs."""
+
+    def test_16_can_take_non_numeric_or_none_ram_with_free_bytes_does_not_raise(self):
+        env = Env(SizeModel(50.0, 0.32), [])
+        self.addCleanup(env.close)
+        d, cfg = env.d, env.cfg
+        now = time.time() + 100
+        for rep in ({"worker_alive": True, "at": now, "ram": None, "ram_total_gb": 16.0, "mem_free_gb": 4.0},
+                    {"worker_alive": True, "at": now, "ram": "n/a", "ram_total_gb": 16.0, "free_gb": 4.0},
+                    {"worker_alive": True, "at": now, "ram": None, "ram_total_gb": 16.0, "ram_avail_gb": 4.0}):
+            d.reports["nuc2"] = dict(rep)
+            ok, why = d.can_take(cfg, "nuc2")
+            self.assertTrue(ok, (rep, why))
+            self.assertEqual(why, "ok")
+            self.assertTrue(d.has_live_worker(cfg), "has_live_worker must not raise on %r" % (rep,))
+            sz = d._sizing(cfg, "nuc2")
+            self.assertAlmostEqual(sz["ram"], 75.0, places=6, msg=rep)
+        # Derived percent at/over the 92% gate still refuses cleanly from free bytes alone.
+        for rep in ({"worker_alive": True, "at": now, "ram": None, "ram_total_gb": 16.0, "mem_free_gb": 1.0},
+                    {"worker_alive": True, "at": now, "ram": "n/a", "ram_total_gb": 16.0, "free_gb": 1.0}):
+            d.reports["nuc2"] = dict(rep)
+            ok, why = d.can_take(cfg, "nuc2")
+            self.assertFalse(ok, rep)
+            self.assertIn("RAM", why)
+            self.assertIn("93.75", why)
+            self.assertFalse(d.has_live_worker(cfg), rep)
+            self.assertFalse(d.has_live_worker(cfg, wait_for_finish=True), rep)
+
+    def test_17_set_report_uses_total_hint_for_8gb_and_32gb_workers(self):
+        # 8 GB worker: a real 0.35 GB drop (4.0 -> 3.65 free) must release 0.35, not 0.70.
+        env = Env(SizeModel(50.0, 0.32), [])
+        self.addCleanup(env.close)
+        d, cfg = env.d, env.cfg
+        cfg["devices"]["nuc2"]["ram_total_gb"] = 8.0
+        d._set_report("nuc2", {"ram": 50.0, "worker_alive": True, "at": 1.0})
+        self.assertAlmostEqual(d.last_free_gb["nuc2"], 4.0, places=6)
+        d.reserved_gb["nuc2"] = 1.05
+        d._set_report("nuc2", {"ram": 54.375, "worker_alive": True, "at": 2.0})
+        self.assertAlmostEqual(d.last_free_gb["nuc2"], 3.65, places=6)
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.70, places=6)
+        # The previous baseline is also measured with the same hint (drop from prev reading).
+        env2 = Env(SizeModel(50.0, 0.32), [])
+        self.addCleanup(env2.close)
+        d2, cfg2 = env2.d, env2.cfg
+        d2.reports["nuc2"] = {"ram": 50.0, "worker_alive": True, "at": 1.0}
+        d2.reserved_gb["nuc2"] = 1.05
+        d2._set_report("nuc2", {"ram": 54.375, "worker_alive": True, "at": 2.0}, total_hint=8.0)
+        self.assertAlmostEqual(d2.last_free_gb["nuc2"], 3.65, places=6)
+        self.assertAlmostEqual(d2.reserved_gb["nuc2"], 0.70, places=6)
+        # 32 GB worker: a real 0.35 GB drop (16.0 -> 15.65 free) must release 0.35, not 0.175.
+        env3 = Env(SizeModel(50.0, 0.32), [])
+        self.addCleanup(env3.close)
+        d3, cfg3 = env3.d, env3.cfg
+        cfg3["devices"]["nuc2"]["ram_total_gb"] = 32.0
+        d3._set_report("nuc2", {"ram": 50.0, "worker_alive": True, "at": 1.0})
+        self.assertAlmostEqual(d3.last_free_gb["nuc2"], 16.0, places=6)
+        d3.reserved_gb["nuc2"] = 1.05
+        d3._set_report("nuc2", {"ram": 51.09375, "worker_alive": True, "at": 2.0})
+        self.assertAlmostEqual(d3.last_free_gb["nuc2"], 15.65, places=6)
+        self.assertAlmostEqual(d3.reserved_gb["nuc2"], 0.70, places=6)
+        # A report carrying its own ram_total_gb still wins over the hint (16 fallback would differ).
+        env4 = Env(SizeModel(50.0, 0.32), [])
+        self.addCleanup(env4.close)
+        d4 = env4.d
+        d4._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 8.0, "worker_alive": True, "at": 1.0})
+        self.assertAlmostEqual(d4.last_free_gb["nuc2"], 4.0, places=6)
+
+    def test_18_has_live_worker_wait_for_finish_needs_running_or_slot(self):
+        env = Env(SizeModel(50.0, 0.32), [])
+        self.addCleanup(env.close)
+        d, cfg = env.d, env.cfg
+        # Zero running jobs, reading at/over the 92% gate: must not claim the wait loop can open room.
+        d.reports["nuc2"] = {"worker_alive": True, "ram": 95.0, "ram_total_gb": 16.0, "at": 10.0}
+        self.assertFalse(d.has_live_worker(cfg, wait_for_finish=True))
+        self.assertFalse(d.has_live_worker(cfg, wait_for_finish=False))
+        # Same from free bytes only with a non-numeric ram field (0.5 GB free on 16 GB = 96.9%).
+        d.reports["nuc2"] = {"worker_alive": True, "ram": None, "mem_free_gb": 0.5,
+                             "ram_total_gb": 16.0, "at": 10.0}
+        self.assertFalse(d.has_live_worker(cfg, wait_for_finish=True))
+        # One running job at/over the gate: that job can finish and open room -> True.
+        j = mkjob("j0")
+        j["state"] = "running"
+        j["device"] = "nuc2"
+        d.jobs["j0"] = j
+        d.reports["nuc2"] = {"worker_alive": True, "ram": 95.0, "ram_total_gb": 16.0, "at": 10.0}
+        self.assertTrue(d.has_live_worker(cfg, wait_for_finish=True))
+        # Zero running jobs, under the gate with a sized slot: True (can take a piece directly).
+        d.jobs.pop("j0")
+        d.reports["nuc2"] = {"worker_alive": True, "ram": 50.0, "ram_total_gb": 16.0, "at": 10.0}
+        self.assertTrue(d.has_live_worker(cfg, wait_for_finish=True))
+        # The one-at-a-time wait loop exits at once instead of spinning for dispatch_wait_max_s.
+        env.patch("report", lambda name, dev: {"worker_alive": True, "ram": 95.0,
+                                               "ram_total_gb": 16.0, "at": time.time() + 100})
+        d.reports["nuc2"] = {"worker_alive": True, "ram": 95.0, "ram_total_gb": 16.0, "at": 10.0}
+        d.jobs["j1"] = mkjob("j1", queued_at=1001)
+        cfg["dispatch_wait_s"] = 0.05
+        cfg["dispatch_wait_max_s"] = 5.0
+        t0 = time.monotonic()
+        launches = d._dispatch_one_at_a_time(cfg)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(launches, 0)
+        self.assertLess(elapsed, 1.0, "wait loop spun without a running job: %.2fs" % elapsed)
+
+
 def main():
     print("dispatcher copy:", STAGED)
     print("dispatcher.py bytes:", (STAGED / "device-router" / "dispatcher.py").stat().st_size)

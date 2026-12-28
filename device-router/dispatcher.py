@@ -1068,13 +1068,15 @@ class D:
         last = float(self.last_launch.get(name, 0))
         if float(rep.get("at", 0)) <= last:
             return None, "settling"  # need a RAM reading taken AFTER the last launch on this device
-        if float(rep.get("ram", 0.0)) >= RAM_GATE_MAX:
-            return False, f"RAM {rep['ram']}% >= {RAM_GATE_MAX}%"
+        sz = self._sizing(c, name, rep, extra_reserved_gb)
+        # Use the safe percent computed by admission_sizing (handles ram None / "n/a" with an
+        # explicit free-bytes field); never re-parse rep["ram"] raw here.
+        if sz["ram"] >= RAM_GATE_MAX:
+            return False, f"RAM {sz['ram']}% >= {RAM_GATE_MAX}%"
         mj = self._config_job_cap(c, name)
         running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
         if mj is not None and running >= mj:
             return False, f"max_jobs {mj}"
-        sz = self._sizing(c, name, rep, extra_reserved_gb)
         if sz["slots"] <= 0:
             return False, (f"admission full: free {sz['free_gb']}GB, floor {sz['floor_gb']}GB "
                            f"(reserve {sz['reserve_gb']}GB, gate {RAM_GATE_MAX}%), budget {sz['budget_gb']}GB")
@@ -1682,12 +1684,14 @@ class D:
                                              "pass_score": pass_score, "min_loops": min_loops})
 
     # ---- main loop ----------------------------------------------------------------------------------------
-    def _set_report(self, name, rep):
+    def _set_report(self, name, rep, total_hint=None):
         """Store a fresh live report and release reservations by the free-RAM drop it shows.
 
         A job launched a moment ago is admitted memory on paper (reserved_gb) until a later live
         reading shows free RAM has dropped; that observed drop releases the same amount of
         reservation, so real memory is never counted twice and the 1.2 GB reserve is never crossed.
+        total_hint is the device's ram_total_gb (same hint admission_sizing uses) so a percent-only
+        report on an 8 GB or 32 GB worker derives free GB on the right total.
         """
         if not hasattr(self, "reserved_gb"):
             self.reserved_gb = {}
@@ -1699,12 +1703,19 @@ class D:
         # Only a real, usable report can release reservations, measured against the last usable
         # free-RAM reading on this worker (kept across dropped or unusable reports).
         if report_has_ram_reading(rep):
-            _, nf = report_mem_gb(rep)
+            hint = total_hint
+            if hint is None:
+                try:
+                    dev = (cfg().get("devices", {}) or {}).get(name) or {}
+                    hint = dev.get("ram_total_gb")
+                except Exception:
+                    hint = None
+            _, nf = report_mem_gb(rep, hint)
             base = self.last_free_gb.get(name)
             if base is None:
                 prev = self.reports.get(name)
                 if prev is not None and report_has_ram_reading(prev):
-                    _, base = report_mem_gb(prev)
+                    _, base = report_mem_gb(prev, hint)
             if base is not None and self.reserved_gb.get(name, 0.0) > 0:
                 drop = max(0.0, base - nf)
                 left = max(0.0, self.reserved_gb.get(name, 0.0) - drop)
@@ -1744,7 +1755,8 @@ class D:
                 self._drop_report(name)
             else:
                 self.down_since.pop(name, None)
-                self._set_report(name, rep)
+                hint = ((c.get("devices", {}) or {}).get(name) or {}).get("ram_total_gb")
+                self._set_report(name, rep, total_hint=hint)
         return got
 
     def has_live_worker(self, c, wait_for_finish=False):
@@ -1765,15 +1777,14 @@ class D:
             running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
             if mj is not None and running >= mj:
                 continue
-            if wait_for_finish:
-                return True
             # Waiting can open room when a job is already running (it may finish and free RAM) or
             # when the live reading is under the gate and the RAM sizing admits another piece.
             # A worker with zero running jobs at/over the gate and no sized slot cannot change in a
-            # short wait, so the loop does not re-probe it.
+            # short wait, so the loop does not re-probe it (also for wait_for_finish=True: a worker
+            # with running == 0 will not finish anything, so there is nothing to wait for).
             if running > 0:
                 return True
-            if report_has_ram_reading(rep) and float(rep.get("ram", 0.0)) < RAM_GATE_MAX and self._sizing(c, name, rep)["slots"] > 0:
+            if report_has_ram_reading(rep) and self._sizing(c, name, rep)["slots"] > 0:
                 return True
         return False
 
@@ -1801,13 +1812,33 @@ class D:
                     launches += 1
                     placed = True
                     rep = report(name, c["devices"].get(name, {}))  # fresh reading right after the launch
-                    self._set_report(name, rep)
+                    self._set_report(name, rep, total_hint=c["devices"].get(name, {}).get("ram_total_gb"))
                     break  # one piece per launch when batching is off; next pass re-checks live RAM
             if placed:
                 continue
             if time.monotonic() >= deadline:
                 return launches
-            if wait_s <= 0 or not self.has_live_worker(c, wait_for_finish=launches > 0):
+            if wait_s <= 0:
+                return launches
+            if not self.has_live_worker(c, wait_for_finish=launches > 0):
+                # A job might have finished since the last RAM read, so the cached at/over-gate
+                # reading can be stale. Take one fresh reading and try the queued pieces again
+                # before giving up on the wait (a worker with zero running jobs and a fresh
+                # at/over-gate reading has nothing to wait for).
+                if launches > 0:
+                    self.refresh_reports(c)
+                    for j in queued:
+                        name = self.pick(c, j)
+                        if not name:
+                            continue
+                        if self.launch(c, j, name):
+                            launches += 1
+                            rep = report(name, c["devices"].get(name, {}))
+                            self._set_report(name, rep, total_hint=c["devices"].get(name, {}).get("ram_total_gb"))
+                            placed = True
+                            break
+                    if placed:
+                        continue
                 return launches
             time.sleep(wait_s)
             self.refresh_reports(c)
