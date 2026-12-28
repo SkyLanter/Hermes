@@ -31,6 +31,91 @@ WAKE_PREFIX = "[WAKE "
 SILENT = "[SILENT]"
 PACIFIC = timezone(timedelta(hours=-8))
 PT_LABEL = "PT"
+DELIVERY_RETRY_SECONDS = 60
+
+# Human-readable wake-change keys that are safe to name in the line to Boss.
+# Anything else (ids, cost tokens, paths, free text) maps to a generic phrase.
+SAFE_CHANGE_KEYS = frozenset({
+    "queued", "router", "cron", "limits", "prs", "jobs", "goals", "nudges",
+    "sources", "manager results", "latest results", "wake note", "fleet refresh",
+})
+
+
+def _is_negative_value(v):
+    """True for values that report absence/failure rather than a positive outcome."""
+    t = str(v or "").strip().lower()
+    if not t:
+        return True
+    tok = t.split()[0]
+    if tok in ("0", "0.0", "false", "none", "no", "not", "off", "null", "never",
+               "isn't", "aren't", "wasn't", "weren't", "unmerged", "unblocked") or tok.startswith("-"):
+        return True
+    return bool(re.search(r"\b(?:not|never|without|cannot|can't|unable)\b", t))
+
+
+def _change_phrase(raw):
+    """Plain words for one wake change, no ids, paths or costs."""
+    c = str(raw or "").strip()
+    low = c.lower()
+    if not c:
+        return ""
+    # Structured prefixes first: ids and message text never reach the keyword matches.
+    if low.startswith("restart"):
+        return "I am back online"
+    if low.startswith("nudge:"):
+        kind = (low.split(":", 2)[1] if low.count(":") >= 1 else "").replace(" ", "_")
+        if kind == "handoff":
+            return "new work in the queue"
+        if kind == "result":
+            return "a job result came in"
+        if kind in ("boss_message", "direct", "timer"):
+            return "new activity"
+        return "something new came in"
+    if low.startswith("quiet_exemption:"):
+        tag = low.split(":", 1)[1]
+        return {"finished_report": "a finished job report", "due_item": "a due item",
+                "broken": "something looks broken"}.get(tag, "something needs attention")
+    if low.startswith("wake_note"):
+        return "wake note updated"
+    if low.startswith("devices.") or low.startswith("devices:"):
+        return "a device changed"
+    # For "key: old -> new" changes, judge only the new value, never the key or old value.
+    if " -> " in c:
+        new_val = c.rsplit(" -> ", 1)[1]
+    elif ":" in c:
+        new_val = c.split(":", 1)[1]
+    else:
+        new_val = c
+    vlow = new_val.strip().lower()
+    if not _is_negative_value(vlow):
+        for pattern, phrase in ((r"\bverdict\b", "a verdict came in"),
+                                (r"\bblocked\b", "something is blocked"),
+                                (r"\bconflict(?:s|ed|ing)?\b", "something is blocked"),
+                                (r"\bfail(?:s|ed|ure|ing)?\b", "something failed"),
+                                (r"\bmerge(?:d)?\b", "a pull request went through"),
+                                (r"\bboard\b", "queue movement")):
+            if re.search(pattern, vlow):
+                return phrase
+    if low.startswith("result:"):
+        return "a job result came in"
+    key = c.split(":", 1)[0].rsplit(".", 1)[-1].strip().lower()
+    key = key.replace("_", " ").replace("-", " ").strip()
+    if key in SAFE_CHANGE_KEYS:
+        return key + " changed"
+    return "something changed"
+
+
+def boss_progress_line(changes):
+    """One short plain progress point for Boss from this wake's changes."""
+    seen = []
+    for raw in changes or []:
+        phrase = _change_phrase(raw)
+        if phrase and phrase not in seen:
+            seen.append(phrase)
+    if not seen:
+        return "a routine check, with no changes"
+    return "; ".join(seen[:3])
+
 
 # Keys that tick for noise reasons and must never count as a real change.
 VOLATILE_KEYS = frozenset({
@@ -907,6 +992,9 @@ class WakeEngine:
         self.history = []
         self.had_state, self.restart_pending = False, False
         self.turn_active, self.turn_active_since = False, None
+        self.delivery_retry_at = 0.0
+        self.delivery_failures = 0
+        self._deferred_logged = set()
         self.hyper_state = {}
         self.last_act = None
         self._load_state()
@@ -1071,6 +1159,9 @@ class WakeEngine:
         if not self.baseline_done:
             return self.prime(now)
 
+        if now < self.delivery_retry_at:  # back off after a refused wake delivery
+            return None
+
         if self.restart_pending:  # restart announce
             self.restart_pending = False
             return self._fire("restart", now, False, changes=["restart: came back online"])
@@ -1080,17 +1171,39 @@ class WakeEngine:
         self.pending = []
         cd = float(self.cfg.get("nudge_cooldown_seconds") or 0)
         blocked = None
-        for ev in events:
+        for idx, ev in enumerate(events):
             ok, why = self.guard.nudge_check(ev["id"])
             if ok:
                 busy = self._turn_busy(now)
                 if not busy and not (cd and self.guard.last_wake_at and now - self.guard.last_wake_at < cd):
+                    # Keep any events not yet examined for the next poll so one firing nudge
+                    # never drops the other nudges collected in the same poll.
+                    if idx + 1 < len(events):
+                        self.pending.extend(events[idx + 1:])
+                    self._deferred_logged = {k for k in self._deferred_logged if k[0] != ev["id"]}
                     return self._fire(f"nudge:{ev['id']}", now, False,
-                                      nudge_detail=ev.get("detail", ""), event_id=ev["id"])
+                                      nudge_detail=ev.get("detail", ""), event_id=ev["id"],
+                                      event_kind=ev.get("kind", "direct"))
                 why = "turn_active" if busy else "nudge_cooldown"
+                kind = ev.get("kind", "direct")
+                if why == "turn_active" and kind in ("boss_message", "direct", "timer"):
+                    # The active turn already handles Boss's message/direct nudge: consume it
+                    # so no extra wake fires after the turn has answered.
+                    self._deferred_logged = {k for k in self._deferred_logged if k[0] != ev["id"]}
+                else:
+                    # Not fired yet: keep the event pending and let a later poll try it again,
+                    # so cooldown or a busy turn never consumes a handoff or result nudge.
+                    self.guard.seen_events.pop(ev["id"], None)
+                    if not any(str(p.get("id")) == str(ev["id"]) for p in self.pending):
+                        self.pending.append({"id": ev["id"], "detail": ev.get("detail", ""),
+                                             "kind": kind})
             blocked = {"fired": False, "reason": f"nudge:{ev['id']}", "suppressed": why, "changes": [],
                        "at": fmt_pt(now), "injected": False, "hidden": True, "sink_calls": self.sink_calls}
-            self.history.append(dict(blocked))
+            # Log a deferral once per (event, reason), not on every poll while it stays blocked.
+            dkey = (ev["id"], why)
+            if dkey not in self._deferred_logged:
+                self._deferred_logged.add(dkey)
+                self.history.append(dict(blocked))
         if blocked is not None:
             self._save_state()
             return blocked
@@ -1231,7 +1344,7 @@ class WakeEngine:
 
     # ---- one wake ---- #
     def _fire(self, reason, now, is_timer, snapshot=None, changes=None,
-              note=None, note_status="", nudge_detail="", event_id=""):
+              note=None, note_status="", nudge_detail="", event_id="", event_kind="direct"):
         block = self.guard.timer_block(now) if is_timer else None
         if block:
             return {"fired": False, "reason": reason, "suppressed": block, "changes": [],
@@ -1260,16 +1373,54 @@ class WakeEngine:
                 if "quiet_exemption:broken" not in changes:
                     changes.append("quiet_exemption:broken")
         results = _read_text(self.cfg.get("results"), int(self.cfg["max_results_chars"]))
+        progress = boss_progress_line(changes)
         prompt = self._build_prompt(reason, now, note, note_status, snapshot, changes, results)
         meta = {"hidden": True, "reason": reason, "changes": list(changes),
+                "progress_line": progress,
                 "at": datetime.fromtimestamp(now, self.tz).isoformat(timespec="seconds")}
         ok = False
         if meta.get("hidden") is True:
             try:
                 ok = bool(self.sink(prompt, meta))
-                self.sink_calls += 1
             except Exception:
                 ok = False
+            self.sink_calls += 1
+        if not ok:
+            # Sink refused or the host dropped the wake: keep the change pending so the next
+            # poll retries it. Never mark a lost wake as delivered. Each repeat failure backs
+            # off further (60 s, 120 s, 240 s, ... capped at 900 s) so a permanently refusing
+            # core never retries every minute forever.
+            base = float(self.cfg.get("delivery_retry_seconds") or DELIVERY_RETRY_SECONDS)
+            self.delivery_failures += 1
+            retry = min(base * (2 ** min(self.delivery_failures - 1, 20)), 900.0)
+            self.delivery_retry_at = now + retry
+            err = ""
+            try:
+                host = getattr(self.sink, "host", None)
+                err = str(getattr(host, "last_error", "") or "")
+            except Exception:
+                err = ""
+            if reason == "restart":
+                self.restart_pending = True
+            if is_timer:
+                # Make the timer due as soon as the delivery backoff ends so the failed
+                # timer wake is retried, not skipped for a whole interval.
+                self.last_timer_check = now - self.interval
+            if event_id and not is_timer:
+                self.guard.seen_events.pop(event_id, None)
+                # Retry the failed event first, ahead of siblings kept for the next poll,
+                # with its original kind kept so a handoff stays a handoff.
+                self.pending.insert(0, {"id": event_id, "detail": nudge_detail, "kind": event_kind})
+            res = {"fired": False, "reason": reason, "suppressed": "delivery_failed",
+                   "changes": list(changes), "at": fmt_pt(now), "note_status": note_status,
+                   "injected": False, "hidden": True, "delivery_failed": True,
+                   "delivery_error": err, "retry_in": retry, "delivery_failures": self.delivery_failures,
+                   "progress_line": progress, "note_written": False,
+                   "sink_calls": self.sink_calls}
+            self.history.append(dict(res))
+            self._save_state()
+            return res
+        self.delivery_failures = 0
         # merge-safe wake log write
         note_write, write_reason = self.notes.record_wake(
             note, now, reason, changes, checked=self._checked(snapshot), spoke=ok)
@@ -1281,7 +1432,8 @@ class WakeEngine:
         self.last_note_hash = self.notes.note_hash(note)
         res = {"fired": True, "reason": reason, "suppressed": None, "changes": changes,
                "at": fmt_pt(now), "note_status": note_status, "injected": ok,
-               "hidden": True, "note_written": note_write, "sink_calls": self.sink_calls}
+               "hidden": True, "note_written": note_write, "progress_line": progress,
+               "sink_calls": self.sink_calls}
         self.history.append(dict(res))
         self._save_state()
         return res
@@ -1298,6 +1450,7 @@ class WakeEngine:
         return body[-limit:] if len(body) > limit else body
 
     def _build_prompt(self, reason, now, note, note_status, snapshot, changes, results):
+        progress = boss_progress_line(changes)
         change_text = "\n".join("- " + str(c) for c in changes) if changes else "NO CHANGE since the last wake."
         hype = next((str(c) for c in changes if str(c).startswith("Hyper: ")), "")
         if hype:
@@ -1335,9 +1488,12 @@ class WakeEngine:
             "Task Details, Background Info and Last Session Notes sections of the wake note up to date "
             "(keep Boss's priorities and all task details).\n"
             f"{act_lines}"
-            "Then message Boss in your own words ONLY on a real event (a real change, a job finished "
-            "or blocked, or an action that changed something), one short plain line. "
-            f"If nothing real happened, reply exactly {SILENT} and nothing else.\n"
+            "5) TELL BOSS NOW (required, do not wait to be asked):\n"
+            f"- This wake fired because: {progress}.\n"
+            "- Open your reply with ONE short plain line to Boss about what changed or what you did "
+            "(a merge, a verdict, a block, queue movement), in your own words. Plain words only: no ids, "
+            "no file paths, no costs, no lists.\n"
+            f"- Never reply {SILENT}, never end with {SILENT}, and never stay silent on this wake.\n"
 
         )
 
@@ -1346,5 +1502,5 @@ __all__ = [
     "DEFAULTS", "WATCHER_FIELDS", "VOLATILE_KEYS", "PLUGIN_ID", "WAKE_PREFIX", "SILENT",
     "SmartFilter", "WakeGuard", "WakeNoteAdapter", "FileNudgeSource", "WakeEngine",
     "in_quiet_hours", "quiet_exemptions", "normalize", "stable_hash", "diff_snapshots",
-    "builtin_snapshot", "collector_snapshot", "_read_tail",
-]
+    "builtin_snapshot", "collector_snapshot", "boss_progress_line",
+    "_read_tail",]

@@ -120,6 +120,23 @@ JOBS.md flags, FLEET.md devices (the Updated line and volatile counters are nois
 and limit changes. Quiet hours exempt broken changes (`quiet_exemption:broken`) as well as
 finished reports and due items. Tests: 42 cases in `tests/test_wake_signals.py`.
 
+## Wake progress reporting to Boss without being asked
+
+Every fired wake must tell Boss something, even when he did not ask:
+- the wake prompt names the progress point and requires the reply to open with ONE short plain
+  line about what changed or what the wake did (a merge, a verdict, a block, queue movement),
+  with no ids, paths, costs or lists. It also forbids `[SILENT]` on that turn, so the hidden
+  wake turn cannot end on the silence token the gateway drops for machinery turns.
+- a refused or dropped sink no longer consumes the wake: `_fire` leaves the baseline and the
+  nudge event pending (keeping the event's original kind), returns `suppressed: delivery_failed`
+  with `delivery_error` and `retry_in`, and retries with a doubling backoff from
+  `delivery_retry_seconds` (60 s, 120 s, 240 s, capped at 900 s). `CtxHost` records
+  `last_error` and `refused` when a core lacks the hidden seam instead of treating the wake as
+  delivered.
+- `tests/test_wake_progress.py` is a contract test: its simulated wake turn reads the
+  progress point from the prompt and echoes it, and the test asserts the prompt requires one
+  plain line, forbids `[SILENT]` on that turn, and emits the line.
+
 ## Nudge poll cache caveat
 
 The RESULTS headings cache in `FileNudgeSource` keys on `(mtime_ns, size)`. A same-length
