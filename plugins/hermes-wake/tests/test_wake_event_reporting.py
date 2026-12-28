@@ -514,6 +514,15 @@ class BossMessageEventIdTest(unittest.TestCase):
         self.assertEqual(g, first)
         self.assertEqual(first, second, "repeat LLM hook call for one message must not mint a new event")
 
+    def test_llm_only_repeat_after_window_is_new_event(self):
+        W = self.load_plugin()
+        recent = {}
+        a = W._msg_event_id("subs", now=3000.0, recent=recent, role="llm")
+        c = W._msg_event_id("subs", now=3005.0, recent=recent, role="llm")
+        self.assertEqual(a, c, "LLM-only retry inside the 10 s window reuses the id")
+        b = W._msg_event_id("subs", now=3060.0, recent=recent, role="llm")
+        self.assertNotEqual(a, b, "LLM-only repeat more than 10 s later must be a new event")
+
     def test_cache_prunes_to_64_entries(self):
         W = self.load_plugin()
         recent = {}

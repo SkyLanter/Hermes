@@ -65,29 +65,33 @@ _MSG_RECENT_EVENTS = {}
 def _msg_event_id(text, now=None, recent=None, role="gateway"):
     """Event id for one Boss message.
 
-    The gateway hook (role="gateway") creates the id and the LLM hook (role="llm") reuses
-    and claims it, so the two hooks share an id even when the LLM hook runs more than the
-    10 s duplicate window later (recent maps text hash -> (first_seen_ts, event_id, claimed)).
-    A repeated gateway receipt of the same text after the earlier id was claimed, or later
-    than MSG_DEDUPE_SECONDS, gets a fresh id, so "todo" or "subs" sent again still nudges.
-    When no recent map is passed, a module-level map is used so one-argument callers still
-    dedupe.
+    recent maps text hash -> (first_seen_ts, event_id, claimed_ts or None). The gateway
+    hook (role="gateway") creates the id and the first LLM hook (role="llm") reuses and
+    claims it, so the two hooks share an id even when the LLM hook runs up to 300 s later.
+    A claimed id is reused only within the 10 s duplicate window of its claim (a hook
+    retry for the same message); an LLM-only call, a repeated gateway receipt after the
+    claim, or any repeat later than the window gets a fresh id, so "todo" or "subs" sent
+    again still nudges. When no recent map is passed, a module-level map is used so
+    one-argument callers still dedupe.
     """
     h = hashlib.sha256(str(text).encode("utf-8", "replace")).hexdigest()[:12]
     now = time.time() if now is None else float(now)
     if recent is None:
         recent = _MSG_RECENT_EVENTS
     hit = recent.get(h)
-    if role == "llm" and hit and (now - hit[0]) < MSG_PAIR_SECONDS:
-        # Reuse the id for every LLM-hook call for the same message, even after the first
-        # call claimed it (a retry or repeated hook dispatch must not mint a new event);
-        # the guard/pending dedupe drops the second nudge.
-        recent[h] = (hit[0], hit[1], True)
-        return hit[1]
-    if role != "llm" and hit and not hit[2] and (now - hit[0]) < MSG_DEDUPE_SECONDS:
+    if role == "llm" and hit:
+        claimed_ts = hit[2]
+        if claimed_ts is None and (now - hit[0]) < MSG_PAIR_SECONDS:
+            # First LLM hook for a gateway receipt: claim the id.
+            recent[h] = (hit[0], hit[1], now)
+            return hit[1]
+        if claimed_ts is not None and (now - claimed_ts) < MSG_DEDUPE_SECONDS:
+            # Retry / repeated hook call for the message just claimed.
+            return hit[1]
+    if role != "llm" and hit and hit[2] is None and (now - hit[0]) < MSG_DEDUPE_SECONDS:
         return hit[1]
     ev = "boss_message:%s:%d" % (h, int(now * 1000))
-    recent[h] = (now, ev, role == "llm")
+    recent[h] = (now, ev, now if role == "llm" else None)
     if len(recent) > 64:
         for key in sorted(recent, key=lambda k: recent[k][0])[:len(recent) - 64]:
             recent.pop(key, None)
