@@ -6,11 +6,13 @@ SSH poll on a loaded worker), so device-router-status.json and can_take() called
 "offline" until the next tick. report() also parsed only the last stdout line and never retried.
 
 Fixed behaviour tested here:
-  1. One or two failed polls in a row keep the last good report (worker stays online, can_take = ok).
+  1. One or two failed polls in a row keep the last good report online, marked held, while can_take
+     returns (None, "settling") until a probe succeeds.
   2. offline_after_failed_polls (default 3) failures in a row mark the worker offline.
-  3. A successful poll resets the failure counter.
+  3. A successful poll resets the failure counter and clears the held flag.
   4. The dashboard status line written by tick() shows RAM, not "offline", through a single blip.
   5. report() finds the JSON object even with noise lines on stdout and retries a fast failed attempt.
+  6. A held snapshot keeps its real "at" and is never used to reconcile, requeue or relaunch jobs.
 
 Run from repo root:
     python device-router/tests/test_presence_hysteresis.py
@@ -102,15 +104,22 @@ class PresenceTest(unittest.TestCase):
             return dict(val) if isinstance(val, dict) else val
         self.patch("report", fake_report)
 
-    def test_01_single_failed_poll_keeps_worker_online(self):
-        self.sequence([good_rep(45), None])
+    def test_01_single_failed_poll_keeps_worker_online_but_settling(self):
+        self.sequence([good_rep(45), None, good_rep(44)])
         d, c = self.make_d()
         d.refresh_reports(c)
         self.assertIn("nuc2", d.reports)
         d.refresh_reports(c)
         self.assertIn("nuc2", d.reports, "one failed poll must not drop the last good report")
+        rep = d.reports["nuc2"]
+        self.assertTrue(rep.get("held"), "held snapshot must be marked held")
         ok, why = d.can_take(c, "nuc2")
-        self.assertTrue(ok, "healthy worker must still be takeable through one failed poll, got %r" % (why,))
+        self.assertIsNone(ok, "worker stays online but is unconfirmed after a failed poll, got %r" % (why,))
+        self.assertEqual(why, "settling")
+        d.refresh_reports(c)          # fresh probe succeeds
+        self.assertFalse(d.reports["nuc2"].get("held"))
+        ok, why = d.can_take(c, "nuc2")
+        self.assertTrue(ok, "fresh probe must clear settling, got %r" % (why,))
 
     def test_02_two_failed_polls_still_online_then_third_offline(self):
         self.sequence([good_rep(45), None, None, None])
@@ -218,23 +227,24 @@ class PresenceTest(unittest.TestCase):
         self.patch("run", lambda cmd, timeout=40, inp=None: (0, '{"level": "INFO"}\n{}\n', ""))
         self.assertIsNone(disp._report_once("nuc2", {"ssh": "nuc2"}, 5))
 
-    def test_09_report_age_held_during_hysteresis_hold(self):
+    def test_09_report_age_preserved_during_hysteresis_hold(self):
         old_at = time.time() - 30
         held_rep = {"at": old_at, "ram": 48.0, "worker_alive": True, "jobs": {}, "pending": []}
         self.sequence([None, good_rep(49)])
         d, c = self.make_d()
         d.reports = {"nuc2": dict(held_rep)}
         d.last_launch = {"nuc2": old_at + 5}   # launch happened AFTER the held RAM reading
-        now = time.time()
         d.refresh_reports(c)                  # one failed poll: hysteresis hold
         self.assertIn("nuc2", d.reports)
         rep = d.reports["nuc2"]
-        self.assertGreaterEqual(rep["at"], now, "held report 'at' must be refreshed so age checks stay fresh")
+        self.assertEqual(rep["at"], old_at, "held report 'at' must stay the real reading time")
         self.assertEqual(rep["reading_at"], old_at, "actual reading time must be preserved")
+        self.assertTrue(rep.get("held"), "held snapshot must be marked held")
         ok, why = d.can_take(c, "nuc2")
         self.assertIsNone(ok, "RAM reading is older than the last launch; must keep settling, got %r" % (why,))
         self.assertEqual(why, "settling")
         d.refresh_reports(c)                  # next poll succeeds with a post-launch reading
+        self.assertFalse(d.reports["nuc2"].get("held"), "fresh probe clears the held flag")
         ok, why = d.can_take(c, "nuc2")
         self.assertTrue(ok, "fresh post-launch reading must clear settling, got %r" % (why,))
 
@@ -257,9 +267,40 @@ class PresenceTest(unittest.TestCase):
         d._dispatch_one_at_a_time(c)
         self.assertIn("nuc2", d.reports,
                       "one failed probe right after launch must not drop the held report to offline")
+        rep = d.reports["nuc2"]
+        self.assertEqual(rep["at"], old_at, "post-launch hold must not rewrite 'at' to now")
+        self.assertTrue(rep.get("held"), "post-launch hold must mark the report held")
         ok, why = d.can_take(c, "nuc2")
         self.assertIsNone(ok, "held pre-launch RAM reading must keep the device settling")
         self.assertEqual(why, "settling")
+
+    def test_12_tick_failed_probe_never_requeues_or_relaunches_running_job(self):
+        # Review finding 1: after a launch, a failed probe holds the pre-launch snapshot whose jobs
+        # map does not list the new job. tick() must not reconcile from that stale snapshot, so the
+        # running job stays running and is not requeued, and nothing is relaunched.
+        d, c = self.make_d()
+        old_at = time.time() - 600
+        d.reports = {"nuc2": {"at": old_at, "ram": 40.0, "worker_alive": True,
+                              "jobs": {}, "pending": []}}
+        d.jobs = {"j1": {"id": "j1", "key": "j1__a1", "state": "running", "device": "nuc2",
+                         "difficulty": "easy", "title": "t", "started": old_at + 2,
+                         "counted_attempts": 1, "retries": 0, "history": [], "attempts": [],
+                         "last_progress": old_at + 2, "review": False}}
+        d.last_launch = {"nuc2": old_at + 1}   # launch happened AFTER the last good reading
+        launches = []
+        d.launch = lambda cfg, j, name: launches.append((j["id"], name)) or True
+        self.sequence([None])                  # tick's refresh_reports poll fails
+        d.tick()
+        j = d.jobs["j1"]
+        self.assertEqual(j["state"], "running", "held stale report must not requeue a running job")
+        self.assertEqual(j.get("retries", 0), 0, "job must not be requeued")
+        self.assertEqual([h["event"] for h in j["history"]], [], "no requeue/supersede history")
+        self.assertEqual(launches, [], "job must not be relaunched")
+        rep = d.reports["nuc2"]
+        self.assertTrue(rep.get("held"), "hysteresis hold marks the report held")
+        self.assertEqual(rep["at"], old_at, "held report 'at' stays the real reading time")
+        ok, why = d.can_take(c, "nuc2")
+        self.assertEqual((ok, why), (None, "settling"), "held/unconfirmed worker must not take new work")
 
     def test_11_tick_path_saves_report_fails_and_survives_restart(self):
         # Review note 2 follow-up: prove the RUNNING dispatcher persists report_fails after a failed

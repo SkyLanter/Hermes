@@ -677,7 +677,7 @@ class D:
     def live_pid(self, j):
         """PID of a currently running attempt only (report first, local state file fallback)."""
         rep = self.reports.get(j.get("device"))
-        if rep:
+        if rep and not rep.get("held"):
             js = (rep.get("jobs") or {}).get(j.get("key"))
             if js and js.get("state") == "running" and js.get("pid"):
                 return js.get("pid")
@@ -991,9 +991,14 @@ class D:
             return False, "offline"
         if not rep.get("worker_alive"):
             return False, "worker not running"
+        # A held snapshot is an old reading kept only so a busy healthy worker is not shown offline.
+        # It is not a confirmed reading: never launch new work on it. Any failed poll in a row also
+        # leaves the reading unconfirmed until a probe succeeds, so keep the worker online but settle.
+        if rep.get("held") or int(getattr(self, "report_fails", {}).get(name, 0) or 0) > 0:
+            return None, "settling"
         last = float(self.last_launch.get(name, 0))
-        # Use the actual reading time (reading_at) so a held report whose "at" was refreshed during a
-        # failed poll still counts as a pre-launch reading until a fresh probe after the launch.
+        # Use the actual reading time (reading_at) so a report read before the last launch counts
+        # as a pre-launch reading until a fresh probe after the launch.
         read_at = float(rep.get("reading_at", rep.get("at", 0)) or 0)
         if read_at <= last:
             return None, "settling"  # need a RAM reading taken AFTER the last launch on this device
@@ -1310,6 +1315,10 @@ class D:
                 continue
             name = j["device"]; dev = c["devices"].get(name, {})
             rep = self.reports.get(name)
+            if rep is not None and rep.get("held"):
+                # Held snapshot: an old reading kept only for presence hysteresis. It may predate the
+                # launch and not list the job. Never reconcile, requeue or relaunch from stale data.
+                continue
             if rep is None:
                 if PAUSED.exists():
                     continue
@@ -1687,19 +1696,20 @@ class D:
                     self.reports.pop(name, None)
                     getattr(self, "dropped_reports", set()).discard(name)
                 else:
-                    # Hysteresis hold: keep the last good reading but refresh "at" so no staleness/age
-                    # check flips the worker offline on one slow poll. The reading time stays in
-                    # "reading_at" for can_take's post-launch settling check.
+                    # Hysteresis hold: keep the last good reading so the worker stays shown online
+                    # through a slow poll. Never rewrite "at": it stays the real reading time, and the
+                    # snapshot is marked held so can_take and job reconciliation treat it as unconfirmed.
                     held = self.reports.get(name)
                     if isinstance(held, dict):
                         if "reading_at" not in held:
                             held["reading_at"] = held.get("at", 0)
-                        held["at"] = time.time()
+                        held["held"] = True
             else:
                 fails_all.pop(name, None)
                 self.down_since.pop(name, None)
                 getattr(self, "dead_polls", set()).discard(name)
                 rep.setdefault("reading_at", rep.get("at", time.time()))
+                rep.pop("held", None)
                 getattr(self, "dropped_reports", set()).discard(name)
                 self.reports[name] = rep
         return got
@@ -1787,16 +1797,18 @@ class D:
                     rep = report(name, c["devices"].get(name, {}))  # fresh reading right after the launch
                     if rep:
                         rep.setdefault("reading_at", rep.get("at", time.time()))
+                        rep.pop("held", None)
                         self.reports[name] = rep
                     else:
-                        # One failed post-launch probe is the same hysteresis hold as refresh_reports: keep
-                        # the old report and refresh "at" (so age checks stay fresh). Its reading_at stays
-                        # before last_launch, so can_take keeps returning "settling" until a fresh probe.
+                        # One failed post-launch probe is the same hysteresis hold as refresh_reports:
+                        # keep the old report as-is, never rewrite "at", and mark it held. Its reading_at
+                        # stays before last_launch and held=True, so can_take keeps returning "settling"
+                        # and collect skips the stale jobs snapshot until a fresh probe succeeds.
                         held = self.reports.get(name)
                         if isinstance(held, dict):
                             if "reading_at" not in held:
                                 held["reading_at"] = held.get("at", 0)
-                            held["at"] = time.time()
+                            held["held"] = True
                     break  # one piece per launch when batching is off; next pass re-checks live RAM
                 failed.add(j["id"])
             if placed:
@@ -1905,7 +1917,8 @@ class D:
             except Exception as e:
                 log(f"REVIEW-ERR {e!r}")
         # dashboard
-        lines = {n: (f"{r.get('ram', '?')}% RAM, {sum(1 for j in self.jobs.values() if j['state']=='running' and j.get('device')==n)} jobs"
+        lines = {n: (f"{r.get('ram', '?')}% RAM" + (" (held)" if r.get("held") else "")
+                     + f", {sum(1 for j in self.jobs.values() if j['state']=='running' and j.get('device')==n)} jobs"
                      if (r := self.reports.get(n)) else "offline") for n in c["devices"]}
         q = sum(1 for j in self.jobs.values() if j["state"] == "queued")
         sj(SHARED / "device-router-status.json", {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "enabled": active,
