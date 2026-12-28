@@ -133,6 +133,13 @@ worker-style Hermes job (`hermes_cli.main -p hermes-slave -z ...`) then complete
 output `WORKER_JOB_OK_20261227` and no `gateway_other_session`, while the session-1 worker
 gateway (PID 8248) stayed up.
 
+Note on the install location: that proof run was recorded before the import-path fix and put
+`gateway_session_guard.py` inside `hermes_cli/`. The patch now imports the guard as a top-level
+module (`from gateway_session_guard import assess_gateway_start`, like the neighboring
+`hermes_dir_acl`), so copy `gateway_session_guard.py` next to `hermes_dir_acl.py` at the
+hermes-agent root, not into `hermes_cli/` (see Apply above and `SSH-LOGIN-PROOF.md`). The guard
+behavior proven above is unchanged.
+
 Sandbox proof on NUC 2 against the patched `spawn_unmanaged_gateway` (fake spawner, temp home):
 ssh-like facts (session 0, elevated, type Default) -> `RuntimeStartError windows_service_session`,
 0 spawn calls, stale dead-pid records cleared; user-session facts (session 1, not elevated) ->
