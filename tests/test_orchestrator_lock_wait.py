@@ -30,23 +30,26 @@ for _p in (str(ORCH_DIR), str(STUBS)):
 
 import orchestrator  # noqa: E402
 
-# Holds the lock with its own OS calls (not acquire_lock) until the release file appears.
+# Holds the lock as a lease record (pid, host, token, time) until the release file appears.
+# The orchestrator lock is a JSON lease, not an OS byte lock: a foreign holder writes the
+# lease file with its own live pid; a dead pid or an old heartbeat lets the next tick recover.
 HOLDER = """
-import os, sys, time
+import json, os, socket, sys, time
 lock, ready, release = sys.argv[1:4]
-fh = open(lock, "a+")
-fh.seek(0)
-if os.name == "nt":
-    import msvcrt
-    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-else:
-    import fcntl
-    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+info = {"pid": os.getpid(), "host": socket.gethostname(), "token": "external-holder",
+        "started": time.time(), "heartbeat": time.time()}
+tmp = lock + ".holder.tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps(info))
+os.replace(tmp, lock)
 open(ready, "w").close()
 end = time.monotonic() + 30
 while not os.path.exists(release) and time.monotonic() < end:
     time.sleep(0.02)
-fh.close()
+try:
+    os.unlink(lock)
+except OSError:
+    pass
 """
 
 DECISION = {"reason": "one atomic single-file change", "atomic": True,

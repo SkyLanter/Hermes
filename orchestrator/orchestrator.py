@@ -843,16 +843,34 @@ class _LeaseClaim:
         except (OSError, ValueError):
             token = None
         if token != expected_token or (token is None and (time.time() - moved.stat().st_mtime) <= LOCK_CLAIM_STALE_S):
-            # A different (newer) claim was moved: put it back and never delete it.
-            for _ in range(5):
+            # A different (newer) claim was moved: put it back and never delete it. The slot
+            # is free right after our rename unless another waiter grabbed it, so retry briefly.
+            deadline = time.monotonic() + 1.0
+            while True:
                 try:
                     os.rename(moved, self.claim_dir)
                     return False
                 except OSError:
-                    time.sleep(0.01)
-            return False
+                    if time.monotonic() >= deadline:
+                        return False
+                    time.sleep(0.005)
         shutil.rmtree(moved, ignore_errors=True)
         return True
+
+    def _write_owner(self, d: Path):
+        """Write owner.json complete before it appears at its final name."""
+        text = json.dumps({"pid": os.getpid(), "host": socket.gethostname(),
+                           "token": self._token, "time": time.time()})
+        tmp = d / f".owner.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        try:
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(str(tmp), str(d / "owner.json"))
+        except OSError:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
 
     def __enter__(self):
         self.claim_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -869,11 +887,16 @@ class _LeaseClaim:
                 time.sleep(0.01)
                 continue
             try:
-                (self.claim_dir / "owner.json").write_text(json.dumps(
-                    {"pid": os.getpid(), "host": socket.gethostname(),
-                     "token": self._token, "time": time.time()}), encoding="utf-8")
+                self._write_owner(self.claim_dir)
             except OSError:
-                pass  # the directory mtime still ages this claim out
+                # We created this directory ourselves and a fresh owner-less claim is never
+                # taken over (it is younger than LOCK_CLAIM_STALE_S), so it is safe to remove
+                # it now instead of leaving a claim without an owner behind.
+                shutil.rmtree(self.claim_dir, ignore_errors=True)
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"lease claim busy: {self.claim_dir}")
+                time.sleep(0.01)
+                continue
             self._held = True
             return self
 
@@ -889,10 +912,19 @@ class _LeaseClaim:
             return False  # taken over as stale by a successor: leave its claim alone
         moved = self.claim_dir.with_name(
             f".{self.claim_dir.name}.{os.getpid()}.{uuid.uuid4().hex}.released")
-        try:
-            os.rename(self.claim_dir, moved)
-        except OSError:
-            return False
+        # On Windows a directory rename fails while another process has owner.json open for a
+        # snapshot read, so retry briefly instead of leaking a claim that blocks the next beat.
+        deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                os.rename(self.claim_dir, moved)
+                break
+            except FileNotFoundError:
+                return False
+            except OSError:
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.005)
         shutil.rmtree(moved, ignore_errors=True)
         return False
 

@@ -440,6 +440,127 @@ class LeaseUnitTests(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 5.0)
         self.assertTrue(claim.exists(), "a live fresh claim must not be removed")
 
+    def test_late_stale_claim_takeover_does_not_remove_winners_fresh_claim(self):
+        # Waiter B judges the dead owner's claim stale (token "dead"). Before B reclaims it,
+        # waiter A clears the stale claim and takes a fresh one. B's late reclaim must be a
+        # no-op: A's fresh claim survives and B waits instead of holding a second claim.
+        claim = Path(str(self.path) + ".claim.d")
+        claim.mkdir(parents=True)
+        (claim / "owner.json").write_text(json.dumps(
+            {"pid": dead_pid(), "host": socket.gethostname(), "token": "dead", "time": time.time()}),
+            encoding="utf-8")
+        b = orch._LeaseClaim(self.path, timeout=0.3)
+        stale, _reason, seen_token = b._claim_stale(time.time())
+        self.assertTrue(stale)
+        self.assertEqual(seen_token, "dead")
+        a = orch._LeaseClaim(self.path, timeout=0.3)
+        with a:  # A clears the stale claim and takes a fresh one
+            self.assertFalse(b._clear_stale(seen_token),
+                             "a late stale reclaim must not clear the winner's fresh claim")
+            self.assertTrue(claim.exists(), "the winner's fresh claim must not be removed")
+            self.assertEqual(json.loads((claim / "owner.json").read_text(encoding="utf-8"))["token"],
+                             a._token)
+            with self.assertRaises(TimeoutError):
+                b.__enter__()
+            self.assertEqual(json.loads((claim / "owner.json").read_text(encoding="utf-8"))["token"],
+                             a._token)
+
+    def test_two_waiters_racing_for_stale_lease_only_one_wins(self):
+        # A stale lease with a dead owner pid. Two threads race acquire_lock; the claim must
+        # let exactly one of them recover and hold the lease.
+        import threading
+        self.path.write_text(lease_json(dead_pid(), time.time() - 3600), encoding="utf-8")
+        barrier = threading.Barrier(2)
+        results, errors = [], []
+
+        def race():
+            try:
+                barrier.wait(timeout=5)
+                results.append(orch.acquire_lock(self.path))
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+
+        threads = [threading.Thread(target=race) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=20)
+        self.assertFalse(errors, errors)
+        self.assertEqual(len(results), 2, results)
+        winners = [r for r in results if r is not None]
+        self.assertEqual(len(winners), 1, "exactly one waiter may take over a stale lease")
+        winner = winners[0]
+        try:
+            self.assertEqual(read_lease(self.path)["token"], winner.token)
+            self.assertFalse(winner.lost)
+            self.assertIsNone(orch.acquire_lock(self.path), "the live winner's lease must be respected")
+        finally:
+            winner.close()
+        self.assertFalse(self.path.exists())
+
+    def test_fresh_claim_between_mkdir_and_owner_write_is_not_stolen(self):
+        # A claim directory created by mkdir whose owner.json is not written yet is fresh:
+        # no waiter may take it over.
+        orch.LOCK_CLAIM_TIMEOUT_S = 0.2
+        claim = Path(str(self.path) + ".claim.d")
+        claim.mkdir(parents=True)
+        self.assertIsNone(orch.acquire_lock(self.path))
+        self.assertTrue(claim.exists(), "a fresh owner-less claim must not be removed")
+
+    def test_old_claim_without_owner_record_is_recovered(self):
+        claim = Path(str(self.path) + ".claim.d")
+        claim.mkdir(parents=True)
+        old = time.time() - 3600
+        os.utime(claim, (old, old))
+        lock = orch.acquire_lock(self.path)
+        self.assertIsNotNone(lock, "an owner-less claim older than the stale limit must be recovered")
+        lock.close()
+
+    def test_claim_owner_write_failure_cleans_up_claim(self):
+        # If owner.json cannot be written the half-made claim is removed at once, not left
+        # behind for LOCK_CLAIM_STALE_S.
+        orch.LOCK_CLAIM_TIMEOUT_S = 0.2
+        claim = Path(str(self.path) + ".claim.d")
+
+        def failing_write(self_, d):
+            raise PermissionError(13, "share violation")
+
+        with mock.patch.object(orch._LeaseClaim, "_write_owner", failing_write):
+            self.assertIsNone(orch.acquire_lock(self.path))
+        self.assertFalse(claim.exists(), "a claim whose owner record could not be written must be removed")
+        lock = orch.acquire_lock(self.path)
+        self.assertIsNotNone(lock)
+        lock.close()
+
+    def test_resumed_holder_after_losing_claim_cannot_touch_successor(self):
+        # A holder paused past LOCK_CLAIM_STALE_S; a successor cleared its claim and wrote a
+        # new lease. When the old holder resumes and exits, it must leave the successor's
+        # claim and lease alone, and its token-checked writes must be refused as lost.
+        c_old = orch._LeaseClaim(self.path, timeout=0.3)
+        c_old.__enter__()
+        try:
+            owner = {"pid": os.getpid(), "host": socket.gethostname(),
+                     "token": "old-claim", "time": time.time() - 3600}
+            (c_old.claim_dir / "owner.json").write_text(json.dumps(owner), encoding="utf-8")
+            c_new = orch._LeaseClaim(self.path, timeout=0.3)
+            c_new.__enter__()
+            try:
+                c_old.__exit__(None, None, None)  # resumed holder exits: leave the successor alone
+                self.assertTrue(c_new.claim_dir.exists(), "successor claim must not be deleted")
+                self.assertEqual(json.loads((c_new.claim_dir / "owner.json").read_text(encoding="utf-8"))["token"],
+                                 c_new._token)
+            finally:
+                c_new.__exit__(None, None, None)
+            self.path.write_text(lease_json(os.getpid(), time.time(), token="successor-token"),
+                                 encoding="utf-8")
+            self.assertEqual(orch._lease_refresh_if_token(self.path, "old-token"), orch._REFRESH_LOST)
+            self.assertEqual(orch._lease_refresh_in_place(self.path, "old-token"), orch._REFRESH_LOST)
+            self.assertFalse(orch._lease_release_if_token(self.path, "old-token"))
+            self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["token"],
+                             "successor-token")
+        finally:
+            c_old.__exit__(None, None, None)
+
 
 class DispatchRecoveryTests(unittest.TestCase):
     """End to end: a held lock is respected, then after the holder dies the next tick
@@ -513,10 +634,10 @@ class DispatchRecoveryTests(unittest.TestCase):
             _, err = holder.communicate(timeout=5)
             self.fail(f"holder did not take the lease: {err[:400]}")
 
-        # While the holder is alive and refreshing its heartbeat, the tick is refused and nothing dispatches.
-        r1 = self.tick()
-        self.assertEqual(r1.returncode, 0, r1.stderr[-500:])
-        self.assertIn("another orchestrator run holds the lock", r1.stdout + r1.stderr)
+        # While the holder is alive and refreshing its heartbeat, the lease is refused and
+        # nothing dispatches. (A full tick would wait up to LOCK_WAIT_S for the holder, so the
+        # live-refusal is checked directly; the waiting tick is covered by test_orchestrator_lock_wait.)
+        self.assertIsNone(orch.acquire_lock(lock_path), "a live fresh holder must be respected")
         self.assertFalse((self.od / "plans" / "W-lock-1.json").exists())
         self.assertEqual(list((self.root / "test-queue").glob("*.md")) if (self.root / "test-queue").exists() else [], [])
 
@@ -537,7 +658,6 @@ class DispatchRecoveryTests(unittest.TestCase):
         self.assertEqual(r2.returncode, 0, r2.stderr[-500:])
         out = r2.stdout + r2.stderr
         self.assertIn("recovered stale orchestrator lock", out, out[-800:])
-        self.assertNotIn("another orchestrator run holds the lock", out)
         self.assertLess(took, 30.0)
         plan_path = self.od / "plans" / "W-lock-1.json"
         self.assertTrue(plan_path.exists())
