@@ -165,7 +165,7 @@ def hyper_tick(snap, wake_st, now, queue, workers, room, start, provs, route_st,
             result = workflow()  # an explicit host hook always wins, even when it returns None
         elif prs is not None and wf_ops is not None:
             state = wf_state if wf_state is not None else wake_st.setdefault("workflow", {})
-            result = wf.run_tick(prs, plans or [], sigs or {}, state, wf_ops, checks_for, now)
+            result = wf.run_tick(prs, plans or [], sigs or {}, state, wf_ops, checks_for, now, report=report)
         else:
             result = workflow
     except Exception as exc:

@@ -16,6 +16,10 @@ import sys
 from pathlib import Path
 
 BINARY_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".zip", ".exe", ".dll", ".so", ".a", ".rlib"}
+TEXT_SUFFIXES = {
+    ".py", ".yml", ".yaml", ".js", ".mjs", ".cjs", ".md", ".txt", ".json",
+    ".toml", ".rs", ".sh", ".ps1", ".cfg", ".ini", ".csv",
+}
 
 
 def tracked_files(root: Path) -> list[Path]:
@@ -37,7 +41,7 @@ def tracked_files(root: Path) -> list[Path]:
 
 def lint_python(rel: str, path: Path, errors: list[str]) -> None:
     try:
-        compile(path.read_text(encoding="utf-8"), rel, "exec")
+        compile(path.read_bytes(), rel, "exec")
     except SyntaxError as exc:
         errors.append(f"python syntax: {rel}:{exc.lineno}: {exc.msg}")
     except UnicodeDecodeError as exc:
@@ -72,6 +76,8 @@ def main() -> int:
             continue
         raw = path.read_bytes()
         if b"\x00" in raw[:8192]:
+            if suffix in TEXT_SUFFIXES:
+                errors.append(f"binary content in text file (NUL bytes, save as UTF-8): {rel}")
             continue  # binary file without a known suffix
         if suffix == ".py":
             py_count += 1

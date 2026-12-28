@@ -27,12 +27,14 @@ MAX_SUBAGENTS = 28  # 14 jobs per worker x 2 workers (NUC 2 + NUC 3); excess bri
 MANAGER_TRIES = 3
 RESULT_CAP = 6000
 GOOD = {"ready-for-qa", "done"}
-BAD = {"failed", "cancelled", "dropped", "parked", "review-failed", "needs-retard", "needs-fix", "superseded"}
-# ---- auto-requeue for infrastructure glitches (scheduler only) ----
+BAD = {"failed", "cancelled", "dropped", "blocked", "parked", "review-failed", "needs-retard", "needs-fix", "superseded"}
+# ---- auto-requeue for worker stops and blocked pieces (scheduler only) ----
 _now = time.time
-# Only true worker/infra stops are retried. review-failed, needs-retard, blocked, parked and
-# superseded are deliberate outcomes and stay with the review/block gate, never auto-requeued.
-INFRA_STATES = {"failed", "cancelled", "dropped"}
+# Failed, cancelled, dropped and blocked pieces go back to the workers in a loop with a retry cap.
+# A genuine Verdict: FAIL line is a content verdict and is never retried (see piece_failure);
+# review-failed, needs-retard, parked and superseded are deliberate outcomes that stay with the
+# review/block gate, never auto-requeued.
+INFRA_STATES = {"failed", "cancelled", "dropped", "blocked"}
 PIECE_RETRY_MAX = 3
 PIECE_RETRY_HARD_CAP = 10
 PIECE_RETRY_BASE_DELAY = 60.0
@@ -97,9 +99,11 @@ def _line_reports_failure(line: str) -> bool:
 # Hyphen-joined compounds (fail-safe, pre-fail) and filenames (fail.py) are not prose words.
 BANNED_WORD_RE = re.compile(
     r"(?i)(?<![-\w])(?:fails|failed|failing|failure|failures|fail|errors|error)(?![-\w])(?!\.[A-Za-z0-9])")
-CODE_FENCE_RE = re.compile(r"(?ms)^\s*(`{3,}|~{3,}).*?^\s*\1\s*$")
-INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
-EARLIER_BLOCK_RE = re.compile(r"(?s)--- BEGIN earlier result.*?(?:--- END earlier result ---|\Z)")
+CODE_FENCE_OPEN_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])?\s*(`{3,}|~{3,})")
+CODE_FENCE_CLOSE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*$")
+_BACKTICK_RUN_RE = re.compile(r"`+")
+# Only a closed earlier-result block is exempt; an unclosed BEGIN marker is scanned as prose.
+EARLIER_BLOCK_RE = re.compile(r"(?s)--- BEGIN earlier result.*?--- END earlier result ---")
 WORKER_RESULT_PASS_TEMPLATE = """Verdict: PASS
 
 Ran on {hostname}.
@@ -655,6 +659,68 @@ def acquire_lock(path: Path):
     return fh
 
 
+# A tick that finds the lock busy waits for the holder instead of exiting: a handoff that lands
+# while a run is finishing must not sit until the next wake. Kept under the 1 minute wake period.
+LOCK_WAIT_S = 55.0
+LOCK_POLL_S = 0.2
+# A queued brief still marked queued with no queue file and no job folder after this long is lost
+# (for example a queue file deleted by a crash) and is queued again.
+QUEUE_GRACE_S = 120.0
+
+
+def acquire_lock_wait(path: Path, timeout_s: float = None, poll_s: float = LOCK_POLL_S, log=None,
+                      clock=time.monotonic, sleep=time.sleep):
+    """acquire_lock() retried until the deadline. The lock handle, or None if a live run still holds it.
+
+    The OS lock stays the only source of truth: nothing is held while waiting, and a holder's lock
+    is never judged stale, deleted or overwritten.
+    """
+    lock = acquire_lock(path)
+    if lock is not None:
+        return lock
+    budget = LOCK_WAIT_S if timeout_s is None else timeout_s
+    log = log or (lambda msg: None)
+    start = clock()
+    deadline = start + budget
+    log(f"lock busy, waiting up to {budget:g}s for the current holder")
+    while True:
+        left = deadline - clock()
+        if left <= 0:
+            log(f"another orchestrator run holds the lock after waiting {clock() - start:.0f}s; "
+                "exiting (only ONE orchestrator)")
+            return None
+        sleep(min(poll_s, left))
+        lock = acquire_lock(path)
+        if lock is not None:
+            log(f"lock acquired after waiting {clock() - start:.1f}s")
+            return lock
+
+
+def release_lock(lock):
+    """Explicitly unlock and close a tick lock handle. Safe on None and safe to call twice.
+
+    The OS releases the byte lock when the process exits or crashes, but unlocking first makes a
+    finished tick give the lock back at once on both Windows and POSIX instead of relying on the
+    close path. Nothing here deletes the lock file, so there is never a stale-lock file to guess at.
+    """
+    if lock is None:
+        return
+    try:
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_UN)
+    except (AttributeError, OSError, ValueError):
+        pass
+    try:
+        lock.close()
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
 def extract_plan(text: str):
     dec, found = json.JSONDecoder(), None
     for m in re.finditer(r"\{", text):
@@ -969,20 +1035,81 @@ def result_wording_problems(text: str) -> list:
         return []
     if m.group(1).upper() == "FAIL":
         return []  # genuine failure report: the words are allowed
-    body = CODE_FENCE_RE.sub("\n", stripped)
-    body = EARLIER_BLOCK_RE.sub("\n", body)
-    body = INLINE_CODE_RE.sub(" ", body)
+    rest = "\n".join(stripped.splitlines()[1:])  # the verdict line itself is not prose
+    # Earlier-result blocks go first, so an unclosed fence inside one cannot pair with a later fence.
+    body = EARLIER_BLOCK_RE.sub("\n", rest)
+    body = _strip_closed_code_fences(body)
+    body = _strip_inline_code_spans(body)
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    # Quoted lines are not the report's own prose, but a report whose whole body is quoted is still prose.
+    prose = [line for line in lines if not line.startswith(">")] or lines
     problems = []
-    for line in body.splitlines():
-        clean = line.strip()
-        if not clean or clean.startswith(">"):  # quoted material is not the report's own prose
-            continue
+    for clean in prose:
         mm = BANNED_WORD_RE.search(clean)
         if mm:
             problems.append(f"result.md uses banned word '{mm.group(0)}' in passing report prose: {clean[:140]}")
             if len(problems) >= 5:
                 break
     return problems
+
+
+def _strip_inline_code_spans(text: str) -> str:
+    """Replace CommonMark inline code spans (per line) with a space.
+
+    Backtick runs are tokenized at their maximal length; a span opens with a run of N
+    backticks and closes at the next run of exactly N backticks on the same line.
+    Runs of any other length inside are content, and an unmatched run stays prose.
+    """
+    out = []
+    for line in text.splitlines(keepends=True):
+        runs = [(m.start(), m.end(), m.end() - m.start()) for m in _BACKTICK_RUN_RE.finditer(line)]
+        pieces, last, k = [], 0, 0
+        while k < len(runs):
+            start, end, length = runs[k]
+            close = next((k2 for k2 in range(k + 1, len(runs)) if runs[k2][2] == length), None)
+            if close is None:
+                k += 1
+                continue
+            pieces.append(line[last:start])
+            pieces.append(" ")
+            last = runs[close][1]
+            k = close + 1
+        pieces.append(line[last:])
+        out.append("".join(pieces))
+    return "".join(out)
+
+
+def _strip_closed_code_fences(text: str) -> str:
+    """Drop fenced code blocks closed by a fence at least as long as the opener (CommonMark).
+
+    An unclosed fence is left in place so its text is still checked as prose.
+    """
+    lines = text.splitlines(keepends=True)
+    out, i, n = [], 0, len(lines)
+    while i < n:
+        line = lines[i].rstrip("\r\n")
+        m = CODE_FENCE_OPEN_RE.match(line)
+        if m:
+            ch, length = m.group(1)[0], len(m.group(1))
+            opener_info = line[m.end():]
+            if ch == "`" and "`" in opener_info:
+                m = None  # CommonMark: a backtick fence info string may not contain backticks
+        if m:
+            j, close = i + 1, None
+            while j < n:
+                cm = CODE_FENCE_CLOSE_RE.match(lines[j].rstrip("\r\n"))
+                if cm and cm.group(1)[0] == ch and len(cm.group(1)) >= length:
+                    close = j
+                    break
+                j += 1
+            if close is not None:
+                info = lines[i].rstrip("\r\n")[m.end():]  # fence info string is still checked as prose
+                out.append((info + "\n") if info.strip() else "\n")
+                i = close + 1
+                continue
+        out.append(lines[i])
+        i += 1
+    return "".join(out)
 
 
 def _old_result_content_problem(text: str, brief_requires_verdict: bool):
@@ -1136,7 +1263,7 @@ VERDICT LINE: the FIRST line of result.md is always the verdict, with nothing ab
 - A real failure or unmet requirement: line 1 is "Verdict: FAIL: <short plain reason>".
 - Hostname mismatch: line 1 is exactly "Verdict: FAIL: wrong worker (needed <target>, ran on <actual_hostname>)".
 
-RESULT WORDING: in a passing report (line 1 "Verdict: PASS") do not use the words fail, failed or error anywhere in the prose, and avoid their forms (fails, failing, failure, errors). Say it plainly another way, for example "the test rejects the old wording and passes on the new wording", "the check reports a problem", "the probe returned a problem". Only fenced code blocks, `inline code`, lines starting with > and quoted earlier-result blocks are exempt from this check: fence any pasted command output and put literal words in backticks. All other text, including double-quoted text, is checked as prose. A genuine failure report (line 1 "Verdict: FAIL: <reason>") may use those words freely.
+RESULT WORDING: in a passing report (line 1 "Verdict: PASS") do not use the words fail, failed or error anywhere in the prose, and avoid their forms (fails, failing, failure, errors). Say it plainly another way, for example "the test rejects the old wording and passes on the new wording", "the check reports a problem", "the probe returned a problem". Only fenced code blocks, `inline code`, lines starting with > and quoted earlier-result blocks are exempt from this check: fence any pasted command output and put literal words in backticks. All other text, including double-quoted text, is checked as prose; unfenced output counts as prose. A genuine failure report (line 1 "Verdict: FAIL: <reason>") may use those words freely.
 
 RESULT TEMPLATE (copy this shape):
 Verdict: PASS
@@ -1167,6 +1294,7 @@ SOUL RULE (Boss 12/24): SOUL.md is locked. Never edit, overwrite, rewrite, appen
 
 No overthinking or looping. The completion contract appended below says what proof is required.
 """
+    # PR #20 piece 2: no avoid lock, avoid_device hints are never written into a brief.
     return fleet_text(text, root)
 
 
@@ -1848,7 +1976,13 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None):
                 except Exception as e:
                     log(f"REPORT not queued for {f.name}: {type(e).__name__}: {e}")
                 continue
-            if not (od / "plans" / f"{wid}.json").exists():
+            plan_file = od / "plans" / f"{wid}.json"
+            existing_plan = read_json(plan_file, None) if plan_file.exists() else None
+            # A blocked placeholder with no briefs means a manager outage stopped planning, not real work:
+            # when the same handoff is dropped again, plan it instead of leaving it stuck blocked forever.
+            placeholder = (isinstance(existing_plan, dict) and not existing_plan.get("briefs")
+                           and existing_plan.get("state") == "blocked")
+            if not plan_file.exists() or placeholder:
                 mark = od / "inbox" / (f.name + ".retry")  # proactive-v2: keep a handoff through a manager outage
                 wait = read_json(mark, {}) or {}
                 if proactive_on(root) and time.time() < float(wait.get("next_at", 0)):
@@ -2161,6 +2295,16 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
         else:
             # Hyper proactive: per-piece gate, queue only as many pieces as free worker slots.
             # A brief whose folder already exists has run (or is running): never queue twice.
+            now_ts = _now()
+            for b in plan["briefs"]:
+                stem = b["stem"]
+                if b.get("queued") and folders.get(stem) is None and not (queue / f"{stem}.md").exists():
+                    queued_at = float(b.get("queued_at") or 0)
+                    if queued_at and now_ts - queued_at < QUEUE_GRACE_S:
+                        continue  # just queued: give the router its grace window
+                    b["queued"] = False
+                    b.pop("queued_at", None)
+                    log(f"QUEUE RECOVER {stem}: queue file and job folder both missing; queued again")
             for b in plan["briefs"]:
                 if folders.get(b["stem"]) is not None and not passed.get(b["stem"]):
                     b["queued"] = True
@@ -2222,6 +2366,23 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
     return queued_total
 
 
+
+REVIEW_PASSED_STATUSES = ("pass", "skipped-off", "skipped-scope")
+
+
+def _review_passed(rv, review_cfg=None, plan=None) -> bool:
+    """A plan's review counts as passed when its status is a pass, or when review is off and no state exists."""
+    if rv is None:
+        if isinstance(review_cfg, dict) and review_cfg.get("enabled"):
+            return False
+        if plan is not None and review_gate.sticky(plan):
+            return False
+        return True
+    if not isinstance(rv, dict):
+        return False
+    return str(rv.get("status") or "").strip().lower() in REVIEW_PASSED_STATUSES
+
+
 def write_summary(root: Path, cache=None):
     """No timestamp in the file, and written only when it changes, so a watcher can hash it."""
     lines = ["# Results for Hermes (written by the orchestrator)", "",
@@ -2233,13 +2394,16 @@ def write_summary(root: Path, cache=None):
         r = read_json(p, {}, cache=cache)
         state = r.get("state") or "unknown"
         fixed, total = r.get("finished", 0), r.get("count", 0)
+        rv = r.get("reviewer")
+        has_problem_results = bool(r.get("failed_results"))
         lines += [f"## {r.get('work_id')}: {state} ({fixed}/{total})"]
-        if state == "done" and total and fixed == total:
+        # Never show PASS above a review that has not passed or above a result with a problem.
+        if state == "done" and total and fixed == total and _review_passed(rv, review_cfg, r) and not has_problem_results:
             lines.append("Verdict: PASS")
-        elif state == "already-done":
+        elif state == "already-done" and not has_problem_results and _review_passed(rv, review_cfg, r):
             lines.append("Verdict: PASS")
-        elif state == "blocked":
-            lines.append("Verdict: FAIL: " + (_one_line(r.get("note") or "blocked", 200) or "blocked"))
+        elif state == "blocked" or state in BAD:
+            lines.append("Verdict: FAIL: " + (_one_line(r.get("note") or state or "blocked", 200) or "blocked"))
         lines.append(f"Goal: {' '.join(str(r.get('goal')).split())}")
         max_r = piece_retry_config(root / "orchestrator")[0]
         rt = []
@@ -2253,7 +2417,6 @@ def write_summary(root: Path, cache=None):
         if rt:
             lines += ["Retries: " + "; ".join(rt)]
         lines += [f"Problem: {r['note']}"] if r.get("note") else []
-        rv = r.get("reviewer")
         lines += [review_gate.status_line(r)] if rv else []
         tag = review_gate.result_tag(r, review_cfg)
         lines += [f"- {tag}: {x}" for x in r.get("results", [])]
@@ -2308,9 +2471,8 @@ def tick_once(root: Path, *, live_queue: bool = False, manager_cmd=None, manager
         cmd = json.loads(manager_cmd)
     else:
         cmd = DEFAULT_MANAGER
-    lock = acquire_lock(od / "orchestrator.lock")
+    lock = acquire_lock_wait(od / "orchestrator.lock", log=log)
     if lock is None:
-        log("another orchestrator run holds the lock; exiting (only ONE orchestrator)")
         return 0
     try:
         for _ in range(20):
@@ -2321,7 +2483,7 @@ def tick_once(root: Path, *, live_queue: bool = False, manager_cmd=None, manager
             if not inbox_actionable(od):
                 break
     finally:
-        lock.close()
+        release_lock(lock)
     return 0
 
 
@@ -2389,9 +2551,8 @@ def main():
         return cache
 
     if not proactive_on(root):
-        lock = acquire_lock(lock_path)
+        lock = acquire_lock_wait(lock_path, log=log)
         if lock is None:
-            log("another orchestrator run holds the lock; exiting (only ONE orchestrator)")
             return 0
         try:
             # Loop so an instruction that arrives during a long manager call is not left behind.
@@ -2400,7 +2561,7 @@ def main():
                 if not inbox_actionable(od, cache=cache) and not hyper_proactive.watch_inbox(od / "inbox"):
                     break
         finally:
-            lock.close()
+            release_lock(lock)
         return 0
 
     # ---- proactive-v2: brain runs OUTSIDE the orchestrator lock, behind a lease ----
@@ -2433,13 +2594,12 @@ def main():
                 return {"budget": 0}
 
         for _attempt in range(20):
-            lock = acquire_lock(lock_path)
+            lock = acquire_lock_wait(lock_path, log=log)
             if lock is None:
-                log("another orchestrator run holds the lock; exiting (only ONE orchestrator)")
                 return 0
             try:
                 # Drain the inbox while holding the lock: a handoff that arrived during the
-                # previous think() would otherwise exit on lock busy and wait for a whole brain call.
+                # previous think() would otherwise wait for a whole brain call.
                 cache = planner_speed.TickCache()
                 timer = planner_speed.TickTimer()
                 bctx = step2_budget()
@@ -2457,7 +2617,7 @@ def main():
                 timer.mark("reports")
                 planner_speed.finish_tick(od, timer, log=log, cache=cache)
             finally:
-                lock.close()
+                release_lock(lock)
             # A handoff that landed while the lock was held (for example during send_reports)
             # must be drained before think(), not after a whole brain call.
             if not inbox_actionable(od, cache=cache):
@@ -2471,7 +2631,7 @@ def main():
                 log(f"PROACTIVE think failed: {type(e).__name__}: {e}")
                 actions, source = [], "idle"
         # 4. critical section: re-check preconditions, apply actions, queue with the real budget
-        lock = acquire_lock(lock_path)
+        lock = acquire_lock_wait(lock_path, log=log)
         if lock is None:
             return 0
         try:
@@ -2500,7 +2660,7 @@ def main():
             timer.mark("reports")
             planner_speed.finish_tick(od, timer, log=log, cache=cache)
         finally:
-            lock.close()
+            release_lock(lock)
         if not inbox_actionable(od, cache=cache) and not hyper_proactive.watch_inbox(od / "inbox"):
             break
     return 0
