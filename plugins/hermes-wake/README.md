@@ -152,7 +152,10 @@ Every fired wake still must tell Boss something, even when he did not ask:
 
 Every wake acts (see `wake_actions.py`) and the wake note line records `acted: ...`:
 - the wake prompt names the progress point and asks for ONE short plain line to Boss only when the
-  wake fixed something or something broke (a restart counts); otherwise the reply is `[SILENT]`.- a refused or dropped sink no longer consumes the wake: `_fire` leaves the baseline and the
+  wake fixed something or something broke (a restart counts); otherwise the reply is `[SILENT]`.
+- in quiet hours the actions still run; routine fix lines stay pending until quiet hours end, and
+  only new breakage wakes (`quiet_exemption:broken`).
+- a refused or dropped sink no longer consumes the wake: `_fire` leaves the baseline and the
   nudge event pending (keeping the event's original kind), returns `suppressed: delivery_failed`
   with `delivery_error` and `retry_in`, and retries with a doubling backoff from
   `delivery_retry_seconds` (60 s, 120 s, 240 s, capped at 900 s). `CtxHost` records

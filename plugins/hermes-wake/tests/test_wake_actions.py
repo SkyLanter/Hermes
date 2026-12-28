@@ -5,6 +5,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -201,6 +202,21 @@ class ActionTest(Base):
         self.run_wake(act=act, note=todo_note())
         self.assertEqual(act.calls, [("dispatch_piece", "W-2")])
 
+    def test_down_worker_does_not_hold_the_queue(self):
+        self.status({"queued": 1, "queued_jobs": [{"id": "W-2"}],
+                     "devices": {"nuc2": "offline", "nuc3": "10% RAM, 0 jobs"}})
+        act = Act()
+        self.run_wake(act=act)
+        self.assertIn(("dispatch_piece", "W-2"), act.calls)
+
+    def test_busy_or_absent_workers_are_not_idle(self):
+        for devices in ({"nuc2": "10% RAM, 2 jobs", "nuc3": "10% RAM, 0 jobs"},
+                        {"nuc2": {}, "nuc3": "offline"}):
+            self.status({"queued": 1, "queued_jobs": [{"id": "W-2"}], "devices": devices})
+            act = Act()
+            self.run_wake(act=act)
+            self.assertNotIn(("dispatch_piece", "W-2"), act.calls)
+
     def test_waiting_long_and_dispatcher_errors(self):
         self.status(dict(HEALTHY, waiting_long=1))
         (self.dir / "dispatcher.log").write_text("x STALL y\n", encoding="utf-8")
@@ -308,13 +324,74 @@ class EngineTest(Base):
         self.assertEqual(len(self.act.calls), 2)
         self.assertEqual(len(self.prompts), 1)
 
-    def test_quiet_hours_tick_still_acts(self):
+    def dispatcher_error(self):
+        (self.dir / "dispatcher.log").write_text("12:01 ERROR dispatch\n", encoding="utf-8")
+
+    def test_quiet_hours_fix_acts_and_waits_for_morning(self):
+        engine = self.engine(pt(6, 54).timestamp())
+        self.dispatcher_error()
+        for _ in range(2):  # 06:56 and 06:58
+            self.assertEqual(self.tick(engine)["suppressed"], "quiet_hours")
+        self.assertEqual(self.act.calls, [("investigate_dispatcher", "dispatcher.log")])
+        self.assertEqual(self.prompts, [])
+        self.assertEqual([e["key"] for e in engine.wake_pending], ["dispatcher:errors"])
+        out = self.tick(engine)  # 07:00
+        self.assertTrue(out["fired"])
+        self.assertIn("check of dispatcher errors", out["boss_line"])
+        self.assertEqual(engine.wake_pending, [])
+
+    def test_quiet_hours_new_breakage_wakes_once_and_holds_routine_fix(self):
         engine = self.engine(pt(23).timestamp())
-        self.assertEqual(self.tick(engine)["suppressed"], "quiet_hours")
+        self.dispatcher_error()
+        self.assertFalse(self.tick(engine)["fired"])
+        self.act.ok = False
         self.piece("W-7", "blocked")
         out = self.tick(engine)
         self.assertTrue(out["fired"])
-        self.assertEqual(self.act.calls, [("relaunch_piece", "W-7")])
+        self.assertIn("quiet_exemption:broken", out["changes"])
+        self.assertIn("Something is broken", out["boss_line"])
+        self.assertNotIn("dispatcher errors", out["boss_line"])
+        self.assertEqual([e["key"] for e in engine.wake_pending], ["dispatcher:errors"])
+        self.assertFalse(self.tick(engine)["fired"])
+
+    def test_start_next_todo_is_never_news(self):
+        note = WN.new_note(pt(11))
+        WN.add_todo(note, WN.Todo(id="t-001", title="next thing", status="open"),
+                    WN.TaskDetail(id="t-001", goal="do it"))
+        self.assertTrue(WN.save_note(self.note_path, note, now=pt(11)).ok)
+        engine = self.engine()
+        out = self.tick(engine)
+        self.assertEqual(self.act.calls, [("start_next_todo", "t-001")])
+        self.assertFalse(out["fired"])
+        self.assertEqual(engine.wake_pending, [])
+
+    def test_same_wording_for_a_new_fix_is_delivered_again(self):
+        engine = self.engine()
+        for pid in ("W-7", "W-8"):
+            self.piece(pid, "blocked")
+            out = self.tick(engine)
+            self.assertEqual(out["boss_line"], "I requested a relaunch of a stuck piece of work.")
+
+    def test_only_the_new_failure_is_reported(self):
+        self.act.ok = False
+        self.piece("W-7", "blocked")
+        engine = self.engine()
+        self.assertTrue(self.tick(engine)["fired"])
+        self.dispatcher_error()
+        out = self.tick(engine)
+        self.assertIn("the dispatcher", out["boss_line"])
+        self.assertNotIn("stuck piece", out["boss_line"])
+
+    def test_import_failure_is_logged_and_told_once(self):
+        engine = self.engine()
+        with mock.patch.dict(sys.modules, {"wake_actions": None}):
+            out = self.tick(engine)
+            self.assertTrue(out["fired"])
+            self.assertEqual(out["boss_line"], "Something is broken: my wake check could not run.")
+            self.assertTrue(out["wake_actions"]["broke"])
+            self.assertFalse(self.tick(engine)["fired"])
+        self.assertEqual(len(self.prompts), 1)
+        self.assertIn("checked nothing; acted: none; broke: ", self.session_notes())
 
     def test_guard_blocked_tick_acts_and_delivers_boss_line_later(self):
         engine = self.engine()

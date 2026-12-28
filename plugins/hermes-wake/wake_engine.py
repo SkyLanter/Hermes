@@ -1119,7 +1119,7 @@ class WakeEngine:
         self.wake_actions_enabled = bool(enabled)
         self.wake_actions_state = {}
         self.wake_reported = []  # failed issue keys Boss has already been told about
-        self.wake_pending_boss = ""  # Boss line not yet delivered to the sink
+        self.wake_pending = []  # Boss events not yet delivered: {key, kind, ok[, line]}
         self.last_wake_actions = None
         self._load_state()
 
@@ -1163,7 +1163,10 @@ class WakeEngine:
         if isinstance(st.get("wake_actions"), dict):
             self.wake_actions_state = st["wake_actions"]
         self.wake_reported = list(st.get("wake_actions_reported") or [])
-        self.wake_pending_boss = str(st.get("wake_actions_pending") or "")
+        pending = st.get("wake_actions_pending")
+        if isinstance(pending, str) and pending:  # state written as one line of text
+            pending = [{"key": "pending", "kind": "text", "ok": True, "line": pending}]
+        self.wake_pending = [e for e in pending if isinstance(e, dict)] if isinstance(pending, list) else []
 
     def _save_state(self):
         if not self.state_path:
@@ -1191,7 +1194,8 @@ class WakeEngine:
                 "last_report_marker": self.last_report_marker,
                 "wake_actions": self.wake_actions_state,
                 "wake_actions_reported": self.wake_reported,
-                "wake_actions_pending": self.wake_pending_boss,            }
+                "wake_actions_pending": self.wake_pending,
+            }
             self.state_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
         except OSError:
             pass
@@ -1245,25 +1249,66 @@ class WakeEngine:
             return None
         try:
             import wake_actions as WA
-        except Exception:
-            return None
-        try:
-            res = WA.scan_and_act(self.cfg, snap, note, now, act=self.cfg.get("wake_act"),
-                                  state=self.wake_actions_state)
         except Exception as exc:
-            res = WA.failure_result(exc, self.wake_actions_state)
+            res = self._import_failure(exc)
+        else:
+            try:
+                res = WA.scan_and_act(self.cfg, snap, note, now, act=self.cfg.get("wake_act"),
+                                      state=self.wake_actions_state)
+            except Exception as exc:
+                res = WA.failure_result(exc, self.wake_actions_state)
         self.wake_actions_state = res["state"]
         self.last_wake_actions = res
-        # Tell Boss about a fix or a new breakage, not the same failure every tick.
-        broken = [a["issue_key"] for a in res["actions"] if not a["ok"]]
-        if not res["actions"] and res["broke"]:
-            broken = [i["key"] for i in res["issues"]]
-        news = res["acted"] or any(k not in self.wake_reported for k in broken)
-        self.wake_reported = broken
-        if news and res["boss_line"] and res["boss_line"] not in self.wake_pending_boss:
-            self.wake_pending_boss = f"{self.wake_pending_boss} {res['boss_line']}".strip()[-600:]
+        self._queue_boss_events(res)
         self._save_state()  # an action already taken must not repeat after a crash
         return res
+
+    def _import_failure(self, exc):
+        """Same shape as wake_actions.failure_result, for when that module cannot load."""
+        detail = " ".join(f"{type(exc).__name__}: {exc}".split())[:200]
+        return {
+            "checked": [],
+            "issues": [{"key": "wake_actions:import", "kind": "wake_error", "target": "wake",
+                        "detail": detail}],
+            "actions": [], "acted": False, "broke": True,
+            "log_line": f"checked nothing; acted: none; broke: {detail}",
+            "boss_line": "Something is broken: my wake check could not run.",
+            "state": self.wake_actions_state,
+        }
+
+    def _queue_boss_events(self, res):
+        """Queue real fixes and new breakage for Boss; the same failure is told once."""
+        events = [{"key": a["issue_key"], "kind": a["kind"], "ok": True}
+                  for a in res["actions"] if a["ok"] and a["kind"] != "start_next_todo"]
+        failed = [{"key": a["issue_key"], "kind": a["kind"], "ok": False}
+                  for a in res["actions"] if not a["ok"]]
+        if not res["actions"] and res["broke"]:  # the check itself could not run
+            failed = [{"key": i["key"], "kind": i["kind"], "ok": False, "line": res["boss_line"]}
+                      for i in res["issues"]]
+        events += [e for e in failed if e["key"] not in self.wake_reported]
+        broken = [e["key"] for e in failed]
+        if not res["checked"]:  # nothing was read, so earlier failures are not known to be cleared
+            broken = list(dict.fromkeys(self.wake_reported + broken))
+        self.wake_reported = broken
+        if events:  # one pending entry per issue key, newest wins
+            keys = {e["key"] for e in events}
+            self.wake_pending = [e for e in self.wake_pending if e.get("key") not in keys] + events
+
+    def _boss_pending(self, now):
+        """(events, line) deliverable now. Quiet hours hold routine fixes until morning."""
+        events = list(self.wake_pending)
+        if in_quiet_hours(now, self.cfg["quiet_start_hour"], self.cfg["quiet_end_hour"]):
+            events = [e for e in events if not e.get("ok")]
+        actions = [e for e in events if "line" not in e]
+        parts = []
+        if actions:
+            try:
+                import wake_actions as WA
+                parts.append(WA._boss_line(actions))
+            except Exception:  # keep them pending until the module loads again
+                events = [e for e in events if "line" in e]
+        parts += [e["line"] for e in events if "line" in e]
+        return events, " ".join(dict.fromkeys(p for p in parts if p))
 
     @staticmethod
     def _wake_summary(res):
@@ -1398,7 +1443,8 @@ class WakeEngine:
         scan_summary = str((dec or {}).get("summary") or "")
         hres = self._hyper_tick(snap, note, now)  # 2-minute hyper wake: act first, then report
         hyper_line = str((hres or {}).get("report") or "")
-        boss = f"wake_action: {self.wake_pending_boss}" if self.wake_pending_boss else ""
+        events, line = self._boss_pending(now)
+        boss = f"wake_action: {line}" if line else ""
 
         # quiet hours: timer suppressed unless exempt (finished report / due item / broken)
         if in_quiet_hours(now, self.cfg["quiet_start_hour"], self.cfg["quiet_end_hour"]):
@@ -1416,8 +1462,8 @@ class WakeEngine:
                 tags.append("quiet_exemption:due_item")
             if hyper_line and "quiet_exemption:hyper_action" not in tags:
                 tags.append("quiet_exemption:hyper_action")
-            if boss and "quiet_exemption:wake_action" not in tags:
-                tags.append("quiet_exemption:wake_action")
+            if any(not e.get("ok") for e in events) and "quiet_exemption:broken" not in tags:
+                tags.append("quiet_exemption:broken")  # new breakage only; routine fixes wait
             if not tags:
                 return self._suppressed("quiet_hours", now, snap, note_status, note, wake)
             changes = other + ([scan_summary] if scan_wake and scan_summary else []) + ([hyper_line] if hyper_line else []) + ([boss] if boss else []) + tags
@@ -1539,8 +1585,9 @@ class WakeEngine:
         changes = list(changes) or [f"nudge:{event_id or 'direct'}"]
         if wake is None:  # nudge and restart wakes act too
             wake = self._wake_actions(snapshot, note, now)
-            if wake is not None and self.wake_pending_boss:
-                changes.append(f"wake_action: {self.wake_pending_boss}")
+            line = self._boss_pending(now)[1]
+            if wake is not None and line:
+                changes.append(f"wake_action: {line}")
         if not is_timer and in_quiet_hours(now, self.cfg["quiet_start_hour"], self.cfg["quiet_end_hour"]):
             # Disclosed for review F1-1: direct nudge path adds the same quiet_exemption:broken
             # label the timer path already adds, so a broken change is never hidden by quiet hours.
@@ -1549,10 +1596,13 @@ class WakeEngine:
                     changes.append("quiet_exemption:broken")
         results = _read_text(self.cfg.get("results"), int(self.cfg["max_results_chars"]))
         progress = boss_progress_line(changes)
-        boss_line = (self.wake_pending_boss or "") if self.wake_actions_enabled else boss_event_line(changes)
+        delivering, pending_line = self._boss_pending(now)
+        boss_line = pending_line if self.wake_actions_enabled else boss_event_line(changes)
         state_key = stable_hash(normalize(snapshot)) if snapshot else ""
         marker = report_marker(changes, event_id, state=state_key)
-        if is_timer and boss_line and marker and marker == self.last_report_marker:
+        # Pending wake events are cleared on delivery, so matching wording there is a new event.
+        if (is_timer and not self.wake_actions_enabled and boss_line and marker
+                and marker == self.last_report_marker):
             # Event-driven: the timer state did not change since the last delivered line.
             # Nudge and restart wakes are keyed by their own event id and never suppressed here.
             self.filter.commit(snapshot)
@@ -1615,7 +1665,7 @@ class WakeEngine:
             note, now, reason, changes, checked=self._checked(snapshot),
             action_line=(wake or {}).get("log_line", ""))
         if ok:
-            self.wake_pending_boss = ""
+            self.wake_pending = [e for e in self.wake_pending if e not in delivering]
         # refresh baselines so our own write is not seen as a change next tick
         self.filter.commit(snapshot)
         if not is_timer:
@@ -1646,7 +1696,8 @@ class WakeEngine:
 
     def _build_prompt(self, reason, now, note, note_status, snapshot, changes, results):
         progress = boss_progress_line(changes)
-        boss_line = (self.wake_pending_boss or "") if self.wake_actions_enabled else boss_event_line(changes)
+        pending_line = self._boss_pending(now)[1]
+        boss_line = pending_line if self.wake_actions_enabled else boss_event_line(changes)
         change_text = "\n".join("- " + str(c) for c in changes) if changes else "NO CHANGE since the last wake."
         hype = next((str(c) for c in changes if str(c).startswith("Hyper: ")), "")
         if hype:
@@ -1662,7 +1713,7 @@ class WakeEngine:
         acted = ""
         if self.wake_actions_enabled and self.last_wake_actions is not None:
             acted = (f"ACTED (actions this wake):\n{self.last_wake_actions['log_line']}\n"
-                     f"boss_line: {self.wake_pending_boss or '(none)'}\n\n")
+                     f"boss_line: {pending_line or '(none)'}\n\n")
             speak += "- A boss_line above means something was fixed or broke, so send it.\n"
         return (
             f"{WAKE_PREFIX}hidden {reason} {fmt_pt(now)}]\n"

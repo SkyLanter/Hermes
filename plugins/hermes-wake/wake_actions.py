@@ -271,7 +271,10 @@ def plan_actions(view, note):
         issue(f"piece:{piece['id']}", "relaunch_piece", piece["id"], f"state {piece['state']}")
 
     queue = _dict(view.get("queue"))
-    idle = all(_dict(gateways.get(name)).get("jobs") == 0 for name in WORKERS)
+    # A down or unreadable worker must not hold the queue while another one sits idle.
+    loads = [_dict(gateways.get(name)).get("jobs") for name in WORKERS
+             if _dict(gateways.get(name)).get("ok")]
+    idle = 0 in loads and not any((jobs or 0) > 0 for jobs in loads)
     waiting_long = _int(queue.get("waiting_long"))
     if (_int(queue.get("queued")) > 0 and idle) or waiting_long > 0:
         jobs = queue.get("queued_jobs") or []
