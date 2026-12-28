@@ -58,6 +58,19 @@ def noop(_msg):
     pass
 
 
+# Valid two-piece plan under orchestrator.validate + split_check: one atomic work piece and the
+# required independent phase-2 check piece, with disjoint owns. A plan missing owns or the check
+# piece is rejected by ask_manager, which retries MANAGER_TRIES times and never dispatches.
+FAKE_PLAN = {
+    "already_done": False, "reason": "fake plan", "atomic": True,
+    "subagents": [
+        {"piece": "do the thing", "done_means": "proof", "kind": "coding", "phase": 1, "owns": ["work/"]},
+        {"piece": "check the thing", "done_means": "verdict", "kind": "review", "phase": 2,
+         "check": True, "needs": [1], "owns": ["qa/check/"]},
+    ],
+}
+
+
 def wait_for(pred, timeout):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
@@ -98,8 +111,7 @@ class InboxTickTests(unittest.TestCase):
             bat.write_text(
                 "@echo off\r\n"
                 'echo call>>"%1"\r\n'
-                'echo {"already_done": false, "reason": "fake plan", "subagents": '
-                '[{"piece": "do the thing", "done_means": "proof", "kind": "coding", "phase": 1}]}\r\n',
+                'echo ' + json.dumps(FAKE_PLAN) + '\r\n',
                 encoding="utf-8")
             return ["cmd", "/c", str(bat), str(counter)], counter
         script = root / "fake_manager.py"
@@ -107,8 +119,7 @@ class InboxTickTests(unittest.TestCase):
             "import json, sys\n"
             "with open(sys.argv[1], 'a', encoding='utf-8') as fh:\n"
             "    fh.write('call\\n')\n"
-            "print(json.dumps({'already_done': False, 'reason': 'fake plan', 'subagents': [\n"
-            "    {'piece': 'do the thing', 'done_means': 'proof', 'kind': 'coding', 'phase': 1}]}))\n",
+            "print(json.dumps(" + repr(FAKE_PLAN) + "))\n",
             encoding="utf-8")
         return [sys.executable, str(script), str(counter)], counter
 
@@ -522,16 +533,17 @@ class InboxTickTests(unittest.TestCase):
         root = self.make_root()
         od = root / "orchestrator"
         mgr, _counter = self.make_manager(root)
-        (od / "notify.json").write_text("{}", encoding="utf-8")
+        note = root / "report-note.md"
+        (od / "report-note.txt").write_text(str(note), encoding="utf-8")
         bad = od / "inbox" / "bad.json"
         bad.write_text(json.dumps({"id": "not-an-id!", "to": "orchestrator",
                                    "goal": "x", "report_to_main": True, "label": "bad one"}),
                        encoding="utf-8")
         orchestrator.process_inbox(root, mgr, 20, noop)
-        reports = list((od / "reports").glob("*.json"))
-        self.assertTrue(reports, "rejected handoff did not queue a report")
-        body = json.loads(reports[0].read_text(encoding="utf-8"))
-        self.assertEqual(body.get("state"), "rejected")
+        lines = note.read_text(encoding="utf-8").splitlines() if note.exists() else []
+        self.assertTrue(lines, "rejected handoff did not write a report line")
+        self.assertIn("| bad | blocked |", lines[-1])
+        self.assertIn("bad one", lines[-1])
 
 
 if __name__ == "__main__":
