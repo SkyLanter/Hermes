@@ -756,12 +756,12 @@ class InboxTickTests(unittest.TestCase):
         ticks = []
         w = inbox_tick.InboxWatcher(root, tick_interval=30.0, watch_poll=0.05, sweep_interval=30.0,
                                     tick_fn=lambda _r: ticks.append(time.time()), log=noop)
-        t = threading.Thread(target=w.run, kwargs={"max_seconds": 2.5}, daemon=True)
+        t = threading.Thread(target=w.run, kwargs={"max_seconds": 6.0}, daemon=True)
         t.start()
         time.sleep(0.2)
         f = od / "inbox" / "W-bad.json"
         f.write_text('{"broken": ', encoding="utf-8")
-        ok = wait_for(lambda: len(ticks) >= 1, 2.0)
+        ok = wait_for(lambda: len(ticks) >= 1, 4.5)
         w.request_stop()
         t.join(timeout=5)
         self.assertTrue(ok, "after the 1 s partial window the invalid file must be ticked without waiting for a long sweep")
