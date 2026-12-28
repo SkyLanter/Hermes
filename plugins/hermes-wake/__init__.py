@@ -60,6 +60,16 @@ MSG_DEDUPE_SECONDS = 10.0
 MSG_PAIR_SECONDS = 300.0
 
 _MSG_RECENT_EVENTS = {}
+_MSG_MINT_LOCK = threading.Lock()
+_MSG_MINT_SEQ = 0
+
+
+def _next_msg_mint_seq():
+    """Per-process counter so two fresh ids minted in the same millisecond stay unique."""
+    global _MSG_MINT_SEQ
+    with _MSG_MINT_LOCK:
+        _MSG_MINT_SEQ += 1
+        return _MSG_MINT_SEQ
 
 
 def _msg_hash(text):
@@ -92,7 +102,7 @@ def _msg_event_id(text, now=None, recent=None, role="gateway", force_new=False):
             return hit[1]
     if role != "llm" and hit and hit[2] is None and (now - hit[0]) < MSG_DEDUPE_SECONDS:
         return hit[1]
-    ev = "boss_message:%s:%d" % (h, int(now * 1000))
+    ev = "boss_message:%s:%d:%d" % (h, int(now * 1000), _next_msg_mint_seq())
     recent[h] = (now, ev, now if role == "llm" else None)
     if len(recent) > 64:
         for key in sorted(recent, key=lambda k: recent[k][0])[:len(recent) - 64]:

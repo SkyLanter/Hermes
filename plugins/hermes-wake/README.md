@@ -93,16 +93,17 @@ What is new and what is a guard on existing behavior:
    timestamp nonce. The gateway hook creates the id and the LLM hook claims it (pairing
    window 300 s). A repeated gateway receipt after the earlier id was claimed, or later
    than 10 s, gets a fresh id; an LLM-only repeat later than 10 s after its claim is a
-   new event too. A gateway LLM hook (the host passes the adapter name, e.g. slack or
-   telegram; local CLI and the local platform map to "cli") is the same message as the
-   gateway receipt and always reuses its unclaimed id, so the guard drops the second nudge
-   regardless of turn timing. A local CLI LLM hook ("cli") mints a fresh id when that
-   gateway event was already delivered, so a new same-text LLM-only message is not
-   swallowed as a duplicate.
+   new event too. Fresh ids carry a per-process sequence counter so two same-text events
+   minted in the same millisecond cannot collide. A gateway LLM hook (the host passes the
+   adapter name, e.g. slack or telegram; local CLI and the local platform map to "cli")
+   is the same message as the gateway receipt and always reuses its unclaimed id (when
+   still unclaimed within the pairing window), so the guard drops the second nudge regardless
+   of turn timing. A local CLI LLM hook ("cli") mints a fresh id when that gateway event was
+   already delivered, so a new same-text LLM-only message is not swallowed as a duplicate.
    "todo" or "subs" sent again is a new event instead of a permanent duplicate (main's
    content hash dropped repeats forever). One-argument calls use a module-level cache
    pruned to 64 entries.
-5. Regression tests: `tests/test_wake_event_reporting.py` (41 cases). On main before the
+5. Regression tests: `tests/test_wake_event_reporting.py` (43 cases). On main before the
    fix the quiet-exemption and boss-message cases fail or error; deferred, burst,
    consumed-nudge, duplicate-log, failed-delivery and bounded-log cases pass on main too
    and guard that behavior. The nudge path marks an event seen only after a successful

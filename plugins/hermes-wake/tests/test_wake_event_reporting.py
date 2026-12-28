@@ -393,6 +393,31 @@ class QuietExemptionRepeatTest(EventBase):
         self.assertTrue(again["fired"])
         self.assertEqual(len(self.sink.calls), 2)
 
+    def test_failed_or_partial_snapshot_with_explicit_flag_off_keeps_keys(self):
+        snap = dict(self.snap, quiet_exempt={"finished_report": True})
+        now = [pt_ts(23, 30)]
+        e = self.eng(now, snap=snap)
+        e.poll()
+        now[0] += 300
+        self.assertTrue(e.poll()["fired"])
+        self.assertTrue(any(str(k).startswith("flag:finished_report")
+                            for k in e.quiet_exempt_seen))
+        for bad_key, bad_val in (("error", "collector timeout"), ("partial", True)):
+            snap["quiet_exempt"] = {}  # explicit flag-off, but snapshot was not good
+            snap[bad_key] = bad_val
+            e.hyper_state = {}
+            now[0] += 300
+            self.assertFalse(e.poll()["fired"])
+            self.assertTrue(any(str(k).startswith("flag:finished_report")
+                                for k in e.quiet_exempt_seen),
+                            "%s snapshot must keep the flag key" % bad_key)
+            snap.pop(bad_key)
+            snap["quiet_exempt"] = {"finished_report": True}
+            e.hyper_state = {}
+            now[0] += 300
+            self.assertFalse(e.poll()["fired"])
+        self.assertEqual(len(self.sink.calls), 1)
+
     def test_failed_delivery_does_not_mark_exemption_seen(self):
         make_note(self.note_path, todos=[
             WN.Todo(id="t-old", title="old overdue", priority="P1", boss_set=True,
@@ -705,6 +730,20 @@ class BossMessageEventIdTest(unittest.TestCase):
         second = W._msg_event_id("subs", now=2003.0, recent=recent, role="llm")
         self.assertEqual(g, first)
         self.assertEqual(first, second)
+
+    def test_fresh_ids_at_same_millisecond_are_unique(self):
+        W = self.load_plugin()
+        recent = {}
+        g1 = W._msg_event_id("todo", now=1000.0, recent=recent, role="gateway")
+        l1 = W._msg_event_id("todo", now=1000.0, recent=recent, role="llm")
+        self.assertEqual(g1, l1)
+        # A new fresh id minted in the same millisecond (post-claim gateway receipt)
+        # must not collide with the earlier id, or the guard would drop the new message.
+        g2 = W._msg_event_id("todo", now=1000.0, recent=recent, role="gateway")
+        l2 = W._msg_event_id("todo", now=1000.0, recent=recent, role="llm")
+        g3 = W._msg_event_id("todo", now=1000.0, recent=recent, role="gateway")
+        self.assertEqual(g2, l2)
+        self.assertEqual(len({g1, g2, g3}), 3)
 
     def test_llm_only_repeat_after_window_is_new_event(self):
         W = self.load_plugin()
