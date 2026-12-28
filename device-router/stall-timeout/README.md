@@ -12,8 +12,14 @@ dispatcher-merge-plan.md section 12.
 
 Contents:
 - worker.py: stall timeout kills a stuck first model call (process tree) and relaunches with bounded retries;
-  first-reply gate (only jobs with no model reply yet); persistent hold cycles across requeues ending in a
-  terminal parked state (STALL-PARK, no requeue); adopted jobs killed and requeued; kill-failure and exit-race
-  gates; live-only delta carried (ctx196/ctx196b/ollama/low reasoning); proc_tree job-object cleanup.
+  first-reply gate (only jobs with no model reply yet) that ignores Hermes's interrupt failure copy
+  ("Your request was not processed...") left by a killed attempt, so a relaunched attempt stays guarded;
+  persistent hold cycles across requeues ending in a terminal parked state (STALL-PARK, no requeue);
+  adopted jobs killed and requeued; kill-failure and exit-race gates; live-only delta carried
+  (ctx196/ctx196b/ollama/low reasoning); proc_tree job-object cleanup.
 - refusal-router max-wait patch (all_limited_max_wait_s, default 1800 s) and its test.
-- test_worker_stall_timeout.py: 5/5 pass on the fixed worker, 0/2 on the unfixed live worker.
+- test_worker_stall_timeout.py: 6/6 pass on the fixed worker (adds the interrupt-copy regression test),
+  0/2 on the unfixed live worker.
+- Real CLI + gateway sandbox proof (job o-a3fb78a8da9a-p4s5r1 evidence): real Hermes CLI through a real
+  standalone gateway and the real refusal-router wait path (all providers limited) -> STALL detected,
+  CLI killed, gateway turn interrupted (client_gone / router INTERRUPTED), job relaunched, then parked.
