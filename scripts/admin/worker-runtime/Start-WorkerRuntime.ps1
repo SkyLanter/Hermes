@@ -57,6 +57,7 @@ param(
   [int]$GatewayPort = 9120,
   [int]$TimeoutSec = 25,
   [int]$StaleSec = 90,
+  [int]$HttpTimeoutSec = 8,
   [switch]$SkipHttp,
   [switch]$SkipGatewayStart,
   [switch]$Json
@@ -145,7 +146,7 @@ function Test-GatewayHttp {
   }
   foreach ($u in $urls) {
     try {
-      $r = Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop
+      $r = Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec $HttpTimeoutSec -ErrorAction Stop
       if ([int]$r.StatusCode -eq 200) { return @{ ok = $true; probed = $true; url = $u } }
     } catch {}
   }
