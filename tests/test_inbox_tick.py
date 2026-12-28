@@ -834,6 +834,42 @@ class InboxTickTests(unittest.TestCase):
         self.assertIn("| bad | blocked |", lines[-1])
         self.assertIn("bad one", lines[-1])
 
+    # Restored from main: tick_once refuses a live root without the marker, and a root that is
+    # switched live (marker present) when called as a test root.
+    def test_tick_once_refuses_live_and_misplaced_root(self):
+        root = self.make_root()
+        msgs = []
+        # live_queue without the marker is refused
+        rc = orchestrator.tick_once(root, live_queue=True, log=msgs.append)
+        self.assertEqual(rc, 2)
+        self.assertFalse((root / "test-queue").exists() and any((root / "test-queue").iterdir()),
+                         "a refused live tick must not queue anything")
+        # marker present but called as test root is refused
+        (root / "ALLOW-LIVE-QUEUE").write_text("on\n", encoding="utf-8")
+        rc = orchestrator.tick_once(root, live_queue=False, log=msgs.append)
+        self.assertEqual(rc, 2)
+        self.assertTrue(any("live" in m.lower() for m in msgs), msgs)
+
+    # Restored from main: the subprocess fallback path runs and its timeout branch returns 124.
+    def test_subprocess_fallback_runs_and_times_out(self):
+        root = self.make_root()
+        od = root / "orchestrator"
+        mgr, counter = self.make_manager(root)
+        self.write_handoff(od)
+        rc, tail = inbox_tick.run_tick(root, manager_cmd=mgr, env=ENV, manager_timeout=20,
+                                       timeout=60, in_process=False)
+        self.assertEqual(rc, 0, tail)
+        self.assertTrue(self.dispatched(root))
+        self.assertEqual(len(self.calls(counter)), 1)
+        # timeout branch: kill the child when the cap is tiny
+        root2 = self.make_root()
+        od2 = root2 / "orchestrator"
+        self.write_handoff(od2)
+        rc2, tail2 = inbox_tick.run_tick(root2, manager_cmd=mgr, env=ENV, manager_timeout=20,
+                                         timeout=0.05, in_process=False)
+        self.assertEqual(rc2, 124)
+        self.assertIn("timed out", tail2)
+
     def test_locked_rejected_handoff_does_not_crash_batch(self):
         """A rejected handoff locked during its move must not stop valid handoffs in the batch."""
         root = self.make_root()

@@ -220,6 +220,26 @@ class ParallelPlanning(Base):
         self.assertEqual(len(self.plan_rows(root)), 1)
         self.assertEqual(len(list((root / "orchestrator" / "processed").glob("*.json"))), 2)
 
+    def test_skipped_duplicate_id_keeps_its_plan_and_event_line(self):
+        """A handoff skipped as a duplicate work id is not silently lost: the id keeps its plan
+        and event line, and the skipped file lands in processed/."""
+        root = self.make_root(0)
+        self.write_handoff(root, "W-dup", "duplicate job", fname="a-first")
+        self.write_handoff(root, "W-dup", "duplicate job", fname="b-second")
+        cmd, calls = self.manager_cmd(root, delay=0.02)
+        orchestrator.process_inbox(root, cmd, 30, noop, plan_concurrency=4)
+        self.assertEqual(len([l for l in self.call_lines(calls) if l.startswith("START")]), 1,
+                         "same work id must be planned exactly once")
+        self.assertTrue((root / "orchestrator" / "plans" / "W-dup.json").exists(),
+                        "the skipped duplicate id still has its plan")
+        events_path = root / "orchestrator" / "events.jsonl"
+        events = [json.loads(l) for l in events_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertTrue(any(e.get("work_id") == "W-dup" for e in events),
+                        "the skipped duplicate id still has an event line")
+        self.assertTrue((root / "orchestrator" / "processed" / "a-first.json").exists())
+        self.assertTrue((root / "orchestrator" / "processed" / "b-second.json").exists(),
+                        "the skipped duplicate handoff is recorded in processed/, not dropped")
+
     def test_per_item_failure_matches_sequential_output(self):
         root_s = self.make_root(3, "W-f")
         root_p = self.make_root(3, "W-f")
