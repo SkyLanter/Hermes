@@ -210,6 +210,35 @@ class StartupSpeedTest(SpeedFixture):
         self.assertEqual(out.get("nudge_prime_error"), "RuntimeError: boom")
 
 
+class RestartPrimeTest(SpeedFixture):
+    def test_restart_with_persisted_state_primes_and_fires_restart(self):
+        """A new engine loaded from saved baseline_done=true state must still run prime()
+        once on its first poll, and a saved restart must announce itself."""
+        state = str(self.dir / "state" / "wake-state.json")
+        snap = lambda c: {"prs": {"count": 1, "items": ["#12d"]}, "devices": {"devices": {"nuc": "on"}}}
+        t1 = base.pt_ts(20, 0)
+        e1 = E.WakeEngine(base.Sink(), cfg=self.cfg, clock=lambda: t1, note_module=base.WN,
+                          snapshot_provider=snap, state_path=state)
+        p1 = e1.poll()
+        self.assertEqual(p1["reason"], "prime")
+        self.assertFalse(p1.get("restarted"))
+        self.assertTrue(Path(state).exists(), "prime must persist state")
+
+        # Simulate a host restart: fresh process, same state directory.
+        t2 = t1 + 60
+        sink2 = base.Sink()
+        e2 = E.WakeEngine(sink2, cfg=self.cfg, clock=lambda: t2, note_module=base.WN,
+                          snapshot_provider=snap, state_path=state)
+        self.assertTrue(e2.baseline_done, "persisted baseline_done should be loaded")
+        p2 = e2.poll()
+        self.assertEqual(p2["reason"], "prime", "first poll after restart must re-prime")
+        self.assertTrue(p2.get("restarted"), "restart must be detected on the first poll")
+        self.assertTrue(e2.restart_pending, "restart must be queued for announcement")
+        p3 = e2.poll()
+        self.assertTrue(p3 and p3.get("fired"), f"restart announce should fire, got {p3}")
+        self.assertTrue(any("restart" in str(c) for c in p3.get("changes", [])), p3)
+
+
 class ReadCostTest(SpeedFixture):
     def test_nudge_poll_caches_results_and_inbox(self):
         src = E.FileNudgeSource(str(self.inbox), str(self.results))
