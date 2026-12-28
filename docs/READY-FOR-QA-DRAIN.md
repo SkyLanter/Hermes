@@ -1,0 +1,76 @@
+# Ready-for-qa drain (zero human steps)
+
+Boss's goal (2026-12-27): a ready-for-qa item is drained with no human step.
+The engine lives in `orchestrator/workflow_auto.py` (`ReadyForQaDrain`) and the
+live CLI/adapters in `orchestrator/ready_for_qa_drain_cli.py`.
+
+## Chain
+
+    ready-for-qa item
+        -> DeepSeek 1214 review (model deepseek-v4.1-flash-1214)
+        -> Sonnet 5.6 review (model claude-sonnet-5-6) on the SAME head SHA
+        -> merge (squash, --match-head-commit <sha>)
+        -> done
+
+- A FAIL from DeepSeek or Sonnet sends the PR to the fixer for that reviewer.
+  The fixer pushes a new head SHA. The new SHA clears both earlier
+  signatures and every per-SHA counter, so the PR re-enters at DeepSeek.
+- A merge conflict (label/mergeable state `CONFLICTING`, or a conflict error
+  from the merge call) sends the PR to the merge fixer (rebase/push). The new
+  SHA again re-enters at DeepSeek.
+- A PASS counts only when its signature parses with
+  `workflow_auto.parse_signature` and passes `workflow_auto.review_passed` for
+  the exact head SHA, and the `Model:` field matches the reviewer's own model.
+  A stale-SHA verdict, a placeholder field, a wrong model or a missing
+  signature never passes the gate.
+- The merge runs only when both signatures are valid for the same head SHA,
+  the PR is open, not a draft, based on `main`, not conflicting, mergeable
+  (an `UNKNOWN` mergeable state waits for the next tick), and its checks are
+  green. There is no Boss OK step in this drain: both reviews ARE
+  the gate.
+- There are no waiting human steps. Repeated review/fix/merge failures stop
+  at configured caps (`max_review_attempts`, `max_fix_rounds`,
+  `max_fix_attempts`, `max_merge_attempts`) and mark the PR `blocked` with a
+  reason; `reset` clears a block and retries.
+
+## Selection
+
+The engine selects open, non-draft PRs that carry the `ready-for-qa` label, or
+whose dispatcher job state is `ready-for-qa` (`C:\AI\shared\jobs\<job>\status.json`,
+with the PR URL in `result.md`), via the CLI's live adapters. PRs claimed by
+another running job (`claimed_prs`, or the adapter's `claimed(number)`) are
+skipped. `--prs 12,13` overrides selection for a specific list.
+
+## State
+
+One JSON file, schema `hermes-ready-for-qa-drain/1`, saved atomically after
+every step; an exclusive lock file (`<state>.lock`) stops two ticks racing;
+a tick re-reads state under the lock, so a crash resumes from the last stage.
+A wrong schema raises `DrainStateError` and the file is never overwritten.
+
+## CLI
+
+    python orchestrator/ready_for_qa_drain_cli.py tick   --repo SkyLanter/Hermes --state C:/AI/ready-for-qa-drain.json
+    python orchestrator/ready_for_qa_drain_cli.py status --state C:/AI/ready-for-qa-drain.json
+    python orchestrator/ready_for_qa_drain_cli.py reset  --state C:/AI/ready-for-qa-drain.json --pr 97
+
+`tick` exit codes: 0 all progressing/waiting/merged, 2 at least one blocked,
+1 config/state/usage error. The fixer is configured in the JSON config
+(`fix_commands`: `{"default": ["cmd", "{number}", "{sha}", "{notes_file}"]}`);
+with no fix command a FAIL/conflict records a fix error and hits the cap.
+
+Reviewer settings come from `orchestrator/reviewer.json` when present
+(DeepSeek entry for `deepseek`; the Claude entry is forced to Sonnet 5.6
+`claude-sonnet-5-6`), otherwise the built-in defaults.
+
+## Tests
+
+`python -m unittest tests.test_ready_for_qa_drain -v` (21 tests, stubbed
+reviewers and fixer, real signature parser and gate): pass path, DeepSeek FAIL
+loop, Sonnet FAIL loop, conflict before and at merge, conflict cap, stale SHA
+verdict, head moved after DeepSeek pass forces DeepSeek on the new SHA,
+placeholder/wrong-model signature rejection, checks waiting, UNKNOWN
+mergeability waiting, resume across engines, reset after block, schema check,
+report-once, selection skips claimed/non-ready/draft, explicit `--prs` creating
+records and skipping claimed PRs, adapter ready flag, CLI config and
+job-derived selection.

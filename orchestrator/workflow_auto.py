@@ -5,10 +5,17 @@ Three safe, opt-in helpers:
 - auto_merge: squash-merge only priority PRs with a matching review signature and green checks.
 - relaunch_blocked: relaunch work plans blocked by transient worker failures only.
 
+Plus the ready-for-qa drain (ReadyForQaDrain, zero human step):
+- ready-for-qa PR -> DeepSeek 1214 review -> Sonnet 5.6 review on the same head SHA
+  -> merge only after both PASS; FAIL or merge conflict -> fix -> new SHA -> re-review.
+
 Every action is guarded and no helper raises out of a tick. State is plain JSON-able dicts.
 """
+import json
+import os
 import re
 import time
+from pathlib import Path
 
 # Boss's priority merge set (Dec 26 2026): #12, #13, #20, #24, #25, #26, #27, #28
 # and the hyper-proactive orchestration PR #47 (job W-20261226-155754-7719b9).
@@ -389,3 +396,715 @@ def run_tick(prs, plans, sigs, st, ops, checks_for=None, now=None, report=None):
         "merged": safe(lambda: auto_merge(prs, sigs, st, ops, checks_for, now), "merge"),
         "relaunched": safe(lambda: relaunch_blocked(plans, st, ops.relaunch, ops.get_plan, now), "relaunch"),
     }
+
+
+# ---------------------------------------------------------------------------
+# Ready-for-qa drain (zero human steps)
+#
+# A ready-for-qa item (PR carrying the ready-for-qa label) is driven without
+# any human step through: DeepSeek 1214 review -> Sonnet 5.6 review on the
+# SAME head SHA -> merge. A FAIL from either reviewer, or a merge conflict,
+# sends the item to the fixer; the fixer pushes a new head SHA, which
+# invalidates every earlier signature, so the item re-enters at DeepSeek.
+# A PASS is accepted only when the signature parses with parse_signature and
+# passes review_passed for the exact head SHA and names the reviewer's own
+# model. Only after both reviewers PASS the same SHA does the merge run.
+# ---------------------------------------------------------------------------
+
+READY_QA_SCHEMA = "hermes-ready-for-qa-drain/1"
+READY_QA_LABEL = "ready-for-qa"
+REVIEW_CHAIN = ("deepseek", "sonnet")
+REVIEWER_META = {
+    "deepseek": {
+        "reviewer": "DeepSeek 1214",
+        "model": "deepseek-v4.1-flash-1214",
+        "signed_off": "deepseek-1214",
+    },
+    "sonnet": {
+        "reviewer": "Sonnet 5.6",
+        "model": "claude-sonnet-5-6",
+        "signed_off": "sonnet-5.6",
+    },
+}
+DRAIN_CONFIG = {
+    "repo": "",
+    "label": READY_QA_LABEL,
+    "max_review_attempts": 3,
+    "max_fix_rounds": 3,
+    "max_fix_attempts": 3,
+    "max_merge_attempts": 3,
+    "max_transient_errors": 5,
+    "require_checks": True,
+    "lock_stale_s": 7200,
+    "max_steps_per_tick": 40,
+}
+DRAIN_STAGES = (
+    "deepseek_review", "deepseek_fix", "sonnet_review", "sonnet_fix",
+    "merge", "merge_fix", "done", "blocked",
+)
+CHECKS_OK = ("SUCCESS", "SKIPPED", "NEUTRAL")
+
+
+class DrainStateError(ValueError):
+    """The drain state file exists but cannot be trusted; it is never overwritten."""
+
+
+class DrainLockBusy(RuntimeError):
+    """Another live tick holds the drain state lock."""
+
+
+class _DrainLock:
+    """Exclusive lock file beside the state file, held for one tick."""
+
+    def __init__(self, state_path, stale_s, clock):
+        self.path = Path(str(state_path) + ".lock")
+        self.stale_s = float(stale_s)
+        self._clock = clock
+        self.held = False
+
+    def _payload(self):
+        return json.dumps({"pid": os.getpid(), "at": float(self._clock())})
+
+    def _age(self):
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            return float(self._clock()) - float(data.get("at") or 0)
+        except (OSError, ValueError, TypeError):
+            try:
+                return time.time() - self.path.stat().st_mtime
+            except OSError:
+                return self.stale_s + 1
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        for _ in range(2):
+            try:
+                fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                if self._age() < self.stale_s:
+                    raise DrainLockBusy(f"drain state lock {self.path.name} is held by another live tick")
+                try:
+                    self.path.unlink()
+                except OSError as exc:
+                    raise DrainLockBusy(f"stale drain lock could not be cleared: {exc}") from exc
+                continue
+            try:
+                os.write(fd, self._payload().encode("utf-8"))
+            finally:
+                os.close(fd)
+            self.held = True
+            return self
+        raise DrainLockBusy("could not acquire drain state lock")
+
+    def refresh(self):
+        if self.held:
+            try:
+                with open(self.path, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(self._payload())
+            except OSError:
+                pass
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.held:
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
+            self.held = False
+        return False
+
+
+def _drain_iso(ts):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(ts)))
+
+
+def make_review_signature(reviewer, verdict, sha, date_pt=None):
+    """Build the exact signature text the merge gate parses for one reviewer."""
+    meta = REVIEWER_META[reviewer]
+    if date_pt is None:
+        date_pt = time.strftime("%Y-%m-%d %H:%M PT", time.gmtime(time.time() - 8 * 3600))
+    return "\n".join([
+        f"Reviewer: {meta['reviewer']}",
+        f"Model: {meta['model']}",
+        f"Date (PT): {date_pt}",
+        f"Verdict: {str(verdict).strip().upper()}",
+        f"Signed-off-by: {meta['signed_off']}",
+        f"Commit reviewed: {sha}",
+    ]) + "\n"
+
+
+def reviewer_pass(signature, reviewer, sha):
+    """True only when the text is a real PASS signature from this reviewer's model for this SHA."""
+    meta = REVIEWER_META.get(reviewer)
+    if not meta or not signature or not sha:
+        return False
+    parsed = parse_signature(signature)
+    if not review_passed(parsed, sha):
+        return False
+    if str(parsed.get("model") or "").strip().lower() != meta["model"].lower():
+        return False
+    name = str(parsed.get("reviewer") or "").strip().lower()
+    return name.startswith(meta["reviewer"].split()[0].lower())
+
+
+def _new_drain_record(repo, number, title="", sha=""):
+    return {
+        "repo": repo,
+        "number": int(number),
+        "title": title or "",
+        "stage": "deepseek_review",
+        "status": "pending",
+        "head_sha": sha or "",
+        "sigs": {},
+        "verdicts": {"deepseek": None, "sonnet": None},
+        "notes": {},
+        "review_attempts": {"deepseek": 0, "sonnet": 0},
+        "fix_rounds": {"deepseek": 0, "sonnet": 0, "merge": 0},
+        "fix_attempts": {"deepseek": 0, "sonnet": 0, "merge": 0},
+        "merge_attempts": 0,
+        "transient_errors": 0,
+        "blocked_reason": None,
+        "merged_sha": None,
+        "history": [],
+        "created_at": None,
+        "updated_at": None,
+    }
+
+
+class ReadyForQaDrain:
+    """Durable drain engine: ready-for-qa PRs to DeepSeek 1214, Sonnet 5.6, merge.
+
+    Adapters (all injected, so tests need no network or real reviewers):
+      ready_prs() -> list of PR dicts (number, title, state, isDraft, labels, headRefOid, ...)
+      get_pr(number) -> PR dict
+      review(reviewer, number, sha, pr) -> {"verdict": "PASS"|"FAIL"|"error", "sha": sha, "signature": text, "detail": ...}
+      fix(reviewer, number, sha, notes, pr) -> {"pushed": bool, "new_sha": ..., "error": ...}
+      merge(number, sha, pr) -> {"merged": bool, "merge_sha": ..., "error": ..., "conflict": bool?}
+      checks(number, sha) -> list of {"conclusion": ...} (optional; falls back to pr["checks"])
+      claimed(number) -> True when another running job owns this PR (optional)
+      report(payload) -> None (optional)
+    """
+
+    def __init__(self, state_path, adapters=None, config=None, now=None):
+        self.state_path = Path(state_path)
+        self.adapters = adapters
+        cfg = dict(DRAIN_CONFIG)
+        if config:
+            cfg.update(config)
+        self.cfg = cfg
+        self._clock = now
+        self._lock = None
+        self.state = self._load()
+
+    # -- helpers ---------------------------------------------------------
+    def _t(self):
+        c = self._clock
+        return float(c() if callable(c) else (c if c is not None else time.time()))
+
+    def _load(self):
+        p = self.state_path
+        if not p.exists():
+            return {"schema": READY_QA_SCHEMA, "prs": {}, "updated_at": None}
+        try:
+            raw = p.read_text(encoding="utf-8")
+            data = json.loads(raw) if raw.strip() else None
+        except (OSError, ValueError) as exc:
+            raise DrainStateError(f"drain state {p} is unreadable: {exc}") from exc
+        if not isinstance(data, dict) or data.get("schema") != READY_QA_SCHEMA or not isinstance(data.get("prs"), dict):
+            raise DrainStateError(f"drain state {p} does not match schema {READY_QA_SCHEMA}")
+        return data
+
+    def _save(self):
+        self.state["updated_at"] = _drain_iso(self._t())
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.state_path.with_name(self.state_path.name + ".tmp")
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(self.state, indent=2))
+        os.replace(tmp, self.state_path)
+
+    def _history(self, rec, event, detail=""):
+        rec["history"].append({
+            "at": _drain_iso(self._t()),
+            "stage": rec["stage"],
+            "event": event,
+            "detail": str(detail)[:400],
+        })
+        rec["history"] = rec["history"][-200:]
+        rec["updated_at"] = _drain_iso(self._t())
+
+    def _report(self, rec, event):
+        fn = getattr(self.adapters, "report", None)
+        if not fn:
+            return
+        payload = {
+            "repo": rec.get("repo") or self.cfg.get("repo") or "",
+            "number": rec["number"],
+            "event": event,
+            "stage": rec["stage"],
+            "status": rec["status"],
+            "head_sha": rec.get("head_sha"),
+            "merged_sha": rec.get("merged_sha"),
+            "blocked_reason": rec.get("blocked_reason"),
+        }
+        try:
+            fn(payload)
+        except Exception as exc:
+            self._history(rec, "report_error", f"{type(exc).__name__}: {exc}")
+
+    def _block(self, rec, reason, number=None):
+        rec["stage"] = "blocked"
+        rec["status"] = "blocked"
+        rec["blocked_reason"] = str(reason)[:300]
+        self._history(rec, "blocked", rec["blocked_reason"])
+        self._report(rec, "blocked")
+        return {"event": "blocked", "detail": rec["blocked_reason"]}
+
+    def _reset_for_head(self, rec, sha):
+        """A new head SHA invalidates every earlier review result and its counters."""
+        rec["head_sha"] = sha
+        rec["sigs"] = {}
+        rec["verdicts"] = {"deepseek": None, "sonnet": None}
+        rec["notes"] = {}
+        rec["review_attempts"] = {"deepseek": 0, "sonnet": 0}
+        rec["fix_attempts"] = {"deepseek": 0, "sonnet": 0, "merge": 0}
+        rec["merge_attempts"] = 0
+        rec["blocked_reason"] = None
+        rec["status"] = "pending"
+        # fix_rounds stays: it bounds total fix pushes over the PR's life.
+
+    def _summary(self, rec, steps=None):
+        return {
+            "number": rec["number"],
+            "repo": rec.get("repo") or self.cfg.get("repo") or "",
+            "stage": rec["stage"],
+            "status": rec["status"],
+            "head_sha": rec.get("head_sha"),
+            "merged_sha": rec.get("merged_sha"),
+            "blocked_reason": rec.get("blocked_reason"),
+            "deepseek": {"verdict": rec["verdicts"].get("deepseek"), "sha": rec["sigs"].get("deepseek") and rec.get("head_sha")},
+            "sonnet": {"verdict": rec["verdicts"].get("sonnet"), "sha": rec["sigs"].get("sonnet") and rec.get("head_sha")},
+            "events": [e.get("event") for e in (steps or [])],
+        }
+
+    # -- selection -------------------------------------------------------
+    def _ensure_record(self, num, pr=None):
+        rec = self.state["prs"].get(str(num))
+        if rec is not None:
+            return rec
+        if pr is None and self.adapters is not None:
+            try:
+                pr = self.adapters.get_pr(num)
+            except Exception:
+                pr = None
+        pr = pr if isinstance(pr, dict) else {}
+        rec = _new_drain_record(self.cfg.get("repo") or "", num, pr.get("title") or "",
+                                str(pr.get("headRefOid") or ""))
+        rec["created_at"] = _drain_iso(self._t())
+        rec["updated_at"] = rec["created_at"]
+        self.state["prs"][str(num)] = rec
+        self._history(rec, "ready_for_qa", rec["head_sha"])
+        return rec
+
+    def _select(self, numbers):
+        if numbers is not None:
+            out, skipped = [], []
+            claim = getattr(self.adapters, "claimed", None) if self.adapters is not None else None
+            for raw in numbers:
+                num = int(raw)
+                if claim is not None:
+                    try:
+                        if claim(num):
+                            skipped.append({"number": num, "why": "claimed"})
+                            continue
+                    except Exception:
+                        pass
+                rec = self.state["prs"].get(str(num))
+                if rec and rec.get("stage") == "done":
+                    skipped.append({"number": num, "why": "already done"})
+                    continue
+                self._ensure_record(num)
+                out.append(num)
+            return out, skipped
+        skipped = []
+        if self.adapters is None:
+            return [], [{"event": "no_adapters", "detail": "adapters not available"}]
+        try:
+            rows = self.adapters.ready_prs() or []
+        except Exception as exc:
+            return [], [{"event": "ready_prs_error", "detail": f"{type(exc).__name__}: {exc}"}]
+        label = str(self.cfg.get("label") or READY_QA_LABEL)
+        claim = getattr(self.adapters, "claimed", None)
+        out = []
+        for pr in rows:
+            if not isinstance(pr, dict) or pr.get("number") is None:
+                continue
+            num = int(pr["number"])
+            labels = [str(l.get("name") if isinstance(l, dict) else l) for l in (pr.get("labels") or [])]
+            if (label not in labels and not pr.get("ready_for_qa")
+                    and str(pr.get("label") or "") != label):
+                continue
+            if str(pr.get("state") or "OPEN").upper() != "OPEN" or pr.get("isDraft") or pr.get("merged"):
+                skipped.append({"number": num, "why": "not open"})
+                continue
+            if claim is not None:
+                try:
+                    if claim(num):
+                        skipped.append({"number": num, "why": "claimed"})
+                        continue
+                except Exception:
+                    pass
+            rec = self.state["prs"].get(str(num))
+            if rec and rec.get("stage") == "done":
+                skipped.append({"number": num, "why": "already done"})
+                continue
+            if rec is None:
+                rec = _new_drain_record(
+                    self.cfg.get("repo") or "", num, pr.get("title") or "", str(pr.get("headRefOid") or ""),
+                )
+                rec["created_at"] = _drain_iso(self._t())
+                rec["updated_at"] = rec["created_at"]
+                self.state["prs"][str(num)] = rec
+                self._history(rec, "ready_for_qa", rec["head_sha"])
+            out.append(num)
+        return out, skipped
+
+    # -- state machine ---------------------------------------------------
+    def _is_conflict(self, pr):
+        if pr.get("conflict") is True:
+            return True
+        return str(pr.get("mergeable") or "").strip().upper() == "CONFLICTING"
+
+    def _route_conflict(self, rec, number, pr, sha, reason):
+        self._history(rec, "merge_conflict", reason)
+        if _int(rec["fix_rounds"].get("merge"), 0) >= int(self.cfg["max_fix_rounds"]):
+            return self._block(rec, f"merge conflict fix rounds cap ({self.cfg['max_fix_rounds']})", number)
+        rec["fix_rounds"]["merge"] = _int(rec["fix_rounds"].get("merge"), 0) + 1
+        rec["fix_attempts"]["merge"] = 0
+        rec["notes"]["merge"] = str(reason)[:500]
+        rec["stage"] = "merge_fix"
+        rec["status"] = "pending"
+        return {"event": "merge_conflict", "detail": str(reason)[:200]}
+
+    def _review(self, rec, number, pr, sha, reviewer):
+        if reviewer == "sonnet":
+            if not reviewer_pass(rec["sigs"].get("deepseek") or "", "deepseek", sha):
+                rec["sigs"].pop("deepseek", None)
+                rec["verdicts"]["deepseek"] = None
+                rec["stage"] = "deepseek_review"
+                rec["status"] = "pending"
+                self._history(rec, "deepseek_pass_required", sha)
+                return {"event": "reroute", "detail": "no deepseek pass on this sha"}
+        attempts = _int(rec["review_attempts"].get(reviewer), 0)
+        if attempts >= int(self.cfg["max_review_attempts"]):
+            return self._block(rec, f"{reviewer} review attempts cap ({self.cfg['max_review_attempts']})", number)
+        rec["lease"] = {"stage": rec["stage"], "sha": sha}
+        rec["status"] = "running"
+        self._save()
+        try:
+            res = self.adapters.review(reviewer, number, sha, pr) or {}
+        except Exception as exc:
+            res = {"verdict": "error", "sha": sha, "why": f"{type(exc).__name__}: {exc}"}
+        rec["lease"] = None
+        rec["review_attempts"][reviewer] = attempts + 1
+        if not isinstance(res, dict):
+            res = {"verdict": "error", "why": "review adapter returned no dict"}
+        verdict = str(res.get("verdict") or "error").strip().upper()
+        if verdict == "FIX":
+            verdict = "FAIL"
+        got_sha = str(res.get("sha") or "").strip()
+        if verdict in ("PASS", "FAIL") and got_sha.lower() != sha.lower():
+            rec["sigs"].pop(reviewer, None)
+            rec["verdicts"][reviewer] = None
+            self._history(rec, "stale_review", f"{reviewer} {verdict} names {got_sha or '?'} asked {sha}")
+            if rec["review_attempts"][reviewer] >= int(self.cfg["max_review_attempts"]):
+                return self._block(rec, f"{reviewer} stale review cap ({self.cfg['max_review_attempts']})", number)
+            rec["status"] = "pending"
+            self._save()
+            return {"event": "stale_review", "detail": got_sha, "wait": True}
+        if verdict == "PASS":
+            sig = str(res.get("signature") or "")
+            if not reviewer_pass(sig, reviewer, sha):
+                rec["sigs"].pop(reviewer, None)
+                rec["verdicts"][reviewer] = None
+                msg = f"{reviewer} PASS rejected: signature missing, placeholder, wrong model or wrong sha"
+                self._history(rec, "signature_rejected", msg)
+                if rec["review_attempts"][reviewer] >= int(self.cfg["max_review_attempts"]):
+                    return self._block(rec, f"{reviewer} unwitnessed pass cap ({self.cfg['max_review_attempts']})", number)
+                rec["status"] = "pending"
+                self._save()
+                return {"event": "signature_rejected", "detail": msg, "wait": True}
+            rec["sigs"][reviewer] = sig
+            rec["verdicts"][reviewer] = "pass"
+            rec["notes"].pop(reviewer, None)
+            self._history(rec, f"{reviewer}_pass", sha)
+            if reviewer == "deepseek":
+                rec["stage"] = "sonnet_review"
+                rec["status"] = "pending"
+            else:
+                if not reviewer_pass(rec["sigs"].get("deepseek") or "", "deepseek", sha):
+                    rec["stage"] = "deepseek_review"
+                    rec["status"] = "pending"
+                    return {"event": "reroute", "detail": "deepseek pass missing on this sha"}
+                rec["stage"] = "merge"
+                rec["status"] = "pending"
+            self._save()
+            return {"event": f"{reviewer}_pass", "detail": sha}
+        if verdict == "FAIL":
+            rec["sigs"].pop(reviewer, None)
+            rec["verdicts"][reviewer] = "fail"
+            rec["notes"][reviewer] = str(res.get("detail") or res.get("notes") or "")[:8000]
+            self._history(rec, f"{reviewer}_fail", sha)
+            if _int(rec["fix_rounds"].get(reviewer), 0) >= int(self.cfg["max_fix_rounds"]):
+                return self._block(rec, f"{reviewer} fix rounds cap ({self.cfg['max_fix_rounds']})", number)
+            rec["fix_rounds"][reviewer] = _int(rec["fix_rounds"].get(reviewer), 0) + 1
+            rec["fix_attempts"][reviewer] = 0
+            rec["stage"] = f"{reviewer}_fix"
+            rec["status"] = "pending"
+            self._save()
+            return {"event": f"{reviewer}_fail", "detail": sha}
+        why = str(res.get("why") or res.get("error") or res.get("detail") or "review error")[:300]
+        rec["history"].append({"at": _drain_iso(self._t()), "stage": rec["stage"],
+                               "event": f"{reviewer}_review_error", "detail": why})
+        if rec["review_attempts"][reviewer] >= int(self.cfg["max_review_attempts"]):
+            return self._block(rec, f"{reviewer} review attempts cap ({self.cfg['max_review_attempts']})", number)
+        rec["status"] = "pending"
+        self._save()
+        return {"event": f"{reviewer}_review_error", "detail": why, "wait": True}
+
+    def _fix(self, rec, number, pr, sha, reviewer):
+        if _int(rec["fix_attempts"].get(reviewer), 0) >= int(self.cfg["max_fix_attempts"]):
+            return self._block(rec, f"{reviewer} fix attempts cap ({self.cfg['max_fix_attempts']})", number)
+        if reviewer == "merge":
+            note = rec["notes"].get("merge") or "merge conflict: rebase on main and push"
+        else:
+            note = rec["notes"].get(reviewer) or ""
+        rec["lease"] = {"stage": rec["stage"], "sha": sha}
+        rec["status"] = "running"
+        self._save()
+        try:
+            res = self.adapters.fix(reviewer, number, sha, note, pr) or {}
+        except Exception as exc:
+            res = {"pushed": False, "error": f"{type(exc).__name__}: {exc}"}
+        rec["lease"] = None
+        if not isinstance(res, dict):
+            res = {"pushed": False, "error": "fix adapter returned no dict"}
+        rec["fix_attempts"][reviewer] = _int(rec["fix_attempts"].get(reviewer), 0) + 1
+        new_sha = str(res.get("new_sha") or "").strip()
+        if res.get("pushed") and new_sha and new_sha.lower() != sha.lower():
+            self._reset_for_head(rec, new_sha)
+            rec["stage"] = "deepseek_review"
+            rec["status"] = "pending"
+            self._history(rec, f"{reviewer}_fix_pushed", f"{sha} -> {new_sha}")
+            self._save()
+            return {"event": f"{reviewer}_fix_pushed", "detail": new_sha}
+        err = str(res.get("error") or "fixer made no new commit")[:300]
+        self._history(rec, f"{reviewer}_fix_error", err)
+        rec["status"] = "pending"
+        if rec["fix_attempts"][reviewer] >= int(self.cfg["max_fix_attempts"]):
+            return self._block(rec, f"{reviewer} fix attempts cap ({self.cfg['max_fix_attempts']})", number)
+        self._save()
+        return {"event": f"{reviewer}_fix_error", "detail": err, "wait": True}
+
+    def _merge(self, rec, number, pr, sha):
+        if str(pr.get("baseRefName") or "main") != "main":
+            return self._block(rec, "base branch is not main", number)
+        if pr.get("isDraft"):
+            return {"event": "draft", "detail": "draft PR waits", "wait": True}
+        if str(pr.get("headRefOid") or "") != sha:
+            self._reset_for_head(rec, str(pr.get("headRefOid") or ""))
+            rec["stage"] = "deepseek_review"
+            rec["status"] = "pending"
+            self._history(rec, "head_changed_merge", sha)
+            return {"event": "reroute", "detail": "head sha mismatch", "wait": True}
+        if not reviewer_pass(rec["sigs"].get("deepseek") or "", "deepseek", sha):
+            rec["stage"] = "deepseek_review"
+            rec["status"] = "pending"
+            self._history(rec, "deepseek_pass_required", sha)
+            return {"event": "reroute", "detail": "no deepseek 1214 pass on head sha"}
+        if not reviewer_pass(rec["sigs"].get("sonnet") or "", "sonnet", sha):
+            rec["stage"] = "sonnet_review"
+            rec["status"] = "pending"
+            self._history(rec, "sonnet_pass_required", sha)
+            return {"event": "reroute", "detail": "no sonnet 5.6 pass on head sha"}
+        if self._is_conflict(pr):
+            return self._route_conflict(rec, number, pr, sha, "PR is not mergeable (merge conflict)")
+        if str(pr.get("mergeable") or "").strip().upper() == "UNKNOWN":
+            return {"event": "mergeable_wait", "detail": "GitHub is still computing mergeability", "wait": True}
+        if self.cfg.get("require_checks", True):
+            checks = None
+            cf = getattr(self.adapters, "checks", None)
+            if cf:
+                try:
+                    checks = cf(number, sha)
+                except Exception:
+                    checks = None
+            if checks is None:
+                checks = pr.get("checks")
+            if (not isinstance(checks, list) or not checks
+                    or any(not isinstance(c, dict) or str(c.get("conclusion") or "").upper() not in CHECKS_OK
+                           for c in checks)):
+                return {"event": "checks_wait", "detail": "checks not green", "wait": True}
+        if _int(rec.get("merge_attempts"), 0) >= int(self.cfg["max_merge_attempts"]):
+            return self._block(rec, f"merge attempts cap ({self.cfg['max_merge_attempts']})", number)
+        rec["merge_attempts"] = _int(rec.get("merge_attempts"), 0) + 1
+        rec["status"] = "running"
+        self._save()
+        try:
+            res = self.adapters.merge(number, sha, pr) or {}
+        except Exception as exc:
+            res = {"merged": False, "error": f"{type(exc).__name__}: {exc}"}
+        rec["status"] = "pending"
+        if not isinstance(res, dict):
+            res = {"merged": False, "error": "merge adapter returned no dict"}
+        if res.get("merged"):
+            try:
+                after = self.adapters.get_pr(number) or {}
+            except Exception:
+                after = {}
+            if after.get("merged") or str(after.get("state") or "").upper() == "MERGED":
+                rec["stage"] = "done"
+                rec["status"] = "merged"
+                rec["merged_sha"] = str(res.get("merge_sha") or after.get("merge_commit") or sha)
+                self._history(rec, "merged", f"{sha} -> {rec['merged_sha']}")
+                self._report(rec, "merged")
+                self._save()
+                return {"event": "merged", "detail": rec["merged_sha"]}
+            res = {"merged": False, "error": "merge not confirmed on the PR"}
+        err = str(res.get("error") or "merge failed")
+        low = err.lower()
+        if res.get("conflict") or "conflict" in low or "not mergeable" in low or "base branch was modified" in low:
+            rec["conflict_detail"] = err[:300]
+            return self._route_conflict(rec, number, pr, sha, err)
+        self._history(rec, "merge_error", err[:300])
+        if rec["merge_attempts"] >= int(self.cfg["max_merge_attempts"]):
+            return self._block(rec, f"merge attempts cap ({self.cfg['max_merge_attempts']}): {err[:120]}", number)
+        self._save()
+        return {"event": "merge_error", "detail": err[:300], "wait": True}
+
+    def _advance(self, rec, number):
+        if rec["stage"] in ("done", "blocked"):
+            return {"event": rec["stage"], "detail": rec.get("blocked_reason") or rec.get("merged_sha")}
+        try:
+            pr = self.adapters.get_pr(number)
+        except Exception as exc:
+            rec["transient_errors"] = _int(rec.get("transient_errors"), 0) + 1
+            msg = f"{type(exc).__name__}: {exc}"
+            if rec["transient_errors"] >= int(self.cfg["max_transient_errors"]):
+                return self._block(rec, f"get_pr failed {rec['transient_errors']} times: {msg}", number)
+            self._history(rec, "get_pr_error", msg)
+            return {"event": "get_pr_error", "detail": msg, "wait": True}
+        if not isinstance(pr, dict):
+            return self._block(rec, "PR not found", number)
+        rec["transient_errors"] = 0
+        state = str(pr.get("state") or "OPEN").upper()
+        merged = bool(pr.get("merged") or pr.get("mergedAt") or state == "MERGED")
+        if merged:
+            rec["stage"] = "done"
+            rec["status"] = "merged"
+            rec["merged_sha"] = (rec.get("merged_sha") or str(pr.get("merge_commit") or pr.get("mergeCommit") or "")
+                                 or rec.get("head_sha"))
+            if not any(h.get("event") in ("merged", "already_merged") for h in rec["history"]):
+                self._history(rec, "already_merged", rec["merged_sha"])
+            self._report(rec, "merged")
+            return {"event": "merged", "detail": rec["merged_sha"]}
+        if state != "OPEN":
+            rec["stage"] = "done"
+            rec["status"] = "closed"
+            self._history(rec, "closed", state)
+            return {"event": "closed", "detail": state}
+        sha = str(pr.get("headRefOid") or "").strip()
+        if not sha:
+            return self._block(rec, "PR head sha missing", number)
+        old_sha = str(rec.get("head_sha") or "")
+        if old_sha and old_sha != sha:
+            # Any new head SHA invalidates both reviewers: start again at DeepSeek.
+            self._reset_for_head(rec, sha)
+            rec["stage"] = "deepseek_review"
+            self._history(rec, "head_changed", f"{old_sha} -> {sha}")
+        rec["head_sha"] = sha
+        stage = rec["stage"]
+        if stage in ("deepseek_review", "sonnet_review"):
+            return self._review(rec, number, pr, sha, stage.split("_", 1)[0])
+        if stage in ("deepseek_fix", "sonnet_fix", "merge_fix"):
+            return self._fix(rec, number, pr, sha, stage.split("_", 1)[0])
+        if stage == "merge":
+            return self._merge(rec, number, pr, sha)
+        return self._block(rec, f"unknown stage {stage}", number)
+
+    # -- public API ------------------------------------------------------
+    def tick(self, numbers=None, max_steps=None):
+        """Select ready-for-qa PRs (or the given numbers) and drive each until merged, blocked or waiting."""
+        try:
+            with _DrainLock(self.state_path, float(self.cfg.get("lock_stale_s") or 7200), self._t) as lock:
+                self._lock = lock
+                self.state = self._load()
+                selected, skipped = self._select(numbers)
+                limit = int(max_steps if max_steps is not None else (self.cfg.get("max_steps_per_tick") or 40))
+                results = []
+                for num in selected:
+                    rec = self.state["prs"].get(str(num))
+                    if rec is None:
+                        continue
+                    steps = []
+                    for _ in range(max(1, limit)):
+                        if rec["stage"] in ("done", "blocked"):
+                            break
+                        self._lock.refresh()
+                        try:
+                            ev = self._advance(rec, num)
+                        except Exception as exc:
+                            ev = self._block(rec, f"engine error: {type(exc).__name__}: {exc}", num)
+                        steps.append(ev)
+                        self._save()
+                        if ev.get("event") in ("merged", "blocked", "closed") or ev.get("wait"):
+                            break
+                    results.append(self._summary(rec, steps))
+                return {"ok": True, "updated_at": _drain_iso(self._t()), "prs": results, "skipped": skipped}
+        except DrainLockBusy as exc:
+            return {"ok": True, "busy": True, "detail": str(exc), "updated_at": _drain_iso(self._t()),
+                    "prs": [], "skipped": []}
+        finally:
+            self._lock = None
+
+    def drain(self, number, max_steps=60):
+        """Drive one PR through the whole chain; returns its record."""
+        res = self.tick(numbers=[int(number)], max_steps=max_steps)
+        rec = self.state["prs"].get(str(int(number)))
+        return rec, res
+
+    def status(self):
+        state = self._load()
+        return {
+            "ok": True,
+            "updated_at": state.get("updated_at"),
+            "prs": [self._summary(rec) for _, rec in sorted(state["prs"].items(), key=lambda kv: int(kv[0]))],
+        }
+
+    def reset(self, number):
+        key = str(int(number))
+        with _DrainLock(self.state_path, float(self.cfg.get("lock_stale_s") or 7200), self._t):
+            state = self._load()
+            rec = state["prs"].get(key)
+            if rec is None:
+                raise DrainStateError(f"PR {key} is not in drain state")
+            rec["stage"] = "deepseek_review"
+            rec["status"] = "pending"
+            rec["blocked_reason"] = None
+            rec["sigs"] = {}
+            rec["verdicts"] = {"deepseek": None, "sonnet": None}
+            rec["notes"] = {}
+            rec["review_attempts"] = {"deepseek": 0, "sonnet": 0}
+            rec["fix_rounds"] = {"deepseek": 0, "sonnet": 0, "merge": 0}
+            rec["fix_attempts"] = {"deepseek": 0, "sonnet": 0, "merge": 0}
+            rec["merge_attempts"] = 0
+            rec["transient_errors"] = 0
+            self.state = state
+            self._history(rec, "manual_reset", rec.get("head_sha") or "")
+            self._save()
+            return {"ok": True, "pr": self._summary(rec)}
+
+
+def drain_ready_for_qa(state_path, adapters, config=None, numbers=None, now=None, max_steps=None):
+    """One call entry point for the workflow: tick the ready-for-qa drain."""
+    engine = ReadyForQaDrain(state_path, adapters, config, now=now)
+    return engine.tick(numbers=numbers, max_steps=max_steps)

@@ -1,0 +1,557 @@
+#!/usr/bin/env python3
+"""Tests for the automatic ready-for-qa drain (orchestrator/workflow_auto.py).
+
+Contract (Boss, 2026-12-27):
+- a ready-for-qa item runs DeepSeek 1214 review first, then Sonnet 5.6 review
+  on the SAME head SHA, then merges only after both pass, with no human step;
+- a FAIL from either reviewer or a merge conflict loops back to fix and
+  re-review (the new head SHA invalidates both earlier signatures);
+- stale-SHA, unsigned or placeholder signatures never pass the merge gate;
+- PRs claimed by another running job, drafts and non-ready PRs are skipped;
+- the drain resumes from saved state and has no Boss OK step.
+
+Run: python -m unittest tests.test_ready_for_qa_drain -v
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+ORCH = ROOT / "orchestrator"
+if str(ORCH) not in sys.path:
+    sys.path.insert(0, str(ORCH))
+
+import workflow_auto  # noqa: E402
+
+SHA_A = "a" * 40
+SHA_B = "b" * 40
+SHA_C = "c" * 40
+SHA_OLD = "f" * 40
+
+
+def signature_text(reviewer, verdict, sha, model=None, signed_off=None, reviewer_name=None,
+                   date_pt="2026-12-27 16:30 PT"):
+    meta = workflow_auto.REVIEWER_META[reviewer]
+    return "\n".join([
+        f"Reviewer: {reviewer_name or meta['reviewer']}",
+        f"Model: {model or meta['model']}",
+        f"Date (PT): {date_pt}",
+        f"Verdict: {verdict}",
+        f"Signed-off-by: {signed_off or meta['signed_off']}",
+        f"Commit reviewed: {sha}",
+    ]) + "\n"
+
+
+def make_pr(number, sha=SHA_A, title=None, labels=("ready-for-qa",), conflict=False,
+            mergeable="MERGEABLE", checks=("SUCCESS",), draft=False):
+    return {
+        "number": number,
+        "title": title or f"piece {number}",
+        "state": "OPEN",
+        "isDraft": draft,
+        "merged": False,
+        "headRefOid": sha,
+        "baseRefName": "main",
+        "labels": [{"name": n} for n in labels],
+        "conflict": conflict,
+        "mergeable": mergeable,
+        "checks": [{"conclusion": c} for c in checks],
+    }
+
+
+class FakeGitHub:
+    """In-memory GitHub adapters with real merge and conflict behavior."""
+
+    def __init__(self, prs, claimed=()):
+        self.prs = {int(p["number"]): dict(p) for p in prs}
+        self.claimed_set = set(int(n) for n in claimed)
+        self.merge_calls = []
+        self.merge_log = []
+
+    def ready_prs(self):
+        return [dict(p) for p in self.prs.values()]
+
+    def get_pr(self, number):
+        pr = self.prs[int(number)]
+        return dict(pr)
+
+    def claimed(self, number):
+        return int(number) in self.claimed_set
+
+    def set_head(self, number, sha):
+        self.prs[int(number)]["headRefOid"] = sha
+
+    def set_checks(self, number, conclusion):
+        self.prs[int(number)]["checks"] = [{"conclusion": conclusion}]
+
+    def fix(self, reviewer, number, sha, notes, pr):
+        return self.fixer.fix(reviewer, number, sha, notes, pr)
+
+    def review(self, reviewer, number, sha, pr):
+        return self.reviewers.review(reviewer, number, sha, pr)
+
+    def merge(self, number, sha, pr):
+        number = int(number)
+        row = self.prs[number]
+        self.merge_calls.append((number, sha))
+        err = row.pop("conflict_at_merge", None)
+        if row.get("conflict") or err:
+            self.merge_log.append((number, sha, "conflict"))
+            return {"merged": False, "error": "merge conflict", "conflict": True}
+        if row["headRefOid"] != sha:
+            self.merge_log.append((number, sha, "sha mismatch"))
+            return {"merged": False, "error": "head sha mismatch"}
+        if row.get("state") != "OPEN" or row.get("merged"):
+            return {"merged": False, "error": "not open"}
+        row["merged"] = True
+        row["state"] = "MERGED"
+        row["merge_commit"] = "m" + sha[1:]
+        self.merge_log.append((number, sha, "merged"))
+        return {"merged": True, "merge_sha": row["merge_commit"]}
+
+
+class ScriptedReviewers:
+    """Deterministic stubs for DeepSeek 1214 and Sonnet 5.6 with real signatures."""
+
+    def __init__(self, script=None, on_call=None):
+        self.script = {"deepseek": ["PASS"], "sonnet": ["PASS"]}
+        if script:
+            self.script.update(script)
+        self.index = {"deepseek": 0, "sonnet": 0}
+        self.calls = []
+        self.on_call = on_call
+
+    def _next(self, reviewer):
+        seq = self.script[reviewer]
+        i = min(self.index[reviewer], len(seq) - 1)
+        self.index[reviewer] += 1
+        return seq[i]
+
+    def review(self, reviewer, number, sha, pr):
+        self.calls.append((reviewer, int(number), sha))
+        entry = self._next(reviewer)
+        if callable(self.on_call):
+            self.on_call(reviewer, number, sha)
+        if isinstance(entry, dict):
+            verdict = str(entry.get("verdict", "PASS")).upper()
+            got = entry.get("sha", sha)
+            sig = entry.get("signature")
+            if sig is None and verdict in ("PASS", "FAIL"):
+                sig = signature_text(reviewer, verdict if verdict == "PASS" else "FAIL", got,
+                                     model=entry.get("model"), signed_off=entry.get("signed_off"),
+                                     reviewer_name=entry.get("reviewer_name"))
+            return {"verdict": verdict, "sha": got, "signature": sig or "",
+                    "detail": entry.get("detail", ""), "why": entry.get("why", "")}
+        verdict = str(entry).upper()
+        sig = signature_text(reviewer, "PASS" if verdict == "PASS" else "FAIL", sha)
+        return {"verdict": verdict, "sha": sha, "signature": sig, "detail": "stub " + verdict}
+
+
+class ScriptedFixer:
+    """Fixer stub: pushes a new head SHA and clears a conflict."""
+
+    def __init__(self, gh, shas=(SHA_B, SHA_C), clear_conflict=True, always_push=True):
+        self.gh = gh
+        self.shas = list(shas)
+        self.clear_conflict = clear_conflict
+        self.always_push = always_push
+        self.calls = []
+
+    def fix(self, reviewer, number, sha, notes, pr):
+        self.calls.append((reviewer, int(number), sha, notes))
+        if not self.always_push:
+            return {"pushed": False, "error": "fixer made no change"}
+        new_sha = self.shas.pop(0) if self.shas else ("d%039x" % (len(self.calls) + 1))
+        self.gh.set_head(number, new_sha)
+        if self.clear_conflict:
+            self.gh.prs[int(number)]["conflict"] = False
+            self.gh.prs[int(number)]["mergeable"] = "MERGEABLE"
+            self.gh.prs[int(number)].pop("conflict_at_merge", None)
+        return {"pushed": True, "new_sha": new_sha}
+
+
+class DrainTestBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_path = Path(self.tmp.name) / "drain-state.json"
+        self.now = 1_800_000_000.0
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def settle(self, eng, max_ticks=10):
+        """Tick until a pass makes no event (waiting states are retried on the next tick)."""
+        res = None
+        for _ in range(max_ticks):
+            res = eng.tick()
+            if not any(p.get("events") for p in res.get("prs") or []):
+                break
+        return res
+
+    def engine(self, gh, reviewers, fixer=None, config=None, now=None):
+        fixer = fixer or ScriptedFixer(gh)
+        gh.fixer = fixer
+        gh.reviewers = reviewers
+        cfg = {"repo": "SkyLanter/Hermes", "max_steps_per_tick": 40}
+        if config:
+            cfg.update(config)
+        return workflow_auto.ReadyForQaDrain(self.state_path, gh, cfg, now=now or self.now)
+
+
+class ReadyForQaHappyPath(DrainTestBase):
+    def test_01_ready_for_qa_deepseek_then_sonnet_same_sha_then_merge(self):
+        gh = FakeGitHub([make_pr(101, SHA_A)])
+        reviewers = ScriptedReviewers()
+        fixer = ScriptedFixer(gh)
+        eng = self.engine(gh, reviewers, fixer)
+        res = eng.tick()
+        rec = eng.state["prs"]["101"]
+        self.assertEqual(res["ok"], True)
+        self.assertEqual(rec["stage"], "done")
+        self.assertEqual(rec["status"], "merged")
+        self.assertEqual(rec["merged_sha"], "m" + SHA_A[1:])
+        self.assertEqual([(r, n, s) for r, n, s in reviewers.calls],
+                         [("deepseek", 101, SHA_A), ("sonnet", 101, SHA_A)])
+        self.assertEqual(gh.merge_calls, [(101, SHA_A)])
+        self.assertEqual(fixer.calls, [])
+        self.assertEqual(rec["events"] if "events" in rec else [h["event"] for h in rec["history"]],
+                         ["ready_for_qa", "deepseek_pass", "sonnet_pass", "merged"])
+        # Real production parser accepts both signatures for the merged head.
+        for rv in ("deepseek", "sonnet"):
+            parsed = workflow_auto.parse_signature(rec["sigs"][rv])
+            self.assertTrue(workflow_auto.review_passed(parsed, SHA_A), rv)
+            self.assertEqual(parsed["model"], workflow_auto.REVIEWER_META[rv]["model"])
+
+    def test_02_selection_skips_non_ready_claimed_and_draft(self):
+        gh = FakeGitHub([
+            make_pr(201, SHA_A),                                  # ready
+            make_pr(202, SHA_A, labels=("bug",)),                 # not ready
+            make_pr(203, SHA_A),                                  # ready but claimed
+            make_pr(204, SHA_A, draft=True),                      # draft
+            make_pr(205, SHA_A),                                  # ready, second item
+        ], claimed={203})
+        reviewers = ScriptedReviewers()
+        eng = self.engine(gh, reviewers)
+        res = eng.tick()
+        done = sorted(p["number"] for p in res["prs"])
+        self.assertEqual(done, [201, 205])
+        self.assertEqual(sorted(c[1] for c in reviewers.calls), [201, 201, 205, 205])
+        why = {s["number"]: s["why"] for s in res["skipped"]}
+        self.assertEqual(why.get(203), "claimed")
+        self.assertNotIn(202, [p["number"] for p in res["prs"]])
+        self.assertEqual(sorted(gh.merge_calls), [(201, SHA_A), (205, SHA_A)])
+
+
+class ReadyForQaFailLoops(DrainTestBase):
+    def test_03_deepseek_fail_fix_new_sha_full_chain_reruns(self):
+        gh = FakeGitHub([make_pr(102, SHA_A)])
+        reviewers = ScriptedReviewers({"deepseek": ["FAIL", "PASS"], "sonnet": ["PASS"]})
+        fixer = ScriptedFixer(gh, shas=[SHA_B])
+        eng = self.engine(gh, reviewers, fixer)
+        eng.tick()
+        rec = eng.state["prs"]["102"]
+        self.assertEqual(rec["stage"], "done")
+        self.assertEqual(rec["status"], "merged")
+        self.assertEqual(len(fixer.calls), 1)
+        self.assertEqual(fixer.calls[0][0], "deepseek")
+        self.assertEqual(fixer.calls[0][2], SHA_A)
+        ds = [c for c in reviewers.calls if c[0] == "deepseek"]
+        sn = [c for c in reviewers.calls if c[0] == "sonnet"]
+        self.assertEqual([c[2] for c in ds], [SHA_A, SHA_B])
+        self.assertEqual([c[2] for c in sn], [SHA_B])
+        self.assertEqual(gh.merge_calls, [(102, SHA_B)])
+        self.assertEqual(rec["merged_sha"], "m" + SHA_B[1:])
+        events = [h["event"] for h in rec["history"]]
+        self.assertEqual(events.count("deepseek_fail"), 1)
+        self.assertEqual(events.count("deepseek_fix_pushed"), 1)
+        self.assertEqual(events.count("merged"), 1)
+
+    def test_04_sonnet_fail_fix_and_deepseek_reruns_on_new_sha(self):
+        gh = FakeGitHub([make_pr(103, SHA_A)])
+        reviewers = ScriptedReviewers({"deepseek": ["PASS", "PASS"], "sonnet": ["FAIL", "PASS"]})
+        fixer = ScriptedFixer(gh, shas=[SHA_B])
+        eng = self.engine(gh, reviewers, fixer)
+        eng.tick()
+        rec = eng.state["prs"]["103"]
+        self.assertEqual(rec["status"], "merged")
+        self.assertEqual([(r, s) for r, _, s in reviewers.calls],
+                         [("deepseek", SHA_A), ("sonnet", SHA_A), ("deepseek", SHA_B), ("sonnet", SHA_B)])
+        self.assertEqual(fixer.calls[0][0], "sonnet")
+        self.assertEqual(gh.merge_calls, [(103, SHA_B)])
+
+    def test_05_fix_timeout_or_no_push_retries_then_blocks_no_merge(self):
+        gh = FakeGitHub([make_pr(104, SHA_A)])
+        reviewers = ScriptedReviewers({"deepseek": ["FAIL"]})
+        fixer = ScriptedFixer(gh, always_push=False)
+        eng = self.engine(gh, reviewers, fixer, config={"max_fix_attempts": 2})
+        self.settle(eng)
+        rec = eng.state["prs"]["104"]
+        self.assertEqual(rec["stage"], "blocked")
+        self.assertIn("fix attempts cap", rec["blocked_reason"])
+        self.assertEqual(len(fixer.calls), 2)
+        self.assertEqual(gh.merge_calls, [])
+
+
+class ReadyForQaConflicts(DrainTestBase):
+    def test_06_merge_conflict_loops_back_to_fix_and_re_reviews(self):
+        gh = FakeGitHub([make_pr(105, SHA_A, conflict=True)])
+        reviewers = ScriptedReviewers({"deepseek": ["PASS", "PASS"], "sonnet": ["PASS", "PASS"]})
+        fixer = ScriptedFixer(gh, shas=[SHA_B])
+        eng = self.engine(gh, reviewers, fixer)
+        eng.tick()
+        rec = eng.state["prs"]["105"]
+        self.assertEqual(rec["status"], "merged")
+        self.assertEqual(fixer.calls[0][0], "merge")
+        self.assertEqual([(r, s) for r, _, s in reviewers.calls],
+                         [("deepseek", SHA_A), ("sonnet", SHA_A), ("deepseek", SHA_B), ("sonnet", SHA_B)])
+        self.assertEqual(gh.merge_calls, [(105, SHA_B)])
+        events = [h["event"] for h in rec["history"]]
+        self.assertEqual(events.count("merge_conflict"), 1)
+        self.assertEqual(events.count("merged"), 1)
+
+    def test_07_conflict_discovered_at_merge_time_loops_back(self):
+        pr = make_pr(106, SHA_A)
+        pr["conflict_at_merge"] = True
+        gh = FakeGitHub([pr])
+        reviewers = ScriptedReviewers({"deepseek": ["PASS", "PASS"], "sonnet": ["PASS", "PASS"]})
+        fixer = ScriptedFixer(gh, shas=[SHA_B])
+        eng = self.engine(gh, reviewers, fixer)
+        eng.tick()
+        rec = eng.state["prs"]["106"]
+        self.assertEqual(rec["status"], "merged")
+        self.assertEqual(gh.merge_calls, [(106, SHA_A), (106, SHA_B)])
+        self.assertEqual(gh.merge_log[0], (106, SHA_A, "conflict"))
+        self.assertEqual(gh.merge_log[1], (106, SHA_B, "merged"))
+        self.assertEqual(fixer.calls[0][0], "merge")
+
+    def test_08_conflict_after_max_rounds_blocks_cleanly(self):
+        gh = FakeGitHub([make_pr(107, SHA_A, conflict=True)])
+        reviewers = ScriptedReviewers()
+        fixer = ScriptedFixer(gh, shas=[SHA_B, SHA_C], clear_conflict=False)
+        eng = self.engine(gh, reviewers, fixer, config={"max_fix_rounds": 1})
+        eng.tick()
+        rec = eng.state["prs"]["107"]
+        self.assertEqual(rec["stage"], "blocked")
+        self.assertIn("merge conflict fix rounds cap", rec["blocked_reason"])
+        self.assertEqual(gh.merge_calls, [])
+
+
+class ReadyForQaSameSha(DrainTestBase):
+    def test_09_stale_sha_verdict_never_counts_and_retries(self):
+        gh = FakeGitHub([make_pr(108, SHA_A)])
+        reviewers = ScriptedReviewers({
+            "deepseek": [{"verdict": "PASS", "sha": SHA_OLD}, "PASS"],
+            "sonnet": ["PASS"],
+        })
+        eng = self.engine(gh, reviewers)
+        self.settle(eng)
+        rec = eng.state["prs"]["108"]
+        self.assertEqual(rec["status"], "merged")
+        ds = [c for c in reviewers.calls if c[0] == "deepseek"]
+        self.assertEqual([c[2] for c in ds], [SHA_A, SHA_A])
+        events = [h["event"] for h in rec["history"]]
+        self.assertEqual(events.count("stale_review"), 1)
+        self.assertEqual(gh.merge_calls, [(108, SHA_A)])
+
+    def test_10_head_moved_after_deepseek_pass_forces_deepseek_on_new_sha(self):
+        gh = FakeGitHub([make_pr(109, SHA_A)])
+
+        def move_head(reviewer, number, sha):
+            if reviewer == "deepseek" and sha == SHA_A:
+                gh.set_head(number, SHA_B)
+
+        reviewers = ScriptedReviewers(on_call=move_head)
+        eng = self.engine(gh, reviewers)
+        eng.tick()
+        rec = eng.state["prs"]["109"]
+        self.assertEqual(rec["status"], "merged")
+        self.assertEqual([(r, s) for r, _, s in reviewers.calls],
+                         [("deepseek", SHA_A), ("deepseek", SHA_B), ("sonnet", SHA_B)])
+        self.assertEqual(gh.merge_calls, [(109, SHA_B)])
+
+    def test_11_unsigned_placeholder_or_wrong_model_pass_never_merges(self):
+        gh = FakeGitHub([make_pr(110, SHA_A)])
+        bad_sig = signature_text("deepseek", "PASS", SHA_A, signed_off="TBD")
+        reviewers = ScriptedReviewers({
+            "deepseek": [{"verdict": "PASS", "signature": bad_sig}],
+            "sonnet": ["PASS"],
+        })
+        eng = self.engine(gh, reviewers, config={"max_review_attempts": 2})
+        self.settle(eng)
+        rec = eng.state["prs"]["110"]
+        self.assertEqual(rec["stage"], "blocked")
+        self.assertIn("unwitnessed pass cap", rec["blocked_reason"])
+        self.assertEqual(gh.merge_calls, [])
+        self.assertEqual([c[0] for c in reviewers.calls], ["deepseek", "deepseek"])
+
+        # Wrong model on sonnet PASS also never merges.
+        gh2 = FakeGitHub([make_pr(111, SHA_A)])
+        wrong_model = signature_text("sonnet", "PASS", SHA_A, model="deepseek-v4.1-flash-1214")
+        reviewers2 = ScriptedReviewers({
+            "deepseek": ["PASS"],
+            "sonnet": [{"verdict": "PASS", "signature": wrong_model}],
+        })
+        eng2 = self.engine(gh2, reviewers2, config={"max_review_attempts": 2})
+        self.settle(eng2)
+        rec2 = eng2.state["prs"]["111"]
+        self.assertEqual(rec2["stage"], "blocked")
+        self.assertEqual(gh2.merge_calls, [])
+
+    def test_12_signature_helper_roundtrip_and_model_gate(self):
+        for rv in ("deepseek", "sonnet"):
+            sig = workflow_auto.make_review_signature(rv, "PASS", SHA_A)
+            self.assertTrue(workflow_auto.reviewer_pass(sig, rv, SHA_A))
+            self.assertFalse(workflow_auto.reviewer_pass(sig, rv, SHA_B))
+            other = "sonnet" if rv == "deepseek" else "deepseek"
+            self.assertFalse(workflow_auto.reviewer_pass(sig, other, SHA_A))
+            self.assertFalse(workflow_auto.reviewer_pass(sig.replace("PASS", "FAIL"), rv, SHA_A))
+            placeholder = sig.replace("deepseek-1214", "TBD").replace("sonnet-5.6", "TBD")
+            self.assertFalse(workflow_auto.reviewer_pass(placeholder, rv, SHA_A))
+
+
+class ReadyForQaState(DrainTestBase):
+    def test_13_checks_not_green_and_draft_wait_without_merging(self):
+        gh = FakeGitHub([make_pr(112, SHA_A, checks=("PENDING",))])
+        reviewers = ScriptedReviewers()
+        eng = self.engine(gh, reviewers)
+        eng.tick()
+        self.assertEqual(eng.state["prs"]["112"]["stage"], "merge")
+        self.assertEqual(gh.merge_calls, [])
+        gh.set_checks(112, "SUCCESS")
+        eng.tick()
+        rec = eng.state["prs"]["112"]
+        self.assertEqual(rec["status"], "merged")
+        self.assertEqual(gh.merge_calls, [(112, SHA_A)])
+
+        gh2 = FakeGitHub([make_pr(113, SHA_A, draft=True)])
+        eng2 = self.engine(gh2, ScriptedReviewers(), now=self.now)
+        res2 = eng2.tick()
+        self.assertEqual(res2["prs"], [])
+        self.assertEqual(gh2.merge_calls, [])
+
+    def test_14_resumes_from_saved_state_across_engines(self):
+        gh = FakeGitHub([make_pr(114, SHA_A)])
+        reviewers = ScriptedReviewers()
+        eng1 = self.engine(gh, reviewers)
+        eng1.tick(max_steps=1)
+        self.assertEqual(eng1.state["prs"]["114"]["stage"], "sonnet_review")
+        self.assertEqual(gest := [c[0] for c in reviewers.calls], ["deepseek"])
+        self.assertTrue(self.state_path.exists())
+        eng2 = self.engine(gh, reviewers)
+        eng2.tick()
+        rec = eng2.state["prs"]["114"]
+        self.assertEqual(rec["status"], "merged")
+        self.assertEqual([c[0] for c in reviewers.calls], ["deepseek", "sonnet"])
+        self.assertEqual(gh.merge_calls, [(114, SHA_A)])
+
+    def test_15_blocked_item_resets_and_state_schema_is_checked(self):
+        gh = FakeGitHub([make_pr(115, SHA_A)])
+        reviewers = ScriptedReviewers({"deepseek": ["FAIL"]})
+        fixer = ScriptedFixer(gh, always_push=False)
+        eng = self.engine(gh, reviewers, fixer, config={"max_fix_attempts": 1, "max_fix_rounds": 1})
+        self.settle(eng)
+        rec = eng.state["prs"]["115"]
+        self.assertEqual(rec["stage"], "blocked")
+        # operator reset (not a human review step) clears the block; a fresh run can merge.
+        eng.reset(115)
+        reviewers.script["deepseek"] = ["PASS"]
+        fixer.always_push = True
+        fixer.shas = [SHA_B]
+        self.settle(eng)
+        self.assertEqual(eng.state["prs"]["115"]["status"], "merged")
+        # Wrong schema is refused, never overwritten.
+        bad = Path(self.tmp.name) / "bad.json"
+        bad.write_text(json.dumps({"schema": "other/1", "prs": {}}), encoding="utf-8")
+        with self.assertRaises(workflow_auto.DrainStateError):
+            workflow_auto.ReadyForQaDrain(bad, gh)
+
+    def test_16_reports_merged_once_and_no_boss_ok_required(self):
+        gh = FakeGitHub([make_pr(116, SHA_A)])
+        reports = []
+
+        class ReportingGH(FakeGitHub):
+            def report(self, payload):
+                reports.append(payload)
+
+        gh2 = ReportingGH([make_pr(116, SHA_A)])
+        gh2.report = lambda payload: reports.append(payload)
+        eng = self.engine(gh2, ScriptedReviewers())
+        eng.tick()
+        self.assertEqual(eng.state["prs"]["116"]["status"], "merged")
+        self.assertEqual([r["event"] for r in reports], ["merged"])
+        self.assertNotIn("boss_ok", eng.state["prs"]["116"])
+
+
+class ReadyForQaCli(DrainTestBase):
+    def test_17_cli_default_config_maps_sonnet_5_6_and_deepseek_1214(self):
+        import ready_for_qa_drain_cli as cli
+        cfg = cli.default_config(ROOT / "orchestrator")
+        self.assertEqual(cfg["reviewers"]["deepseek"]["model"], "deepseek-v4.1-flash-1214")
+        self.assertEqual(cfg["reviewers"]["sonnet"]["provider"], "claude-cli")
+        self.assertEqual(cfg["reviewers"]["sonnet"]["model"], "claude-sonnet-5-6")
+        self.assertEqual(cfg["label"], "ready-for-qa")
+        self.assertTrue(cfg["require_checks"])
+        self.assertEqual(sorted(cfg["reviewers"]), ["deepseek", "sonnet"])
+
+    def test_18_cli_picks_up_ready_for_qa_jobs_and_status_runs(self):
+        import ready_for_qa_drain_cli as cli
+        jobs = Path(self.tmp.name) / "jobs"
+        (jobs / "job-ready").mkdir(parents=True)
+        (jobs / "job-ready" / "status.json").write_text(json.dumps({"state": "ready-for-qa"}), encoding="utf-8")
+        (jobs / "job-ready" / "result.md").write_text(
+            "PR opened: https://github.com/SkyLanter/Hermes/pull/77 - fix: thing: details\n", encoding="utf-8")
+        (jobs / "job-done").mkdir(parents=True)
+        (jobs / "job-done" / "status.json").write_text(json.dumps({"state": "failed"}), encoding="utf-8")
+        (jobs / "job-done" / "result.md").write_text(
+            "PR opened: https://github.com/SkyLanter/Hermes/pull/78 - other\n", encoding="utf-8")
+        self.assertEqual(cli.ready_prs_from_jobs(str(jobs)), {77})
+        # CLI status on a fresh state prints ok JSON and exits 0.
+        proc = subprocess.run([sys.executable, str(ORCH / "ready_for_qa_drain_cli.py"), "status",
+                               "--state", str(self.state_path)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["prs"], [])
+
+
+class ReadyForQaSelectionDetails(DrainTestBase):
+    def test_19_explicit_prs_drives_unlabelled_pr_and_skips_claimed(self):
+        gh = FakeGitHub([make_pr(301, SHA_A, labels=("bug",)),
+                         make_pr(302, SHA_A, labels=("bug",))], claimed={302})
+        reviewers = ScriptedReviewers()
+        eng = self.engine(gh, reviewers)
+        res = eng.tick(numbers=[301, 302])
+        self.assertEqual([p["number"] for p in res["prs"]], [301])
+        self.assertEqual(gh.merge_calls, [(301, SHA_A)])
+        self.assertIn({"number": 302, "why": "claimed"}, res["skipped"])
+
+    def test_20_adapter_ready_flag_selects_pr_without_label(self):
+        pr = make_pr(303, SHA_A, labels=("bug",))
+        pr["ready_for_qa"] = True
+        gh = FakeGitHub([pr])
+        eng = self.engine(gh, ScriptedReviewers())
+        res = eng.tick()
+        self.assertEqual([p["number"] for p in res["prs"]], [303])
+        self.assertEqual(gh.merge_calls, [(303, SHA_A)])
+
+    def test_21_unknown_mergeable_waits_then_merges(self):
+        pr = make_pr(304, SHA_A, mergeable="UNKNOWN")
+        gh = FakeGitHub([pr])
+        eng = self.engine(gh, ScriptedReviewers())
+        eng.tick()
+        self.assertEqual(eng.state["prs"]["304"]["stage"], "merge")
+        self.assertEqual(gh.merge_calls, [])
+        gh.prs[304]["mergeable"] = "MERGEABLE"
+        eng.tick()
+        self.assertEqual(eng.state["prs"]["304"]["status"], "merged")
+        self.assertEqual(gh.merge_calls, [(304, SHA_A)])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
