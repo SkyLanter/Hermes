@@ -758,6 +758,22 @@ class MergeStateStrictTests(unittest.TestCase):
             self.assertEqual(out["merged"], [], bad)
             self.assertEqual(out["held"][0]["reason"], reason, bad)
 
+    def test_premerge_fresh_pr_never_inherits_stale_boss_ok(self):
+        # The initial PR record carries an injected boss_ok; the fresh real-GitHub-shaped
+        # read has none, so the merge must hold for missing Boss approval.
+        raw = {"number": 64, "state": "OPEN", "isDraft": False, "headRefOid": SHA,
+               "baseRefName": "main", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+               "author": {"login": "worker-bot"}, "comments": []}
+        normalized = p.normalize_github_pr(raw, "SkyLanter")
+        self.assertFalse(normalized["boss_ok"])
+        for fresh in (normalized, raw):
+            ops = Ops(pr_view=fresh)
+            out = p.run_tick([{"piece": piece(), "pr": approved_pr()}], {"64": both()}, ops,
+                             checks_for=lambda n, s: GREEN)
+            self.assertEqual(ops.calls, [])
+            self.assertEqual(out["merged"], [])
+            self.assertEqual(out["held"][0]["reason"], "Boss merge approval missing")
+
 
 if __name__ == "__main__":
     unittest.main()

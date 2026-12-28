@@ -503,6 +503,12 @@ def _premerge_problem(ops, number, pr, sha, store=None):
     if not isinstance(fresh, dict):
         return "pre-merge PR fetch returned no PR"
     view = dict(pr or {})
+    # The fresh read is the only authority for safety fields; never inherit a stale
+    # boss_ok, base, sha or merge state from the pre-merge PR record.
+    for key in ("headRefOid", "baseRefName", "mergeable", "mergeStateStatus", "state",
+                "isDraft", "merged", "mergedAt", "boss_ok", "boss_ok_sha"):
+        if key not in fresh:
+            view.pop(key, None)
     view.update(fresh)
     if str(view.get("state") or "OPEN").upper() == "MERGED" or view.get("merged"):
         return "PR already merged"
