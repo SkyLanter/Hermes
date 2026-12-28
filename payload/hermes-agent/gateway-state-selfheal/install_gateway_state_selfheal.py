@@ -81,10 +81,15 @@ def _remove_new_bytecode(target: Path, rels, before: set[Path]) -> list[Path]:
     return removed
 
 
-def _patch_cmd(target: Path, patch: Path, *, reverse: bool = False, dry_run: bool = False) -> list[str]:
+def _patch_cmd(target: Path, patch: Path, *, reverse: bool = False, dry_run: bool = False,
+               forward: bool = False) -> list[str]:
     patch_tool = shutil.which("patch")
     if patch_tool:
         cmd = [patch_tool, "-p1", "--batch", "-i", str(patch)]
+        if forward:
+            # Without --forward, GNU patch --batch silently reverse-applies an already-applied
+            # patch and reports success, which would strip the fix.
+            cmd.append("--forward")
         if reverse:
             cmd.append("-R")
         if dry_run:
@@ -150,23 +155,26 @@ def apply(target: Path, patch: Path, module: Path) -> tuple[bool, list[str]]:
         try:
             (target / INSTALLED_MODULE).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(module, target / INSTALLED_MODULE)
-            result = _run(_patch_cmd(target, patch), target)
+            result = _run(_patch_cmd(target, patch, forward=True), target)
             if result.returncode != 0:
                 raise RuntimeError(f"patch failed: {result.stdout}{result.stderr}")
             for rel in touched:
                 _compile_verified(target / rel)
-            reverse = _run(_patch_cmd(target, patch, reverse=True, dry_run=True), target)
+            reverse = _run(_patch_cmd(target, patch, reverse=True, dry_run=True, forward=True), target)
             if reverse.returncode != 0:
                 raise RuntimeError(f"patched files do not match the patch: {reverse.stdout}{reverse.stderr}")
             messages.append(f"installed {INSTALLED_MODULE} and patched {len(PATCHED_FILES)} gateway files in {target}")
         except Exception as exc:  # roll back every touched file on any failure
-            for dst, saved in backups:
-                if saved.name.endswith(".absent") and not saved.exists():
-                    if dst.exists():
-                        dst.unlink()
-                elif saved.exists():
-                    shutil.copy2(saved, dst)
-            _remove_new_bytecode(target, touched, before_bytecode)
+            try:
+                for dst, saved in backups:
+                    if saved.name.endswith(".absent") and not saved.exists():
+                        if dst.exists():
+                            dst.unlink()
+                    elif saved.exists():
+                        shutil.copy2(saved, dst)
+                _remove_new_bytecode(target, touched, before_bytecode)
+            except Exception as rb_exc:
+                return False, [f"apply failed: {exc}; rollback also failed: {rb_exc}"]
             return False, [f"apply failed, rolled back: {exc}"]
     return True, messages
 

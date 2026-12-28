@@ -546,6 +546,14 @@ class InstallerApplyTests(unittest.TestCase):
                  "--hermes-agent", str(target), "--check"],
                 capture_output=True, text=True, timeout=60)
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            # A second apply must refuse, never reverse-apply the patch and strip the fix.
+            again = subprocess.run(
+                [sys.executable, str(HERE / "install_gateway_state_selfheal.py"),
+                 "--hermes-agent", str(target), "--i-have-boss-ok"],
+                capture_output=True, text=True, timeout=120)
+            self.assertNotEqual(again.returncode, 0, again.stdout + again.stderr)
+            self.assertIn("in_memory_runtime_status", (target / "gateway" / "status.py").read_text(encoding="utf-8"))
+            self.assertIn("served_profiles_for_identify", (target / "gateway" / "control_socket.py").read_text(encoding="utf-8"))
 
 
 class InstallerReadOnlyTests(unittest.TestCase):

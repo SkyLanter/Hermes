@@ -43,7 +43,9 @@ def read_runtime_status(path: Optional[Path] = None) -> Optional[dict[str, Any]]
 
 # Max age of a ``gateway_state.json`` snapshot before its liveness claim is suspect: an older record
 # outlived an ungracefully-killed writer (taskkill /F, OOM, power loss) — or, with the PID alive, the
-# housekeeping thread that re-stamps ``updated_at`` every tick has wedged (#113372). 2x the 60 s tick.
+# housekeeping thread that re-stamps ``updated_at`` every tick has wedged (#113372). 2x the 60 s
+# housekeeping interval.
+_RUNTIME_STATUS_STALE_TTL_S = 120
 
 
 def _build_pid_record() -> dict[str, Any]:

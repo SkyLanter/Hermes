@@ -168,8 +168,12 @@ jobs:
         run: |
           set -euo pipefail
           python -m unittest discover -s payload/hermes-agent/gateway-state-selfheal -p "test_*.py" -v 2>&1 | tee selfheal-tests.log
-          if grep -q "skipped" selfheal-tests.log; then
+          if grep -qE "skipped=|skipped '" selfheal-tests.log; then
             echo "gateway-state-selfheal tests were skipped; the pinned hermes-agent tree under HERMES_AGENT_ROOT is required" >&2
+            exit 1
+          fi
+          if ! grep -qE "^Ran [1-9][0-9]* tests? in " selfheal-tests.log; then
+            echo "gateway-state-selfheal tests ran zero tests" >&2
             exit 1
           fi
 
