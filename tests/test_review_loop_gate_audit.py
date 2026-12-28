@@ -130,10 +130,16 @@ class WorkflowAutoConflictTests(unittest.TestCase):
             self.assertTrue(wa.mergeability_unknown(pr), extra)
             self.assertTrue(eng.mergeability_unknown(pr), extra)
 
-    def test_known_merge_state_with_unknown_mergeable_is_not_unknown(self):
-        self.assertIsNone(
-            wa.merge_block_reason(pr_obj(mergeable=None, mergeStateStatus="CLEAN"), {}, SIG_PASS_DICT,
-                                  self.checks(), now=1000))
+    def test_known_merge_state_with_unknown_mergeable_still_waits(self):
+        for state in ("CLEAN", "BLOCKED"):
+            self.assertEqual(
+                wa.merge_block_reason(pr_obj(mergeable=None, mergeStateStatus=state), {},
+                                      SIG_PASS_DICT, self.checks(), now=1000),
+                "mergeability unknown")
+            self.assertEqual(
+                wa.merge_block_reason(pr_obj(mergeable="UNKNOWN", mergeStateStatus=state), {},
+                                      SIG_PASS_DICT, self.checks(), now=1000),
+                "mergeability unknown")
 
     def test_auto_merge_never_calls_merge_on_conflict(self):
         class GH:
@@ -244,7 +250,11 @@ class ReviewLoopGateTests(unittest.TestCase):
         ad.review_q["opus"].append({"verdict": "pass", "sha": SHA_B})
         res = loop.tick([20])
         self.assertEqual(res["prs"][0]["stage"], "opus_review")
+        for _ in range(3):
+            res = loop.tick([20])
+        self.assertIn("opus", [r[0] for r in ad.reviews])
         self.assertEqual(ad.merges, [])
+        self.assertNotEqual(res["prs"][0]["status"], "done")
 
     def test_fail_sends_back_to_fix_and_restarts_on_new_sha(self):
         loop, ad, _ = self.make()

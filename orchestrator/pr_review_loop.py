@@ -70,10 +70,8 @@ def mergeability_unknown(pr):
         return False  # True = mergeable, False = conflict (already handled)
     if str(mergeable).strip().upper() in ("MERGEABLE", "CONFLICTING"):
         return False
-    for key in ("mergeStateStatus", "mergeable_state", "mergeableStatus"):
-        state = str(pr.get(key) or "").strip().upper()
-        if state and state not in ("UNKNOWN", "NONE"):
-            return False
+    # Any other mergeable value (missing, null, "", "UNKNOWN") is not a usable
+    # answer: wait even when mergeStateStatus reports CLEAN or BLOCKED.
     return True
 
 DEFAULT_CONFIG = {
