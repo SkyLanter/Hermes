@@ -74,13 +74,16 @@ class FakeReports:
             ram = v.pop(0) if len(v) > 1 else v[0]
         else:
             ram = v
-        return {"at": time.time() + self.at_offset, "ram": ram, "worker_alive": True,
+        return {"at": time.time() + self.at_offset, "ram": ram, "ram_total_gb": 16.0, "worker_alive": True,
                 "jobs": {}, "pending": [], "hostname": name}
 
 
 def make_cfg(devices, **kw):
     c = copy.deepcopy(disp.DEFAULT_CFG)
     c["devices"] = devices
+    for _d in c["devices"].values():
+        if isinstance(_d, dict):
+            _d.setdefault("ram_total_gb", 16.0)
     names = list(devices)
     c["primary"] = names[0]
     c["balance_devices"] = names
@@ -487,7 +490,7 @@ class TestDispatcherParallel(unittest.TestCase):
             self.assertFalse(hasattr(d, gone), "D must not expose %s" % gone)
         d.save()
         saved = json.loads((env.tmp / "base" / "dispatcher-state.json").read_text(encoding="utf-8"))
-        self.assertEqual(set(saved), {"jobs", "last_launch"}, "state file holds no avoid/pending data")
+        self.assertEqual(set(saved), {"jobs", "last_launch", "job_res_gb"}, "state file holds no avoid/pending data")
 
     def test_49_avoid_device_header_never_diverts_a_job(self):
         cfg = make_cfg(DEV2)

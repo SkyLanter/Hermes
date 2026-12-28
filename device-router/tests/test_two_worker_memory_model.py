@@ -90,7 +90,7 @@ class TwoWorkerMemory:
     def report(self, name, dev):
         pct = self.ram(name)
         self.reads.append((name, pct))
-        return {"at": time.time() + 1.0, "ram": pct, "worker_alive": True,
+        return {"at": time.time() + 1.0, "ram": pct, "ram_total_gb": 16.0, "worker_alive": True,
                 "jobs": {}, "pending": list(self.pending.get(name, [])), "hostname": name}
 
     def reads_for(self, name):
@@ -102,6 +102,9 @@ class TwoWorkerMemory:
 def make_cfg(devices, **kw):
     c = copy.deepcopy(disp.DEFAULT_CFG)
     c["devices"] = devices
+    for _d in c["devices"].values():
+        if isinstance(_d, dict):
+            _d.setdefault("ram_total_gb", 16.0)
     names = list(devices)
     c["primary"] = names[0]
     c["balance_devices"] = names

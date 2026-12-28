@@ -47,12 +47,13 @@ covered jobs launched moments ago whose memory had not yet appeared in the live 
 - Failure paths (`launch()` push_brief failure, batch failure, failed worker read in
   `refresh_reports`, and `_set_report(name, None)`) call `_drop_report(name)`, which drops
   only the cached report and never pops `reserved_gb`.
-- Reservations are held per job (`D.job_res_gb`: job id -> device + outstanding GB) and
-  released two ways: (1) a free-RAM drop against a real usable report in `_set_report`, and
+- Reservations are held per job (`D.job_res_gb`: job id -> device + outstanding GB + launch time)
+  and persisted in dispatcher-state.json (`save()`), rebuilt into `reserved_gb` on start.
+  Released two ways: (1) a free-RAM drop against a real usable report in `_set_report`, and
   (2) when the job leaves running (`_release_job_reservation` on done, failed, needs-fix,
-  requeued, stalled, cancelled, dropped, paused; `_reconcile_job_reservations` in `_sizing`
-  catches any missed exit). A job that finishes early or uses less than its reservation
-  never leaks reservation.
+  requeued, stalled, cancelled, dropped, paused) or after `RESERVATION_TTL_S` = 60 s warm-up
+  (`_reconcile_job_reservations` in `_sizing`). A job that finishes early, uses less than its
+  reservation, or gets replaced in churn never leaves a reservation stuck.
 - The release baseline `D.last_free_gb` never rises while reservations are outstanding
   (`min(base, new_free)`), so a RAM rise followed by a fall cannot release the same
   reservation twice; the baseline resets once the reservation reaches zero.
@@ -67,21 +68,27 @@ covered jobs launched moments ago whose memory had not yet appeared in the live 
   a report with free bytes and null/non-numeric `ram` sizes safely from the free bytes.
 - `admission_sizing()` clamps `job_ram_gb` to at least 0.05 GB inside the function (bad or
   non-positive values fall back/clamp, never ZeroDivisionError).
-- Input bounds: free-bytes fields are clamped to the worker's total RAM (`report_mem_gb`);
-  `reserve_gb` must be finite and positive (else the 1.2 GB floor) and is bounded by the
-  worker's total RAM; `gate` must be finite in (0, 100] (else 92%); `reserved_gb` NaN/Inf
-  counts as 0. `can_take()` uses the safe percent from `admission_sizing()`.
+- Input bounds: free-bytes fields are clamped to the worker's total RAM (`report_mem_gb`); when
+  neither the report nor device config gives a total, the fallback is a conservative 8 GB (not
+  16 GB); `reserve_gb` must be finite and positive (else the 1.2 GB floor) and is bounded by the
+  worker's total RAM; `gate` must be finite in (0, 100] (else 92%); `job_ram_gb` non-finite,
+  non-positive or unparseable falls back to 0.35 GB; numeric strings parse; `reserved_gb`
+  NaN/Inf counts as 0. `can_take()` uses the safe percent from `admission_sizing()`.
 - `has_live_worker()` with `wait_for_finish=False` returns True for an alive, eligible
   worker under its config cap (the #80 rule); with `wait_for_finish=True` it returns True
   only when a running job can free RAM or a sized slot exists, so an idle worker at/over
   the gate returns False (round 2 finding 3).
+- The one-at-a-time wait-loop fallback refresh uses the remaining deadline as `timeout_s`,
+  `only_alive` + `wait_candidates`, skips and records failed ids, and rechecks PAUSED/STOP/enabled
+  before every launch.
 
 ## Tests
 
 - New: `device-router/tests/test_admission_sizing.py` (pure sizing calc, 1.2 GB reserve
   floor, reservations, report bytes, live dispatch above the old 14 cap; review-fix tests
-  11-24 cover missing/unparseable ram, failure-path reservation retention, total hints on
+  11-27 cover missing/unparseable ram, failure-path reservation retention, total hints on
   8/32 GB workers, wait_for_finish, job-exit release, quick-fail and small-drop ledger
-  release, oscillation baseline, input bounds).
+  release, churn TTL expiry, config sanitize, restart persistence, oscillation baseline,
+  input bounds).
 - Updated: existing tests that asserted the removed fixed 14 cap and "no reserve" rules
   (`test_parallel_dispatch.py`, `test_two_worker_memory_model.py`, `test_same_pass_launch.py`).

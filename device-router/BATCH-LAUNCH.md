@@ -17,8 +17,9 @@ that goes with updating the rule flag and prompt text; the code and docs here do
 
 - `dispatch_ready()` checks `c.get("batch_launch", False)`. Off (default): one piece at a time via
   `_dispatch_one_at_a_time()` (same code main had). On: each pass builds assignments for every eligible
-  queued piece across the eligible workers (respecting the live RAM reading under the 92% gate, the hard
-  14-job per-worker cap, the head guard, and Scar/Acer refusal) and sends the whole batch through
+  queued piece across the eligible workers (respecting the live RAM reading under the 92% gate,
+  the RAM-sized admission with the 1.2 GB reserve, the head guard, and Scar/Acer refusal) and
+  sends the whole batch through
   `launch_batch()` in one concurrent pass.
 - `launch_batch()` runs every brief push in parallel threads (ThreadPoolExecutor, cap 32, at most
   MAX_PUSH_PER_DEVICE = 6 concurrent pushes per worker so OpenSSH MaxStartups 10 is not flooded) so
@@ -61,9 +62,9 @@ that goes with updating the rule flag and prompt text; the code and docs here do
 - 63: all-refused prepares or only-failed-pushes return at once (no 5 s deadline spin).
 - 64: a START notice that raises slack() on a one-piece batch is logged as SLACK-ERR and the pass still completes its refresh.
 - 23 and 27 updated to the batch contract: one reading after the batch (23); 27: 20 queued, reading after
-  the batch 93%, 14 launched and 6 stay queued. Note: the hard 14-job cap alone would also keep the 6
-  queued, so test 27 does not isolate the post-batch 92% gate; the gate on a fresh reading is proven by
-  can_take and the one-at-a-time test_55 (post-launch read 93% stops further launches).
+  the batch 93%, 14 launched and 6 stay queued. Note: the old 14-job cap was replaced by RAM-sized
+  admission on this branch; the post-batch 92% gate on a fresh reading is proven by can_take and
+  the one-at-a-time test_55 (post-launch read 93% stops further launches).
 - 65: DEFAULT_CFG ships batch_launch False; with batch_launch False the dispatcher reads RAM after every
   launch (one at a time) and never logs BATCH-PASS. `test_55_keeps_spawning_while_post_launch_reading_stays_under_92`
   runs with batch_launch False for the same reason; every other batch test in this file runs with

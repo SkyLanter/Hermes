@@ -60,7 +60,8 @@ WORKER = r"C:\AI\device-router\worker.py"
 RAM_GATE_MAX = 92.0        # no job is launched at or above this live RAM percent
 RAM_RESERVE_GB = 1.2       # hard minimum free RAM kept on every worker (Boss Dec 25: 1.2 GB reserve)
 DEFAULT_JOB_RAM_GB = 0.35  # admitted-size of one Hermes job (measured RSS 0.1-0.4 GB on a 15.5 GB worker)
-DEFAULT_RAM_TOTAL_GB = 16.0  # fallback worker RAM size when a report has no ram_total_gb/mem_free_gb
+RESERVATION_TTL_S = 60.0   # a job reservation older than this releases (warm-up; memory already in readings)
+DEFAULT_RAM_TOTAL_GB = 8.0  # conservative fallback total when neither report nor config gives RAM size
 DISPATCH_WAIT_S = 0.25     # short wait between live RAM re-checks when all workers are full
 MAX_PUSH_PER_DEVICE = 6    # concurrent brief pushes per worker: below OpenSSH MaxStartups default 10
 DISPATCH_WAIT_MAX_S = 5.0  # cap on the wait loop per tick
@@ -233,9 +234,25 @@ def report_mem_gb(rep, total_hint=None):
     return total, min(total, max(0.0, free))
 
 
+def _config_number(raw):
+    """Finite float from config (number or numeric string), else None."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        n = float(raw)
+    elif isinstance(raw, str):
+        try:
+            n = float(raw.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    return n if math.isfinite(n) else None
+
+
 def _sanitize_reserve(raw):
     """Reserve floor from config: finite and at least the 1.2 GB minimum, else the default."""
-    n = _real_number(raw)
+    n = _config_number(raw)
     if n is None or n <= 0:
         return RAM_RESERVE_GB
     return max(RAM_RESERVE_GB, n)
@@ -243,7 +260,7 @@ def _sanitize_reserve(raw):
 
 def _sanitize_gate(raw):
     """RAM gate percent from config: finite in (0, 100], else the default 92% gate."""
-    n = _real_number(raw)
+    n = _config_number(raw)
     if n is None or not (0.0 < n <= 100.0):
         return RAM_GATE_MAX
     return n
@@ -258,13 +275,14 @@ def reserve_gb_for(c, name):
 
 
 def job_ram_gb_for(c, name):
-    """Admitted RAM size of one job on a worker (config override, minimum 0.05 GB)."""
+    """Admitted RAM size of one job on a worker (config override, minimum 0.05 GB).
+    Non-finite (NaN/Inf), non-positive or unparseable values fall back to 0.35 GB."""
     dev = (c.get("devices", {}) or {}).get(name) or {}
     raw = dev.get("job_ram_gb", c.get("job_ram_gb", DEFAULT_JOB_RAM_GB))
-    try:
-        return max(0.05, float(raw))
-    except (TypeError, ValueError):
+    n = _config_number(raw)
+    if n is None or n <= 0:
         return DEFAULT_JOB_RAM_GB
+    return max(0.05, n)
 
 
 def admission_sizing(rep, reserve_gb=RAM_RESERVE_GB, job_ram_gb=DEFAULT_JOB_RAM_GB,
@@ -761,8 +779,15 @@ class D:
         self.jobs = st.get("jobs", {})          # id -> job dict
         self.last_launch = st.get("last_launch", {})
         self.reports = {}
+        self.job_res_gb = st.get("job_res_gb", {}) if isinstance(st.get("job_res_gb"), dict) else {}
         self.reserved_gb = {}                   # device -> admitted job RAM not yet visible in a live reading
-        self.job_res_gb = {}                    # job id -> {"device": name, "gb": outstanding admitted RAM}
+        for ent in self.job_res_gb.values():
+            try:
+                dev = ent.get("device"); gb = float(ent.get("gb") or 0.0)
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if dev and gb > 0:
+                self.reserved_gb[dev] = self.reserved_gb.get(dev, 0.0) + gb
         self.down_since = {}
         self.dropped_reports = set()
         self.last_status_post = 0
@@ -803,7 +828,8 @@ class D:
                 pass
 
     def save(self):
-        sj(STATEF, {"jobs": self.jobs, "last_launch": self.last_launch})
+        sj(STATEF, {"jobs": self.jobs, "last_launch": self.last_launch,
+                    "job_res_gb": getattr(self, "job_res_gb", {})})
 
     def jstatus(self, j):
         sj(SHARED / j["id"] / "status.json", {k: v for k, v in j.items() if k != "brief_path"})
@@ -1267,7 +1293,7 @@ class D:
             self.job_res_gb = {}
         self._release_job_reservation(j)  # a re-launch after requeue never double counts
         amt = job_ram_gb_for(c, name)
-        self.job_res_gb[j.get("id")] = {"device": name, "gb": amt}
+        self.job_res_gb[j.get("id")] = {"device": name, "gb": amt, "t": time.time()}
         self.reserved_gb[name] = self.reserved_gb.get(name, 0.0) + amt
 
     def _release_job_reservation(self, j):
@@ -1316,14 +1342,25 @@ class D:
                 break
 
     def _reconcile_job_reservations(self):
-        """Drop reservations for jobs that are no longer running (every exit path, even a missed one)."""
+        """Drop reservations for jobs that are no longer running, and expire any entry older
+        than RESERVATION_TTL_S (memory that never appeared in a reading must not stay held
+        forever when jobs use less than their admitted size)."""
         ledger = getattr(self, "job_res_gb", None)
         if not ledger:
             return
         jobs = getattr(self, "jobs", {}) or {}
+        now = time.time()
         for jid in list(ledger.keys()):
             j = jobs.get(jid)
-            if j is None or j.get("state") != "running":
+            ent = ledger.get(jid) or {}
+            t = ent.get("t")
+            expired = False
+            if t is not None:
+                try:
+                    expired = (now - float(t)) > RESERVATION_TTL_S
+                except (TypeError, ValueError):
+                    expired = False
+            if j is None or j.get("state") != "running" or expired:
                 self._release_job_reservation(jid)
 
     def _commit_launch(self, c, j, name, prep, notify=True):
@@ -2011,7 +2048,11 @@ class D:
             return True
         # wait_for_finish=True: only wait for a worker that can actually change in a short wait.
         if running > 0:
-            return True
+            if wait_for_finish:
+                return True  # the running job may finish and free RAM during the wait
+            if rep is not None:
+                return bool(report_has_ram_reading(rep) and self._sizing(c, name, rep)["slots"] > 0)
+            return False
         if rep is not None:
             return bool(report_has_ram_reading(rep) and self._sizing(c, name, rep)["slots"] > 0)
         return bool(allow_dropped)
@@ -2085,8 +2126,17 @@ class D:
                 # before giving up on the wait (a worker with zero running jobs and a fresh
                 # at/over-gate reading has nothing to wait for).
                 if launches > 0:
-                    self.refresh_reports(c)
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        return launches
+                    c = live_cfg()
+                    self.refresh_reports(c, only_alive=True, wait_candidates=True, timeout_s=left)
                     for j in queued:
+                        if j["id"] in failed:
+                            continue
+                        c = live_cfg()
+                        if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
+                            return launches
                         name = self.pick(c, j)
                         if not name:
                             continue
@@ -2096,6 +2146,7 @@ class D:
                             self._set_report(name, rep, total_hint=c["devices"].get(name, {}).get("ram_total_gb"))
                             placed = True
                             break
+                        failed.add(j["id"])
                     if placed:
                         continue
                 return launches
@@ -2114,7 +2165,8 @@ class D:
         gate stops new launches. With config batch_launch true: each pass batches every eligible queued
         piece per worker into one concurrent launch_batch() (all pushes in parallel, one RAM reading per
         worker after the batch); if the real reading is still under 92% the next batch launches at once.
-        Never adds pending/projected RAM, never subtracts a reserve and never applies an avoid lock. When no
+        Never adds pending/projected RAM and never applies an avoid lock. Admission subtracts the 1.2 GB
+        reserve floor (and in-flight reservations) inside admission_sizing. When no
         worker has room, a short bounded wait re-reads memory so the next piece leaves the moment room opens
         instead of sitting queued.
         """
@@ -2131,7 +2183,7 @@ class D:
             if not queued:
                 return launches
             # Batch every eligible queued piece for each worker in this pass (no RAM projection: use the live
-            # reading we have, respecting only the hard 14-job cap and the 92% gate already checked by can_take).
+            # reading we have, respecting only the RAM-sized admission (92% gate + 1.2 GB reserve) already checked by can_take).
             assignments = []
             extra = {}
             for j in queued:
@@ -2164,7 +2216,7 @@ class D:
                 return launches  # the only queued jobs left failed their push this tick: next tick
             if time.monotonic() >= deadline:
                 return launches
-            if wait_s <= 0 or not self.has_live_worker(c, include_dropped=True):
+            if wait_s <= 0 or not self.has_live_worker(c, wait_for_finish=True, include_dropped=True):
                 return launches
             time.sleep(min(wait_s, max(0.0, deadline - time.monotonic())))
             left = deadline - time.monotonic()

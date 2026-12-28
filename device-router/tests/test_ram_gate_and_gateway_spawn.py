@@ -38,7 +38,7 @@ WORKERS = ("nuc2", "nuc3")
 
 def make_cfg(extra=None):
     c = copy.deepcopy(disp.DEFAULT_CFG)
-    c["devices"] = {n: dict({"local": True, "max_jobs": None}, **(extra or {})) for n in WORKERS}
+    c["devices"] = {n: dict({"local": True, "max_jobs": None, "ram_total_gb": 16.0}, **(extra or {})) for n in WORKERS}
     c["slack"] = dict(c["slack"], enabled=False)
     c["review"] = dict(c["review"], enabled=False)
     c["dispatch_wait_s"] = 0
@@ -69,7 +69,7 @@ class DispatchGate(unittest.TestCase):
             return True
 
         def report(name, dev):
-            return mkreport(ram=self.ram[name], at=time.time() + 1)
+            return mkreport(ram=self.ram[name], ram_total_gb=16.0, at=time.time() + 1)
 
         for attr, value in (("push_brief", push), ("report", report), ("slack", lambda *a, **k: None),
                             ("notify_thread", lambda *a, **k: None), ("cfg", lambda: copy.deepcopy(self.cfg))):

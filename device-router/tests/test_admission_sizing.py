@@ -648,6 +648,67 @@ class Round3FixTests(unittest.TestCase):
         self.assertEqual(sz["reserved_gb"], 0.0)
 
 
+    def test_25_churn_reservations_expire_and_do_not_stay_stuck(self):
+        env = self._env([])
+        d, cfg = env.d, env.cfg
+        # 10 jobs each really use 0.25 GB while reserved 0.35 GB each (3.5 GB held).
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 8.0})
+        for i in range(10):
+            j = mkjob("c%d" % i)
+            j["state"] = "running"
+            d.jobs[j["id"]] = j
+            d._reserve_for_job(cfg, j, "nuc2")
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 3.5, places=6)
+        # Reading shows 2.5 GB of real use: 2.5 GB released, 1.0 GB remainders still held.
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 5.5})
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 1.0, places=6)
+        # Churn replaces jobs at the same free level; drop is 0, so the baseline holding rule keeps
+        # the remainder. After the 60 s warm-up, reconcile expires the leftover reservations.
+        for ent in d.job_res_gb.values():
+            ent["t"] = time.time() - 61.0
+        d._reconcile_job_reservations()
+        self.assertNotIn("nuc2", d.reserved_gb)
+        # A job launched after expiry gets a fresh reservation and releases on exit.
+        jn = mkjob("cn")
+        jn["state"] = "running"
+        d.jobs["cn"] = jn
+        d._reserve_for_job(cfg, jn, "nuc2")
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.35, places=6)
+        self.assertGreater(d.job_res_gb["cn"]["t"], time.time() - 5)
+        d._release_job_reservation(jn)
+        self.assertNotIn("nuc2", d.reserved_gb)
+
+    def test_26_job_ram_gb_sanitized_and_unknown_total_is_conservative(self):
+        for bad in (float("nan"), float("inf"), float("-inf"), 0, -1, "x", None, True):
+            self.assertEqual(disp.job_ram_gb_for({"devices": {"nuc2": {"job_ram_gb": bad}}}, "nuc2"),
+                             0.35, bad)
+        self.assertEqual(disp.job_ram_gb_for({"devices": {"nuc2": {"job_ram_gb": "0.5"}}}, "nuc2"), 0.5)
+        self.assertEqual(disp.job_ram_gb_for({"devices": {"nuc2": {"job_ram_gb": 0.01}}}, "nuc2"), 0.05)
+        # Numeric strings parse for reserve and gate too.
+        self.assertEqual(disp.reserve_gb_for({"devices": {"nuc2": {"reserve_gb": "2.0"}}}, "nuc2"), 2.0)
+        self.assertEqual(disp._sanitize_gate("85"), 85.0)
+        # No total in report and no hint: conservative 8 GB fallback, never 16 GB.
+        sz = disp.admission_sizing({"ram": 50.0})
+        self.assertEqual(sz["total_gb"], 8.0)
+        self.assertEqual(sz["free_gb"], 4.0)
+        self.assertLessEqual(sz["slots"], 8)
+        # A configured hint (8 GB worker) is still honored.
+        sz2 = disp.admission_sizing({"ram": 80.0}, total_hint=8.0)
+        self.assertEqual(sz2["free_gb"], 1.6)
+
+    def test_27_reservation_ledger_persists_across_restart(self):
+        env = self._env([])
+        d, cfg = env.d, env.cfg
+        j = mkjob("p0")
+        j["state"] = "running"
+        d.jobs["p0"] = j
+        d._reserve_for_job(cfg, j, "nuc2")
+        d.save()
+        d2 = disp.D()
+        self.assertIn("p0", d2.job_res_gb)
+        self.assertAlmostEqual(d2.reserved_gb["nuc2"], 0.35, places=6)
+
+
 def main():
     print("dispatcher copy:", STAGED)
     print("dispatcher.py bytes:", (STAGED / "device-router" / "dispatcher.py").stat().st_size)

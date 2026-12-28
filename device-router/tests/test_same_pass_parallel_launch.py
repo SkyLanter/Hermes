@@ -78,13 +78,16 @@ class FakeReports:
     def __call__(self, name, dev):
         with self._lock:
             self.calls.append(name)
-        return {"at": time.time() + 10.0, "ram": self.rams.get(name, 50), "worker_alive": True,
+        return {"at": time.time() + 10.0, "ram": self.rams.get(name, 50), "ram_total_gb": 16.0, "worker_alive": True,
                 "jobs": {}, "pending": [], "hostname": name}
 
 
 def make_cfg(devices, **kw):
     c = copy.deepcopy(disp.DEFAULT_CFG)
     c["devices"] = devices
+    for _d in c["devices"].values():
+        if isinstance(_d, dict):
+            _d.setdefault("ram_total_gb", 16.0)
     names = list(devices)
     c["primary"] = names[0]
     c["balance_devices"] = names
