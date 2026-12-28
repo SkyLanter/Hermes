@@ -20,7 +20,7 @@ diff --git a/gateway/control_socket.py b/gateway/control_socket.py
 diff --git a/gateway/run_startup.py b/gateway/run_startup.py
 --- a/gateway/run_startup.py
 +++ b/gateway/run_startup.py
-@@ -968,6 +968,25 @@
+@@ -968,6 +968,28 @@
              _profile = get_active_profile_name()  # launch profile, pre-identity (boot log)
              if _profile and _profile != "default":
                  logger.info("Active profile: %s", _profile)
@@ -32,12 +32,15 @@ diff --git a/gateway/run_startup.py b/gateway/run_startup.py
 +            # "starting" status write below.
 +            from gateway.gateway_state_selfheal import ensure_startup_state
 +            from gateway.status import _build_pid_record, _get_process_hermes_home
-+            _selfheal_identity = _build_pid_record()
 +            _selfheal_home = _get_process_hermes_home()
++            _selfheal_identity = _build_pid_record() or {}
++            _selfheal_pid = _selfheal_identity.get("pid")
++            if not isinstance(_selfheal_pid, int) or isinstance(_selfheal_pid, bool) or _selfheal_pid <= 0:
++                _selfheal_pid = os.getpid()
 +            ensure_startup_state(
-+                _selfheal_home, pid=_selfheal_identity["pid"],
++                _selfheal_home, pid=_selfheal_pid,
 +                start_time=_selfheal_identity.get("start_time"),
-+                hermes_home=_selfheal_home,
++                hermes_home=_selfheal_identity.get("hermes_home") or str(_selfheal_home),
 +                argv=_selfheal_identity.get("argv") or [])
 +        except Exception:
 +            logger.warning(

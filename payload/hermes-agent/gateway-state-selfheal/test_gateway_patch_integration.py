@@ -93,6 +93,84 @@ print("PROBE_JSON:" + json.dumps(report))
 """
 
 
+STARTUP_PROBE = r"""
+import ast
+import json
+import logging
+import os
+import sys
+import textwrap
+from pathlib import Path
+
+import gateway.status as st
+
+startup_path = Path(os.environ["STARTUP_SRC"])
+source = startup_path.read_text(encoding="utf-8")
+tree = ast.parse(source)
+
+block = None
+for node in ast.walk(tree):
+    if isinstance(node, ast.Try):
+        for stmt in node.body:
+            if isinstance(stmt, ast.ImportFrom) and stmt.module == "gateway.gateway_state_selfheal":
+                # get_source_segment strips the first line's indent; restore it so
+                # textwrap.dedent removes the method indent from every line.
+                block = " " * node.col_offset + ast.get_source_segment(source, node)
+                break
+    if block:
+        break
+assert block, "startup self-heal try block not found in patched run_startup.py"
+code = compile(textwrap.dedent(block), str(startup_path), "exec")
+
+logger = logging.getLogger("startup-selfheal-test")
+records = []
+
+
+class Capture(logging.Handler):
+    def emit(self, record):
+        records.append(record)
+
+
+logger.addHandler(Capture())
+logger.setLevel(logging.DEBUG)
+
+state_file = Path(os.environ["HERMES_HOME"]) / "gateway_state.json"
+
+
+def run_block():
+    ns = {"logger": logger, "os": os, "__name__": "startup_selfheal_probe"}
+    exec(code, ns)
+
+
+# 1. Normal start: missing state file is rebuilt from the real status helpers.
+assert not state_file.exists(), "temp home must start without gateway_state.json"
+run_block()
+assert state_file.is_file(), "startup self-heal did not rebuild gateway_state.json"
+record = json.loads(state_file.read_text(encoding="utf-8"))
+assert record.get("pid") == os.getpid(), record
+assert record.get("gateway_state") == "starting", record
+assert Path(record.get("hermes_home", "")).resolve() == Path(os.environ["HERMES_HOME"]).resolve(), record
+assert record.get("updated_at"), record
+assert not any(r.levelno >= logging.WARNING for r in records), [r.getMessage() for r in records]
+
+# 2. Helper drift: _build_pid_record without pid/hermes_home must not raise KeyError or disable
+#    the heal; the block falls back to the live pid and the launch home.
+state_file.unlink()
+original_builder = st._build_pid_record
+try:
+    st._build_pid_record = lambda: {"argv": ["hermes", "gateway"], "start_time": None}
+    run_block()
+finally:
+    st._build_pid_record = original_builder
+assert state_file.is_file(), "startup self-heal silently failed when _build_pid_record lacked pid"
+record2 = json.loads(state_file.read_text(encoding="utf-8"))
+assert record2.get("pid") == os.getpid(), record2
+assert record2.get("gateway_state") == "starting", record2
+assert not any(r.levelno >= logging.WARNING for r in records), [r.getMessage() for r in records]
+print("STARTUP_PROBE_OK:" + json.dumps({"normal_pid": record["pid"], "drift_pid": record2["pid"]}))
+"""
+
+
 class PatchedGatewayIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.tree = find_agent_tree()
@@ -136,6 +214,11 @@ class PatchedGatewayIntegrationTests(unittest.TestCase):
             self.assertIn("_build_pid_record", guarded.group(1))
             self.assertIn("_get_process_hermes_home", guarded.group(1))
             self.assertNotIn('_selfheal_identity["hermes_home"]', guarded.group(1))
+            self.assertNotIn("_selfheal_identity['hermes_home']", guarded.group(1))
+            self.assertNotIn('_selfheal_identity["pid"]', guarded.group(1))
+            self.assertNotIn("_selfheal_identity['pid']", guarded.group(1))
+            self.assertIn('_selfheal_identity.get("pid")', guarded.group(1))
+            self.assertIn('_selfheal_identity.get("hermes_home")', guarded.group(1))
             self.assertIn("logger.warning", guarded.group(2))
             self.assertIn("exc_info=True", guarded.group(2))
 
@@ -164,6 +247,52 @@ class PatchedGatewayIntegrationTests(unittest.TestCase):
             self.assertTrue(report["has_identify"])
             self.assertEqual(report["served_profiles"], report["expected"])
             self.assertTrue(report["state_healed"], "missing gateway_state.json was not healed")
+
+    def test_startup_self_heal_block_executes_and_rebuilds_missing_state_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            overlay = Path(tmp) / "overlay"
+            gw = overlay / "gateway"
+            gw.mkdir(parents=True)
+            for name in FILES:
+                shutil.copy2(self.tree / "gateway" / name, gw / name)
+            shutil.copy2(MODULE, gw / "gateway_state_selfheal.py")
+            (gw / "__init__.py").write_text(
+                "from pathlib import Path\n"
+                f"__path__ = [str(Path(__file__).resolve().parent), {str(self.tree / 'gateway')!r}]\n",
+                encoding="utf-8")
+            patch_tool = shutil.which("patch")
+            if patch_tool:
+                applied = subprocess.run(
+                    [patch_tool, "-p1", "--batch", "-i", str(PATCH)],
+                    cwd=overlay, capture_output=True, text=True)
+            else:
+                applied = subprocess.run(
+                    ["git", "apply", "-p1", str(PATCH)],
+                    cwd=overlay, capture_output=True, text=True)
+            self.assertEqual(applied.returncode, 0,
+                             f"patch failed: {applied.stdout}{applied.stderr}")
+            probe_file = Path(tmp) / "startup_probe.py"
+            probe_file.write_text(STARTUP_PROBE, encoding="utf-8")
+            home = Path(tmp) / "hermes-home"
+            home.mkdir()
+            env = dict(os.environ)
+            extra_sites = [
+                self.tree.parent / "pm-runtime" / "Lib" / "site-packages",
+                self.tree.parent / "venv" / "Lib" / "site-packages",
+            ]
+            python_path = [str(overlay), str(self.tree)]
+            python_path += [str(p) for p in extra_sites if p.is_dir()]
+            env["PYTHONPATH"] = os.pathsep.join(python_path)
+            env["HERMES_HOME"] = str(home)
+            env["STARTUP_SRC"] = str(gw / "run_startup.py")
+            env["NO_PROXY"] = "*"
+            proc = subprocess.run(
+                [sys.executable, str(probe_file)], cwd=tmp, env=env,
+                capture_output=True, text=True, timeout=120)
+            self.assertEqual(proc.returncode, 0,
+                             f"startup probe failed rc={proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+            line = next((l for l in proc.stdout.splitlines() if l.startswith("STARTUP_PROBE_OK:")), None)
+            self.assertIsNotNone(line, f"no startup probe report:\n{proc.stdout}\n{proc.stderr}")
 
 
 class InstallerGateTests(unittest.TestCase):
