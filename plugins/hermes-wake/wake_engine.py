@@ -145,20 +145,23 @@ def _event_phrase(raw):
         new_val = c
     vlow = new_val.strip().lower()
     key = c.split(":", 1)[0].strip().lower()
-    pr_field = key.startswith("pr")
+    pr_field = key in ("pr", "prs") or key.startswith("pr.") or key.startswith("prs.")
     if _is_negative_value(vlow):
         return ""
-    # A finished resolution of a problem, error or conflict reads as fixed, not as a new failure.
-    if re.search(r"\b(?:fixed|resolved|cleared)\b", vlow) and \
-            re.search(r"\bproblem\b|\berror\b|\bissue\b|\bfail|\bbroken\b|\bconflict", vlow):
-        return "it is fixed"
-    # Report failures first so "fixing failed" is never read as "I am fixing it".
-    if re.search(r"\bproblem\b|\bfail(?:s|ed|ure|ing)?\b|\bbroken\b|\berror\b|\bemergency\b", vlow):
-        return "something went wrong"
     # Only finished outcomes count: skip "needs", "pending", "requested", "will be".
     tentative = re.search(r"\b(?:needs?|need|pending|requested|request|ready for|awaiting|will be|to be|going to)\b", vlow)
     if tentative:
         return ""
+    # A finished resolution of a problem, error or conflict reads as fixed, not as a new failure,
+    # unless a separate failure remains in the same value.
+    if re.search(r"\b(?:fixed|resolved|cleared)\b", vlow) and \
+            re.search(r"\bproblem\b|\berror\b|\bissue\b|\bfail|\bbroken\b|\bconflict", vlow):
+        rest = re.sub(r"\b(?:fixed|resolved|cleared|problem|error|issue|broken|conflict(?:s|ed)?)\b", " ", vlow)
+        if not re.search(r"\bfail(?:s|ed|ure|ing)?\b|\berror\b|\bbroken\b|\bproblem\b|\bemergency\b", rest):
+            return "it is fixed"
+    # Report failures first so "fixing failed" is never read as "I am fixing it".
+    if re.search(r"\bproblem\b|\bfail(?:s|ed|ure|ing)?\b|\bbroken\b|\berror\b|\bemergency\b", vlow):
+        return "something went wrong"
     if pr_field and re.search(r"\bblocked\b|\bconflict(?:s|ed|ing)?\b", vlow):
         return "a pull request is blocked"
     if pr_field and re.search(r"\bmerged\b", vlow):
