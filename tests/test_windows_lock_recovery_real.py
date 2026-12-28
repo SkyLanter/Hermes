@@ -90,6 +90,7 @@ class RealWindowsHelpers(unittest.TestCase):
         self.path = self.td / "orchestrator" / "orchestrator.lock"
         self.path.parent.mkdir(parents=True)
         self.procs = []
+        self.child_pids = []
         self._old_hb = orch.LOCK_HEARTBEAT_S
         self._old_stale = orch.LOCK_STALE_S
 
@@ -108,6 +109,8 @@ class RealWindowsHelpers(unittest.TestCase):
                         stream.close()
                 except Exception:
                     pass
+        for pid in self.child_pids:
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
         time.sleep(0.2)
         self.tmp.cleanup()
 
@@ -147,6 +150,71 @@ class RealWindowsHelpers(unittest.TestCase):
         # Rename went through: the held-open condition is not real on this host, so the test is void.
         os.rename(str(probe), str(lock_path))
         self.fail("rename of the lock file succeeded: the legacy holder does not hold it without delete sharing")
+
+    def start_live_legacy_byte_lock_holder(self, lock_path: Path, age_s: float = 3600):
+        """A LIVE old-version tick: old empty lock file, byte 0 locked with msvcrt, handle open."""
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.write_text("", encoding="utf-8")
+        old = time.time() - age_s
+        os.utime(lock_path, (old, old))
+        script = self.td / f"legacy_bytelock_{len(self.procs)}.py"
+        script.write_text(
+            "import msvcrt, sys, time\n"
+            "fh = open(sys.argv[1], 'a+')\n"
+            "fh.seek(0)\n"
+            "msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)\n"
+            "print('READY', flush=True)\n"
+            "time.sleep(120)\n", encoding="utf-8")
+        p = subprocess.Popen([sys.executable, str(script), str(lock_path)],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.procs.append(p)
+        line = p.stdout.readline().strip()
+        if line != "READY":
+            _, err = p.communicate(timeout=5)
+            self.fail(f"live byte-lock holder did not lock the lock: {err[:400]}")
+        return p
+
+    def start_dead_legacy_owner_with_inherited_handle(self, lock_path: Path, age_s: float = 3600):
+        """The real stale case: the old tick took the byte lock and a child inherited the open handle.
+
+        The locking parent process exits (byte lock is released), while the child keeps the file
+        open without delete sharing, so rename/replace stays blocked and only an in-place write
+        can recover the lock.
+        """
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.write_text("", encoding="utf-8")
+        old = time.time() - age_s
+        os.utime(lock_path, (old, old))
+        ready = self.td / f"inherited_ready_{len(self.procs)}"
+        script = self.td / f"legacy_parent_{len(self.procs)}.py"
+        script.write_text(r'''
+import msvcrt, os, subprocess, sys, time
+lock, ready = sys.argv[1], sys.argv[2]
+fh = open(lock, "r+b")
+fh.seek(0)
+msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+child_code = "import os, sys, time; f=open(sys.argv[1], 'r+b'); open(sys.argv[2], 'w').write(str(os.getpid())); time.sleep(120)"
+subprocess.Popen([sys.executable, "-c", child_code, lock, ready])
+deadline = time.time() + 10
+while (not os.path.exists(ready) or not open(ready).read().strip()) and time.time() < deadline:
+    time.sleep(0.02)
+os._exit(0 if os.path.exists(ready) and open(ready).read().strip() else 3)
+''', encoding="utf-8")
+        parent = subprocess.Popen([sys.executable, str(script), str(lock_path), str(ready)])
+        self.procs.append(parent)
+        try:
+            rc = parent.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            parent.kill()
+            self.fail("legacy parent did not finish")
+        if rc != 0:
+            self.fail(f"legacy parent failed rc={rc}")
+        if not ready.exists():
+            self.fail("inherited handle child did not open the lock")
+        try:
+            self.child_pids.append(int(ready.read_text(encoding="utf-8").strip()))
+        except (OSError, ValueError):
+            self.fail("inherited handle child did not record its pid")
 
 
 @unittest.skipUnless(WINDOWS, "real Windows no-delete-sharing lock behavior only")
@@ -320,6 +388,40 @@ class RealHeldOpenTickEndToEndTests(RealWindowsHelpers):
         self.assertTrue((self.od / "plans" / "W-lock-2.json").exists())
         self.assertEqual(len(list((self.root / "test-queue").glob("*.md"))), 2)
 
+
+    def test_live_legacy_byte_lock_holder_is_respected_and_not_stolen(self):
+        orch.LOCK_STALE_S = 0.4
+        holder = self.start_live_legacy_byte_lock_holder(self.path)
+        self.assertIsNone(holder.poll(), "live byte-lock holder exited too early")
+        msgs = []
+        lock = orch.acquire_lock(self.path, log=msgs.append)
+        self.assertIsNone(lock, "a live old-version byte-lock holder must be respected, not stolen")
+        self.assertTrue(any("byte-locked" in m for m in msgs), msgs)
+        self.assertEqual(self.path.stat().st_size, 0,
+                         "the live legacy holder's lock file must not be modified")
+        self.assert_rename_blocked(self.path)
+
+    def test_dead_legacy_byte_lock_owner_with_inherited_handle_recovers_in_place(self):
+        orch.LOCK_HEARTBEAT_S = 0.05
+        orch.LOCK_STALE_S = 0.4
+        self.start_dead_legacy_owner_with_inherited_handle(self.path)
+        # The old process is dead (byte lock released) but the inherited handle still blocks rename.
+        self.assert_rename_blocked(self.path)
+        msgs = []
+        lock = orch.acquire_lock(self.path, log=msgs.append)
+        self.assertIsNotNone(lock, "a dead legacy owner with an inherited open handle must be recovered")
+        try:
+            first = read_lease(self.path)
+            self.assertEqual(first["token"], lock.token)
+            self.assertTrue(any("recovered stale orchestrator lock" in m for m in msgs), msgs)
+            time.sleep(0.8)  # several heartbeats, all in place while rename is still blocked
+            self.assert_rename_blocked(self.path)
+            second = read_lease(self.path)
+            self.assertGreater(second["heartbeat"], first["heartbeat"])
+            self.assertEqual(second["token"], lock.token)
+            self.assertFalse(lock.lost)
+        finally:
+            lock.close()
 
 if __name__ == "__main__":
     unittest.main()

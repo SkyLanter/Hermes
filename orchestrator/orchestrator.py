@@ -1160,6 +1160,34 @@ def _lease_abort(lock):
     return held if callable(held) else None
 
 
+def _legacy_byte_lock_held(path: Path) -> bool:
+    """True when another live process still holds the OLD OS byte lock on the lock file.
+
+    The old acquire_lock took msvcrt.locking(fd, LK_NBLCK, 1) on byte 0 and CPython opened the
+    file without FILE_SHARE_DELETE. A live old-version tick keeps that byte lock mandatory, so
+    it is a live holder and must be respected. When the old process dies the byte lock is
+    released even if an inherited handle still keeps the file open (blocking rename/replace);
+    that is the stale case the in-place recovery handles. Returns False on non-Windows hosts.
+    """
+    if os.name != "nt":
+        return False
+    try:
+        import msvcrt
+        with open(path, "r+b") as fh:
+            fh.seek(0)
+            try:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return True  # a live process holds the old byte lock
+            try:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            return False
+    except OSError:
+        return True  # unreadable/hostile handle: treat as a live holder rather than stealing
+
+
 def acquire_lock(path: Path, log=None):
     """Take the orchestrator lease. Returns a handle, or None while a live fresh holder has it.
 
@@ -1197,6 +1225,12 @@ def acquire_lock(path: Path, log=None):
                 # waiter or heartbeat can interleave between them.
                 stale, reason = _lease_stale(path, current, time.time())
                 if not stale:
+                    return None
+                if current is None and _legacy_byte_lock_held(path):
+                    # A live old-version tick still owns the OLD OS byte lock. It is a live
+                    # holder, not a stale lock: respect it and never try to steal it.
+                    if log is not None:
+                        log("orchestrator lock is byte-locked by a live old-version tick; respecting it")
                     return None
                 expect = current.get("token") if isinstance(current, dict) else None
                 try:
@@ -2897,6 +2931,7 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None, abort=
                     try:
                         dec = ask_manager(root, e["ins"], recent_work(root), cmd, timeout)
                     except Exception as ex:
+                        _check_abort(abort)
                         _manager_failed(root, od, e, ex, log)
                         saved_ids.add(e["wid"])  # handled (failed); never retried or failed twice
                         continue
@@ -2924,10 +2959,13 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None, abort=
                 try:
                     dec = ask_manager(root, e["ins"], recent_work(root), cmd, timeout)
                 except Exception as ex:
+                    _check_abort(abort)
                     _manager_failed(root, od, e, ex, log)
                     continue
                 try:
                     _save_and_move(od, root, e, dec, log, on_plan=on_plan, abort=abort)
+                except _LeaseLost:
+                    raise
                 except Exception as sx:
                     log(f"SAVE-ERR {e['wid']}: {type(sx).__name__}: {sx}")
                     if not (od / "plans" / f"{e['wid']}.json").exists():
@@ -2936,6 +2974,7 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None, abort=
                         except Exception as fx:
                             log(f"SAVE-FAIL-HANDLE {e['wid']}: {type(fx).__name__}: {fx}")
                 continue
+            _check_abort(abort)
             _manager_failed(root, od, e, val, log)
 
         # Files that were not planned now: already-planned duplicates/existing move on, waited ones stay.

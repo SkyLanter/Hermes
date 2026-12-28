@@ -89,9 +89,16 @@ token survived runs. A legacy empty lock file is respected while its mtime is fr
 recovered once it is older than `LOCK_STALE_S`. Both thresholds can be overridden with
 `ORCH_LOCK_STALE_S` and `ORCH_LOCK_HEARTBEAT_S` (tests use short values).
 
-Why not the old OS byte lock: on Windows a byte lock stays held while any process still has
-the file open (for example a child that inherited the handle), so a dead owner could block
-every later tick forever, which is why a fresh root worked while the old one stalled.
+Legacy OS byte lock: the old `acquire_lock` took `msvcrt.locking(..., LK_NBLCK, 1)` on byte 0
+and opened the lock file without FILE_SHARE_DELETE. A LIVE old-version tick still holding
+that byte lock is a live holder: the new code probes the byte lock and respects it (logs
+`byte-locked by a live old-version tick; respecting it`, exits 0) rather than stealing it.
+The Windows byte lock is released when the locking process dies, even if a child still holds
+an inherited open handle; that inherited handle keeps rename/replace blocked, so the stale
+recovery writes the new lease in place (an in-place write to byte 0 succeeds once the lock
+is released). `tests/test_windows_lock_recovery_real.py` reproduces both cases on a real
+Windows runner: a live byte-lock holder is respected, and a dead byte-lock owner with an
+inherited handle is recovered and heartbeated in place.
 
 ## Install (orchestrator host, NUC 1, elevated PowerShell, Boss-approved manual step)
 
