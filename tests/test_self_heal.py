@@ -300,17 +300,31 @@ class DispatcherAndGoalsTest(Base):
         self.assertEqual(len(resumed), 1)
         self.assertIn("no worker accepted", resumed[0])
         self.assertTrue(any("SELF-HEAL dispatcher_log resume_routing ok=True" in ln for ln in self.logs))
-        # same error line again inside cooldown: not repaired again
+        # same error line again inside cooldown: not repaired again and the check is not left red
         self.now += 30
         os.utime(brief, (self.now - 5, self.now - 5))
         rep2 = self.tick(resume=lambda reason: resumed.append(reason) or 2)
         self.assertEqual(len(resumed), 1)
         self.assertTrue(rep2["checks"]["dispatcher_log"]["cooldown"])
+        self.assertTrue(rep2["checks"]["dispatcher_log"]["ok"], rep2["checks"]["dispatcher_log"])
+        self.assertEqual([f for f in rep2["findings"] if f["surface"] == "dispatcher_log"], [])
         # clean log: no finding
         self.now += 1000
         dlog.write_text("2026-12-27 10:10:00 INFO dispatch ok\n", encoding="utf-8")
         rep3 = self.tick(resume=lambda reason: resumed.append(reason) or 2)
         self.assertTrue(rep3["checks"]["dispatcher_log"]["ok"])
+
+    def test_dispatcher_resume_without_callback_is_not_reported_ok(self):
+        brief = self.q / "piece.md"
+        brief.write_text("title: piece\n", encoding="utf-8")
+        dlog = self.root / "dispatcher.log"
+        dlog.write_text("2026-12-27 10:00:05 ERROR no worker accepted queued piece\n", encoding="utf-8")
+        rep = self.tick()  # no resume hook wired
+        fix = [r for r in rep["repairs"] if r["action"] == "resume_routing"]
+        self.assertEqual(len(fix), 1, rep["repairs"])
+        self.assertFalse(fix[0]["ok"])
+        self.assertFalse(rep["smooth"])
+        self.assertTrue(any("no callback wired" in ln for ln in self.logs), self.logs)
 
     def test_goals_present_empty_and_missing_configured(self):
         self.write_goals()
@@ -323,6 +337,65 @@ class DispatcherAndGoalsTest(Base):
         self.assertFalse(rep2["smooth"])
         rep3 = self.tick(config={"goals": str(self.root / "NOPE.md")})
         self.assertTrue(any(f["kind"] == "goals_missing" and not f["fixable"] for f in rep3["findings"]))
+
+
+class ReviewBriefTextTest(Base):
+    def test_review_brief_uses_sonnet_and_matches_hyper_wire(self):
+        import hyper_wire
+        sha = "a" * 40
+        brief = sh._review_brief(self.q, 69, sha, lambda m: None)
+        text = brief.read_text(encoding="utf-8")
+        self.assertEqual(text, hyper_wire.review_brief_text(69, sha))
+        self.assertIn("DeepSeek 1214 review first", text)
+        self.assertIn("Sonnet 5.6", text)
+        self.assertIn("claude-sonnet-5-6", text)
+        self.assertNotIn("Opus", text)
+        host = self.root / "hostq"
+        logs = []
+        hyper_wire.HostOps(self.od, host, {}, logs.append).review(69, sha)
+        htext = (host / f"pr-review-69-{sha[:8]}.md").read_text(encoding="utf-8")
+        self.assertEqual(htext, text)
+        self.assertIn("Sonnet 5.6", htext)
+
+
+class ParsePidTest(Base):
+    def test_parse_pid_accepts_only_documented_forms(self):
+        self.assertEqual(sh.parse_pid(json.dumps({"pid": 123})), 123)
+        self.assertIsNone(sh.parse_pid(json.dumps({"at": 1766000000.5})))
+        self.assertIsNone(sh.parse_pid(json.dumps({"pid": "abc"})))
+        self.assertIsNone(sh.parse_pid(json.dumps([1, 2])))
+        self.assertEqual(sh.parse_pid("999004"), 999004)
+        self.assertEqual(sh.parse_pid("999002 1766000000.5"), 999002)
+        self.assertIsNone(sh.parse_pid("2026-12-27T10:00:00"))
+        self.assertIsNone(sh.parse_pid("version = 3"))
+
+    def test_dependency_lockfiles_survive_a_tick(self):
+        for name, body in (("uv.lock", 'version = 1\nname = "x"\n'),
+                           ("Cargo.lock", 'version = 3\n[[package]]\nname = "x"\n'),
+                           ("poetry.lock", '[[package]]\nname = "x"\n')):
+            f = self.root / name
+            f.write_text(body, encoding="utf-8")
+            old = self.now - 5000
+            os.utime(f, (old, old))
+        rep = self.tick(alive=lambda pid: False)
+        for name in ("uv.lock", "Cargo.lock", "poetry.lock"):
+            self.assertTrue((self.root / name).exists(), name)
+        self.assertFalse(any(f["kind"] == "stale_lock" for f in rep["findings"]), rep["findings"])
+
+
+class AgeLocksConfigTest(Base):
+    def test_age_locks_string_matches_path(self):
+        f = self.root / "custom.lock"
+        f.write_text("no pid here", encoding="utf-8")
+        old = self.now - 5000
+        os.utime(f, (old, old))
+        keep = self.tick(config={"locks": ["custom.lock"], "lock_stale_s": 100})
+        self.assertTrue(f.exists())  # not configured in age_locks: pid-less file is not aged out
+        self.assertFalse(any(r["action"] == "clear_lock" for r in keep["repairs"]))
+        rep = self.tick(config={"locks": ["custom.lock"], "age_locks": ["custom.lock"], "lock_stale_s": 100})
+        self.assertFalse(f.exists())
+        self.assertTrue(any(x["kind"] == "stale_lock" and x["path"] == str(f) for x in rep["findings"]))
+        self.assertTrue(any(r["action"] == "clear_lock" and r["ok"] for r in rep["repairs"]))
 
 
 class AdvanceIntegrationTest(Base):
@@ -349,6 +422,51 @@ class AdvanceIntegrationTest(Base):
         M.advance(self.root, self.q, self.res, logs.append, None)
         self.assertFalse(stale.exists())
         self.assertTrue(any("SELF-HEAL locks clear_lock ok=True" in ln for ln in logs), logs)
+
+    def test_advance_wires_real_resume_callback_and_it_fires(self):
+        M = _load_orchestrator()
+        brief = self.q / "piece.md"
+        brief.write_text("title: piece\n", encoding="utf-8")
+        dlog = self.root / "dispatcher.log"
+        dlog.write_text("2026-12-27 10:00:05 ERROR no worker accepted queued piece\n", encoding="utf-8")
+        calls = []
+        real = M.resume_route
+
+        def spy(root, queue, snapshots, log, reason=""):
+            calls.append(reason)
+            return real(root, queue, snapshots, log, reason)
+
+        M.resume_route = spy
+        logs = []
+        try:
+            M.advance(self.root, self.q, self.res, logs.append, None)
+        finally:
+            M.resume_route = real
+        self.assertEqual(len(calls), 1, calls)
+        self.assertIn("dispatcher log error", calls[0])
+        self.assertTrue(any("ROUTING resumed (dispatcher log error" in ln for ln in logs), logs)
+        state = json.loads((self.od / "self-heal.json").read_text(encoding="utf-8"))
+        fix = [r for r in state["last"]["repairs"] if r["action"] == "resume_routing"]
+        self.assertEqual(len(fix), 1, state["last"]["repairs"])
+        self.assertTrue(fix[0]["ok"])
+        self.assertTrue(state["last"]["smooth"], state["last"])
+
+    def test_advance_resume_retriggers_dispatch_and_retouches_brief(self):
+        M = _load_orchestrator()
+        brief = self.q / "piece.md"
+        brief.write_text("title: piece\n", encoding="utf-8")
+        old = time.time() - 3600
+        os.utime(brief, (old, old))
+        dlog = self.root / "dispatcher.log"
+        dlog.write_text("2026-12-27 10:00:05 ERROR no worker accepted queued piece\n", encoding="utf-8")
+        logs = []
+        M.advance(self.root, self.q, self.res, logs.append, None)
+        self.assertTrue(any("ROUTING resumed" in ln for ln in logs), logs)
+        self.assertGreater(brief.stat().st_mtime, old + 60)
+        state = json.loads((self.od / "self-heal.json").read_text(encoding="utf-8"))
+        queue_fix = [r for r in state["last"]["repairs"] if r["surface"] == "queue"]
+        self.assertTrue(queue_fix, state["last"]["repairs"])
+        self.assertIn("resume=True", queue_fix[0]["detail"])
 
 
 if __name__ == "__main__":

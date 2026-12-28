@@ -2006,6 +2006,32 @@ def piece_ready(plan: dict, b: dict, passed: dict) -> bool:
     return all(passed.get(s) for s in dep_stems(plan, b))
 
 
+def resume_route(root: Path, queue: Path, snapshots, log, reason: str = "") -> bool:
+    """Resume routing for the self-heal callback: re-run the live dispatch pass that advance()
+    uses (hyper_proactive.dispatch_ready) for every running plan and re-touch queued briefs so
+    the device-router picks them up again. Returns True once the re-trigger has run."""
+    queued = 0
+    for plan, passed, write_brief, health in snapshots or []:
+        if plan.get("state") != "running" or plan.get("hold"):
+            continue
+        try:
+            queued += len(hyper_proactive.dispatch_ready(
+                plan, passed, queue, write_brief, slots=None, health=health, now=_now(),
+                ready=lambda b, p=plan, ps=passed: piece_ready(p, b, ps), log=log))
+        except Exception as e:
+            log(f"RESUME dispatch failed for {plan.get('work_id')}: {type(e).__name__}: {e}")
+    touched = 0
+    t = time.time()
+    for f in (sorted(Path(queue).glob("*.md")) if Path(queue).is_dir() else []):
+        try:
+            os.utime(f, (t, t))
+            touched += 1
+        except OSError:
+            pass
+    log(f"ROUTING resumed ({reason}): {queued} brief(s) dispatched, {touched} queued brief(s) re-signalled")
+    return True
+
+
 def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=None):
     """Queue the next due briefs and record finished or failed work.
 
@@ -2028,6 +2054,7 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
     index = find_folders(results_root, stems, cache=cache) if stems else {}
     review_cfg = review_settings(od, cache) if active else None
     queued_total = 0
+    dispatch_snapshots = []  # (plan, passed, write_brief, health) so resume can re-trigger dispatch
     for p, plan in active:
         prev = {"state": plan.get("state"), "occurrence": plan.get("occurrence")}  # for save_plan without re-reading
         review_gate.collect(plan, od / "reviews", stem_for, review_cfg)
@@ -2135,6 +2162,7 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
             n = len(hyper_proactive.dispatch_ready(
                 plan, passed, queue, _write_brief, slots=slots, health=health, now=_now(),
                 ready=lambda b: piece_ready(plan, b, passed), log=log))
+            dispatch_snapshots.append((plan, dict(passed), _write_brief, health))
             queued_total += n
             if ctx and ctx.get("budget") is not None:
                 ctx["budget"] = max(0, ctx["budget"] - n)
@@ -2174,7 +2202,8 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
     # Self-healing tick: inspect queue, both worker gateways, failed/blocked pieces, open PRs,
     # dispatcher log and goals, then repair reversible failures (locks, intake, reviews, routing).
     try:
-        self_heal.tick(root, queue, results_root, log=log, now=time.time())
+        self_heal.tick(root, queue, results_root, log=log, now=time.time(),
+                       resume=lambda reason: resume_route(root, queue, dispatch_snapshots, log, reason))
     except Exception as e:
         log(f"SELF-HEAL tick failed: {type(e).__name__}: {e}")
     return queued_total

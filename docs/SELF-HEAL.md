@@ -2,7 +2,16 @@
 
 `orchestrator/self_heal.py` runs from `orchestrator.advance()` at the end of every tick, so
 every tick path (one-shot, `--watch`, `--live-queue`, the proactive brain and `orch_loop.py`)
-inspects the live state and repairs reversible failures before going back to sleep.
+inspects the live state and repairs reversible failures before going back to sleep. `advance()`
+passes a real `resume` callback (`orchestrator.resume_route`): it re-runs the live dispatch pass
+(`hyper_proactive.dispatch_ready`) for running plans and re-touches queued briefs so the
+device-router picks them up again. Without a callback the resume repair is reported `ok=False`,
+never a no-op success.
+
+Lock pid parsing accepts only JSON `{"pid": N}`, a bare integer pid file, or the inbox claim form
+`<pid> <timestamp>`; dependency lockfiles and timestamps are never read as pids. Config
+`age_locks` entries are resolved to paths before matching. `dispatcher_log.ok` is false only
+while a finding is open, so a cooldown after a repair reads green.
 
 ## What every tick inspects
 
@@ -12,7 +21,7 @@ inspects the live state and repairs reversible failures before going back to sle
 | Worker gateways | `orchestrator/self-heal-config.json` `gateways` or `gateways/<name>/` | missing or stale heartbeat, dead pid, stale gateway lock | clear the stale lock, write an intake request marker (`orchestrator/intake-requests/<name>.json`) |
 | Queue | `queue/*.md`, `orchestrator/inbox/*.retry` | brief older than `queue_stall_s` with no pickup; retry marker parked more than `retry_marker_max_wait_s` | re-touch the brief (router picks it again), reset the retry marker to now, call the resume hook |
 | Blocked pieces | `orchestrator/plans/*.json` | plan blocked by a transient failure (same guard and shared cap as `workflow_auto.relaunch_block_reason`) | flip the plan back to `running`, count the attempt in `hyper-state.json` |
-| Open PRs | `orchestrator/prs.json`, `review-signatures.json` | open non-draft PR whose head sha has no passing review and no active review | write the `pr-review-<num>-<sha8>.md` brief into the queue (same text as `hyper_wire.HostOps.review`), with a cooldown after failed attempts |
+| Open PRs | `orchestrator/prs.json`, `review-signatures.json` | open non-draft PR whose head sha has no passing review and no active review | write the `pr-review-<num>-<sha8>.md` brief into the queue (shared text from `hyper_wire.review_brief_text`: DeepSeek 1214 first, then Sonnet 5.6 via `claude -p --model claude-sonnet-5-6`), with a cooldown after failed attempts |
 | Dispatcher log | `dispatcher.log` next to the queue, or config `dispatcher_log` | recent error line while briefs are queued | resume routing (`resume` hook), with a cooldown keyed to the error line |
 | Goals | `GOALS.md` at the root or orchestrator dir, or config `goals` | missing or empty goals file | reported as an unfixable finding (no automatic file creation) |
 
@@ -52,11 +61,14 @@ never age-cleared.
 
 ## Tests
 
-`python -m unittest tests.test_self_heal -v` (14 tests). Simulated failures prove
+`python -m unittest tests.test_self_heal -v` (21 tests). Simulated failures prove
 detection and repair with logs for: queue stall, stuck retry marker, stale lock with live
-holder kept, stale gateway heartbeat/pid/lock, transient blocked piece vs sticky and capped
-piece, missing review trigger, review launch cooldown, dispatcher log error, goals checks,
-bad input, and real `orchestrator.advance()` runs that repair a queue stall and a stale lock.
+holder kept, configured `age_locks` string matching, pid parsing (dependency lockfiles and
+timestamps never cleared), stale gateway heartbeat/pid/lock, transient blocked piece vs sticky
+and capped piece, missing review trigger, review brief text (Sonnet 5.6 shared template),
+review launch cooldown, dispatcher log error and cooldown, no-callback resume reported failed,
+goals checks, bad input, and real `orchestrator.advance()` runs that repair a queue stall and
+a stale lock and prove the resume callback fires.
 
 ## Language rule
 

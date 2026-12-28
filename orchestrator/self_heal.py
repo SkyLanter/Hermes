@@ -76,23 +76,37 @@ def _mtime(p):
         return 0.0
 
 
+_PLAIN_PID_RE = re.compile(r"^(\d+)$")
+_CLAIM_PID_RE = re.compile(r"^(\d+)\s+\d+(?:\.\d+)?$")  # "<pid> <epoch timestamp>" inbox claim
+
+
 def parse_pid(text):
-    """PID from a lock or claim file: JSON {"pid": N}, or the first number in the text."""
+    """PID from a lock, pid or claim file.
+
+    Accepted forms only: JSON dict {"pid": N} (any JSON without a usable pid field gives None),
+    a bare positive integer (gateway.pid), or the claim form "<pid> <epoch timestamp>".
+    Anything else, including timestamps or dependency lockfiles, gives None.
+    """
     text = str(text or "").strip()
     if not text:
         return None
     try:
         obj = json.loads(text)
-        if isinstance(obj, dict) and obj.get("pid") is not None:
-            pid = int(obj["pid"])
-            return pid if pid > 0 else None
     except Exception:
-        pass
-    m = re.search(r"\b(\d+)\b", text)
-    if m:
-        pid = int(m.group(1))
+        obj = None
+    if isinstance(obj, dict):
+        if obj.get("pid") is None:
+            return None
+        try:
+            pid = int(obj["pid"])
+        except (TypeError, ValueError):
+            return None
         return pid if pid > 0 else None
-    return None
+    m = _PLAIN_PID_RE.match(text) or _CLAIM_PID_RE.match(text)
+    if not m:
+        return None
+    pid = int(m.group(1))
+    return pid if pid > 0 else None
 
 
 def pid_alive(pid):
@@ -243,15 +257,24 @@ def _review_active(queue, results_root, number, sha, now):
     return (now - _mtime(status_path)) < REVIEW_ACTIVE_MAX_S
 
 
+def review_brief_text(number, sha):
+    """Review-gate brief text. Uses hyper_wire's shared template so the reviewer model never drifts."""
+    try:
+        import hyper_wire
+        return hyper_wire.review_brief_text(number, sha)
+    except Exception:
+        return (
+            f"title: PR #{number} review gate\ndifficulty: hard\nreview: yes\n\n"
+            f"Run the DeepSeek 1214 review first, then the Sonnet 5.6 review through the Claude Code CLI "
+            f"(claude -p --model claude-sonnet-5-6) on the full PR #{number} diff at commit {sha}, "
+            f"fix blockers on the branch, re-run tests and re-review. Write result.md and done.json.\n")
+
+
 def _review_brief(queue, number, sha, log):
     f = Path(queue) / f"pr-review-{number}-{str(sha)[:8]}.md"
     if not f.exists():
         Path(queue).mkdir(parents=True, exist_ok=True)
-        f.write_text(
-            f"title: PR #{number} review gate\ndifficulty: hard\nreview: yes\n\n"
-            f"Run the DeepSeek 1214 review then the Opus 5.6 review through the Claude Code CLI "
-            f"on the full PR #{number} diff at commit {sha}, fix blockers on the branch, re-run "
-            f"tests and re-review. Write result.md and done.json.\n", encoding="utf-8")
+        f.write_text(review_brief_text(number, sha), encoding="utf-8")
     return f
 
 
@@ -341,13 +364,22 @@ def tick(root, queue=None, results_root=None, log=None, now=None, *, config=None
             except Exception as e:
                 log(f"SELF-HEAL resume callback failed: {type(e).__name__}: {e}")
                 return False
-        return True
+        log(f"SELF-HEAL resume requested with no callback wired: {reason}")
+        return False  # no hook means no resume happened: never report a no-op as repaired
+
+    age_lock_paths = set()
+    for entry in cfg.get("age_locks") or []:
+        try:
+            age_lock_paths.add(os.path.normcase(str(_resolve(entry, root).resolve())))
+        except OSError:
+            age_lock_paths.add(os.path.normcase(str(_resolve(entry, root))))
 
     try:
         # ---------- 1. stale locks (orchestrator, queue, inbox claims, configured) ----------
         lock_rows, lock_findings = [], []
         for f in _find_locks(root, od, queue, cfg):
-            allow_age = f.suffix == ".claim" or f in cfg.get("age_locks", [])
+            allow_age = (f.suffix == ".claim" or
+                         os.path.normcase(str(f.resolve())) in age_lock_paths)
             stale, why = _lock_stale(f, now, lock_stale_s, alive, allow_age=allow_age)
             lock_rows.append({"path": str(f), "stale": stale, "why": why})
             if stale:
@@ -526,7 +558,7 @@ def tick(root, queue=None, results_root=None, log=None, now=None, *, config=None
                 dlog_finding = err_line
                 finding("dispatcher_log", "dispatcher_error_stall",
                         f"{pending_q} queued briefs and dispatcher log error: {err_line[:160]}", dlog, "resume_routing")
-            checks["dispatcher_log"] = {"ok": not err_line or pending_q == 0, "path": str(dlog),
+            checks["dispatcher_log"] = {"ok": not dlog_finding, "path": str(dlog),
                                         "status": "error" if err_line else "ok",
                                         "pending_queue": pending_q, "last_error": err_line[:200],
                                         "cooldown": in_cooldown}

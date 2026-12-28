@@ -24,6 +24,18 @@ REPO = "SkyLanter/Hermes"
 REVIEW_ACTIVE_MAX_S = 6 * 3600  # a review job with no status update for 6h is stale, not active
 
 
+REVIEW_BRIEF_TEMPLATE = (
+    "title: PR #{number} review gate\ndifficulty: hard\nreview: yes\n\n"
+    "Run the DeepSeek 1214 review first, then the Sonnet 5.6 review through the Claude Code CLI "
+    "(claude -p --model claude-sonnet-5-6) on the full PR #{number} diff at commit {sha}, "
+    "fix blockers on the branch, re-run tests and re-review. Write result.md and done.json.\n")
+
+
+def review_brief_text(number, sha):
+    """Single source for the review-gate brief text, so the reviewer model never drifts."""
+    return REVIEW_BRIEF_TEMPLATE.format(number=number, sha=sha)
+
+
 class RateLimited(Exception):
     """A provider answered 429 / usage limit; route_call parks it and tries the next provider."""
     status_code = 429
@@ -106,11 +118,7 @@ class HostOps:
         f = self.queue / f"pr-review-{number}-{str(sha)[:8]}.md"
         if not f.exists():
             self.queue.mkdir(parents=True, exist_ok=True)
-            f.write_text(
-                f"title: PR #{number} review gate\ndifficulty: hard\nreview: yes\n\n"
-                f"Run the DeepSeek 1214 review then the Opus 5.6 review through the Claude Code CLI "
-                f"on the full PR #{number} diff at commit {sha}, fix blockers on the branch, re-run "
-                f"tests and re-review. Write result.md and done.json.\n", encoding="utf-8")
+            f.write_text(review_brief_text(number, sha), encoding="utf-8")
         self.log(f"HYPER REVIEW requested PR #{number} {str(sha)[:8]}")
 
     def checks_for(self, number, sha=None):
