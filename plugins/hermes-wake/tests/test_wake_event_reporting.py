@@ -468,6 +468,70 @@ class QuietExemptionRepeatTest(EventBase):
         self.assertFalse(e.poll()["fired"])
         self.assertEqual(len(self.sink.calls), 2)
 
+    def test_quiet_night_anchor_groups_after_midnight_with_prior_evening(self):
+        eve = datetime(2026, 12, 25, 23, 30, tzinfo=PACIFIC)
+        after = datetime(2026, 12, 26, 0, 30, tzinfo=PACIFIC)
+        dawn = datetime(2026, 12, 26, 6, 59, tzinfo=PACIFIC)
+        self.assertEqual(E.quiet_night_anchor(eve).isoformat(), "2026-12-25")
+        self.assertEqual(E.quiet_night_anchor(after).isoformat(), "2026-12-25")
+        self.assertEqual(E.quiet_night_anchor(dawn).isoformat(), "2026-12-25")
+        self.assertEqual(E.quiet_night_anchor(datetime(2026, 12, 26, 22, 0, tzinfo=PACIFIC)).isoformat(),
+                         "2026-12-26")
+        # A date is returned unchanged, and a non-wrapping quiet window stays on its own date.
+        self.assertEqual(E.quiet_night_anchor(date(2026, 12, 26)).isoformat(), "2026-12-26")
+        self.assertEqual(E.quiet_night_anchor(after, 2, 5).isoformat(), "2026-12-26")
+
+    def test_overdue_todo_does_not_wake_twice_across_midnight(self):
+        make_note(self.note_path, todos=[
+            WN.Todo(id="t-old", title="old overdue", priority="P1", boss_set=True,
+                    boss_priority_raw="today", due="2026-12-01", status="open"),
+        ])
+        now = [pt_ts(23, 30)]
+        e = self.eng(now)
+        e.poll()
+        now[0] += 300
+        first = e.poll()
+        self.assertTrue(first["fired"])
+        self.assertIn("quiet_exemption:due_item", first["changes"])
+        # Same quiet night, after midnight: still suppressed (the night began Dec 25).
+        now[0] = pt_ts(0, 5, day=26)
+        after_midnight = e.poll()
+        self.assertFalse(after_midnight["fired"])
+        self.assertEqual(after_midnight["suppressed"], "quiet_hours")
+        now[0] = pt_ts(1, 0, day=26)
+        self.assertFalse(e.poll()["fired"])
+        now[0] = pt_ts(6, 30, day=26)
+        self.assertFalse(e.poll()["fired"])
+        # Next PT night (Dec 26 evening) wakes once again.
+        now[0] = pt_ts(23, 30, day=26)
+        second_night = e.poll()
+        self.assertTrue(second_night["fired"])
+        self.assertIn("quiet_exemption:due_item", second_night["changes"])
+        now[0] = pt_ts(0, 10, day=27)
+        self.assertFalse(e.poll()["fired"])
+        self.assertEqual(len(self.sink.calls), 2)
+
+    def test_finished_report_line_does_not_wake_twice_across_midnight(self):
+        now = [pt_ts(23, 30)]
+        note = WN.load_note(self.note_path, now=datetime(2026, 12, 25, 23, 30, tzinfo=PACIFIC)).note
+        WN.append_session_note(note, "2026-12-25 21:00 PT", ["- did: finished report sent"])
+        WN.save_note(self.note_path, note, now=datetime(2026, 12, 25, 23, 30, tzinfo=PACIFIC))
+        e = self.eng(now)
+        e.poll()
+        now[0] += 300
+        first = e.poll()
+        self.assertTrue(first["fired"])
+        self.assertIn("quiet_exemption:finished_report", first["changes"])
+        now[0] = pt_ts(0, 20, day=26)
+        self.assertFalse(e.poll()["fired"])
+        self.assertEqual(len(self.sink.calls), 1)
+        # Next night the same line wakes once again.
+        now[0] = pt_ts(23, 10, day=26)
+        second = e.poll()
+        self.assertTrue(second["fired"])
+        self.assertIn("quiet_exemption:finished_report", second["changes"])
+        self.assertEqual(len(self.sink.calls), 2)
+
     def test_popped_snapshot_flag_persists_across_reload(self):
         class PopOnlyEngine(E.WakeEngine):
             def _suppressed(self, *args, **kwargs):

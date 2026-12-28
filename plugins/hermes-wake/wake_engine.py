@@ -1030,17 +1030,39 @@ def _resultwatch_broken(old_snapshot, new_snapshot):
     return False
 
 
-def quiet_exemption_entries(note, snapshot, nudge_detail="", today=None):
+def quiet_night_anchor(today, quiet_start_hour=22, quiet_end_hour=7):
+    """PT date of the evening that started the current quiet night.
+
+    Quiet hours span midnight (e.g. 22:00 to 07:00 PT), so a timestamp after
+    midnight still belongs to the night that began the day before. A date (not a
+    datetime) is returned unchanged.
+    """
+    if not isinstance(today, datetime):
+        return today
+    day = today.date()
+    start = int(quiet_start_hour) % 24
+    end = int(quiet_end_hour) % 24
+    if start > end and today.hour < end:
+        day = day - timedelta(days=1)
+    return day
+
+
+def quiet_exemption_entries(note, snapshot, nudge_detail="", today=None,
+                            quiet_start_hour=22, quiet_end_hour=7):
     """Return (tag, key) pairs for quiet-hour exemptions.
 
     The key names one persistent source (a todo id + due date, a background item
     id + text hash, a snapshot flag), so the engine can fire each exemption wake
     once and not every timer tick for the rest of the night. A key of None marks a
     one-shot source (scan decision, nudge detail) that the caller already consumed.
+    `today` may be a date or a datetime; a datetime is anchored to the quiet night
+    so 23:30 and 00:30 PT share one key.
     """
     entries = []
     today = today or date.today()
-    today_iso = today.isoformat()  # PT date: each due/bg/session source wakes at most once per night
+    cal_today = today.date() if isinstance(today, datetime) else today
+    night_day = quiet_night_anchor(today, quiet_start_hour, quiet_end_hour)
+    today_iso = night_day.isoformat()  # PT quiet-night anchor: one wake per night across midnight
     snap = snapshot if isinstance(snapshot, dict) else {}
     exempt = snap.get("quiet_exempt") or snap.get("exemptions") or {}
     if isinstance(exempt, dict):
@@ -1074,7 +1096,7 @@ def quiet_exemption_entries(note, snapshot, nudge_detail="", today=None):
             status = str(getattr(todo, "status", "open"))
             if status != "done" and due not in ("", "none"):
                 try:
-                    if date.fromisoformat(due) <= today:
+                    if date.fromisoformat(due) <= cal_today:
                         entries.append(("quiet_exemption:due_item",
                                         "due:%s:%s:%s" % (getattr(todo, "id", ""), due, today_iso)))
                 except ValueError:
@@ -1082,10 +1104,13 @@ def quiet_exemption_entries(note, snapshot, nudge_detail="", today=None):
     return entries
 
 
-def quiet_exemptions(note, snapshot, nudge_detail="", today=None):
+def quiet_exemptions(note, snapshot, nudge_detail="", today=None,
+                     quiet_start_hour=22, quiet_end_hour=7):
     """Return tags like ['quiet_exemption:finished_report', 'quiet_exemption:due_item']."""
     tags = []
-    for tag, _key in quiet_exemption_entries(note, snapshot, nudge_detail, today=today):
+    for tag, _key in quiet_exemption_entries(note, snapshot, nudge_detail, today=today,
+                                             quiet_start_hour=quiet_start_hour,
+                                             quiet_end_hour=quiet_end_hour):
         if tag not in tags:
             tags.append(tag)
     return tags
@@ -1412,7 +1437,10 @@ class WakeEngine:
             # timer tick for the whole night with nothing new to report.
             tags = []
             new_keys = []
-            for tag, key in quiet_exemption_entries(note, snap, today=pt_now(now).date()):
+            for tag, key in quiet_exemption_entries(
+                    note, snap, today=pt_now(now),
+                    quiet_start_hour=self.cfg["quiet_start_hour"],
+                    quiet_end_hour=self.cfg["quiet_end_hour"]):
                 if key is not None and key in self.quiet_exempt_seen:
                     continue
                 if tag not in tags:
@@ -1695,6 +1723,6 @@ class WakeEngine:
 __all__ = [
     "DEFAULTS", "WATCHER_FIELDS", "VOLATILE_KEYS", "PLUGIN_ID", "WAKE_PREFIX", "SILENT",
     "SmartFilter", "WakeGuard", "WakeNoteAdapter", "FileNudgeSource", "WakeEngine",
-    "in_quiet_hours", "quiet_exemptions", "quiet_exemption_entries", "normalize", "stable_hash", "diff_snapshots",
+    "in_quiet_hours", "quiet_exemptions", "quiet_exemption_entries", "quiet_night_anchor", "normalize", "stable_hash", "diff_snapshots",
     "builtin_snapshot", "collector_snapshot", "boss_progress_line", "boss_event_line",
     "report_marker", "_read_tail"]
