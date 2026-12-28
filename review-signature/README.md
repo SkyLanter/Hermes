@@ -61,8 +61,9 @@ amend_trailer=False, jobs_md=None, ledger_path=LEDGER_PATH, run=None)`:
 - Ledger: `C:/AI/shared/review-ledger.jsonl`, append-only JSONL, one line per review, locked
   append. The lock names its host and pid: a same-host dead pid is broken at once; another
   host's lock is broken after 300 s. Malformed lines are skipped on read.
-- Dedupe key: `repo|sha12|reviewer_name|reviewer_model|verdict`. Same review twice is a no-op; a
-  new verdict, reviewer, model, repo or sha appends a new line.
+- Dedupe key: `repo|sha12|reviewer_name|reviewer_model|verdict|reviewed_at`. Same review twice
+  (same time) is a no-op; a new verdict, reviewer, model, repo, sha or later reviewed_at appends
+  a new line, and the newest row at a sha decides the tier.
 - `reviewed_at` must carry a UTC offset; shapes with no seconds, fractional seconds or a space
   separator are normalized to `YYYY-MM-DDTHH:MM:SS+HH:MM` so the trailer always matches
   `^Reviewed-by: (?P<reviewer>.+?) (?P<model>\S+) (?P<at>...\d{2}:\d{2}:\d{2}(?:[+-]\d{2}:\d{2}|Z)) sha=(?P<sha12>[0-9a-f]{12}) verdict=(OK|FAIL)$`.
