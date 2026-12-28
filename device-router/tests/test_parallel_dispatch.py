@@ -2017,7 +2017,8 @@ class TestConfigSanitize(unittest.TestCase):
         j.update({"state": "needs-review", "attempts": [], "history": []})
         j.pop("reason", None); j.pop("needs_fix", None)
         disp.D.review(d, cfg3)
-        self.assertEqual(j["state"], "needs-fix", "malformed values must fail closed and never crash review")
+        self.assertEqual(j["state"], "ready-for-qa",
+                         "malformed min/max loops reset to the shipped 5/5 defaults and never crash review")
 
     def test_84_kill_pid_refuses_forbidden_head_local_and_malformed_devices(self):
         env = DispEnv(); self.addCleanup(env.restore)
