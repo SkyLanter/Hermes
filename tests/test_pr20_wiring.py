@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "orchestrator"))
 import pr_workflow as pw
@@ -35,6 +36,52 @@ class Ops:
 
     def get_plan(self, wid):
         return {"state": "running"}
+
+
+class FakeOps(Ops):
+    """In-memory ops for tests that must never run an external command."""
+
+    def __init__(self, plans_dir):
+        super().__init__()
+        self.plans_dir = Path(plans_dir)
+
+    def relaunch(self, wid, plan):
+        self.calls.append(("relaunch", wid))
+        path = self.plans_dir / f"{wid}.json"
+        cur = json.loads(path.read_text(encoding="utf-8-sig"))
+        note = str(cur.get("note") or "")
+        states = {b["stem"]: "failed" for b in cur.get("briefs") or []
+                  if b.get("stem") and b["stem"] in note}
+        pw.hyper_proactive.plan_relaunches(cur, states, log=lambda m: None)
+        cur["state"] = "running"
+        path.write_text(json.dumps(cur), encoding="utf-8")
+
+
+EXTERNAL_CALLS = []
+
+
+def forbidden_run(*a, **k):
+    EXTERNAL_CALLS.append(("subprocess.run", a[:1]))
+    raise AssertionError(f"external command not allowed: {a[:1]}")
+
+
+def forbidden_ghops(*a, **k):
+    EXTERNAL_CALLS.append(("GhOps", a[:2]))
+    raise AssertionError("real GhOps not allowed")
+
+
+def no_external(test):
+    """Fail the test if anything shells out or builds the real GhOps."""
+    def wrapper(*a, **k):
+        EXTERNAL_CALLS.clear()
+        with mock.patch.object(pw.subprocess, "run", side_effect=forbidden_run), \
+                mock.patch.object(pw, "GhOps", side_effect=forbidden_ghops):
+            result = test(*a, **k)
+        if EXTERNAL_CALLS:
+            raise AssertionError(f"external command attempted: {EXTERNAL_CALLS}")
+        return result
+    wrapper.__name__ = test.__name__
+    return wrapper
 
 
 def setup(td, prs, boss=None, plans=None):
@@ -105,32 +152,43 @@ class WiringTests(unittest.TestCase):
             root2, _ = setup(td + "/x", [pr_entry(baseRefName="main")], {"20": SHA})
             res2 = pw.pr_workflow_step(root2, lambda m: None, ops=o2)
             self.assertEqual(res2["workflow"]["merged"], [])
+            self.assertEqual([c for c in o2.calls if c[0] == "merge"], [])
 
+    @no_external
     def test_blocked_relaunch_and_restricted(self):
+        """Same plan in both cases: only host differs, nuc2 runs and scar is refused."""
+        base_plan = {"work_id": "W-9", "state": "blocked", "host": "nuc2",
+                     "note": "piece-a is failed; worker timed out",
+                     "briefs": [{"stem": "piece-a"}]}
         with tempfile.TemporaryDirectory() as td:
-            plans = [{"work_id": "W-9", "state": "blocked", "host": "nuc2", "note": "piece-a is failed; worker timed out",
-                      "briefs": [{"stem": "piece-a"}]}]
-            root, od = setup(td, [], None, plans)
-            res = pw.pr_workflow_step(root, lambda m: None)
+            root, od = setup(td, [], None, [dict(base_plan)])
+            o = FakeOps(od / "plans")
+            res = pw.pr_workflow_step(root, lambda m: None, ops=o)
             self.assertEqual(res["workflow"]["relaunched"], ["W-9"])
             saved = json.loads((od / "plans" / "W-9.json").read_text())
             self.assertEqual((saved["state"], saved["briefs"][0]["stem"]), ("running", "piece-a-r1"))
+            self.assertIn(("relaunch", "W-9"), o.calls)
         with tempfile.TemporaryDirectory() as td:
-            plans = [{"work_id": "W-1", "state": "blocked", "host": "scar", "note": "worker timed out",
-                      "briefs": [{"stem": "b"}]}]
-            root, od = setup(td, [], None, plans)
-            res = pw.pr_workflow_step(root, lambda m: None)
+            scar_plan = dict(base_plan, host="scar")
+            root, od = setup(td, [], None, [dict(scar_plan)])
+            o2 = FakeOps(od / "plans")
+            res = pw.pr_workflow_step(root, lambda m: None, ops=o2)
             self.assertEqual(res["workflow"]["relaunched"], [])
-            self.assertEqual(json.loads((od / "plans" / "W-1.json").read_text())["state"], "blocked")
+            saved = json.loads((od / "plans" / "W-9.json").read_text())
+            self.assertEqual((saved["state"], saved["briefs"][0]["stem"]), ("blocked", "piece-a"))
+            self.assertEqual([c for c in o2.calls if c[0] == "relaunch"], [])
 
+    @no_external
     def test_wake_covers_more_than_50_plans(self):
         with tempfile.TemporaryDirectory() as td:
             plans = [{"work_id": f"W-{i:03d}", "state": "running"} for i in range(60)]
             root, od = setup(td, [], None, plans)
-            pw.pr_workflow_step(root, lambda m: None)
+            o = FakeOps(od / "plans")
+            pw.pr_workflow_step(root, lambda m: None, ops=o)
             (od / "plans" / "W-059.json").write_text(json.dumps({"work_id": "W-059", "state": "done"}))
-            res = pw.pr_workflow_step(root, lambda m: None)
+            res = pw.pr_workflow_step(root, lambda m: None, ops=o)
             self.assertEqual(res["wake"], ["plan.W-059"])
+            self.assertEqual(o.calls, [])
 
     def test_gh_ops(self):
         class R:
