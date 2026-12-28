@@ -45,6 +45,11 @@ DEEPSEEK = "deepseek-1214"
 OPUS = "sonnet-5.6"
 
 
+def signed_pass(reviewer, sha):
+    """A reviewer PASS that carries its own complete signature block."""
+    return review_loop.review_chain.make_signature(reviewer, sha, "PASS") + "\nREVIEW: PASS"
+
+
 def gh_for_review(diff_text="diff\n"):
     """Fake gh: repo slug and PR base resolve, diff/compare calls return diff_text."""
     def fake_gh(repo_dir, gh_repo, args, timeout=90):
@@ -97,7 +102,7 @@ class Harness:
         if callable(spec):
             spec = spec(pr, sha, round_no)
         if spec == PASS:
-            return "REVIEW: PASS"
+            return signed_pass(reviewer, sha)
         if spec == FAIL:
             return "REVIEW: FIX"
         return spec
@@ -120,7 +125,9 @@ class Harness:
     def write_report(self, line):
         self.report_lines.append(line)
 
-    def loop(self, pr=12):
+    def loop(self, pr=12, boss_ok_sha=None):
+        if boss_ok_sha is None:
+            boss_ok_sha = list(self.reviews)[-1]
         return ReviewLoop(
             pr=pr,
             resolve_head=self.resolve_head,
@@ -129,6 +136,7 @@ class Harness:
             merge=self.merge,
             max_fix_rounds=self.max_fix_rounds,
             write_report=self.write_report,
+            boss_ok_sha=boss_ok_sha,
         )
 
 
@@ -188,7 +196,7 @@ class FailThenPass(unittest.TestCase):
     def test_first_reviewer_fail_fix_then_pass(self):
         h = Harness({
             SHA1: {DEEPSEEK: ReviewOutcome(FAIL, ("bug one", "bug two"))},
-            SHA2: {DEEPSEEK: "REVIEW: PASS", OPUS: "REVIEW: PASS"},
+            SHA2: {DEEPSEEK: signed_pass(DEEPSEEK, SHA2), OPUS: signed_pass(OPUS, SHA2)},
         }, merge_result=SHA2)
         res = h.loop(pr=13).run()
         self.assertEqual(res.status, "merged")
@@ -442,7 +450,7 @@ class CliContract(unittest.TestCase):
                 self.kwargs = kwargs
 
             resolve_head = staticmethod(lambda pr: SHA1)
-            run_reviewer = staticmethod(lambda *a: "REVIEW: PASS")
+            run_reviewer = staticmethod(lambda *a: signed_pass(a[0], a[2]))
             apply_fix = staticmethod(lambda *a: FixOutcome(SHA1))
             merge = staticmethod(lambda pr, sha: MergeOutcome(True, SHA_MERGED))
 
@@ -452,6 +460,7 @@ class CliContract(unittest.TestCase):
             with mock.patch.object(review_loop, "LiveAdapters", FakeLive):
                 with redirect_stdout(buf):
                     code = review_loop.main(["--pr", "12", "--repo", tmp,
+                                             "--boss-ok-sha", SHA1,
                                              "--report-file", report])
             line = "PR #12 merged: rounds=2 findings_fixed=0 sha=" + SHA_MERGED
             self.assertEqual(code, 0)
@@ -1361,18 +1370,18 @@ class LiveAdapterTests(unittest.TestCase):
         self.assertFalse(out.merged)
         self.assertIn("checks are red", out.reason)
 
-    def test_merge_needs_no_human_boss_ok_sha(self):
-        # Automatic merge: the two same-SHA PASS reviews are the approval, no human step.
+    def test_merge_requires_boss_ok_sha(self):
+        # Hard gate: no Boss OK means no merge, even with a mergeable main-target PR.
         adapters = review_loop.LiveAdapters(".")
         adapters.resolve_head = lambda pr: SHA1
         payload = json.dumps({"state": "MERGED", "mergedAt": "2026-12-26T10:00:00Z",
                               "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA1})
-        with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
-                returncode=0, stdout="", stderr="")):
+        with mock.patch.object(review_loop, "_run") as run:
             with mock.patch.object(review_loop, "_gh", side_effect=gh_merge_fake(payload=payload)):
                 out = adapters.merge(12, SHA1)
-        self.assertTrue(out.merged)
-        self.assertEqual(out.sha, SHA_MERGED)
+        self.assertFalse(out.merged)
+        self.assertIn("Boss OK", out.reason)
+        run.assert_not_called()
 
     def test_merge_blocked_when_boss_ok_sha_is_a_different_sha(self):
         with mock.patch.object(review_loop, "_run") as run:
@@ -1892,6 +1901,7 @@ class FixerGuardAndState(unittest.TestCase):
                     max_fix_rounds=3,
                     write_report=harness.write_report,
                     state_file=state_file,
+                    boss_ok_sha=list(harness.reviews)[-1],
                 )
 
             h1 = Harness({SHA1: {DEEPSEEK: FAIL, OPUS: PASS}},
@@ -2263,6 +2273,95 @@ class HardeningTests(unittest.TestCase):
             self.assertFalse((repo / "SOUL.md").exists())
             self.assertEqual(outside.read_text(encoding="utf-8"), "keep\n")
             self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
+
+
+class SignatureAndBossGate(unittest.TestCase):
+    """Reviewer PASS must carry its own full signature; merge needs explicit Boss OK."""
+
+    def test_bare_pass_is_rejected_as_not_passed(self):
+        h = Harness({SHA1: {DEEPSEEK: "REVIEW: PASS", OPUS: signed_pass(OPUS, SHA1)}})
+        res = h.loop(pr=40, boss_ok_sha=SHA1).run()
+        self.assertEqual(res.status, "failed")
+        self.assertIn("rejected as not passed", res.report_line)
+        self.assertIn("missing reviewer", res.report_line)
+        self.assertEqual(h.merges, [])
+
+    def test_full_signature_pass_is_accepted_and_merges_with_boss_ok(self):
+        h = Harness({SHA1: {DEEPSEEK: signed_pass(DEEPSEEK, SHA1),
+                            OPUS: signed_pass(OPUS, SHA1)}},
+                    merge_result=SHA_MERGED)
+        res = h.loop(pr=41, boss_ok_sha=SHA1).run()
+        self.assertEqual(res.status, "merged")
+        self.assertEqual(h.merges, [(41, SHA1)])
+
+    def test_signature_missing_date_is_rejected(self):
+        full = review_loop.review_chain.make_signature(DEEPSEEK, SHA1, "PASS")
+        bad = "\n".join(line for line in full.splitlines()
+                        if not line.startswith("Date")) + "\nREVIEW: PASS"
+        h = Harness({SHA1: {DEEPSEEK: bad, OPUS: signed_pass(OPUS, SHA1)}})
+        res = h.loop(pr=42, boss_ok_sha=SHA1).run()
+        self.assertEqual(res.status, "failed")
+        self.assertIn("missing date", res.report_line)
+        self.assertEqual(h.merges, [])
+
+    def test_signature_missing_signoff_is_rejected(self):
+        full = review_loop.review_chain.make_signature(DEEPSEEK, SHA1, "PASS")
+        bad = "\n".join(line for line in full.splitlines()
+                        if not line.startswith("Signed-off")) + "\nREVIEW: PASS"
+        h = Harness({SHA1: {DEEPSEEK: bad, OPUS: signed_pass(OPUS, SHA1)}})
+        res = h.loop(pr=43, boss_ok_sha=SHA1).run()
+        self.assertEqual(res.status, "failed")
+        self.assertIn("missing signed_off", res.report_line)
+        self.assertEqual(h.merges, [])
+
+    def test_signature_wrong_reviewer_identity_is_rejected(self):
+        h = Harness({SHA1: {DEEPSEEK: signed_pass(OPUS, SHA1), OPUS: signed_pass(OPUS, SHA1)}})
+        res = h.loop(pr=44, boss_ok_sha=SHA1).run()
+        self.assertEqual(res.status, "failed")
+        self.assertIn("reviewer is not deepseek-1214", res.report_line)
+        self.assertEqual(h.merges, [])
+
+    def test_signature_wrong_commit_is_rejected(self):
+        h = Harness({SHA1: {DEEPSEEK: signed_pass(DEEPSEEK, SHA2),
+                            OPUS: signed_pass(OPUS, SHA1)}})
+        res = h.loop(pr=45, boss_ok_sha=SHA1).run()
+        self.assertEqual(res.status, "failed")
+        self.assertIn("commit reviewed is not this head sha", res.report_line)
+        self.assertEqual(h.merges, [])
+
+    def test_merge_blocked_without_boss_ok(self):
+        h = Harness({SHA1: {DEEPSEEK: signed_pass(DEEPSEEK, SHA1),
+                            OPUS: signed_pass(OPUS, SHA1)}},
+                    merge_result=SHA_MERGED)
+        res = h.loop(pr=46, boss_ok_sha="").run()
+        self.assertEqual(res.status, "failed")
+        self.assertIn("needs explicit Boss OK", res.report_line)
+        self.assertEqual(h.merges, [])
+
+    def test_merge_blocked_when_boss_ok_is_another_sha(self):
+        h = Harness({SHA1: {DEEPSEEK: signed_pass(DEEPSEEK, SHA1),
+                            OPUS: signed_pass(OPUS, SHA1)}},
+                    merge_result=SHA_MERGED)
+        res = h.loop(pr=47, boss_ok_sha=SHA2).run()
+        self.assertEqual(res.status, "failed")
+        self.assertIn("does not match the reviewed head SHA", res.report_line)
+        self.assertEqual(h.merges, [])
+
+    def test_mapping_pass_without_signature_is_rejected(self):
+        h = Harness({SHA1: {DEEPSEEK: {"verdict": "PASS"},
+                            OPUS: signed_pass(OPUS, SHA1)}})
+        res = h.loop(pr=48, boss_ok_sha=SHA1).run()
+        self.assertEqual(res.status, "failed")
+        self.assertIn("missing reviewer", res.report_line)
+        self.assertEqual(h.merges, [])
+
+    def test_parse_pass_keeps_only_reviewer_fields(self):
+        full = parse_verdict(signed_pass(DEEPSEEK, SHA1))
+        self.assertEqual(full.verdict, PASS)
+        self.assertEqual(full.signature.get("reviewer"), DEEPSEEK)
+        self.assertEqual(full.signature.get("commit"), SHA1)
+        bare = parse_verdict("looks fine\nREVIEW: PASS\n")
+        self.assertEqual(bare.signature, {})
 
 
 if __name__ == "__main__":
