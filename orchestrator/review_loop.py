@@ -50,10 +50,12 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -96,6 +98,7 @@ DEFAULT_FIX_CMD = (
 )
 DEFAULT_MERGE_CMD = "gh pr merge {pr} --squash --match-head-commit {sha}"
 PROTECTED_BASENAMES = frozenset({"soul.md", ".env"})
+_UNREADABLE = object()  # snapshot sentinel: present but unreadable or a symlink (fail closed)
 
 
 class LoopError(RuntimeError):
@@ -196,20 +199,33 @@ def _as_review(value: Any) -> ReviewOutcome:
     raise TypeError("unsupported reviewer result: %r" % (value,))
 
 
+def _validated_fix_sha(value: Any) -> Optional[str]:
+    """A fixer-supplied head SHA must be a full 40 hex commit SHA, or None."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if not _is_hex_sha(text):
+        raise LoopError("fix reported %r, not a verified 40 hex commit SHA" % (text,))
+    return text.lower()
+
+
 def _as_fix(value: Any, findings: Sequence[str]) -> FixOutcome:
     if isinstance(value, FixOutcome):
-        return value
+        return FixOutcome(sha=_validated_fix_sha(value.sha),
+                          findings_fixed=value.findings_fixed)
     if value is None:
         return FixOutcome(sha=None, findings_fixed=len(findings))
     if isinstance(value, str):
-        return FixOutcome(sha=value.strip() or None, findings_fixed=len(findings))
+        return FixOutcome(sha=_validated_fix_sha(value), findings_fixed=len(findings))
     if isinstance(value, Mapping):
         sha = value.get("sha") or value.get("new_sha") or value.get("head")
         fixed = value.get("findings_fixed")
-        return FixOutcome(sha=str(sha).strip() if sha else None,
+        return FixOutcome(sha=_validated_fix_sha(sha),
                           findings_fixed=int(fixed) if fixed is not None else len(findings))
     if isinstance(value, tuple) and len(value) == 2:
-        return FixOutcome(sha=str(value[0]) if value[0] else None,
+        return FixOutcome(sha=_validated_fix_sha(value[0]),
                           findings_fixed=int(value[1]) if value[1] is not None else len(findings))
     raise TypeError("unsupported fix result: %r" % (value,))
 
@@ -385,14 +401,14 @@ class ReviewLoop:
             findings = outcome.findings or ("review failed",)
             try:
                 fix = _as_fix(self.apply_fix(name, self.pr, sha, findings, fix_rounds), findings)
+                fixed_count = len(findings) if fix.findings_fixed is None else int(fix.findings_fixed)
+                new_sha = (fix.sha or "").strip() or None
+                if new_sha is not None and not _is_hex_sha(new_sha):
+                    raise LoopError("fix reported %r, not a verified 40 hex commit SHA" % new_sha)
             except Exception as exc:
                 return self._failed(sha, rounds, fixes,
                                     "PR #%d blocked: fix round %d failed: %s"
                                     % (self.pr, fix_rounds, exc), history)
-            fixed_count = len(findings) if fix.findings_fixed is None else fix.findings_fixed
-            fixes += max(0, int(fixed_count))
-            remember()
-            new_sha = (fix.sha or "").strip() or None
             if not new_sha:
                 try:
                     new_sha = (self.resolve_head(self.pr) or "").strip() or None
@@ -400,6 +416,10 @@ class ReviewLoop:
                     return self._failed(sha, rounds, fixes,
                                         "PR #%d blocked: could not resolve head after fix: %s"
                                         % (self.pr, exc), history)
+                if new_sha is not None and not _is_hex_sha(new_sha):
+                    return self._failed(sha, rounds, fixes,
+                                        "PR #%d blocked: resolved head %r after fix is not a "
+                                        "verified 40 hex SHA" % (self.pr, new_sha), history)
             if not new_sha:
                 return self._failed(sha, rounds, fixes,
                                     "PR #%d blocked: could not resolve head after fix" % self.pr,
@@ -408,6 +428,9 @@ class ReviewLoop:
                 return self._failed(sha, rounds, fixes,
                                     "PR #%d blocked: fix round %d made no changes (head still %s)"
                                     % (self.pr, fix_rounds, sha[:12]), history)
+            # Credit and persist fixed findings only for a round that produced a new commit.
+            fixes += max(0, fixed_count)
+            remember()
             history.append("fix round %d: %s fixed %d findings on %s, new head %s"
                            % (fix_rounds, name, int(fixed_count), sha[:12], new_sha[:12]))
             sha = new_sha
@@ -530,8 +553,56 @@ def _gh(repo_dir: str, gh_repo: str, args: Sequence[str], timeout: int = 90) -> 
     return proc.stdout
 
 
+def _split_template_windows(template: str) -> list:
+    """Windows command-line split: quotes group whitespace, doubled quotes are literal,
+    backslashes are always literal (so drive, UNC and trailing-backslash paths survive)."""
+    tokens, cur, quote, in_token = [], [], None, False
+    i = 0
+    while i < len(template):
+        ch = template[i]
+        if quote:
+            if ch == quote:
+                if i + 1 < len(template) and template[i + 1] == quote:
+                    cur.append(quote)
+                    i += 2
+                    continue
+                quote = None
+            else:
+                cur.append(ch)
+        elif ch in ("'", '"'):
+            quote = ch
+            in_token = True
+        elif ch.isspace():
+            if in_token:
+                tokens.append("".join(cur))
+                cur = []
+                in_token = False
+        else:
+            cur.append(ch)
+            in_token = True
+        i += 1
+    if quote is not None:
+        raise ValueError("unterminated quote in template")
+    if in_token:
+        tokens.append("".join(cur))
+    return tokens
+
+
+def _split_template(template: str) -> list:
+    """Split a command template into argv tokens.
+
+    POSIX shlex quoting is used off Windows. On Windows quotes group whitespace and
+    backslashes are literal so paths (quoted, unquoted or UNC) are never mangled."""
+    if os.name == "nt":
+        return _split_template_windows(template)
+    return shlex.split(template, posix=True)
+
+
 def _fill(template: str, values: Mapping[str, Any]) -> list:
-    return [token.format(**values) for token in shlex.split(template)]
+    try:
+        return [token.format(**values) for token in _split_template(template)]
+    except (KeyError, IndexError, ValueError) as exc:
+        raise LoopError("bad command template %r: %s" % (template, exc)) from exc
 
 
 def _is_protected(path: str) -> bool:
@@ -703,14 +774,34 @@ class LiveAdapters:
         return handle.name
 
     def _git_state(self) -> tuple:
-        """Local HEAD and porcelain status, used to prove a reviewer changed nothing."""
+        """Local HEAD, raw porcelain status (X/Y codes, untracked-all and ignored) and
+        content digests of protected ignored files. Used to prove a reviewer changed
+        nothing; covers the same paths as the fixer guard in apply_fix."""
         head = _run(["git", "rev-parse", "HEAD"], self.repo_dir, timeout=60)
         if head.returncode != 0:
             raise LoopError("git rev-parse HEAD failed: %s" % head.stderr.strip()[:200])
-        status = _run(["git", "status", "--porcelain"], self.repo_dir, timeout=60)
+        status = _run(["git", "status", "--porcelain", "--untracked-files=all",
+                       "--ignored=traditional", "-z"],
+                      self.repo_dir, timeout=60)
         if status.returncode != 0:
             raise LoopError("git status failed: %s" % status.stderr.strip()[:200])
-        return head.stdout.strip(), status.stdout
+        text = status.stdout
+        root = Path(self.repo_dir).resolve()
+        digests = []
+        for rel in sorted(p for p in _status_paths_z(text) if _is_protected(p)):
+            raw = root / rel
+            if raw.is_symlink():
+                raise LoopError("protected ignored path %s is a symlink; refusing to review "
+                                "(cannot prove the reviewer left it unchanged)" % rel)
+            if raw.is_file():
+                try:
+                    digests.append((rel, hashlib.sha256(raw.read_bytes()).hexdigest()))
+                except OSError:
+                    raise LoopError("protected ignored path %s is unreadable; refusing to "
+                                    "review" % rel)
+            else:
+                digests.append((rel, "absent"))
+        return head.stdout.strip(), text, tuple(digests)
 
     def run_reviewer(self, reviewer: str, pr: int, sha: str, round_no: int) -> ReviewOutcome:
         template = self.reviewer_cmds.get(reviewer)
@@ -720,10 +811,17 @@ class LiveAdapters:
         if live != sha:
             raise LoopError("PR #%d head moved from %s to %s before review by %s"
                             % (pr, sha[:12], (live or "unknown")[:12], reviewer))
+        base = _gh(self.repo_dir, self.gh_repo,
+                   ["pr", "view", str(pr), "--json", "baseRefName",
+                    "-q", ".baseRefName"]).strip()
+        if base != "main":
+            raise LoopError("PR #%d base is %r, not main; refusing to review "
+                            "(review approval is bound to base main)"
+                            % (pr, base or "unknown"))
         prompt = self._prompt(pr, sha, PROMPT_HEAD)
         prompt_file = self._write_prompt(prompt)
         try:
-            before_head, before_status = self._git_state()
+            before_head, before_status, before_digest = self._git_state()
             if before_head != sha:
                 raise LoopError("checkout HEAD %s is not the reviewed SHA %s before review by %s"
                                 % ((before_head or "unknown")[:12], sha[:12], reviewer))
@@ -734,14 +832,21 @@ class LiveAdapters:
             argv = _fill(template, {"pr": pr, "sha": sha, "reviewer": reviewer,
                                     "round": round_no, "prompt_file": prompt_file})
             stdin_text = None if "{prompt_file}" in template else prompt
-            proc = _run(argv, self.repo_dir, timeout=self.review_timeout, stdin_text=stdin_text)
+            # Reviewers run in a fresh empty directory so PR-controlled files in the
+            # checkout (CLAUDE.md, .claude settings, hooks) cannot steer or execute.
+            workdir = tempfile.mkdtemp(prefix="review_loop_reviewer_")
+            try:
+                proc = _run(argv, workdir, timeout=self.review_timeout, stdin_text=stdin_text)
+            finally:
+                shutil.rmtree(workdir, ignore_errors=True)
         finally:
             try:
                 os.unlink(prompt_file)
             except OSError:
                 pass
-        after_head, after_status = self._git_state()
-        if after_head != before_head or after_status != before_status:
+        after_head, after_status, after_digest = self._git_state()
+        if (after_head != before_head or after_status != before_status
+                or after_digest != before_digest):
             raise LoopError("reviewer %s changed the checkout during review (HEAD %s -> %s); "
                             "reviewers must not modify the working tree"
                             % (reviewer, before_head[:12], after_head[:12]))
@@ -798,33 +903,97 @@ class LiveAdapters:
                                   if _is_protected(p))
         root_path = Path(self.repo_dir).resolve()
         ignored_backups: dict = {}
-        for rel in sorted(ignored_hits_before):
-            target = (root_path / rel).resolve()
+
+        def _ignored_current(rel):
+            """Current bytes of a protected ignored path, or _UNREADABLE when it cannot be
+            read safely (symlink, escaping parent, read error, non-file). Never follows
+            symlinks or symlinked directories."""
+            raw = root_path / rel
+            parent = raw.parent.resolve()
+            if parent != root_path and root_path not in parent.parents:
+                return _UNREADABLE
+            if raw.is_symlink():
+                return _UNREADABLE
             try:
-                ignored_backups[rel] = target.read_bytes() if target.is_file() else None
+                return raw.read_bytes() if raw.is_file() else None
             except OSError:
-                ignored_backups[rel] = None
+                return _UNREADABLE
+
+        for rel in sorted(ignored_hits_before):
+            ignored_backups[rel] = _ignored_current(rel)
+        unreadable_before = sorted(rel for rel, b in ignored_backups.items()
+                                   if b is _UNREADABLE)
+        if unreadable_before:
+            # Fail closed before the fixer runs: we cannot snapshot or restore these safely.
+            raise LoopError("cannot safely guard preexisting ignored protected file(s) before "
+                            "fix: %s (symlink or unreadable; fix manually before the next fix)"
+                            % ", ".join(unreadable_before))
 
         def _restore_ignored():
             restored, failed = [], []
             for rel, before in sorted(ignored_backups.items()):
-                target = (root_path / rel).resolve()
-                try:
-                    now = target.read_bytes() if target.is_file() else None
-                except OSError:
-                    now = None
+                raw = root_path / rel
+                if before is _UNREADABLE:
+                    # Race: became unreadable after the snapshot; fail closed.
+                    failed.append(rel)
+                    continue
+                now = _ignored_current(rel)
                 if now == before:
                     continue
-                if before is None or root_path not in target.parents:
+                if before is None:
+                    failed.append(rel)
+                    continue
+                parent = raw.parent.resolve()
+                if parent != root_path and root_path not in parent.parents:
+                    failed.append(rel)
+                    continue
+                if raw.is_symlink() or raw.is_file():
+                    # Fixer replaced it with a symlink (or it is the modified file):
+                    # remove the symlink itself, never its target, then rewrite the bytes.
+                    try:
+                        if raw.is_symlink():
+                            try:
+                                raw.unlink()
+                            except OSError:
+                                raw.rmdir()  # Windows directory symlink / junction
+                    except OSError:
+                        failed.append(rel)
+                        continue
+                elif raw.exists():
                     failed.append(rel)
                     continue
                 try:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(before)
+                    raw.parent.mkdir(parents=True, exist_ok=True)
+                    raw.write_bytes(before)
                     restored.append(rel)
                 except OSError:
                     failed.append(rel)
             return restored, failed
+
+        def _remove_target(rel, root):
+            """Remove a protected path planted by the fixer without following symlinks."""
+            raw = root / rel
+            if raw.is_symlink():
+                parent = raw.parent.resolve()
+                if parent != root and root not in parent.parents:
+                    return False
+                try:
+                    raw.unlink()
+                    return True
+                except OSError:
+                    try:
+                        raw.rmdir()  # Windows directory symlink / junction
+                        return True
+                    except OSError:
+                        return False
+            resolved = raw.resolve()
+            if root in resolved.parents and resolved.is_file():
+                try:
+                    resolved.unlink()
+                    return True
+                except OSError:
+                    return False
+            return False
 
         def _revert(paths):
             reset = _run(["git", "reset", "--hard", sha], self.repo_dir, timeout=120)
@@ -835,15 +1004,10 @@ class LiveAdapters:
                 if rel in ignored_backups:
                     kept.append(rel)  # preexisting ignored file: never unlink, restored below
                     continue
-                target = (root / rel).resolve()
                 tracked = _run(["git", "cat-file", "-e", "%s:%s" % (sha, rel)],
                                self.repo_dir, timeout=60)
-                if tracked.returncode != 0 and root in target.parents and target.is_file():
-                    try:
-                        target.unlink()
-                        removed.append(rel)
-                    except OSError:
-                        kept.append(rel)
+                if tracked.returncode != 0 and _remove_target(rel, root):
+                    removed.append(rel)
                 else:
                     kept.append(rel)
             restored_ignored, failed_ignored = _restore_ignored()
@@ -865,18 +1029,13 @@ class LiveAdapters:
                 if rel in ignored_backups:
                     kept.append(rel)
                     continue
-                target = (root_path / rel).resolve()
                 tracked = _run(["git", "cat-file", "-e", "%s:%s" % (sha, rel)],
                                self.repo_dir, timeout=60)
                 if tracked.returncode == 0:
                     tracked_list.append(rel)
                     kept.append(rel)
-                elif root_path in target.parents and target.is_file():
-                    try:
-                        target.unlink()
-                        removed.append(rel)
-                    except OSError:
-                        kept.append(rel)
+                elif _remove_target(rel, root_path):
+                    removed.append(rel)
                 else:
                     kept.append(rel)
             if tracked_list:
@@ -921,8 +1080,15 @@ class LiveAdapters:
         touched += [p for p in _status_paths_z(ignored.stdout)
                     if _is_protected(p) and p not in touched and p not in ignored_hits_before]
         after = _run(["git", "rev-parse", "HEAD"], self.repo_dir, timeout=60)
-        after_sha = after.stdout.strip() if after.returncode == 0 else ""
-        if after_sha and after_sha != sha:
+        if after.returncode != 0 or not after.stdout.strip():
+            _revert(touched)
+            raise LoopError("git rev-parse HEAD failed after fixer: %s"
+                            % after.stderr.strip()[:200])
+        after_sha = after.stdout.strip()
+        if not _is_hex_sha(after_sha):
+            _revert(touched)
+            raise LoopError("git rev-parse HEAD returned %r after fixer" % after_sha)
+        if after_sha != sha:
             committed = _run(["git", "log", "--format=", "--name-only", "--no-renames", "-m", "-z",
                               "%s..%s" % (sha, after_sha)],
                              self.repo_dir, timeout=60)
@@ -932,11 +1098,10 @@ class LiveAdapters:
         touched = list(dict.fromkeys(touched))
         changed_ignored = []
         for rel, before in ignored_backups.items():
-            target = (root_path / rel).resolve()
-            try:
-                after_bytes = target.read_bytes() if target.is_file() else None
-            except OSError:
-                after_bytes = None
+            if before is _UNREADABLE:
+                changed_ignored.append(rel)
+                continue
+            after_bytes = _ignored_current(rel)
             if after_bytes != before:
                 changed_ignored.append(rel)
         branch_after = _run(["git", "rev-parse", "--abbrev-ref", "HEAD"],
@@ -1006,8 +1171,32 @@ class LiveAdapters:
                 raise LoopError("commit failed: %s" % res.stderr.strip()[:200])
         head = _run(["git", "rev-parse", "HEAD"], self.repo_dir, timeout=60)
         if head.returncode != 0:
+            _revert([])
             raise LoopError("git rev-parse HEAD failed: %s" % head.stderr.strip()[:200])
         new_sha = head.stdout.strip()
+        if not _is_hex_sha(new_sha):
+            _revert([])
+            raise LoopError("git rev-parse HEAD returned %r before push" % new_sha)
+        touched_scan = _run(["git", "log", "--format=", "--name-only", "--no-renames", "-m", "-z",
+                             "%s..%s" % (sha, new_sha)],
+                            self.repo_dir, timeout=60)
+        if touched_scan.returncode != 0:
+            _revert([])
+            raise LoopError("git log scan failed: %s" % touched_scan.stderr.strip()[:200])
+        push_hits = [p for p in _z_paths(touched_scan.stdout) if _is_protected(p)]
+        if push_hits:
+            detail, removed, kept = _revert(push_hits)
+            raise LoopError("protected path(s) present in the commit about to be pushed: %s "
+                            "(%s; untracked protected files removed: %s; tracked protected "
+                            "files restored from %s: %s)"
+                            % (", ".join(push_hits), detail, ", ".join(removed) or "none",
+                               sha[:12], ", ".join(kept) or "none"))
+        branch_ref = _run(["git", "rev-parse", "--verify", "refs/heads/%s" % branch_name],
+                          self.repo_dir, timeout=60)
+        if branch_ref.returncode != 0 or branch_ref.stdout.strip() != new_sha:
+            _revert([])
+            raise LoopError("branch %s is not at %s before push (found %s)"
+                            % (branch_name, new_sha[:12], branch_ref.stdout.strip()[:12] or "none"))
         push = _run(["git", "push", "origin", branch_name], self.repo_dir, timeout=300)
         if push.returncode != 0:
             raise LoopError("git push failed: %s" % push.stderr.strip()[:300])
@@ -1189,6 +1378,10 @@ class LiveAdapters:
         merged_sha = str(commit.get("oid") or "").strip()
         if not merged_sha:
             return MergeOutcome(False, None, "merge reported no merged commit SHA")
+        if not _is_hex_sha(merged_sha):
+            return MergeOutcome(False, None,
+                                "merge reported %r, not a verified 40 hex merged commit SHA"
+                                % merged_sha)
         return MergeOutcome(True, merged_sha, "")
 
 
