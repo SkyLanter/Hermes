@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Ready-for-qa automatic review-to-merge pipeline.
 
-When a work piece reaches ready-for-qa its PR moves automatically with no human step:
+When a work piece reaches ready-for-qa its PR moves automatically through both reviews, then stops for Boss's merge approval:
 
     ready-for-qa
         -> DeepSeek 1214 review on the head SHA
@@ -629,7 +629,7 @@ def evaluate(piece, pr, signatures, checks=None, cfg=None):
 
     Returns a dict with at least: action, merge (bool), reason, head_sha, report (bool).
     Actions: "wait", "run_review" (reviewer deepseek|sonnet), "send_back",
-    "hold_conflict", "hold_invalid_signature", "merge", "done".
+    "hold_conflict", "hold_invalid_signature", "ready_for_approval", "merge", "done".
     """
     cfg = cfg or {}
     piece = piece if isinstance(piece, dict) else {}
@@ -838,10 +838,11 @@ def run_tick(items, signatures, ops, checks_for=None, cfg=None, report=None):
     return out
 
 def drive(piece, pr, signatures, ops, checks_for=None, cfg=None, log=None, max_steps=20):
-    """Run the automatic ready-for-qa chain with real ops until merge or hold.
+    """Run the automatic ready-for-qa chain with real ops until merge, hold or awaiting approval.
 
-    No human step: DeepSeek 1214 review, then Sonnet 5.6 review on the same head SHA,
-    then the merge gate. A FAIL verdict or a merge conflict calls ops.fix, takes the
+    DeepSeek 1214 review, then Sonnet 5.6 review on the same head SHA, then the merge gate.
+    A dual PASS stops at ready-for-approval until Boss's approval is present. A FAIL verdict
+    or a merge conflict calls ops.fix, takes the
     new head SHA and re-enters at DeepSeek. Review launches return the new signature
     (dict or signature text) or None when the review has not finished yet.
 
