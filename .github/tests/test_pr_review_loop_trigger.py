@@ -83,7 +83,7 @@ class EmitTests(unittest.TestCase):
         self.assertEqual(rec["action"], "opened")
         self.assertEqual(rec["pr"]["number"], 99)
         self.assertEqual(rec["pr"]["head_sha"], SHA1)
-        self.assertEqual(rec["reviewers"], ["deepseek", "opus"])
+        self.assertEqual(rec["reviewers"], ["deepseek", "sonnet"])
         for n in (12, 13, 15, 20, 24, 25, 26, 27, 28, 99):
             self.assertIn(n, rec["prs"])
         self.assertEqual(rec["prs"], sorted(rec["prs"]))
@@ -187,7 +187,7 @@ class RunTests(unittest.TestCase):
             "action": "opened",
             "pr": {"number": 99, "head_sha": SHA1},
             "prs": [12, 99],
-            "reviewers": ["deepseek", "opus"],
+            "reviewers": ["deepseek", "sonnet"],
             "tick": {"prs": [12, 99], "state": str(self.dir / "state.json"), "config": ""},
         }
         self.trig_path = self.dir / "trigger.json"
@@ -373,7 +373,11 @@ class RealEngineIntegrationTests(unittest.TestCase):
                     "headRefOid": self.head, "merged": self.merged, "mergedAt": None,
                     "checks": [{"name": "ci", "conclusion": "SUCCESS"}],
                     "boss_ok": True, "boss_ok_sha": self.head,
-                    "mergeable": True, "mergeStateStatus": "CLEAN",
+                    "mergeable": "MERGEABLE",
+                    "body": ("## Review signature\n\nReviewer: DeepSeek 1214 + Sonnet 5.6\n"
+                             "Model: deepseek-v4.1-flash-1214 + sonnet-5.6\n"
+                             "Commit reviewed: %s\nDate (PT): 2026-12-27 15:00 PT\n"
+                             "Verdict: PASS\nSigned-off: DeepSeek 1214 + Sonnet 5.6\n" % self.head),
                 }
 
             def review(self, reviewer, number, sha, pr):
@@ -416,15 +420,15 @@ class RealEngineIntegrationTests(unittest.TestCase):
             self.assertEqual(summary["status"], "done")
             # DeepSeek reviewed SHA1 (fail), fix pushed SHA2, DeepSeek re-reviewed SHA2, Opus on same SHA2.
             reviews = [e for e in events if e[0] == "review"]
-            self.assertEqual(reviews, [("review", "deepseek", SHA1), ("review", "deepseek", SHA2), ("review", "opus", SHA2)])
+            self.assertEqual(reviews, [("review", "deepseek", SHA1), ("review", "deepseek", SHA2), ("review", "sonnet", SHA2)])
             fixes = [e for e in events if e[0] == "fix"]
             self.assertEqual(fixes, [("fix", "deepseek", SHA1)])
             merges = [e for e in events if e[0] == "merge"]
             self.assertEqual(merges, [("merge", 99, SHA2)])
             # Merge happened after the Opus pass on the same head SHA.
-            idx_opus = events.index(("review", "opus", SHA2))
+            idx_sonnet = events.index(("review", "sonnet", SHA2))
             idx_merge = events.index(("merge", 99, SHA2))
-            self.assertLess(idx_opus, idx_merge)
+            self.assertLess(idx_sonnet, idx_merge)
 
     def test_boss_ok_policy_waits_before_merge(self):
         engine = self._load_engine()

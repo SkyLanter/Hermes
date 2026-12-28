@@ -42,7 +42,7 @@ SHA2 = "2" * 40
 SHA3 = "3" * 40
 SHA_MERGED = "9" * 40
 DEEPSEEK = "deepseek-1214"
-OPUS = "opus-5.6"
+OPUS = "sonnet-5.6"
 
 
 def gh_for_review(diff_text="diff\n"):
@@ -52,17 +52,31 @@ def gh_for_review(diff_text="diff\n"):
             return "SkyLanter/Hermes\n"
         if "baseRefName" in args:
             return "main\n"
+        if any("mergeable" in str(a) for a in args):
+            return MERGE_OK
         return diff_text
     return fake_gh
 
 
-def gh_merge_fake(base="main", state="OPEN", payload=""):
-    """Fake gh for merge(): state and base queries answered, everything else returns payload."""
+def _sig_body(sha):
+    return ("## Review signature\n\nReviewer: DeepSeek 1214 + Sonnet 5.6\n"
+            "Model: deepseek-v4.1-flash-1214 + sonnet-5.6\n"
+            f"Commit reviewed: {sha}\nDate (PT): 2026-12-27 15:00 PT\n"
+            "Verdict: PASS\nSigned-off: DeepSeek 1214 + Sonnet 5.6\n")
+
+
+MERGE_OK = json.dumps({"mergeable": "MERGEABLE", "body": _sig_body(SHA1), "headRefOid": SHA1})
+
+
+def gh_merge_fake(base="main", state="OPEN", payload="", merge_info=None):
+    """Fake gh for merge(): state, base and mergeable/signature queries answered, else payload."""
     def fake_gh(repo_dir, gh_repo, args, timeout=90):
         if "state" in args:
             return state + "\n"
         if "baseRefName" in args:
             return base + "\n"
+        if any("mergeable" in str(a) for a in args):
+            return merge_info if merge_info is not None else MERGE_OK
         return payload
     return fake_gh
 
@@ -209,7 +223,7 @@ class FailThenPass(unittest.TestCase):
 
 
 class SecondReviewerFailThenPass(unittest.TestCase):
-    def test_opus_fail_fix_then_both_pass_on_new_sha(self):
+    def test_sonnet_fail_fix_then_both_pass_on_new_sha(self):
         h = Harness({
             SHA1: {DEEPSEEK: PASS, OPUS: ReviewOutcome(FAIL, ("typo in message",))},
             SHA2: {DEEPSEEK: PASS, OPUS: PASS},
@@ -424,11 +438,11 @@ class CliContract(unittest.TestCase):
         self.assertIn("{prompt_file}", args.reviewer_cmd_1)
         self.assertIn("claude", args.reviewer_cmd_2)
         self.assertIn("--match-head-commit", args.merge_cmd)
-        # reviewer 1 runs with tools disabled; reviewer 2 is pinned to the exact Opus 5.6 id
+        # reviewer 1 runs with tools disabled; reviewer 2 is pinned to the exact Sonnet 5.6 id
         self.assertIn('-t ""', args.reviewer_cmd_1)
         self.assertIn("-m deepseek-v4.1-flash-1214", args.reviewer_cmd_1)
         self.assertIn('--tools ""', args.reviewer_cmd_2)
-        self.assertIn("--model claude-opus-5-6", args.reviewer_cmd_2)
+        self.assertIn("--model claude-sonnet-5-6", args.reviewer_cmd_2)
         self.assertNotIn('--tools ""', args.reviewer_cmd_1.replace('-t ""', ""))
         self.assertNotIn('-t ""', args.fix_cmd)
 
@@ -488,7 +502,7 @@ class CliContract(unittest.TestCase):
 class LiveAdapterTests(unittest.TestCase):
     def test_fill_keeps_quoted_empty_and_spaces(self):
         argv = review_loop._fill(
-            'claude -p --model opus --tools "" --prompt {prompt_file}',
+            'claude -p --model sonnet --tools "" --prompt {prompt_file}',
             {"prompt_file": "C:/a b/p.md"})
         self.assertEqual(argv[-1], "C:/a b/p.md")
         self.assertIn("", argv)
@@ -546,7 +560,7 @@ class LiveAdapterTests(unittest.TestCase):
         with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
             with mock.patch.object(review_loop, "_run", side_effect=fake_run):
                 with self.assertRaises(review_loop.LoopError) as ctx:
-                    adapters.run_reviewer("opus-5.6", 12, SHA1, 2)
+                    adapters.run_reviewer("sonnet-5.6", 12, SHA1, 2)
         self.assertIn("exited 3", str(ctx.exception))
 
     def test_run_reviewer_tree_mutation_blocks(self):
@@ -646,6 +660,8 @@ class LiveAdapterTests(unittest.TestCase):
                 return "OPEN\n"
             if "baseRefName" in args:
                 return "main\n"
+            if any("mergeable" in str(a) for a in args):
+                return MERGE_OK
             return "diff --git a/x b/x\n"
 
         def fake_run(argv, cwd, timeout=1500, stdin_text=None):
@@ -784,6 +800,8 @@ class LiveAdapterTests(unittest.TestCase):
         def fake_gh(repo_dir, gh_repo, args, timeout=90):
             if "state" in args:
                 return "OPEN\n"
+            if any("mergeable" in str(a) for a in args):
+                return MERGE_OK
             return "main\n" if "baseRefName" in args else payload
 
         with mock.patch.object(review_loop, "_run", side_effect=fake_run):
@@ -810,6 +828,8 @@ class LiveAdapterTests(unittest.TestCase):
         def fake_gh(repo_dir, gh_repo, args, timeout=90):
             if "state" in args:
                 return "OPEN\n"
+            if any("mergeable" in str(a) for a in args):
+                return MERGE_OK
             return "main\n" if "baseRefName" in args else payload
 
         with mock.patch.object(review_loop, "_run", side_effect=fake_run):
@@ -873,6 +893,8 @@ class LiveAdapterTests(unittest.TestCase):
         def fake_gh(repo_dir, gh_repo, args, timeout=90):
             if "state" in args:
                 return "OPEN\n"
+            if any("mergeable" in str(a) for a in args):
+                return MERGE_OK
             return "main\n" if "baseRefName" in args else payload
 
         with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
@@ -901,6 +923,8 @@ class LiveAdapterTests(unittest.TestCase):
                 return "OPEN\n"
             if "baseRefName" in args:
                 return "main\n"
+            if any("mergeable" in str(a) for a in args):
+                return MERGE_OK
             return payload
 
         with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
@@ -921,6 +945,8 @@ class LiveAdapterTests(unittest.TestCase):
                 return "OPEN\n"
             if "baseRefName" in args:
                 return "main\n"
+            if any("mergeable" in str(a) for a in args):
+                return MERGE_OK
             return payload
 
         with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
@@ -983,6 +1009,8 @@ class LiveAdapterTests(unittest.TestCase):
         def fake_gh(repo_dir, gh_repo, args, timeout=90):
             if "state" in args:
                 return "OPEN\n"
+            if any("mergeable" in str(a) for a in args):
+                return MERGE_OK
             return "main\n" if "baseRefName" in args else payload
 
         with mock.patch.object(review_loop, "_run", side_effect=fake_run):
@@ -1010,6 +1038,8 @@ class LiveAdapterTests(unittest.TestCase):
         def fake_gh(repo_dir, gh_repo, args, timeout=90):
             if "state" in args:
                 return "OPEN\n"
+            if any("mergeable" in str(a) for a in args):
+                return MERGE_OK
             return "main\n" if "baseRefName" in args else payload
 
         with mock.patch.object(review_loop, "_run", side_effect=fake_run):
@@ -1073,6 +1103,8 @@ class LiveAdapterTests(unittest.TestCase):
                 return "OPEN\n"
             if "baseRefName" in args:
                 return "main\n"
+            if any("mergeable" in str(a) for a in args):
+                return MERGE_OK
             return payload
 
         with mock.patch.object(review_loop, "_run", side_effect=fake_run):
@@ -1144,6 +1176,8 @@ class LiveAdapterTests(unittest.TestCase):
                 return "OPEN\n"
             if "baseRefName" in args:
                 return "main\n"
+            if any("mergeable" in str(a) for a in args):
+                return MERGE_OK
             state["readbacks"] += 1
             if state["readbacks"] == 1:
                 raise review_loop.LoopError("gh pr view failed (1): transient")
@@ -1165,6 +1199,8 @@ class LiveAdapterTests(unittest.TestCase):
                 return "OPEN\n"
             if "baseRefName" in args:
                 return "main\n"
+            if any("mergeable" in str(a) for a in args):
+                return MERGE_OK
             raise review_loop.LoopError("gh pr view failed (1): down")
 
         with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
@@ -1189,6 +1225,8 @@ class LiveAdapterTests(unittest.TestCase):
                 return "OPEN\n"
             if "baseRefName" in args:
                 return "main\n"
+            if any("mergeable" in str(a) for a in args):
+                return MERGE_OK
             state["readbacks"] += 1
             return payload_wait if state["readbacks"] == 1 else payload_done
 
@@ -1236,6 +1274,8 @@ class LiveAdapterTests(unittest.TestCase):
                 return "OPEN\n"
             if "baseRefName" in args:
                 return "main\n"
+            if any("mergeable" in str(a) for a in args):
+                return MERGE_OK
             return payload
 
         with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
@@ -1322,6 +1362,52 @@ class LiveAdapterTests(unittest.TestCase):
         self.assertFalse(out.merged)
         self.assertIn("Boss OK", out.reason)
         run.assert_not_called()
+
+    def test_merge_two_reviewers_policy_is_refused_without_boss_ok(self):
+        adapters = review_loop.LiveAdapters(".", merge_policy="two_reviewers")
+        adapters.resolve_head = lambda pr: SHA1
+        payload = json.dumps({"state": "MERGED", "mergedAt": "2026-12-26T10:00:00Z",
+                              "mergeCommit": {"oid": SHA_MERGED}, "headRefOid": SHA1})
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_merge_fake(payload=payload)):
+            with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                    returncode=0, stdout="", stderr="")) as run:
+                out = adapters.merge(12, SHA1)
+        self.assertFalse(out.merged)
+        self.assertIn("unknown merge policy", out.reason)
+        run.assert_not_called()
+
+    def test_merge_blocked_when_pr_conflicts(self):
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
+        adapters.resolve_head = lambda pr: SHA1
+        info = json.dumps({"mergeable": "CONFLICTING", "body": _sig_body(SHA1), "headRefOid": SHA1})
+        with mock.patch.object(review_loop, "_gh", side_effect=gh_merge_fake(merge_info=info)):
+            with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                    returncode=0, stdout="", stderr="")) as run:
+                out = adapters.merge(12, SHA1)
+        self.assertFalse(out.merged)
+        self.assertIn("not mergeable", out.reason)
+        run.assert_not_called()
+
+    def test_merge_blocked_when_review_signature_missing_or_blank(self):
+        adapters = review_loop.LiveAdapters(".", boss_ok_sha=SHA1)
+        adapters.resolve_head = lambda pr: SHA1
+        for body in ("", "## Review signature\n\nReviewer:\nModel:\n", _sig_body(SHA2)):
+            info = json.dumps({"mergeable": "MERGEABLE", "body": body, "headRefOid": SHA1})
+            with mock.patch.object(review_loop, "_gh", side_effect=gh_merge_fake(merge_info=info)):
+                with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                        returncode=0, stdout="", stderr="")) as run:
+                    out = adapters.merge(12, SHA1)
+            self.assertFalse(out.merged, body)
+            self.assertIn("review signature", out.reason)
+            run.assert_not_called()
+
+    def test_cli_merge_policy_flag_defaults_to_boss_ok(self):
+        self.assertEqual(review_loop.build_parser().parse_args(["--pr", "12"]).merge_policy, "boss_ok")
+        self.assertEqual(review_loop.build_parser().parse_args(
+            ["--pr", "12", "--merge-policy", "two_reviewers"]).merge_policy, "two_reviewers")
+        with tempfile.TemporaryDirectory() as d:
+            rc = review_loop.main(["--pr", "12", "--repo", d, "--merge-policy", "two_reviewers"])
+        self.assertEqual(rc, 1)
 
     def test_merge_mapping_without_explicit_merged_key_blocks(self):
         out = review_loop._as_merge({"error": "rate limited"}, SHA1)
@@ -1843,6 +1929,118 @@ class FixerGuardAndState(unittest.TestCase):
             self.assertNotIn("12", saved["prs"])
 
 
+class SignatureWritingAndStrictSha(unittest.TestCase):
+    def test_signature_requires_full_40_char_sha_exact(self):
+        self.assertIsNone(review_loop.review_signature_problem(_sig_body(SHA1), SHA1))
+        for short in (SHA1[:7], SHA1[:12], SHA1[:39]):
+            problem = review_loop.review_signature_problem(_sig_body(short), SHA1)
+            self.assertIsNotNone(problem, short)
+            self.assertIn("full 40 hex SHA", problem)
+        # a truncated sha argument is not accepted either, even against a matching body
+        self.assertIsNotNone(review_loop.review_signature_problem(_sig_body(SHA1[:12]), SHA1[:12]))
+
+    def test_render_signature_preserves_description_labels_and_adds_missing_heading(self):
+        body = "Model: keep\nVerdict: keep\n\nPR text"
+        signed = review_loop.render_review_signature(body, SHA1, date_pt="2026-12-28 01:00 PT")
+        self.assertIn("Model: keep", signed)
+        self.assertIn("Verdict: keep", signed)
+        self.assertIn("## Review signature", signed)
+        self.assertIsNone(review_loop.review_signature_problem(signed, SHA1))
+        empty = review_loop.render_review_signature("", SHA1, date_pt="2026-12-28 01:00 PT")
+        self.assertIn("## Review signature", empty)
+        self.assertIsNone(review_loop.review_signature_problem(empty, SHA1))
+
+    def test_render_review_signature_fills_block_and_passes_check(self):
+        body = "PR text\n\n## Review signature\n\nReviewer: DeepSeek 1214 + Sonnet 5.6\nVerdict: PENDING\n"
+        signed = review_loop.render_review_signature(body, SHA1, date_pt="2026-12-28 01:00 PT")
+        self.assertIsNone(review_loop.review_signature_problem(signed, SHA1))
+        self.assertIn("Commit reviewed: " + SHA1, signed)
+        self.assertIn("PR text", signed)
+
+    def test_loop_signs_after_sonnet_pass_before_merge(self):
+        h = Harness({SHA1: {DEEPSEEK: PASS, OPUS: PASS}}, merge_result=SHA_MERGED)
+        signed = []
+        loop = loop_with_sign(h, lambda pr, sha: signed.append((pr, sha)))
+        res = loop.run()
+        self.assertEqual(res.status, "merged")
+        self.assertEqual(signed, [(12, SHA1)])
+        self.assertLess(h.events.index(("review", OPUS, SHA1, 2)),
+                        h.events.index(("merge", 12, SHA1)))
+
+    def test_loop_blocks_when_sign_review_fails_and_never_merges(self):
+        h = Harness({SHA1: {DEEPSEEK: PASS, OPUS: PASS}}, merge_result=SHA_MERGED)
+        def boom(pr, sha):
+            raise review_loop.LoopError("gh pr edit failed (1): nope")
+        res = loop_with_sign(h, boom).run()
+        self.assertEqual(res.status, "failed")
+        self.assertIn("could not write review signature", res.report_line)
+        self.assertEqual(h.merges, [])
+
+    def test_live_sign_review_edits_full_body_and_verifies(self):
+        long_body = "A" * 25000 + "\nPR description tail\n"
+        state = {"body": long_body, "stdin": None}
+
+        def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            if any("headRefOid" in str(a) for a in args):
+                return json.dumps({"body": state["body"], "headRefOid": SHA1})
+            return json.dumps({"body": state["body"]})
+
+        def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            self.assertEqual(argv[:4], ["gh", "pr", "edit", "12"])
+            self.assertIn("--body-file", argv)
+            state["stdin"] = stdin_text
+            state["body"] = stdin_text
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        adapters = review_loop.LiveAdapters(".", gh_repo="SkyLanter/Hermes")
+        with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+            with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+                adapters.sign_review(12, SHA1)
+        self.assertIn(long_body, state["stdin"])
+        self.assertIsNone(review_loop.review_signature_problem(state["body"], SHA1))
+
+    def test_live_sign_review_raises_when_edit_does_not_stick(self):
+        def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            return json.dumps({"body": "untouched", "headRefOid": SHA1})
+
+        adapters = review_loop.LiveAdapters(".")
+        with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+            with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                    returncode=0, stdout="", stderr="")):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.sign_review(12, SHA1)
+        self.assertIn("review signature not written", str(ctx.exception))
+
+    def test_live_sign_review_refuses_when_head_moved(self):
+        def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            return json.dumps({"body": "x", "headRefOid": SHA2})
+
+        adapters = review_loop.LiveAdapters(".")
+        with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+            with mock.patch.object(review_loop, "_run") as run:
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.sign_review(12, SHA1)
+        self.assertIn("head moved", str(ctx.exception))
+        run.assert_not_called()
+
+
+def loop_with_sign(h, sign_fn):
+    def merge(pr, sha):
+        h.events.append(("merge", pr, sha))
+        h.merges.append((pr, sha))
+        return h.merge_result
+    return ReviewLoop(
+        pr=12,
+        resolve_head=h.resolve_head,
+        run_reviewer=h.run_reviewer,
+        apply_fix=h.apply_fix,
+        merge=merge,
+        max_fix_rounds=h.max_fix_rounds,
+        write_report=h.write_report,
+        sign_review=sign_fn,
+    )
+
+
 class HardeningTests(unittest.TestCase):
     def test_noop_fix_does_not_credit_or_persist_findings(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2119,6 +2317,8 @@ class HardeningTests(unittest.TestCase):
                 return "OPEN\n"
             if "baseRefName" in args:
                 return "main\n"
+            if any("mergeable" in str(a) for a in args):
+                return MERGE_OK
             return payload
 
         with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
@@ -2183,6 +2383,7 @@ class HardeningTests(unittest.TestCase):
             self.assertFalse((repo / "SOUL.md").exists())
             self.assertEqual(outside.read_text(encoding="utf-8"), "keep\n")
             self.assertEqual(git(remote, "rev-parse", "fixbranch"), old_sha)
+
 
 
 if __name__ == "__main__":

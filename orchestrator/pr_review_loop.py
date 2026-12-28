@@ -7,7 +7,7 @@ Loop per PR (both reviewers must PASS the exact same head SHA before merge):
            |
          PASS (same SHA)
            v
-    opus_review ----FAIL----> opus_fix (commit+push) --> deepseek_review (new head SHA)
+    sonnet_review ----FAIL----> sonnet_fix (commit+push) --> deepseek_review (new head SHA)
            |
          PASS (same SHA as DeepSeek)
            v
@@ -26,22 +26,26 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 STATE_SCHEMA = "hermes-pr-review-loop/1"
-REVIEWERS = ("deepseek", "opus")
-STAGES = ("deepseek_review", "deepseek_fix", "opus_review", "opus_fix", "merge", "done", "blocked")
-MERGE_WAIT_REASONS = frozenset({"draft", "checks not green", "no boss ok on head sha", "merge conflict",
-                                "mergeability unknown"})
+REVIEWERS = ("deepseek", "sonnet")
+STAGES = ("deepseek_review", "deepseek_fix", "sonnet_review", "sonnet_fix", "merge", "done", "blocked")
+MERGE_WAIT_REASONS = frozenset({"draft", "checks not green", "no boss ok on head sha",
+                                "mergeable status unknown"})
+SIGNATURE_FIELDS = ("Reviewer", "Model", "Commit reviewed", "Date (PT)", "Verdict", "Signed-off")
+SIGNATURE_PLACEHOLDERS = frozenset({"", "todo", "tbd", "n/a", "na", "none", "pending"})
 
 
 def merge_conflict(pr):
     """True when the PR says the branch conflicts; a conflict is never merged.
 
-    GitHub's `gh pr view --json mergeable` returns the string enum "MERGEABLE",
-    "CONFLICTING" or "UNKNOWN". Older callers pass the boolean False, so both
-    shapes are treated as a conflict.
+    GitHub returns the string enum "MERGEABLE", "CONFLICTING" or "UNKNOWN". Older
+    callers pass the boolean False, so both shapes are treated as a conflict.
+    mergeStateStatus UNKNOWN/DIRTY is not treated as a conflict: it waits instead.
     """
     if not isinstance(pr, dict):
         return False
@@ -50,39 +54,129 @@ def merge_conflict(pr):
         return True
     if str(mergeable).strip().upper() == "CONFLICTING":
         return True
-    for key in ("mergeStateStatus", "mergeable_state", "mergeableStatus"):
-        state = str(pr.get(key) or "").strip().upper()
-        if state in ("DIRTY", "CONFLICTING", "CONFLICT"):
-            return True
     return bool(pr.get("has_conflict") or pr.get("conflict"))
 
 
 def mergeability_unknown(pr):
-    """True when GitHub has not reported a usable mergeability answer yet.
-
-    Fail closed: a missing, null or "UNKNOWN" mergeable with an empty or
-    "UNKNOWN" merge state means the gate must wait, never attempt a merge.
-    """
+    """True when GitHub has not reported a usable mergeable answer yet (wait, never block)."""
     if not isinstance(pr, dict):
         return True
     mergeable = pr.get("mergeable")
     if isinstance(mergeable, bool):
-        return False  # True = mergeable, False = conflict (already handled)
-    if str(mergeable).strip().upper() in ("MERGEABLE", "CONFLICTING"):
+        if mergeable is False:
+            return False  # explicit conflict (handled by merge_conflict)
+        state = "MERGEABLE"
+    else:
+        state = str(mergeable or "").strip().upper()
+    if state == "CONFLICTING":
         return False
-    # Any other mergeable value (missing, null, "", "UNKNOWN") is not a usable
-    # answer: wait even when mergeStateStatus reports CLEAN or BLOCKED.
-    return True
+    if state != "MERGEABLE":
+        return True
+    merge_state = str(pr.get("mergeStateStatus") or "").strip().upper()
+    return merge_state in ("UNKNOWN", "DIRTY")
+
+
+_SIG_HEADING_RE = re.compile(r"(?im)^[ \t]*##[ \t]*Review signature[ \t]*$")
+
+
+def _split_signature_section(text):
+    """Split text into (text through heading, section body, tail after the next heading).
+    Returns (None, None, None) when there is no Review signature section."""
+    m = _SIG_HEADING_RE.search(text)
+    if not m:
+        return None, None, None
+    start = m.end()
+    nxt = re.search(r"(?m)^[ \t]*#{1,6}[ \t]+\S", text[start:])
+    end = start + nxt.start() if nxt else len(text)
+    return text[:start], text[start:end], text[end:]
+
+
+def parse_review_signature(body):
+    """Read the PR body's Review signature section into a {field: value} dict (empty fields kept).
+    Only labels inside the '## Review signature' section are matched."""
+    text = str(body or "")
+    _, section, _ = _split_signature_section(text)
+    if section is None:
+        return {}
+    out = {}
+    for label in SIGNATURE_FIELDS:
+        m = re.search(r"(?im)^[ \t]*" + re.escape(label) + r"[ \t]*:[ \t]*(.*)$", section)
+        if m:
+            out[label] = m.group(1).strip()
+    return out
+
+
+def review_signature_problem(body, sha):
+    """None when the PR body carries a complete PASS signature for this exact head SHA, else the reason."""
+    sig = parse_review_signature(body)
+    if not sig:
+        return "review signature missing"
+    for label in SIGNATURE_FIELDS:
+        val = sig.get(label) or ""
+        if val.startswith("<") or val.strip().lower() in SIGNATURE_PLACEHOLDERS:
+            return f"review signature incomplete: {label}"
+    want = str(sha or "").strip().lower()
+    got = sig["Commit reviewed"].strip().lower()
+    if len(want) != 40 or len(got) != 40 or got != want:
+        return "review signature commit does not match head sha"
+    if sig["Verdict"].strip().upper() != "PASS":
+        return "review signature verdict is not PASS"
+    return None
+
+
+def fill_review_signature(body, fields):
+    """Return body with the Review signature section fields filled; appends the section when absent."""
+    text = str(body or "")
+    head, section, tail = _split_signature_section(text)
+    if section is None:
+        if text and not text.endswith("\n"):
+            text += "\n"
+        head = text + ("\n" if text else "") + "## Review signature\n"
+        section = "\n"
+        tail = ""
+    for label in SIGNATURE_FIELDS:
+        value = str((fields or {}).get(label) or "").strip()
+        if not value:
+            continue
+        pat = re.compile(r"(?im)^([ \t]*" + re.escape(label) + r"[ \t]*:).*$")
+        if pat.search(section):
+            section = pat.sub(lambda m, v=value: f"{m.group(1)} {v}", section, count=1)
+        else:
+            if not section.endswith("\n"):
+                section += "\n"
+            section += f"{label}: {value}\n"
+    return head + section + tail
+
+
+def _now_pt_str():
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("America/Los_Angeles")
+    except Exception:
+        tz = timezone(timedelta(hours=-8))
+    return datetime.now(tz).strftime("%Y-%m-%d %H:%M PT")
+
+
+def render_review_signature(body, reviewer, model, sha, verdict="PASS", date_pt=None, signed_off=""):
+    """Fill the PR body's Review signature block with the given review result and return the new body."""
+    now_pt = date_pt or _now_pt_str()
+    return fill_review_signature(body, {
+        "Reviewer": reviewer, "Model": model, "Commit reviewed": sha,
+        "Date (PT)": now_pt, "Verdict": verdict, "Signed-off": signed_off or reviewer,
+    })
 
 DEFAULT_CONFIG = {
     "max_fix_rounds": 3,
     "max_review_attempts": 3,
     "max_fix_attempts": 2,
     "max_merge_attempts": 3,
+    "max_sign_attempts": 3,
+    "max_sign_total_attempts": 9,  # total sign_review calls per head across ticks before blocking
     "max_transient_errors": 5,
     "stale_lease_s": 3600,  # above fix_timeout_s (1800); a lease covers one adapter call
     "lock_stale_s": 7200,   # above review_timeout_s + fix_timeout_s (3300); refreshed each step
-    "merge_policy": "boss_ok",  # Boss OK naming the exact head SHA is always required; "auto" is refused
+    "merge_policy": "boss_ok",  # boss_ok is the ONLY live policy: Boss OK naming the exact head SHA; anything else is refused
+    "merge_policy_overrides": {},  # explicit per-PR policy override, {"<pr number>": "boss_ok"}; never read from reviewer.json
     "require_checks": True,
     "priority_prs": [12, 13, 15, 20, 24, 25, 26, 27, 28],
     "repo": "",
@@ -201,7 +295,7 @@ def new_record(repo, number, title=""):
         "status": "pending",
         "blocked_reason": None,
         "deepseek": _new_reviewer(),
-        "opus": _new_reviewer(),
+        "sonnet": _new_reviewer(),
         "merge": {"attempts": 0, "last_error": None, "merged_sha": None},
         "lease": None,
         "transient_errors": 0,
@@ -219,6 +313,7 @@ def _new_reviewer():
         "attempts": 0,
         "fix_rounds": 0,
         "fix_attempts": 0,
+        "sign_attempts": 0,
         "notes": "",
         "last_error": None,
     }
@@ -233,6 +328,48 @@ def empty_state(now=None):
     }
 
 
+LEGACY_STAGES = {"opus_review": "sonnet_review", "opus_fix": "sonnet_fix"}
+
+
+def _migrate_legacy(state):
+    """Move a pre-Sonnet state record onto the sonnet slot in place (slot key, stages, events)."""
+    for rec in state.get("prs", {}).values():
+        if not isinstance(rec, dict):
+            continue
+        migrated_pass = False
+        migrated = False
+        if "opus" in rec and "sonnet" not in rec:
+            migrated = True
+            old = rec.pop("opus")
+            if isinstance(old, dict):
+                if old.get("verdict") == "pass":
+                    migrated_pass = True  # an Opus PASS is NOT a Sonnet 5.6 PASS
+                old = dict(old, sha=None, verdict=None, notes="")
+            rec["sonnet"] = old
+        elif "opus" in rec:
+            migrated = True
+            rec.pop("opus", None)
+        if rec.get("stage") in LEGACY_STAGES:
+            rec["stage"] = LEGACY_STAGES[rec["stage"]]
+        if migrated and rec.get("stage") in ("sonnet_fix", "merge", "sonnet_review") \
+                and (rec.get("stage") == "sonnet_fix" or migrated_pass):
+            # Legacy opus_fix records have no valid findings to fix, and an Opus PASS is not
+            # a Sonnet 5.6 PASS: send both back for a fresh review on this head.
+            rec["stage"] = "deepseek_review"
+            rec["status"] = "pending"
+        lease = rec.get("lease")
+        if isinstance(lease, dict) and lease.get("stage") in LEGACY_STAGES:
+            lease["stage"] = LEGACY_STAGES[lease["stage"]]
+        for h in rec.get("history") or []:
+            if isinstance(h, dict):
+                if h.get("stage") in LEGACY_STAGES:
+                    h["stage"] = LEGACY_STAGES[h["stage"]]
+                ev = h.get("event")
+                if isinstance(ev, str) and ev.startswith("opus_"):
+                    h["event"] = "sonnet_" + ev[len("opus_"):]
+    return state
+
+
 def load_state(path):
     """Load the state file. Missing file gives a fresh state; corrupt content raises StateError."""
     p = Path(path)
@@ -245,6 +382,7 @@ def load_state(path):
         raise StateError(f"state file {p} is unreadable: {exc}") from exc
     if not isinstance(data, dict) or data.get("schema") != STATE_SCHEMA or not isinstance(data.get("prs"), dict):
         raise StateError(f"state file {p} does not match schema {STATE_SCHEMA}")
+    _migrate_legacy(data)
     return data
 
 
@@ -260,6 +398,12 @@ def save_state(path, state, now=None):
 
 def merge_gate_reason(rec, pr, sha, cfg):
     """None when the PR may be merged now, otherwise the reason it must wait or reroute."""
+    # Merge policy is checked FIRST so any non-boss_ok config fails closed immediately,
+    # never masked by a wait reason (unknown mergeable, missing signature).
+    overrides = cfg.get("merge_policy_overrides") or {}
+    policy = str(overrides.get(str(rec.get("number")), cfg.get("merge_policy") or "boss_ok") or "boss_ok").strip()
+    if policy != "boss_ok":
+        return f"unknown merge policy {policy}"  # boss_ok is the only live policy; there is no silent bypass
     state = str(pr.get("state") or "OPEN").upper()
     if state != "OPEN" or pr.get("merged") or pr.get("mergedAt") or state == "MERGED":
         return "not open"
@@ -267,15 +411,11 @@ def merge_gate_reason(rec, pr, sha, cfg):
         return "draft"
     if not sha or str(pr.get("headRefOid") or "") != sha:
         return "head sha mismatch"
-    if merge_conflict(pr):
-        return "merge conflict"
-    if mergeability_unknown(pr):
-        return "mergeability unknown"
-    ds, op = rec["deepseek"], rec["opus"]
+    ds, op = rec["deepseek"], rec["sonnet"]
     if ds["verdict"] != "pass" or str(ds["sha"] or "") != sha:
         return "no deepseek pass on head sha"
     if op["verdict"] != "pass" or str(op["sha"] or "") != sha:
-        return "no opus pass on head sha"
+        return "no sonnet pass on head sha"
     if str(ds["sha"] or "") != str(op["sha"] or ""):
         return "review sha mismatch"
     if cfg.get("require_checks", True):
@@ -283,9 +423,14 @@ def merge_gate_reason(rec, pr, sha, cfg):
         if not checks or not all(str(c.get("conclusion") or "").upper() in ("SUCCESS", "SKIPPED", "NEUTRAL")
                                  for c in checks):
             return "checks not green"
-    policy = str(cfg.get("merge_policy") or "boss_ok")
-    if policy != "boss_ok":
-        return f"unknown merge policy {policy}"  # only boss_ok exists; there is no bypass
+    if merge_conflict(pr):
+        return "merge conflict: PR is not mergeable"
+    if mergeability_unknown(pr):
+        # GitHub reports UNKNOWN (or False/DIRTY) while it computes mergeability: wait, never block.
+        return "mergeable status unknown"
+    sig_problem = review_signature_problem(pr.get("body"), sha)
+    if sig_problem:
+        return sig_problem
     if pr.get("boss_ok") is not True or str(pr.get("boss_ok_sha") or "").lower() != sha.lower():
         return "no boss ok on head sha"
     return None
@@ -340,7 +485,7 @@ class PrReviewLoop:
             "head_sha": rec.get("head_sha"),
             "blocked_reason": rec.get("blocked_reason"),
             "deepseek": {"sha": rec["deepseek"]["sha"], "verdict": rec["deepseek"]["verdict"]},
-            "opus": {"sha": rec["opus"]["sha"], "verdict": rec["opus"]["verdict"]},
+            "sonnet": {"sha": rec["sonnet"]["sha"], "verdict": rec["sonnet"]["verdict"]},
             "merged_sha": rec["merge"].get("merged_sha"),
         }
         try:
@@ -367,13 +512,13 @@ class PrReviewLoop:
         """A new head SHA invalidates every per-SHA review result and its counters."""
         for rv in REVIEWERS:
             r = rec[rv]
-            r.update(sha=None, verdict=None, attempts=0, fix_attempts=0, notes="", last_error=None)
+            r.update(sha=None, verdict=None, attempts=0, fix_attempts=0, sign_attempts=0, notes="", last_error=None)
             # fix_rounds stays: it bounds total fix pushes over the PR's life.
         rec["merge"] = {"attempts": 0, "last_error": None, "merged_sha": rec["merge"].get("merged_sha")}
         rec["lease"] = None
 
     def _active_reviewer(self, stage):
-        return "opus" if stage.startswith("opus") else "deepseek"
+        return "sonnet" if stage.startswith("sonnet") else "deepseek"
 
     # -- main entry ------------------------------------------------------
     def tick(self, numbers):
@@ -410,7 +555,7 @@ class PrReviewLoop:
                 if rec is None:
                     summaries.append({"number": number, "repo": self.cfg.get("repo") or "", "stage": None,
                                       "status": "busy", "head_sha": None, "blocked_reason": None,
-                                      "deepseek": None, "opus": None, "merge": None, "step": step})
+                                      "deepseek": None, "sonnet": None, "merge": None, "step": step})
                 else:
                     summaries.append(self._summary(rec, step))
             return {"ok": True, "busy": True, "detail": str(exc), "updated_at": _iso(self._t()),
@@ -443,7 +588,7 @@ class PrReviewLoop:
                 rec["head_sha"] = ""
                 rec["transient_errors"] = 0
                 rec["deepseek"] = _new_reviewer()
-                rec["opus"] = _new_reviewer()
+                rec["sonnet"] = _new_reviewer()
                 rec["merge"] = {"attempts": 0, "last_error": None, "merged_sha": None}
                 rec["reported"] = {"merged": False, "blocked": False}
                 rec.pop("last_report_error", None)
@@ -515,37 +660,72 @@ class PrReviewLoop:
             if (old_sha and old_sha != sha) or (rec["deepseek"]["sha"] and rec["deepseek"]["sha"] != sha):
                 self._reset_for_head(rec)
                 self._history(rec, "head_changed", f"{old_sha} -> {sha}")
-        elif rec["stage"] in ("deepseek_fix", "opus_review", "opus_fix", "merge"):
+        elif rec["stage"] in ("deepseek_fix", "sonnet_review", "sonnet_fix", "merge"):
             if old_sha and old_sha != sha:
                 self._reset_for_head(rec)
                 rec["stage"] = "deepseek_review"
                 rec["status"] = "pending"
                 self._history(rec, "head_changed", f"{old_sha} -> {sha}")
-        if rec["stage"] in ("deepseek_review", "opus_review"):
+        if rec["stage"] in ("deepseek_review", "sonnet_review"):
             return self._do_review(rec, number, pr, sha)
-        if rec["stage"] in ("deepseek_fix", "opus_fix"):
+        if rec["stage"] in ("deepseek_fix", "sonnet_fix"):
             return self._do_fix(rec, number, pr, sha)
         if rec["stage"] == "merge":
             return self._do_merge(rec, number, pr, sha)
         return self._block(rec, f"unknown stage {rec['stage']}")
 
     def _count_crash(self, rec, stage):
-        if stage in ("deepseek_review", "opus_review"):
-            rv = "deepseek" if stage == "deepseek_review" else "opus"
+        if stage in ("deepseek_review", "sonnet_review"):
+            rv = "deepseek" if stage == "deepseek_review" else "sonnet"
             rec[rv]["attempts"] += 1
-        elif stage in ("deepseek_fix", "opus_fix"):
-            rv = "deepseek" if stage == "deepseek_fix" else "opus"
+        elif stage in ("deepseek_fix", "sonnet_fix"):
+            rv = "deepseek" if stage == "deepseek_fix" else "sonnet"
             rec[rv]["fix_attempts"] += 1
         elif stage == "merge":
             rec["merge"]["attempts"] += 1
 
+    def _merge_policy_for(self, rec):
+        """Effective merge policy for this PR: explicit per-PR override wins over the run policy."""
+        overrides = self.cfg.get("merge_policy_overrides") or {}
+        return str(overrides.get(str(rec.get("number")), self.cfg.get("merge_policy") or "boss_ok") or "boss_ok").strip()
+
+    def _both_passed_on_sha(self, rec, sha):
+        """True only when BOTH reviewers passed the exact same full head SHA."""
+        for rv in REVIEWERS:
+            r = rec[rv]
+            if r.get("verdict") != "pass" or str(r.get("sha") or "") != str(sha or ""):
+                return False
+        return True
+
     def _do_review(self, rec, number, pr, sha):
-        rv = "deepseek" if rec["stage"] == "deepseek_review" else "opus"
+        rv = "deepseek" if rec["stage"] == "deepseek_review" else "sonnet"
         r = rec[rv]
         cfg = self.cfg
+        if rv == "sonnet" and self._merge_policy_for(rec) != "boss_ok" and r["verdict"] == "pass":
+            # A refused merge policy must never write a live signature; send straight to the
+            # merge gate, which blocks on unknown merge policy before touching the PR.
+            rec["stage"] = "merge"
+            rec["status"] = "pending"
+            return {"event": "reroute", "detail": "invalid merge policy"}
+        if (rv == "sonnet" and r["verdict"] == "pass" and str(r["sha"] or "") == sha
+                and self._both_passed_on_sha(rec, sha)
+                and hasattr(self.adapters, "sign_review") and self._merge_policy_for(rec) == "boss_ok"):
+            # Sonnet already passed this SHA but the signature write failed last time: retry signing
+            # instead of running the review again or blocking at the merge gate.
+            ok, err = self._sign_with_retries(rec, number, sha, pr)
+            if not ok:
+                r["last_error"] = err
+                if int(r.get("sign_attempts") or 0) >= max(1, int(cfg.get("max_sign_total_attempts") or 9)):
+                    return self._block(rec, f"sonnet {err}")
+                rec["status"] = "waiting"
+                return {"event": "review_sign_error", "detail": err}
+            self._history(rec, "review_signed", sha)
+            rec["stage"] = "merge"
+            rec["status"] = "pending"
+            return {"event": "sonnet_pass", "detail": sha}
         if r["attempts"] >= int(cfg["max_review_attempts"]):
             return self._block(rec, f"{rv} review attempts cap ({cfg['max_review_attempts']})")
-        if rv == "opus":
+        if rv == "sonnet":
             ds = rec["deepseek"]
             if ds["verdict"] != "pass" or str(ds["sha"] or "") != sha:
                 rec["stage"] = "deepseek_review"
@@ -579,7 +759,21 @@ class PrReviewLoop:
             r.update(sha=sha, verdict=verdict, last_error=None)
             if verdict == "pass":
                 r["notes"] = ""
-                rec["stage"] = "opus_review" if rv == "deepseek" else "merge"
+                if rv == "sonnet" and hasattr(self.adapters, "sign_review") \
+                        and self._both_passed_on_sha(rec, sha) \
+                        and self._merge_policy_for(rec) == "boss_ok":
+                    # The review step fills the PR body's Review signature block before the merge gate reads it.
+                    ok, err = self._sign_with_retries(rec, number, sha, pr)
+                    if not ok:
+                        # Never advance to merge unsigned: wait and retry, or block once the cap is hit.
+                        r["last_error"] = err
+                        if int(r.get("sign_attempts") or 0) >= max(1, int(cfg.get("max_sign_total_attempts") or 9)):
+                            return self._block(rec, f"sonnet {err}")
+                        rec["stage"] = "sonnet_review"
+                        rec["status"] = "waiting"
+                        return {"event": "review_sign_error", "detail": err}
+                    self._history(rec, "review_signed", sha)
+                rec["stage"] = "sonnet_review" if rv == "deepseek" else "merge"
                 rec["status"] = "pending"
                 self._history(rec, f"{rv}_pass", sha)
                 return {"event": f"{rv}_pass", "detail": sha}
@@ -588,7 +782,7 @@ class PrReviewLoop:
                 return self._block(rec, f"{rv} fix rounds cap ({cfg['max_fix_rounds']})")
             r["fix_rounds"] += 1
             r["fix_attempts"] = 0
-            rec["stage"] = "deepseek_fix" if rv == "deepseek" else "opus_fix"
+            rec["stage"] = "deepseek_fix" if rv == "deepseek" else "sonnet_fix"
             rec["status"] = "pending"
             self._history(rec, f"{rv}_fail_fix_requested", f"round {r['fix_rounds']} sha {sha}")
             return {"event": f"{rv}_fail", "detail": sha}
@@ -599,8 +793,34 @@ class PrReviewLoop:
         rec["status"] = "pending"
         return {"event": f"{rv}_review_error", "detail": r["last_error"]}
 
+    def _sign_with_retries(self, rec, number, sha, pr):
+        """Write the review signature into the PR body, retrying transient sign_review failures.
+        Bounded per tick (max_sign_attempts) AND in total per head (max_sign_total_attempts)
+        so a permanent gh pr edit failure blocks instead of retrying forever."""
+        per_tick = max(1, int(self.cfg.get("max_sign_attempts") or 3))
+        total_cap = max(1, int(self.cfg.get("max_sign_total_attempts") or 9))
+        r = rec["sonnet"]
+        last_err = "sign_review did not run"
+        for _ in range(min(per_tick, max(0, total_cap - int(r.get("sign_attempts") or 0)))):
+            r["sign_attempts"] = int(r.get("sign_attempts") or 0) + 1
+            rec["lease"] = {"stage": rec["stage"], "sha": sha, "at": self._t()}
+            rec["status"] = "running"
+            self._save()
+            self._heartbeat(rec)
+            try:
+                self._call("sign_review", number, sha, rec, pr)
+                rec["lease"] = None
+                return True, None
+            except Exception as exc:
+                rec["lease"] = None
+                last_err = f"{type(exc).__name__}: {exc}"
+                self._history(rec, "review_sign_error", last_err)
+        if int(r.get("sign_attempts") or 0) >= total_cap:
+            return False, f"sign attempts cap ({total_cap}): {last_err}"
+        return False, last_err
+
     def _do_fix(self, rec, number, pr, sha):
-        rv = "deepseek" if rec["stage"] == "deepseek_fix" else "opus"
+        rv = "deepseek" if rec["stage"] == "deepseek_fix" else "sonnet"
         r = rec[rv]
         cfg = self.cfg
         if r["fix_attempts"] >= int(cfg["max_fix_attempts"]):
@@ -639,11 +859,36 @@ class PrReviewLoop:
 
     def _do_merge(self, rec, number, pr, sha):
         cfg = self.cfg
+        # A migrated record can arrive at stage "merge" with the sonnet PASS already on this
+        # head SHA but no signature written yet: sign it here (bounded) instead of blocking.
+        s = rec["sonnet"]
+        sig_now = parse_review_signature(pr.get("body"))
+        verdict_now = str(sig_now.get("Verdict") or "").strip().upper()
+        if (self._both_passed_on_sha(rec, sha)
+                and verdict_now in ("", "PENDING", "PASS")
+                and hasattr(self.adapters, "sign_review")
+                and self._merge_policy_for(rec) == "boss_ok"
+                and review_signature_problem(pr.get("body"), sha)):
+            ok, err = self._sign_with_retries(rec, number, sha, pr)
+            if ok:
+                self._history(rec, "review_signed_at_merge", sha)
+                try:
+                    refreshed = self.adapters.get_pr(number)
+                except Exception:
+                    refreshed = None
+                if isinstance(refreshed, dict) and not review_signature_problem(refreshed.get("body"), sha):
+                    pr = refreshed
+                # else: keep the live PR record; the merge gate blocks on the missing signature.
+            else:
+                # Signing failed: fall through so the merge gate blocks on the signature.
+                s["last_error"] = err
         reason = merge_gate_reason(rec, pr, sha, cfg)
         if reason:
             self._history(rec, "merge_gate_blocked", reason)
             if reason.startswith("unknown merge policy"):
                 return self._block(rec, f"config error: {reason}")
+            if reason.startswith(("merge conflict", "review signature")):
+                return self._block(rec, f"merge blocked: {reason}")
             if reason in MERGE_WAIT_REASONS:
                 rec["status"] = "waiting"
                 return {"event": "merge_wait", "detail": reason}
@@ -694,7 +939,7 @@ class PrReviewLoop:
             "head_sha": rec.get("head_sha"),
             "blocked_reason": rec.get("blocked_reason"),
             "deepseek": {k: rec["deepseek"][k] for k in ("sha", "verdict", "attempts", "fix_rounds")},
-            "opus": {k: rec["opus"][k] for k in ("sha", "verdict", "attempts", "fix_rounds")},
+            "sonnet": {k: rec["sonnet"][k] for k in ("sha", "verdict", "attempts", "fix_rounds")},
             "merge": {"attempts": rec["merge"]["attempts"], "merged_sha": rec["merge"]["merged_sha"]},
             "step": step,
         }

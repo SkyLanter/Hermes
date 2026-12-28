@@ -96,6 +96,58 @@ def kick(root: Path):
                      creationflags=flags, close_fds=True)
 
 
+def submit(root, goal, parts="", context="", done_means="", priority="normal",
+           from_msg="", idem_key="", no_kick=False):
+    """Write one instruction file for the orchestrator, kick it unless no_kick. Returns (exit_code, payload)."""
+    root = Path(root).resolve()
+    if LIVE_SHARED in (root, *root.parents) or root == LIVE_SHARED.parent:
+        return 2, {"ok": False, "error": "refusing to write into the live shared jobs tree"}
+    od = root / "orchestrator"
+    (od / "inbox").mkdir(parents=True, exist_ok=True)
+    parts = [p.strip() for p in str(parts or "").split("|") if p.strip()]
+    norm = json.dumps([" ".join(str(goal).lower().split()), [" ".join(p.lower().split()) for p in parts]])
+    fp = hashlib.sha1(norm.encode()).hexdigest()
+    key = str(idem_key or "").strip()
+    lock = handoff_lock(od)
+    if lock is None:
+        return 1, {"ok": False, "error": "handoff is busy; try again"}
+    try:
+        m = find_match(od, fp, key)
+        if m.get("conflict"):
+            r = m["conflict"]
+            return 2, {"ok": False, "conflict": True, "id": r["id"], "idem_key": key,
+                       "error": f"idem_key {key} belongs to {r['id']} with a different goal or parts"}
+        if m.get("dup"):
+            r = m["dup"]
+            if key and key not in r["keys"]:
+                save_alias(od, r["id"], key)
+            return 0, {"ok": True, "id": r["id"], "duplicate": True, "state": r["state"],
+                       "say_to_boss": "That is already done." if r["state"] in ("done", "already-done")
+                       else "That is already being worked on." if r["state"] in ("queued", "running")
+                       else "That is already on file."}
+        now = datetime.datetime.now()
+        wid = base = f"W-{now:%Y%m%d-%H%M%S}-{fp[:6]}"
+        n = 1
+        while any(list((od / d).glob(wid + ".json*")) for d in ("inbox", "plans", "processed")):
+            n += 1
+            wid = f"{base}-{n}"
+        ins = {"schema": "hermes-work-instruction/1", "id": wid, "from": "hermes-main-chat", "to": "orchestrator",
+               "created": now.isoformat(timespec="seconds"), "fingerprint": fp, "idem_key": key,
+               "boss_words": from_msg,
+               "goal": goal, "parts": parts, "context": context, "done_means": done_means, "priority": priority}
+        atomic_write(od / "inbox" / f"{wid}.json", json.dumps(ins, indent=2))
+    finally:
+        lock.close()
+    kicked = False
+    if not no_kick:
+        try:
+            kick(root)
+            kicked = True
+        except OSError:
+            pass  # the scheduled tick picks it up
+    return 0, {"ok": True, "id": wid, "kicked": kicked, "say_to_boss": "On it."}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", required=True)
@@ -108,56 +160,11 @@ def main():
     ap.add_argument("--idem-key", default="", help="stable idem key")
     ap.add_argument("--no-kick", action="store_true")
     a = ap.parse_args()
-
-    root = Path(a.root).resolve()
-    if LIVE_SHARED in (root, *root.parents) or root == LIVE_SHARED.parent:
-        print(json.dumps({"ok": False, "error": "refusing to write into the live shared jobs tree"}))
-        return 2
-    od = root / "orchestrator"
-    (od / "inbox").mkdir(parents=True, exist_ok=True)
-    parts = [p.strip() for p in a.parts.split("|") if p.strip()]
-    norm = json.dumps([" ".join(a.goal.lower().split()), [" ".join(p.lower().split()) for p in parts]])
-    fp = hashlib.sha1(norm.encode()).hexdigest()
-    key = (a.idem_key or "").strip()
-    lock = handoff_lock(od)
-    if lock is None:
-        print(json.dumps({"ok": False, "error": "handoff is busy; try again"}))
-        return 1
-    try:
-        m = find_match(od, fp, key)
-        if m.get("conflict"):
-            r = m["conflict"]
-            print(json.dumps({"ok": False, "conflict": True, "id": r["id"], "idem_key": key,
-                              "error": f"idem_key {key} belongs to {r['id']} with a different goal or parts"}))
-            return 2
-        if m.get("dup"):
-            r = m["dup"]
-            if key and key not in r["keys"]: save_alias(od, r["id"], key)
-            print(json.dumps({"ok": True, "id": r["id"], "duplicate": True, "state": r["state"],
-                              "say_to_boss": "That is already done." if r["state"] in ("done", "already-done") else "That is already being worked on." if r["state"] in ("queued", "running") else "That is already on file."}))
-            return 0
-        now = datetime.datetime.now()
-        wid = base = f"W-{now:%Y%m%d-%H%M%S}-{fp[:6]}"
-        n = 1
-        while any(list((od / d).glob(wid + ".json*")) for d in ("inbox", "plans", "processed")):
-            n += 1
-            wid = f"{base}-{n}"
-        ins = {"schema": "hermes-work-instruction/1", "id": wid, "from": "hermes-main-chat", "to": "orchestrator",
-               "created": now.isoformat(timespec="seconds"), "fingerprint": fp, "idem_key": key,
-               "boss_words": a.from_msg,
-               "goal": a.goal, "parts": parts, "context": a.context, "done_means": a.done_means, "priority": a.priority}
-        atomic_write(od / "inbox" / f"{wid}.json", json.dumps(ins, indent=2))
-    finally:
-        lock.close()
-    kicked = False
-    if not a.no_kick:
-        try:
-            kick(root)
-            kicked = True
-        except OSError:
-            pass  # the scheduled tick picks it up
-    print(json.dumps({"ok": True, "id": wid, "kicked": kicked, "say_to_boss": "On it."}))
-    return 0
+    code, payload = submit(root=a.root, goal=a.goal, parts=a.parts, context=a.context,
+                           done_means=a.done_means, priority=a.priority, from_msg=a.from_msg,
+                           idem_key=a.idem_key, no_kick=a.no_kick)
+    print(json.dumps(payload))
+    return code
 
 
 if __name__ == "__main__":
