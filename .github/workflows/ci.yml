@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -33,7 +33,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install lint dependency
-        run: python -m pip install --disable-pip-version-check pyyaml
+        run: python -m pip install --disable-pip-version-check pyyaml==6.0.2
       - name: Python and YAML syntax lint
         run: python .github/scripts/ci_lint.py
       - name: PR review loop workflow tests (parse, triggers, trigger script)
@@ -41,9 +41,12 @@ jobs:
       - name: JavaScript syntax check
         run: |
           set -euo pipefail
-          git ls-files -z '*.js' | while IFS= read -r -d '' f; do
+          git ls-files -z -- '*.js' '*.mjs' '*.cjs' | while IFS= read -r -d '' f; do
             echo "node --check $f"
-            node --check "$f" || node --input-type=module --check < "$f"
+            case "$f" in
+              *.js) node --check "$f" || node --input-type=module --check < "$f" ;;
+              *) node --check "$f" ;;
+            esac
           done
       - name: Secret scan self-test
         run: python .github/scripts/secret_scan.py --self-test
@@ -84,6 +87,8 @@ jobs:
       # Job working directory is the repo root (no working-directory set), same as tests/test_dispatcher_never_idle.py above.
       - name: Run same-pass parallel launch proof test
         run: python device-router/tests/test_same_pass_parallel_launch.py -v
+      - name: Run RAM gate and gateway spawn tests
+        run: python device-router/tests/test_ram_gate_and_gateway_spawn.py
 
   orchestrator-tests:
     name: python tests (orchestrator loop)
@@ -112,7 +117,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install test dependency
-        run: python -m pip install --disable-pip-version-check pyyaml
+        run: python -m pip install --disable-pip-version-check pyyaml==6.0.2
       - name: Gate built-in self-test
         run: GATE_SELF_TEST=1 node .github/scripts/review_signature_gate.js
       - name: Run review-signature workflow and merge gate tests

@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import re
 import sys
 import tempfile
 import time
@@ -62,6 +63,14 @@ class FakeCtx:
 
     def post_message(self, text):  # visible path: must never be called
         self.visible.append(text)
+        return True
+
+
+class LegacyCtx(FakeCtx):
+    """A core from before the hidden seam: inject_message refuses the hidden keyword."""
+
+    def inject_message(self, text, session_key=None, origin=None):
+        self.injected.append((text, {"session_key": session_key, "origin": origin}))
         return True
 
 
@@ -198,6 +207,65 @@ class PluginEntryTest(PluginBase):
         res = self.start()
         self.assertTrue(self.ctx.unload, "on_unload must be registered")
         self.assertTrue(res["stop"].is_set() or res["thread"] is not None)
+
+    def test_8_simulated_wake_turn_emits_progress_message(self):
+        res = self.start()
+        self.ctx.hooks["pre_gateway_dispatch"][0](event=FakeEvent("status please"))
+        r = res["engine"].poll(now=time.time() + 1)
+        self.assertTrue(r["fired"])
+        text, kw = self.ctx.injected[0]
+        self.assertTrue(kw.get("hidden") is True)
+        self.assertIn("TELL BOSS NOW (required, do not wait to be asked)", text)
+        self.assertNotIn("If nothing is worth telling", text)
+        self.assertIn("Never reply [SILENT]", text)
+        m = re.search(r"This wake fired because: (.+?)\.\n", text)
+        self.assertTrue(m, "wake prompt must name the progress point")
+        reply = "Progress: " + m.group(1).strip()
+        self.assertNotIn("[SILENT]", reply)
+        self.assertEqual(r["progress_line"], m.group(1).strip())
+        self.assertEqual(reply, "Progress: new activity")
+
+    def test_9_legacy_core_refusal_is_reported_as_delivery_failed(self):
+        W = load_plugin()
+        ctx = LegacyCtx(str(self.dir / "legacy-state"), dict(self.cfg))
+        res = W.register(ctx)
+        res["stop"].set()
+        try:
+            res["thread"].join(timeout=3)
+        except Exception:
+            pass
+        ctx.hooks["pre_gateway_dispatch"][0](event=FakeEvent("status please"))
+        r = res["engine"].poll(now=time.time() + 1)
+        self.assertFalse(r["fired"])
+        self.assertEqual(r["suppressed"], "delivery_failed")
+        self.assertTrue(r["delivery_failed"])
+        self.assertFalse(r["injected"])
+        self.assertGreaterEqual(res["host"].refused, 1)
+        self.assertIn("hidden", res["host"].last_error)
+        self.assertEqual(r["delivery_error"], "core inject_message does not accept hidden=True")
+
+    def test_10_ctx_host_reports_error_on_exception_and_clears_stale(self):
+        W = load_plugin()
+
+        class Ctx:
+            config = {"session_key": ""}
+
+            def __init__(self):
+                self.mode = "typeerror"
+
+            def inject_message(self, text, **kw):
+                if self.mode == "typeerror":
+                    raise TypeError("no hidden")
+                raise RuntimeError("boom")
+
+        ctx = Ctx()
+        h = W.CtxHost(ctx)
+        self.assertFalse(h.inject_hidden("x"))
+        self.assertIn("hidden", h.last_error)
+        ctx.mode = "runtime"
+        self.assertFalse(h.inject_hidden("x"))
+        self.assertEqual(h.last_error, "RuntimeError")
+        self.assertEqual(h.refused, 2)
 
 
 if __name__ == "__main__":
