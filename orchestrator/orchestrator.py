@@ -723,8 +723,18 @@ def _lease_write(path: Path, info: dict, expect_token=None):
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     tmp.write_text(text, encoding="utf-8")
     try:
+        if expect_token is not None:
+            cur = _lease_read(path)
+            if not isinstance(cur, dict) or cur.get("token") != expect_token:
+                raise OSError("lease changed before replace")
         os.replace(tmp, path)
     except OSError:
+        if not path.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
         try:
             if expect_token is not None:
                 cur = _lease_read(path)
@@ -1290,6 +1300,14 @@ def acquire_lock(path: Path, log=None):
                 if log is not None:
                     log(f"recovered stale orchestrator lock ({reason}) and took over")
                 return _LeaseLock(path, token)
+            # Not verified (another waiter won or the claim was lost): release our record if it
+            # is still on disk so it never sits fresh and blocks later ticks.
+            try:
+                with _LeaseClaim(path) as claim:
+                    if claim.still_owned():
+                        _lease_release_if_token(path, token)
+            except (OSError, TimeoutError):
+                pass
             return None  # another waiter won the recovery race
         except (OSError, TimeoutError) as e:
             if log is not None:

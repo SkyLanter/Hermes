@@ -294,6 +294,14 @@ class LeaseUnitTests(unittest.TestCase):
             self.assertIsNone(orch.acquire_lock(self.path))
         self.assertFalse(self.path.exists(), "a failed verification must release the lease it wrote")
 
+    def test_acquire_lock_failed_ownership_check_releases_the_written_lease(self):
+        # _lease_owned returning False (claim lost or successor) must still release our
+        # record if it is on disk, never leaving a fresh lease behind.
+        self.path.write_text(lease_json(999999999, time.time() - 3600, token="dead-owner"), encoding="utf-8")
+        with mock.patch.object(orch, "_lease_owned", return_value=False):
+            self.assertIsNone(orch.acquire_lock(self.path))
+        self.assertFalse(self.path.exists(), "a failed ownership check must release the lease it wrote")
+
     def _block_lease_renames(self):
         """Emulate a legacy handle open without delete sharing (Windows): rename/replace of the lease fails."""
         lease = self.path
