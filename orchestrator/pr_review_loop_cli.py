@@ -80,9 +80,9 @@ def default_config(script_dir):
                    "sonnet" if ("sonnet" in name or "opus" in name or "claude" in name) else None)
             if key and key not in cfg.get("reviewers", {}):
                 cfg.setdefault("reviewers", {})[key] = dict(rv)
-        policy = data.get("merge_policy")
-        if isinstance(policy, str) and policy.strip():
-            cfg["merge_policy"] = policy.strip()
+    # merge_policy is NEVER read from reviewer.json: one file edit would flip every PR's merge
+    # gate with no per-PR trail. The policy stays boss_ok unless a run (--merge-policy or an
+    # explicit --config) or a per-PR override (cfg merge_policy_overrides) names it.
     return cfg
 
 
@@ -96,7 +96,8 @@ class LiveAdapters:
 
     # -- PR state --------------------------------------------------------
     def get_pr(self, number):
-        fields = "number,title,state,isDraft,headRefOid,mergedAt,mergeCommit,body,author,comments,statusCheckRollup"
+        fields = ("number,title,state,isDraft,headRefOid,mergedAt,mergeCommit,body,author,comments,"
+                  "statusCheckRollup,mergeable,mergeStateStatus")
         out = _gh(["pr", "view", str(number), "--repo", self.repo, "--json", fields])
         try:
             pr = json.loads(out)
@@ -138,11 +139,27 @@ class LiveAdapters:
             "merged": bool(pr.get("mergedAt")),
             "mergedAt": pr.get("mergedAt"),
             "merge_commit": merge_sha,
-            "body": str(pr.get("body") or "")[:4000],
+            "body": str(pr.get("body") or "")[:20000],
             "checks": checks,
+            "mergeable": pr.get("mergeable") or "",
+            "mergeStateStatus": pr.get("mergeStateStatus") or "",
             "boss_ok": bool(boss_sha),
             "boss_ok_sha": boss_sha,
         }
+
+    def sign_review(self, number, sha, rec, pr):
+        """Fill the PR body's Review signature block with the passed review result (gh pr edit)."""
+        rv_cfg = self.cfg.get("reviewers") or {}
+        ds = (rv_cfg.get("deepseek") or {}).get("model") or "deepseek-v4.1-flash-1214"
+        sn = (rv_cfg.get("sonnet") or {}).get("model") or "sonnet-5.6"
+        body = engine.render_review_signature(
+            pr.get("body") or "", "DeepSeek 1214 + Sonnet 5.6", f"{ds} + {sn}", sha,
+            verdict="PASS", signed_off="DeepSeek 1214 + Sonnet 5.6")
+        p = _run(["gh", "pr", "edit", str(number), "--repo", self.repo, "--body-file", "-"],
+                 timeout=90, stdin_text=body)
+        if p.returncode != 0:
+            raise AdapterError(f"gh pr edit failed ({p.returncode}): {(p.stderr or '').strip()[:300]}")
+        return {"signed": True, "sha": sha}
 
     # -- reviewer --------------------------------------------------------
     def _reviewer_settings(self, reviewer):
@@ -266,6 +283,9 @@ def load_cfg(args):
         cfg.update(data)
     if getattr(args, "repo", None):
         cfg["repo"] = args.repo
+    if getattr(args, "merge_policy", None):
+        # Explicit per-run override only; never taken from reviewer.json.
+        cfg["merge_policy"] = str(args.merge_policy).strip()
     if getattr(args, "state", None) and not cfg.get("report_file"):
         cfg["report_file"] = str(Path(args.state).with_suffix(".reports.jsonl"))
     return cfg
@@ -335,6 +355,9 @@ def main(argv=None):
     t.add_argument("--state", required=True, help="path to the JSON state file")
     t.add_argument("--config", default="", help="optional JSON config path")
     t.add_argument("--prs", default="", help="comma list; default: config priority_prs")
+    t.add_argument("--merge-policy", default="",
+                   help="explicit merge policy for this run only (boss_ok is the only live policy; "
+                        "per-PR overrides go in config merge_policy_overrides)")
     p = sub.add_parser("plan", help="list open priority PRs (read-only)")
     p.add_argument("--repo", default="")
     p.add_argument("--config", default="")

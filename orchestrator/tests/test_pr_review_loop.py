@@ -28,11 +28,18 @@ SHA_C = "c" * 40
 SHA_D = "d" * 40
 
 
+def _sig_body(sha):
+    return ("## Review signature\n\nReviewer: DeepSeek 1214 + Sonnet 5.6\n"
+            "Model: deepseek-v4.1-flash-1214 + sonnet-5.6\n"
+            f"Commit reviewed: {sha}\nDate (PT): 2026-12-27 15:00 PT\n"
+            "Verdict: PASS\nSigned-off: DeepSeek 1214 + Sonnet 5.6\n")
+
+
 def _pr(sha, number=12):
     return {
         "number": number, "title": "Test PR", "state": "OPEN", "isDraft": False,
         "headRefOid": sha, "merged": False, "checks": [{"name": "ci", "conclusion": "SUCCESS"}],
-        "boss_ok": True, "boss_ok_sha": sha, "body": "",
+        "boss_ok": True, "boss_ok_sha": sha, "body": _sig_body(sha), "mergeable": "MERGEABLE",
     }
 
 
@@ -63,6 +70,7 @@ class FakeAdapters:
     def push_to(self, new_sha, approve=True):
         def _do(fake, number, sha):
             fake.prs[number]["headRefOid"] = new_sha
+            fake.prs[number]["body"] = _sig_body(new_sha)
             if approve:
                 fake.prs[number]["boss_ok_sha"] = new_sha
             return {"pushed": True, "new_sha": new_sha}
@@ -95,6 +103,7 @@ class FakeAdapters:
             item = item(self, number, sha)
         if isinstance(item, dict) and item.get("pushed") and item.get("new_sha"):
             self.prs[number]["headRefOid"] = item["new_sha"]
+            self.prs[number]["body"] = _sig_body(item["new_sha"])
             if item.get("approve", True):
                 self.prs[number]["boss_ok_sha"] = item["new_sha"]
         return dict(item)
@@ -227,6 +236,7 @@ class SameShaTests(LoopTestBase):
         self.step(loop)
         self.assertEqual(loop.state["prs"]["12"]["stage"], "sonnet_review")
         self.fake.prs[12]["headRefOid"] = SHA_B
+        self.fake.prs[12]["body"] = _sig_body(SHA_B)
         self.fake.prs[12]["boss_ok_sha"] = SHA_B
         self.fake.pass_at("deepseek")  # SHA_B
         self.fake.pass_at("sonnet")      # SHA_B
@@ -333,34 +343,60 @@ class MergeGatingTests(LoopTestBase):
         self.assertEqual(res["stage"], "done")
         self.assertEqual(self.merges(), [("merge", 12, SHA_A)])
 
-    def test_two_reviewers_policy_merges_with_zero_human_steps(self):
+    def test_two_reviewers_policy_is_refused_and_never_merges(self):
         loop = self.make_loop(merge_policy="two_reviewers")
-        self.fake.prs[12]["boss_ok"] = False
-        self.fake.prs[12]["boss_ok_sha"] = ""
         self.fake.pass_at("deepseek")
         self.fake.pass_at("sonnet")
         res = self.run_until(loop)
-        self.assertEqual(res["stage"], "done")
-        self.assertEqual(res["status"], "done")
-        self.assertEqual(self.reviews("deepseek"), [("review", "deepseek", 12, SHA_A)])
-        self.assertEqual(self.reviews("sonnet"), [("review", "sonnet", 12, SHA_A)])
-        self.assertEqual(self.merges(), [("merge", 12, SHA_A)])
-        self.assertEqual(res["sonnet"]["sha"], SHA_A)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("unknown merge policy", res["blocked_reason"])
+        self.assertEqual(self.merges(), [])
 
-    def test_two_reviewers_policy_still_waits_for_green_checks_and_same_sha(self):
-        loop = self.make_loop(merge_policy="two_reviewers")
-        self.fake.prs[12]["boss_ok"] = False
-        self.fake.prs[12]["checks"] = [{"name": "ci", "conclusion": "FAILURE"}]
+    def test_conflicting_pr_blocks_at_merge_gate(self):
+        loop = self.make_loop(merge_policy="boss_ok")
+        self._advance_to_merge(loop)
+        self.fake.prs[12]["mergeable"] = "CONFLICTING"
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("merge conflict", res["blocked_reason"])
+        self.assertEqual(self.merges(), [])
+
+    def test_blank_or_missing_signature_blocks_at_merge_gate(self):
+        loop = self.make_loop(merge_policy="boss_ok")
+        self._advance_to_merge(loop)
+        self.fake.prs[12]["body"] = "## Review signature\n\nReviewer:\nModel:\n"
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("review signature", res["blocked_reason"])
+        self.assertEqual(self.merges(), [])
+        self.fake.prs[12]["body"] = ""
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertEqual(self.merges(), [])
+
+    def test_signature_for_wrong_commit_blocks_at_merge_gate(self):
+        loop = self.make_loop(merge_policy="boss_ok")
+        self._advance_to_merge(loop)
+        self.fake.prs[12]["body"] = _sig_body(SHA_B)
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("review signature commit does not match", res["blocked_reason"])
+        self.assertEqual(self.merges(), [])
+
+    def test_per_pr_merge_policy_override_is_explicit(self):
+        loop = self.make_loop(merge_policy="boss_ok", merge_policy_overrides={"12": "two_reviewers"})
         self.fake.pass_at("deepseek")
         self.fake.pass_at("sonnet")
-        self.step(loop)
-        self.step(loop)
-        res = self.step(loop)
-        self.assertEqual(res["status"], "waiting")
-        self.assertEqual(res["step"]["detail"], "checks not green")
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("unknown merge policy two_reviewers", res["blocked_reason"])
         self.assertEqual(self.merges(), [])
-        self.fake.prs[12]["checks"] = [{"name": "ci", "conclusion": "SUCCESS"}]
-        res = self.step(loop)
+
+    def test_per_pr_override_can_pin_boss_ok_under_other_run_policy(self):
+        loop = self.make_loop(merge_policy="two_reviewers", merge_policy_overrides={"12": "boss_ok"})
+        self.fake.pass_at("deepseek")
+        self.fake.pass_at("sonnet")
+        res = self.run_until(loop)
         self.assertEqual(res["stage"], "done")
         self.assertEqual(self.merges(), [("merge", 12, SHA_A)])
 
@@ -499,6 +535,7 @@ class ConcurrencyTests(LoopTestBase):
         self.assertEqual(first["step"]["event"], "deepseek_review_error")
         self.assertEqual(loop.state["prs"]["12"]["deepseek"]["attempts"], 1)
         self.fake.prs[12]["headRefOid"] = SHA_B
+        self.fake.prs[12]["body"] = _sig_body(SHA_B)
         self.fake.prs[12]["boss_ok_sha"] = SHA_B
         self.fake.pass_at("deepseek")  # SHA_B
         self.fake.pass_at("sonnet")      # SHA_B
@@ -976,8 +1013,21 @@ class CliContractTests(LoopTestBase):
         self.assertEqual(cfg["reviewers"]["deepseek"]["model"], "deepseek-v4.1-flash-1214")
         self.assertEqual(cfg["reviewers"]["sonnet"]["model"], "sonnet-5.6")
         self.assertEqual(cfg["reviewers"]["sonnet"]["provider"], "claude-cli")
-        self.assertEqual(cfg["merge_policy"], "two_reviewers")
+        self.assertEqual(cfg["merge_policy"], "boss_ok")
         self.assertIn(12, cfg["priority_prs"])
+
+    def test_default_config_ignores_merge_policy_in_reviewer_json(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "reviewer.json").write_text(json.dumps({
+                "reviewers": [{"name": "deepseek-1214", "model": "deepseek-v4.1-flash-1214"}],
+                "merge_policy": "two_reviewers"}), encoding="utf-8")
+            cfg = self.cli.default_config(d)
+        self.assertEqual(cfg["merge_policy"], "boss_ok")
+
+    def test_tick_merge_policy_flag_is_explicit_per_run_override(self):
+        parser_cfg = self.cli.load_cfg(type("A", (), {
+            "config": "", "repo": "SkyLanter/Hermes", "state": "", "merge_policy": "boss_ok"})())
+        self.assertEqual(parser_cfg["merge_policy"], "boss_ok")
 
     def test_status_reads_saved_state(self):
         self.fake.pass_at("deepseek")
@@ -1016,16 +1066,34 @@ class CliContractTests(LoopTestBase):
         rec["sonnet"].update(sha=SHA_A, verdict="pass")
         self.assertEqual(eng.merge_gate_reason(rec, pr, SHA_A, {"require_checks": True, "merge_policy": "weird"}),
                          "unknown merge policy weird")
+        self.assertEqual(eng.merge_gate_reason(rec, pr, SHA_A,
+                                               {"require_checks": True, "merge_policy": "two_reviewers"}),
+                         "unknown merge policy two_reviewers")
         pr_noboss = dict(pr, boss_ok=False, boss_ok_sha="")
         self.assertEqual(eng.merge_gate_reason(rec, pr_noboss, SHA_A,
                                                {"require_checks": True, "merge_policy": "boss_ok"}),
                          "no boss ok on head sha")
-        self.assertIsNone(eng.merge_gate_reason(rec, pr_noboss, SHA_A,
-                                                {"require_checks": True, "merge_policy": "two_reviewers"}))
+        pr_conflict = dict(pr, mergeable="CONFLICTING")
+        self.assertEqual(eng.merge_gate_reason(rec, pr_conflict, SHA_A, cfg),
+                         "merge conflict: PR is not mergeable")
+        pr_unknown = dict(pr, mergeable="")
+        self.assertEqual(eng.merge_gate_reason(rec, pr_unknown, SHA_A, cfg), "mergeable status unknown")
+        pr_blank = dict(pr, body="## Review signature\n\nReviewer:\nModel:\n")
+        self.assertEqual(eng.merge_gate_reason(rec, pr_blank, SHA_A, cfg),
+                         "review signature incomplete: Reviewer")
+        self.assertEqual(eng.merge_gate_reason(rec, dict(pr, body=""), SHA_A, cfg),
+                         "review signature missing")
+        self.assertEqual(eng.merge_gate_reason(rec, dict(pr, body=_sig_body(SHA_B)), SHA_A, cfg),
+                         "review signature commit does not match head sha")
+        self.assertEqual(eng.merge_gate_reason(rec, dict(pr, body=_sig_body(SHA_A).replace("PASS", "FIX")),
+                                               SHA_A, cfg), "review signature verdict is not PASS")
+        self.assertIsNone(eng.merge_gate_reason(rec, pr, SHA_A, {"require_checks": True, "merge_policy": "boss_ok"}))
+        self.assertEqual(eng.merge_gate_reason(
+            rec, pr, SHA_A, {"require_checks": True, "merge_policy": "boss_ok",
+                             "merge_policy_overrides": {"1": "two_reviewers"}}),
+            "unknown merge policy two_reviewers")
         rec["sonnet"]["sha"] = SHA_B
-        self.assertEqual(eng.merge_gate_reason(rec, pr_noboss, SHA_A,
-                                               {"require_checks": True, "merge_policy": "two_reviewers"}),
-                         "no sonnet pass on head sha")
+        self.assertEqual(eng.merge_gate_reason(rec, pr, SHA_A, cfg), "no sonnet pass on head sha")
 
 
 class CliTickTests(unittest.TestCase):

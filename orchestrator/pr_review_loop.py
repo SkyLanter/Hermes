@@ -26,13 +26,76 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 STATE_SCHEMA = "hermes-pr-review-loop/1"
 REVIEWERS = ("deepseek", "sonnet")
 STAGES = ("deepseek_review", "deepseek_fix", "sonnet_review", "sonnet_fix", "merge", "done", "blocked")
-MERGE_WAIT_REASONS = frozenset({"draft", "checks not green", "no boss ok on head sha"})
+MERGE_WAIT_REASONS = frozenset({"draft", "checks not green", "no boss ok on head sha",
+                                "mergeable status unknown"})
+SIGNATURE_FIELDS = ("Reviewer", "Model", "Commit reviewed", "Date (PT)", "Verdict", "Signed-off")
+SIGNATURE_PLACEHOLDERS = frozenset({"", "todo", "tbd", "n/a", "na", "none", "pending"})
+
+
+def parse_review_signature(body):
+    """Read the PR body's Review signature block into a {field: value} dict (empty fields kept)."""
+    text = str(body or "")
+    out = {}
+    for label in SIGNATURE_FIELDS:
+        m = re.search(r"(?im)^[ \t]*" + re.escape(label) + r"[ \t]*:[ \t]*(.*)$", text)
+        if m:
+            out[label] = m.group(1).strip()
+    return out
+
+
+def review_signature_problem(body, sha):
+    """None when the PR body carries a complete PASS signature for this exact head SHA, else the reason."""
+    sig = parse_review_signature(body)
+    if not sig:
+        return "review signature missing"
+    for label in SIGNATURE_FIELDS:
+        val = sig.get(label) or ""
+        if val.startswith("<") or val.strip().lower() in SIGNATURE_PLACEHOLDERS:
+            return f"review signature incomplete: {label}"
+    want = str(sha or "").strip().lower()
+    got = sig["Commit reviewed"].strip().lower()
+    if not want or not (got == want or (len(got) >= 7 and want.startswith(got))):
+        return "review signature commit does not match head sha"
+    if sig["Verdict"].strip().upper() != "PASS":
+        return "review signature verdict is not PASS"
+    return None
+
+
+def fill_review_signature(body, fields):
+    """Return body with the Review signature block fields filled; appends the block when absent."""
+    text = str(body or "")
+    for label in SIGNATURE_FIELDS:
+        value = str((fields or {}).get(label) or "").strip()
+        if not value:
+            continue
+        pat = re.compile(r"(?im)^([ \t]*" + re.escape(label) + r"[ \t]*:).*$")
+        if pat.search(text):
+            text = pat.sub(lambda m, v=value: f"{m.group(1)} {v}", text, count=1)
+        else:
+            if not text.endswith("\n"):
+                text += "\n"
+            text += f"{label}: {value}\n"
+    if "## Review signature" not in text:
+        text = "## Review signature\n\n" + text if not any(
+            line.strip().lower().startswith("reviewer:") for line in text.splitlines()) else text
+    return text
+
+
+def render_review_signature(body, reviewer, model, sha, verdict="PASS", date_pt=None, signed_off=""):
+    """Fill the PR body's Review signature block with the given review result and return the new body."""
+    now_pt = date_pt or datetime.now(timezone(timedelta(hours=-8))).strftime("%Y-%m-%d %H:%M PT")
+    return fill_review_signature(body, {
+        "Reviewer": reviewer, "Model": model, "Commit reviewed": sha,
+        "Date (PT)": now_pt, "Verdict": verdict, "Signed-off": signed_off or reviewer,
+    })
 
 DEFAULT_CONFIG = {
     "max_fix_rounds": 3,
@@ -42,7 +105,8 @@ DEFAULT_CONFIG = {
     "max_transient_errors": 5,
     "stale_lease_s": 3600,  # above fix_timeout_s (1800); a lease covers one adapter call
     "lock_stale_s": 7200,   # above review_timeout_s + fix_timeout_s (3300); refreshed each step
-    "merge_policy": "boss_ok",  # "boss_ok": Boss OK naming the exact head SHA; "two_reviewers": both reviewers PASS the same head SHA and checks are green, no human step; anything else is refused
+    "merge_policy": "boss_ok",  # boss_ok is the ONLY live policy: Boss OK naming the exact head SHA; anything else is refused
+    "merge_policy_overrides": {},  # explicit per-PR policy override, {"<pr number>": "boss_ok"}; never read from reviewer.json
     "require_checks": True,
     "priority_prs": [12, 13, 15, 20, 24, 25, 26, 27, 28],
     "repo": "",
@@ -267,12 +331,21 @@ def merge_gate_reason(rec, pr, sha, cfg):
         if not checks or not all(str(c.get("conclusion") or "").upper() in ("SUCCESS", "SKIPPED", "NEUTRAL")
                                  for c in checks):
             return "checks not green"
-    policy = str(cfg.get("merge_policy") or "boss_ok")
-    if policy == "boss_ok":
-        if pr.get("boss_ok") is not True or str(pr.get("boss_ok_sha") or "").lower() != sha.lower():
-            return "no boss ok on head sha"
-    elif policy != "two_reviewers":
-        return f"unknown merge policy {policy}"  # only boss_ok and two_reviewers exist; there is no silent bypass
+    mergeable = pr.get("mergeable")
+    if mergeable is None or str(mergeable).strip() == "":
+        return "mergeable status unknown"
+    if mergeable is False or str(mergeable).strip().upper() != "MERGEABLE":
+        return "merge conflict: PR is not mergeable"
+    sig_problem = review_signature_problem(pr.get("body"), sha)
+    if sig_problem:
+        return sig_problem
+    # Merge policy is per-PR: an explicit per-PR override wins over the run policy (default boss_ok).
+    overrides = cfg.get("merge_policy_overrides") or {}
+    policy = str(overrides.get(str(rec.get("number")), cfg.get("merge_policy") or "boss_ok") or "boss_ok").strip()
+    if policy != "boss_ok":
+        return f"unknown merge policy {policy}"  # boss_ok is the only live policy; there is no silent bypass
+    if pr.get("boss_ok") is not True or str(pr.get("boss_ok_sha") or "").lower() != sha.lower():
+        return "no boss ok on head sha"
     return None
 
 
@@ -564,6 +637,14 @@ class PrReviewLoop:
             r.update(sha=sha, verdict=verdict, last_error=None)
             if verdict == "pass":
                 r["notes"] = ""
+                if rv == "sonnet" and hasattr(self.adapters, "sign_review"):
+                    # The review step fills the PR body's Review signature block before the merge gate reads it.
+                    try:
+                        self._heartbeat(rec)
+                        self._call("sign_review", number, sha, rec, pr)
+                        self._history(rec, "review_signed", sha)
+                    except Exception as exc:
+                        self._history(rec, "review_sign_error", f"{type(exc).__name__}: {exc}")
                 rec["stage"] = "sonnet_review" if rv == "deepseek" else "merge"
                 rec["status"] = "pending"
                 self._history(rec, f"{rv}_pass", sha)
@@ -629,6 +710,8 @@ class PrReviewLoop:
             self._history(rec, "merge_gate_blocked", reason)
             if reason.startswith("unknown merge policy"):
                 return self._block(rec, f"config error: {reason}")
+            if reason.startswith(("merge conflict", "review signature")):
+                return self._block(rec, f"merge blocked: {reason}")
             if reason in MERGE_WAIT_REASONS:
                 rec["status"] = "waiting"
                 return {"event": "merge_wait", "detail": reason}

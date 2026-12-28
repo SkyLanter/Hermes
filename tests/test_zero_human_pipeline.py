@@ -13,7 +13,9 @@ Chain exercised with real code, stubs only at external edges:
      configured loop CLI (pr_review_loop_cli) for the opened PR.
   4. pr_review_loop_cli tick runs the real engine and CLI adapters (gh and the
      reviewer CLIs stubbed): DeepSeek 1214 reviews the head SHA, then Sonnet 5.6
-     reviews the SAME head SHA, then the PR merges with NO Boss OK and no human step.
+     reviews the SAME head SHA and fills the PR body's Review signature block. The
+     merge gate then holds the PR for Boss OK: boss_ok is the only live merge policy,
+     so nothing merges without Boss naming the exact head SHA.
 """
 import contextlib
 import importlib.util as ilu
@@ -87,11 +89,14 @@ class StubGh:
         self.pr = {
             "number": PR_NUMBER, "title": "Add widget", "state": "OPEN", "isDraft": False,
             "headRefOid": SHA_A, "merged": False, "mergedAt": None, "mergeCommit": None,
-            "body": "", "author": {"login": "worker-bot"}, "comments": [],
+            "body": ("## Review signature\n\nReviewer:\nModel:\nCommit reviewed:\n"
+                     "Date (PT):\nVerdict:\nSigned-off: <reviewer name>\n"),
+            "author": {"login": "worker-bot"}, "comments": [], "mergeable": "MERGEABLE",
             "statusCheckRollup": [{"name": "ci", "conclusion": "SUCCESS"}],
         }
         self.review_calls = []
         self.merge_calls = []
+        self.edit_calls = []
 
     def gh(self, args, timeout=90):
         if args[:2] == ["pr", "view"]:
@@ -111,6 +116,11 @@ class StubGh:
     def run(self, argv, timeout=None, cwd=None, stdin_text=None, env=None):
         exe = str(argv[0]).replace("\\", "/").rsplit("/", 1)[-1].lower()
         if exe == "gh":
+            if len(argv) > 2 and argv[1:3] == ["pr", "edit"]:
+                self.edit_calls.append(list(argv))
+                if stdin_text is not None:
+                    self.pr["body"] = stdin_text
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
             return self.gh_run(argv, timeout=timeout or 120)
         model = ""
         if "--model" in argv:
@@ -159,7 +169,7 @@ class ZeroHumanPipelineEndToEnd(unittest.TestCase):
         (d / "result.md").write_text(body, encoding="utf-8")
         (d / "done.json").write_text(json.dumps({"schema": "hermes-done/1", "status": "complete"}), encoding="utf-8")
 
-    def test_handoff_to_plan_to_worker_to_two_reviews_to_merge_zero_human_steps(self):
+    def test_handoff_to_plan_to_worker_to_two_reviews_then_waits_for_boss_ok(self):
         # 1. handoff writes the instruction file (no kick, no subprocess)
         code, payload = handoff.submit(self.root, goal="Add the widget end to end",
                                        done_means="PR open with green reviews",
@@ -213,7 +223,7 @@ class ZeroHumanPipelineEndToEnd(unittest.TestCase):
         self.assertEqual([str(x) for x in self.launches[0]["argv"][1:3]],
                          ["orchestrator/pr_review_loop_cli.py", "tick"])
 
-        # 4. run the real CLI tick against the stubbed PR until done (DeepSeek -> Sonnet -> merge)
+        # 4. run the real CLI tick against the stubbed PR: DeepSeek -> Sonnet -> signature -> wait for Boss OK
         stub = StubGh()
         orig_gh, orig_run = cli._gh, cli._run
         cli._gh = stub.gh
@@ -235,9 +245,8 @@ class ZeroHumanPipelineEndToEnd(unittest.TestCase):
         self.assertTrue(all(c in (0, 2) for c in codes), (codes, rounds))
         state = json.loads(state_path.read_text(encoding="utf-8"))
         record = state["prs"][str(PR_NUMBER)]
-        self.assertEqual(record["stage"], "done")
-        self.assertEqual(record["status"], "done")
-        self.assertEqual(record["merge"]["merged_sha"], MERGE_SHA)
+        self.assertEqual(record["stage"], "merge")
+        self.assertEqual(record["status"], "waiting")
 
         # reviewer order: DeepSeek 1214 first, Sonnet 5.6 second, both on the SAME head SHA
         self.assertEqual([c["exe"] for c in stub.review_calls], ["hermes", "claude.exe"])
@@ -249,11 +258,17 @@ class ZeroHumanPipelineEndToEnd(unittest.TestCase):
         self.assertEqual(record["deepseek"]["verdict"], "pass")
         self.assertEqual(record["sonnet"]["verdict"], "pass")
 
-        # the merge ran with no Boss OK and no human step (the stub PR carries no boss_ok)
-        self.assertEqual(len(stub.merge_calls), 1)
-        self.assertIn("--match-head-commit", stub.merge_calls[0])
-        self.assertEqual(stub.merge_calls[0][stub.merge_calls[0].index("--match-head-commit") + 1], SHA_A)
-        self.assertTrue(stub.pr["merged"])
+        # the review step filled the PR body's Review signature block for this head SHA
+        self.assertEqual(len(stub.edit_calls), 1)
+        sig = cli.engine.parse_review_signature(stub.pr["body"])
+        self.assertEqual(sig.get("Commit reviewed"), SHA_A)
+        self.assertEqual(sig.get("Verdict"), "PASS")
+        self.assertIsNone(cli.engine.review_signature_problem(stub.pr["body"], SHA_A))
+
+        # boss_ok is the only live policy: with no Boss OK on this SHA the PR never merges
+        self.assertEqual(stub.merge_calls, [])
+        self.assertFalse(stub.pr["merged"])
+        self.assertEqual(record["merge"]["attempts"], 0)
 
 
 if __name__ == "__main__":

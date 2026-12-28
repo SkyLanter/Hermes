@@ -2,19 +2,43 @@
   "schema": "hermes-priority-review-workflow/1",
   "enabled": true,
   "roster": "priority_review_roster.json",
-  "events": ["pr_opened", "job_done"],
-  "merge_policy": "two_reviewers",
+  "events": [
+    "pr_opened",
+    "job_done"
+  ],
+  "merge_policy": "boss_ok",
   "state_file": "orchestrator/review_loop_hook_state.json",
   "loop_cli": [
     {
       "engine": "pr_review_loop_cli",
       "script": "orchestrator/pr_review_loop_cli.py",
-      "command": ["{python}", "orchestrator/pr_review_loop_cli.py", "tick", "--repo", "{repo}", "--prs", "{pr}", "--state", "{loop_state}", "--config", "orchestrator/priority_review_workflow.json"]
+      "command": [
+        "{python}",
+        "orchestrator/pr_review_loop_cli.py",
+        "tick",
+        "--repo",
+        "{repo}",
+        "--prs",
+        "{pr}",
+        "--state",
+        "{loop_state}",
+        "--config",
+        "orchestrator/priority_review_workflow.json"
+      ]
     },
     {
       "engine": "review_loop",
       "script": "orchestrator/review_loop.py",
-      "command": ["{python}", "orchestrator/review_loop.py", "--pr", "{pr}", "--gh-repo", "{repo}", "--merge-policy", "two_reviewers"]
+      "command": [
+        "{python}",
+        "orchestrator/review_loop.py",
+        "--pr",
+        "{pr}",
+        "--gh-repo",
+        "{repo}",
+        "--merge-policy",
+        "boss_ok"
+      ]
     }
   ],
   "loop_state": "C:/AI/orchestrator/state/pr-review-loop.json",

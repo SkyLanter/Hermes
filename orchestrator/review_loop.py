@@ -8,9 +8,11 @@ Loop for one PR:
   4. On PASS: Reviewer 2 (sonnet-5.6, Sonnet 5.6) reviews the same head SHA.
   5. On FAIL: apply or dispatch a fix, push, resolve the new head SHA, and start
      again from Reviewer 1 so both reviewers pass on the same head SHA.
-  6. Both PASS on the same SHA: merge the PR live when the merge policy is two_reviewers
-     (zero human step), or when the policy is boss_ok and Boss has named that SHA
-     (--boss-ok-sha or REVIEW_LOOP_BOSS_OK_SHA). Write one report line with
+  6. Both PASS on the same SHA: merge the PR live only when the policy is boss_ok and
+     Boss has named that SHA (--boss-ok-sha or REVIEW_LOOP_BOSS_OK_SHA), the PR is
+     mergeable (no conflict) and its body carries a complete PASS review signature for
+     that exact SHA. boss_ok is the only live policy; any other value blocks. Write one
+     report line with
      the PR number, review rounds, findings fixed and the final merged SHA.
 
 CLI:
@@ -564,6 +566,39 @@ def _z_paths(text: str) -> list:
     return [p for p in str(text or "").split("\0") if p]
 
 
+SIGNATURE_FIELDS = ("Reviewer", "Model", "Commit reviewed", "Date (PT)", "Verdict", "Signed-off")
+SIGNATURE_PLACEHOLDERS = frozenset({"", "todo", "tbd", "n/a", "na", "none", "pending"})
+
+
+def parse_review_signature(body: Any) -> dict:
+    """Read the PR body's Review signature block into a {field: value} dict."""
+    text = str(body or "")
+    out = {}
+    for label in SIGNATURE_FIELDS:
+        m = re.search(r"(?im)^[ \t]*" + re.escape(label) + r"[ \t]*:[ \t]*(.*)$", text)
+        if m:
+            out[label] = m.group(1).strip()
+    return out
+
+
+def review_signature_problem(body: Any, sha: str) -> Optional[str]:
+    """None when the PR body carries a complete PASS signature for this exact head SHA, else the reason."""
+    sig = parse_review_signature(body)
+    if not sig:
+        return "review signature missing"
+    for label in SIGNATURE_FIELDS:
+        val = sig.get(label) or ""
+        if val.startswith("<") or val.strip().lower() in SIGNATURE_PLACEHOLDERS:
+            return "review signature incomplete: %s" % label
+    want = str(sha or "").strip().lower()
+    got = sig["Commit reviewed"].strip().lower()
+    if not want or not (got == want or (len(got) >= 7 and want.startswith(got))):
+        return "review signature commit does not match head sha"
+    if sig["Verdict"].strip().upper() != "PASS":
+        return "review signature verdict is not PASS"
+    return None
+
+
 class LiveAdapters:
     """Real adapters: gh CLI for PR state/merge, command templates for review and fix."""
 
@@ -947,15 +982,14 @@ class LiveAdapters:
         # Boss OK gate: never merge without Boss naming this exact full 40 hex head SHA.
         ok = self.boss_ok_sha
         cur = str(sha or "").strip().lower()
-        if self.merge_policy == "boss_ok":
-            if not ok or not _is_hex_sha(ok) or cur != ok:
-                return MergeOutcome(False, None,
-                                    "merge blocked: Boss OK naming this exact full head SHA is required "
-                                    "(--boss-ok-sha <40 hex sha> or REVIEW_LOOP_BOSS_OK_SHA)")
-        elif self.merge_policy != "two_reviewers":
+        if self.merge_policy != "boss_ok":
             return MergeOutcome(False, None,
-                                "merge blocked: unknown merge policy %r (boss_ok or two_reviewers)"
+                                "merge blocked: unknown merge policy %r (boss_ok is the only live policy)"
                                 % self.merge_policy)
+        if not ok or not _is_hex_sha(ok) or cur != ok:
+            return MergeOutcome(False, None,
+                                "merge blocked: Boss OK naming this exact full head SHA is required "
+                                "(--boss-ok-sha <40 hex sha> or REVIEW_LOOP_BOSS_OK_SHA)")
         live = (self.resolve_head(pr) or "").strip()
         if live != sha:
             return MergeOutcome(False, None,
@@ -978,6 +1012,24 @@ class LiveAdapters:
             return MergeOutcome(False, None,
                                 "merge blocked: PR #%d base is %r, not main "
                                 "(an empty or unknown base never merges)" % (pr, base))
+        # Never merge a conflicting PR, and never merge without a valid review signature on this SHA.
+        try:
+            info = json.loads(_gh(self.repo_dir, self.gh_repo,
+                                  ["pr", "view", str(pr), "--json", "mergeable,body,headRefOid"]))
+        except (ValueError, TypeError):
+            info = None
+        if not isinstance(info, dict):
+            return MergeOutcome(False, None,
+                                "merge blocked: could not read PR #%d mergeable state and review signature"
+                                % pr)
+        mergeable = str(info.get("mergeable") or "").strip().upper()
+        if mergeable != "MERGEABLE":
+            return MergeOutcome(False, None,
+                                "merge blocked: PR #%d is not mergeable (mergeable=%r); "
+                                "a conflicting PR is never merged" % (pr, info.get("mergeable")))
+        sig_problem = review_signature_problem(info.get("body"), sha)
+        if sig_problem:
+            return MergeOutcome(False, None, "merge blocked: %s" % sig_problem)
         template = self.merge_cmd
         try:
             argv = _fill(template, {"pr": pr, "sha": sha})
@@ -1085,8 +1137,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="head SHA Boss approved for merge (required before any merge runs)")
     parser.add_argument("--merge-policy",
                         default=os.environ.get("REVIEW_LOOP_MERGE_POLICY", "boss_ok"),
-                        help="boss_ok (default) requires --boss-ok-sha naming the head SHA; "
-                             "two_reviewers merges after both reviewers PASS the same head SHA")
+                        help="boss_ok (default and only live policy) requires --boss-ok-sha naming "
+                             "the exact head SHA; any other value blocks")
     parser.add_argument("--report-file", default="", help="append the report line to this file")
     parser.add_argument("--state-file",
                         default=os.environ.get("REVIEW_LOOP_STATE_FILE", ""),
@@ -1104,8 +1156,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.max_fix_rounds < 0:
         print("review_loop: --max-fix-rounds must be 0 or more", file=sys.stderr)
         return 1
-    if args.merge_policy not in ("boss_ok", "two_reviewers"):
-        print("review_loop: --merge-policy must be boss_ok or two_reviewers", file=sys.stderr)
+    if args.merge_policy != "boss_ok":
+        print("review_loop: --merge-policy must be boss_ok (the only live policy)", file=sys.stderr)
         return 1
     if not Path(args.repo).is_dir():
         print("review_loop: --repo not a directory: %s" % args.repo, file=sys.stderr)

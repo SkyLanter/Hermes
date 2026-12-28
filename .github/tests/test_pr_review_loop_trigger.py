@@ -373,6 +373,11 @@ class RealEngineIntegrationTests(unittest.TestCase):
                     "headRefOid": self.head, "merged": self.merged, "mergedAt": None,
                     "checks": [{"name": "ci", "conclusion": "SUCCESS"}],
                     "boss_ok": True, "boss_ok_sha": self.head,
+                    "mergeable": "MERGEABLE",
+                    "body": ("## Review signature\n\nReviewer: DeepSeek 1214 + Sonnet 5.6\n"
+                             "Model: deepseek-v4.1-flash-1214 + sonnet-5.6\n"
+                             "Commit reviewed: %s\nDate (PT): 2026-12-27 15:00 PT\n"
+                             "Verdict: PASS\nSigned-off: DeepSeek 1214 + Sonnet 5.6\n" % self.head),
                 }
 
             def review(self, reviewer, number, sha, pr):

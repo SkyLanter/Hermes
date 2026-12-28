@@ -51,7 +51,7 @@ fix or `reset`).
 | `stale_lease_s` | 3600 | A `running` lease older than this (above `fix_timeout_s` 1800) is treated as a crashed step and counts as one attempt. Fresh leases are skipped (`busy`). |
 | `lock_stale_s` | 7200 | Age after which the tick's exclusive state lock file is treated as left by a crashed tick and taken over (above `review_timeout_s` + `fix_timeout_s` = 3300; the lock is refreshed as a heartbeat each step and around every adapter call). |
 | `boss_login` | `"SkyLanter"` | The only GitHub login whose PR body or comment `Boss OK: <sha>` line counts as Boss's OK. |
-| `merge_policy` | `boss_ok` | `boss_ok`: Boss OK naming the exact head SHA is required on every merge. `two_reviewers`: zero-human-step pipeline, merge once both reviewers PASS the same head SHA and checks are green (no Boss OK). Any other value blocks the PR at the merge gate (`unknown merge policy`) and never merges or re-reviews. |
+| `merge_policy` | `boss_ok` | `boss_ok` is the only live policy: Boss OK naming the exact head SHA is required on every merge, plus both reviewers PASS on that SHA, green checks, a mergeable (non-conflicting) PR and a complete PASS review signature in the PR body. Any other value blocks the PR at the merge gate (`unknown merge policy`) and never merges or re-reviews. `reviewer.json` never sets it; use the CLI `--merge-policy` (per run) or `merge_policy_overrides` (per PR). |
 | `require_checks` | true | All status checks must be SUCCESS, SKIPPED or NEUTRAL and at least one check must exist. |
 | `priority_prs` | 12,13,15,20,24,25,26,27,28 | PR numbers the loop handles when `--prs` is not given. |
 | `repo` | `""` | `owner/name`, e.g. `SkyLanter/Hermes`. |
