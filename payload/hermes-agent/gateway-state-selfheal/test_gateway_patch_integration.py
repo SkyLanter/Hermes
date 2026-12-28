@@ -461,6 +461,20 @@ class FixtureTreeTests(unittest.TestCase):
         dry_run = subprocess.run(cmd, cwd=tree, capture_output=True, text=True)
         self.assertEqual(dry_run.returncode, 0, dry_run.stdout + dry_run.stderr)
 
+    def test_fixture_liveness_probe_does_not_kill_own_pid(self):
+        # On Windows os.kill(pid, 0) terminates the target; the stub must not use it there.
+        stub = FIXTURE_TREE / "gateway" / "status.py"
+        code = (
+            "import importlib.util, os, sys\n"
+            f"spec = importlib.util.spec_from_file_location('stub_status', r'{stub}')\n"
+            "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+            "got = mod._live_pid_from_record({'pid': os.getpid()})\n"
+            "print('ALIVE' if got == os.getpid() else 'WRONG', flush=True)\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("ALIVE", proc.stdout, proc.stdout + proc.stderr)
+
 
 class InstallerGateTests(unittest.TestCase):
     """The one-step installer must stay behind the Boss OK gate."""

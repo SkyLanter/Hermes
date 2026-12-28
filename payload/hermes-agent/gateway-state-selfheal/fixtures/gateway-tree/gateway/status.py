@@ -54,19 +54,44 @@ def _build_pid_record() -> dict[str, Any]:
     }
 
 
+def _pid_exists(pid: int) -> bool:
+    """Cross-platform liveness check that never kills the target.
+
+    On Windows ``os.kill(pid, 0)`` calls TerminateProcess (Python docs), so use
+    ``OpenProcess`` plus ``GetExitCodeProcess`` there, and ``os.kill(pid, 0)`` only on POSIX.
+    """
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def _live_pid_from_record(record: Any) -> Optional[int]:
     pid = record.get("pid") if isinstance(record, dict) else None
     if type(pid) is not int or pid <= 0:
         return None
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return None
-    except PermissionError:
-        return pid
-    except OSError:
-        return None
-    return pid
+    return pid if _pid_exists(pid) else None
 
 
 def write_runtime_status(record: dict[str, Any]) -> str:
