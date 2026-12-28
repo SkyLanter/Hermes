@@ -1206,13 +1206,17 @@ class WakeEngine:
             import wake_signals as _WS
         except Exception:
             return
+        try:
+            _WS.save_scan_state(self._scan_cfg(), dec)
+        except Exception:
+            pass
+
+    def _scan_cfg(self):
+        """Config for wake_signals.scan, with the scan state file beside the engine state."""
         cfg = dict(self.cfg)
         if self.state_path and not cfg.get("scan_state"):
             cfg["scan_state"] = str(self.state_path.with_name(self.state_path.stem + "-scan.json"))
-        try:
-            _WS.save_scan_state(cfg, dec)
-        except Exception:
-            pass
+        return cfg
 
     def _scan(self, now, save=True):
         """Run wake_signals.scan for this tick (persists its own state beside engine state)."""
@@ -1220,13 +1224,41 @@ class WakeEngine:
             import wake_signals as _WS
         except Exception:
             return None
-        cfg = dict(self.cfg)
-        if self.state_path and not cfg.get("scan_state"):
-            cfg["scan_state"] = str(self.state_path.with_name(self.state_path.stem + "-scan.json"))
         try:
-            return _WS.scan(cfg, now=float(now), save=save)
+            return _WS.scan(self._scan_cfg(), now=float(now), save=save)
         except Exception:
             return None
+
+    def _scan_state_backup(self):
+        """Raw bytes of the scan state file before this poll's scan advances it, or None."""
+        path = self._scan_cfg().get("scan_state")
+        if not path:
+            return None
+        path = Path(path)
+        try:
+            return path, path.read_bytes()
+        except OSError:
+            return path, None
+
+    def _restore_scan_state(self, backup):
+        """Put the pre-scan state back so a retried delivery still sees the change it missed."""
+        if not backup:
+            return
+        path, raw = backup
+        try:
+            if raw is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(raw)
+        except OSError:
+            pass
+
+    def _after_timer_delivery(self, res, scan_backup):
+        """Restore the scan state when a timer wake delivery was refused and will be retried."""
+        if isinstance(res, dict) and res.get("delivery_failed"):
+            self._restore_scan_state(scan_backup)
+        return res
 
     def _ensure_fields(self, snap):
         """Guarantee every watcher field key exists (missing sources are not fatal)."""
@@ -1350,7 +1382,9 @@ class WakeEngine:
         note_hash = self.notes.note_hash(note)
         note_changed = bool(self.last_note_hash) and note_hash != self.last_note_hash
 
-        # wake_signals decision for this tick (persists its own snapshot state)
+        # wake_signals decision for this tick (persists its own snapshot state); the pre-scan
+        # state is kept so a refused delivery can be retried with the same scan result.
+        scan_backup = self._scan_state_backup()
         dec = self._scan(now)
         scan_wake = bool(dec and dec.get("wake"))
         scan_exempt = (dec or {}).get("exempt") if scan_wake else None
@@ -1379,8 +1413,9 @@ class WakeEngine:
             changes = other + ([scan_summary] if scan_wake and scan_summary else []) + ([hyper_line] if hyper_line else []) + tags
             if note_changed:
                 changes.append("wake_note")
-            return self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
-                              note=note, note_status=note_status, nudge_detail=",".join(tags))
+            res = self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
+                             note=note, note_status=note_status, nudge_detail=",".join(tags))
+            return self._after_timer_delivery(res, scan_backup)
 
         changed, changes, _h = self.filter.diff(snap)
         if dec is not None:
@@ -1399,8 +1434,9 @@ class WakeEngine:
         if not changed:
             return self._suppressed("no_change", now, snap, note_status, note)
 
-        return self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
-                          note=note, note_status=note_status)
+        res = self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
+                         note=note, note_status=note_status)
+        return self._after_timer_delivery(res, scan_backup)
 
     def _suppressed(self, why, now, snap, note_status, note=None):
         self.filter.commit(snap)
