@@ -235,7 +235,13 @@ def pull_results(name, dev, key, dest):
                 (dest / f).unlink()
             except OSError:
                 pass
-            if f in required:
+            # Tell a legitimately missing file (for example result.md on a job that never wrote one)
+            # apart from a failed copy: only an existing file whose copy failed is an error.
+            q, qo, _ = run(SSH + [dev["ssh"], f"if (Test-Path 'C:/AI/jobs-local/{key}/{f}') {{ 'YES' }} else {{ 'NO' }}"], 30)
+            if q != 0:
+                if f in required:
+                    errors.append(f)  # cannot confirm absence: treat as a copy failure
+            elif "YES" in (qo or "") and f in required:
                 errors.append(f)
     return errors
 
@@ -642,6 +648,8 @@ class D:
         st = lj(STATEF, {})
         self.jobs = st.get("jobs", {})          # id -> job dict
         self.last_launch = st.get("last_launch", {})
+        qs = lj(BASE / "queue-seen.json", {})
+        self.queue_seen = qs if isinstance(qs, dict) else {}  # "name|mtime_ns|size" -> job id, until removed
         self.reports = {}
         self.down_since = {}
         self.dropped_reports = set()
@@ -684,6 +692,10 @@ class D:
 
     def save(self):
         sj(STATEF, {"jobs": self.jobs, "last_launch": self.last_launch})
+        try:
+            sj(BASE / "queue-seen.json", getattr(self, "queue_seen", {}))
+        except Exception:
+            pass
 
     def jstatus(self, j):
         sj(SHARED / j["id"] / "status.json", {k: v for k, v in j.items() if k != "brief_path"})
@@ -856,14 +868,31 @@ class D:
     def intake(self, c):
         if PAUSED.exists():
             return  # Boss pause: leave queue files untouched, start nothing
+        qs = getattr(self, "queue_seen", None)
+        if not isinstance(qs, dict):
+            qs = self.queue_seen = {}
+        for key in list(qs):  # drop markers whose queue file is gone
+            if not (QUEUE / str(key).split("|")[0]).exists():
+                qs.pop(key, None)
         for f in queued_brief_files():
             try:
-                if time.time() - f.stat().st_mtime < QUEUE_SETTLE_S:
+                fst = f.stat()
+                if time.time() - fst.st_mtime < QUEUE_SETTLE_S:
                     continue  # still being written / synced
             except OSError:
                 continue
-            if any(j.get("queue_source") == f.name for j in self.jobs.values()):
-                continue  # already ingested; the queue file could not be removed yet
+            sig_key = f"{f.name}|{fst.st_mtime_ns}|{fst.st_size}"
+            if sig_key in qs:
+                # Already ingested and the queue file could not be removed yet: retry the removal.
+                try:
+                    f.unlink()
+                except FileNotFoundError:
+                    qs.pop(sig_key, None)
+                except OSError as e:
+                    log(f"UNLINK-RETRY {f.name}: {e!r}")
+                else:
+                    qs.pop(sig_key, None)
+                continue
             jid = time.strftime("%Y%m%d-%H%M%S-") + re.sub(r"[^A-Za-z0-9_-]", "-", f.stem)[:40]
             d = SHARED / jid
             d.mkdir(parents=True, exist_ok=True)
@@ -881,7 +910,7 @@ class D:
                 stage = "prototype" if "proto" in (jid + " " + str(title or f.stem)).lower() else _stage_of(text)
             else:
                 stage = _stage_of(text)
-            j = {"id": jid, "title": title or f.stem, "queue_source": f.name, "difficulty": diff, "review": review, "notify": notify,
+            j = {"id": jid, "title": title or f.stem, "queue_source": sig_key, "difficulty": diff, "review": review, "notify": notify,
                  "state": "queued", "attempt": 0, "counted_attempts": 0, "retries": 0, "review_loops": 0, "stage": stage, "queued_at": time.time(),
                  "game": derive_game_slug(title or f.stem, jid), "history": [], "attempts": []}
             stall_sec = parse_stall_sec(text)
@@ -891,11 +920,14 @@ class D:
             if m:
                 j["thread"] = "slack:C0CQTK01328:" + m.group(1)
             self.jobs[jid] = j
+            qs[sig_key] = jid
             self.jstatus(j)
             try:
                 f.unlink(missing_ok=True)  # only after the job is recoverable from dispatcher-state.json
             except OSError as e:
                 log(f"UNLINK-RETRY {f.name}: {e!r}")
+            else:
+                qs.pop(sig_key, None)
             log(f"QUEUED {jid} difficulty={diff} review={review} game={j['game']}")
             if is_retry_job(j):
                 self.supersede_older(c, j)
@@ -1159,7 +1191,16 @@ class D:
             log(f"LAUNCH-UNKNOWN {j['id']} on {name} key={key}: probe failed, keeping launching state")
             return False
         if present is False:
-            rep = self.reports.get(name) or {}
+            # The cached report was read before the push, so ask the device for a fresh one now.
+            rep = None
+            try:
+                rep = report(name, dev)
+            except Exception:
+                rep = None
+            if not isinstance(rep, dict):
+                log(f"LAUNCH-UNKNOWN {j['id']} on {name} key={key}: report unavailable, keeping launching state")
+                return False
+            self.reports[name] = rep
             try:
                 in_report = key in (rep.get("pending") or []) or key in (rep.get("jobs") or {})
             except Exception:

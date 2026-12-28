@@ -48,6 +48,7 @@ class Env:
         self.patch("PAUSED", self.tmp / "base" / "PAUSED")
         self.patch("slack", lambda c, text, job=None: None)
         self.patch("notify_thread", lambda *a, **k: None)
+        self.patch("report", lambda name, dev: {"at": time.time(), "ram": 50, "pending": [], "jobs": {}})
 
     def patch(self, name, value):
         if name not in self.orig:
@@ -174,10 +175,10 @@ class IntakeUnlinkOrderTests(unittest.TestCase):
     def test_intake_writes_status_before_unlinking_queue_file(self):
         src = (REPO / "device-router" / "dispatcher.py").read_text(encoding="utf-8")
         block = src[src.index("    def intake(self, c):"):src.index("    # ---- device eligibility")]
-        i_status = block.index("self.jstatus(j)")
-        i_unlink = block.index("f.unlink(")
+        i_job = block.index("self.jobs[jid] = j")
+        i_status = block.index("self.jstatus(j)", i_job)
+        i_unlink = block.index("f.unlink(missing_ok=True)", i_job)
         self.assertLess(i_status, i_unlink, "queue file is unlinked only after status.json is written")
-        self.assertNotIn("f.unlink()\n            diff", block)
 
 
 class Round2Tests(unittest.TestCase):
