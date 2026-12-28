@@ -92,7 +92,7 @@ def _change_phrase(raw):
                                 (r"\bblocked\b", "something is blocked"),
                                 (r"\bconflict(?:s|ed|ing)?\b", "something is blocked"),
                                 (r"\bfail(?:s|ed|ure|ing)?\b", "something failed"),
-                                (r"\bmerge(?:d)?\b", "a pull request went through"),
+                                (r"\bmerged\b", "a pull request went through"),
                                 (r"\bboard\b", "queue movement")):
             if re.search(pattern, vlow):
                 return phrase
@@ -139,7 +139,7 @@ def _event_phrase(raw):
             return "new activity"
         return "something new came in"
     if low.startswith("quiet_exemption:broken"):
-        return "something went wrong, I am fixing it"
+        return "something went wrong"
     if " -> " in c:
         new_val = c.rsplit(" -> ", 1)[1]
     elif ":" in c:
@@ -148,18 +148,19 @@ def _event_phrase(raw):
         new_val = c
     vlow = new_val.strip().lower()
     if not _is_negative_value(vlow):
+        # Report failures first so "fixing failed" is never read as "I am fixing it".
+        if re.search(r"\bproblem\b|\bfail(?:s|ed|ure|ing)?\b|\bbroken\b|\berror\b|\bemergency\b", vlow):
+            return "something went wrong"
+        if re.search(r"\bblocked\b|\bconflict(?:s|ed|ing)?\b", vlow):
+            return "a pull request is blocked"
         if re.search(r"\bfix(?:ing|ed)?\b", vlow):
             if re.search(r"\bstart(?:ed|ing)?\b", vlow) or re.search(r"\bfixing\b", vlow):
                 return "I am fixing it"
             if re.search(r"\bfixed\b", vlow):
                 return "it is fixed"
-        if re.search(r"\bblocked\b|\bconflict(?:s|ed|ing)?\b", vlow):
-            return "a pull request is blocked"
-        if re.search(r"\bproblem\b|\bfail(?:s|ed|ure|ing)?\b|\bbroken\b|\berror\b|\bemergency\b", vlow):
-            return "something went wrong, I am fixing it"
         if re.search(r"\breview(?:ed)?\b|\bverdict\b", vlow):
             return "a pull request was reviewed"
-        if re.search(r"\bmerge(?:d)?\b", vlow):
+        if re.search(r"\bmerged\b", vlow):
             return "a pull request went through"
     phrase = _change_phrase(c)
     return phrase or "something changed"
@@ -1418,8 +1419,10 @@ class WakeEngine:
         progress = boss_progress_line(changes)
         boss_line = boss_event_line(changes)
         marker = report_marker(changes, event_id)
-        if boss_line and marker and marker == self.last_report_marker:
-            # Event-driven: the reported state did not change since the last delivered line.
+        if is_timer and boss_line and marker and marker == self.last_report_marker:
+            # Event-driven: the timer state did not change since the last delivered line.
+            # Nudge and restart wakes are keyed by their own event id and never suppressed here.
+            self.filter.commit(snapshot)
             res = {"fired": False, "reason": reason, "suppressed": "repeat_state",
                    "changes": list(changes), "at": fmt_pt(now), "note_status": note_status,
                    "injected": False, "hidden": True, "progress_line": progress,
@@ -1505,7 +1508,7 @@ class WakeEngine:
 
     def _build_prompt(self, reason, now, note, note_status, snapshot, changes, results):
         progress = boss_progress_line(changes)
-        boss_line = boss_event_line(changes) or progress
+        boss_line = boss_event_line(changes)
         change_text = "\n".join("- " + str(c) for c in changes) if changes else "NO CHANGE since the last wake."
         hype = next((str(c) for c in changes if str(c).startswith("Hyper: ")), "")
         if hype:
@@ -1529,10 +1532,10 @@ class WakeEngine:
             f"- This wake fired because: {progress}.\n"
             "- Open your reply with ONE short plain line to Boss about what changed or what you did "
             "(a merge, a verdict, a block, queue movement), in your own words. Plain words only: no ids, "
-            "no file paths, no costs, no lists.\n"
+            "no file paths, no costs, no lists. When a required plain line is given below, use it exactly.\n"
             f"- Never reply {SILENT}, never end with {SILENT}, and never stay silent on this wake.\n"
-            f"- Required plain line (no ids, no paths, no costs, no token counts, no raw report text): "
-            f"{boss_line}\n"
+            + (f"- Required plain line (no ids, no paths, no costs, no token counts, no raw report text): "
+               f"{boss_line}\n" if boss_line else "")
 
         )
 

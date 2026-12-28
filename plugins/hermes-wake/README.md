@@ -130,10 +130,14 @@ felt nothing was worth telling, and the gateway drops machinery turns that end w
 token. The fix in code forbids the silence token, embeds the exact required plain line in the
 prompt and meta (`boss_line`), and returns `suppressed: repeat_state` when the persisted
 `last_report_marker` matches the last delivered state, so a repeated state stays silent across
-restarts. Event lines come from a fixed phrase table (`boss_event_line`), never raw report text,
-so ids, paths, costs and token counts cannot leak. Tests: `tests/test_wake_event_report.py`
+restarts. Repeat suppression applies only to timer state wakes; nudge and restart wakes are
+keyed by their own event id and always fire. Event lines come from a fixed phrase table
+(`boss_event_line`), never raw report text, so ids, paths, costs and token counts cannot leak.
+The phrases are: "something went wrong" for a problem or failed step, "I am fixing it" for a
+fix started, "it is fixed", "a pull request was reviewed", "a pull request went through" (only
+the word merged), "a pull request is blocked". Tests: `tests/test_wake_event_report.py`
 (changed state emits the plain line, unchanged state emits nothing, marker persistence, no
-leaks) and `tests/test_wake_progress.py`.
+leaks, distinct nudge events both fire) and `tests/test_wake_progress.py`.
 
 Every fired wake still must tell Boss something, even when he did not ask:
 - the wake prompt names the progress point and requires the reply to open with ONE short plain

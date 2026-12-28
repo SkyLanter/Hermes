@@ -90,16 +90,18 @@ class EventReportTest(B.EngineBase):
 
     def test_3_event_phrases_cover_problem_fix_and_pr_moves(self):
         cases = [
-            ("quiet_exemption:broken", "something went wrong, I am fixing it"),
-            ("jobs.state: working -> problem", "something went wrong, I am fixing it"),
+            ("quiet_exemption:broken", "something went wrong"),
+            ("jobs.state: working -> problem", "something went wrong"),
             ("jobs.state: open -> fix started", "I am fixing it"),
             ("jobs.state: open -> fixing", "I am fixing it"),
+            ("jobs.state: open -> fixing failed", "something went wrong"),
             ("jobs.state: fixing -> fixed", "it is fixed"),
             ("prs.state: open -> reviewed", "a pull request was reviewed"),
             ("prs.state: open -> merged", "a pull request went through"),
             ("prs.state: open -> blocked", "a pull request is blocked"),
             ("prs.state: open -> merge conflict", "a pull request is blocked"),
-            ("prs.state: open -> merge failed", "something went wrong, I am fixing it"),
+            ("prs.state: open -> merge failed", "something went wrong"),
+            ("prs.state: open -> ready to merge", "something changed"),
             ("prs.state: open -> not fixed", "something changed"),
         ]
         for raw, want in cases:
@@ -139,6 +141,26 @@ class EventReportTest(B.EngineBase):
         self.assertFalse(repeat["fired"])
         self.assertEqual(repeat["suppressed"], "repeat_state")
         self.assertEqual(len(sink2.calls), 0)
+
+    def test_6_distinct_nudge_events_with_same_text_both_fire(self):
+        now = [B.pt_ts(20, 0)]
+        e = self.engine_for(self.sink, now)
+        e.poll()  # prime baseline
+        first = e._fire("nudge:ev-1", now[0] + 60, False, changes=["nudge:handoff"], event_id="ev-1")
+        second = e._fire("nudge:ev-2", now[0] + 120, False, changes=["nudge:handoff"], event_id="ev-2")
+        self.assertTrue(first["fired"])
+        self.assertTrue(second["fired"])
+        self.assertEqual(second["boss_line"], "new work in the queue")
+        self.assertEqual(len(self.sink.calls), 2)
+
+    def test_7_prompt_without_event_line_has_no_required_line(self):
+        now = [B.pt_ts(20, 0)]
+        e = self.engine_for(self.sink, now)
+        prompt = e._build_prompt("timer", now[0], None, "", {}, [], "")
+        self.assertNotIn("Required plain line", prompt)
+        prompt2 = e._build_prompt("timer", now[0], None, "", {}, ["prs.state: open -> merged"], "")
+        self.assertIn("Required plain line", prompt2)
+        self.assertIn("a pull request went through", prompt2)
 
 
 if __name__ == "__main__":
