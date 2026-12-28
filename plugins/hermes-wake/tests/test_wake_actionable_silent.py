@@ -220,6 +220,12 @@ class ActionableWakeTest(unittest.TestCase):
         self.assertEqual(E.actionable_items(["nudge:jobdir_state:job job-a state queued->running"]), [])
         self.assertEqual(E.actionable_items(["nudge:result_state:result W-2 state running->done"]), [])
         self.assertTrue(E.actionable_items(["nudge:jobdir_state:job job-a state queued->blocked"]))
+        # bare structured state-key lines (no arrow) are still classified by their state token
+        self.assertEqual(E.actionable_items(["nudge:result_state:result W-2 done"]), [])
+        self.assertEqual(E.actionable_items(["nudge:result_state:result W-2 passed"]), [])
+        self.assertEqual(E.actionable_items(["nudge:jobdir_state:job job-a finished"]), [])
+        self.assertTrue(E.actionable_items(["nudge:result_state:result W-2 failed"]))
+        self.assertTrue(E.actionable_items(["nudge:jobdir_state:job job-a blocked"]))
         self.assertTrue(E.actionable_items(["resultwatch.job:W-9 job:state: (absent) -> blocked"]))
         # successful result is informational, failing verdict is actionable
         self.assertEqual(E.actionable_items(["result:W-2 done"]), [])

@@ -1109,6 +1109,7 @@ _VERDICT_CHANGE_RE = re.compile(
     r"\bverdict\s*[:=]?\s*\(?([a-z][a-z0-9_-]*)\)?\s*(?:->|\u2192|\bto\b)\s*\(?([a-z][a-z0-9_-]*)\)?",
     re.I)
 _VERDICT_RE = re.compile(r"\bverdict\s*(?:added)?\s*[:=]\s*([a-z][a-z0-9_-]*)", re.I)
+_STRUCTURED_STATE_KEY_RE = re.compile(r"\b(?:result_state|jobdir_state)\s*[:=]", re.I)
 _DEVICE_DIFF_RE = re.compile(r"^(?:nudge:)?devices\.devices\.([^:]+):\s*(.*?)\s*->\s*(.*)$")
 _QUEUED_DIFF_RE = re.compile(r"^(?:nudge:)?router\.queued:\s*(\d+)\s*->\s*(\d+)\s*$", re.I)
 
@@ -1152,6 +1153,25 @@ def _hyper_needs_action(change):
         return False
     body = low.split(":", 1)[1].strip()
     return body.startswith("needs ") or "(failed)" in body
+
+
+def _structured_key_needs_action(change):
+    """Bare result_state:/jobdir_state: change line: classify by its structured state token.
+
+    Produced state-change chips carry 'state old->new', which is handled earlier; this covers
+    a bare structured key line such as 'nudge:jobdir_state:job job-a blocked' without ever
+    inspecting free prose words.
+    """
+    if not _STRUCTURED_STATE_KEY_RE.search(str(change or "")):
+        return False, False
+    tokens = re.findall(r"[a-z0-9_-]+", str(change or "").lower())
+    for tok in reversed(tokens):
+        clean = _clean_state(tok)
+        if clean in _TERMINAL_STATES:
+            return False, True
+        if clean in _ACTIONABLE_STATES:
+            return True, True
+    return False, True
 
 
 def _result_heading_item(change):
@@ -1239,6 +1259,11 @@ def actionable_items(changes, snapshot=None, note=None, today=None):
         verdict = _verdict_of(c)
         if verdict is not None:
             if _clean_state(verdict) in _ACTIONABLE_VERDICTS:
+                add(c)
+            continue
+        needs, is_key = _structured_key_needs_action(c)
+        if is_key:
+            if needs:
                 add(c)
             continue
         if "->" in c:
