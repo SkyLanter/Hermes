@@ -401,6 +401,10 @@ def merge_gate_reason(rec, pr, sha, cfg):
         return "merge conflict: PR is not mergeable"
     if mergeable_state != "MERGEABLE":
         return "mergeable status unknown"
+    merge_state = str(pr.get("mergeStateStatus") or "").strip().upper()
+    if merge_state in ("UNKNOWN", "DIRTY"):
+        # mergeStateStatus UNKNOWN/DIRTY is ambiguous while GitHub settles: wait, never block.
+        return "mergeable status unknown"
     sig_problem = review_signature_problem(pr.get("body"), sha)
     if sig_problem:
         return sig_problem

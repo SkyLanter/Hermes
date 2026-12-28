@@ -1334,6 +1334,10 @@ class CliContractTests(LoopTestBase):
         self.assertEqual(eng.merge_gate_reason(rec, dict(pr, mergeable=True), SHA_A, cfg), None)
         self.assertEqual(eng.merge_gate_reason(rec, dict(pr, mergeable=False), SHA_A, cfg),
                          "merge conflict: PR is not mergeable")
+        self.assertEqual(eng.merge_gate_reason(rec, dict(pr, mergeStateStatus="UNKNOWN"), SHA_A, cfg),
+                         "mergeable status unknown")
+        self.assertEqual(eng.merge_gate_reason(rec, dict(pr, mergeStateStatus="DIRTY"), SHA_A, cfg),
+                         "mergeable status unknown")
         # short SHA prefixes never satisfy the signature check: the full 40 character SHA is required
         self.assertEqual(eng.review_signature_problem(_sig_body(SHA_A[:7]), SHA_A),
                          "review signature commit does not match head sha")

@@ -1314,7 +1314,7 @@ class LiveAdapters:
         # Never merge a conflicting PR, and never merge without a valid review signature on this SHA.
         try:
             info = json.loads(_gh(self.repo_dir, self.gh_repo,
-                                  ["pr", "view", str(pr), "--json", "mergeable,body,headRefOid"]))
+                                  ["pr", "view", str(pr), "--json", "mergeable,mergeStateStatus,body,headRefOid"]))
         except (ValueError, TypeError):
             info = None
         if not isinstance(info, dict):
@@ -1331,7 +1331,7 @@ class LiveAdapters:
             try:
                 again = json.loads(_gh(self.repo_dir, self.gh_repo,
                                        ["pr", "view", str(pr),
-                                        "--json", "mergeable,body,headRefOid"]))
+                                        "--json", "mergeable,mergeStateStatus,body,headRefOid"]))
             except (ValueError, TypeError):
                 break
             if isinstance(again, dict):
@@ -1351,6 +1351,11 @@ class LiveAdapters:
             return MergeOutcome(False, None,
                                 "merge blocked: PR #%d mergeable status unknown (mergeable=%r); "
                                 "retry the merge later" % (pr, info.get("mergeable")))
+        merge_state = str(info.get("mergeStateStatus") or "").strip().upper()
+        if merge_state in ("UNKNOWN", "DIRTY"):
+            return MergeOutcome(False, None,
+                                "merge blocked: PR #%d mergeable status unknown (mergeStateStatus=%r); "
+                                "retry the merge later" % (pr, info.get("mergeStateStatus")))
         info_sha = str(info.get("headRefOid") or "").strip()
         if info_sha != sha:
             return MergeOutcome(False, None,
