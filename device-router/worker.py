@@ -67,9 +67,27 @@ class MEMSTAT(ctypes.Structure):
 
 
 def ram_pct() -> float:
-    m = MEMSTAT(); m.dwLength = ctypes.sizeof(MEMSTAT)
-    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
-    return round(100.0 * (1 - m.ullAvailPhys / m.ullTotalPhys), 1)
+    """Real physical RAM used percent. Uses the Win32 API on Windows and /proc/meminfo elsewhere so
+    the state/poll logic tests also run on non-Windows hosts (no ctypes.windll there)."""
+    if os.name == "nt":
+        m = MEMSTAT(); m.dwLength = ctypes.sizeof(MEMSTAT)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+        return round(100.0 * (1 - m.ullAvailPhys / m.ullTotalPhys), 1)
+    try:
+        vals = {}
+        with open("/proc/meminfo", encoding="ascii", errors="replace") as f:
+            for line in f:
+                k, _, rest = line.partition(":")
+                parts = rest.split()
+                if parts:
+                    vals[k.strip()] = float(parts[0])
+        total = vals.get("MemTotal") or 0.0
+        avail = vals.get("MemAvailable", vals.get("MemFree", 0.0))
+        if total > 0:
+            return round(100.0 * (1 - avail / total), 1)
+    except Exception:
+        pass
+    return 0.0
 
 
 def pid_alive(pid) -> bool:
@@ -1395,22 +1413,28 @@ def _b5_hold_after_reject(key: str, s: dict) -> bool:
 ALLOWED_JOB_PROFILES = ("hermes-slave", "hermes-tune")
 
 
+class ProfileRefused(ValueError):
+    """A worker-config (job_profile) refusal. Unlike brief-specific ValueErrors from start_job
+    (bad provider pin, malformed swarm sidecar, unreadable brief), this is queue-wide: run_cycle
+    logs CONFIG-FAIL and stops starting new jobs until the profile is fixed."""
+
+
 def resolve_job_profile(cfg: dict) -> str:
     """F3-3 + C5: the Hermes profile every job runs in is chosen by config (worker.json "job_profile").
     Refuses missing/empty/invalid names, the default profile and anything outside the narrow
     allowlist ALLOWED_JOB_PROFILES, so a job can never fall back to Retarded Hermes or an unplanned
-    profile; the brief stays queued (ValueError -> CONFIG-FAIL, never marked failed)."""
+    profile; the brief stays queued (ProfileRefused -> CONFIG-FAIL, never marked failed)."""
     raw = cfg.get("job_profile") if isinstance(cfg, dict) else None
     prof = raw.strip() if isinstance(raw, str) else ""
     if not prof:
-        raise ValueError("job_profile is required in worker config; refusing to fall back to the default profile")
+        raise ProfileRefused("job_profile is required in worker config; refusing to fall back to the default profile")
     if prof.lower() == "default":
-        raise ValueError("job_profile 'default' is refused (would run jobs in Retarded Hermes); set a named profile")
+        raise ProfileRefused("job_profile 'default' is refused (would run jobs in Retarded Hermes); set a named profile")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", prof):
-        raise ValueError(f"job_profile {prof!r} is not a valid profile name")
+        raise ProfileRefused(f"job_profile {prof!r} is not a valid profile name")
     if prof not in ALLOWED_JOB_PROFILES:
-        raise ValueError(f"job_profile {prof!r} is not in the allowed job-profile allowlist "
-                         f"{list(ALLOWED_JOB_PROFILES)}; refusing (brief stays queued)")
+        raise ProfileRefused(f"job_profile {prof!r} is not in the allowed job-profile allowlist "
+                             f"{list(ALLOWED_JOB_PROFILES)}; refusing (brief stays queued)")
     return prof
 
 
@@ -2139,7 +2163,7 @@ def run_cycle() -> None:
                     log(f"REASONING-HOLD {b.stem}: {e}; brief stays queued")
                     _B5_HOLD_LOGGED[b.stem] = time.time()
                 break
-            except ValueError as e:
+            except ProfileRefused as e:
                 # F3-3 profile refusal: never mark the job failed or delete its brief; leave it queued
                 log(f"CONFIG-FAIL {b.stem}: {e}; brief stays queued")
                 break

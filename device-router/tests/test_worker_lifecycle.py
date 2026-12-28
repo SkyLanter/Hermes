@@ -27,6 +27,9 @@ Covers:
   R. an adopted job whose root exits before cleanup still has its orphaned child swept (recorded tree)
   S. an unexpected start_job exception is counted per key and does not shelve the brief on try 1
   T. an unexpected start_job exception repeated to the limit writes a failed state and sets aside
+  U. a brief-specific ValueError from start_job is counted per key, never CONFIG-FAIL queue block
+  V. a job_profile refusal (ProfileRefused) still blocks the whole queue (CONFIG-FAIL)
+  W. ram_pct works on non-Windows hosts (no unconditional ctypes.windll)
 """
 import ctypes
 import importlib.util
@@ -622,6 +625,52 @@ class TestLifecycleLogic(WorkerLifecycleBase):
         self.assertFalse(bad.exists(), "brief must leave the inbox at the limit")
         self.assertTrue((w.INBOX / "set-aside" / (key + ".md")).exists(), "brief must be set aside, never deleted")
         self.assertNotIn(key, w.LAUNCH_ATTEMPTS)
+
+    def test_u_brief_specific_valueerror_does_not_block_queue(self):
+        w = self.w
+        (w.CFG).write_text(json.dumps(self.cfg), encoding="utf-8")
+        bad_key, good_key = "wc-valerr-1", "wc-valerr-good-1"
+        bad = self._brief(bad_key)
+        os.utime(bad, (time.time() - 20, time.time() - 20))
+        good = self._brief(good_key)
+        real_start = w.start_job
+        def value_err_start(key, b, cfg):
+            if key == bad_key:
+                raise ValueError("provider_pin.json is refused: nebius is never allowed")
+            return real_start(key, b, cfg)
+        w.start_job = value_err_start
+        w.build_hermes_cmd = lambda cfg, text, d: [sys.executable, "-c", "import time; time.sleep(30)"]
+        w.run_cycle()
+        self.assertTrue(bad.exists(), "bad brief stays queued after a brief-specific ValueError")
+        self.assertEqual(w.LAUNCH_ATTEMPTS.get(bad_key), 1)
+        self.assertFalse((w.STATE / (bad_key + ".json")).exists(),
+                         "no failed state before the attempt limit")
+        self.assertIn(good_key, w.RUNNING,
+                      "a brief-specific ValueError must not block the next good brief")
+        p = w.RUNNING.pop(good_key)
+        p.kill()
+        try:
+            p.wait(timeout=5)
+        except Exception:
+            pass
+
+    def test_v_profile_refusal_still_blocks_the_whole_queue(self):
+        w = self.w
+        bad_cfg = dict(self.cfg, job_profile="")
+        (w.CFG).write_text(json.dumps(bad_cfg), encoding="utf-8")
+        key = "wc-profref-1"
+        b = self._brief(key)
+        w.build_hermes_cmd = lambda cfg, text, d: [sys.executable, "-c", "import time; time.sleep(30)"]
+        w.run_cycle()
+        self.assertTrue(b.exists(), "brief must stay queued when job_profile is refused")
+        self.assertFalse(w.RUNNING, "no job may start when job_profile is refused")
+
+    def test_w_ram_pct_works_without_ctypes_windll(self):
+        w = self.w
+        v = w.ram_pct()
+        self.assertIsInstance(v, float)
+        self.assertGreaterEqual(v, 0.0)
+        self.assertLessEqual(v, 100.0)
 
     def test_p_finalize_keeps_running_key_when_state_save_fails(self):
         w = self.w
