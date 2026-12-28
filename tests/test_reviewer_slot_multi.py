@@ -1257,5 +1257,25 @@ class SuffixedAndDotClaudeIds(unittest.TestCase):
                 argv, stdin = rr.command(cfg, pf)
             self.assertEqual(argv[argv.index("--model") + 1], "claude-opus-5-6", model)
 
+    def test_provider_prefixed_decimal_version_keeps_full_version(self):
+        import tempfile
+        from pathlib import Path
+        cases = (
+            ("us.anthropic.claude-opus-5.6", "claude-opus-5-6"),
+            ("claude-opus-5.6", "claude-opus-5-6"),
+            ("anthropic.claude-sonnet-5.6", "claude-sonnet-5-6"),
+            ("us.anthropic.claude-opus-5.6:thinking", "claude-opus-5-6"),
+            ("anthropic/claude-opus-5.6", "claude-opus-5-6"),
+        )
+        for model, want in cases:
+            self.assertEqual(reviewer_slot.claude_cli_id(model), want, model)
+            self.assertTrue(reviewer_slot.model_fits(model, "claude-cli"), model)
+            cfg = {"provider": "claude-cli", "model": model, "cli": reviewer_slot.CLAUDE_EXE}
+            with tempfile.TemporaryDirectory() as d:
+                pf = Path(d) / "prompt.md"
+                pf.write_text("hi", encoding="utf-8")
+                argv, stdin = rr.command(cfg, pf)
+            self.assertEqual(argv[argv.index("--model") + 1], want, model)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

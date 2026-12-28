@@ -112,18 +112,22 @@ def is_claude_model(model):
     return False
 
 
+CLAUDE_ID_RE = re.compile(
+    r"(?:claude-(?:opus|sonnet|haiku|fable)-[\d.-]+|claude-[a-z0-9.-]+"
+    r"|(?:opus|sonnet|haiku|fable)(?:-\d+(?:[.-]\d+)*)?)",
+    re.IGNORECASE)
+
+
 def claude_cli_id(model):
-    """Canonical Claude CLI model id for a name, including provider/dot prefixed and :suffixed ids."""
+    """Canonical Claude CLI model id for a name, including provider/dot prefixed and :suffixed ids.
+    Provider prefixes (e.g. 'us.anthropic.', 'anthropic/') are stripped without cutting a decimal
+    model version, so 'us.anthropic.claude-opus-5.6' -> 'claude-opus-5-6'."""
     raw = str(model or "").strip().lower()
-    m = raw.rsplit("/", 1)[-1]
-    m = m.split(":", 1)[0]
-    if m.startswith("anthropic."):
-        m = m.split(".", 1)[1]
-    if CLAUDE_RE.match(m):
-        return m.replace(".", "-") if m.startswith("claude-") else claude_alias(m)
-    for part in re.split(r"[/:.]+", raw):
-        if part and (CLAUDE_RE.match(part) or re.match(r"^(?:opus|sonnet|haiku|fable|claude)(?![a-z])", part)):
-            return part.replace(".", "-") if part.startswith("claude-") else claude_alias(part)
+    m = raw.rsplit("/", 1)[-1].split(":", 1)[0]
+    hit = CLAUDE_ID_RE.search(m)
+    if hit:
+        part = hit.group(0)
+        return part.replace(".", "-") if part.startswith("claude-") else claude_alias(part)
     return claude_alias(m)
 
 
