@@ -64,7 +64,7 @@ _ZERO_FAIL_COUNT_RE = re.compile(
     r"|\b(?:zero|no)\s+(?:fail|fails|failed|failure|failures|failed\s+tests?|test\s+failures?)\b"
 )
 _PAREN_COUNTS_RE = re.compile(
-    r"(?i)\b(?:failed|fail|fails|failure|failures)\s*\(\s*((?:(?:failures?|errors?|skipped?)\s*[:=]?\s*\d+\s*,?\s*)+)\)"
+    r"(?i)\b(?:failed|fail|fails|failure|failures)\s*\(\s*((?:(?:(?:failures?|errors?|skipped?)\s*[:=]?\s*\d+|\d+\s+(?:failures?|failed|errors?|skipped?))\s*,?\s*)+)\)"
 )
 _FAIL_TOKEN_RE = re.compile(r"(?i)\b(?:fail|failed)\b")
 
@@ -80,13 +80,17 @@ def _strip_zero_failure_counts(line: str) -> str:
 
 def _heading_reports_failure(line: str) -> bool:
     """A heading reports failure only when a real failure word remains after zero counts are dropped."""
-    cleaned = _strip_zero_failure_counts(line)
+    cleaned = _strip_zero_failure_counts(_strip_inline_code_spans(line))
     return bool(_FAIL_TOKEN_RE.search(cleaned))
 
 
 def _line_reports_failure(line: str) -> bool:
-    """A body line reports failure only on explicit failure wording; zero counts and result headings pass."""
-    cleaned = _strip_zero_failure_counts(line)
+    """A body line reports failure only on explicit failure wording; zero counts and result headings pass.
+
+    Backticked inline code is exempt, like in the wording check, so a passing report can quote a
+    literal example such as `FAILED 0` or `FAILED tests/x.py` without tripping the gate.
+    """
+    cleaned = _strip_zero_failure_counts(_strip_inline_code_spans(line))
     if not cleaned.strip():
         return False
     return bool(_SUMMARY_FAIL_RE.search(cleaned) or re.search(r"\bFAILED\b", cleaned))
