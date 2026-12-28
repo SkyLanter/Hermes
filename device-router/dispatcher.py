@@ -145,6 +145,8 @@ def has_remote_ssh(dev):
         return False
     if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in s):
         return False
+    if not re.fullmatch(r"[A-Za-z0-9._@:\[\]-]+", s):
+        return False  # shell metacharacters (; & | $ ` < > quotes) never belong in an ssh target
     # Exact ssh/scp target grammar: [user@]host with at most one '@', no ':port' anywhere
     # (ports would need -p flags; scp would read text before the first colon as the host, which
     # could turn 'scar:22:33' or '127.0.0.1:22@nuc2' into a forbidden/head target).

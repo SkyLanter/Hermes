@@ -1799,7 +1799,9 @@ class TestConfigSanitize(unittest.TestCase):
     def test_75_ssh_target_validation_rejects_options_and_whitespace(self):
         for bad in ({}, {"ssh": "-oProxyCommand=calc"}, {"ssh": "nuc2 -oProxyCommand=calc"},
                     {"ssh": "nuc2\tx"}, {"ssh": "nuc2\n"}, {"ssh": " nuc2"}, {"ssh": "nuc2 "},
-                    {"ssh": "nuc2\x00"}):
+                    {"ssh": "nuc2\x00"}, {"ssh": "nuc2;calc"}, {"ssh": "nuc2&calc"},
+                    {"ssh": "nuc2|calc"}, {"ssh": "nuc2$(calc)"}, {"ssh": "nuc2`calc`"},
+                    {"ssh": "nuc2>out"}, {"ssh": "nuc2'calc"}, {"ssh": 'nuc2"calc'}):
             self.assertFalse(disp.has_remote_ssh(bad), bad)
             self.assertIsNone(disp.report("nuc2", bad), bad)
             self.assertFalse(disp.push_brief("nuc2", bad, "k", "src"), bad)
