@@ -173,12 +173,20 @@ Delivery no longer depends on the hidden turn repeating the line:
   `WAKE_BOSS_LINE: NONE` when the wake has no Boss line). The required-line wording stays and
   now says the gateway sends the exact line after the turn even if the reply is `[SILENT]`.
 - Core guard (`patches/hermes-agent/wake-boss-line-delivery/`): `wake_line_guard.py` +
-  `gateway_turn_persistence.patch` run at the gateway delivery seam
-  (`_hmwa_shape_agent_response`). A wake with a required line delivers exactly that line once
-  (silent `[SILENT]`, empty, altered or exact reply), and a wake with no line sends nothing.
-  The root cause quotes of the installed core (silence tokens dropped for machinery turns,
-  `inject_message` without a `hidden` keyword) and the dry-run evidence are in that folder's
-  `README.md` and `EVIDENCE-NUC2.md`.
+  `gateway_turn_persistence.patch` + `gateway_run_turn.patch` +
+  `gateway_run_turn_runner.patch` run at the gateway delivery seam
+  (`_hmwa_shape_agent_response`). The guard reads the turn's CURRENT inbound text
+  (`prepared.message_text` passed as `inbound_text`) and the event's `internal` flag, never
+  `history` (history is the transcript from before this message, so it lacks the current
+  wake prompt and can hold an older wake prompt). Only an internal turn whose inbound text
+  starts with `[WAKE ` is touched. A wake with a required line delivers exactly that line
+  once (silent `[SILENT]`, empty, altered or exact reply), a wake with no line sends
+  nothing, and a later normal user message is untouched. Streaming is skipped for wake
+  prompts so the hidden turn cannot send text before the guard runs. The root cause quotes
+  of the installed core (silence tokens dropped for machinery turns, `inject_message`
+  without a `hidden` keyword, current message not in history) and the dry-run evidence are
+  in that folder's `README.md`, `EVIDENCE-NUC2.md` (round 1) and
+  `EVIDENCE-NUC3-ROUND2.md` (round 2).
 - Live core compatibility: `CtxHost.inject_hidden` tries `hidden=True`; on the installed core
   (1.0.6+, no `hidden` keyword) it falls back to the plain plugin injection, which the gateway
   runs as an internal machinery event (`gateway/run_plugin_injection.py` `internal=True`),

@@ -241,10 +241,11 @@ class DeliveryToChatTest(B.EngineBase):
                             state_path=str(state_path or (self.dir / "delivery-state.json")))
 
     def _deliver_through_guard(self, prompt, model_reply, intentional_silence):
-        """Model the gateway delivery seam: guard runs, then a non-silent text is sent once."""
+        """Model the gateway delivery seam: the wake prompt is the CURRENT inbound text and
+        history holds only earlier turns, so the guard reads it from inbound_text."""
         sends = []
-        verdict = G.apply_wake_line_guard([{"role": "user", "content": prompt}],
-                                          model_reply, intentional_silence)
+        verdict = G.apply_wake_line_guard(prompt, model_reply, intentional_silence,
+                                          is_internal=True)
         response, silent = verdict if verdict is not None else (model_reply, intentional_silence)
         if not silent and response:
             sends.append(response)
@@ -335,6 +336,13 @@ class DeliveryToChatTest(B.EngineBase):
         e = self.engine_for(self.sink, now)
         prompt = e._build_prompt("timer", now[0], None, "", {}, [], "")
         self.assertEqual(self._deliver_through_guard(prompt, "[SILENT]", True), [])
+
+    def test_15_normal_message_after_a_wake_is_never_replaced_or_blanked(self):
+        """Prior wake prompts live in history; a later user turn must pass through untouched."""
+        self.assertIsNone(G.apply_wake_line_guard(
+            "hey, what is the status?", "all good", False, is_internal=False))
+        self.assertIsNone(G.apply_wake_line_guard(
+            "hey, what is the status?", "all good", False, is_internal=True))
 
 
 if __name__ == "__main__":

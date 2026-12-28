@@ -15,12 +15,18 @@ dropped by the gateway whenever the model answers with the silence marker (``[SI
 internal (machinery) turn, so nothing is delivered.
 
 ``apply_wake_line_guard`` is called from that same delivery seam, after silence/response
-normalization and before the response leaves for the chat:
+normalization and before the response leaves for the chat. It reads the CURRENT inbound
+text of the turn (``prepared.message_text``) and the event's internal flag. It must NOT
+look at ``history``: at this seam ``history`` is the transcript from BEFORE the current
+message, so the wake prompt is not in it, and the last user entry in it can be an old
+wake prompt from an earlier turn.
 
-- a wake turn WITH a required line always yields exactly that line, whatever the model
-  wrote (silent marker, empty, altered, or the exact line): the line goes out once and
-  never twice;
-- a wake turn with NO required line yields no response and is marked silent: no send.
+- an internal turn whose current inbound text starts with the wake prefix and carries a
+  required line always yields exactly that line, whatever the model wrote (silent marker,
+  empty, altered, or the exact line): the line goes out once and never twice;
+- an internal wake turn with NO required line yields no response and is marked silent: no
+  send;
+- any other turn (not internal, or not a wake prompt) is returned as ``None``: untouched.
 
 Stdlib only, no imports from the rest of the core, so it can be copied next to
 ``hermes_dir_acl.py`` at the hermes-agent root.
@@ -52,30 +58,22 @@ def parse_wake_line(prompt):
     return True, ""
 
 
-def wake_prompt_from_history(history):
-    """Return the wake prompt text for this turn, or None when the turn is not a wake."""
-    for msg in reversed(history or []):
-        if not isinstance(msg, dict) or msg.get("role") != "user":
-            continue
-        content = msg.get("content")
-        if isinstance(content, str):
-            if content.lstrip().startswith(WAKE_PROMPT_PREFIX):
-                return content
-            return None
-    return None
-
-
-def apply_wake_line_guard(history, response, intentional_silence):
+def apply_wake_line_guard(inbound_text, response, intentional_silence, is_internal=False):
     """Return ``(response, intentional_silence)`` for a wake turn, else None (untouched).
+
+    ``inbound_text`` is the CURRENT turn's inbound message text (whole text or first text
+    part), and ``is_internal`` is the gateway event's internal/machinery flag. Only an
+    internal turn whose inbound text starts with the wake prefix is touched.
 
     With a required line the final chat text is exactly that line and the turn is not
     silent, even when the model replied with a silence marker, an empty string or a
     different sentence. With no required line the turn is silent and sends nothing.
     """
-    prompt = wake_prompt_from_history(history)
-    if prompt is None:
+    if not is_internal:
         return None
-    _is_wake, line = parse_wake_line(prompt)
+    is_wake, line = parse_wake_line(inbound_text)
+    if not is_wake:
+        return None
     if line:
         return line, False
     return "", True

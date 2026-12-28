@@ -23,6 +23,18 @@ def wake_prompt(line):
             "- Required plain line: " + (line or "") + "\n")
 
 
+# At the real delivery seam ``history`` is the transcript from BEFORE the current message,
+# so the wake prompt is in ``inbound_text`` only and never in ``history``.
+PRIOR_HISTORY = [
+    {"role": "user", "content": "hi"},
+    {"role": "assistant", "content": "hello"},
+]
+OLD_WAKE_ENDED_HISTORY = PRIOR_HISTORY + [
+    {"role": "user", "content": wake_prompt("something went wrong")},
+    {"role": "assistant", "content": "something went wrong"},
+]
+
+
 class ParseTests(unittest.TestCase):
     def test_parse_required_line(self):
         self.assertEqual(g.parse_wake_line(wake_prompt("a pull request went through")),
@@ -37,23 +49,16 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(g.parse_wake_line(None), (False, ""))
         self.assertEqual(g.parse_wake_line("tell me about WAKE_BOSS_LINE: x"), (False, ""))
 
-    def test_history_finds_last_user_prompt(self):
-        hist = [{"role": "user", "content": "hi"},
-                {"role": "assistant", "content": "hello"},
-                {"role": "user", "content": wake_prompt("something went wrong")}]
-        self.assertTrue(g.wake_prompt_from_history(hist).startswith("[WAKE "))
-        self.assertIsNone(g.wake_prompt_from_history([{"role": "user", "content": "hi"}]))
-        self.assertIsNone(g.wake_prompt_from_history([]))
-
 
 class DeliveryGuardTests(unittest.TestCase):
     def test_changed_state_silence_marker_still_sends_line_once(self):
-        """The model ends the wake turn with [SILENT]: the chat send gets the line once."""
+        """Model ends the wake turn with [SILENT]: the chat send gets the line once."""
         prompt = wake_prompt("a pull request went through")
         sends = []
 
-        def deliver(history, response, intentional_silence):
-            verdict = g.apply_wake_line_guard(history, response, intentional_silence)
+        def deliver(inbound_text, response, intentional_silence, is_internal=True):
+            verdict = g.apply_wake_line_guard(inbound_text, response, intentional_silence,
+                                              is_internal=is_internal)
             if verdict is None:
                 out_response, out_silent = response, intentional_silence
             else:
@@ -61,52 +66,99 @@ class DeliveryGuardTests(unittest.TestCase):
             if not out_silent and out_response:
                 sends.append(out_response)
 
-        deliver([{"role": "user", "content": prompt}], "[SILENT]", True)
+        deliver(prompt, "[SILENT]", True)
         self.assertEqual(sends, ["a pull request went through"])
+        self.assertEqual(len(sends), 1)
+
+    def test_changed_state_with_prior_only_history_still_sends_line(self):
+        """Reproduces the real seam: history has no wake prompt, only inbound_text does."""
+        verdict = g.apply_wake_line_guard(
+            wake_prompt("a pull request went through"), "[SILENT]", True, is_internal=True)
+        self.assertEqual(verdict, ("a pull request went through", False))
+        # history is not consulted at all, so a prior-only history cannot stop the line
+        self.assertFalse(any("WAKE " in str(m.get("content")) for m in PRIOR_HISTORY))
 
     def test_altered_reply_is_replaced_by_required_line(self):
         verdict = g.apply_wake_line_guard(
-            [{"role": "user", "content": wake_prompt("it is fixed")}],
-            "Done, all better now!", False)
+            wake_prompt("it is fixed"), "Done, all better now!", False, is_internal=True)
         self.assertEqual(verdict, ("it is fixed", False))
 
     def test_exact_line_is_delivered_once_not_twice(self):
-        prompt = wake_prompt("a pull request went through")
         verdict = g.apply_wake_line_guard(
-            [{"role": "user", "content": prompt}],
-            "a pull request went through", False)
+            wake_prompt("a pull request went through"), "a pull request went through", False,
+            is_internal=True)
         self.assertEqual(verdict, ("a pull request went through", False))
         # the guard replaces, it never appends, so there is one line and one send
         self.assertEqual(verdict[0].count("a pull request went through"), 1)
 
     def test_exact_line_followed_by_silence_marker_is_one_line(self):
         verdict = g.apply_wake_line_guard(
-            [{"role": "user", "content": wake_prompt("it is fixed")}],
-            "it is fixed\n\n[SILENT]", False)
+            wake_prompt("it is fixed"), "it is fixed\n\n[SILENT]", False, is_internal=True)
         self.assertEqual(verdict, ("it is fixed", False))
 
     def test_unchanged_state_no_line_sends_nothing(self):
         verdict = g.apply_wake_line_guard(
-            [{"role": "user", "content": wake_prompt(None)}],
-            "a pull request went through", False)
+            wake_prompt(None), "a pull request went through", False, is_internal=True)
         self.assertEqual(verdict, ("", True))
 
     def test_unchanged_state_no_line_even_when_model_is_silent(self):
         verdict = g.apply_wake_line_guard(
-            [{"role": "user", "content": wake_prompt(None)}], "[SILENT]", True)
+            wake_prompt(None), "[SILENT]", True, is_internal=True)
         self.assertEqual(verdict, ("", True))
 
-    def test_non_wake_turn_untouched(self):
+    def test_normal_boss_message_is_untouched(self):
         self.assertIsNone(g.apply_wake_line_guard(
-            [{"role": "user", "content": "normal boss message"}], "reply", False))
+            "normal boss message", "reply", False, is_internal=False))
+
+    def test_normal_message_after_a_wake_is_untouched(self):
+        """The prior wake prompt in history must never blank or replace a later real reply."""
+        self.assertIsNone(g.apply_wake_line_guard(
+            "hey what is the status?", "all good", False, is_internal=False))
+        # even if such a turn were internal, its inbound text is not a wake prompt
+        self.assertIsNone(g.apply_wake_line_guard(
+            "hey what is the status?", "all good", False, is_internal=True))
+
+    def test_wake_looking_text_from_a_non_internal_turn_is_untouched(self):
+        """A user message that starts with [WAKE must not trigger the guard."""
+        self.assertIsNone(g.apply_wake_line_guard(
+            wake_prompt("a pull request went through"), "minimal reply", False, is_internal=False))
 
     def test_two_different_changed_wakes_each_get_their_own_line(self):
-        h1 = [{"role": "user", "content": wake_prompt("a pull request went through")}]
-        h2 = [{"role": "user", "content": wake_prompt("something went wrong")}]
-        self.assertEqual(g.apply_wake_line_guard(h1, "[SILENT]", True)[0],
-                         "a pull request went through")
-        self.assertEqual(g.apply_wake_line_guard(h2, "[SILENT]", True)[0],
-                         "something went wrong")
+        self.assertEqual(
+            g.apply_wake_line_guard(wake_prompt("a pull request went through"), "[SILENT]", True,
+                                    is_internal=True)[0],
+            "a pull request went through")
+        self.assertEqual(
+            g.apply_wake_line_guard(wake_prompt("something went wrong"), "[SILENT]", True,
+                                    is_internal=True)[0],
+            "something went wrong")
+
+
+class RealCoreSeamTests(unittest.TestCase):
+    """Replay the exact call shape in gateway/run_turn.py + run_turn_persistence.py."""
+
+    def _shape(self, inbound_text, history, model_reply, silent, is_internal=True):
+        response, response_silent = model_reply, silent
+        verdict = g.apply_wake_line_guard(inbound_text, response, response_silent,
+                                          is_internal=is_internal)
+        if verdict is not None:
+            response, response_silent = verdict
+        return response, response_silent
+
+    def test_changed_wake_turn_sends_once_with_prior_history(self):
+        response, silent = self._shape(wake_prompt("it is fixed"), PRIOR_HISTORY,
+                                       "[SILENT]", True)
+        self.assertEqual((response, silent), ("it is fixed", False))
+
+    def test_unchanged_wake_turn_is_silent(self):
+        response, silent = self._shape(wake_prompt(None), PRIOR_HISTORY,
+                                       "a pull request went through", False)
+        self.assertEqual((response, silent), ("", True))
+
+    def test_next_user_turn_after_a_wake_is_untouched(self):
+        response, silent = self._shape("what happened?", OLD_WAKE_ENDED_HISTORY,
+                                       "here is the status", False, is_internal=False)
+        self.assertEqual((response, silent), ("here is the status", False))
 
 
 if __name__ == "__main__":
