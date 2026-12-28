@@ -56,12 +56,12 @@ class HyperTest(unittest.TestCase):
 class HiddenDeviceTest(unittest.TestCase):
     def test_head_and_forbidden_devices_are_never_watched_or_acted_on(self):
         snap = SNAP({"nuc": "offline", "scar": "offline", "acer": "offline", "nuc1": "offline",
-                     "user@scar:22": "offline", "nuc2": "offline"})
+                     "NUC 1": "offline", "user@scar:22": "offline", "nuc2": "offline", "nuc10": "offline"})
         v = HP.watch(snap)
-        self.assertEqual([g["name"] for g in v["gateways"]], ["nuc2"])
+        self.assertEqual([g["name"] for g in v["gateways"]], ["nuc10", "nuc2"], "nuc10 is a worker; head forms are hidden")
         w, acted, _ = mk()
         w.tick(snap)
-        self.assertEqual(acted, [("fix", "nuc2")])
+        self.assertEqual(acted, [("fix", "nuc10"), ("fix", "nuc2")])
         self.assertEqual(HP.watch(SNAP({"nuc3": "on"})), {"gateways": [{"name": "nuc3", "ok": True}],
                                                            "queue": [], "prs": ["#25"], "queued": 0})
 
