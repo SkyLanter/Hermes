@@ -137,6 +137,7 @@ class DispEnv:
             return True
 
         self.patch("push_brief", fake_push)
+        self.patch("run", lambda *a, **k: (0, "ABSENT", "stubbed: no real ssh in tests"))
         d = disp.D.__new__(disp.D)
         d.jobs = {j["id"]: j for j in jobs}
         d.last_launch = {}
@@ -643,7 +644,8 @@ class TestDispatcherParallel(unittest.TestCase):
         self.assertEqual(len(env.running("nuc2")), 4, "the other four pieces in the batch still launch")
         self.assertEqual(d.jobs["j0"]["state"], "queued", "the piece whose push failed stays queued")
         self.assertEqual(d.jobs["j0"]["attempt"], 0, "a failed push never counts as an attempt")
-        self.assertEqual(tries["j0"], 1, "a failed push is not retried in a tight loop inside the same tick")
+        self.assertEqual(tries["j0"], 1 + disp.LAUNCH_RETRIES,
+                         "a failed push retries automatically up to the bounded launch_retries, then stops for this tick")
         self.assertNotIn("nuc2", d.reports,
                          "the failed worker's reading is dropped and not re-read inside this same pass")
 
@@ -802,7 +804,8 @@ class TestDispatcherParallel(unittest.TestCase):
                              "default one-at-a-time mode must not run the batch path")
 
     def test_66_failed_supersede_kill_is_retried_history_recorded_once(self):
-        cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}})
+        cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}},
+                       launch_retry_delay_s=0, launch_cooldown_s=0)
         j = mkjob("j1")
         j["key"] = "j1__a0"
         env = DispEnv()
@@ -821,7 +824,7 @@ class TestDispatcherParallel(unittest.TestCase):
 
         def push(name, dev, key, src):
             pushes["n"] += 1
-            if pushes["n"] == 1:
+            if pushes["n"] <= 1 + disp.LAUNCH_RETRIES:
                 return False
             env.pushes.append((name, key))
             return True
@@ -829,7 +832,9 @@ class TestDispatcherParallel(unittest.TestCase):
         env.patch("kill_pid", fake_kill)
         env.patch("push_brief", push)
         d.tick()
-        self.assertEqual(len(env.running()), 0, "first push failed, job stays queued")
+        self.assertEqual(len(env.running()), 0, "all bounded push retries failed, job stays queued")
+        self.assertEqual(pushes["n"], 1 + disp.LAUNCH_RETRIES,
+                         "a failed push retries automatically up to the bounded launch_retries")
         d.tick()
         self.assertEqual(len(env.running()), 1, "job launches on the next tick")
         self.assertEqual(kills["n"], 2, "a failed kill is retried on the next launch attempt")
@@ -1321,15 +1326,18 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         self.assertEqual(len(env.queued()), 1)
 
     def test_93_wait_loop_rereads_worker_whose_report_was_dropped_by_failed_push(self):
-        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=1.0)
+        # launch_cooldown_s 0: the worker is not skipped after a failed push, so the wait loop re-reads
+        # nuc2's dropped report and launches the next piece in the same tick.
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=1.0,
+                       launch_retry_delay_s=0, launch_cooldown_s=0)
         jobs = [mkjob("j1", queued_at=1000), mkjob("j2", queued_at=1001)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 95})
-        state = {"failed_once": False}
+        state = {"j1_fails": 1 + disp.LAUNCH_RETRIES}
 
         def flaky_push(name, dev, key, src):
             env.pushes.append((name, key))
-            if name == "nuc2" and not state["failed_once"]:
-                state["failed_once"] = True
+            if name == "nuc2" and key.startswith("j1__") and state["j1_fails"] > 0:
+                state["j1_fails"] -= 1
                 return False
             return True
 
@@ -1339,7 +1347,7 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         self.assertLess(time.time() - t0, 1.0)
         self.assertEqual(len(env.running("nuc2")), 1, "second piece must launch once nuc2 is re-read")
         self.assertEqual(len(env.queued()), 1, "j1 failed this tick and waits for the next tick")
-        self.assertEqual([n for n, _ in env.pushes].count("nuc2"), 2)
+        self.assertEqual([n for n, _ in env.pushes].count("nuc2"), 1 + disp.LAUNCH_RETRIES + 1)
 
 
     def test_94_offline_worker_is_not_repolled_on_every_wait_pass(self):
@@ -1361,16 +1369,19 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         self.assertEqual(len(env.queued()), 1)
 
     def test_95_single_worker_whose_first_push_fails_still_launches_next_piece_in_same_tick(self):
+        # Every bounded retry for j1 fails; with launch_cooldown_s 0 nuc2 is re-read and j2 launches in
+        # the same tick.
         cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}}, batch_launch=False,
-                       dispatch_wait_s=0.01, dispatch_wait_max_s=1.0)
+                       dispatch_wait_s=0.01, dispatch_wait_max_s=1.0,
+                       launch_retry_delay_s=0, launch_cooldown_s=0)
         jobs = [mkjob("j1", queued_at=1000), mkjob("j2", queued_at=1001)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": 50})
-        state = {"failed_once": False}
+        state = {"j1_fails": 1 + disp.LAUNCH_RETRIES}
 
         def flaky_push(name, dev, key, src):
             env.pushes.append((name, key))
-            if not state["failed_once"]:
-                state["failed_once"] = True
+            if state["j1_fails"] > 0:
+                state["j1_fails"] -= 1
                 return False
             return True
 
@@ -1380,7 +1391,7 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         self.assertLess(time.time() - t0, 1.0)
         self.assertEqual(len(env.running("nuc2")), 1, "the next piece launches in the same tick after the one dropped report is re-read")
         self.assertEqual(len(env.queued()), 1, "only the piece whose push failed waits for the next tick")
-        self.assertEqual([n for n, _ in env.pushes].count("nuc2"), 2)
+        self.assertEqual([n for n, _ in env.pushes].count("nuc2"), 1 + disp.LAUNCH_RETRIES + 1)
 
     def test_96_slow_midwait_report_does_not_stall_past_wait_deadline(self):
         cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=0.3)
