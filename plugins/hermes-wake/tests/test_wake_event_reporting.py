@@ -128,6 +128,50 @@ class DeferredEventTest(EventBase):
                          "consumed direct/boss_message/timer nudge must not fire after the turn")
         self.assertEqual(len(self.sink.calls), 0)
 
+    def test_failed_nudge_delivery_is_retried_and_not_marked_seen(self):
+        good = Sink()
+        state = {"fail": True}
+
+        def flaky_sink(prompt, meta):
+            if state["fail"]:
+                return False
+            return good(prompt, meta)
+
+        now = [pt_ts(20, 0)]
+        e = E.WakeEngine(flaky_sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
+                         snapshot_provider=lambda c: dict(self.snap), state_path=str(self.dir / "s.json"))
+        e.poll()
+        e.nudge("handoff:fail.json", "fail.json")
+        e.pending[-1]["kind"] = "handoff"
+        now[0] += 1
+        failed = e.poll()
+        self.assertFalse(failed["fired"])
+        self.assertEqual(failed.get("suppressed"), "delivery_failed")
+        self.assertFalse(e.guard.is_seen("handoff:fail.json"),
+                         "failed delivery must not mark the event seen")
+        self.assertEqual(e.pending[0]["id"], "handoff:fail.json", "failed event stays queued for retry")
+        state["fail"] = False
+        now[0] += 900
+        retry = e.poll()
+        self.assertTrue(retry["fired"])
+        self.assertIn("handoff:fail.json", retry["reason"])
+        self.assertEqual(len(good.calls), 1)
+
+    def test_deferred_log_stays_bounded(self):
+        now = [pt_ts(20, 0)]
+        e = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
+                         snapshot_provider=lambda c: dict(self.snap), state_path=str(self.dir / "s.json"))
+        e.poll()
+        e.nudge("handoff:dup2.json", "dup2.json")
+        now[0] += 1
+        self.assertTrue(e.poll()["fired"])
+        e._deferred_logged = {("old:%d" % i, "duplicate_event") for i in range(512)}
+        e.nudge("handoff:dup2.json", "dup2.json")
+        now[0] += 1
+        e.poll()
+        self.assertLessEqual(len(e._deferred_logged), 512)
+        self.assertIn(("handoff:dup2.json", "duplicate_event"), e._deferred_logged)
+
     def test_reemitted_duplicate_event_logs_history_once(self):
         now = [pt_ts(20, 0)]
         e = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
@@ -460,6 +504,15 @@ class BossMessageEventIdTest(unittest.TestCase):
         l2 = W._msg_event_id("todo", now=1042.0, recent=recent, role="llm")
         self.assertNotEqual(g, g2, "a repeated gateway receipt is a new Boss message")
         self.assertEqual(g2, l2)
+
+    def test_llm_hook_repeated_call_reuses_same_id(self):
+        W = self.load_plugin()
+        recent = {}
+        g = W._msg_event_id("subs", now=2000.0, recent=recent, role="gateway")
+        first = W._msg_event_id("subs", now=2001.0, recent=recent, role="llm")
+        second = W._msg_event_id("subs", now=2003.0, recent=recent, role="llm")
+        self.assertEqual(g, first)
+        self.assertEqual(first, second, "repeat LLM hook call for one message must not mint a new event")
 
     def test_cache_prunes_to_64_entries(self):
         W = self.load_plugin()

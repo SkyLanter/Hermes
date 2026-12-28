@@ -1216,24 +1216,26 @@ class WakeEngine:
                            "at": fmt_pt(now), "injected": False, "hidden": True, "sink_calls": self.sink_calls}
                 # Log a duplicate once per (event, reason) so a re-emitted duplicate
                 # (gateway hook plus LLM hook) does not flood history on every poll.
-                dkey = (eid, why)
-                if dkey not in self._deferred_logged:
-                    self._deferred_logged.add(dkey)
-                    self.history.append(dict(blocked))
+                self._log_deferred((eid, why), blocked)
                 continue
             busy = self._turn_busy(now)
             cooling = bool(cd and self.guard.last_wake_at and now - self.guard.last_wake_at < cd)
             kind = ev.get("kind", "direct")
             if not busy and not cooling:
-                self.guard.mark_seen(eid)
                 # Keep any events not yet examined for the next poll so one firing nudge
                 # never drops the other nudges collected in the same poll.
                 if idx + 1 < len(events):
                     self.pending.extend(events[idx + 1:])
                 self._deferred_logged = {k for k in self._deferred_logged if k[0] != eid}
-                return self._fire(f"nudge:{eid}", now, False,
-                                  nudge_detail=ev.get("detail", ""), event_id=eid,
-                                  event_kind=kind)
+                res = self._fire(f"nudge:{eid}", now, False,
+                                 nudge_detail=ev.get("detail", ""), event_id=eid,
+                                 event_kind=kind)
+                if res and res.get("fired"):
+                    # Mark seen only after a successful delivery; on failure _fire put the
+                    # event back in pending so the next poll retries it.
+                    self.guard.mark_seen(eid)
+                    self._save_state()
+                return res
             why = "turn_active" if busy else "nudge_cooldown"
             if why == "turn_active" and kind in ("boss_message", "direct", "timer"):
                 # The active turn already handles Boss's message/direct nudge: consume it
@@ -1248,10 +1250,7 @@ class WakeEngine:
             blocked = {"fired": False, "reason": f"nudge:{eid}", "suppressed": why, "changes": [],
                        "at": fmt_pt(now), "injected": False, "hidden": True, "sink_calls": self.sink_calls}
             # Log a deferral once per (event, reason), not on every poll while it stays blocked.
-            dkey = (eid, why)
-            if dkey not in self._deferred_logged:
-                self._deferred_logged.add(dkey)
-                self.history.append(dict(blocked))
+            self._log_deferred((eid, why), blocked)
         if blocked is not None:
             self._save_state()
             return blocked
@@ -1349,6 +1348,18 @@ class WakeEngine:
 
         return self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
                           note=note, note_status=note_status)
+
+    def _log_deferred(self, dkey, blocked):
+        """Append a once-per-(event, reason) suppressed history entry, bounded to 512."""
+        if dkey in self._deferred_logged:
+            return
+        self._deferred_logged.add(dkey)
+        self.history.append(dict(blocked))
+        if len(self._deferred_logged) > 512:
+            for k in self._deferred_logged:
+                if k != dkey:
+                    self._deferred_logged.discard(k)
+                    break
 
     def _remember_exempt(self, keys):
         """Remember quiet-exemption keys in insertion order, newest kept on trim."""

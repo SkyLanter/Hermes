@@ -90,11 +90,13 @@ What is new and what is a guard on existing behavior:
    event instead of a permanent duplicate (main's pure content hash dropped repeats
    forever). One-argument calls use a module-level cache, which prunes to the 64 newest
    entries.
-5. Regression tests: `tests/test_wake_event_reporting.py` (21 cases). On main before the
-   fix, 8 fail and 7 error (the quiet-exemption repeat, changed-item, snapshot-flag,
-   session-note, trim and boss-message cases); the other 6 pass on main too (deferred
-   handoff, cooldown retry, burst, consumed direct/boss_message/timer nudge, duplicate
-   logged once, failed-delivery retry) and guard that behavior from regressing.
+5. Regression tests: `tests/test_wake_event_reporting.py` (24 cases). On main before the
+   fix, the quiet-exemption cases (repeat, changed item, snapshot flag, session note,
+   trim) and the boss-message cases fail or error; the deferred, burst, consumed-nudge,
+   duplicate-log, failed-delivery and bounded-log cases pass on main too and guard that
+   behavior from regressing. The nudge path now also marks an event seen only after a
+   successful delivery (a failed sink returns it to `pending`), and the deferral log is
+   bounded to 512 (event, reason) entries.
 
 ## Main chat turn path speed (PR speed/wake-turn-path, staged only)
 

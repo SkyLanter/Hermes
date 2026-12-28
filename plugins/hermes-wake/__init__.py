@@ -78,7 +78,10 @@ def _msg_event_id(text, now=None, recent=None, role="gateway"):
     if recent is None:
         recent = _MSG_RECENT_EVENTS
     hit = recent.get(h)
-    if role == "llm" and hit and not hit[2] and (now - hit[0]) < MSG_PAIR_SECONDS:
+    if role == "llm" and hit and (now - hit[0]) < MSG_PAIR_SECONDS:
+        # Reuse the id for every LLM-hook call for the same message, even after the first
+        # call claimed it (a retry or repeated hook dispatch must not mint a new event);
+        # the guard/pending dedupe drops the second nudge.
         recent[h] = (hit[0], hit[1], True)
         return hit[1]
     if role != "llm" and hit and not hit[2] and (now - hit[0]) < MSG_DEDUPE_SECONDS:
