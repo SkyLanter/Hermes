@@ -81,19 +81,66 @@ def _strip_zero_failure_counts(line: str) -> str:
     return _ZERO_FAIL_COUNT_RE.sub(" ", line)
 
 
+# A backticked span is exempt only when it is a quoted example inside explanatory prose.
+_EXAMPLE_PROSE_CUE_RE = re.compile(
+    r"(?i)\b(?:example|examples|e\.g\.|such\s+as|for\s+instance|quote|quoted|quoting|"
+    r"literal|wording|passes|blocks|exempt|exempts|accepts|rejects|matches|treats|"
+    r"ignores|flags|parses|parsing)\b"
+)
+
+
+def _inline_code_spans(line: str):
+    """Return (start, end) spans of CommonMark inline code spans on one line."""
+    runs = [(m.start(), m.end(), m.end() - m.start()) for m in _BACKTICK_RUN_RE.finditer(line)]
+    spans, k = [], 0
+    while k < len(runs):
+        start, end, length = runs[k]
+        close = next((k2 for k2 in range(k + 1, len(runs)) if runs[k2][2] == length), None)
+        if close is None:
+            k += 1
+            continue
+        spans.append((start, runs[close][1]))
+        k = close + 1
+    return spans
+
+
+def _strip_inline_code_examples(line: str) -> str:
+    """Strip inline code spans only when they are quoted examples inside explanatory prose.
+
+    A span is exempt only when the line around it is explanatory prose: at least three words
+    outside the span and an example or quoting cue. A standalone span or a label:value result
+    such as "Tests: `FAILED 3`" keeps its text, so a real backticked failure still blocks.
+    """
+    spans = _inline_code_spans(line)
+    if not spans:
+        return line
+    pieces, last = [], 0
+    for start, end in spans:
+        pieces.append(line[last:start])
+        pieces.append(" ")
+        last = end
+    pieces.append(line[last:])
+    prose = "".join(pieces)
+    words = re.findall(r"[A-Za-z]{2,}", prose)
+    if len(words) < 3 or not _EXAMPLE_PROSE_CUE_RE.search(prose):
+        return line
+    return prose
+
+
 def _heading_reports_failure(line: str) -> bool:
     """A heading reports failure only when a real failure word remains after zero counts are dropped."""
-    cleaned = _strip_zero_failure_counts(_strip_inline_code_spans(line))
+    cleaned = _strip_zero_failure_counts(_strip_inline_code_examples(line))
     return bool(_FAIL_TOKEN_RE.search(cleaned))
 
 
 def _line_reports_failure(line: str) -> bool:
     """A body line reports failure only on explicit failure wording; zero counts and result headings pass.
 
-    Backticked inline code is exempt, like in the wording check, so a passing report can quote a
-    literal example such as `FAILED 0` or `FAILED tests/x.py` without tripping the gate.
+    Backticked inline code is exempt only when it is a quoted example inside explanatory prose,
+    so a passing report can quote a literal example such as `FAILED 0` or `FAILED tests/x.py`
+    without tripping the gate, while a real backticked result like `Tests: `FAILED 3`` still blocks.
     """
-    cleaned = _strip_zero_failure_counts(_strip_inline_code_spans(line))
+    cleaned = _strip_zero_failure_counts(_strip_inline_code_examples(line))
     if not cleaned.strip():
         return False
     return bool(_SUMMARY_FAIL_RE.search(cleaned) or _BOLD_FAILED_RE.search(cleaned))

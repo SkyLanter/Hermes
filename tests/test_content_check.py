@@ -299,6 +299,40 @@ class QuotedFailureExamplesAndReverseZeroCounts(_CheckCase):
             "reports a failed check",
         )
 
+    def test_backticked_label_result_blocks(self):
+        # A real backticked test result after a label is not a quoted example.
+        self.assertFails(
+            "Verdict: PASS\n\nTests: `FAILED 3`\n",
+            "reports a failed check",
+        )
+
+    def test_standalone_backticked_failure_blocks(self):
+        self.assertFails(
+            "Verdict: PASS\n\n`FAILED tests/x.py::t`\n",
+            "reports a failed check",
+        )
+
+    def test_backticked_result_in_sentence_blocks(self):
+        self.assertFails(
+            "Verdict: PASS\n\nThe test output was `FAILED 3`.\n",
+            "reports a failed check",
+        )
+
+    def test_backticked_heading_failure_blocks(self):
+        self.assertFails(
+            "Verdict: PASS\n\n## `FAILED 3`\n\nBody.\n",
+            "heading reports failure",
+        )
+
+    def test_backticked_zero_count_result_still_passes(self):
+        self.assertPasses("Verdict: PASS\n\nTests: `FAILED 0`\n")
+
+    def test_quoted_examples_in_explanatory_prose_pass(self):
+        self.assertPasses(
+            "Verdict: PASS\n\n"
+            "The gate exempts quoted examples such as `FAILED 3` and `FAILED tests/x.py::t`.\n"
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
