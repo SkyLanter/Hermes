@@ -1562,11 +1562,13 @@ class D:
         replies that arrive after it are discarded.
         """
         if names is None:
-            names = [n for n, d in c["devices"].items() if not d.get("disabled")]
+            names = list(c["devices"])
         else:
             names = list(names)
-        # Filter BOTH branches: an explicitly passed name can never reach report() either.
-        names = [n for n in names if not is_forbidden(n, c["devices"].get(n))]
+        # Filter BOTH branches: an explicitly passed name can never reach report() either, and a disabled
+        # device is never read or cached (no stale reading survives).
+        names = [n for n in names if not is_forbidden(n, c["devices"].get(n))
+                 and not (c["devices"].get(n) or {}).get("disabled")]
         if only_alive:
             names = [n for n in names
                      if n not in self.down_since
@@ -1589,9 +1591,16 @@ class D:
             # Bounded read: do not wait past timeout_s; unfinished replies are ignored, not applied.
             ex = ThreadPoolExecutor(max_workers=len(names))
             try:
-                futs = [ex.submit(_one, n) for n in names]
-                done, _pending = wait_futures(futs, timeout=max(0.0, float(timeout_s)))
-                got = [f.result() for f in futs if f in done]
+                fut_names = {ex.submit(_one, n): n for n in names}
+                done, pending = wait_futures(fut_names, timeout=max(0.0, float(timeout_s)))
+                got = [f.result() for f in fut_names if f in done]
+                # A timed-out read is marked down and its stale reply is discarded, so the next wait pass
+                # never starts thread after thread for the same slow or hung worker.
+                for f in pending:
+                    n = fut_names[f]
+                    self.down_since.setdefault(n, time.time())
+                    self.reports.pop(n, None)
+                    getattr(self, "dropped_reports", set()).discard(n)
             finally:
                 ex.shutdown(wait=False, cancel_futures=True)
         elif len(names) > 1:
@@ -1624,8 +1633,8 @@ class D:
             if self._eligible_wait_worker(c, name):
                 return True
         for name in dropped:
-            if name in self.reports:
-                continue  # has a live report already checked above
+            if name in self.reports or name in self.down_since:
+                continue  # has a live report already checked above, or is known down (not re-read this wait)
             if self._eligible_wait_worker(c, name):
                 return True
         return False
@@ -1729,12 +1738,28 @@ class D:
         """
         if not c.get("batch_launch", False):
             return self._dispatch_one_at_a_time(c, live_cfg_from_file=live_cfg_from_file)
+        base_cfg = c
+
+        def live_cfg():
+            # Same live config re-read as the one-at-a-time path: tick() passes live_cfg_from_file=True so
+            # a device removed, disabled or given a lower gate during the wait takes effect at once.
+            if not live_cfg_from_file:
+                return base_cfg
+            try:
+                live = cfg()
+            except Exception:
+                return base_cfg
+            return live if isinstance(live, dict) else base_cfg
+
         wait_s = max(0.0, _num(c.get("dispatch_wait_s"), DISPATCH_WAIT_S))
         wait_max = min(max(0.0, _num(c.get("dispatch_wait_max_s"), DISPATCH_WAIT_MAX_S)), 30.0)
         deadline = time.monotonic() + wait_max
         launches = 0
         failed_ids = set()
         while True:
+            c = live_cfg()
+            if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
+                return launches
             queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
                             key=lambda x: x.get("queued_at", 0))
             if not queued:
@@ -1752,6 +1777,11 @@ class D:
                 assignments.append((j, name))
                 extra[name] = extra.get(name, 0) + 1
             if assignments:
+                # Recheck the kill switch right before the batch push: STOP/PAUSED or enabled:false
+                # appearing after the wait must stop every launch attempt in this pass.
+                c = live_cfg()
+                if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
+                    return launches
                 n = self.launch_batch(c, assignments)
                 launches += n
                 failed_ids.update(getattr(self, "_batch_failed", []) or [])

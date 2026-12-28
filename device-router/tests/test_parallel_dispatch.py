@@ -1073,6 +1073,10 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         d.tick()
         self.assertGreaterEqual(len(env.running("nuc2")), 1, "only the live reading gates, never a pending projection")
         self.assertGreaterEqual(len(env.running("nuc3")), 1)
+        self.assertEqual(len(env.running()), 6, "all six pieces launch, one per fresh live RAM reading")
+        self.assertEqual(len(env.queued()), 0)
+        self.assertEqual(len(env.pushes), 6, "exactly one push per piece, never a batch or a repeat")
+        self.assertGreaterEqual(len(rep.calls), 8, "initial 2 reads plus one fresh read after each launch")
 
     def test_81_wait_loop_dispatches_the_moment_memory_frees_in_same_tick(self):
         cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=2.0)
@@ -1299,6 +1303,8 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         self.assertLess(time.time() - t0, 1.0)
         self.assertEqual(len(env.running("nuc2")), 1, "second piece must launch once nuc2 is re-read")
         self.assertEqual(len(env.queued()), 1, "j1 failed this tick and waits for the next tick")
+        self.assertEqual(env.running("nuc2")[0]["id"], "j2", "the failed job j1 is skipped, not retried")
+        self.assertEqual(env.queued()[0]["id"], "j1", "the failed job j1 stays queued for the next tick")
         self.assertEqual([n for n, _ in env.pushes].count("nuc2"), 2)
 
 
@@ -1340,6 +1346,8 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         self.assertLess(time.time() - t0, 1.0)
         self.assertEqual(len(env.running("nuc2")), 1, "the next piece launches in the same tick after the one dropped report is re-read")
         self.assertEqual(len(env.queued()), 1, "only the piece whose push failed waits for the next tick")
+        self.assertEqual(env.running("nuc2")[0]["id"], "j2", "the next piece j2 launches, not the failed j1")
+        self.assertEqual(env.queued()[0]["id"], "j1", "the piece whose push failed waits for the next tick")
         self.assertEqual([n for n, _ in env.pushes].count("nuc2"), 2)
 
     def test_96_slow_midwait_report_does_not_stall_past_wait_deadline(self):
@@ -1361,6 +1369,80 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         self.assertLess(time.time() - t0, 0.9, "a slow mid-wait reply must not stall the tick past the wait deadline")
         self.assertEqual(len(env.running()), 0, "a late reply is discarded, not used to launch")
         self.assertEqual(len(env.queued()), 1)
+        self.assertEqual(calls["n"], 4, "each slow worker is read once in the wait, not thread after thread")
+        self.assertIn("nuc2", d.down_since)
+        self.assertIn("nuc3", d.down_since)
+        time.sleep(1.1)  # let the abandoned slow replies finish
+        self.assertEqual(len(env.running()), 0, "a late reply arriving after the tick must not launch anything")
+        self.assertNotIn(50, [r.get("ram") for r in d.reports.values()], "the stale late reply is never cached")
+        self.assertEqual(calls["n"], 4, "no re-read after the slow workers were marked down")
+
+    def test_97_disabled_device_passed_by_name_is_never_read_or_cached(self):
+        cfg = make_cfg(copy.deepcopy(DEV2), batch_launch=False)
+        cfg["devices"]["nuc3"]["disabled"] = True
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
+        d.refresh_reports(cfg, ["nuc2", "nuc3"])
+        self.assertNotIn("nuc3", rep.calls, "a disabled device is never read even when passed explicitly")
+        self.assertNotIn("nuc3", d.reports, "no stale reading is cached for a disabled device")
+        self.assertIn("nuc2", d.reports)
+
+    def test_98_batch_path_honors_stop_file_during_wait(self):
+        cfg = make_cfg(DEV2, batch_launch=True, dispatch_wait_s=0.01, dispatch_wait_max_s=1.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 95})
+        calls = {"n": 0}
+
+        def report_and_stop(name, dev):
+            calls["n"] += 1
+            if calls["n"] >= 3:
+                (env.tmp / "base" / "STOP").write_text("stop", encoding="utf-8")
+                return {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}
+            return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": []}
+
+        env.patch("report", report_and_stop)
+        t0 = time.time()
+        d.tick()
+        self.assertEqual(len(env.running()), 0, "batch path must not launch after STOP appears in the wait")
+        self.assertEqual(len(env.queued()), 1)
+        self.assertLess(time.time() - t0, 1.0, "STOP ends the batch wait at once")
+
+    def test_99_batch_path_honors_live_enabled_false_mid_wait(self):
+        cfg = make_cfg(DEV2, batch_launch=True, dispatch_wait_s=0.01, dispatch_wait_max_s=1.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 95})
+        calls = {"rep": 0, "off": False}
+
+        def cfg_live():
+            c2 = copy.deepcopy(cfg)
+            if calls["off"]:
+                c2["enabled"] = False
+            return c2
+
+        def report_and_flip(name, dev):
+            calls["rep"] += 1
+            if calls["rep"] >= 3:
+                calls["off"] = True
+                return {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}
+            return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": []}
+
+        env.patch("cfg", cfg_live)
+        env.patch("report", report_and_flip)
+        t0 = time.time()
+        d.tick()
+        self.assertEqual(len(env.running()), 0, "batch path must stop when enabled flips false during the wait")
+        self.assertEqual(len(env.queued()), 1)
+        self.assertLess(time.time() - t0, 1.0)
+
+    def test_100_dropped_worker_also_marked_down_does_not_hold_the_wait(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}}, batch_launch=False)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95})
+        d.reports = {}
+        d.down_since = {"nuc2": time.time()}
+        d.dropped_reports = {"nuc2"}
+        self.assertFalse(d.has_live_worker(cfg, include_dropped=True),
+                         "a dropped report that is also known down cannot open room")
 
 
 if __name__ == "__main__":

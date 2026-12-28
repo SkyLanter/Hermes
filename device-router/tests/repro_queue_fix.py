@@ -78,12 +78,12 @@ def main():
     ok = True
     try:
         pushes.clear()
-        d, cfg = setup({"nuc2": [60, 70, 80], "nuc3": 95},
-                       [mkjob("j%d" % i, 1000 + i) for i in range(3)])
+        d, cfg = setup({"nuc2": [60, 65, 70, 75, 80, 85, 90], "nuc3": 95},
+                       [mkjob("j%d" % i, 1000 + i) for i in range(6)])
         d.tick()
         running = [j for j in d.jobs.values() if j["state"] == "running" and j.get("device") == "nuc2"]
         queued = [j for j in d.jobs.values() if j["state"] == "queued"]
-        a_ok = len(running) == 3 and not queued
+        a_ok = len(running) == 6 and not queued
         ok = ok and a_ok
         print("A PILE-UP: %s (running on nuc2=%d, queued=%d)" % ("PASS" if a_ok else "FAIL", len(running), len(queued)))
 
