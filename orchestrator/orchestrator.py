@@ -660,6 +660,9 @@ def acquire_lock(path: Path):
 # while a run is finishing must not sit until the next wake. Kept under the 1 minute wake period.
 LOCK_WAIT_S = 55.0
 LOCK_POLL_S = 0.2
+# A queued brief still marked queued with no queue file and no job folder after this long is lost
+# (for example a queue file deleted by a crash) and is queued again.
+QUEUE_GRACE_S = 120.0
 
 
 def acquire_lock_wait(path: Path, timeout_s: float = None, poll_s: float = LOCK_POLL_S, log=None,
@@ -1909,7 +1912,13 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None):
                 except Exception as e:
                     log(f"REPORT not queued for {f.name}: {type(e).__name__}: {e}")
                 continue
-            if not (od / "plans" / f"{wid}.json").exists():
+            plan_file = od / "plans" / f"{wid}.json"
+            existing_plan = read_json(plan_file, None) if plan_file.exists() else None
+            # A blocked placeholder with no briefs means a manager outage stopped planning, not real work:
+            # when the same handoff is dropped again, plan it instead of leaving it stuck blocked forever.
+            placeholder = (isinstance(existing_plan, dict) and not existing_plan.get("briefs")
+                           and existing_plan.get("state") == "blocked")
+            if not plan_file.exists() or placeholder:
                 mark = od / "inbox" / (f.name + ".retry")  # proactive-v2: keep a handoff through a manager outage
                 wait = read_json(mark, {}) or {}
                 if proactive_on(root) and time.time() < float(wait.get("next_at", 0)):
@@ -2182,6 +2191,16 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
         else:
             # Hyper proactive: per-piece gate, queue only as many pieces as free worker slots.
             # A brief whose folder already exists has run (or is running): never queue twice.
+            now_ts = _now()
+            for b in plan["briefs"]:
+                stem = b["stem"]
+                if b.get("queued") and folders.get(stem) is None and not (queue / f"{stem}.md").exists():
+                    queued_at = float(b.get("queued_at") or 0)
+                    if queued_at and now_ts - queued_at < QUEUE_GRACE_S:
+                        continue  # just queued: give the router its grace window
+                    b["queued"] = False
+                    b.pop("queued_at", None)
+                    log(f"QUEUE RECOVER {stem}: queue file and job folder both missing; queued again")
             for b in plan["briefs"]:
                 if folders.get(b["stem"]) is not None and not passed.get(b["stem"]):
                     b["queued"] = True
