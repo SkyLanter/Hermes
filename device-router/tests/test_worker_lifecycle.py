@@ -297,6 +297,33 @@ class TestWindowsProcessLifecycle(WorkerLifecycleBase):
 
 
 class TestLifecycleLogic(WorkerLifecycleBase):
+    @unittest.skipUnless(WIN, "Windows PowerShell CIM sweep required")
+    def test_reap_retries_after_powershell_timeout(self):
+        w = self.w
+        calls = []
+
+        class FakeResult:
+            stdout = "2\n"
+            stderr = ""
+            returncode = 0
+
+        def fake_run(argv, **kw):
+            calls.append(kw.get("timeout"))
+            if len(calls) == 1:
+                raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+            return FakeResult()
+
+        orig = w.subprocess.run
+        w.subprocess.run = fake_run
+        try:
+            n = w.reap_job_python("wc-slow-1")
+        finally:
+            w.subprocess.run = orig
+        self.assertEqual(n, 2, "a timed-out CIM sweep must retry and return the retry count")
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(t is not None and t >= 60 for t in calls),
+                        "sweep timeout must be at least 60s on Windows, got %r" % (calls,))
+
     def test_k_spawn_job_process_survives_restricted_parent_job(self):
         w = self.w
         proc = w.spawn_job_process([sys.executable, "-c", "print(42)"], str(self.tmp), dict(os.environ), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
