@@ -173,15 +173,98 @@ class ClaimAccuracy(unittest.TestCase):
                           "worker.py is absent, so the doc must say the helper is not wired yet")
 
 
+VBS = REPO / "scripts" / "admin" / "startup-vbs" / "AI-device-router-worker.vbs"
+
+
 class StartPathFiles(unittest.TestCase):
     def test_startup_vbs_is_non_elevated_interactive_launch(self):
-        text = (REPO / "scripts" / "admin" / "startup-vbs" / "AI-device-router-worker.vbs").read_text(encoding="utf-8")
+        text = VBS.read_text(encoding="utf-8")
         low = text.lower()
         self.assertNotIn("runas", low)
         self.assertIn("shellexecute", low)
         self.assertIn('"open"', low)
         self.assertIn("pythonw.exe", text)
         self.assertIn("worker.py", text)
+
+    def test_startup_vbs_launches_worker_py_directly(self):
+        # The launcher must not point at a worker-startup.ps1 that is not in this repo.
+        text = VBS.read_text(encoding="utf-8")
+        low = text.lower()
+        self.assertNotIn("worker-startup", low)
+        self.assertNotIn(".ps1", low)
+        self.assertNotIn("powershell", low)
+        self.assertIn("sh.shellexecute py,", low)
+        self.assertEqual(low.count("sh.shellexecute"), 1)
+
+    @unittest.skipUnless(WIN, "needs Windows cscript and ShellExecute")
+    def test_startup_vbs_actually_launches_worker_py(self):
+        # Run the real launcher with cscript against a stub pythonw stand-in and a stub
+        # worker.py, so the single ShellExecute branch is exercised, not just token-checked.
+        import shutil
+        import tempfile
+        import time
+
+        cscript = shutil.which("cscript")
+        if not cscript:
+            self.skipTest("cscript.exe not found")
+        tmp = Path(tempfile.mkdtemp(prefix="vbs-launch-"))
+        try:
+            record = tmp / "record.json"
+            rec = tmp / "rec.py"
+            rec.write_text(
+                "import json, os, sys\n"
+                "json.dump({'argv': sys.argv[1:], 'cwd': os.getcwd()}, open(sys.argv[0] + '.out', 'w'))\n"
+                "open(r'" + str(record) + "', 'w').write(json.dumps({'argv': sys.argv[1:], 'cwd': os.getcwd()}))\n",
+                encoding="utf-8",
+            )
+            stub = tmp / "stub_pythonw.bat"
+            stub.write_text('@echo off\r\n"' + sys.executable + '" "' + str(rec) + '" %*\r\n',
+                            encoding="ascii")
+            worker = tmp / "worker.py"
+            worker.write_text("print('stub worker')\r\n", encoding="ascii")
+            src = VBS.read_text(encoding="utf-8")
+            # Swap the production paths for the temp stubs, keeping the code around them.
+            self.assertIn('"C:\\AI\\device-router\\worker.py"', src)
+            self.assertIn('"C:\\AI\\device-router"', src)
+            self.assertIn(
+                '"C:\\Users\\skyla\\AppData\\Local\\Programs\\Python\\Python314\\pythonw.exe"', src)
+            src = src.replace('"C:\\AI\\device-router\\worker.py"', '"' + str(worker) + '"')
+            src = src.replace('"C:\\Users\\skyla\\AppData\\Local\\Programs\\Python\\Python314\\pythonw.exe"',
+                              '"' + str(stub) + '"')
+            src = src.replace('"C:\\AI\\device-router"', '"' + str(tmp) + '"')
+            launcher = tmp / "launcher.vbs"
+            launcher.write_text(src, encoding="utf-8")
+
+            res = subprocess.run([cscript, "//nologo", "//B", str(launcher)],
+                                 capture_output=True, text=True, timeout=60)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            deadline = time.time() + 20
+            while time.time() < deadline and not record.exists():
+                time.sleep(0.2)
+            self.assertTrue(record.exists(), "launcher did not start worker.py")
+            time.sleep(1.5)  # catch a second launch if the launcher fires more than once
+            data = json.loads(record.read_text(encoding="utf-8"))
+            self.assertEqual(data["argv"], [str(worker)], "unexpected launch arguments")
+            self.assertEqual(Path(data["cwd"]).resolve(), tmp.resolve(), "unexpected working directory")
+            # rec.py writes its .out beside itself once per launch: exactly one launch.
+            self.assertEqual(len(list(tmp.glob("rec.py.out*"))), 1, "launcher fired more than once")
+
+            # Without worker.py the launcher must do nothing at all.
+            record.unlink()
+            worker.unlink()
+            res = subprocess.run([cscript, "//nologo", "//B", str(launcher)],
+                                 capture_output=True, text=True, timeout=60)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            time.sleep(1.5)
+            self.assertFalse(record.exists(), "launcher fired with no worker.py present")
+        finally:
+            # A stub process may still hold the record file for a moment on Windows.
+            for _ in range(10):
+                try:
+                    shutil.rmtree(tmp)
+                    break
+                except OSError:
+                    time.sleep(0.3)
 
     def test_installer_installs_startup_launcher_and_never_auto_unregisters(self):
         text = (REPO / "scripts" / "admin" / "worker-start" / "install-worker-start.ps1").read_text(encoding="utf-8")

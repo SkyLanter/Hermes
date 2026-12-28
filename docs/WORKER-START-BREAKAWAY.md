@@ -33,10 +33,12 @@ the same spawn without the flag succeeds.
   branch (PR #67 owns it), so nothing calls `spawn_worker_child()` in the real worker path
   and the in-job retry fallback is inactive until PR #67 wires it. This PR does not fix the
   in-job spawn path on its own; the active fix here is the non-elevated Startup launcher.
-- `scripts/admin/startup-vbs/AI-device-router-worker.vbs`: launches the worker with
-  `ShellExecute` and the default `open` verb from the Startup folder, so the worker runs
-  non-elevated (medium integrity) in the normal interactive desktop session, with no Task
-  Scheduler job object. Its children can then use breakaway normally.
+- `scripts/admin/startup-vbs/AI-device-router-worker.vbs`: launches `worker.py` directly
+  with `pythonw.exe` through `ShellExecute` and the default `open` verb from the Startup
+  folder, so the worker runs non-elevated (medium integrity) in the normal interactive
+  desktop session, with no Task Scheduler job object. Its children can then use breakaway
+  normally. The launcher has one branch only and does nothing unless both `pythonw.exe`
+  and `worker.py` exist.
 - `scripts/admin/worker-start/install-worker-start.ps1`: copies the non-elevated Startup
   launcher into the user's Startup folder and lists the `HermesWorkerLimited` and
   `HermesWorkerDesk` scheduled tasks for Boss. It does NOT unregister them by default.
@@ -63,8 +65,11 @@ while it is absent, this doc must keep stating that the helper is not wired yet.
     python device-router/tests/test_worker_breakaway.py
 
 On Windows the test creates a real job object without breakaway and checks that the legacy
-spawn fails with WinError 5 and `spawn_worker_child()` succeeds with mode `in_job`. On
-non-Windows hosts the job-object cases skip; flag logic and launcher file checks still run.
+spawn fails with WinError 5 and `spawn_worker_child()` succeeds with mode `in_job`. It also
+runs the Startup launcher `.vbs` with `cscript.exe` against a stub `pythonw` stand-in and a
+stub `worker.py` in a temp folder, and checks the launch arguments, the working directory,
+that it fires once, and that nothing launches when `worker.py` is missing. On non-Windows
+hosts the job-object and `cscript` cases skip; flag logic and launcher file checks still run.
 
 ## Language note
 
