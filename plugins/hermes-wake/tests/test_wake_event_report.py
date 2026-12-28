@@ -109,9 +109,15 @@ class EventReportTest(B.EngineBase):
             ("prs.state: open -> will be fixed", ""),
             ("prs.state: open -> not fixed", ""),
             ("jobs.state: running -> blocked", "something is blocked"),
-            ("prs.state: open -> conflict resolved", "something is blocked"),
+            ("prs.state: open -> conflict resolved", "it is fixed"),
+            ("prs.state: open -> problem fixed", "it is fixed"),
+            ("prs.state: open -> error fixed", "it is fixed"),
+            ("jobs.state: open -> merged", ""),
+            ("jobs.state: open -> reviewed", ""),
+            ("prs.state: open -> not merged", ""),
             ("nudge:handoff", ""),
             ("nudge:result", ""),
+            ("nudge:timer", ""),
         ]
         for raw, want in cases:
             self.assertEqual(E.boss_event_line([raw]), want, raw)
@@ -197,6 +203,16 @@ class EventReportTest(B.EngineBase):
         parts = line.split("; ")
         self.assertEqual(len(parts), 3)
         self.assertEqual(parts[0], "something went wrong")
+        line2 = E.boss_event_line([
+            "prs.state: a -> merged",
+            "prs.state: b -> reviewed",
+            "prs.state: c -> blocked",
+            "jobs.state: d -> blocked",
+        ])
+        parts2 = line2.split("; ")
+        self.assertEqual(len(parts2), 3)
+        self.assertEqual(parts2[0], "a pull request is blocked")
+        self.assertEqual(parts2[1], "something is blocked")
 
 
 if __name__ == "__main__":

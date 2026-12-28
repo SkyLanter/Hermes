@@ -131,9 +131,9 @@ def _event_phrase(raw):
         return "I am back online"
     if low.startswith("nudge:"):
         kind = (low.split(":", 2)[1] if low.count(":") >= 1 else "").replace(" ", "_")
-        if kind in ("boss_message", "direct", "timer"):
+        if kind in ("boss_message", "direct"):
             return "new activity"
-        # Job handoff and result nudges are not problem, fix or PR progress: no Boss line.
+        # Job handoff, result and timer nudges are not problem, fix or PR progress: no Boss line.
         return ""
     if low.startswith("quiet_exemption:broken"):
         return "something went wrong"
@@ -146,35 +146,41 @@ def _event_phrase(raw):
     vlow = new_val.strip().lower()
     key = c.split(":", 1)[0].strip().lower()
     pr_field = key.startswith("pr")
-    if not _is_negative_value(vlow):
-        # Report failures first so "fixing failed" is never read as "I am fixing it".
-        if re.search(r"\bproblem\b|\bfail(?:s|ed|ure|ing)?\b|\bbroken\b|\berror\b|\bemergency\b", vlow):
-            return "something went wrong"
-        # Only finished outcomes count: skip "needs", "pending", "requested", "will be".
-        tentative = re.search(r"\b(?:needs?|need|pending|requested|request|ready for|awaiting|will be|to be|going to)\b", vlow)
-        if tentative:
-            return ""
-        if pr_field and re.search(r"\bblocked\b|\bconflict(?:s|ed|ing)?\b", vlow) \
-                and not re.search(r"\bresolved\b", vlow):
-            return "a pull request is blocked"
-        if re.search(r"\bfix(?:ing|ed)\b|\bfix started\b|\bstart(?:ed|ing)? (?:the )?fix(?:ing)?\b", vlow):
-            if re.search(r"\bstart(?:ed|ing)?\b", vlow) or re.search(r"\bfixing\b", vlow):
-                return "I am fixing it"
-            if re.search(r"\bfixed\b", vlow):
-                return "it is fixed"
-        if pr_field and re.search(r"\breviewed\b|\bverdict\b", vlow):
-            return "a pull request was reviewed"
-        if pr_field and re.search(r"\bmerged\b", vlow):
-            return "a pull request went through"
+    if _is_negative_value(vlow):
+        return ""
+    # A finished resolution of a problem, error or conflict reads as fixed, not as a new failure.
+    if re.search(r"\b(?:fixed|resolved|cleared)\b", vlow) and \
+            re.search(r"\bproblem\b|\berror\b|\bissue\b|\bfail|\bbroken\b|\bconflict", vlow):
+        return "it is fixed"
+    # Report failures first so "fixing failed" is never read as "I am fixing it".
+    if re.search(r"\bproblem\b|\bfail(?:s|ed|ure|ing)?\b|\bbroken\b|\berror\b|\bemergency\b", vlow):
+        return "something went wrong"
+    # Only finished outcomes count: skip "needs", "pending", "requested", "will be".
+    tentative = re.search(r"\b(?:needs?|need|pending|requested|request|ready for|awaiting|will be|to be|going to)\b", vlow)
+    if tentative:
+        return ""
+    if pr_field and re.search(r"\bblocked\b|\bconflict(?:s|ed|ing)?\b", vlow):
+        return "a pull request is blocked"
+    if pr_field and re.search(r"\bmerged\b", vlow):
+        return "a pull request went through"
+    if re.search(r"\bfix(?:ing|ed)\b|\bfix started\b|\bstart(?:ed|ing)? (?:the )?fix(?:ing)?\b", vlow):
+        if re.search(r"\bstart(?:ed|ing)?\b", vlow) or re.search(r"\bfixing\b", vlow):
+            return "I am fixing it"
+        if re.search(r"\bfixed\b", vlow):
+            return "it is fixed"
+    if pr_field and re.search(r"\breviewed\b|\bverdict\b", vlow):
+        return "a pull request was reviewed"
     phrase = _change_phrase(c)
     if phrase in ("something changed", "something failed"):
+        return ""
+    if not pr_field and phrase.startswith("a pull request"):
         return ""
     return phrase
 
 
 EVENT_PRIORITY = ("something went wrong", "I am fixing it", "it is fixed",
-                  "a pull request is blocked", "a pull request was reviewed",
-                  "a pull request went through")
+                  "a pull request is blocked", "something is blocked",
+                  "a pull request was reviewed", "a pull request went through")
 
 
 def boss_event_line(changes):
