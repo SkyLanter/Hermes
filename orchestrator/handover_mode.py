@@ -21,7 +21,9 @@ ONE_ACK = "Slaves will be on it."
 CONTRACT_MARKER = "DONE WHEN CONTRACT:"
 # A brief really carries the contract only when the block starts a line with its own instruction.
 # A prose mention of the marker inside a piece, a design note or a quoted earlier result is not a contract.
-CONTRACT_BLOCK_RE = re.compile(r"(?m)^\s*DONE WHEN CONTRACT:\s*put these five labelled lines")
+CONTRACT_BLOCK_RE = re.compile(r"(?m)^\s*DONE WHEN CONTRACT:(?:\s|$)")
+# A goal that must stay true carries this line in the brief; only then is kept-PASS accepted.
+KEEP_TRUE_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?keep(?:\*\*)?\s*:\s*yes\b")
 
 CONTRACT_LABELS = ("Goal", "Constraints", "Done when", "Evidence", "Known facts")
 GATE_LABELS = CONTRACT_LABELS + ("Check run",)
@@ -65,7 +67,8 @@ INLINE_CODE_FLAGS = {
     "python": ("-c",), "python3": ("-c",), "python.exe": ("-c",), "py": ("-c",),
     "node": ("-e", "-p", "--eval", "--print"),
     "bash": ("-c",), "sh": ("-c",), "zsh": ("-c",), "dash": ("-c",),
-    "powershell": ("-command", "-c", "-encodedcommand"), "pwsh": ("-command", "-c", "-encodedcommand"),
+    "powershell": ("-command", "-c", "-encodedcommand", "-enc", "-e", "-ec", "-encoded"),
+    "pwsh": ("-command", "-c", "-encodedcommand", "-enc", "-e", "-ec", "-encoded"),
     "cmd": ("/c", "/k"), "cmd.exe": ("/c", "/k"),
 }
 # git subcommands that only print, unless asked for an exit status.
@@ -79,7 +82,7 @@ Constraints: what must stay as it is, and what you decided
 Done when: one plain command in code marks that fails in the project as it is today and passes once the work is right (a test by its name, such as `pytest tests/test_name.py::test_it`, or a committed script; never echo, printf, cat, shell chains or inline scripts)
 Evidence: how each point is shown
 Known facts: the request's own words, plus what you found and in which file
-Before you change anything, run the Done when command as the project stands. If it already passes, change nothing: write "Verdict: FAIL: Done when already passes before work, no failing check" unless the goal is to keep something true, then say so and what is already true.
+Before you change anything, run the Done when command as the project stands. If it already passes, change nothing: write "Verdict: FAIL: Done when already passes before work, no failing check" unless the goal is to keep something true, then add the brief line `Keep: yes` and say what is already true.
 After the work, run the same command again and write these two lines: "Check run: <the command>" and "Check result: FAIL before, PASS after". Write "Check result: PASS before, kept PASS after" only for a goal that has to stay true."""
 
 VERDICT_LINE = ('VERDICT LINE: include a standalone line "Verdict: PASS" in result.md ONLY if every requirement in DONE MEANS '
@@ -143,6 +146,21 @@ def check_command(cmd):
     if prog.endswith(".exe"):
         prog = prog[:-4]
     rest = args[1:]
+    # Unwrap env / command / nohup / time / exec wrappers so the real program is judged.
+    while prog in ("env", "command", "nohup", "time", "exec"):
+        k = 0
+        while k < len(rest) and (rest[k].startswith("-") or (prog == "env" and "=" in rest[k] and not rest[k].startswith("="))):
+            k += 1
+        if k >= len(rest):
+            return False, f"Done when command is a bare wrapper ({prog})"
+        prog = rest[k].replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if prog.endswith(".exe"):
+            prog = prog[:-4]
+        rest = rest[k + 1:]
+    if prog in PRINT_ONLY:
+        return False, f"Done when command only prints ({prog})"
+    if prog in DENY_PROGRAMS:
+        return False, f"Done when command can change or delete data or reach the network ({prog})"
     if prog in PRINT_ONLY:
         return False, f"Done when command only prints ({prog})"
     if prog in DENY_PROGRAMS:
@@ -153,6 +171,8 @@ def check_command(cmd):
         if low in flags:
             return False, f"Done when command is an inline script ({prog} {a})"
     if prog == "git":
+        if rest and rest[0].startswith("-"):
+            return False, f"Done when command uses a git global option (git {rest[0]})"
         sub = rest[0].lower() if rest else ""
         if not sub:
             return False, "Done when command is a bare git call"
@@ -246,6 +266,9 @@ def enforce_contract(result_text: str, brief_text: str, runner=None):
     check_result = label_value(result_text, "Check result")
     if not check_result or not CHECK_RESULT_OK_RE.match(check_result):
         return False, "result.md is missing 'Check result: FAIL before, PASS after' (or 'PASS before, kept PASS after')"
+    if check_result.lower().startswith("pass before, kept pass after"):
+        if not KEEP_TRUE_RE.search(strip_quoted_results(brief_text)):
+            return False, "result.md says kept PASS after, but the brief does not mark a keep-true goal (Keep: yes)"
     if runner is not None:
         rc, detail = runner(cmd)
         if rc != 0:

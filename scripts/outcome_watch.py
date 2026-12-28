@@ -154,11 +154,84 @@ def one_line(text, limit: int = 200) -> str:
     return " ".join(s.split())[:limit]
 
 
+METRIC_DENY = {
+    "rm", "rmdir", "del", "erase", "unlink", "mv", "move", "ren", "rename", "chmod", "chown", "chgrp",
+    "dd", "mkfs", "format", "shutdown", "reboot", "restart", "halt", "poweroff", "taskkill", "kill",
+    "pkill", "killall", "curl", "wget", "invoke-webrequest", "iwr", "irm", "remove-item", "ri",
+    "copy", "cp", "xcopy", "robocopy", "scp", "rsync", "ssh", "pip", "pip3", "npm", "npx", "yarn",
+    "pnpm", "apt", "apt-get", "choco", "winget", "msiexec", "reg", "setx", "crontab", "schtasks", "at",
+}
+METRIC_PRINT_ONLY = {"echo", "printf", "cat", "true", "false", ":", "yes", "pwd", "ls", "dir"}
+METRIC_SHELL_META = ("&&", "||", ";", "|", ">", "<", "`", "$(", "\n", "\r")
+METRIC_INLINE = {
+    "python": ("-c",), "python3": ("-c",), "py": ("-c",),
+    "node": ("-e", "-p", "--eval", "--print"),
+    "bash": ("-c",), "sh": ("-c",), "zsh": ("-c",), "dash": ("-c",),
+    "powershell": ("-command", "-c", "-encodedcommand", "-enc", "-e", "-ec", "-encoded"),
+    "pwsh": ("-command", "-c", "-encodedcommand", "-enc", "-e", "-ec", "-encoded"),
+    "cmd": ("/c", "/k"),
+}
+METRIC_GIT_DENY = {
+    "push", "reset", "clean", "rebase", "commit", "checkout", "switch", "restore", "merge", "tag",
+    "cherry-pick", "am", "apply", "stash", "gc", "prune", "filter-branch", "update-ref", "branch", "rm", "mv",
+}
+
+
+def check_metric_command(metric):
+    """A watched metric must be one plain read-only command (same rules as handover_mode.check_command)."""
+    text = str(metric or "").strip()
+    if not text:
+        return False, "no metric"
+    for meta in METRIC_SHELL_META:
+        if meta in text:
+            return False, "metric is not one plain command (shell chain, pipe or redirect)"
+    try:
+        argv = split_command(text)
+    except ValueError:
+        return False, "metric has unbalanced quotes"
+    if not argv:
+        return False, "no metric"
+    prog = argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if prog.endswith(".exe"):
+        prog = prog[:-4]
+    rest = argv[1:]
+    while prog in ("env", "command", "nohup", "time", "exec"):
+        k = 0
+        while k < len(rest) and (rest[k].startswith("-") or (prog == "env" and "=" in rest[k] and not rest[k].startswith("="))):
+            k += 1
+        if k >= len(rest):
+            return False, f"metric is a bare wrapper ({prog})"
+        prog = rest[k].replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if prog.endswith(".exe"):
+            prog = prog[:-4]
+        rest = rest[k + 1:]
+    if prog in METRIC_PRINT_ONLY:
+        return False, f"metric only prints ({prog})"
+    if prog in METRIC_DENY:
+        return False, f"metric can change or delete data or reach the network ({prog})"
+    flags = METRIC_INLINE.get(prog, ())
+    for a in rest:
+        if a.lower() in flags:
+            return False, f"metric is an inline script ({prog} {a})"
+    if prog == "git":
+        if rest and rest[0].startswith("-"):
+            return False, f"metric uses a git global option (git {rest[0]})"
+        sub = rest[0].lower() if rest else ""
+        if not sub:
+            return False, "metric is a bare git call"
+        if sub in METRIC_GIT_DENY:
+            return False, f"metric writes with git (git {sub})"
+    return True, "ok"
+
+
 def measure(goal: dict) -> float:
     """Run the approved read-only check command once; the bare number is the last line."""
     metric = str(goal.get("metric") or "").strip()
     if not metric:
         raise RuntimeError("no metric")
+    ok, why = check_metric_command(metric)
+    if not ok:
+        raise RuntimeError(why)
     folder_text = str(goal.get("folder") or "").strip()
     if not folder_text:
         raise RuntimeError("no folder")
@@ -241,9 +314,12 @@ def note_daily(daily_dir: Path, line: str) -> None:
         handle.write(f"{lead}- {line}\n")
 
 
-def acquire_lock(registry_path: Path, wait_s: float = 30.0, stale_s: float = 600.0):
+def acquire_lock(registry_path: Path, wait_s: float = 30.0, stale_s=None):
     """One watcher at a time: an exclusive lock file next to the registry. A lock older than
-    stale_s is treated as left by a crashed run and taken over. Returns the lock path or None."""
+    stale_s (default 900 s, safely above the 600 s default measure timeout) is treated as left
+    by a crashed run and taken over by renaming it to a unique name first. Returns the lock path or None."""
+    if stale_s is None:
+        stale_s = 900.0
     lock = registry_path.with_name(registry_path.name + ".lock")
     end = time.monotonic() + wait_s
     while True:
@@ -260,8 +336,25 @@ def acquire_lock(registry_path: Path, wait_s: float = 30.0, stale_s: float = 600
             except OSError:
                 continue
             if age > stale_s:
+                stale_name = lock.with_name(lock.name + f".stale.{os.getpid()}.{int(time.time() * 1000)}")
                 try:
-                    lock.unlink()
+                    os.replace(str(lock), str(stale_name))
+                except OSError:
+                    continue
+                try:
+                    taken_age = time.time() - stale_name.stat().st_mtime
+                except OSError:
+                    taken_age = stale_s + 1.0
+                if taken_age <= stale_s:
+                    # another waiter had just created a fresh lock; put it back
+                    try:
+                        if not lock.exists():
+                            os.replace(str(stale_name), str(lock))
+                    except OSError:
+                        pass
+                    continue
+                try:
+                    stale_name.unlink()
                 except OSError:
                     pass
                 continue

@@ -73,13 +73,44 @@ def blank(ln):
     return not ln.strip() or ln.lstrip().startswith("#")
 
 
+def gate_in_hermes(fm_body):
+    """True only when KEY sits under metadata -> hermes (the place Hermes reads it from)."""
+    mi = None
+    for i, ln in enumerate(fm_body):
+        if re.match(r"^metadata:\s*(#.*)?$", ln.rstrip("\r\n")):
+            mi = i
+            break
+    if mi is None:
+        return False
+    mend = len(fm_body)
+    for j in range(mi + 1, len(fm_body)):
+        if not (blank(fm_body[j]) or fm_body[j].startswith((" ", "\t"))):
+            mend = j
+            break
+    hi, hind = None, 0
+    for k in range(mi + 1, mend):
+        if re.match(r"^(\s+)hermes:\s*(#.*)?$", fm_body[k].rstrip("\r\n")):
+            hi, hind = k, ind(fm_body[k])
+            break
+    if hi is None:
+        return False
+    hend = mend
+    for k in range(hi + 1, mend):
+        if not blank(fm_body[k]) and len(ind(fm_body[k])) <= len(hind):
+            hend = k
+            break
+    return any(re.match(rf"^\s+{KEY}\s*:", fm_body[k]) for k in range(hi + 1, hend) if not blank(fm_body[k]))
+
+
 def ensure_gate(text):
     sp = split_fm(text)
     if sp is None:
         return text, "skipped_no_frontmatter"
     fm, tail = sp
-    if any(re.search(rf"^\s*{KEY}\s*:", ln) for ln in fm[1:]):
+    if gate_in_hermes(fm[1:]):
         return text, "already"
+    if any(re.search(rf"^\s*{KEY}\s*:", ln) for ln in fm[1:]):
+        return text, "skipped_gate_outside_hermes"
     body = fm[1:]
     if any(re.match(r"^metadata:\s*\S", ln) for ln in body):
         return text, "skipped_metadata_inline"
@@ -382,7 +413,7 @@ def cmd_check(a):
                 continue
             name = skill_name(sp[0], p)
             names.setdefault(name, []).append(str(p))
-            gated = any(re.search(rf"^\s*{KEY}\s*:", ln) for ln in sp[0][1:])
+            gated = gate_in_hermes(sp[0][1:])
             if name in VISIBLE:
                 c["visible"] += 1
                 if gated:

@@ -3,7 +3,7 @@
 Status: staged design for review. Not live. Nothing in this branch changes a running machine.
 PR: #3 of the repo SkyLanter/Hermes (branch `todo/omh-big-steals`). Draft, HELD, never merged without Boss's OK.
 Base: `master` at 43f4e21 (after the clean import and PRs #1, #2, #4, #5 landed). The clean import is
-already on `master`; this branch now carries only the PR #3 additions (20 files against master).
+already on `master`; this branch now carries only the PR #3 additions (25 files against master).
 
 Source work: round 4 job `20261225-172650-omh7steals-r4__a1` on NUC3, then the three feature pieces on
 NUC2 (`20261226-023253-o-2e474e5a8904-p1s1r1` lazy skills, `p1s2r1` handover mode, `p1s3r1` approve-once
@@ -120,7 +120,7 @@ One source per number; every copy in a doc, test or PR body must match the sourc
 | Reviewer SHA length | full 40 chars | `skills/code-review-loop/SKILL.md` |
 | Severity levels | 4 (P0 to P3), only P0/P1 blocking | `skills/code-review-loop/SKILL.md` |
 | Fix-and-re-run bound | 2 rounds per finding | `skills/code-review-loop/SKILL.md` |
-| Repo test total | 107 (22 + 38 + 21 + 26) | test files in section 8 |
+| Repo test total | 130 (24 + 53 + 21 + 32) | test files in section 8 |
 
 ## 7. Risks and rollback
 
@@ -147,9 +147,9 @@ and the one cron job if created).
 Commands from the repo root with system Python 3:
 
 - `python tests/test_omh7_steals.py` -> TOTAL 21 PASSED 21 FAILED 0
-- `python tests/test_lazy_skills.py` -> Ran 22 tests, OK
+- `python tests/test_lazy_skills.py` -> Ran 24 tests, OK
 - `python tests/test_handover_mode.py` -> TOTAL 38 PASSED 38 FAILED 0
-- `python tests/test_outcome_watch.py` -> Ran 26 tests, OK
+- `python tests/test_outcome_watch.py` -> Ran 32 tests, OK
 - `python -m py_compile` on the touched Python files -> OK
 - `MANIFEST.txt`: every listed sha256 and size matches the committed file; the Total line equals the
   entry count (checked by `tests/test_handover_mode.py` T9a and T9c).
@@ -168,7 +168,7 @@ branch any more; they live on master from the clean import and were reviewed in 
       additions only.
 - [x] PR #3 is open, draft, HELD, not merged. No live file, cron job, skill, queue, vault note,
       config or `SOUL.md` was changed by this PR.
-- [ ] Open review findings fixed (P1 handover gate strength and command allowlist, P2 lazy manifest
+- [x] Open review findings fixed (P1 handover gate strength and command allowlist, P2 lazy manifest
       missing-path KeyError, P2 Windows shlex path, P3 nits). Listed in section 10 and in `result.md`.
 - [ ] A fresh review signature from the assigned reviewer on the new head (not claimed here).
 
@@ -178,17 +178,17 @@ Status values: Open (not fixed in this branch), Documented (design covers it), F
 
 | Id | Sev | Finding | Status at this head |
 | --- | --- | --- | --- |
-| R1 | P1 | `handover_mode.py:130-151` contract gate is text only; a `Check result: FAIL before, PASS after` line passes with no proof the command ran | Open. Design names the limit in `design/handover-mode.md` section 5 and risk table here. Needs code fix: re-run the Done-when command or verify evidence hash before live |
-| R2 | P1 | `check_command` accepts `rm` and `git push`; does not compare the result's Done when command to the brief's | Open. Same section 5 of the handover note; fix list: deny list plus compare to brief |
+| R1 | P1 | `handover_mode.py:130-151` contract gate is text only; a `Check result: FAIL before, PASS after` line passes with no proof the command ran | Fixed: the gate re-runs the Done-when command when a runner is passed; see `design/handover-mode.md` section 9 |
+| R2 | P1 | `check_command` accepts `rm` and `git push`; does not compare the result's Done when command to the brief's | Fixed: DENY_PROGRAMS and GIT_DENY refuse them and the command must match the brief's own; see `design/handover-mode.md` section 9 |
 | R3 | P1 | Design said `main` is 4b86d5c while master was 6901323 | Fixed in this doc: base is master 43f4e21 and the clean import is already on master |
-| R4 | P2 | `lazy_skills.py:183,248` KeyError (exit 1) on a manifest entry without `path`, not exit 2 | Open. Recorded in `design/lazy-loaded-skills.md` section 7 |
+| R4 | P2 | `lazy_skills.py:183,248` KeyError (exit 1) on a manifest entry without `path`, not exit 2 | Fixed: manifest entry without a path exits 2; see `design/lazy-loaded-skills.md` section 7 |
 | R5 | P2 | Plugin tests failed or hung on a fresh clone (import part) | Fixed by scope: the import is on master now; this branch no longer carries those files |
-| R6 | P2 | `outcome_watch.py:106` POSIX `shlex.split` mangles Windows backslash paths | Open. Design says use forward slashes; fix tracked in `design/approve-once-drift-goals.md` |
-| R7 | P3 | `lazy_skills.py:297-310` catalog skips skill-router but not skill-index-hygiene | Open; documented in lazy design section 7 |
-| R8 | P3 | `lazy_skills.py:147-155` under_roots uses abspath not realpath | Open; documented in lazy design section 7 |
+| R6 | P2 | `outcome_watch.py:106` POSIX `shlex.split` mangles Windows backslash paths | Fixed: Windows-safe splitter keeps backslashes; see `design/approve-once-drift-goals.md` |
+| R7 | P3 | `lazy_skills.py:297-310` catalog skips skill-router but not skill-index-hygiene | Fixed; documented in lazy design section 7 |
+| R8 | P3 | `lazy_skills.py:147-155` under_roots uses abspath not realpath | Fixed; documented in lazy design section 7 |
 | R9 | P3 | `orchestrator.py:18` hard imports handover_mode; deploy both together | Documented: deploy note in handover note section 5 |
 | R10 | P3 | `handover_mode.py:26-28` contract lines skipped in generic failed-check scan | Documented in handover note section 2 |
-| R11 | P3 | `outcome_watch.py` `fix_ref` never cleared, unescaped newlines in queue row, no lock, DST fallback uses naive local time | Open by design: one row per watch is deliberate; DST note recorded; queue text is one line by construction; lock is single-cron safe; all in outcome design section 7 |
+| R11 | P3 | `outcome_watch.py` `fix_ref` never cleared, unescaped newlines in queue row, no lock, DST fallback uses naive local time | Fixed: one row per watch is deliberate; queue text is one line (one_line flattens control chars); file lock added; DST fallback compares in UTC; all in outcome design section 7 |
 | R12 | P3 | PR title still says design in progress draft | Updated at the PR level with the finish job, kept draft on purpose |
 | R13 | P3 | Language choice notes (Python on purpose) | Documented in each design note |
 

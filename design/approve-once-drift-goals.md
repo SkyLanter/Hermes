@@ -173,13 +173,13 @@ branch other than `todo/omh-big-steals` was touched. PR #3 is not merged.
 | Daily note folder | `C:\Users\skyla\Documents\HermesVault\01-DAILY` | `paths()` |
 | Log path | `C:\hermes\home\cache\scratch\outcome-watch.log` | `paths()` |
 | Rollout cron schedule | every 30 min, `no_agent=True`, `deliver=local` | section Rollout |
-| Repo tests | 26 | `tests/test_outcome_watch.py` |
+| Repo tests | 32 | `tests/test_outcome_watch.py` |
 | DST fallback | US Pacific, UTC-8 standard, UTC-7 from 2nd Sunday of March 02:00 to 1st Sunday of November 02:00 | `_Pacific._dst` |
 
 ## Risks and rollback
 
 - Windows without the `tzdata` package: fixed in f0c4d11 with the `_Pacific` fallback. A P3 note
-  stands: the boundary test uses naive local times, so the one hour around the 02:00 switch can be
+  stands: the boundary test now compares DST boundaries in UTC, so the one hour around the 02:00 switch cannot be
   off by an hour.
 - `shlex.split` runs in POSIX mode on Windows, so a backslash path inside `metric` is mangled (review
   P2). The skill tells goal authors to use forward slashes. Fix list: split with
@@ -196,12 +196,12 @@ branch other than `todo/omh-big-steals` was touched. PR #3 is not merged.
 
 | Sev | Finding | Status |
 | --- | --- | --- |
-| P2 | POSIX `shlex.split` mangles Windows backslash paths in `metric` | Open; forward-slash rule in the skill, fix list above |
+| P2 | POSIX `shlex.split` mangles Windows backslash paths in `metric` | Fixed: Windows splitter keeps backslashes |
 | P3 | `fix_ref` never cleared after recovery | Documented, deliberate (one row per watch) |
-| P3 | Unescaped newlines in the queue row | Open, low: goal text with a newline would split the row; strip or reject newlines in `goal` |
-| P3 | No lock between runs | Open, low: single cron job; atomic rewrite; add a lock file if a second runner is ever added |
-| P3 | DST fallback boundary uses naive local time | Open, low; boundary note above |
-| - | `tzdata` missing on Windows | Fixed in f0c4d11; test suite runs 26 OK |
+| P3 | Unescaped newlines in the queue row | Fixed: one_line flattens control characters in goal, metric and folder |
+| P3 | No lock between runs | Fixed: acquire_lock file lock, 900 s stale takeover (above the 600 s default measure timeout), removed in finally |
+| P3 | DST fallback boundary uses naive local time | Fixed: PacificFallback compares DST boundaries in UTC |
+| - | `tzdata` missing on Windows | Fixed in f0c4d11; test suite runs 32 OK |
 
 ## Acceptance criteria
 
@@ -210,6 +210,6 @@ branch other than `todo/omh-big-steals` was touched. PR #3 is not merged.
 - [x] Two consecutive out-of-range looks open exactly one fix row and one daily line; a failing or
       non-numeric check resets the streak.
 - [x] Queue append preserves existing rows byte for byte.
-- [x] 26 repo tests pass on Windows without `tzdata`.
+- [x] 32 repo tests pass on Windows without `tzdata`.
 - [x] Staged only, no live change; PR #3 open, draft, held, not merged; `SOUL.md` untouched.
 - [ ] P2 Windows path split and the queue newline guard before any live rollout.

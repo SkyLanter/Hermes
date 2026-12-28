@@ -70,8 +70,12 @@ class WatcherCase(unittest.TestCase):
         return subprocess.run([sys.executable, str(TOOL), *args], capture_output=True, text=True, env=e)
 
     def cmd_code(self, code):
+        import hashlib
         py = sys.executable.replace("\\", "/")
-        return " ".join(shlex.quote(a) for a in (py, "-c", code))
+        name = "metric_" + hashlib.sha1(code.encode("utf-8")).hexdigest()[:10] + ".py"
+        script = self.project / name
+        script.write_text(code + "\n", encoding="utf-8")
+        return " ".join(shlex.quote(a) for a in (py, str(script).replace("\\", "/")))
 
     def cmd_print(self, text):
         return self.cmd_code(f"print({text!r})")
@@ -482,7 +486,9 @@ class ReviewFixTests(WatcherCase):
     def test_backslash_path_metric_keeps_its_backslashes(self):
         # Review P2: shlex.split in POSIX mode ate Windows backslashes in a metric command.
         py = sys.executable.replace("/", "\\")
-        g = self.goal(metric=py + " -c \"print(0)\"")
+        script = self.project / "metric_bs.py"
+        script.write_text("print(0)\n", encoding="utf-8")
+        g = self.goal(metric=py + " " + str(script).replace("/", "\\"))
         self.write_goals([g])
         r = self.run_tool()
         self.assertEqual(r.returncode, 0)
@@ -565,6 +571,21 @@ class DocTests(unittest.TestCase):
             self.assertFalse(placeholder in text, path.name)
             for pat in secretish:
                 self.assertFalse(pat in text, f"{path.name}: {pat}")
+
+
+class MetricGuardTests(unittest.TestCase):
+    def test_metric_must_be_one_plain_read_only_command(self):
+        for bad in ("rm -rf tmp", "curl https://example.com", "git push origin HEAD",
+                    "git -C . push --force", "echo 0", "python -c print(0)",
+                    "python x.py && echo 0", "env rm -rf /tmp/x", "powershell -enc abc", "cat x"):
+            self.assertFalse(ow.check_metric_command(bad)[0], bad)
+        for good in ("python check.py", "python -m unittest tests.test_x", "cargo test"):
+            self.assertTrue(ow.check_metric_command(good)[0], good)
+
+    def test_lock_default_stale_exceeds_default_measure_timeout(self):
+        import inspect
+        defaults = inspect.signature(ow.acquire_lock).parameters["stale_s"].default
+        self.assertTrue(defaults is None or defaults > 600)
 
 
 if __name__ == "__main__":

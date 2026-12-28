@@ -15,7 +15,10 @@ LIVE_SHARED = Path(r"C:\AI\shared\jobs")
 OLD_RUNNERS = Path(r"C:\hermes\home\jobs")   # parallel-runner.ps1 starts jobs on NUC 1 from here
 MODEL = "deepseek-v4.1-flash-1214"
 import review_gate, review_runner  # Reviewer slot, beside this file
-import handover_mode  # Handover mode (OMH 7.0.0): done-when contract gate and one ack line
+try:
+    import handover_mode  # Handover mode (OMH 7.0.0): done-when contract gate and one ack line
+except ImportError as _hm_exc:  # deploy handover_mode.py beside orchestrator.py (design/handover-mode.md sec 5)
+    raise ImportError("handover_mode.py must sit beside orchestrator.py; see design/handover-mode.md section 5") from _hm_exc
 DEFAULT_MANAGER = ["hermes", "chat", "-Q", "--provider", "custom:vercel", "-m", MODEL, "--reasoning", "max", "--reasoning", "max",
                    "--query-file", "{prompt_file}"]
 MAX_SUBAGENTS = 10
@@ -617,6 +620,10 @@ def check_result_content(folder: Path, device: str = ""):
             return False, f"result.md reports Verdict: FAIL{(' ' + detail) if detail else ''}"
     has_pass = any(m.group(1).upper() == "PASS" for m in matches)
 
+    bf = folder / "brief.md"
+    brief_has_contract = False
+    if bf.exists():
+        brief_has_contract = handover_mode.has_contract(bf.read_text(encoding="utf-8", errors="replace"))
     in_non_summary = False
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -628,13 +635,12 @@ def check_result_content(folder: Path, device: str = ""):
             in_non_summary = bool(NON_SUMMARY_HEADING_RE.search(line))
             continue
         if not in_non_summary:
-            if handover_mode.CONTRACT_LINE_RE.match(line):
+            if brief_has_contract and handover_mode.CONTRACT_LINE_RE.match(line):
                 continue  # contract lines are judged by the contract gate below
             scan_line = ZERO_FAIL_RE.sub("", line)
             if SUMMARY_FAIL_RE.search(scan_line) or re.search(r"\bFAILED\b", scan_line):
                 return False, f"result.md reports a failed check: {line[:140]}"
 
-    bf = folder / "brief.md"
     brief_requires_verdict = False
     btxt = ""
     if bf.exists():

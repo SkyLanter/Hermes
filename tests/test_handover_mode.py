@@ -109,7 +109,9 @@ try:
     bad = ["echo ok", "printf ok", "cat result.md", "true", "echo ok && pytest x", "pytest x | tee y",
            "pytest x > out.txt", "python -c \"print(1)\"", "node -e \"process.exit(0)\"", "bash -c pytest",
            "git log", "git", "test -z \"\"", "", "rm -rf tmp", "del result.md", "git push origin HEAD",
-           "git reset --hard", "git checkout main", "curl https://example.com"]
+           "git reset --hard", "git checkout main", "curl https://example.com",
+           "git -C . push --force", "git --git-dir=.git push", "git -C . reset --hard HEAD",
+           "git -c core.pager=cat status", "powershell -enc abc", "pwsh -e abc", "env rm -rf /tmp/x"]
     gbad = [(c, hm.check_command(c)) for c in good if not hm.check_command(c)[0]]
     bbad = [(c, hm.check_command(c)) for c in bad if hm.check_command(c)[0]]
     check("T3a_command_accepts_real_checks", not gbad, str(gbad))
@@ -130,7 +132,14 @@ try:
     r = hm.enforce_contract(GOOD_RESULT.replace("`python check.py`", "no command here"), hm.DONE_WHEN_BLOCK)
     check("T4g_done_when_without_code_marks_refused", r[0] is False and "code marks" in r[1], r)
     kept = GOOD_RESULT.replace("FAIL before, PASS after", "PASS before, kept PASS after")
-    check("T4h_kept_pass_after_allowed", hm.enforce_contract(kept, hm.DONE_WHEN_BLOCK) == (True, "ok"))
+    check("T4h_kept_pass_after_allowed_with_keep_yes",
+          hm.enforce_contract(kept, hm.DONE_WHEN_BLOCK + "\nKeep: yes\n") == (True, "ok"))
+    r = hm.enforce_contract(kept, hm.DONE_WHEN_BLOCK)
+    check("T4p_kept_pass_refused_without_keep_yes",
+          r[0] is False and "keep-true" in r[1], r)
+    r = hm.enforce_contract("Verdict: PASS\n", "YOUR PIECE: x\nDONE WHEN CONTRACT: put these 5 labelled lines\n")
+    check("T4q_contract_marker_detected_regardless_of_wording",
+          r[0] is False and "Goal:" in r[1], r)
     r = hm.enforce_contract(GOOD_RESULT.replace("Check run: python check.py", "Check run: python other.py"),
                             hm.DONE_WHEN_BLOCK)
     check("T4i_check_run_must_be_the_done_when_command", r[0] is False and "Check run" in r[1], r)

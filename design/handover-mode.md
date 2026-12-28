@@ -119,12 +119,12 @@ machine and no network.
 | --- | --- | --- |
 | P1 | The gate is text only: a result with the labels and the Check result line passes with no proof the command ran, and an unrelated destructive command was accepted | Fixed: the gate re-runs the Done when command in the job folder and refuses a non-zero exit; see section 9 |
 | P1 | `check_command` accepts `rm` and `git push` | Fixed: DENY_PROGRAMS and GIT_DENY refuse them; see section 9 |
-| P3 | `orchestrator.py` hard imports `handover_mode`; deploy both files together | Documented in section 5 deploy note |
-| P3 | Contract-labelled lines skipped in the generic failed-check scan | Documented in section 1 (a contract may say the test fails today) |
+| P3 | `orchestrator.py` hard imports `handover_mode`; deploy both files together | Fixed: guarded import raises a clear ImportError naming section 5 |
+| P3 | Contract-labelled lines skipped in the generic failed-check scan | Fixed: skipped only when the brief carries the contract (has_contract) |
 
 ## 8. Acceptance criteria
 
-- [x] Contract lines, marker, refusal rules and the gate are implemented as specced and covered by 51
+- [x] Contract lines, marker, refusal rules and the gate are implemented as specced and covered by 53
       repo checks.
 - [x] A brief without the marker keeps old behavior.
 - [x] One fixed acknowledgement line on new handoffs only.
@@ -152,3 +152,23 @@ machine and no network.
   earlier result. `ZERO_FAIL_RE` now ignores zero fail counts (`FAILED 0`, `FAILURES 0`, `0 failed`)
   and `has_contract` requires the real contract block line, skipping quoted earlier results.
   `check_result_content` on that job folder now returns `(True, 'ok')`.
+
+## 10. Second review fixes (Opus 5.6 review at 259f548)
+
+- P1-1 `check_command`: a git global option before the subcommand (`git -C . push --force`) is refused;
+  PowerShell aliases `-enc`, `-e`, `-ec`, `-encoded` are refused; a leading `env`, `command`, `nohup`,
+  `time` or `exec` wrapper is unwrapped and the real program is judged.
+- P2-1 kept PASS: `Check result: PASS before, kept PASS after` is accepted only when the brief carries
+  a `Keep: yes` line (KEEP_TRUE_RE); the contract template tells the manager to add it for keep-true goals.
+- P2-2 contract detection: `has_contract` matches the marker line itself (`^\s*DONE WHEN CONTRACT:(\s|$)`),
+  so wording edits to the template line no longer disable enforcement; quoted earlier results are still stripped.
+- P2-3 outcome_watch: `check_metric_command` refuses print-only, destructive, network, shell-chain, inline
+  script, git-write and git global-option metrics before measuring; a refused metric sets last_error and
+  never runs.
+- P2-4 outcome_watch lock: default `stale_s` is 900 s (above the 600 s default measure timeout); stale
+  takeover renames the old lock to a unique name and checks its age before unlinking, so two waiters
+  cannot both steal a fresh lock.
+- P2-5 lazy_skills: the gate is counted only under `metadata -> hermes`; a top-level or misplaced
+  `fallback_for_tools` key is reported as `skipped_gate_outside_hermes` instead of `already`, and `check`
+  no longer treats it as gated.
+- Repo tests on the branch: test_handover_mode 53/53, test_omh7_steals 21/21, test_lazy_skills 24, test_outcome_watch 32.
