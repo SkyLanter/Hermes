@@ -177,7 +177,7 @@ f433a80137e67c522aa188b28eb7702b26ce68632f40ad785e17bbe3e21c8a79     9280  tests
 664961625a778ed1a614eb7c40d33e1decfa5ff8168363dcf5b8ac3c435d3364    10047  tests/test_dispatcher_never_idle.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 7ea229c001e11e00a154a56af7719ed0601dd759bcef049cd55e26331f23b0d7    20471  tests/test_hyper_proactive.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 0f6b392f5e3a1790bc61bc2364bfc6b1dfeb4da4563ac17c014b7f243f2f9744    13579  tests/test_hyper_wire.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
-21646e8e980d3c4e91c207d16261a89e806b86b700aef3e45bce70bcea577927    41642  tests/test_inbox_tick.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+90bc2aa641283a4a8c55523089329867deddae509a391f7460e09faa1792b071    41642  tests/test_inbox_tick.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 9658e13da94daf12cf2d4d859f3295cd8ba7210ca8fe1386c9d812465e05ebe8    10239  tests/test_integration_e2e.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 25858f396f36c2139dfb25847995e511866d3f86b6f57db32902ef4eff3c9d44    26907  tests/test_manager_parallel_planning.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 8d5e26bc682abdfd8d55dd238e997d120f4985f7d78e176610d2748b3ff7a115    17729  tests/test_orch_loop.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
