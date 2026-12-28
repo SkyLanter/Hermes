@@ -289,12 +289,12 @@ def rereview_order(changes, records=None):
                "reviewer_model": None, "verdict": None, "reviewed_at": None, "age_days": None,
                "stale": stale}
         if match:
-            show = max((m for m in match if m[2]["verdict"] == "FAIL"), key=lambda m: (m[0], m[1]),
-                       default=None) or max(match, key=lambda m: (m[0], m[1]))
-            latest = show[2]
+            # The newest review row for this sha decides the tier: a reviewer's corrected OK
+            # after an earlier FAIL must take effect (an old FAIL never pins the sha to FAIL).
+            latest = max(match, key=lambda m: (m[0], m[1]))[2]
             for k in ("reviewer_name", "reviewer_model", "verdict", "reviewed_at"):
                 row[k] = latest[k]
-            row["tier"] = "FAIL" if any(r["verdict"] == "FAIL" for _, _, r in match) else "OK"
+            row["tier"] = "FAIL" if latest["verdict"] == "FAIL" else "OK"
             row["age_days"] = max(0, int((now - parse_ts(latest["reviewed_at"])).total_seconds() // 86400))
         out.append(row)
         src[id(row)] = c
