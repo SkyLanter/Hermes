@@ -92,13 +92,15 @@ What is new and what is a guard on existing behavior:
    timestamp nonce. The gateway hook creates the id and the LLM hook claims it (pairing
    window 300 s). A repeated gateway receipt after the earlier id was claimed, or later
    than 10 s, gets a fresh id; an LLM-only repeat later than 10 s after its claim is a
-   new event too. The LLM hook always reuses the gateway id while it is unclaimed, even
-   when the engine already delivered or consumed that gateway event, so the guard drops
-   the second nudge and one message never causes an extra wake.
+   new event too. The LLM hook pairs with an unclaimed gateway id (same message), but if
+   the engine already delivered that gateway event it mints a fresh id, so a new same-text
+   LLM-only message is not swallowed as a duplicate. A late LLM hook for the same message
+   still cannot cause an extra wake because the hook marks the turn active and the fresh
+   nudge is consumed.
    "todo" or "subs" sent again is a new event instead of a permanent duplicate (main's
    content hash dropped repeats forever). One-argument calls use a module-level cache
    pruned to 64 entries.
-5. Regression tests: `tests/test_wake_event_reporting.py` (38 cases). On main before the
+5. Regression tests: `tests/test_wake_event_reporting.py` (39 cases). On main before the
    fix the quiet-exemption and boss-message cases fail or error; deferred, burst,
    consumed-nudge, duplicate-log, failed-delivery and bounded-log cases pass on main too
    and guard that behavior. The nudge path marks an event seen only after a successful

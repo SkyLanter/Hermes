@@ -800,7 +800,7 @@ class LlmHookRepeatTest(unittest.TestCase):
         self.assertEqual(len(ids), 2)
         self.assertNotEqual(ids[0], ids[1])
 
-    def test_delivered_gateway_id_reused_by_llm_hook_so_no_second_wake(self):
+    def test_delivered_gateway_id_not_reused_by_new_llm_only_message(self):
         seen = set()
 
         class _Guard:
@@ -810,13 +810,27 @@ class LlmHookRepeatTest(unittest.TestCase):
         self.engine.guard = _Guard()
         self.gw(event=_HookEvent("todo"))
         first = self.ids()[0]
-        seen.add(first)  # gateway nudge for the same message already delivered by the engine
+        seen.add(first)  # gateway nudge for the first message was already delivered
         self.now[0] = 1100.0
-        self.llm(user_message="todo")  # LLM hook for that same message runs after delivery
+        self.llm(user_message="todo")  # new same-text message whose gateway hook did not run
+        ids = self.ids()
+        self.assertEqual(len(ids), 2)
+        self.assertNotEqual(ids[0], ids[1],
+                            "an already delivered gateway id must not swallow a new LLM-only message")
+
+    def test_same_message_llm_hook_before_delivery_reuses_gateway_id(self):
+        class _Guard:
+            def is_seen(self, ev):
+                return False
+
+        self.engine.guard = _Guard()
+        self.gw(event=_HookEvent("todo"))
+        self.now[0] = 1020.0
+        self.llm(user_message="todo")  # LLM hook for the same message before delivery
         ids = self.ids()
         self.assertEqual(len(ids), 2)
         self.assertEqual(ids[0], ids[1],
-                         "same message must keep one id so the guard drops the second nudge")
+                         "same message before delivery must keep one id so the guard dedupes it")
 
     def test_llm_hook_retry_inside_10s_reuses_id(self):
         self.llm(user_message="todo")
