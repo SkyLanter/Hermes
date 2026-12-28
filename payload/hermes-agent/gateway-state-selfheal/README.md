@@ -65,8 +65,9 @@ or truncated while the gateway process was still alive.
 - `payload/hermes-agent/gateway-state-selfheal/test_gateway_patch_integration.py` (11 stdlib
   tests): applies the patch to a hermes-agent gateway tree in a temp overlay (tree from
   `HERMES_AGENT_ROOT`, the repo payload dir, the deployed `C:\hermes\payload\hermes-agent`,
-  or the committed stub tree under `fixtures/gateway-tree` so hosted CI runs the tests instead
-  of skipping them),
+  or the committed stub tree under `fixtures/gateway-tree` as a last-resort fallback for local
+  runs; hosted CI checks out the real upstream hermes-agent tree at a pinned commit and sets
+  `HERMES_AGENT_ROOT`, so the tests run against real gateway files and never skip),
   imports the PATCHED `gateway.status` and `gateway.control_socket`, asserts
   `_get_process_hermes_home`, `_live_pid_from_record`, `_build_pid_record` and
   `in_memory_runtime_status` exist with matching call signatures, asserts `served_profiles`
@@ -80,8 +81,13 @@ or truncated while the gateway process was still alive.
   fixture stub tree is picked when no real tree exists.
 - `payload/hermes-agent/gateway-state-selfheal/fixtures/gateway-tree/gateway/`: minimal stub of
   `status.py`, `control_socket.py` and `run_startup.py` containing the patch hunk context and
-  the functions the patched code and probe import, used on hosted CI with no hermes-agent tree.
-- `.github/workflows/ci.yml`: `gateway-state-selfheal-tests` job.
+  the functions the patched code and probe import, used only as a local fallback when no real
+  hermes-agent tree exists on the host.
+- `.github/workflows/ci.yml`: `gateway-state-selfheal-tests` job. It checks out the public
+  `NousResearch/hermes-agent` repository at pinned commit
+  `c762b1a57d6a37b6cafa0aca3e25be81946ea732`, installs the gateway import dependencies
+  (`ruamel.yaml==0.18.16`, `python-dotenv==1.2.4`, `packaging==26.4`), sets
+  `HERMES_AGENT_ROOT` to that checkout, and fails the job if any test reports skipped.
 
 Rust rule note: this patches the existing Python Hermes gateway (`gateway/*.py`) and its
 deployment helper, so Python is technically necessary here.
@@ -114,7 +120,9 @@ Nothing restarts automatically; a running gateway picks the change up on its nex
 ## Checks run
 
 ```sh
-python -m unittest discover -s payload/hermes-agent/gateway-state-selfheal -p "test_*.py" -v
+# with HERMES_AGENT_ROOT pointing at the pinned hermes-agent checkout, as CI does:
+HERMES_AGENT_ROOT=<pinned-checkout> python -m unittest discover -s payload/hermes-agent/gateway-state-selfheal -p "test_*.py" -v
+  -> Ran 50 tests, OK (0 skipped)
 python .github/scripts/ci_lint.py
 python .github/scripts/secret_scan.py
 python -m unittest discover -s .github/tests -p "test_*.py"
