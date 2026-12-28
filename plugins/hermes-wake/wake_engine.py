@@ -92,7 +92,7 @@ def _change_phrase(raw):
                                 (r"\bblocked\b", "something is blocked"),
                                 (r"\bconflict(?:s|ed|ing)?\b", "something is blocked"),
                                 (r"\bfail(?:s|ed|ure|ing)?\b", "something failed"),
-                                (r"\bmerge(?:d)?\b", "a pull request went through"),
+                                (r"\bmerged\b", "a pull request went through"),
                                 (r"\bboard\b", "queue movement")):
             if re.search(pattern, vlow):
                 return phrase
@@ -115,6 +115,109 @@ def boss_progress_line(changes):
     if not seen:
         return "a routine check, with no changes"
     return "; ".join(seen[:3])
+
+
+def _event_phrase(raw):
+    """Safe plain line for one event: problem, fix started, fixed, PR state, or change.
+
+    Every branch returns a fixed phrase from a small table, never raw report text,
+    so ids, costs, tokens, paths and job names can never reach Boss.
+    """
+    c = str(raw or "").strip()
+    low = c.lower()
+    if not c:
+        return ""
+    if low.startswith("restart"):
+        return "I am back online"
+    if low.startswith("nudge:"):
+        kind = (low.split(":", 2)[1] if low.count(":") >= 1 else "").replace(" ", "_")
+        if kind in ("boss_message", "direct"):
+            return "new activity"
+        # Job handoff, result and timer nudges are not problem, fix or PR progress: no Boss line.
+        return ""
+    if low.startswith("quiet_exemption:broken"):
+        return "something went wrong"
+    if " -> " in c:
+        new_val = c.rsplit(" -> ", 1)[1]
+    elif ":" in c:
+        new_val = c.split(":", 1)[1]
+    else:
+        new_val = c
+    vlow = new_val.strip().lower()
+    key = c.split(":", 1)[0].strip().lower()
+    pr_field = key in ("pr", "prs") or key.startswith("pr.") or key.startswith("prs.")
+    if _is_negative_value(vlow):
+        return ""
+    # Judge each clause on its own, so a finished failure or block in one clause is still
+    # reported even when another clause is still tentative ("failed, needs a rerun").
+    found = []
+    for clause in re.split(r"[,;]|\bbut\b|\band\b", vlow):
+        phrase = _clause_event(clause.strip(), pr_field)
+        if phrase and phrase not in found:
+            found.append(phrase)
+    if found:
+        found.sort(key=lambda p: EVENT_PRIORITY.index(p) if p in EVENT_PRIORITY else len(EVENT_PRIORITY))
+        return found[0]
+    if re.search(r"\b(?:needs?|need|pending|requested|ready for|awaiting|will be|to be|going to)\b", vlow):
+        return ""
+    phrase = _change_phrase(c)
+    if phrase in ("something changed", "something failed"):
+        return ""
+    if not pr_field and phrase.startswith("a pull request"):
+        return ""
+    return phrase
+
+
+def _clause_event(vlow, pr_field):
+    """Event phrase for one clause of a change value, or empty string."""
+    if not vlow or _is_negative_value(vlow):
+        return ""
+    # Only finished outcomes count: skip "needs", "pending", "requested", "will be".
+    if re.search(r"\b(?:needs?|need|pending|requested|ready for|awaiting|will be|to be|going to)\b", vlow):
+        return ""
+    # A finished resolution of a problem, error or conflict reads as fixed, not as a new failure.
+    if re.search(r"\b(?:fixed|resolved|cleared)\b", vlow) and \
+            re.search(r"\bproblem\b|\berror\b|\bissue\b|\bfail|\bbroken\b|\bconflict", vlow):
+        rest = re.sub(r"\b(?:fixed|resolved|cleared|problem|error|issue|broken|conflict(?:s|ed)?)\b", " ", vlow)
+        if not re.search(r"\bfail(?:s|ed|ure|ing)?\b|\berror\b|\bbroken\b|\bproblem\b|\bemergency\b", rest):
+            return "it is fixed"
+    # Report failures first so "fixing failed" is never read as "I am fixing it".
+    if re.search(r"\bproblem\b|\bfail(?:s|ed|ure|ing)?\b|\bbroken\b|\berror\b|\bemergency\b", vlow):
+        return "something went wrong"
+    if pr_field and re.search(r"\bblocked\b|\bconflict(?:s|ed|ing)?\b", vlow):
+        return "a pull request is blocked"
+    if pr_field and re.search(r"\bmerged\b", vlow):
+        return "a pull request went through"
+    if re.search(r"\bfix(?:ing|ed)\b|\bfix started\b|\bstart(?:ed|ing)? (?:the )?fix(?:ing)?\b", vlow):
+        if re.search(r"\bstart(?:ed|ing)?\b", vlow) or re.search(r"\bfixing\b", vlow):
+            return "I am fixing it"
+        if re.search(r"\bfixed\b", vlow):
+            return "it is fixed"
+    if pr_field and re.search(r"\breviewed\b|\bverdict\b", vlow):
+        return "a pull request was reviewed"
+    return ""
+
+
+EVENT_PRIORITY = ("something went wrong", "I am fixing it", "it is fixed",
+                  "a pull request is blocked", "something is blocked",
+                  "a pull request was reviewed", "a pull request went through")
+
+
+def boss_event_line(changes):
+    """One short plain event line for Boss, or empty string when nothing changed."""
+    seen = []
+    for raw in changes or []:
+        phrase = _event_phrase(raw)
+        if phrase and phrase not in seen:
+            seen.append(phrase)
+    seen.sort(key=lambda p: EVENT_PRIORITY.index(p) if p in EVENT_PRIORITY else len(EVENT_PRIORITY))
+    return "; ".join(seen[:3])
+
+
+def report_marker(changes, event_id="", state=""):
+    """Stable persisted marker for the reported state so repeats stay silent."""
+    return stable_hash({"changes": [str(c) for c in (changes or [])], "event_id": str(event_id or ""),
+                        "state": str(state or "")})
 
 
 # Keys that tick for noise reasons and must never count as a real change.
@@ -1028,6 +1131,7 @@ class WakeEngine:
         self._deferred_logged = set()
         self.hyper_state = {}
         self.quiet_exempt_seen = {}
+        self.last_report_marker = ""
         self._load_state()
 
     def set_turn_active(self, active, now=None):
@@ -1070,6 +1174,7 @@ class WakeEngine:
         if isinstance(qes, list):
             # Insertion order is kept (dict keys), so the 512-entry trim drops oldest first.
             self.quiet_exempt_seen = {str(x): True for x in qes[-512:]}
+        self.last_report_marker = str(st.get("last_report_marker") or "")
 
     def _save_state(self):
         if not self.state_path:
@@ -1095,6 +1200,7 @@ class WakeEngine:
                 "restart_pending": self.restart_pending,
                 "hyper_active": self.hyper_state,
                 "quiet_exempt_seen": list(self.quiet_exempt_seen)[-512:],
+                "last_report_marker": self.last_report_marker,
             }
             self.state_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
         except OSError:
@@ -1292,6 +1398,9 @@ class WakeEngine:
                 if self.quiet_exempt_seen.pop("flag:due_item", None) is not None:
                     flagged = True
         if flagged:
+            # A cleared flag is new state again: drop the last report marker so
+            # true -> false -> true is not suppressed as a repeat (even after reload).
+            self.last_report_marker = ""
             # Persist the pop now, so a restart cannot restore a flag key that was
             # already cleared (true -> false -> true must wake again after a reload).
             self._save_state()
@@ -1329,7 +1438,8 @@ class WakeEngine:
             if note_changed:
                 changes.append("wake_note")
             res = self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
-                             note=note, note_status=note_status, nudge_detail=",".join(tags))
+                             note=note, note_status=note_status, nudge_detail=",".join(tags),
+                             report_extra="|".join(new_keys))
             if res and res.get("fired"):
                 # Record the exemption keys only after a successful delivery, so a refused
                 # wake is retried instead of being silently marked as already reported.
@@ -1422,7 +1532,8 @@ class WakeEngine:
 
     # ---- one wake ---- #
     def _fire(self, reason, now, is_timer, snapshot=None, changes=None,
-              note=None, note_status="", nudge_detail="", event_id="", event_kind="direct"):
+              note=None, note_status="", nudge_detail="", event_id="", event_kind="direct",
+              report_extra=""):
         block = self.guard.timer_block(now) if is_timer else None
         if block:
             return {"fired": False, "reason": reason, "suppressed": block, "changes": [],
@@ -1452,9 +1563,26 @@ class WakeEngine:
                     changes.append("quiet_exemption:broken")
         results = _read_text(self.cfg.get("results"), int(self.cfg["max_results_chars"]))
         progress = boss_progress_line(changes)
+        boss_line = boss_event_line(changes)
+        state_key = stable_hash(normalize(snapshot)) if snapshot else ""
+        if report_extra:
+            # A new quiet-exemption source is new state even when the change tags repeat.
+            state_key = state_key + "|" + report_extra
+        marker = report_marker(changes, event_id, state=state_key)
+        if is_timer and boss_line and marker and marker == self.last_report_marker:
+            # Event-driven: the timer state did not change since the last delivered line.
+            # Nudge and restart wakes are keyed by their own event id and never suppressed here.
+            self.filter.commit(snapshot)
+            res = {"fired": False, "reason": reason, "suppressed": "repeat_state",
+                   "changes": list(changes), "at": fmt_pt(now), "note_status": note_status,
+                   "injected": False, "hidden": True, "progress_line": progress,
+                   "boss_line": boss_line, "sink_calls": self.sink_calls}
+            self.history.append(dict(res))
+            self._save_state()
+            return res
         prompt = self._build_prompt(reason, now, note, note_status, snapshot, changes, results)
         meta = {"hidden": True, "reason": reason, "changes": list(changes),
-                "progress_line": progress,
+                "progress_line": progress, "boss_line": boss_line,
                 "at": datetime.fromtimestamp(now, self.tz).isoformat(timespec="seconds")}
         ok = False
         if meta.get("hidden") is True:
@@ -1493,7 +1621,7 @@ class WakeEngine:
                    "changes": list(changes), "at": fmt_pt(now), "note_status": note_status,
                    "injected": False, "hidden": True, "delivery_failed": True,
                    "delivery_error": err, "retry_in": retry, "delivery_failures": self.delivery_failures,
-                   "progress_line": progress, "note_written": False,
+                   "progress_line": progress, "boss_line": boss_line, "note_written": False,
                    "sink_calls": self.sink_calls}
             self.history.append(dict(res))
             self._save_state()
@@ -1508,10 +1636,11 @@ class WakeEngine:
             self._scan(now)  # a nudge wake also consumes the scan milestones it delivered
         self.guard.record_wake(now)
         self.last_note_hash = self.notes.note_hash(note)
+        self.last_report_marker = marker
         res = {"fired": True, "reason": reason, "suppressed": None, "changes": changes,
                "at": fmt_pt(now), "note_status": note_status, "injected": ok,
                "hidden": True, "note_written": note_write, "progress_line": progress,
-               "sink_calls": self.sink_calls}
+               "boss_line": boss_line, "sink_calls": self.sink_calls}
         self.history.append(dict(res))
         self._save_state()
         return res
@@ -1529,6 +1658,7 @@ class WakeEngine:
 
     def _build_prompt(self, reason, now, note, note_status, snapshot, changes, results):
         progress = boss_progress_line(changes)
+        boss_line = boss_event_line(changes)
         change_text = "\n".join("- " + str(c) for c in changes) if changes else "NO CHANGE since the last wake."
         hype = next((str(c) for c in changes if str(c).startswith("Hyper: ")), "")
         if hype:
@@ -1550,10 +1680,14 @@ class WakeEngine:
             "(keep Boss's priorities and all task details).\n"
             "5) TELL BOSS NOW (required, do not wait to be asked):\n"
             f"- This wake fired because: {progress}.\n"
-            "- Open your reply with ONE short plain line to Boss about what changed or what you did "
-            "(a merge, a verdict, a block, queue movement), in your own words. Plain words only: no ids, "
-            "no file paths, no costs, no lists.\n"
-            f"- Never reply {SILENT}, never end with {SILENT}, and never stay silent on this wake.\n"
+            + (f"- Open your reply with ONE short plain line to Boss about what changed or what you did "
+               "(a merge, a verdict, a block, queue movement), in your own words. Plain words only: no ids, "
+               "no file paths, no costs, no lists. When a required plain line is given below, use it exactly.\n"
+               f"- Never reply {SILENT}, never end with {SILENT}, and never stay silent on this wake.\n"
+               f"- Required plain line (no ids, no paths, no costs, no token counts, no raw report text): "
+               f"{boss_line}\n" if boss_line else
+               f"- No Boss event line this wake: send Boss no line; reply exactly {SILENT}. "
+               f"Any required work can still be done before that reply.\n")
 
         )
 
@@ -1562,5 +1696,5 @@ __all__ = [
     "DEFAULTS", "WATCHER_FIELDS", "VOLATILE_KEYS", "PLUGIN_ID", "WAKE_PREFIX", "SILENT",
     "SmartFilter", "WakeGuard", "WakeNoteAdapter", "FileNudgeSource", "WakeEngine",
     "in_quiet_hours", "quiet_exemptions", "quiet_exemption_entries", "normalize", "stable_hash", "diff_snapshots",
-    "builtin_snapshot", "collector_snapshot", "boss_progress_line",
-    "_read_tail"]
+    "builtin_snapshot", "collector_snapshot", "boss_progress_line", "boss_event_line",
+    "report_marker", "_read_tail"]

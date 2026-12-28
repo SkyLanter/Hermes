@@ -74,36 +74,30 @@ What is new and what is a guard on existing behavior:
    (event, reason) instead of on every poll.
 2. Burst handling also already worked on main (the rest of a burst stayed in `pending`);
    kept as is and covered by a regression test.
-3. New fix: quiet-hour exemptions fire once per source per PT night. The engine stores the
-   exemption keys (todo id + due date + PT date, background item id + text hash + PT date,
-   per matching session-note line text + PT date, snapshot flag) in `quiet_exempt_seen` in the
-   state file in insertion order (trim keeps the newest 512) and persists them across
-   restart, so an old overdue todo or a stale "finished report" note line no longer wakes
-   every timer tick all night, but a still-open overdue todo wakes once again on the next
-   night. Keys are recorded only after a successful delivery, so a refused wake is retried.
-   A snapshot flag key is cleared and saved when the flag turns off, so true -> false ->
-   true wakes again, even after a restart. A session-note line key is its text plus the PT
-   date, not its heading, so the engine's own wake write-back repeating a line under a new
-   "(wake)" heading stays quiet the same night. A new due item, a changed finished-report
-   item, or a new flag still wakes once.
+3. New fix: quiet-hour exemptions fire once per source per PT night. Keys (todo id + due
+   date + PT date, background id + text hash + PT date, session line text + PT date,
+   snapshot flag) are kept in `quiet_exempt_seen` in insertion order (newest 512) and
+   persisted across restart, so an old overdue todo or stale "finished report" line no
+   longer wakes every tick; a still-open todo wakes once on the next night. Keys are
+   recorded only after a successful delivery, so a refused wake is retried. A flag key is
+   cleared and saved when the flag turns off, so true -> false -> true wakes again even
+   after reload. A session line key ignores the heading, so the engine's own wake
+   write-back repeating a line under a new "(wake)" heading stays quiet the same night.
+   A new due item, changed item or new flag still wakes once.
 4. New fix: Boss message event ids use a 10 s duplicate window per text hash plus a
-   timestamp nonce. The gateway hook creates the id and the LLM hook reuses and claims it,
-   so the two hooks share an id even when the LLM hook runs more than 10 s later (pairing
-   window 300 s). A repeated gateway receipt of the same word after the earlier id was
-   claimed, or later than 10 s, gets a fresh id, and an LLM-only repeat later than 10 s
-   after its claim is a new event too (only a retry inside 10 s of the claim reuses the
-   id). An unclaimed gateway id that the engine already delivered is not paired, so a new
-   same-text message that reaches only the LLM hook is never swallowed as a duplicate.
-   So "todo" or "subs" sent again is a new event instead of a permanent duplicate
-   (main's pure content hash dropped repeats forever). One-argument calls use a
-   module-level cache, which prunes to the 64 newest entries.
+   timestamp nonce. The gateway hook creates the id and the LLM hook claims it (pairing
+   window 300 s). A repeated gateway receipt after the earlier id was claimed, or later
+   than 10 s, gets a fresh id; an LLM-only repeat later than 10 s after its claim is a
+   new event too. An unclaimed gateway id that the engine already delivered is not
+   paired, so a new same-text LLM-only message is never swallowed as a duplicate.
+   "todo" or "subs" sent again is a new event instead of a permanent duplicate (main's
+   content hash dropped repeats forever). One-argument calls use a module-level cache
+   pruned to 64 entries.
 5. Regression tests: `tests/test_wake_event_reporting.py` (34 cases). On main before the
-   fix, the quiet-exemption cases (repeat, changed item, snapshot flag, session note,
-   trim) and the boss-message cases fail or error; the deferred, burst, consumed-nudge,
-   duplicate-log, failed-delivery and bounded-log cases pass on main too and guard that
-   behavior from regressing. The nudge path now also marks an event seen only after a
-   successful delivery (a failed sink returns it to `pending`), and the deferral log is
-   bounded to 512 (event, reason) entries.
+   fix the quiet-exemption and boss-message cases fail or error; deferred, burst,
+   consumed-nudge, duplicate-log, failed-delivery and bounded-log cases pass on main too
+   and guard that behavior. The nudge path marks an event seen only after a successful
+   delivery, and the deferral log is bounded to 512 (event, reason) entries.
 
 ## Main chat turn path speed (PR speed/wake-turn-path, staged only)
 
@@ -166,7 +160,29 @@ finished reports and due items. Tests: 42 cases in `tests/test_wake_signals.py`.
 
 ## Wake progress reporting to Boss without being asked
 
-Every fired wake must tell Boss something, even when he did not ask:
+The wake is event-driven: it tells Boss one short plain line only when the state changed since
+the last wake (a new problem, a fix started, something fixed, or an open PR reviewed, merged or
+blocked). When nothing changed the timer path is suppressed as `no_change` and nothing is sent.
+Why the old wake never reached the chat: its prompt told the turn to reply `[SILENT]` when it
+felt nothing was worth telling, and the gateway drops machinery turns that end with that silence
+token. The fix in code forbids the silence token, embeds the exact required plain line in the
+prompt and meta (`boss_line`), and returns `suppressed: repeat_state` when the persisted
+`last_report_marker` matches the last delivered state, so a repeated state stays silent across
+restarts. Repeat suppression applies only to timer state wakes; nudge and restart wakes are
+keyed by their own event id and always fire. Event lines come from a fixed phrase table
+(`boss_event_line`), never raw report text, so ids, paths, costs and token counts cannot leak.
+The phrases are: "something went wrong" for a problem or failed step, "I am fixing it" for a
+fix started, "it is fixed", "a pull request was reviewed", "a pull request went through" (only
+the word merged), "a pull request is blocked". Only finished outcomes count, so "needs",
+"pending", "requested" and "will be" lines stay empty. Job handoff and result nudges produce no
+Boss event line and the prompt then allows an [SILENT] reply. The repeat marker also hashes the
+normalized snapshot, so two different states that share the same change text both fire. When
+more than three phrases apply, failures and fixes are kept first. Tests:
+`tests/test_wake_event_report.py`
+(changed state emits the plain line, unchanged state emits nothing, marker persistence, no
+leaks, distinct nudge events both fire) and `tests/test_wake_progress.py`.
+
+Every fired wake still must tell Boss something, even when he did not ask:
 - the wake prompt names the progress point and requires the reply to open with ONE short plain
   line about what changed or what the wake did (a merge, a verdict, a block, queue movement),
   with no ids, paths, costs or lists. It also forbids `[SILENT]` on that turn, so the hidden

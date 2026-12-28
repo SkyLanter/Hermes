@@ -6,9 +6,12 @@ dropped on any machine reaches the NUC). Optional header lines at the very top o
     review: yes | no             (Hermes self-review gate, pass = self-score >= 9; default yes for hard, no for easy)
     notify: yes | no             (Slack start/result posts in #retard-hermes; default yes)
 Routing (config.json, all values editable live):
-  * Filesystem routing by config.json devices. Scar and Acer are NEVER selected (hard-coded), whatever the config says.
+  * Filesystem routing by config.json devices. Scar and Acer are NEVER selected and never contacted for
+    reports (hard-coded, matched on device key, ssh alias and hostname including FQDN forms), whatever the
+    config says.
   * The head NUC 1 (device "nuc"/"nuc1", or any device marked head) is NEVER selected: it coordinates only.
-  * Worker utilization: every ready queued job is launched to the least-loaded eligible device whose LIVE RAM
+  * Worker utilization: every ready queued job is launched to the least-loaded eligible device (equal-load
+    ties rotate round-robin, least recent launch first, never pinned to the primary name) whose LIVE RAM
     reading is under the single 92% gate and which has fewer than max_jobs running (hard cap 14). There is no
     RAM reserve, no pre-estimate, no projected/pending RAM and no avoid lock: room is judged on the real live
     reading only, and the 92% RAM gate (RAM_GATE_MAX) is the only RAM threshold.
@@ -17,7 +20,8 @@ Routing (config.json, all values editable live):
     launch decision. With config "batch_launch": true each pass batches every eligible queued piece per
     worker into ONE concurrent launch pass (all SSH pushes run in parallel, one RAM reading per worker after
     the batch; a real reading still under 92% lets the next batch launch at once). When no device has room, a
-    short bounded wait loop re-reads memory so the next piece leaves the moment room opens.
+    short bounded wait loop re-reads memory so the next piece leaves the moment room opens; each pass re-reads
+    config.json live and honors STOP/PAUSED/enabled:false before every launch attempt.
   * The main loop never sits idle while queued work exists: with queued pieces it yields only poll_queued_s
     (default 0.05 s) between ticks, so the next piece launches the moment capacity frees. With running work
     only it polls at poll_busy_s. Only a truly empty queue backs off, from poll_idle_min_s up to poll_s.
@@ -33,8 +37,8 @@ and the job is never left waiting open in needs-review. Kill switch: config.json
 or the file C:\AI\device-router\STOP (running jobs finish, nothing new starts).
 Model choice is NOT made here: every machine runs the same refusal-router plugin (synced), OpenKodo first.
 """
-import ctypes, json, os, re, shutil, sqlite3, subprocess, sys, threading, time
-from concurrent.futures import ThreadPoolExecutor
+import ctypes, json, math, os, re, shutil, sqlite3, subprocess, sys, threading, time
+from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 from pathlib import Path
 
 # Env overrides exist so tests can point every path at a temp folder; production leaves them unset.
@@ -59,6 +63,26 @@ DISPATCH_WAIT_MAX_S = 5.0  # cap on the wait loop per tick
 POLL_QUEUED_S = 0.05       # tiny yield between ticks while queued work exists (never a poll sleep)
 POLL_IDLE_MIN_S = 0.25     # first backoff step when the queue is truly empty (ramps up to poll_s)
 FORBIDDEN_DEVICES = {"scar", "acer"}  # never selected, even if a config enables them
+
+
+def is_forbidden(name, dev=None):
+    """True for Scar or Acer (the only two forbidden devices), matched on the device key, its
+    ssh alias or its hostname, including FQDN/suffix forms like scar.lan, scar-pc or Acer. Never
+    selected, never contacted by the router, even if a config enables them under another key."""
+    dev = dev or {}
+
+    def hit(n):
+        n = str(n or "").strip().lower()
+        if not n:
+            return False
+        # Strip a user@ prefix (ssh "user@host", "admin@host.lan"): match only the host part.
+        n = n.rsplit("@", 1)[-1]
+        if not n:
+            return False
+        compact = re.sub(r"[\s_]+", "-", n)
+        return bool(re.match(r"^(scar|acer)($|[.\-_])", compact))
+
+    return any(hit(n) for n in (name, dev.get("ssh"), dev.get("hostname")))
 # The head NUC 1 device coordinates only and never takes a dispatched job.
 HEAD_DEVICES = {"nuc", "nuc1", "nuc-1", "nuc_1", "head"}
 for _d in (QUEUE, BASE / "inbox", DROPPED):
@@ -340,6 +364,17 @@ def parse_stall_sec(text):
     return None
 
 
+def _num(v, default):
+    """Defensive float for live config values: bad, missing or non-finite values fall back to the default."""
+    if v is None:
+        return float(default)
+    try:
+        f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return float(default)
+    return f if math.isfinite(f) else float(default)
+
+
 def ensure_proto_header(text, name):
     """Prototype briefs must carry stage: prototype; infer it from proto/prototype in the name."""
     if "proto" not in str(name or "").lower():
@@ -532,6 +567,20 @@ def queued_brief_files(now=None):
     return sorted(files, key=lambda x: files[x])
 
 
+def measured_ram_pct(rep):
+    """The real measured RAM percent from a worker report, or None when there is no real reading.
+
+    Only rep["ram"] counts, and only as a number from 0 to 100. There is deliberately no fallback to
+    estimate, projection, reserve or pending fields.
+    """
+    v = (rep or {}).get("ram")
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    if not 0 <= v <= 100:  # also rejects NaN and infinity
+        return None
+    return float(v)
+
+
 class D:
     def __init__(self):
         st = lj(STATEF, {})
@@ -539,6 +588,7 @@ class D:
         self.last_launch = st.get("last_launch", {})
         self.reports = {}
         self.down_since = {}
+        self.dropped_reports = set()
         self.last_status_post = 0
         for j in self.jobs.values():
             if "counted_attempts" not in j:
@@ -889,7 +939,7 @@ class D:
 
     def can_take(self, c, name):
         dev = c["devices"].get(name)
-        if str(name).lower() in FORBIDDEN_DEVICES or str((dev or {}).get("ssh", "")).lower() in FORBIDDEN_DEVICES:
+        if is_forbidden(name, dev):
             return False, "forbidden device"
         if self.is_head(name, dev):
             return False, "head device (NUC 1 never takes jobs)"
@@ -905,9 +955,14 @@ class D:
             return None, "settling"  # need a RAM reading taken AFTER the last launch on this device
         # The single 92% gate from the real live RAM reading only. Per-device config gates and any
         # reserve/projection math are ignored so no worker is idled by a stale safety margin.
-        gate = RAM_GATE_MAX
-        if rep["ram"] >= gate:
-            return False, f"RAM {rep['ram']}% >= {gate}%"
+        ram = measured_ram_pct(rep)
+        if ram is None:  # never crash the tick or guess room; NaN must not pass the gate
+            raw = rep.get("ram")
+            if raw is None:
+                return False, "RAM reading missing or invalid"
+            return False, f"RAM reading invalid ({raw!r})"
+        if ram >= RAM_GATE_MAX:
+            return False, f"RAM {ram}% >= {RAM_GATE_MAX}%"
         mj = self._job_cap(c, name)
         running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
         if running >= mj:
@@ -927,7 +982,9 @@ class D:
             if not ok:
                 continue
             running = sum(1 for x in self.jobs.values() if x["state"] == "running" and x.get("device") == name)
-            key = (running, pos)
+            # Least-loaded first; equal load rotates round-robin by least-recent launch instead of
+            # always pinning ties to the primary machine.
+            key = (running, float(self.last_launch.get(name, 0) or 0), pos)
             if best is None or key < best[0]:
                 best = (key, name)
         return best[1] if best else None
@@ -946,7 +1003,8 @@ class D:
             running = sum(1 for x in self.jobs.values() if x["state"] == "running" and x.get("device") == name) + int(extra.get(name, 0))
             if running >= self._job_cap(c, name):
                 continue
-            key = (running, pos)
+            # Same tie-break as pick(): round-robin by least-recent launch on equal load.
+            key = (running, float(self.last_launch.get(name, 0) or 0), pos)
             if best is None or key < best[0]:
                 best = (key, name)
         return best[1] if best else None
@@ -961,7 +1019,7 @@ class D:
     def _prepare_launch(self, c, j, name):
         """Validate and prepare one launch (checks, retry supersede, key). No push, no state=running yet."""
         dev = c["devices"].get(name)
-        if str(name).lower() in FORBIDDEN_DEVICES or str((dev or {}).get("ssh", "")).lower() in FORBIDDEN_DEVICES:
+        if is_forbidden(name, dev):
             log(f"LAUNCH-REFUSED forbidden device {name} for {j.get('id')}")
             return None
         if self.is_head(name, dev):
@@ -981,8 +1039,11 @@ class D:
         old_key = j.get("key")
         attempt_total = old_attempt + 1
         new_key = f"{j['id']}__a{attempt_total}"
-        if old_key and j.get("state") != "running" and old_key != new_key:
-            # Retry replaces: kill any still-live previous attempt and mark it superseded in status.json.
+        need_kill = bool(old_key and j.get("state") != "running" and old_key != new_key)
+        need_record = need_kill and j.get("superseded_key") != old_key
+        if need_kill:
+            # Retry replaces: kill any still-live previous attempt. The kill is retried on every launch
+            # while the old key is being replaced, even if a previous kill failed.
             try:
                 old_j = dict(j); old_j["key"] = old_key
                 pid = self.live_pid(old_j)
@@ -990,6 +1051,9 @@ class D:
                     kill_pid(c.get("devices", {}).get(j.get("device"), {}), pid)
             except Exception as e:
                 log(f"SUPERSEDE-KILL-ERR {j['id']}: {e!r}")
+        if need_record:
+            # Mark it superseded in status.json and history once per old key.
+            j["superseded_key"] = old_key
             self.mark_attempt(j, old_key, "superseded", {"reason": "replaced by new attempt", "ended": time.time()})
             j["history"].append({"t": time.time(), "event": "superseded", "key": old_key, "why": "replaced by new attempt"})
             self.jstatus(j)
@@ -1027,6 +1091,9 @@ class D:
             return False
         if not push_brief(name, dev, prep["key"], SHARED / j["id"] / "brief.md"):
             self.reports.pop(name, None)
+            if not hasattr(self, "dropped_reports"):
+                self.dropped_reports = set()
+            self.dropped_reports.add(name)
             return False
         self._commit_launch(c, j, name, prep)
         return True
@@ -1110,6 +1177,9 @@ class D:
                 launched.append((j, name))
             else:
                 self.reports.pop(name, None)
+                if not hasattr(self, "dropped_reports"):
+                    self.dropped_reports = set()
+                self.dropped_reports.add(name)
                 failed.append(j["id"])
                 failed_devs.add(name)
         self._batch_failed = failed
@@ -1500,60 +1570,139 @@ class D:
                                              "pass_score": pass_score, "min_loops": min_loops})
 
     # ---- main loop ----------------------------------------------------------------------------------------
-    def refresh_reports(self, c, names=None):
-        """Read live worker reports in parallel (one thread per device, never sequential SSH)."""
-        names = list(names) if names is not None else [n for n, d in c["devices"].items() if not d.get("disabled")]
+    def refresh_reports(self, c, names=None, only_alive=False, wait_candidates=False, timeout_s=None):
+        """Read live worker reports in parallel (one thread per device, never sequential SSH).
+
+        Mid-wait reads (only_alive=True) skip devices already known not alive (stored not-alive report or in
+        down_since) and re-read an unknown worker (for example one whose report was dropped by a failed push)
+        at most once: a None answer lands in down_since, so later wait passes skip it. wait_candidates=True
+        also skips the head and forbidden devices that can never take a job. timeout_s bounds how long a
+        mid-wait read may wait for replies so a slow worker cannot stall the tick past the wait deadline;
+        replies that arrive after it are discarded.
+        """
+        if names is None:
+            names = [n for n, d in c["devices"].items() if not d.get("disabled")]
+        else:
+            names = list(names)
+        # Filter BOTH branches: an explicitly passed name can never reach report() either.
+        names = [n for n in names if not is_forbidden(n, c["devices"].get(n))]
+        if only_alive:
+            names = [n for n in names
+                     if n not in self.down_since
+                     and not (n in self.reports and not (self.reports.get(n) or {}).get("worker_alive"))]
+        if wait_candidates:
+            names = [n for n in names
+                     if str(n).lower() not in FORBIDDEN_DEVICES and not self.is_head(n, c["devices"].get(n, {}))]
+        for n, d in c["devices"].items():
+            if d.get("disabled"):
+                self.reports.pop(n, None)  # never keep a stale reading for a disabled device
 
         def _one(name):
             return name, report(name, c["devices"].get(name, {}))
 
-        if len(names) <= 1:
-            got = [_one(n) for n in names]
-        else:
+        if not names:
+            got = []
+        elif len(names) == 1 and timeout_s is None:
+            got = [_one(names[0])]
+        elif timeout_s is not None:
+            # Bounded read: do not wait past timeout_s; unfinished replies are ignored, not applied.
+            ex = ThreadPoolExecutor(max_workers=len(names))
+            try:
+                futs = [ex.submit(_one, n) for n in names]
+                done, _pending = wait_futures(futs, timeout=max(0.0, float(timeout_s)))
+                got = [f.result() for f in futs if f in done]
+            finally:
+                ex.shutdown(wait=False, cancel_futures=True)
+        elif len(names) > 1:
             with ThreadPoolExecutor(max_workers=len(names)) as ex:
                 got = list(ex.map(_one, names))
+        else:
+            got = []
         for name, rep in got:
             if rep is None:
                 self.down_since.setdefault(name, time.time())
                 self.reports.pop(name, None)
+                getattr(self, "dropped_reports", set()).discard(name)
             else:
                 self.down_since.pop(name, None)
+                getattr(self, "dropped_reports", set()).discard(name)
                 self.reports[name] = rep
         return got
 
-    def has_live_worker(self, c):
+    def has_live_worker(self, c, include_dropped=False):
         """True when a worker that may take a job is alive AND under its max_jobs cap, so waiting for
-        RAM to free makes sense. A cap-full worker cannot open room during a short wait."""
+        RAM to free makes sense. A cap-full worker cannot open room during a short wait.
+
+        include_dropped=True also counts an eligible worker whose report was dropped by a failed push
+        this tick: it is re-read once during the wait (never repeatedly), so a single worker whose first
+        push failed can still take the next queued piece in the same tick."""
+        dropped = getattr(self, "dropped_reports", set()) if include_dropped else set()
         for name, rep in self.reports.items():
             if not (rep or {}).get("worker_alive"):
                 continue
-            dev = c.get("devices", {}).get(name) or {}
-            if str(name).lower() in FORBIDDEN_DEVICES or self.is_head(name, dev) or dev.get("disabled"):
-                continue
-            mj = self._job_cap(c, name)
-            running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
-            if running >= mj:
-                continue
-            return True
+            if self._eligible_wait_worker(c, name):
+                return True
+        for name in dropped:
+            if name in self.reports:
+                continue  # has a live report already checked above
+            if self._eligible_wait_worker(c, name):
+                return True
         return False
 
-    def _dispatch_one_at_a_time(self, c):
+    def _eligible_wait_worker(self, c, name):
+        if name not in c.get("devices", {}):
+            return False  # device removed from live config
+        dev = c.get("devices", {}).get(name) or {}
+        if is_forbidden(name, dev) or str(name).lower() in FORBIDDEN_DEVICES or self.is_head(name, dev) or dev.get("disabled"):
+            return False
+        mj = self._job_cap(c, name)
+        running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
+        return running < mj
+
+    def _dispatch_one_at_a_time(self, c, live_cfg_from_file=False):
         """Default one-at-a-time dispatch (real_ram_only rule: dispatch_one_at_a_time = true).
 
-        After each launch the worker's RAM is read again before the next launch decision: only a real
-        live reading at or above the 92% gate stops new launches.
+        Room is judged on the fresh RAM reading only (never current + pending projection). After each launch the
+        worker's RAM is read again before the next piece is considered. When no worker has room, a short wait loop
+        re-reads memory until room opens or dispatch_wait_max_s passes, so the next piece leaves the moment memory
+        frees instead of piling up in the queue.
         """
-        wait_s = max(0.0, float(c.get("dispatch_wait_s", DISPATCH_WAIT_S)))
-        wait_max = max(0.0, float(c.get("dispatch_wait_max_s", DISPATCH_WAIT_MAX_S)))
+        wait_s = max(0.0, _num(c.get("dispatch_wait_s"), DISPATCH_WAIT_S))
+        wait_max = min(max(0.0, _num(c.get("dispatch_wait_max_s"), DISPATCH_WAIT_MAX_S)), 30.0)
         deadline = time.monotonic() + wait_max
         launches = 0
+        failed = set()  # jobs whose launch() failed this tick; never retried in a tight loop
+        base_cfg = c
+
+        def live_cfg():
+            # Production tick() passes live_cfg_from_file=True so every pass re-reads config.json: a device
+            # removed, disabled or given a lower gate during the wait takes effect at once. A direct caller
+            # (a one-off dispatch_ready(cfg) in tests) keeps the config it passed.
+            if not live_cfg_from_file:
+                return base_cfg
+            try:
+                live = cfg()
+            except Exception:
+                return base_cfg
+            return live if isinstance(live, dict) else base_cfg
+
         while True:
+            c = live_cfg()
+            if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
+                return launches
             queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
                             key=lambda x: x.get("queued_at", 0))
             if not queued:
                 return launches
             placed = False
             for j in queued:
+                if j["id"] in failed:
+                    continue
+                # Recheck the kill switch before every launch attempt: several slow failed launches in one
+                # pass must not let a later job launch after STOP/PAUSED or enabled:false appears.
+                c = live_cfg()
+                if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
+                    return launches
                 name = self.pick(c, j)
                 if not name:
                     continue
@@ -1565,17 +1714,26 @@ class D:
                         self.reports[name] = rep
                     else:
                         self.reports.pop(name, None)
-                    break  # one piece per launch when batching is off; next pass re-checks live RAM
+                    break  # one piece at a time; next pass re-checks memory before sending another
+                failed.add(j["id"])
             if placed:
                 continue
-            if time.monotonic() >= deadline:
+            if all(j["id"] in failed for j in queued):
+                return launches  # nothing left worth waiting for this tick
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 return launches
-            if wait_s <= 0 or not self.has_live_worker(c):
+            # Only wait when at least one live worker could free room; with every worker offline or refused
+            # there is nothing to wait for, so leave the pieces queued for the next poll.
+            if wait_s <= 0 or not self.has_live_worker(c, include_dropped=True):
                 return launches
-            time.sleep(wait_s)
-            self.refresh_reports(c)
+            time.sleep(min(wait_s, remaining))  # never sleep past the wait deadline
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return launches
+            self.refresh_reports(c, only_alive=True, wait_candidates=True, timeout_s=left)
 
-    def dispatch_ready(self, c):
+    def dispatch_ready(self, c, live_cfg_from_file=False):
         """Dispatch queued pieces to whichever worker has room, using the live RAM reading and the 92% gate.
 
         Default (config batch_launch false or absent, matching the real_ram_only rule
@@ -1589,9 +1747,9 @@ class D:
         instead of sitting queued.
         """
         if not c.get("batch_launch", False):
-            return self._dispatch_one_at_a_time(c)
-        wait_s = max(0.0, float(c.get("dispatch_wait_s", DISPATCH_WAIT_S)))
-        wait_max = max(0.0, float(c.get("dispatch_wait_max_s", DISPATCH_WAIT_MAX_S)))
+            return self._dispatch_one_at_a_time(c, live_cfg_from_file=live_cfg_from_file)
+        wait_s = max(0.0, _num(c.get("dispatch_wait_s"), DISPATCH_WAIT_S))
+        wait_max = min(max(0.0, _num(c.get("dispatch_wait_max_s"), DISPATCH_WAIT_MAX_S)), 30.0)
         deadline = time.monotonic() + wait_max
         launches = 0
         failed_ids = set()
@@ -1634,10 +1792,13 @@ class D:
                 return launches  # the only queued jobs left failed their push this tick: next tick
             if time.monotonic() >= deadline:
                 return launches
-            if wait_s <= 0 or not self.has_live_worker(c):
+            if wait_s <= 0 or not self.has_live_worker(c, include_dropped=True):
                 return launches
-            time.sleep(wait_s)
-            self.refresh_reports(c)
+            time.sleep(min(wait_s, max(0.0, deadline - time.monotonic())))
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return launches
+            self.refresh_reports(c, only_alive=True, wait_candidates=True, timeout_s=left)
 
     def tick(self):
         c = cfg()
@@ -1653,14 +1814,15 @@ class D:
         active = c.get("enabled", True) and not (BASE / "STOP").exists() and not paused
         if active:
             self.enforce_attempt_cap(c)
-            self.dispatch_ready(c)
+            self.dispatch_ready(c, live_cfg_from_file=True)
+        paused = paused or PAUSED.exists()  # PAUSED may appear during the dispatch wait; do not review then
         if not paused:
             try:
                 self.review(c)
             except Exception as e:
                 log(f"REVIEW-ERR {e!r}")
         # dashboard
-        lines = {n: (f"{r['ram']}% RAM, {sum(1 for j in self.jobs.values() if j['state']=='running' and j.get('device')==n)} jobs"
+        lines = {n: (f"{r.get('ram', '?')}% RAM, {sum(1 for j in self.jobs.values() if j['state']=='running' and j.get('device')==n)} jobs"
                      if (r := self.reports.get(n)) else "offline") for n in c["devices"]}
         q = sum(1 for j in self.jobs.values() if j["state"] == "queued")
         sj(SHARED / "device-router-status.json", {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "enabled": active,

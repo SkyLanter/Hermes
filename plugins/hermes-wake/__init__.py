@@ -71,15 +71,10 @@ def _msg_event_id(text, now=None, recent=None, role="gateway", force_new=False):
 
     recent maps text hash -> (first_seen_ts, event_id, claimed_ts or None). The gateway
     hook (role="gateway") creates the id and the first LLM hook (role="llm") reuses and
-    claims it, so the two hooks share an id even when the LLM hook runs up to 300 s later.
-    A claimed id is reused only within the 10 s duplicate window of its claim (a hook
-    retry for the same message); an LLM-only call, a repeated gateway receipt after the
-    claim, or any repeat later than the window gets a fresh id, so "todo" or "subs" sent
-    again still nudges. force_new=True (the caller saw that the unclaimed gateway id was
-    already delivered by the engine) mints a fresh id instead of pairing, so a new
-    same-text message that reaches only the LLM hook is never swallowed as a duplicate.
-    When no recent map is passed, a module-level map is used so one-argument callers
-    still dedupe.
+    claims it (pairing window 300 s). A claimed id is reused only within 10 s of its
+    claim; a repeat later, or after a repeated gateway receipt, gets a fresh id.
+    force_new=True mints a fresh id instead of pairing when the unclaimed gateway id was
+    already delivered by the engine, so a new same-text LLM-only message is not lost.
     """
     h = _msg_hash(text)
     now = time.time() if now is None else float(now)
@@ -186,10 +181,8 @@ def register(ctx):
     recent_messages = {}
 
     def _llm_event_id(text):
-        # An unclaimed gateway receipt pairs with this LLM call. If the engine already
-        # delivered that gateway event, this call is either the same message arriving
-        # late (an extra nudge is harmless) or a new same-text message whose gateway hook
-        # never ran (must not be lost), so mint a fresh id instead of pairing.
+        # If the unclaimed gateway event was already delivered, this LLM call may be a
+        # new same-text message (must not be lost): mint a fresh id instead of pairing.
         hit = recent_messages.get(_msg_hash(text))
         force_new = False
         guard = getattr(engine, "guard", None)
