@@ -93,7 +93,7 @@ What is new and what is a guard on existing behavior:
    id). So "todo" or "subs" sent again is a new event instead of a permanent duplicate
    (main's pure content hash dropped repeats forever). One-argument calls use a
    module-level cache, which prunes to the 64 newest entries.
-5. Regression tests: `tests/test_wake_event_reporting.py` (27 cases). On main before the
+5. Regression tests: `tests/test_wake_event_reporting.py` (32 cases). On main before the
    fix, the quiet-exemption cases (repeat, changed item, snapshot flag, session note,
    trim) and the boss-message cases fail or error; the deferred, burst, consumed-nudge,
    duplicate-log, failed-delivery and bounded-log cases pass on main too and guard that
