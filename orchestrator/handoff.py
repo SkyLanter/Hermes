@@ -105,7 +105,7 @@ def submit(root, goal, parts="", context="", done_means="", priority="normal",
     od = root / "orchestrator"
     (od / "inbox").mkdir(parents=True, exist_ok=True)
     parts = [p.strip() for p in str(parts or "").split("|") if p.strip()]
-    norm = json.dumps([" ".join(str(goal).lower().split()), [p.lower() for p in parts]])
+    norm = json.dumps([" ".join(str(goal).lower().split()), [" ".join(p.lower().split()) for p in parts]])
     fp = hashlib.sha1(norm.encode()).hexdigest()
     key = str(idem_key or "").strip()
     lock = handoff_lock(od)
