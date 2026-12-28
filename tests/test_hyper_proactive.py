@@ -303,7 +303,7 @@ class RelaunchTest(unittest.TestCase):
 
 
 class MainFlowTest(unittest.TestCase):
-    def test_main_wakes_for_late_inbox_and_dispatches_ready_pieces(self):
+    def test_main_wakes_for_late_inbox_and_dispatches_one_piece(self):
         import subprocess
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "root"
@@ -345,12 +345,9 @@ class MainFlowTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr[-500:])
             self.assertLess(took, 8.0)
             self.assertTrue((od / "plans" / "W-9.json").exists())
-            stems = [b["stem"] for b in json.loads((od / "plans" / "W-9.json").read_text(encoding="utf-8"))["briefs"]]
-            phase1 = [b["stem"] for b in json.loads((od / "plans" / "W-9.json").read_text(encoding="utf-8"))["briefs"]
-                      if b["phase"] == 1]
-            self.assertEqual(sorted(q.stem for q in (root / "test-queue").glob("*.md")), sorted(phase1))
-            self.assertEqual(len(list((root / "test-queue").glob("*.md"))), len(phase1))
-            self.assertLess(len(phase1), len(stems))  # phase 2 waits; no pile of unready work
+            self.assertEqual([q.stem for q in (root / "test-queue").glob("*.md")],
+                             [b["stem"] for b in json.loads((od / "plans" / "W-9.json").read_text(encoding="utf-8"))["briefs"]][:1])
+            self.assertEqual(len(list((root / "test-queue").glob("*.md"))), 1)  # one slot, one piece; no pile
 
 
 class MergedPrReportTest(unittest.TestCase):
