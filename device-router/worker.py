@@ -1651,6 +1651,10 @@ def print_cmd(argv: list) -> int:
     return 0
 
 
+REAP_PS_TIMEOUT_S = 60.0   # PowerShell Get-CimInstance sweep cap; measured 9.5-15.2 s on a loaded NUC3
+REAP_PS_ATTEMPTS = 2       # retry once when the CIM sweep itself times out
+
+
 def reap_job_python(key: str) -> int:
     """Fallback sweep for jobs the worker did not launch itself (adopted after a restart) or where the
     job object could not be attached: kill processes whose command line points at THIS job's folder.
@@ -1669,11 +1673,26 @@ def reap_job_python(key: str) -> int:
               "$_.CommandLine.IndexOf($m2,[StringComparison]::OrdinalIgnoreCase) -ge 0) }); "
               "$n=$procs.Count; foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force }; "
               "Write-Output $n")
-        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=20)
-        try:
-            return int((r.stdout or "").strip().splitlines()[-1] or 0)
-        except Exception:
-            return 0
+        # Get-CimInstance cold start measured 9.5-15.2 s on a loaded NUC3; the old 20 s cap timed
+        # out under load, was swallowed below as 0, and left orphan child trees alive (RAM leak).
+        # Use a 60 s cap and retry once on timeout so a slow CIM enumerator never hides survivors.
+        for attempt in range(1, REAP_PS_ATTEMPTS + 1):
+            try:
+                r = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                                   capture_output=True, text=True, timeout=REAP_PS_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                log(f"REAP-TIMEOUT {key} attempt {attempt}/{REAP_PS_ATTEMPTS}: "
+                    f"PowerShell CIM sweep exceeded {REAP_PS_TIMEOUT_S:g}s")
+                continue
+            except OSError as e:
+                log(f"REAP-ERR {key}: {type(e).__name__}: {e}")
+                return 0
+            lines = (r.stdout or "").strip().splitlines()
+            try:
+                return int(lines[-1] or 0) if lines else 0
+            except Exception:
+                return 0
+        return 0
     except Exception:
         return 0
 

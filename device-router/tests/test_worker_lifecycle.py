@@ -297,6 +297,55 @@ class TestWindowsProcessLifecycle(WorkerLifecycleBase):
 
 
 class TestLifecycleLogic(WorkerLifecycleBase):
+    @unittest.skipUnless(WIN, "Windows PowerShell CIM sweep required")
+    def test_rebuild_reap_retries_after_powershell_timeout(self):
+        """Repro for the NUC3 RAM leak class: a CIM sweep that hits the timeout must retry
+        once (not return 0 quietly) and each attempt must allow at least 60 s."""
+        w = self.w
+        calls = []
+
+        class FakeResult:
+            stdout = "2\n"
+            stderr = ""
+            returncode = 0
+
+        def fake_run(argv, **kw):
+            calls.append(kw.get("timeout"))
+            if len(calls) == 1:
+                raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+            return FakeResult()
+
+        orig = w.subprocess.run
+        w.subprocess.run = fake_run
+        try:
+            n = w.reap_job_python("wc-slow-1")
+        finally:
+            w.subprocess.run = orig
+        self.assertEqual(len(calls), 2,
+                         "a timed-out CIM sweep must retry once, saw %d attempt(s)" % len(calls))
+        self.assertEqual(n, 2, "retry result must be returned, got %r" % (n,))
+        self.assertTrue(all(t is not None and t >= 60 for t in calls),
+                        "sweep timeout must be at least 60s on Windows, got %r" % (calls,))
+
+    @unittest.skipUnless(WIN, "Windows PowerShell CIM sweep required")
+    def test_rebuild_reap_bounded_after_all_timeouts(self):
+        """When every attempt times out the sweep returns 0 after exactly one retry,
+        it must not loop forever and must not pretend success."""
+        w = self.w
+        calls = []
+
+        def fake_run(argv, **kw):
+            calls.append(kw.get("timeout"))
+            raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+
+        orig = w.subprocess.run
+        w.subprocess.run = fake_run
+        try:
+            n = w.reap_job_python("wc-slow-2")
+        finally:
+            w.subprocess.run = orig
+        self.assertEqual(n, 0)
+        self.assertEqual(len(calls), 2, "must try twice (initial + one retry), saw %d" % len(calls))
     def test_k_spawn_job_process_survives_restricted_parent_job(self):
         w = self.w
         proc = w.spawn_job_process([sys.executable, "-c", "print(42)"], str(self.tmp), dict(os.environ), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
