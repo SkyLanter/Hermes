@@ -1598,7 +1598,6 @@ class D:
                 continue
             if isinstance(getattr(self, "selfreview_wait", None), dict):
                 self.selfreview_wait.pop(j["id"], None)
-            loops_ok = loops is None or loops >= min_loops
             loops_ok = loops is not None and loops >= min_loops  # an unstated loop count does not pass
             ok = score >= pass_score and loops_ok
             (d / "review.md").write_text(
