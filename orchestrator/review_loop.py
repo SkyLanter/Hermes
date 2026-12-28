@@ -1341,10 +1341,16 @@ class LiveAdapters:
             return MergeOutcome(False, None,
                                 "merge blocked: PR #%d mergeable status unknown after %d checks; "
                                 "retry the merge later" % (pr, polls + 1))
-        if mergeable != "MERGEABLE":
+        if mergeable == "CONFLICTING":
             return MergeOutcome(False, None,
                                 "merge blocked: PR #%d is not mergeable (mergeable=%r); "
                                 "a conflicting PR is never merged" % (pr, info.get("mergeable")))
+        if mergeable != "MERGEABLE":
+            # Any other non-MERGEABLE value is ambiguous (computing/dirty), never a conflict:
+            # report it as unknown and retry later instead of blocking on "not mergeable".
+            return MergeOutcome(False, None,
+                                "merge blocked: PR #%d mergeable status unknown (mergeable=%r); "
+                                "retry the merge later" % (pr, info.get("mergeable")))
         info_sha = str(info.get("headRefOid") or "").strip()
         if info_sha != sha:
             return MergeOutcome(False, None,
