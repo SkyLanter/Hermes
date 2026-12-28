@@ -55,9 +55,82 @@ intake, push_brief into the dispatcher inbox, collect, self-review gate) and
    marks the plan `done` (5/5) and `write_summary` reports `## W-E2E-1: done (5/5)` /
    `Verdict: PASS`.
 
-## Live activation
+## Live activation: TRACKED FOLLOW-UP, not done end to end
 
-Merging to `main` is not activation. The orchestrator on NUC 1 loads `hyper_proactive.py`
-when its tick subprocess starts (`orch_loop.py` spawns `orchestrator.py` per tick), so the
-change takes effect on the next tick after the file is updated on NUC 1. A worker cannot
-update or verify the NUC 1 files; that rollout check is a follow-up on NUC 1.
+Publishing this change to `main` is not activation. This section is an open follow-up on
+the orchestrator host (NUC 1); do not call the change live until the check below passes
+there. A worker cannot update or verify the NUC 1 files.
+
+The orchestrator on NUC 1 runs `orch_loop.py --root C:\AI\orchestrator-home` and spawns
+`orchestrator.py` as a fresh subprocess per tick (idle tick every 8 s). `orchestrator.py`
+does `import hyper_proactive`, so the updated `hyper_proactive.py` takes effect on the
+first tick that starts after the file on disk is replaced. No restart of Hermes is needed
+for this module; the loop process itself does not change.
+
+### Rollout steps on NUC 1 (after the PR is published to main)
+
+1. Copy the merged files into place:
+   - `orchestrator/hyper_proactive.py` -> `C:\AI\orchestrator-home\orchestrator\hyper_proactive.py`
+   - `device-router/dispatcher.py` and `device-router/queue_settle.py` -> `C:\AI\device-router\`
+   - `hyper_proactive.py` loads the shared constant from `<parents[1]>\device-router\queue_settle.py`
+     (that is `C:\AI\orchestrator-home\device-router\queue_settle.py` when the root is
+     `C:\AI\orchestrator-home`). If the live tree has no `device-router\queue_settle.py`
+     there, the tick import fails and the check below reports it; place a copy of
+     `device-router/queue_settle.py` at that resolved path (and keep it identical to the
+     dispatcher copy; the check compares the two values).
+2. Wait one idle interval (about 8 s) so a tick finishes after the file update.
+3. Copy `scripts/admin/orchestrator-loop/check_free_slots_rollout.py` to
+   `C:\AI\device-router\check_free_slots_rollout.py` (or run it from a repo checkout on
+   NUC 1), then run the rollout check on NUC 1:
+
+```
+python C:\AI\device-router\check_free_slots_rollout.py --root C:\AI\orchestrator-home --dispatcher-dir C:\AI\device-router
+```
+
+(or from this repo: `python scripts\admin\orchestrator-loop\check_free_slots_rollout.py`,
+which defaults to the same two folders).
+
+### What the check verifies and the expected output
+
+The check is read-only. It passes only when every line is `OK:` and the last line is
+`ROLLOUT: LIVE`, exit code 0:
+
+```
+host: NUC  ...  root: C:\AI\orchestrator-home  dispatcher: C:\AI\device-router
+OK: live hyper_proactive.py has free_slots_for and the shared QUEUE_SETTLE_S import (...)
+OK: shared constant file resolves beside the live orchestrator tree (...\device-router\queue_settle.py)
+OK: live free_slots_for matches the 14-slot/92% gate math: got [2, 0, 14, 0, 0], want [2, 0, 14, 0, 0]
+OK: live dispatcher has the shared constant file with QUEUE_SETTLE_S (...\queue_settle.py: 3.0)
+OK: live dispatcher.py imports QUEUE_SETTLE_S from queue_settle (...)
+OK: orchestrator and dispatcher settle thresholds agree: 3.0 == 3.0
+OK: loop heartbeat is fresh: age 0.6 s (<= 30 s), state 'watching', ticks N, last_tick_rc 0
+OK: next tick picked up the updated file: last_tick_finished <epoch> > hyper_proactive.py mtime <epoch> (delta ... s)
+OK: loop log present (...\orch-loop.log)
+ROLLOUT: LIVE (live files updated and a tick picked them up with rc 0 on this host)
+```
+
+Exit 1 (`ROLLOUT: NOT LIVE`) with `FAIL:` lines means the change is not live yet: the live
+files differ, the shared constant does not resolve or disagrees, the loop heartbeat is
+stale, `last_tick_rc` is not 0, or no tick has finished after the file update. `last_tick_rc`
+of 0 with `last_tick_finished` after the file mtime is the proof of next-tick pickup.
+
+The check was also run against a temp fixture (repo copies, fake heartbeat and log) on
+NUC 3 at 2026-12-28 04:05 PT: good fixture returned `ROLLOUT: LIVE` (exit 0), a heartbeat
+whose tick finished before the file mtime returned `ROLLOUT: NOT LIVE` (exit 1), and a
+missing shared constant file returned `ROLLOUT: NOT LIVE` (exit 1).
+
+### Observed result on the worker host (NUC 3)
+
+Run at 2026-12-28 04:04 PT on the worker that wrote this note (NUC 3, Windows):
+
+```
+python scripts/admin/orchestrator-loop/check_free_slots_rollout.py --root C:\AI\orchestrator-home --dispatcher-dir C:\AI\device-router
+NOT ON ORCHESTRATOR HOST: C:\AI\orchestrator-home\orchestrator\hyper_proactive.py not found on this host
+Run this check on NUC 1 (the orchestrator host) after the merged files are copied there.
+ROLLOUT: UNKNOWN (must be checked on the target machine; not live until it passes there)
+```
+
+Exit code 2. `C:\AI\orchestrator-home` and `C:\AI\orchestrator` do not exist on NUC 3, so
+the worker host cannot update or verify the live orchestrator. The rollout check must be
+run on NUC 1 after the files are copied there, and this change is not live until it
+reports `ROLLOUT: LIVE`.
