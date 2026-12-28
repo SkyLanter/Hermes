@@ -32,20 +32,49 @@ from pathlib import Path
 STATE_SCHEMA = "hermes-pr-review-loop/1"
 REVIEWERS = ("deepseek", "opus")
 STAGES = ("deepseek_review", "deepseek_fix", "opus_review", "opus_fix", "merge", "done", "blocked")
-MERGE_WAIT_REASONS = frozenset({"draft", "checks not green", "no boss ok on head sha", "merge conflict"})
+MERGE_WAIT_REASONS = frozenset({"draft", "checks not green", "no boss ok on head sha", "merge conflict",
+                                "mergeability unknown"})
 
 
 def merge_conflict(pr):
-    """True when the PR says the branch conflicts; a conflict is never merged."""
+    """True when the PR says the branch conflicts; a conflict is never merged.
+
+    GitHub's `gh pr view --json mergeable` returns the string enum "MERGEABLE",
+    "CONFLICTING" or "UNKNOWN". Older callers pass the boolean False, so both
+    shapes are treated as a conflict.
+    """
     if not isinstance(pr, dict):
         return False
-    if pr.get("mergeable") is False:
+    mergeable = pr.get("mergeable")
+    if mergeable is False:
+        return True
+    if str(mergeable).strip().upper() == "CONFLICTING":
         return True
     for key in ("mergeStateStatus", "mergeable_state", "mergeableStatus"):
         state = str(pr.get(key) or "").strip().upper()
         if state in ("DIRTY", "CONFLICTING", "CONFLICT"):
             return True
     return bool(pr.get("has_conflict") or pr.get("conflict"))
+
+
+def mergeability_unknown(pr):
+    """True when GitHub has not reported a usable mergeability answer yet.
+
+    Fail closed: a missing, null or "UNKNOWN" mergeable with an empty or
+    "UNKNOWN" merge state means the gate must wait, never attempt a merge.
+    """
+    if not isinstance(pr, dict):
+        return True
+    mergeable = pr.get("mergeable")
+    if isinstance(mergeable, bool):
+        return False  # True = mergeable, False = conflict (already handled)
+    if str(mergeable).strip().upper() in ("MERGEABLE", "CONFLICTING"):
+        return False
+    for key in ("mergeStateStatus", "mergeable_state", "mergeableStatus"):
+        state = str(pr.get(key) or "").strip().upper()
+        if state and state not in ("UNKNOWN", "NONE"):
+            return False
+    return True
 
 DEFAULT_CONFIG = {
     "max_fix_rounds": 3,
@@ -242,6 +271,8 @@ def merge_gate_reason(rec, pr, sha, cfg):
         return "head sha mismatch"
     if merge_conflict(pr):
         return "merge conflict"
+    if mergeability_unknown(pr):
+        return "mergeability unknown"
     ds, op = rec["deepseek"], rec["opus"]
     if ds["verdict"] != "pass" or str(ds["sha"] or "") != sha:
         return "no deepseek pass on head sha"

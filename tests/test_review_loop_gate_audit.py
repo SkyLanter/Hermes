@@ -63,6 +63,7 @@ def pr_obj(sha=SHA_A, **extra):
     pr = {
         "number": 20, "state": "OPEN", "isDraft": False, "merged": False,
         "headRefOid": sha, "boss_ok": True, "boss_ok_sha": sha,
+        "mergeable": True, "mergeStateStatus": "CLEAN",
     }
     pr.update(extra)
     return pr
@@ -95,6 +96,44 @@ class WorkflowAutoConflictTests(unittest.TestCase):
             wa.merge_block_reason(pr_obj(mergeable=True, mergeStateStatus="CLEAN"), {}, SIG_PASS_DICT,
                                   self.checks(), now=1000))
 
+    def test_mergeable_conflicting_string_blocks_merge(self):
+        # Live gh pr view --json mergeable returns the string enum, not a bool.
+        self.assertEqual(
+            wa.merge_block_reason(pr_obj(mergeable="CONFLICTING", mergeStateStatus="CLEAN"), {},
+                                  SIG_PASS_DICT, self.checks(), now=1000),
+            "merge conflict")
+        self.assertTrue(wa.merge_conflict({"mergeable": "CONFLICTING"}))
+        self.assertTrue(wa.merge_conflict({"mergeable": " conflicting "}))
+        self.assertTrue(eng.merge_conflict({"mergeable": "CONFLICTING"}))
+        self.assertTrue(eng.merge_conflict({"mergeable": False}))
+        self.assertFalse(eng.merge_conflict({"mergeable": "MERGEABLE"}))
+        self.assertFalse(eng.merge_conflict({"mergeable": "UNKNOWN"}))
+
+    def test_unknown_mergeability_waits_instead_of_merging(self):
+        cases = []
+        for extra in (
+            {"mergeable": None, "mergeStateStatus": ""},
+            {"mergeable": None, "mergeStateStatus": "UNKNOWN"},
+            {"mergeable": "UNKNOWN", "mergeStateStatus": "UNKNOWN"},
+            {"mergeable": "UNKNOWN", "mergeStateStatus": ""},
+            {"mergeStateStatus": ""},               # mergeable key missing
+            {"mergeable": "", "mergeStateStatus": "UNKNOWN"},
+        ):
+            pr = pr_obj(**extra)
+            if "mergeable" not in extra:
+                pr.pop("mergeable", None)
+            cases.append((extra, pr))
+        for extra, pr in cases:
+            reason = wa.merge_block_reason(pr, {}, SIG_PASS_DICT, self.checks(), now=1000)
+            self.assertEqual(reason, "mergeability unknown", (extra, reason))
+            self.assertTrue(wa.mergeability_unknown(pr), extra)
+            self.assertTrue(eng.mergeability_unknown(pr), extra)
+
+    def test_known_merge_state_with_unknown_mergeable_is_not_unknown(self):
+        self.assertIsNone(
+            wa.merge_block_reason(pr_obj(mergeable=None, mergeStateStatus="CLEAN"), {}, SIG_PASS_DICT,
+                                  self.checks(), now=1000))
+
     def test_auto_merge_never_calls_merge_on_conflict(self):
         class GH:
             def __init__(self):
@@ -108,6 +147,39 @@ class WorkflowAutoConflictTests(unittest.TestCase):
         merged = wa.auto_merge([pr_obj(mergeable=False)], sigs, {}, gh, checks_for=lambda n, s: self.checks(), now=1000)
         self.assertEqual(merged, [])
         self.assertEqual(gh.calls, [])
+
+    def test_auto_merge_never_calls_merge_on_conflicting_string(self):
+        class GH:
+            def __init__(self):
+                self.calls = []
+            def merge(self, number, sha):
+                self.calls.append((number, sha))
+            def get_pr(self, number):
+                return {"state": "MERGED", "merged": True}
+        gh = GH()
+        sigs = {"20": SIG_PASS_DICT}
+        merged = wa.auto_merge([pr_obj(mergeable="CONFLICTING", mergeStateStatus="CLEAN")], sigs, {}, gh,
+                               checks_for=lambda n, s: self.checks(), now=1000)
+        self.assertEqual(merged, [])
+        self.assertEqual(gh.calls, [])
+
+    def test_auto_merge_waits_on_unknown_mergeability(self):
+        class GH:
+            def __init__(self):
+                self.calls = []
+            def merge(self, number, sha):
+                self.calls.append((number, sha))
+            def get_pr(self, number):
+                return {"state": "MERGED", "merged": True}
+        for extra in ({"mergeable": None, "mergeStateStatus": "UNKNOWN"},
+                      {"mergeable": "UNKNOWN", "mergeStateStatus": ""},
+                      {"mergeable": None, "mergeStateStatus": ""}):
+            gh = GH()
+            sigs = {"20": SIG_PASS_DICT}
+            merged = wa.auto_merge([pr_obj(**extra)], sigs, {}, gh,
+                                   checks_for=lambda n, s: self.checks(), now=1000)
+            self.assertEqual(merged, [], extra)
+            self.assertEqual(gh.calls, [], extra)
 
 
 class _FakeAdapters:
@@ -204,6 +276,35 @@ class ReviewLoopGateTests(unittest.TestCase):
             wa.merge_block_reason(pr_obj(mergeable=True), {}, {}, [{"conclusion": "SUCCESS"}], now=1000),
             "no review")
 
+    def test_conflicting_string_blocks_merge_engine(self):
+        loop, ad, _ = self.make()
+        ad.pr["mergeable"] = "CONFLICTING"
+        ad.pr["mergeStateStatus"] = "CLEAN"
+        ad.review_q["deepseek"].append({"verdict": "pass", "sha": SHA_A})
+        ad.review_q["opus"].append({"verdict": "pass", "sha": SHA_A})
+        loop.tick([20])
+        loop.tick([20])
+        res = loop.tick([20])
+        self.assertEqual(ad.merges, [])
+        self.assertEqual(res["prs"][0]["status"], "waiting")
+        saved = json.loads((loop.state_path).read_text(encoding="utf-8"))
+        self.assertIn("merge conflict", json.dumps(saved["prs"]["20"]["history"]))
+
+    def test_unknown_mergeability_waits_engine(self):
+        for mergeable, state in ((None, "UNKNOWN"), ("UNKNOWN", ""), (None, "")):
+            loop, ad, _ = self.make()
+            ad.pr["mergeable"] = mergeable
+            ad.pr["mergeStateStatus"] = state
+            ad.review_q["deepseek"].append({"verdict": "pass", "sha": SHA_A})
+            ad.review_q["opus"].append({"verdict": "pass", "sha": SHA_A})
+            loop.tick([20])
+            loop.tick([20])
+            res = loop.tick([20])
+            self.assertEqual(ad.merges, [], (mergeable, state))
+            self.assertEqual(res["prs"][0]["status"], "waiting", (mergeable, state))
+            saved = json.loads((loop.state_path).read_text(encoding="utf-8"))
+            self.assertIn("mergeability unknown", json.dumps(saved["prs"]["20"]["history"]))
+
 
 class SignatureGateTests(unittest.TestCase):
     def test_valid_signature_passes(self):
@@ -264,7 +365,7 @@ class CliConfigTests(unittest.TestCase):
             return json.dumps({
                 "number": 20, "title": "t", "state": "OPEN", "isDraft": False,
                 "headRefOid": SHA_A, "mergedAt": None, "mergeCommit": None,
-                "mergeable": False, "mergeStateStatus": "DIRTY",
+                "mergeable": "CONFLICTING", "mergeStateStatus": "CLEAN",
                 "body": "", "author": {"login": "someone"}, "comments": [],
                 "statusCheckRollup": [],
             })
@@ -276,8 +377,11 @@ class CliConfigTests(unittest.TestCase):
         finally:
             cli._gh = orig
         self.assertIn("mergeable", seen["args"][-1])
-        self.assertIs(pr.get("mergeable"), False)
-        self.assertEqual(pr.get("mergeStateStatus"), "DIRTY")
+        self.assertEqual(pr.get("mergeable"), "CONFLICTING")
+        self.assertEqual(pr.get("mergeStateStatus"), "CLEAN")
+        # The gate must treat the live string shape as a conflict.
+        self.assertTrue(wa.merge_conflict(pr))
+        self.assertTrue(eng.merge_conflict(pr))
 
 
 if __name__ == "__main__":

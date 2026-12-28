@@ -373,6 +373,7 @@ class RealEngineIntegrationTests(unittest.TestCase):
                     "headRefOid": self.head, "merged": self.merged, "mergedAt": None,
                     "checks": [{"name": "ci", "conclusion": "SUCCESS"}],
                     "boss_ok": True, "boss_ok_sha": self.head,
+                    "mergeable": True, "mergeStateStatus": "CLEAN",
                 }
 
             def review(self, reviewer, number, sha, pr):
