@@ -596,6 +596,22 @@ def measured_ram_pct(rep):
     return float(v)
 
 
+def measured_report_at(rep):
+    """The report timestamp as a finite float, or None when it is missing or malformed.
+
+    A bad reading (None, text, NaN, infinity) must never raise inside can_take/pick and abort the
+    whole dispatch tick, and a missing timestamp must not read as a settled old report.
+    """
+    v = (rep or {}).get("at")
+    if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 class D:
     def __init__(self):
         st = lj(STATEF, {})
@@ -976,7 +992,10 @@ class D:
         if not rep.get("worker_alive"):
             return False, "worker not running"
         last = float(self.last_launch.get(name, 0))
-        if float(rep.get("at", 0)) <= last:
+        at = measured_report_at(rep)
+        if at is None:  # a malformed report must never crash the tick or fake a settled reading
+            return False, f"report time missing or invalid ({rep.get('at')!r})"
+        if at <= last:
             return None, "settling"  # need a RAM reading taken AFTER the last launch on this device
         # The single 92% gate from the real live RAM reading only. Per-device config gates and any
         # reserve/projection math are ignored so no worker is idled by a stale safety margin.
