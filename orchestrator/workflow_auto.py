@@ -96,7 +96,8 @@ STICKY = re.compile(
     r"review (failed|error|still failing|could not run|said no|rejected)|"
     r"build (failed|error)|tests? (failed|error)|syntax error|compil(e|ation) (failed|error)")
 TRANSIENT = re.compile(
-    r"(?i)timed? ?out|worker (failed|lost|unreachable|disconnect\w*)|(?:is|are) failed\b|no result|"
+    r"(?i)timed? ?out|worker (failed|lost|unreachable|disconnect\w*)|"
+    r"(?:worker|piece|subagent)\b[^.;\n]*?\b(?:is|are) failed\b|no result|"
     r"empty result|unreachable|connection (reset|refused)|network error")
 FIELDS = (
     ("reviewer", "reviewer"),
