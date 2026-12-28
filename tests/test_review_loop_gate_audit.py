@@ -328,7 +328,7 @@ class SignatureGateTests(unittest.TestCase):
                         "body": stale, "comments": [{"body": "Commit reviewed: " + SHA_A}], "reviews": []})
         self.assertEqual(out["exitCode"], 1, out)
 
-    def test_partial_verdict_comment_cannot_inherit_old_fields(self):
+    def test_partial_verdict_comment_does_not_inherit_body_fields(self):
         out = run_gate({"eventName": "workflow_dispatch", "mode": "enforce",
                         "pr": {"number": 1, "draft": False, "labels": [], "head": {"sha": SHA_A}},
                         "body": SIG, "comments": [{"body": "Verdict: PASS"}], "reviews": []})

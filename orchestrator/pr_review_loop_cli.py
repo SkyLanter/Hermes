@@ -77,7 +77,7 @@ def default_config(script_dir):
         for rv in data.get("reviewers") or []:
             name = str(rv.get("name") or "").lower()
             model = str(rv.get("model") or "").lower()
-            key = ("deepseek" if "deepseek" in name else
+            key = ("deepseek" if any(w in name or w in model for w in ("deepseek",)) else
                    "opus" if any(w in name or w in model for w in ("opus", "sonnet", "claude")) else None)
             if key and key not in cfg.get("reviewers", {}):
                 cfg.setdefault("reviewers", {})[key] = dict(rv)
