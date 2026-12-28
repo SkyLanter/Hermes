@@ -59,10 +59,15 @@ fix or `reset`).
 | `fix_commands` | `{}` | Per reviewer argv template for the fixer. Without one, a FAIL blocks with "fixer unavailable". |
 | `report_file` | `<state>.reports.jsonl` | Where `report` appends one JSON line per merged or blocked PR. |
 
-Merge is called only when all of these hold: PR open and not draft, DeepSeek PASS on
-the head SHA, Opus PASS on the same head SHA, DeepSeek SHA equals Opus SHA equals the
-current head SHA, checks green, Boss OK on that SHA (when policy is `boss_ok`), and
-merge attempts remain. A merge is confirmed by re-reading the PR; an unconfirmed merge
+Merge is called only when all of these hold: PR open and not draft, no merge conflict
+(mergeable is not false and mergeStateStatus is not DIRTY/CONFLICTING), known mergeability
+(mergeable is true or MERGEABLE), DeepSeek PASS on the head SHA, Opus PASS on the same head
+SHA, DeepSeek SHA equals Opus SHA equals the current head SHA, checks green, Boss OK on
+that SHA (when policy is `boss_ok`), and merge attempts remain. A conflicting PR waits at
+the merge gate (`merge conflict`) and an unknown mergeability waits (`mergeability unknown`);
+neither is ever merged. The live PR producer for `workflow_auto` (the orchestrator's `prs.json`)
+must include `mergeable` and `mergeStateStatus` on each PR, because the gate fails closed when
+`mergeable` is missing or UNKNOWN. A merge is confirmed by re-reading the PR; an unconfirmed merge
 counts as a failed attempt.
 
 ## State file and resumability

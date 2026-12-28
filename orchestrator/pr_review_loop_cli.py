@@ -78,9 +78,9 @@ def default_config(script_dir):
             data = {}
         for rv in data.get("reviewers") or []:
             name = str(rv.get("name") or "").lower()
-            # "opus" is the engine's Claude reviewer slot; reviewer.json may fill it with Sonnet.
-            key = ("deepseek" if "deepseek" in name
-                   else "opus" if any(w in name for w in ("opus", "sonnet", "claude")) else None)
+            model = str(rv.get("model") or "").lower()
+            key = ("deepseek" if any(w in name or w in model for w in ("deepseek",)) else
+                   "opus" if any(w in name or w in model for w in ("opus", "sonnet", "claude")) else None)
             if key and key not in cfg.get("reviewers", {}):
                 slot = dict(rv)
                 if key == "opus":
@@ -119,7 +119,7 @@ class LiveAdapters:
 
     # -- PR state --------------------------------------------------------
     def get_pr(self, number):
-        fields = "number,title,state,isDraft,headRefOid,mergedAt,mergeCommit,body,author,comments,statusCheckRollup"
+        fields = "number,title,state,isDraft,headRefOid,mergedAt,mergeCommit,mergeable,mergeStateStatus,body,author,comments,statusCheckRollup"
         out = _gh(["pr", "view", str(number), "--repo", self.repo, "--json", fields])
         try:
             pr = json.loads(out)
@@ -161,6 +161,8 @@ class LiveAdapters:
             "merged": bool(pr.get("mergedAt")),
             "mergedAt": pr.get("mergedAt"),
             "merge_commit": merge_sha,
+            "mergeable": pr.get("mergeable"),
+            "mergeStateStatus": pr.get("mergeStateStatus") or "",
             "body": str(pr.get("body") or "")[:4000],
             "checks": checks,
             "boss_ok": bool(boss_sha),
