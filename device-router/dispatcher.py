@@ -9,9 +9,11 @@ Routing (config.json, all values editable live):
   * Filesystem routing by config.json devices. Scar and Acer are NEVER selected (hard-coded), whatever the config says.
   * The head NUC 1 (device "nuc"/"nuc1", or any device marked head) is NEVER selected: it coordinates only.
   * Worker utilization: every ready queued job is launched to the least-loaded eligible device whose LIVE RAM
-    reading is under the single 92% gate and which has fewer than max_jobs running (hard cap 14). There is no
-    RAM reserve, no pre-estimate, no projected/pending RAM and no avoid lock: room is judged on the real live
-    reading only, and the 92% RAM gate (RAM_GATE_MAX) is the only RAM threshold.
+    reading is under the single 92% gate. Admission is SIZED from the live RAM reading in GB, not a fixed job
+    count: slots = floor((free_gb - floor_gb - reserved_gb) / job_ram_gb), where floor_gb keeps free RAM above
+    max(1.2 GB reserve, the 8% headroom left by the 92% gate). Each launched piece holds one job_ram_gb
+    reservation until its memory shows up in a later live reading, so a burst cannot overshoot the reserve.
+    Optional config max_jobs is still honored as an explicit ceiling. No avoid lock, no stale estimate.
   * Default dispatch is one piece at a time (config batch_launch false or absent, matching the real_ram_only
     rule dispatch_one_at_a_time = true): after each launch that device's RAM is read again before the next
     launch decision. With config "batch_launch": true each pass batches every eligible queued piece per
@@ -51,8 +53,10 @@ LOG = BASE / "dispatcher.log"
 PY_REMOTE = r"C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe"
 WORKER = r"C:\AI\device-router\worker.py"
 # Hard safety ceilings. Config may make these stricter, never looser.
-RAM_GATE_MAX = 92.0        # the ONLY RAM gate/reserve constant: no job is launched at or above this live RAM percent
-MAX_JOBS_PER_DEVICE = 14   # hard cap of concurrent jobs on one worker
+RAM_GATE_MAX = 92.0        # no job is launched at or above this live RAM percent
+RAM_RESERVE_GB = 1.2       # hard minimum free RAM kept on every worker (Boss Dec 25: 1.2 GB reserve)
+DEFAULT_JOB_RAM_GB = 0.35  # admitted-size of one Hermes job (measured RSS 0.1-0.4 GB on a 15.5 GB worker)
+DEFAULT_RAM_TOTAL_GB = 16.0  # fallback worker RAM size when a report has no ram_total_gb/mem_free_gb
 DISPATCH_WAIT_S = 0.25     # short wait between live RAM re-checks when all workers are full
 MAX_PUSH_PER_DEVICE = 6    # concurrent brief pushes per worker: below OpenSSH MaxStartups default 10
 DISPATCH_WAIT_MAX_S = 5.0  # cap on the wait loop per tick
@@ -66,6 +70,7 @@ for _d in (QUEUE, BASE / "inbox", DROPPED):
 
 DEFAULT_CFG = {
     "enabled": True, "poll_s": 5, "poll_busy_s": 1, "settle_s": 20,
+    "reserve_gb": RAM_RESERVE_GB, "job_ram_gb": DEFAULT_JOB_RAM_GB,
     "dispatch_wait_s": DISPATCH_WAIT_S, "dispatch_wait_max_s": DISPATCH_WAIT_MAX_S,
     "poll_queued_s": POLL_QUEUED_S, "poll_idle_min_s": POLL_IDLE_MIN_S,
     "batch_launch": False,  # default off: the real_ram_only rule (dispatch_one_at_a_time) is the default
@@ -122,6 +127,97 @@ def cfg():
         else:
             c[k] = v
     return c
+
+
+def report_mem_gb(rep, total_hint=None):
+    """Return (total_gb, free_gb) for a worker report.
+
+    Worker reports carry ram (percent) today; when they supply ram_total_gb/mem_total_gb and
+    ram_avail_gb/mem_free_gb those bytes are used. Otherwise free GB is derived from the live
+    percent and the device's ram_total_gb hint (or DEFAULT_RAM_TOTAL_GB).
+    """
+    rep = rep or {}
+    total = None
+    for k in ("ram_total_gb", "mem_total_gb"):
+        try:
+            if rep.get(k) is not None:
+                total = float(rep[k])
+                break
+        except (TypeError, ValueError):
+            pass
+    if total is None or total <= 0:
+        try:
+            total = float(total_hint) if total_hint else DEFAULT_RAM_TOTAL_GB
+        except (TypeError, ValueError):
+            total = DEFAULT_RAM_TOTAL_GB
+    free = None
+    for k in ("ram_avail_gb", "mem_free_gb", "free_gb"):
+        try:
+            if rep.get(k) is not None:
+                free = float(rep[k])
+                break
+        except (TypeError, ValueError):
+            pass
+    if free is None:
+        try:
+            ram = float(rep.get("ram", 0.0))
+        except (TypeError, ValueError):
+            ram = 0.0
+        free = total * max(0.0, 100.0 - ram) / 100.0
+    return total, max(0.0, free)
+
+
+def reserve_gb_for(c, name):
+    """Free-RAM floor on a worker: config may raise the 1.2 GB reserve, never lower it."""
+    dev = (c.get("devices", {}) or {}).get(name) or {}
+    raw = dev.get("reserve_gb", c.get("reserve_gb", RAM_RESERVE_GB))
+    try:
+        return max(RAM_RESERVE_GB, float(raw))
+    except (TypeError, ValueError):
+        return RAM_RESERVE_GB
+
+
+def job_ram_gb_for(c, name):
+    """Admitted RAM size of one job on a worker (config override, minimum 0.05 GB)."""
+    dev = (c.get("devices", {}) or {}).get(name) or {}
+    raw = dev.get("job_ram_gb", c.get("job_ram_gb", DEFAULT_JOB_RAM_GB))
+    try:
+        return max(0.05, float(raw))
+    except (TypeError, ValueError):
+        return DEFAULT_JOB_RAM_GB
+
+
+def admission_sizing(rep, reserve_gb=RAM_RESERVE_GB, job_ram_gb=DEFAULT_JOB_RAM_GB,
+                     gate=RAM_GATE_MAX, reserved_gb=0.0, total_hint=None):
+    """How many MORE jobs a worker can admit right now, sized from live RAM in GB.
+
+    budget_gb = free_gb - floor_gb - reserved_gb
+    floor_gb  = max(reserve_gb, total_gb * (100 - gate) / 100)
+    slots     = floor(budget_gb / job_ram_gb), 0 when at/over the gate
+
+    The reserve floor is never below 1.2 GB, and the 92% gate headroom is kept on top of it, so
+    admitting up to `slots` jobs (each held as a reservation until its memory appears in a later
+    reading) fills the worker toward the gate without breaching the reserve.
+    """
+    rep = rep or {}
+    try:
+        ram = float(rep.get("ram", 0.0))
+    except (TypeError, ValueError):
+        ram = 0.0
+    total, free = report_mem_gb(rep, total_hint)
+    reserve = max(RAM_RESERVE_GB, float(reserve_gb))
+    gate_free = total * max(0.0, 100.0 - float(gate)) / 100.0
+    floor_gb = max(reserve, gate_free)
+    budget = free - floor_gb - max(0.0, float(reserved_gb))
+    if ram < float(gate) and budget >= job_ram_gb:
+        slots = int(budget // job_ram_gb)
+    else:
+        slots = 0
+    return {"slots": slots, "ram": ram, "total_gb": round(total, 3), "free_gb": round(free, 3),
+            "floor_gb": round(floor_gb, 3), "reserve_gb": round(reserve, 3),
+            "gate_free_gb": round(gate_free, 3), "budget_gb": round(budget, 3),
+            "job_ram_gb": round(float(job_ram_gb), 3), "reserved_gb": round(max(0.0, float(reserved_gb)), 3),
+            "allowed": ram < float(gate) and slots > 0}
 
 
 NOWIN = 0x08000000
@@ -538,6 +634,7 @@ class D:
         self.jobs = st.get("jobs", {})          # id -> job dict
         self.last_launch = st.get("last_launch", {})
         self.reports = {}
+        self.reserved_gb = {}                   # device -> admitted job RAM not yet visible in a live reading
         self.down_since = {}
         self.last_status_post = 0
         for j in self.jobs.values():
@@ -887,7 +984,17 @@ class D:
         role = str(dev.get("role") or "").strip().lower()
         return role == "head" or role.startswith("head ")
 
-    def can_take(self, c, name):
+    def _sizing(self, c, name, rep=None, extra_reserved_gb=0.0):
+        """RAM-sized admission for a worker: live reading in GB minus the 1.2 GB reserve floor and
+        reservations held for already-launched jobs whose memory is not yet in the reading."""
+        rep = rep if rep is not None else (self.reports.get(name) or {})
+        dev = (c.get("devices", {}) or {}).get(name) or {}
+        return admission_sizing(rep, reserve_gb=reserve_gb_for(c, name), job_ram_gb=job_ram_gb_for(c, name),
+                                gate=RAM_GATE_MAX,
+                                reserved_gb=getattr(self, "reserved_gb", {}).get(name, 0.0) + float(extra_reserved_gb or 0.0),
+                                total_hint=dev.get("ram_total_gb"))
+
+    def can_take(self, c, name, extra_reserved_gb=0.0):
         dev = c["devices"].get(name)
         if str(name).lower() in FORBIDDEN_DEVICES or str((dev or {}).get("ssh", "")).lower() in FORBIDDEN_DEVICES:
             return False, "forbidden device"
@@ -903,15 +1010,16 @@ class D:
         last = float(self.last_launch.get(name, 0))
         if float(rep.get("at", 0)) <= last:
             return None, "settling"  # need a RAM reading taken AFTER the last launch on this device
-        # The single 92% gate from the real live RAM reading only. Per-device config gates and any
-        # reserve/projection math are ignored so no worker is idled by a stale safety margin.
-        gate = RAM_GATE_MAX
-        if rep["ram"] >= gate:
-            return False, f"RAM {rep['ram']}% >= {gate}%"
-        mj = self._job_cap(c, name)
+        if float(rep.get("ram", 0.0)) >= RAM_GATE_MAX:
+            return False, f"RAM {rep['ram']}% >= {RAM_GATE_MAX}%"
+        mj = self._config_job_cap(c, name)
         running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
-        if running >= mj:
+        if mj is not None and running >= mj:
             return False, f"max_jobs {mj}"
+        sz = self._sizing(c, name, rep, extra_reserved_gb)
+        if sz["slots"] <= 0:
+            return False, (f"admission full: free {sz['free_gb']}GB, floor {sz['floor_gb']}GB "
+                           f"(reserve {sz['reserve_gb']}GB, gate {RAM_GATE_MAX}%), budget {sz['budget_gb']}GB")
         return True, "ok"
 
     def pick(self, c, j):
@@ -940,11 +1048,13 @@ class D:
                 order.append(n)
         best = None
         for pos, name in enumerate(order):
-            ok, why = self.can_take(c, name)
+            in_batch = int(extra.get(name, 0))
+            ok, why = self.can_take(c, name, extra_reserved_gb=in_batch * job_ram_gb_for(c, name))
             if not ok:
                 continue
-            running = sum(1 for x in self.jobs.values() if x["state"] == "running" and x.get("device") == name) + int(extra.get(name, 0))
-            if running >= self._job_cap(c, name):
+            running = sum(1 for x in self.jobs.values() if x["state"] == "running" and x.get("device") == name) + in_batch
+            mj = self._config_job_cap(c, name)
+            if mj is not None and running >= mj:
                 continue
             key = (running, pos)
             if best is None or key < best[0]:
@@ -952,11 +1062,17 @@ class D:
         return best[1] if best else None
 
     # ---- launch / collect ---------------------------------------------------------------------------------
-    def _job_cap(self, c, name):
-        """Hard job cap for a worker: config max_jobs clamped to MAX_JOBS_PER_DEVICE (14)."""
+    def _config_job_cap(self, c, name):
+        """Optional explicit config max_jobs ceiling; None means admission is RAM-sized only."""
         dev = c.get("devices", {}).get(name) or {}
         mj = dev.get("max_jobs")
-        return MAX_JOBS_PER_DEVICE if mj is None else min(int(mj), MAX_JOBS_PER_DEVICE)
+        if mj is None:
+            return None
+        try:
+            mj = int(mj)
+        except (TypeError, ValueError):
+            return None
+        return mj if mj > 0 else None
 
     def _prepare_launch(self, c, j, name):
         """Validate and prepare one launch (checks, retry supersede, key). No push, no state=running yet."""
@@ -1014,6 +1130,9 @@ class D:
                              "ram": (self.reports.get(name) or {}).get("ram"),
                              "counted_attempt": j.get("counted_attempts"), "review_loop": review_launch})
         self.last_launch[name] = time.time()
+        if not hasattr(self, "reserved_gb"):
+            self.reserved_gb = {}
+        self.reserved_gb[name] = self.reserved_gb.get(name, 0.0) + job_ram_gb_for(c, name)
         self.jstatus(j); self.save()
         log(f"START {j['id']} on {name} (key {key}, difficulty {j['difficulty']}, RAM {(self.reports.get(name) or {}).get('ram')}%, "
             f"counted_attempt={j.get('counted_attempts')}, review_loop={review_launch})")
@@ -1026,7 +1145,7 @@ class D:
         if not prep:
             return False
         if not push_brief(name, dev, prep["key"], SHARED / j["id"] / "brief.md"):
-            self.reports.pop(name, None)
+            self._set_report(name, None)
             return False
         self._commit_launch(c, j, name, prep)
         return True
@@ -1100,6 +1219,9 @@ class D:
                         j["history"].append({"t": time.time(), "event": "start", "device": name,
                                              "key": prep["key"], "commit_error": repr(e)[:120]})
                         self.last_launch[name] = time.time()
+                        if not hasattr(self, "reserved_gb"):
+                            self.reserved_gb = {}
+                        self.reserved_gb[name] = self.reserved_gb.get(name, 0.0) + job_ram_gb_for(c, name)
                         self.jstatus(j)
                     except Exception as e2:
                         log(f"COMMIT-ERR bookkeeping failed for {j.get('id')}: {e2!r}")
@@ -1109,7 +1231,7 @@ class D:
                         log(f"COMMIT-ERR save failed for {j.get('id')}: {e2!r}")
                 launched.append((j, name))
             else:
-                self.reports.pop(name, None)
+                self._set_report(name, None)
                 failed.append(j["id"])
                 failed_devs.add(name)
         self._batch_failed = failed
@@ -1500,6 +1622,31 @@ class D:
                                              "pass_score": pass_score, "min_loops": min_loops})
 
     # ---- main loop ----------------------------------------------------------------------------------------
+    def _set_report(self, name, rep):
+        """Store a fresh live report and release reservations by the free-RAM drop it shows.
+
+        A job launched a moment ago is admitted memory on paper (reserved_gb) until a later live
+        reading shows free RAM has dropped; that observed drop releases the same amount of
+        reservation, so real memory is never counted twice and the 1.2 GB reserve is never crossed.
+        """
+        if not hasattr(self, "reserved_gb"):
+            self.reserved_gb = {}
+        if rep is None:
+            self.reports.pop(name, None)
+            self.reserved_gb.pop(name, None)
+            return
+        prev = self.reports.get(name)
+        if prev is not None and self.reserved_gb.get(name, 0.0) > 0:
+            _, pf = report_mem_gb(prev)
+            _, nf = report_mem_gb(rep)
+            drop = max(0.0, pf - nf)
+            left = max(0.0, self.reserved_gb.get(name, 0.0) - drop)
+            if left > 1e-9:
+                self.reserved_gb[name] = left
+            else:
+                self.reserved_gb.pop(name, None)
+        self.reports[name] = rep
+
     def refresh_reports(self, c, names=None):
         """Read live worker reports in parallel (one thread per device, never sequential SSH)."""
         names = list(names) if names is not None else [n for n, d in c["devices"].items() if not d.get("disabled")]
@@ -1515,26 +1662,40 @@ class D:
         for name, rep in got:
             if rep is None:
                 self.down_since.setdefault(name, time.time())
-                self.reports.pop(name, None)
+                self._set_report(name, None)
             else:
                 self.down_since.pop(name, None)
-                self.reports[name] = rep
+                self._set_report(name, rep)
         return got
 
-    def has_live_worker(self, c):
-        """True when a worker that may take a job is alive AND under its max_jobs cap, so waiting for
-        RAM to free makes sense. A cap-full worker cannot open room during a short wait."""
+    def has_live_worker(self, c, wait_for_finish=False):
+        """True when a worker that may take a job is alive AND has room under its RAM sizing or
+        explicit config cap, so waiting for RAM to free makes sense.
+
+        wait_for_finish=True is used after this dispatch call already launched a piece: the cached
+        reading can still be over the gate from that running piece, so an alive worker under its
+        cap may open room when that piece finishes.
+        """
         for name, rep in self.reports.items():
             if not (rep or {}).get("worker_alive"):
                 continue
             dev = c.get("devices", {}).get(name) or {}
             if str(name).lower() in FORBIDDEN_DEVICES or self.is_head(name, dev) or dev.get("disabled"):
                 continue
-            mj = self._job_cap(c, name)
+            mj = self._config_job_cap(c, name)
             running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
-            if running >= mj:
+            if mj is not None and running >= mj:
                 continue
-            return True
+            if wait_for_finish:
+                return True
+            # Waiting can open room when a job is already running (it may finish and free RAM) or
+            # when the live reading is under the gate and the RAM sizing admits another piece.
+            # A worker with zero running jobs at/over the gate and no sized slot cannot change in a
+            # short wait, so the loop does not re-probe it.
+            if running > 0:
+                return True
+            if float(rep.get("ram", 0.0)) < RAM_GATE_MAX and self._sizing(c, name, rep)["slots"] > 0:
+                return True
         return False
 
     def _dispatch_one_at_a_time(self, c):
@@ -1561,16 +1722,13 @@ class D:
                     launches += 1
                     placed = True
                     rep = report(name, c["devices"].get(name, {}))  # fresh reading right after the launch
-                    if rep:
-                        self.reports[name] = rep
-                    else:
-                        self.reports.pop(name, None)
+                    self._set_report(name, rep)
                     break  # one piece per launch when batching is off; next pass re-checks live RAM
             if placed:
                 continue
             if time.monotonic() >= deadline:
                 return launches
-            if wait_s <= 0 or not self.has_live_worker(c):
+            if wait_s <= 0 or not self.has_live_worker(c, wait_for_finish=launches > 0):
                 return launches
             time.sleep(wait_s)
             self.refresh_reports(c)

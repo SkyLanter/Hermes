@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Admission sizing tests for device-router/dispatcher.py (RAM-sized slots, 1.2 GB reserve).
+
+Run from the repo root:
+    python device-router/tests/test_admission_sizing.py
+Or point at another copy of the repo:
+    STAGED_DIR=<dir with device-router/dispatcher.py> python device-router/tests/test_admission_sizing.py
+
+Why Python and not Rust: the code under test (device-router/dispatcher.py) is Python and the
+existing dispatcher tests are stdlib unittest; this test runs in the same harness.
+
+Root cause covered: the dispatcher used a fixed MAX_JOBS_PER_DEVICE = 14 ceiling, so on a
+15.5 GB worker (about 0.15-0.4 GB RAM per Hermes job) a worker filled to roughly 60-65% and the
+92% RAM gate could never be reached. Admission is now sized from the live RAM reading in GB:
+
+    slots = floor((free_gb - floor_gb - reserved_gb) / job_ram_gb)
+    floor_gb = max(1.2 GB reserve, gate headroom = total_gb * (100 - 92) / 100)
+
+Every launched job holds one job_ram_gb reservation until a later live reading shows the free
+RAM drop, so a burst of launches cannot overshoot the gate or the 1.2 GB reserve.
+"""
+import copy
+import importlib.util
+import os
+import shutil
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CANDIDATES = [
+    os.environ.get("STAGED_DIR", ""),
+    str(HERE.parents[1]) if len(HERE.parents) > 1 else "",
+]
+
+
+def find_staged():
+    for c in CANDIDATES:
+        if c and (Path(c) / "device-router" / "dispatcher.py").exists():
+            return Path(c)
+    raise RuntimeError("dispatcher copy not found; checked: %r" % (CANDIDATES,))
+
+
+STAGED = find_staged()
+
+
+def load_mod(name, path):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+disp = load_mod("admission_sizing_dispatcher", STAGED / "device-router" / "dispatcher.py")
+
+
+class AdmissionSizingCalcTests(unittest.TestCase):
+    """Pure sizing calculation (no dispatcher I/O)."""
+
+    def test_01_16gb_at_50pct_sizes_19_slots_above_old_fixed_14(self):
+        sz = disp.admission_sizing({"ram": 50.0, "ram_total_gb": 16.0}, reserve_gb=1.2, job_ram_gb=0.35)
+        # free 8.0 GB, floor = max(1.2, 8% of 16 = 1.28) = 1.28, budget 6.72, / 0.35 = 19.2 -> 19
+        self.assertEqual(sz["free_gb"], 8.0)
+        self.assertEqual(sz["floor_gb"], 1.28)
+        self.assertEqual(sz["budget_gb"], 6.72)
+        self.assertEqual(sz["slots"], 19)
+        self.assertTrue(sz["allowed"])
+        self.assertGreater(sz["slots"], 14, "sizing must exceed the removed fixed 14 job cap")
+
+    def test_02_reserve_floor_governs_on_small_ram_and_never_drops_below_1_2gb(self):
+        # 8 GB worker: 8% gate headroom = 0.64 GB, so the 1.2 GB reserve is the higher floor.
+        sz = disp.admission_sizing({"ram": 80.0, "ram_total_gb": 8.0})
+        self.assertEqual(sz["gate_free_gb"], 0.64)
+        self.assertEqual(sz["reserve_gb"], 1.2)
+        self.assertEqual(sz["floor_gb"], 1.2)
+        self.assertEqual(sz["free_gb"], 1.6)
+        self.assertEqual(sz["slots"], 1)  # 0.4 GB budget / 0.35
+        # at 82%: free 1.44 GB, budget 0.24 GB < 0.35 -> nothing admitted, 1.2 GB reserve kept
+        self.assertEqual(disp.admission_sizing({"ram": 82.0, "ram_total_gb": 8.0})["slots"], 0)
+        # at 86%: free 1.12 GB is already under the 1.2 GB reserve -> nothing admitted
+        self.assertEqual(disp.admission_sizing({"ram": 86.0, "ram_total_gb": 8.0})["slots"], 0)
+
+    def test_03_16gb_floor_is_the_92_pct_gate_headroom(self):
+        # 8% of 16 GB = 1.28 GB > 1.2 GB reserve, so the gate headroom is the floor.
+        self.assertEqual(disp.admission_sizing({"ram": 90.0, "ram_total_gb": 16.0})["floor_gb"], 1.28)
+        # 90%: free 1.6, budget 0.32 < 0.35 -> no slot
+        self.assertEqual(disp.admission_sizing({"ram": 90.0, "ram_total_gb": 16.0})["slots"], 0)
+        # 89%: free 1.76, budget 0.48 -> one slot
+        self.assertEqual(disp.admission_sizing({"ram": 89.0, "ram_total_gb": 16.0})["slots"], 1)
+
+    def test_04_hard_92_gate_refuses_even_with_plenty_of_free_bytes(self):
+        for ram in (92.0, 92.1, 99.0):
+            sz = disp.admission_sizing({"ram": ram, "ram_total_gb": 64.0, "mem_free_gb": 10.0})
+            self.assertEqual(sz["slots"], 0, "ram %s must refuse" % ram)
+            self.assertFalse(sz["allowed"])
+
+    def test_05_in_flight_reservations_reduce_slots(self):
+        base = disp.admission_sizing({"ram": 60.0, "ram_total_gb": 16.0})
+        self.assertEqual(base["slots"], 14)  # (6.4 - 1.28) / 0.35 = 14.6
+        held = disp.admission_sizing({"ram": 60.0, "ram_total_gb": 16.0}, reserved_gb=3.5)
+        self.assertEqual(held["slots"], 4)   # (6.4 - 1.28 - 3.5) / 0.35 = 4.6
+        full = disp.admission_sizing({"ram": 60.0, "ram_total_gb": 16.0}, reserved_gb=5.2)
+        self.assertEqual(full["slots"], 0)
+
+    def test_06_worker_report_bytes_override_the_percent_fallback(self):
+        sz = disp.admission_sizing({"ram": 50.0, "ram_total_gb": 32.0, "mem_free_gb": 10.0})
+        self.assertEqual(sz["free_gb"], 10.0)
+        self.assertEqual(sz["floor_gb"], 2.56)  # 8% of 32 GB
+        self.assertEqual(sz["budget_gb"], 7.44)
+        self.assertEqual(sz["slots"], 21)       # 7.44 / 0.35 = 21.25
+        # no bytes in report: free GB falls back to total * (100 - ram) / 100
+        fb = disp.admission_sizing({"ram": 50.0, "ram_total_gb": 16.0})
+        self.assertEqual(fb["free_gb"], 8.0)
+
+    def test_07_reserve_config_can_raise_never_lower_the_1_2gb_floor(self):
+        cfg = {"reserve_gb": 0, "devices": {"nuc2": {"reserve_gb": 0}}}
+        self.assertEqual(disp.reserve_gb_for(cfg, "nuc2"), 1.2)
+        cfg2 = {"reserve_gb": 2.0, "devices": {"nuc3": {"reserve_gb": 3.0}}}
+        self.assertEqual(disp.reserve_gb_for(cfg2, "nuc3"), 3.0)
+        sz = disp.admission_sizing({"ram": 80.0, "ram_total_gb": 8.0}, reserve_gb=0.0)
+        self.assertEqual(sz["reserve_gb"], 1.2)
+        self.assertEqual(sz["slots"], 1)
+
+
+# ======================================================================================
+# Dispatcher integration with a simulated worker whose RAM grows per launch
+# ======================================================================================
+def mkjob(jid, queued_at=None):
+    return {"id": jid, "title": jid, "difficulty": "hard", "review": False, "notify": False,
+            "state": "queued", "attempt": 0, "counted_attempts": 0, "retries": 0, "review_loops": 0,
+            "stage": "game", "queued_at": queued_at if queued_at is not None else time.time(),
+            "game": jid, "history": [], "attempts": []}
+
+
+class SizeModel:
+    """One 16 GB worker; every launch adds piece_gb of real RAM."""
+
+    def __init__(self, ram_pct, piece_gb, total_gb=16.0):
+        self.total = total_gb
+        self.ram = float(ram_pct)
+        self.piece_gb = float(piece_gb)
+        self.reads = []
+        self.launches = []
+
+    def free_gb(self):
+        return round(self.total * (100.0 - self.ram) / 100.0, 4)
+
+    def report(self, name, dev):
+        self.reads.append(round(self.ram, 3))
+        return {"at": time.time() + 1.0, "ram": round(self.ram, 3), "worker_alive": True,
+                "jobs": {}, "pending": [], "hostname": name,
+                "ram_total_gb": self.total, "mem_free_gb": self.free_gb()}
+
+    def allocate(self):
+        self.ram += self.piece_gb / self.total * 100.0
+        self.launches.append(round(self.ram, 3))
+
+
+class Env:
+    def __init__(self, model, jobs):
+        self.tmp = Path(tempfile.mkdtemp(prefix="adm_"))
+        for sub in ("queue", "dropped", "shared", "base"):
+            (self.tmp / sub).mkdir(parents=True, exist_ok=True)
+        self.model = model
+        self.orig = {}
+        self.patch("BASE", self.tmp / "base")
+        self.patch("SHARED", self.tmp / "shared")
+        self.patch("QUEUE", self.tmp / "queue")
+        self.patch("DROPPED", self.tmp / "dropped")
+        self.patch("STATEF", self.tmp / "base" / "dispatcher-state.json")
+        self.patch("LOG", self.tmp / "base" / "dispatcher.log")
+        cfg = copy.deepcopy(disp.DEFAULT_CFG)
+        cfg["devices"] = {"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}}
+        cfg["primary"] = "nuc2"
+        cfg["balance_devices"] = ["nuc2"]
+        cfg["difficulty_map"] = {"hard": ["nuc2"], "easy": ["nuc2"]}
+        cfg["slack"] = dict(cfg["slack"], enabled=False)
+        cfg["review"] = dict(cfg["review"], enabled=False)
+        cfg["batch_launch"] = False
+        cfg["dispatch_wait_s"] = 0
+        cfg["dispatch_wait_max_s"] = 0
+        self.cfg = cfg
+        self.patch("cfg", lambda: copy.deepcopy(self.cfg))
+        self.patch("report", model.report)
+        self.patch("slack", lambda c, text, job=None: None)
+
+        def fake_push(name, dev, key, src):
+            model.allocate()
+            return True
+
+        self.patch("push_brief", fake_push)
+        d = disp.D.__new__(disp.D)
+        d.jobs = {j["id"]: j for j in jobs}
+        d.last_launch = {}
+        d.reports = {}
+        d.reserved_gb = {}
+        d.down_since = {}
+        d.last_status_post = 0
+        d.review = lambda c: None
+        self.d = d
+
+    def patch(self, name, value):
+        if name not in self.orig:
+            self.orig[name] = getattr(disp, name)
+        setattr(disp, name, value)
+
+    def close(self):
+        for k, v in self.orig.items():
+            setattr(disp, k, v)
+        self.orig.clear()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def running(self):
+        return [j for j in self.d.jobs.values() if j["state"] == "running"]
+
+
+class AdmissionDispatchTests(unittest.TestCase):
+    def test_08_live_dispatch_fills_above_old_14_cap_and_keeps_reserve(self):
+        # 16 GB at 50%, each job really uses 0.32 GB (2%): 19 slots > old cap 14.
+        model = SizeModel(50.0, 0.32)
+        env = Env(model, [mkjob("j%02d" % i, queued_at=1000 + i) for i in range(30)])
+        self.addCleanup(env.close)
+        env.d.tick()
+        self.assertEqual(len(env.running()), 19, "19 pieces launch where the old fixed cap stopped at 14")
+        self.assertEqual(len([j for j in env.d.jobs.values() if j["state"] == "queued"]), 11)
+        self.assertEqual(model.ram, 88.0)  # 50 + 19*2
+        self.assertTrue(all(r < 92.0 for r in model.reads), model.reads[-3:])
+        self.assertGreaterEqual(model.free_gb(), 1.2, "1.2 GB reserve kept free after the burst")
+        self.assertEqual(len(model.reads), 20, "1 top-of-tick read + 19 post-launch reads")
+
+    def test_09_reservation_prevents_overshoot_before_memory_shows_up(self):
+        # The post-launch reading lags: RAM does not move until the model says so. Reservations
+        # must still cap the burst at the sized slot count and keep the 1.2 GB reserve.
+        model = SizeModel(50.0, 0.32)
+        env = Env(model, [mkjob("j%02d" % i, queued_at=1000 + i) for i in range(30)])
+        self.addCleanup(env.close)
+        # Simulate lag: after each launch keep reporting the pre-launch RAM for the immediate refresh.
+        orig_allocate = model.allocate
+        model.allocate = lambda: None  # memory appears only later, not in the instant report
+        env.d.tick()
+        launched_with_lag = len(env.running())
+        self.assertEqual(launched_with_lag, 19, "reservations alone cap the burst at 19 slots")
+        self.assertGreaterEqual((100.0 - model.ram) * 16.0 / 100.0, 1.2)
+        model.allocate = orig_allocate
+
+    def test_10_reservation_releases_as_real_memory_appears(self):
+        model = SizeModel(40.0, 0.35)  # free 9.6 GB, budget 8.32 GB, 23 slots
+        env = Env(model, [mkjob("j%02d" % i, queued_at=1000 + i) for i in range(10)])
+        self.addCleanup(env.close)
+        d = env.d
+        d._set_report("nuc2", {"ram": 40.0, "ram_total_gb": 16.0, "mem_free_gb": 9.6, "worker_alive": True})
+        d.reserved_gb["nuc2"] = 1.05  # three launched jobs not yet visible
+        self.assertEqual(d._sizing(env.cfg, "nuc2")["slots"], 20)  # 9.6 - 1.28 - 1.05 = 7.27 -> 20
+        # A later reading shows 0.35 GB of that memory arrived: reservation drops to 0.70 GB.
+        d._set_report("nuc2", {"ram": 40.0, "ram_total_gb": 16.0, "mem_free_gb": 9.25, "worker_alive": True})
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.70, places=6)
+        self.assertEqual(d._sizing(env.cfg, "nuc2")["slots"], 20)  # 9.25 - 1.28 - 0.70 = 7.27 -> 20
+        # Free RAM rising again (a job exited) only opens real budget; it never cancels a
+        # reservation for a job whose memory has not been seen yet.
+        d._set_report("nuc2", {"ram": 40.0, "ram_total_gb": 16.0, "mem_free_gb": 9.9, "worker_alive": True})
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.70, places=6)
+        self.assertEqual(d._sizing(env.cfg, "nuc2")["slots"], 22)  # 9.9 - 1.28 - 0.70 = 7.92 -> 22
+
+
+def main():
+    print("dispatcher copy:", STAGED)
+    print("dispatcher.py bytes:", (STAGED / "device-router" / "dispatcher.py").stat().st_size)
+    unittest.main(verbosity=2)
+
+
+if __name__ == "__main__":
+    main()

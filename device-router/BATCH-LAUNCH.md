@@ -33,7 +33,8 @@ that goes with updating the rule flag and prompt text; the code and docs here do
   next tick); the failed job itself is not retried in a tight loop inside the same tick. START
   notifications are sent after the commits one at a time, never from concurrent threads (`slack()`
   shares session/retry state); a failed notice is logged and never blocks the batch.
-- No RAM projection, no pending projection, no reserve: the batch uses the real reading already taken, and
+- No pending projection: the batch uses the real reading already taken plus a per-launch reservation
+  (see ADMISSION-SIZING.md; floor keeps the 1.2 GB reserve), and
   the worker's RAM is read once per worker after the whole batch (in parallel), never once per piece.
 - If the real reading after a batch is still under 92% (and the worker still has cap room with queued work
   left), the next batch launches immediately in the same tick. Once a real reading is at or above 92%, that

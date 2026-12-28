@@ -217,14 +217,15 @@ class TestSamePassLaunch(unittest.TestCase):
             self.assertEqual(len(reads), 1, "%s RAM must be read once in the pass, got %d" % (dev, len(reads)))
 
     # ---- 4. 92% gate is still a hard ceiling and no estimate is used ----------------------------
-    def test_04_gate_92_hard_ceiling_and_no_ram_estimate(self):
+    def test_04_gate_92_hard_ceiling_and_ram_sized_admission(self):
         cfg = make_cfg(REMOTE_WORKERS)
         jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(3)]
-        env, d = self.make(cfg, jobs, {"nuc2": 92.0, "nuc3": 91.9})
+        # nuc2 at 92.0% is refused by the hard gate; nuc3 at 70% has 4.8 GB free (10 slots), so all 3 fit.
+        env, d = self.make(cfg, jobs, {"nuc2": 92.0, "nuc3": 70.0})
         env.one_pass()
 
         in_pass = self.launches_in(env, 1)
-        self.assertTrue(all(x["device"] == "nuc3" for x in in_pass), "92.0% must refuse, 91.9% may launch")
+        self.assertTrue(all(x["device"] == "nuc3" for x in in_pass), "92.0% must refuse, 70% may launch")
         self.assertEqual(len(in_pass), 3, "nuc3 stays below 92% and takes all 3 in the same pass")
         self.assertEqual(len([j for j in d.jobs.values() if j.get("device") == "nuc2"]), 0)
 
