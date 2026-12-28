@@ -11,6 +11,7 @@ round before dispatch and before merge instead of reusing an old verdict.
 import copy
 import hashlib
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -290,6 +291,179 @@ class FreshRoundTests(unittest.TestCase):
         self.assertEqual(step["stage"], "deepseek_review", step)
         self.assertEqual(self.ad.merges, [])
         self.assertEqual(self.rec()["report_order"]["round"], 2)
+
+
+class FileFlowAdapters(FlowAdapters):
+    """Adapters whose report is a predone file template, for file-source freshness tests."""
+
+    def __init__(self, path):
+        super().__init__()
+        self.path = Path(path)
+        self.path.write_text("file report round one", encoding="utf-8")
+
+    def get_pr(self, number):
+        pr = super().get_pr(number)
+        pr["body"] = "PR body is not the predone report"
+        return pr
+
+    def predone_report(self, number, sha, pr):
+        text = self.path.read_text(encoding="utf-8")
+        return {"text": text, "path": str(self.path)} if text.strip() else None
+
+
+class PredoneFileFreshRoundTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_path = Path(self.tmp.name) / "state.json"
+        self.report_path = Path(self.tmp.name) / "12-report.md"
+        self.ad = FileFlowAdapters(self.report_path)
+        self.cfg = {"repo": "SkyLanter/Hermes", "priority_prs": [12],
+                    "predone_report_file": str(Path(self.tmp.name) / "{number}-report.md")}
+        self.now = [1000.0]
+        self.loop = cli.FreshReviewLoop(self.state_path, self.ad, self.cfg, now=lambda: self.now[0])
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def tick(self):
+        self.now[0] += 10
+        return self.loop.tick([12])["prs"][0]
+
+    def rec(self):
+        return self.loop.state["prs"]["12"]
+
+    def test_predone_file_edited_between_rounds_starts_new_round(self):
+        step = self.tick()  # DeepSeek PASS on the file report
+        self.assertEqual(step["stage"], "opus_review", step)
+        self.assertEqual(self.ad.reviews[0]["report_text"], "file report round one")
+        self.assertEqual(self.ad.reviews[0]["report_sha256"], _sha256("file report round one"))
+        self.report_path.write_text("file report round two edited", encoding="utf-8")
+        step = self.tick()  # Sonnet dispatch must not reuse the old verdict/report
+        self.assertEqual(step["step"]["event"], "report_changed_new_round", step)
+        self.assertEqual(step["stage"], "deepseek_review", step)
+        self.assertEqual(self.rec()["report_order"]["round"], 2)
+        self.assertEqual(len(self.ad.reviews), 1)  # Sonnet was NOT dispatched on stale hash
+        step = self.tick()  # new report recorded, DeepSeek reviews round 2
+        self.assertEqual(step["stage"], "opus_review", step)
+        self.assertEqual(self.ad.reviews[1]["report_text"], "file report round two edited")
+        self.assertEqual(self.ad.reviews[1]["report_sha256"], _sha256("file report round two edited"))
+        self.assertEqual(self.ad.reviews[1]["report_round"], 2)
+
+    def test_predone_file_edited_before_merge_starts_new_round(self):
+        self.tick()  # DeepSeek PASS
+        self.tick()  # Sonnet PASS -> merge stage
+        self.assertEqual(self.rec()["stage"], "merge")
+        self.report_path.write_text("file report edited after both passes", encoding="utf-8")
+        step = self.tick()
+        self.assertEqual(step["step"]["event"], "report_changed_new_round", step)
+        self.assertEqual(step["stage"], "deepseek_review", step)
+        self.assertEqual(self.ad.merges, [])
+        self.assertEqual(self.rec()["report_order"]["round"], 2)
+
+
+class SingleReadDispatchTests(unittest.TestCase):
+    """The dispatch passes the exact report text the freshness check verified."""
+
+    def test_review_gets_verified_text_even_if_report_changes_after_check(self):
+        class OnceAdapters(FlowAdapters):
+            def __init__(self):
+                super().__init__()
+                self._calls = 0
+                self.after_first = None
+
+            def reset_reads(self):
+                self._calls = 0
+
+            def predone_report(self, number, sha, pr):
+                self._calls += 1
+                if self._calls == 1 or self.after_first is None:
+                    text = self.body
+                else:
+                    text = self.after_first
+                return {"text": text, "path": "PR body"} if text.strip() else None
+
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            ad = OnceAdapters()
+            loop = cli.FreshReviewLoop(Path(tmp.name) / "state.json", ad,
+                                       {"repo": "SkyLanter/Hermes", "priority_prs": [12]})
+            loop.tick([12])  # DeepSeek PASS records the report
+            ad.reset_reads()
+            ad.after_first = "text that replaced the report after the freshness check"
+            step = loop.tick([12])  # Sonnet dispatch
+            self.assertEqual(step["prs"][0]["stage"], "merge", step)
+            self.assertEqual(len(ad.reviews), 2)
+            self.assertEqual(ad.reviews[1]["report_text"], "report round one")
+            self.assertEqual(ad.reviews[1]["report_sha256"], _sha256("report round one"))
+        finally:
+            tmp.cleanup()
+
+
+class LivePromptAfterBodyEditTests(unittest.TestCase):
+    """End-to-end with LiveAdapters: an edited body starts a new round and the next live
+    reviewer prompt shows the new full report text."""
+
+    def test_body_edited_between_rounds_new_live_prompt_has_full_new_body(self):
+        body = {"text": "BODY-ROUND-ONE"}
+        prompts = []
+
+        def fake_gh(args, timeout=90):
+            if args[:2] == ["pr", "view"]:
+                return json.dumps({"number": 42, "title": "T", "state": "OPEN", "isDraft": False,
+                                   "headRefOid": SHA_A, "mergedAt": None, "body": body["text"],
+                                   "author": {"login": "SkyLanter"}, "comments": [],
+                                   "statusCheckRollup": []})
+            if args[:2] == ["pr", "diff"]:
+                return "diff --git a/x b/x\n+ok\n"
+            raise AssertionError(f"unexpected gh args {args}")
+
+        class LiveRunner:
+            @staticmethod
+            def command(settings, prompt_file):
+                text = Path(prompt_file).read_text(encoding="utf-8")
+                prompts.append(text)
+                digest = re.search(r"(?im)^Predone report sha256:\s*([0-9a-f]{64})", text).group(1)
+                status = "PASS"
+                out = json.dumps({"type": "result", "result": f"Reviewed.\nREPORT-SHA256: {digest}\nREVIEW: {status}\n",
+                                  "modelUsage": {settings["model"]: {"inputTokens": 1}}})
+                LiveRunner.out = out
+                return ["fake-reviewer"], None
+
+        def fake_run(argv, timeout, cwd=None, stdin_text=None, env=None):
+            r = _Result()
+            r.stdout = LiveRunner.out
+            return r
+
+        cfg = {
+            "report_file": "", "predone_report_file": "",
+            "reviewers": {
+                "deepseek": {"provider": "custom:openkodo", "model": "deepseek-v4.1-flash-1214", "cli": "hermes"},
+                "opus": {"provider": "claude-cli", "model": "claude-sonnet-5-6", "cli": "claude"},
+            },
+        }
+        ad = cli.LiveAdapters("SkyLanter/Hermes", cfg)
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            loop = cli.FreshReviewLoop(Path(tmp.name) / "state.json", ad, cfg)
+            with mock.patch.object(cli, "_gh", fake_gh), \
+                    mock.patch.object(cli, "_run", fake_run), \
+                    mock.patch.object(cli, "_review_runner_module", lambda: LiveRunner):
+                step = loop.tick([42])["prs"][0]  # DeepSeek PASS on body round one
+                self.assertEqual(step["stage"], "opus_review", step)
+                self.assertIn("BODY-ROUND-ONE", prompts[0])
+                body["text"] = "BODY-ROUND-TWO\n" + ("new line\n" * 600) + "BODY-END"
+                self.assertGreater(len(body["text"]), 4000)
+                step = loop.tick([42])["prs"][0]  # Sonnet must not dispatch on stale hash
+                self.assertEqual(step["step"]["event"], "report_changed_new_round", step)
+                self.assertEqual(len(prompts), 1)
+                step = loop.tick([42])["prs"][0]  # new round DeepSeek sees new full body
+                self.assertEqual(step["stage"], "opus_review", step)
+                self.assertEqual(len(prompts), 2)
+                self.assertIn(body["text"], prompts[1])
+                self.assertIn("BODY-END", prompts[1])
+                self.assertNotIn("BODY-ROUND-ONE", prompts[1])
+        finally:
+            tmp.cleanup()
 
 
 if __name__ == "__main__":

@@ -458,32 +458,44 @@ class FreshReviewLoop(engine.PrReviewLoop):
         return {"event": "report_changed_new_round", "detail": str(reason)[:300]}
 
     def _check_report_freshness(self, rec, number, sha, pr):
-        """None when the current report still matches the recorded sha256, else a step dict."""
+        """Check the current report against the recorded sha256, reading it exactly once.
+
+        Returns (stale, text, path). `stale` is None when the current report still matches
+        (or when no report has been recorded yet on this head SHA), else the step dict of
+        the new review round. `text` and `path` are the report that was just verified, so
+        the dispatch passes the same text to review() that was checked here (an edit right
+        after the check cannot slip a different text into the reviewer prompt).
+        """
         gate = rec.get("report_order")
         if not isinstance(gate, dict) or gate.get("head_sha") != sha:
-            return None
+            return None, None, None
         report = gate.get("report") if isinstance(gate.get("report"), dict) else {}
         digest = report.get("sha256")
         if report.get("predone") is not True or not isinstance(digest, str):
-            return None
-        text, _path = self._current_report(number, sha, pr)
+            return None, None, None
+        text, path = self._current_report(number, sha, pr)
         if text is None:
-            return self._start_new_report_round(
+            stale = self._start_new_report_round(
                 rec, sha, "predone report is missing; starting a new review round")
+            return stale, None, None
         current = hashlib.sha256(text.encode("utf-8")).hexdigest()
         if current == digest:
-            return None
-        return self._start_new_report_round(
+            return None, text, path
+        stale = self._start_new_report_round(
             rec, sha, f"report sha256 {current} does not match recorded {digest}; "
                       "starting a new review round")
+        return stale, None, None
 
     def _do_review(self, rec, number, pr, sha):
-        stale = self._check_report_freshness(rec, number, sha, pr)
+        stale, text, path = self._check_report_freshness(rec, number, sha, pr)
         if stale is not None:
             return stale
-        # Pass the recorded report text into review() so the reviewer prompt shows the exact
-        # text the verdict is bound to (the engine copies pr into its review dict).
-        text, path = self._current_report(number, sha, pr)
+        if text is None:
+            # First round on a fresh gate: the report is recorded by the engine in this same
+            # call, so pass the report text it will record into the reviewer prompt too.
+            text, path = self._current_report(number, sha, pr)
+        # Pass the verified report text into review() so the reviewer prompt shows in full
+        # the exact text the verdict is bound to (the engine copies pr into its review dict).
         if text is not None:
             pr = dict(pr)
             pr["report_text"] = text
@@ -491,7 +503,7 @@ class FreshReviewLoop(engine.PrReviewLoop):
         return super()._do_review(rec, number, pr, sha)
 
     def _do_merge(self, rec, number, pr, sha):
-        stale = self._check_report_freshness(rec, number, sha, pr)
+        stale, _text, _path = self._check_report_freshness(rec, number, sha, pr)
         if stale is not None:
             return stale
         return super()._do_merge(rec, number, pr, sha)
