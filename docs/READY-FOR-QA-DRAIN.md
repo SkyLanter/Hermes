@@ -36,8 +36,12 @@ in `orchestrator/ready_for_qa_drain_cli.py`.
   never from the prompt: for hermes the session record in the profile's state.db
   (`session_model_usage` / `sessions`, with its billing provider and base URL) for
   the session id in the stream-json result event, and for claude/codex the
-  runner's own `--output-format json` / `--json` metadata. The configured model,
-  the command-line model and the stream init model are checked too; a missing or
+  runner's own `--output-format json` / `--json` metadata. Real claude JSON
+  output has no top-level `model` field, only a `modelUsage` map that can also
+  list auxiliary models (for example a haiku helper); the expected reviewer
+  model must be present in `modelUsage`, auxiliary entries are ignored, and a
+  map without the expected model fails closed. The configured model, the
+  command-line model and the stream init model are checked too; a missing or
   different session record, a record whose endpoint does not match a
   `custom:<name>` provider, or missing runner metadata fails closed. A stale-SHA
   verdict,
@@ -79,7 +83,8 @@ in `orchestrator/ready_for_qa_drain_cli.py`.
   exactly `yes <row id> conflict <new head sha prefix 7+>` (optional date
   suffix): Boss's own confirmation in the Status field, tied to the new head.
   A `conflict` word in the Action or Why text never counts.
-- There are no waiting human steps. Repeated review/fix/merge failures stop
+- There are no waiting human steps in the review/fix loop; the only human step
+  is the Boss merge approval row above. Repeated review/fix/merge failures stop
   at configured caps (`max_review_attempts`, `max_fix_rounds`,
   `max_fix_attempts`, `max_merge_attempts`) and mark the PR `blocked` with a
   reason; `reset` clears a block and retries.
@@ -118,7 +123,7 @@ Reviewer settings come from `orchestrator/reviewer.json` when present
 
 ## Tests
 
-`python -m unittest tests.test_ready_for_qa_drain -v` (50 tests, stubbed
+`python -m unittest tests.test_ready_for_qa_drain -v` (52 tests, stubbed
 reviewers and fixer, real signature parser, metadata parser and gate): pass
 path, DeepSeek FAIL loop, Sonnet FAIL loop, conflict before and at merge,
 conflict cap, stale SHA verdict, head moved after DeepSeek pass forces
@@ -135,9 +140,14 @@ merging, held PRs #12/#15 blocked, conflict reconfirm row required after a
 conflict fix, approvals_file config path, exact `yes N` Status form with
 rejected negative/request phrases, conflict Status tied to the new head SHA
 and kept through reset, runner metadata model check and fail-closed on missing
-or wrong metadata, random per-run UNTRUSTED markers with forged delimiter and
-title injection neutralized, merge call pinned with `--match-head-commit`, a
-real captured `hermes chat --format stream-json` sample
+or wrong metadata, realistic claude `--output-format json` fixtures: a real
+captured sample (`tests/fixtures/claude_output_format_json_sample.json`) and
+the same sample plus an auxiliary haiku `modelUsage` entry
+(`tests/fixtures/claude_output_format_json_aux_model.json`), where the expected
+Sonnet model present passes, and the expected model absent fails closed;
+random per-run UNTRUSTED markers with forged delimiter and title injection
+neutralized, merge call pinned with `--match-head-commit`, a real captured
+`hermes chat --format stream-json` sample
 (`tests/fixtures/hermes_stream_json_review_pass.jsonl`) parsed for model and
 review text, and the hermes session-record model gate (matching record passes,
 missing record, wrong model or wrong endpoint fails closed).

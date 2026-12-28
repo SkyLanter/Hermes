@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Tests for the automatic ready-for-qa drain (orchestrator/workflow_auto.py).
+"""Tests for the automatic ready-for-qa drain (orchestrator/workflow_auto.py,
+orchestrator/ready_for_qa_drain_cli.py).
 
 Contract (Boss, 2026-12-27):
 - a ready-for-qa item runs DeepSeek 1214 review first, then Sonnet 5.6 review
-  on the SAME head SHA, then merges only after both pass, with no human step;
+  on the SAME head SHA, then stops at ready_to_merge; the merge runs only after
+  both pass AND an explicit Boss approval row names that PR and exact head SHA;
 - a FAIL from either reviewer or a merge conflict loops back to fix and
   re-review (the new head SHA invalidates both earlier signatures);
 - stale-SHA, unsigned or placeholder signatures never pass the merge gate;
 - PRs claimed by another running job, drafts and non-ready PRs are skipped;
-- the drain resumes from saved state and has no Boss OK step.
+- the drain resumes from saved state and never merges without a Boss approval
+  row that approves a merge of this PR at this exact head SHA.
 
 Run: python -m unittest tests.test_ready_for_qa_drain -v
 """
@@ -664,11 +667,30 @@ def extract_marker_token(prompt):
     return m.group(1) if m else ""
 
 
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+# Real captured `claude -p --output-format json` sample plus one auxiliary haiku
+# modelUsage entry (claude output can list auxiliary models next to the main model).
+CLAUDE_AUX_FIXTURE = FIXTURES / "claude_output_format_json_aux_model.json"
+CLAUDE_REAL_FIXTURE = FIXTURES / "claude_output_format_json_sample.json"
+
+
 def wrap_runner_output(reviewer, reply, metadata_model=None):
-    """Structured runner stdout (hermes JSONL or claude JSON) carrying its model metadata."""
+    """Structured runner stdout (hermes JSONL or claude JSON) carrying its model metadata.
+
+    Sonnet uses the realistic `claude -p --output-format json` shape: one result object
+    with no top-level model field, only a modelUsage map that also carries an auxiliary
+    haiku entry next to the main model (as real claude output does).
+    """
     model = metadata_model if metadata_model is not None else workflow_auto.REVIEWER_META[reviewer]["model"]
     if reviewer == "sonnet":
-        return json.dumps({"type": "result", "subtype": "success", "result": reply, "model": model})
+        return json.dumps({
+            "type": "result", "subtype": "success", "is_error": False, "result": reply,
+            "session_id": "s1",
+            "modelUsage": {
+                model: {"inputTokens": 18200, "outputTokens": 1650},
+                "claude-haiku-4-5-20251001": {"inputTokens": 3334, "outputTokens": 172},
+            },
+        })
     lines = [json.dumps({"type": "system", "subtype": "init", "model": model, "session_id": "s1"}),
              json.dumps({"type": "text", "text": reply}),
              json.dumps({"type": "result", "text": reply, "session_id": "s1", "exit_code": 0})]
@@ -680,7 +702,7 @@ class ReadyForQaReviewSignature(unittest.TestCase):
 
     def _run_adapter_review(self, reviewer, stdout_fn, body="", diff="+print(1)\n", sha=SHA_A,
                             cfg_overrides=None, metadata_model=None, plain=False, title="demo",
-                            session_result=None):
+                            session_result=None, wrap_fn=None):
         import ready_for_qa_drain_cli as cli
         cfg = cli.default_config(ORCH)
         cfg["report_file"] = ""
@@ -707,7 +729,12 @@ class ReadyForQaReviewSignature(unittest.TestCase):
                 prompt = stdin_text or ""
             prompts.append(prompt)
             reply = stdout_fn(prompt)
-            out = reply if plain else wrap_runner_output(reviewer, reply, metadata_model)
+            if plain:
+                out = reply
+            elif wrap_fn is not None:
+                out = wrap_fn(reply)
+            else:
+                out = wrap_runner_output(reviewer, reply, metadata_model)
             return _FakeProc(stdout=out)
 
         def fake_session(session_id, state_db=None):
@@ -1073,6 +1100,61 @@ class ReadyForQaBossApproval(DrainTestBase):
         # Multi-model modelUsage without a model key fails closed.
         out = json.dumps({"type": "result", "result": "x", "modelUsage": {"a": {}, "b": {}}})
         self.assertIn("several models", cli.parse_runner_metadata(out, "claude-cli")[2])
+
+    def test_51_claude_json_auxiliary_modelusage_fixture_accepts_expected_sonnet_model(self):
+        import ready_for_qa_drain_cli as cli
+        raw = CLAUDE_AUX_FIXTURE.read_text(encoding="utf-8")
+        obj = json.loads(raw)
+        # Real claude -p --output-format json output has no top-level model field and a
+        # modelUsage map that can also carry auxiliary models (a haiku helper here).
+        self.assertNotIn("model", obj)
+        self.assertGreater(len(obj["modelUsage"]), 1)
+        reply, model, why = cli.parse_runner_metadata(raw, "claude-cli", expected_model="claude-sonnet-5-6")
+        self.assertEqual(why, "")
+        self.assertEqual(model, "claude-sonnet-5-6")
+        self.assertEqual(reply, "PONG")
+        self.assertTrue(cli.model_matches(model, "claude-sonnet-5-6"))
+        self.assertEqual(cli._pick_model(obj, "claude-sonnet-5-6"), "claude-sonnet-5-6")
+        # Expected model absent (only another main model plus the aux haiku entry) fails closed.
+        absent = json.loads(raw)
+        absent["modelUsage"]["claude-opus-5-6"] = absent["modelUsage"].pop("claude-sonnet-5-6")
+        reply, model, why = cli.parse_runner_metadata(
+            json.dumps(absent), "claude-cli", expected_model="claude-sonnet-5-6")
+        self.assertEqual(model, "")
+        self.assertIn("does not include", why)
+        self.assertIn("claude-opus-5-6", why)
+        self.assertIn("claude-haiku-4-5-20251001", why)
+        # Without an expected model a multi-entry modelUsage still fails closed; the real
+        # captured single-entry sample still parses to its sonnet model.
+        self.assertIn("several models", cli.parse_runner_metadata(raw, "claude-cli")[2])
+        real = CLAUDE_REAL_FIXTURE.read_text(encoding="utf-8")
+        self.assertEqual(cli.parse_runner_metadata(real, "claude-cli")[1], "claude-sonnet-5-6")
+
+    def test_52_adapter_accepts_sonnet_review_with_claude_auxiliary_modelusage_fixture(self):
+        import ready_for_qa_drain_cli as cli
+        base = json.loads(CLAUDE_AUX_FIXTURE.read_text(encoding="utf-8"))
+
+        def wrap_fn(reply):
+            return json.dumps({**base, "result": reply})
+
+        def sonnet_reply(p):
+            return "Diff looks fine.\nREVIEW: PASS\n" + signature_block("sonnet", "PASS", SHA_A, extract_nonce(p))
+
+        res, _, _ = self._run_adapter_review("sonnet", sonnet_reply, wrap_fn=wrap_fn)
+        self.assertEqual(res["verdict"], "PASS", res)
+        self.assertEqual(res["model_ran"], "claude-sonnet-5-6")
+        self.assertTrue(cli.model_matches(res["model_ran"], "claude-sonnet-5-6"))
+        self.assertTrue(workflow_auto.reviewer_pass(res["signature"], "sonnet", SHA_A))
+        # modelUsage with only another main model plus the aux haiku entry is refused.
+        wrong = {**base, "modelUsage": {
+            "claude-opus-5-6": base["modelUsage"]["claude-sonnet-5-6"],
+            "claude-haiku-4-5-20251001": base["modelUsage"]["claude-haiku-4-5-20251001"],
+        }}
+        res, _, _ = self._run_adapter_review(
+            "sonnet", sonnet_reply, wrap_fn=lambda reply: json.dumps({**wrong, "result": reply}))
+        self.assertEqual(res["verdict"], "error")
+        self.assertEqual(res["signature"], "")
+        self.assertIn("metadata", res["why"])
 
     def test_41_prompt_markers_are_random_per_run_and_forged_delimiters_are_neutralized(self):
         import ready_for_qa_drain_cli as cli

@@ -159,28 +159,62 @@ def _json_objects(raw):
     return objs
 
 
-def _pick_model(obj):
+def _usage_model_from_map(usage, expected_model=None):
+    """Pick the reviewer model out of a runner's modelUsage map.
+
+    Real `claude -p --output-format json` output has no top-level model field, only a
+    modelUsage map keyed by full model ids; that map can also carry auxiliary entries
+    (for example a haiku model used for small helper calls). With expected_model given,
+    the expected reviewer model must be present in the map and is the only entry that
+    counts; auxiliary entries are ignored. Without expected_model a single entry is
+    accepted and several entries fail closed.
+    """
+    if not isinstance(usage, dict) or not usage:
+        return ""
+    keys = []
+    for name in usage:
+        if isinstance(name, str) and name.strip():
+            keys.append(name.strip())
+    if not keys:
+        return ""
+    if expected_model:
+        hits = [k for k in keys if model_matches(k, expected_model)]
+        if len(hits) == 1:
+            return hits[0]
+        return ""
+    if len(keys) == 1:
+        return keys[0]
+    return ""
+
+
+def _pick_model(obj, expected_model=None):
+    """Model id from a runner output object.
+
+    Checks top-level model fields first (hermes stream-json init event, codex events,
+    and JSON objects that do carry a model). Falls back to the modelUsage map, which is
+    where real `claude -p --output-format json` output reports the model it ran. When
+    expected_model is given, that model must appear in modelUsage; auxiliary entries
+    (such as a haiku helper) never cause a several-models failure.
+    """
     if not isinstance(obj, dict):
         return ""
     for key in ("model", "model_id", "model_name", "served_model", "requested_model"):
         val = obj.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
-    usage = obj.get("modelUsage")
-    if isinstance(usage, dict) and len(usage) == 1:
-        name = next(iter(usage))
-        if str(name).strip():
-            return str(name).strip()
-    return ""
+    return _usage_model_from_map(obj.get("modelUsage"), expected_model)
 
 
-def parse_runner_metadata(stdout, kind):
+def parse_runner_metadata(stdout, kind, expected_model=None):
     """(reply_text, reported_model, why) from a reviewer runner's own structured output.
 
     The model is read from the runner's output metadata, never echoed from the prompt:
       * hermes --format stream-json: system/init event "model", result event "text"
-      * claude -p --output-format json: one object with "result" and "model" (or a
-        single-entry "modelUsage" map)
+      * claude -p --output-format json: one result object with "result". Real output has
+        no top-level "model", only a "modelUsage" map that may include auxiliary models
+        (for example a haiku helper next to the main model). The expected reviewer model
+        must be one of the modelUsage entries; auxiliary entries are ignored. A JSON
+        object with a top-level "model" (older/stream-json init shape) is still accepted.
       * codex exec --json: JSONL events with "text"/"result" and a model field
     Missing or unparseable metadata returns a non-empty why and the model check fails closed.
     """
@@ -193,7 +227,7 @@ def parse_runner_metadata(stdout, kind):
     model = ""
     reply = ""
     for obj in objs:
-        model = model or _pick_model(obj)
+        model = model or _pick_model(obj, expected_model)
         if obj.get("type") == "result" and isinstance(obj.get("text"), str):
             reply = obj["text"]
         elif isinstance(obj.get("result"), str) and obj.get("result"):
@@ -205,8 +239,16 @@ def parse_runner_metadata(stdout, kind):
         reply = "".join(parts)
     if not model:
         usage = [o.get("modelUsage") for o in objs if isinstance(o.get("modelUsage"), dict) and o.get("modelUsage")]
-        if usage and any(len(u) > 1 for u in usage):
-            return reply, "", "runner metadata lists several models in modelUsage"
+        if usage:
+            keys = [k for u in usage for k in u if isinstance(k, str) and k.strip()]
+            if expected_model:
+                if any(model_matches(k, expected_model) for k in keys):
+                    return reply, "", (f"runner metadata lists several modelUsage entries matching "
+                                       f"expected model {expected_model}: {keys}")
+                return reply, "", (f"runner metadata modelUsage {keys} does not include "
+                                   f"expected model {expected_model}")
+            if any(len(u) > 1 for u in usage):
+                return reply, "", "runner metadata lists several models in modelUsage"
         return reply, "", "runner metadata has no model field"
     return reply, model, ""
 
@@ -310,18 +352,32 @@ def command_model(argv):
 
 
 def model_matches(actual, expected):
-    """True when the model that ran matches the expected reviewer model (or its CLI alias)."""
+    """True when the model that ran matches the expected reviewer model (or its CLI alias).
+
+    A dated build of the same model id counts too: claude modelUsage keys can be
+    versioned like "claude-sonnet-5-6-20260101" for the expected "claude-sonnet-5-6".
+    """
     a = str(actual or "").strip().lower()
     e = str(expected or "").strip().lower()
     if not a or not e:
         return False
     if a == e:
         return True
+    # Same model with a numeric version or date suffix on either side.
+    if re.fullmatch(re.escape(e) + r"-\d{4,8}", a):
+        return True
+    if re.fullmatch(re.escape(a) + r"-\d{4,8}", e):
+        return True
     try:
         import reviewer_slot
-        return str(reviewer_slot.claude_alias(e)).strip().lower() == a
+        alias_e = str(reviewer_slot.claude_alias(e)).strip().lower()
+        if alias_e == a:
+            return True
+        if re.fullmatch(re.escape(alias_e) + r"-\d{4,8}", a):
+            return True
     except Exception:
-        return False
+        pass
+    return False
 
 
 def _nonce_ok(block, nonce):
@@ -634,7 +690,8 @@ class LiveAdapters:
         if p.returncode != 0 or not raw_text:
             return {"verdict": "error", "sha": sha, "signature": "", "detail": raw_text[-4000:],
                     "why": f"reviewer exit {p.returncode}: {(p.stderr or '').strip()[:200]}"}
-        reply, reported_model, meta_why = parse_runner_metadata(p.stdout, runner_kind)
+        reply, reported_model, meta_why = parse_runner_metadata(
+            p.stdout, runner_kind, expected_model=expected_model)
         if meta_why:
             return {"verdict": "error", "sha": sha, "signature": "",
                     "why": f"runner model metadata missing, refusing the review: {meta_why}"}
