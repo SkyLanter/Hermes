@@ -235,6 +235,55 @@ class DispatchTest(unittest.TestCase):
             self.assertEqual(hp.dispatch_ready(plan, passed, q, writer, health=health),
                              ["o-x-p1s5", "o-x-p1s6"])
 
+    def test_calling_dispatch_ready_twice_before_a_dispatcher_tick_never_exceeds_free_slots(self):
+        with tempfile.TemporaryDirectory() as td:
+            q = Path(td)
+            plan = self._plan(6)
+            health = {"ok": True, "workers": ["nuc2", "nuc3"], "why": "ok",
+                      "free_slots": {"nuc2": 1, "nuc3": 1}}
+            writer = lambda b, target: target.write_text("brief " + b["stem"], encoding="utf-8")
+            first = hp.dispatch_ready(plan, {}, q, writer, health=health)
+            second = hp.dispatch_ready(plan, {}, q, writer, health=health)
+            self.assertEqual(first, ["o-x-p1s1", "o-x-p1s2"])
+            self.assertEqual(second, [])  # no dispatcher tick yet: same 2 free slots, both reserved
+            self.assertEqual(len(list(q.glob("*.md"))), 2)
+
+            # A second plan shares the same queue folder and the same free slots: it must see the
+            # 2 briefs already queued (not launched yet) and add nothing.
+            plan2 = {"work_id": "W-2", "goal": "g", "state": "running", "briefs": [
+                {"stem": f"o-y-p1s{i}", "phase": 1, "kind": "coding", "piece": f"p{i}", "queued": False}
+                for i in range(1, 5)]}
+            self.assertEqual(hp.dispatch_ready(plan2, {}, q, writer, health=health), [])
+            self.assertEqual(len(list(q.glob("*.md"))), 2)
+
+            # One queued brief is launched by the dispatcher (intake removes its queue file) and
+            # finishes: its pass opens exactly one slot for the next piece.
+            (q / "o-x-p1s1.md").unlink()
+            passed = {"o-x-p1s1": True}
+            self.assertEqual(hp.dispatch_ready(plan, passed, q, writer, health=health), ["o-x-p1s3"])
+            self.assertEqual(len(list(q.glob("*.md"))), 2)
+
+    def test_advance_twice_before_dispatcher_tick_stays_within_real_free_slots(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "orchestrator" / "plans").mkdir(parents=True)
+            queue, results = root / "test-queue", root / "test-results"
+            queue.mkdir()
+            results.mkdir()
+            # 2 free slots on nuc2 (14 cap - 12 running); the status file stays stale until a
+            # dispatcher tick, so every advance call inside the window sees the same 2 slots.
+            write_status(root / "device-router-status.json", {"nuc2": "70% RAM, 12 jobs"})
+            for k in (1, 2):
+                plan = {"work_id": f"W-{k}", "goal": "g", "state": "running", "briefs": [
+                    {"stem": f"o-w{k}-p1s{i}", "phase": 1, "kind": "coding", "piece": f"p{i}",
+                     "done_means": "proof", "queued": False} for i in range(1, 5)]}
+                (root / "orchestrator" / "plans" / f"W-{k}.json").write_text(json.dumps(plan), encoding="utf-8")
+            first = orc.advance(root, queue, results, lambda s: None, {"budget": None})
+            second = orc.advance(root, queue, results, lambda s: None, {"budget": None})
+            self.assertEqual(first, 2)
+            self.assertEqual(second, 0)
+            self.assertEqual(len(list(queue.glob("*.md"))), 2)  # never more than the 2 real free slots
+
     def test_dispatch_sends_nothing_when_every_slot_is_full(self):
         with tempfile.TemporaryDirectory() as td:
             q = Path(td)

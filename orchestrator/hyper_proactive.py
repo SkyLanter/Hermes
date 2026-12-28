@@ -199,8 +199,25 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
             return bool(ready(b))
         return b.get("phase") == phase
 
-    in_flight = sum(1 for b in briefs
-                    if b.get("queued") and not passed.get(b["stem"]) and eligible(b))
+    # Reserve every brief already queued and not yet launched by the dispatcher, not only this
+    # plan's own queued briefs: brief files still sitting in the shared queue folder (written by
+    # this or another plan, or waiting out the dispatcher settle delay) are queued work too.
+    # Otherwise a second advance call before a dispatcher tick, or two plans in one tick, both
+    # read the same stale free-slot snapshot and together queue more than the real free slots.
+    in_flight_stems = {b["stem"] for b in briefs
+                       if b.get("stem") and b.get("queued") and not passed.get(b["stem"])
+                       and not b.get("relaunch_exhausted")}
+    # A stem retired by a retry or relaunch is dead work; a leftover queue file for it must never
+    # hold a slot that live pieces need.
+    retired = {h.get("from") for b in briefs for h in (b.get("retry_history") or []) if isinstance(h, dict)}
+    retired |= {b.get("relaunch_of") for b in briefs if b.get("relaunch_of")}
+    try:
+        for f in Path(queue).glob("*.md"):
+            if not passed.get(f.stem) and f.stem not in retired:
+                in_flight_stems.add(f.stem)
+    except OSError:
+        pass
+    in_flight = len(in_flight_stems)
     room = [max(0, room_limit - in_flight)]
     if room[0] <= 0:
         return []
@@ -212,10 +229,12 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
 
     def _start(host, b):
         target = Path(queue) / (b["stem"] + ".md")
-        if not target.exists():
-            write_brief(b, target)
-            if log:
-                log(f"QUEUED {b['stem']} (room {room[0]}/{room_limit})")
+        if target.exists():
+            b["queued"] = True
+            return  # already in the queue: its slot was already reserved, never count it twice
+        write_brief(b, target)
+        if log:
+            log(f"QUEUED {b['stem']} (room {room[0]}/{room_limit})")
         b["queued"] = True
         room[0] -= 1
         queued.append(b["stem"])
