@@ -391,6 +391,18 @@ def run_sonnet_review(repo, sha, diff: str | None = None, *, model=SONNET_MODEL,
                               runner=runner, cli=cli, which=which, exists=exists)
 
 
+def run_claude_model_review(repo, sha, diff: str | None = None, *, model, timeout=DEFAULT_TIMEOUT_S,
+                            runner=subprocess.run, cli=None, which=shutil.which,
+                            exists=os.path.isfile) -> dict:
+    """Route a Claude-family model to the reviewer that accepts it: a model name containing
+    "sonnet" runs run_sonnet_review, anything else runs run_opus_review."""
+    if "sonnet" in str(model or "").lower():
+        return run_sonnet_review(repo, sha, diff, model=model, timeout=timeout, runner=runner, cli=cli,
+                                 which=which, exists=exists)
+    return run_opus_review(repo, sha, diff, model=model, timeout=timeout, runner=runner, cli=cli,
+                           which=which, exists=exists)
+
+
 def _run_claude_review(family, label, name, repo, sha, diff, *, model, timeout, runner, cli, which,
                        exists) -> dict:
     """The one read-only Claude CLI call shape shared by the Opus and Sonnet reviewers."""

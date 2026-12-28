@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -80,8 +82,29 @@ def default_config(script_dir):
             key = ("deepseek" if "deepseek" in name
                    else "opus" if any(w in name for w in ("opus", "sonnet", "claude")) else None)
             if key and key not in cfg.get("reviewers", {}):
-                cfg.setdefault("reviewers", {})[key] = dict(rv)
+                slot = dict(rv)
+                if key == "opus":
+                    # The engine's Claude slot may hold Sonnet: record which reviewer runs it so
+                    # a Sonnet model is routed to run_sonnet_review, never run_opus_review.
+                    model = str(rv.get("model") or "").lower()
+                    slot["dispatch"] = "run_sonnet_review" if "sonnet" in model else "run_opus_review"
+                cfg.setdefault("reviewers", {})[key] = slot
     return cfg
+
+
+def _from_claude_review(res):
+    """Map a reviewers.py result dict onto the PR review loop engine's review result shape."""
+    verdict = str(res.get("verdict") or "ERROR").strip().lower()
+    asked = str(res.get("sha") or "")
+    reviewed = str(res.get("reviewed_sha") or "")
+    base = {"sha": reviewed or asked, "command": res.get("command") or [], "model": res.get("model") or ""}
+    if verdict == "pass":
+        return dict(base, verdict="pass", detail=str(res.get("raw") or "")[-4000:])
+    if verdict == "fail":
+        return dict(base, verdict="fail",
+                    detail=str(res.get("findings") or res.get("raw") or "")[-8000:])
+    return dict(base, verdict="error",
+                why=str(res.get("error") or res.get("reason") or "review error")[:300])
 
 
 class LiveAdapters:
@@ -91,6 +114,8 @@ class LiveAdapters:
         self.repo = repo
         self.cfg = cfg
         self.report_file = cfg.get("report_file") or ""
+        self.review_run = subprocess.run
+        self.review_exists = os.path.isfile
 
     # -- PR state --------------------------------------------------------
     def get_pr(self, number):
@@ -161,6 +186,20 @@ class LiveAdapters:
         prompt = (PROMPT_HEAD
                   + f"REPOSITORY: {self.repo}\nPR: #{number} {pr.get('title') or ''}\n"
                   + f"Reviewed commit: {sha}\n\nPR BODY:\n{str(pr.get('body') or '')[:4000]}\n\nDIFF:\n{diff}\n")
+        model = str(rv.get("model") or "")
+        if rv.get("dispatch") == "run_sonnet_review" or (
+                "sonnet" in model.lower() and str(rv.get("provider") or "") == "claude-cli"):
+            # A Sonnet model in the Claude slot runs run_sonnet_review, never run_opus_review.
+            import reviewers
+            res = reviewers.run_sonnet_review(
+                self.repo, sha, diff, model=model,
+                timeout=int(self.cfg.get("review_timeout_s", 1500)), runner=self.review_run,
+                cli=rv.get("cli"), which=shutil.which, exists=self.review_exists)
+            head_now = str(self.get_pr(number).get("headRefOid") or "")
+            if head_now.lower() != sha.lower():
+                return {"verdict": "stale", "sha": head_now, "detail": "head moved during review",
+                        "why": "head moved"}
+            return _from_claude_review(res)
         settings = {
             "provider": rv.get("provider"),
             "model": rv.get("model"),
