@@ -7,8 +7,12 @@ What is proven against the real device-router/dispatcher.py (stubs only for SSH,
     ignoring config gates/reserves and never using an estimate, a reserve or pending projection;
   * no avoid mark (attribute, brief header or legacy state) blocks or diverts routing;
   * failed launches retry automatically (bounded launch_retries) and still launch in the same pass
-    when a retry succeeds, while a piece whose push keeps failing stays queued, never counts an
-    attempt and is retried again on the next tick;
+    when a retry succeeds; a piece whose push keeps failing stays queued on ONE worker only, never
+    counts an attempt, and gets a launch_cooldown_s cooldown (worker push_cooldown + piece retry_after)
+    so it is not pushed again (not even to the other worker) until that cooldown expires;
+  * launch is idempotent per key: if a failed push actually reached the worker (brief already
+    present), the retry treats it as success and never pushes a second copy, so a piece never runs
+    twice;
   * an ordinary failed run is requeued automatically and relaunched as the next attempt.
 
 Run from the repo root:
@@ -310,8 +314,8 @@ class TestDispatcherOnePassIntegration(unittest.TestCase):
         self.assertTrue(any(h.get("event") == "launch-retry-ok" for h in j1["history"]))
         self.assertEqual(len(env.pushes), 3 + 2, "j1 pushed 3 times, the other two once each")
 
-    def test_12_persistent_launch_failure_stays_queued_and_retries_next_tick(self):
-        cfg = make_cfg(launch_retries=2)
+    def test_12_persistent_launch_failure_single_worker_attempt_then_queued_with_cooldown(self):
+        cfg = make_cfg(launch_retries=2, launch_cooldown_s=60)
         jobs = [mkjob("j0", queued_at=1000), mkjob("j1", queued_at=1001)]
         env, d = self.make(cfg, jobs, {"nuc2": 40, "nuc3": 40})
         fail = {"on": True}
@@ -327,17 +331,142 @@ class TestDispatcherOnePassIntegration(unittest.TestCase):
         j0 = d.jobs["j0"]
         self.assertEqual(j0["state"], "queued", "failed push leaves the piece queued")
         self.assertEqual(j0["attempt"], 0, "a failed push never counts an attempt")
-        self.assertEqual(sum(1 for _n, k in env.pushes if k.startswith("j0__")), 3 * 2,
-                         "bounded automatic retries in that pass: 1 + launch_retries tries on each of the 2 eligible workers, then stop for this tick")
+        j0_pushes = [(n, k) for n, k in env.pushes if k.startswith("j0__")]
+        self.assertEqual(len(j0_pushes), 3 * 1,
+                         "bounded automatic retries on ONE worker only (1 + launch_retries), never 3 tries on each of 2 workers in one pass")
+        self.assertEqual({n for n, _k in j0_pushes}, {"nuc2"},
+                         "the piece is not re-pushed to the second worker while the first failure is unconfirmed")
+        self.assertEqual(j0.get("push_unconfirmed"), {"nuc2": "j0__a1"},
+                         "ambiguous failure recorded so a later retry checks presence before pushing again")
+        self.assertGreater(float(j0.get("retry_after") or 0), time.time() + 30,
+                           "piece gets a retry_after cooldown instead of retrying on the next 0.05 s tick")
+        self.assertGreater(float(d.push_cooldown.get("nuc2", 0)), time.time() + 30,
+                           "failed worker gets a push_cooldown")
         self.assertEqual(d.jobs["j1"]["state"], "running",
-                         "the other worker still launches the next piece in the same pass")
+                         "the healthy worker still launches the next piece in the same pass")
+
+        # Immediate next tick: both the piece cooldown and the worker cooldown suppress any re-push.
+        d.tick()
+        self.assertEqual(len([1 for n, k in env.pushes if k.startswith("j0__")]), 3,
+                         "no push on the next tick while the cooldown is active")
+
+        # Simulate the cooldown expiring and the worker probe confirming the brief never landed
+        # (ssh Test-Path returns ABSENT), then the piece launches automatically with one push.
+        fail["on"] = False
+        before = len(env.pushes)
+        d.push_cooldown.clear()
+        j0["retry_after"] = 0
+        env.patch("run", lambda cmd, timeout=40, inp=None: (0, "ABSENT", ""))
+        d.tick()
+        self.assertEqual(d.jobs["j0"]["state"], "running", "the tick after cooldown expiry relaunches automatically")
+        self.assertEqual(d.jobs["j0"]["attempt"], 1)
+        self.assertEqual(len(env.pushes), before + 1, "relaunch pushes the brief once")
+        self.assertIsNone(d.jobs["j0"].get("push_unconfirmed"))
+
+    def test_17_idempotent_retry_after_ambiguous_failure_does_not_duplicate_run(self):
+        cfg = make_cfg(launch_retries=2, launch_cooldown_s=60)
+        jobs = [mkjob("j0", queued_at=1000)]
+        env, d = self.make(cfg, jobs, {"nuc2": 40, "nuc3": 40})
+        calls = {"n": 0}
+
+        def ambiguous(name, dev, key, src):
+            calls["n"] += 1
+            env.pushes.append((name, key))
+            if calls["n"] == 1:
+                # ssh died AFTER the brief landed: the worker's live report already shows the key running.
+                d.reports[name]["jobs"][key] = {"state": "running"}
+                return False
+            return True
+
+        env.push_fn = ambiguous
+        d.tick()
+        j0 = d.jobs["j0"]
+        self.assertEqual(calls["n"], 1, "already-present key counts as success; no second push is sent")
+        self.assertEqual(len(env.pushes), 1, "exactly one brief push for the piece")
+        self.assertEqual(j0["state"], "running", "the piece launches once, not twice")
+        self.assertEqual(j0["attempt"], 1, "one attempt only, no duplicate run")
+        self.assertEqual(j0["counted_attempts"], 1)
+        self.assertEqual(j0["key"], "j0__a1")
+        events = [h.get("event") for h in j0["history"]]
+        self.assertIn("launch-already-present", events,
+                      "retry resolved the ambiguous failure as already present")
+        self.assertNotIn("launch-retry-ok", events, "no retry push was made")
+        self.assertIsNone(j0.get("push_unconfirmed"))
+        self.assertLess(float(d.push_cooldown.get("nuc2", 0)), time.time(),
+                        "no cooldown on an ambiguous push that actually landed")
+
+        # A later tick must not re-push or re-run the same key.
+        before = len(env.pushes)
+        d.tick()
+        self.assertEqual(len(env.pushes), before, "no duplicate push on a later tick")
+        self.assertEqual(d.jobs["j0"]["attempt"], 1)
+
+    def test_18_cooldown_skips_failed_worker_and_routes_to_healthy_worker(self):
+        cfg = make_cfg(launch_retries=2, launch_cooldown_s=60)
+        jobs = [mkjob("j0", queued_at=1000)]
+        env, d = self.make(cfg, jobs, {"nuc2": 40, "nuc3": 40})
+        fail = {"on": True}
+
+        def maybe_fail(name, dev, key, src):
+            env.pushes.append((name, key))
+            if fail["on"]:
+                return False
+            return True
+
+        env.push_fn = maybe_fail
+        d.tick()
+        j0 = d.jobs["j0"]
+        self.assertEqual(j0["state"], "queued")
+        self.assertEqual(len(env.pushes), 3, "3 bounded tries on nuc2 in the first pass")
+        self.assertEqual({n for n, _k in env.pushes}, {"nuc2"})
+        self.assertGreater(float(d.push_cooldown.get("nuc2", 0)), time.time() + 30)
+        self.assertGreater(float(j0.get("retry_after") or 0), time.time() + 30)
+
+        # Cooldowns active: no pushes at all.
+        d.tick()
+        self.assertEqual(len(env.pushes), 3, "cooldown blocks any push on the next tick")
+
+        # Expire only the piece cooldown: the probe now confirms the brief never landed on nuc2,
+        # but nuc2's worker cooldown is still active, so healthy nuc3 takes the piece.
+        fail["on"] = False
+        j0["retry_after"] = 0
+        env.patch("run", lambda cmd, timeout=40, inp=None: (0, "ABSENT", ""))
+        d.tick()
+        self.assertEqual(len(env.pushes), 4, "one fresh push after the piece cooldown expires")
+        self.assertEqual(env.pushes[-1][0], "nuc3",
+                         "nuc2 is skipped while its push_cooldown is active; the healthy worker takes the piece")
+        self.assertEqual(d.jobs["j0"]["state"], "running")
+        self.assertEqual(d.jobs["j0"]["device"], "nuc3")
+        self.assertEqual(d.jobs["j0"]["attempt"], 1)
+
+    def test_19_failed_worker_returns_after_cooldown_expires(self):
+        cfg = make_cfg(launch_retries=2, launch_cooldown_s=60)
+        jobs = [mkjob("j0", queued_at=1000)]
+        env, d = self.make(cfg, jobs, {"nuc2": 40, "nuc3": 40})
+        fail = {"on": True}
+
+        def maybe_fail(name, dev, key, src):
+            env.pushes.append((name, key))
+            if fail["on"]:
+                return False
+            return True
+
+        env.push_fn = maybe_fail
+        d.tick()
+        j0 = d.jobs["j0"]
+        self.assertEqual(len(env.pushes), 3)
+        self.assertIn("nuc2", d.push_cooldown)
 
         fail["on"] = False
-        before = sum(1 for _n, k in env.pushes if k.startswith("j0__"))
+        d.push_cooldown["nuc2"] = time.time() - 1  # cooldown expired
+        j0["retry_after"] = 0
+        env.patch("run", lambda cmd, timeout=40, inp=None: (0, "ABSENT", ""))
         d.tick()
-        self.assertEqual(d.jobs["j0"]["state"], "running", "the next tick retries and launches automatically")
+        self.assertEqual(len(env.pushes), 4, "one push after the cooldown expires")
+        self.assertEqual(env.pushes[-1][0], "nuc2", "expired cooldown lets the worker be used again")
+        self.assertEqual(d.jobs["j0"]["state"], "running")
+        self.assertEqual(d.jobs["j0"]["device"], "nuc2")
         self.assertEqual(d.jobs["j0"]["attempt"], 1)
-        self.assertEqual(sum(1 for _n, k in env.pushes if k.startswith("j0__")), before + 1)
 
     def test_13_ram_gate_boundary_uses_measured_reading_per_worker(self):
         cfg = make_cfg({"nuc2": {"ssh": "nuc2", "ram_gate_pct": 99, "max_jobs": None, "ram_reserve_gb": 8},
