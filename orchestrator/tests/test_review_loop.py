@@ -1923,5 +1923,106 @@ class FixerGuardAndState(unittest.TestCase):
             self.assertNotIn("12", saved["prs"])
 
 
+class SignatureWritingAndStrictSha(unittest.TestCase):
+    def test_signature_requires_full_40_char_sha_exact(self):
+        self.assertIsNone(review_loop.review_signature_problem(_sig_body(SHA1), SHA1))
+        for short in (SHA1[:7], SHA1[:12], SHA1[:39]):
+            problem = review_loop.review_signature_problem(_sig_body(short), SHA1)
+            self.assertIsNotNone(problem, short)
+            self.assertIn("full 40 hex SHA", problem)
+        # a truncated sha argument is not accepted either, even against a matching body
+        self.assertIsNotNone(review_loop.review_signature_problem(_sig_body(SHA1[:12]), SHA1[:12]))
+
+    def test_render_review_signature_fills_block_and_passes_check(self):
+        body = "PR text\n\n## Review signature\n\nReviewer: DeepSeek 1214 + Sonnet 5.6\nVerdict: PENDING\n"
+        signed = review_loop.render_review_signature(body, SHA1, date_pt="2026-12-28 01:00 PT")
+        self.assertIsNone(review_loop.review_signature_problem(signed, SHA1))
+        self.assertIn("Commit reviewed: " + SHA1, signed)
+        self.assertIn("PR text", signed)
+
+    def test_loop_signs_after_sonnet_pass_before_merge(self):
+        h = Harness({SHA1: {DEEPSEEK: PASS, OPUS: PASS}}, merge_result=SHA_MERGED)
+        signed = []
+        loop = loop_with_sign(h, lambda pr, sha: signed.append((pr, sha)))
+        res = loop.run()
+        self.assertEqual(res.status, "merged")
+        self.assertEqual(signed, [(12, SHA1)])
+        self.assertLess(h.events.index(("review", OPUS, SHA1, 2)),
+                        h.events.index(("merge", 12, SHA1)))
+
+    def test_loop_blocks_when_sign_review_fails_and_never_merges(self):
+        h = Harness({SHA1: {DEEPSEEK: PASS, OPUS: PASS}}, merge_result=SHA_MERGED)
+        def boom(pr, sha):
+            raise review_loop.LoopError("gh pr edit failed (1): nope")
+        res = loop_with_sign(h, boom).run()
+        self.assertEqual(res.status, "failed")
+        self.assertIn("could not write review signature", res.report_line)
+        self.assertEqual(h.merges, [])
+
+    def test_live_sign_review_edits_full_body_and_verifies(self):
+        long_body = "A" * 25000 + "\nPR description tail\n"
+        state = {"body": long_body, "stdin": None}
+
+        def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            if any("headRefOid" in str(a) for a in args):
+                return json.dumps({"body": state["body"], "headRefOid": SHA1})
+            return json.dumps({"body": state["body"]})
+
+        def fake_run(argv, cwd, timeout=1500, stdin_text=None):
+            self.assertEqual(argv[:4], ["gh", "pr", "edit", "12"])
+            self.assertIn("--body-file", argv)
+            state["stdin"] = stdin_text
+            state["body"] = stdin_text
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        adapters = review_loop.LiveAdapters(".", gh_repo="SkyLanter/Hermes")
+        with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+            with mock.patch.object(review_loop, "_run", side_effect=fake_run):
+                adapters.sign_review(12, SHA1)
+        self.assertIn(long_body, state["stdin"])
+        self.assertIsNone(review_loop.review_signature_problem(state["body"], SHA1))
+
+    def test_live_sign_review_raises_when_edit_does_not_stick(self):
+        def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            return json.dumps({"body": "untouched", "headRefOid": SHA1})
+
+        adapters = review_loop.LiveAdapters(".")
+        with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+            with mock.patch.object(review_loop, "_run", return_value=SimpleNamespace(
+                    returncode=0, stdout="", stderr="")):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.sign_review(12, SHA1)
+        self.assertIn("review signature not written", str(ctx.exception))
+
+    def test_live_sign_review_refuses_when_head_moved(self):
+        def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            return json.dumps({"body": "x", "headRefOid": SHA2})
+
+        adapters = review_loop.LiveAdapters(".")
+        with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
+            with mock.patch.object(review_loop, "_run") as run:
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.sign_review(12, SHA1)
+        self.assertIn("head moved", str(ctx.exception))
+        run.assert_not_called()
+
+
+def loop_with_sign(h, sign_fn):
+    def merge(pr, sha):
+        h.events.append(("merge", pr, sha))
+        h.merges.append((pr, sha))
+        return h.merge_result
+    return ReviewLoop(
+        pr=12,
+        resolve_head=h.resolve_head,
+        run_reviewer=h.run_reviewer,
+        apply_fix=h.apply_fix,
+        merge=merge,
+        max_fix_rounds=h.max_fix_rounds,
+        write_report=h.write_report,
+        sign_review=sign_fn,
+    )
+
+
 if __name__ == "__main__":
     unittest.main()

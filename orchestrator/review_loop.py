@@ -8,12 +8,14 @@ Loop for one PR:
   4. On PASS: Reviewer 2 (sonnet-5.6, Sonnet 5.6) reviews the same head SHA.
   5. On FAIL: apply or dispatch a fix, push, resolve the new head SHA, and start
      again from Reviewer 1 so both reviewers pass on the same head SHA.
-  6. Both PASS on the same SHA: merge the PR live only when the policy is boss_ok and
-     Boss has named that SHA (--boss-ok-sha or REVIEW_LOOP_BOSS_OK_SHA), the PR is
-     mergeable (no conflict) and its body carries a complete PASS review signature for
-     that exact SHA. boss_ok is the only live policy; any other value blocks. Write one
-     report line with
-     the PR number, review rounds, findings fixed and the final merged SHA.
+  6. Both PASS on the same SHA: the runner writes the complete PASS review signature
+     block into the PR body (gh pr edit) for that exact full 40 hex head SHA, then merges
+     the PR live only when the policy is boss_ok and Boss has named that SHA
+     (--boss-ok-sha or REVIEW_LOOP_BOSS_OK_SHA), the PR is mergeable (no conflict) and
+     its body carries that signature. boss_ok is the only live policy; any other value
+     blocks. A failed signature write blocks the loop instead of advancing to merge.
+     Write one report line with the PR number, review rounds, findings fixed and the
+     final merged SHA.
 
 CLI:
     python orchestrator/review_loop.py --pr <N> [--repo <path>] [--gh-repo <owner/name>]
@@ -57,6 +59,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
@@ -262,6 +265,7 @@ class ReviewLoop:
         reviewers: Sequence[str] = REVIEWERS,
         write_report: Optional[Callable[[str], None]] = None,
         state_file: Optional[str] = None,
+        sign_review: Optional[Callable[[int, str], Any]] = None,
     ) -> None:
         self.pr = int(pr)
         self.resolve_head = resolve_head
@@ -274,6 +278,7 @@ class ReviewLoop:
             raise ValueError("both reviewers are required; a single reviewer never merges")
         self.write_report = write_report
         self.state_file = state_file
+        self.sign_review = sign_review
 
     def _failed(self, sha: Optional[str], rounds: int, fixes: int, line: str,
                 history: list) -> LoopResult:
@@ -332,7 +337,17 @@ class ReviewLoop:
                                         % (self.pr, sha[:12], (live_now or "unknown")[:12], name),
                                         history)
                 if index == len(self.reviewers) - 1:
-                    # Every reviewer passed on this exact head SHA.
+                    # Every reviewer passed on this exact head SHA. Write the PASS review
+                    # signature the merge gate requires; a failed write blocks, never advances.
+                    if self.sign_review is not None:
+                        try:
+                            self.sign_review(self.pr, sha)
+                        except Exception as exc:
+                            return self._failed(
+                                sha, rounds, fixes,
+                                "PR #%d blocked: could not write review signature for %s: %s"
+                                % (self.pr, sha[:12], exc), history)
+                        history.append("signed review PASS on %s" % sha[:12])
                     try:
                         merged = _as_merge(self.merge(self.pr, sha), sha)
                     except Exception as exc:
@@ -581,8 +596,39 @@ def parse_review_signature(body: Any) -> dict:
     return out
 
 
+def fill_review_signature(body: Any, fields: Mapping[str, str]) -> str:
+    """Return body with the Review signature block fields filled; appends the block when absent."""
+    text = str(body or "")
+    for label in SIGNATURE_FIELDS:
+        value = str((fields or {}).get(label) or "").strip()
+        if not value:
+            continue
+        pat = re.compile(r"(?im)^([ \t]*" + re.escape(label) + r"[ \t]*:).*$")
+        if pat.search(text):
+            text = pat.sub(lambda m, v=value: "%s %s" % (m.group(1), v), text, count=1)
+        else:
+            if not text.endswith("\n"):
+                text += "\n"
+            text += "%s: %s\n" % (label, value)
+    if "## Review signature" not in text and not any(
+            line.strip().lower().startswith("reviewer:") for line in text.splitlines()):
+        text = "## Review signature\n\n" + text
+    return text
+
+
+def render_review_signature(body: Any, sha: str, date_pt: Optional[str] = None,
+                            reviewer: str = "DeepSeek 1214 + Sonnet 5.6",
+                            model: str = "deepseek-v4.1-flash-1214 + sonnet-5.6") -> str:
+    """Fill the PR body's Review signature block with a PASS signature for this head SHA."""
+    now_pt = date_pt or datetime.now(timezone(timedelta(hours=-8))).strftime("%Y-%m-%d %H:%M PT")
+    return fill_review_signature(body, {
+        "Reviewer": reviewer, "Model": model, "Commit reviewed": str(sha or "").strip().lower(),
+        "Date (PT)": now_pt, "Verdict": "PASS", "Signed-off": reviewer,
+    })
+
+
 def review_signature_problem(body: Any, sha: str) -> Optional[str]:
-    """None when the PR body carries a complete PASS signature for this exact head SHA, else the reason."""
+    """None when the PR body carries a complete PASS signature for this exact 40 hex head SHA, else the reason."""
     sig = parse_review_signature(body)
     if not sig:
         return "review signature missing"
@@ -592,8 +638,8 @@ def review_signature_problem(body: Any, sha: str) -> Optional[str]:
             return "review signature incomplete: %s" % label
     want = str(sha or "").strip().lower()
     got = sig["Commit reviewed"].strip().lower()
-    if not want or not (got == want or (len(got) >= 7 and want.startswith(got))):
-        return "review signature commit does not match head sha"
+    if not _is_hex_sha(want) or got != want:
+        return "review signature commit does not match head sha (full 40 hex SHA required)"
     if sig["Verdict"].strip().upper() != "PASS":
         return "review signature verdict is not PASS"
     return None
@@ -978,6 +1024,37 @@ class LiveAdapters:
         fixed = len(findings) if new_sha != sha else 0
         return FixOutcome(sha=new_sha, findings_fixed=fixed)
 
+    def sign_review(self, pr: int, sha: str) -> None:
+        """Write the complete PASS review signature for this exact head SHA into the PR body."""
+        raw = _gh(self.repo_dir, self.gh_repo,
+                  ["pr", "view", str(pr), "--json", "body,headRefOid"])
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            raise LoopError("could not parse PR #%d body/head JSON: %s" % (pr, exc)) from exc
+        if not isinstance(data, dict):
+            raise LoopError("could not read PR #%d body and head SHA" % pr)
+        live = str(data.get("headRefOid") or "").strip().lower()
+        if live != str(sha or "").strip().lower():
+            raise LoopError("PR #%d head moved to %s before signing %s"
+                            % (pr, (live or "unknown")[:12], sha[:12]))
+        body = render_review_signature(data.get("body") or "", sha)
+        argv = ["gh", "pr", "edit", str(pr), "--body-file", "-"]
+        if self.gh_repo:
+            argv += ["--repo", self.gh_repo]
+        proc = _run(argv, self.repo_dir, timeout=90, stdin_text=body)
+        if proc.returncode != 0:
+            raise LoopError("gh pr edit failed (%d): %s"
+                            % (proc.returncode, proc.stderr.strip()[:300] or "no stderr"))
+        check_raw = _gh(self.repo_dir, self.gh_repo, ["pr", "view", str(pr), "--json", "body"])
+        try:
+            check_body = (json.loads(check_raw) or {}).get("body") or ""
+        except (ValueError, AttributeError):
+            check_body = ""
+        problem = review_signature_problem(check_body, sha)
+        if problem:
+            raise LoopError("review signature not written for %s: %s" % (sha[:12], problem))
+
     def merge(self, pr: int, sha: str) -> MergeOutcome:
         # Boss OK gate: never merge without Boss naming this exact full 40 hex head SHA.
         ok = self.boss_ok_sha
@@ -1181,6 +1258,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_fix_rounds=args.max_fix_rounds,
         write_report=report_appender(args.report_file),
         state_file=state_file,
+        sign_review=getattr(adapters, "sign_review", None),
     )
     result = loop.run()
     if result.status != "merged":
