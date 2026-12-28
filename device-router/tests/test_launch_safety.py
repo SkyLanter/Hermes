@@ -233,7 +233,7 @@ class PostMergeFixTests(unittest.TestCase):
         self.assertEqual(d._job_cap(c, "nuc2"), 0)
 
     def test_jstatus_keeps_worker_self_review_fields(self):
-        j = mkjob("j1")
+        j = mkjob("j1", state="needs-review")
         d = self.env.d([j])
         status = self.env.tmp / "shared" / "j1" / "status.json"
         status.write_text(json.dumps({"self_score": 9.5, "self_loops": 5, "loops": 5}), encoding="utf-8")

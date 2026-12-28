@@ -714,15 +714,17 @@ class D:
     def jstatus(self, j):
         path = SHARED / j["id"] / "status.json"
         data = {k: v for k, v in j.items() if k != "brief_path"}
-        # The worker also writes status.json in the same folder; keep its self-review fields.
-        try:
-            old = json.loads(path.read_text(encoding="utf-8", errors="replace")) if path.exists() else {}
-            if isinstance(old, dict):
-                for k in ("self_score", "self_loops", "loops"):
-                    if k in old and k not in data:
-                        data[k] = old[k]
-        except Exception:
-            pass
+        # The worker also writes status.json in the same folder; keep its self-review fields once the
+        # job has finished (states before that are dispatcher-only, so no read is needed).
+        if j.get("state") in ("needs-review", "ready-for-qa", "done", "failed"):
+            try:
+                old = json.loads(path.read_text(encoding="utf-8", errors="replace")) if path.exists() else {}
+                if isinstance(old, dict):
+                    for k in ("self_score", "self_loops", "loops"):
+                        if k in old and k not in data:
+                            data[k] = old[k]
+            except Exception:
+                pass
         sj(path, data)
 
     # ---- guards: heartbeat/stall, retry supersede, max attempts, dropped/parked ------------------------------------
