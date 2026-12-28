@@ -20,9 +20,11 @@ from __future__ import annotations
 import argparse
 import hmac
 import json
+import os
 import re
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -207,6 +209,80 @@ def parse_runner_metadata(stdout, kind):
             return reply, "", "runner metadata lists several models in modelUsage"
         return reply, "", "runner metadata has no model field"
     return reply, model, ""
+
+
+def parse_runner_session_id(stdout):
+    """Session id from a hermes stream-json run (result or system event), or ''."""
+    for obj in _json_objects(str(stdout or "")):
+        sid = obj.get("session_id")
+        if isinstance(sid, str) and sid.strip():
+            return sid.strip()
+    return ""
+
+
+def default_hermes_state_db():
+    """Hermes session state db for the profile that runs the reviewer (fail closed if absent)."""
+    home = os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
+    return str(Path(home) / "state.db")
+
+
+def lookup_hermes_session_model(session_id, state_db=None):
+    """(model, provider, base_url, why) from hermes's own recorded session rows.
+
+    The stream init event only echoes the requested model. The session records in
+    state.db are what hermes logged for that session (sessions and
+    session_model_usage), including the billing provider and base URL. A missing db,
+    missing session row or empty model is an error (why non-empty): callers fail closed.
+    """
+    sid = str(session_id or "").strip()
+    if not sid:
+        return "", "", "", "hermes session id missing from runner output"
+    path = str(state_db or default_hermes_state_db())
+    if not os.path.isfile(path):
+        return "", "", "", f"hermes state db not found at {path}"
+    rows = []
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+        try:
+            rows = con.execute(
+                "SELECT model, billing_provider, billing_base_url FROM session_model_usage "
+                "WHERE session_id=? UNION ALL "
+                "SELECT model, billing_provider, billing_base_url FROM sessions WHERE id=?",
+                (sid, sid)).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        return "", "", "", f"hermes state db unreadable: {exc}"
+    if not rows:
+        return "", "", "", f"hermes session record not found for {sid}"
+    model = provider = base_url = ""
+    for m, prov, base in rows:
+        if not model and isinstance(m, str) and m.strip():
+            model = m.strip()
+        if not provider and isinstance(prov, str) and prov.strip():
+            provider = prov.strip()
+        if not base_url and isinstance(base, str) and base.strip():
+            base_url = base.strip()
+    if not model:
+        return "", provider, base_url, f"hermes session record has no model for {sid}"
+    return model, provider, base_url, ""
+
+
+def provider_endpoint_ok(provider, base_url):
+    """True when a session billing URL matches a custom:<name> provider setting.
+
+    For providers that are not custom:<name> (built-in names) True is returned: there is
+    no host to pin. For custom:<name> the recorded base URL must name that provider host,
+    so a review that silently ran on another endpoint fails closed.
+    """
+    prov = str(provider or "").strip().lower()
+    if not prov.startswith("custom:"):
+        return True
+    name = prov.split(":", 1)[1].strip()
+    if not name:
+        return True
+    host = str(base_url or "").strip().lower()
+    return bool(host) and name in host
 
 
 def structured_runner_argv(argv, provider):
@@ -406,6 +482,7 @@ def default_config(script_dir):
     cfg["report_file"] = ""
     cfg["jobs_dir"] = r"C:\AI\shared\jobs"
     cfg["approvals_file"] = r"C:\Users\skyla\Documents\HermesVault\Hermes\APPROVALS.md"
+    cfg["hermes_state_db"] = ""  # empty: HERMES_HOME/state.db (the profile that ran the reviewer)
     cfg["reviewers"] = {
         "deepseek": {
             "name": "deepseek-1214", "provider": "custom:openkodo",
@@ -565,10 +642,36 @@ class LiveAdapters:
             return {"verdict": "error", "sha": sha, "signature": "",
                     "why": f"runner metadata reports model {reported_model!r}, "
                            f"expected {expected_model!r}"}
+        model_source = "runner-metadata"
+        session_provider = ""
+        session_base_url = ""
+        if runner_kind == "hermes":
+            # The stream init event echoes the requested model, so for hermes the model that
+            # ran comes from the session record hermes wrote for this run (state.db).
+            sid = parse_runner_session_id(p.stdout)
+            rec_model, session_provider, session_base_url, rec_why = lookup_hermes_session_model(
+                sid, state_db=self.cfg.get("hermes_state_db") or None)
+            if rec_why:
+                return {"verdict": "error", "sha": sha, "signature": "",
+                        "why": f"hermes session model record missing, refusing the review: {rec_why}"}
+            if not model_matches(rec_model, expected_model):
+                return {"verdict": "error", "sha": sha, "signature": "",
+                        "why": f"hermes session record reports model {rec_model!r}, "
+                               f"expected {expected_model!r}"}
+            prov = settings.get("provider")
+            if not provider_endpoint_ok(prov, session_base_url):
+                return {"verdict": "error", "sha": sha, "signature": "",
+                        "why": f"hermes session record used endpoint {session_base_url or '?'}, "
+                               f"expected provider {prov}"}
+            reported_model = rec_model
+            model_source = "hermes-session-record"
         res = verify_review_output(reviewer, sha, reply, nonce, expected_model=expected_model)
         res["detail"] = reply[-(8000 if res.get("verdict") == "FAIL" else 4000):]
         res["model_ran"] = reported_model
         res["model_metadata"] = True
+        res["model_source"] = model_source
+        res["model_provider"] = session_provider
+        res["model_base_url"] = session_base_url
         return res
 
     def fix(self, reviewer, number, sha, notes, pr):

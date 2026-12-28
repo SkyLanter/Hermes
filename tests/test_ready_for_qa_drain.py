@@ -679,7 +679,8 @@ class ReadyForQaReviewSignature(unittest.TestCase):
     """The CLI never fabricates a signature; the reviewer emits one bound to model, SHA and nonce."""
 
     def _run_adapter_review(self, reviewer, stdout_fn, body="", diff="+print(1)\n", sha=SHA_A,
-                            cfg_overrides=None, metadata_model=None, plain=False, title="demo"):
+                            cfg_overrides=None, metadata_model=None, plain=False, title="demo",
+                            session_result=None):
         import ready_for_qa_drain_cli as cli
         cfg = cli.default_config(ORCH)
         cfg["report_file"] = ""
@@ -709,8 +710,15 @@ class ReadyForQaReviewSignature(unittest.TestCase):
             out = reply if plain else wrap_runner_output(reviewer, reply, metadata_model)
             return _FakeProc(stdout=out)
 
+        def fake_session(session_id, state_db=None):
+            if session_result is not None:
+                return session_result
+            model = metadata_model if metadata_model is not None else workflow_auto.REVIEWER_META[reviewer]["model"]
+            return (model, "custom", "https://api.openkodo.ai/v1", "")
+
         with mock.patch.object(cli, "_gh", side_effect=fake_gh), \
-                mock.patch.object(cli, "_run", side_effect=fake_run):
+                mock.patch.object(cli, "_run", side_effect=fake_run), \
+                mock.patch.object(cli, "lookup_hermes_session_model", side_effect=fake_session):
             res = adapter.review(reviewer, 501, sha, pr)
         return res, prompts, adapter
 
@@ -1126,6 +1134,10 @@ class ReadyForQaBossApproval(DrainTestBase):
 
 
 class ApprovalActionAndExpiryGuards(DrainTestBase):
+    """Non-merge approval rows, explicit merge rows and Pacific expiry rules."""
+
+    _run_adapter_review = ReadyForQaReviewSignature._run_adapter_review
+
     def test_43_non_merge_actions_never_approve_a_merge(self):
         for action in (
             f"close PR #701 at {SHA_A}",
@@ -1213,6 +1225,100 @@ class ApprovalActionAndExpiryGuards(DrainTestBase):
         lock_path.unlink()
         ok = eng.reset(115)
         self.assertTrue(ok["ok"])
+
+    def test_49_real_hermes_stream_json_sample_parses_model_and_review_text(self):
+        import ready_for_qa_drain_cli as cli
+        fixture = ROOT / "tests" / "fixtures" / "hermes_stream_json_review_pass.jsonl"
+        raw = fixture.read_text(encoding="utf-8")
+        events = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        self.assertEqual(events[0]["type"], "system")
+        self.assertEqual(events[0]["subtype"], "init")
+        self.assertEqual(events[1]["type"], "result")
+        text, model, why = cli.parse_runner_metadata(raw, "hermes")
+        self.assertEqual(why, "")
+        self.assertEqual(model, "deepseek-v4.1-flash-1214")
+        self.assertIn("REVIEW: PASS", text)
+        sid = cli.parse_runner_session_id(raw)
+        self.assertTrue(sid.startswith("local-"))
+        self.assertEqual(sid, events[1]["session_id"])
+        # The argv the adapter builds for hermes carries --format stream-json.
+        argv, kind = cli.structured_runner_argv(
+            ["hermes", "chat", "-Q", "--provider", "custom:openkodo", "-m",
+             "deepseek-v4.1-flash-1214", "--query-file", "p.txt"], "custom:openkodo")
+        self.assertEqual(kind, "hermes")
+        self.assertEqual(argv[-2:], ["--format", "stream-json"])
+        # Plain text (no JSON) still fails closed.
+        self.assertTrue(cli.parse_runner_metadata("REVIEW: PASS\n", "hermes")[2])
+        # Real claude -p --output-format json sample: single-entry modelUsage carries the model.
+        claude_fixture = ROOT / "tests" / "fixtures" / "claude_output_format_json_sample.json"
+        ctext, cmodel, cwhy = cli.parse_runner_metadata(
+            claude_fixture.read_text(encoding="utf-8"), "claude-cli")
+        self.assertEqual(cwhy, "")
+        self.assertEqual(cmodel, "claude-sonnet-5-6")
+        self.assertEqual(ctext, "PONG")
+
+    def test_50_hermes_model_comes_from_session_record_and_fails_closed(self):
+        import sqlite3
+        import ready_for_qa_drain_cli as cli
+
+        def reply(p):
+            return "REVIEW: PASS\n" + signature_block("deepseek", "PASS", SHA_A, extract_nonce(p))
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "state.db"
+            con = sqlite3.connect(str(db))
+            con.execute("CREATE TABLE sessions (id TEXT, model TEXT, billing_provider TEXT, "
+                        "billing_base_url TEXT)")
+            con.execute("CREATE TABLE session_model_usage (session_id TEXT, model TEXT, "
+                        "billing_provider TEXT, billing_base_url TEXT)")
+            con.execute("INSERT INTO sessions VALUES (?,?,?,?)",
+                        ("s1", "deepseek-v4.1-flash-1214", "custom",
+                         "https://api.openkodo.ai/v1"))
+            con.execute("INSERT INTO session_model_usage VALUES (?,?,?,?)",
+                        ("s1", "deepseek-v4.1-flash-1214", "custom",
+                         "https://api.openkodo.ai/v1"))
+            con.commit()
+            con.close()
+            self.assertEqual(
+                cli.lookup_hermes_session_model("s1", str(db)),
+                ("deepseek-v4.1-flash-1214", "custom", "https://api.openkodo.ai/v1", ""))
+            # Missing session row, missing db and empty session id fail closed.
+            self.assertIn("not found", cli.lookup_hermes_session_model("nope", str(db))[3])
+            self.assertIn("not found", cli.lookup_hermes_session_model("s1", td + "/missing.db")[3])
+            self.assertIn("missing", cli.lookup_hermes_session_model("", str(db))[3])
+            # A session row with a different model fails closed too.
+            con = sqlite3.connect(str(db))
+            con.execute("UPDATE session_model_usage SET model='deepseek-v3' WHERE session_id='s1'")
+            con.commit()
+            con.close()
+            self.assertEqual(cli.lookup_hermes_session_model("s1", str(db))[0], "deepseek-v3")
+
+        # Adapter: session-record matching model passes and reports its source.
+        res, _, _ = self._run_adapter_review(
+            "deepseek", reply,
+            session_result=("deepseek-v4.1-flash-1214", "custom",
+                            "https://api.openkodo.ai/v1", ""))
+        self.assertEqual(res["verdict"], "PASS", res)
+        self.assertEqual(res["model_source"], "hermes-session-record")
+        self.assertEqual(res["model_base_url"], "https://api.openkodo.ai/v1")
+        # Init event and command line say the right model, but the session record is missing.
+        res, _, _ = self._run_adapter_review(
+            "deepseek", reply, session_result=("", "", "", "hermes session record not found for s1"))
+        self.assertEqual(res["verdict"], "error")
+        self.assertEqual(res["signature"], "")
+        self.assertIn("session model record", res["why"])
+        # Session record says another model than the expected reviewer model.
+        res, _, _ = self._run_adapter_review(
+            "deepseek", reply, session_result=("deepseek-v3", "custom",
+                                               "https://api.openkodo.ai/v1", ""))
+        self.assertEqual(res["verdict"], "error")
+        self.assertIn("deepseek-v3", res["why"])
+        # Session record hit another endpoint than custom:openkodo.
+        res, _, _ = self._run_adapter_review(
+            "deepseek", reply, session_result=("deepseek-v4.1-flash-1214", "custom",
+                                               "https://api.example.invalid/v1", ""))
+        self.assertEqual(res["verdict"], "error")
+        self.assertIn("endpoint", res["why"])
 
 
 if __name__ == "__main__":

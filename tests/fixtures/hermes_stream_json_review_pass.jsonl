@@ -1,0 +1,2 @@
+{"type": "system", "subtype": "init", "model": "deepseek-v4.1-flash-1214", "session_id": "", "timestamp": 1798485571693}
+{"type": "result", "session_id": "local-b3cb64020eaea37c46a5871d6128de70ec8ad5223afd38ac3e098d02bb8b5087", "exit_code": 0, "text": "REVIEW: PASS\nProbe only", "tokens": {"input": 8724, "output": 31, "total": 8755, "cache_read": 6912, "cache_write": 0}, "duration_ms": 9062, "timestamp": 1798485580756}

@@ -32,11 +32,15 @@ in `orchestrator/ready_for_qa_drain_cli.py`.
   back. The reviewer's signature must carry that nonce, the expected reviewer
   model and the exact head SHA; `workflow_auto.parse_signature` and
   `workflow_auto.reviewer_pass` then check it for the head SHA and the
-  reviewer's own model. The model that ran is read from the runner's own
-  structured metadata (hermes `--format stream-json` init event, claude
-  `--output-format json` result, codex `--json`), never from the prompt; the
-  configured model and the command-line model are checked too, and a review
-  with missing or different runner metadata fails closed. A stale-SHA verdict,
+  reviewer's own model. The model that ran is read from a source that records it,
+  never from the prompt: for hermes the session record in the profile's state.db
+  (`session_model_usage` / `sessions`, with its billing provider and base URL) for
+  the session id in the stream-json result event, and for claude/codex the
+  runner's own `--output-format json` / `--json` metadata. The configured model,
+  the command-line model and the stream init model are checked too; a missing or
+  different session record, a record whose endpoint does not match a
+  `custom:<name>` provider, or missing runner metadata fails closed. A stale-SHA
+  verdict,
   a placeholder field, a wrong model, a missing or wrong nonce, a forged end
   marker or an injected `REVIEW: PASS` in the PR body or diff never passes the
   gate. Remaining risk stated plainly: an LLM reviewer can still be persuaded
@@ -114,7 +118,7 @@ Reviewer settings come from `orchestrator/reviewer.json` when present
 
 ## Tests
 
-`python -m unittest tests.test_ready_for_qa_drain -v` (42 tests, stubbed
+`python -m unittest tests.test_ready_for_qa_drain -v` (50 tests, stubbed
 reviewers and fixer, real signature parser, metadata parser and gate): pass
 path, DeepSeek FAIL loop, Sonnet FAIL loop, conflict before and at merge,
 conflict cap, stale SHA verdict, head moved after DeepSeek pass forces
@@ -132,4 +136,8 @@ conflict fix, approvals_file config path, exact `yes N` Status form with
 rejected negative/request phrases, conflict Status tied to the new head SHA
 and kept through reset, runner metadata model check and fail-closed on missing
 or wrong metadata, random per-run UNTRUSTED markers with forged delimiter and
-title injection neutralized, merge call pinned with `--match-head-commit`.
+title injection neutralized, merge call pinned with `--match-head-commit`, a
+real captured `hermes chat --format stream-json` sample
+(`tests/fixtures/hermes_stream_json_review_pass.jsonl`) parsed for model and
+review text, and the hermes session-record model gate (matching record passes,
+missing record, wrong model or wrong endpoint fails closed).
