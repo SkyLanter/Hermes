@@ -15,6 +15,7 @@ drive one hyper-active tick:
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -22,19 +23,84 @@ from pathlib import Path
 
 REPO = "SkyLanter/Hermes"
 REVIEW_ACTIVE_MAX_S = 6 * 3600  # a review job with no status update for 6h is stale, not active
-WORKER_DOWN_WORDS = ("down", "offline", "error", "fail", "stopped", "dead", "unreachable", "missing")
-WORKER_UP_WORDS = ("% ram", "ready", "online", "ok")
+# Real worker set only: the head "nuc" and non-worker devices (scar, acer) are never workers.
+WORKER_DEVICES = ("nuc2", "nuc3")
+WORKER_DOWN_WORDS = frozenset((
+    "down", "offline", "stopped", "dead", "unreachable", "missing",
+    "fail", "failed", "failing", "failure", "error", "errors", "broken",
+))
+WORKER_UP_WORDS = frozenset(("up", "ready", "online", "ok"))
+_DOWN_COUNTED_WORDS = frozenset(("fail", "failed", "failing", "failure", "error", "errors", "missing", "broken"))
+_NEG_TOKENS = frozenset(("0", "no", "zero", "none", "without"))
+_TOKEN_RE = re.compile(r"[a-z]+|[0-9]+(?:\.[0-9]+)?")
 
 
-def worker_state(text):
-    """Stable worker state for the wake diff. RAM percent and job counts change every pass;
-    only up or down matters, so a worker that goes down or comes back is one real change."""
-    low = str(text or "").lower()
-    if any(w in low for w in WORKER_DOWN_WORDS):
-        return "down"
-    if any(w in low for w in WORKER_UP_WORDS):
+def worker_state(value):
+    """Stable worker state for the wake diff: "up" or "down" only.
+
+    Whole-word token matching, so "broken" or "token" can never borrow the "ok" inside them,
+    and a zero count like "0 failed jobs, no errors" is not read as down. An explicit up/state
+    field wins, and dicts or numbers are normalized before classifying. RAM percent and job
+    counts change every pass and never matter. Text with no real health signal, and empty or
+    missing input, reads down (fail-safe: unknown output never hides an outage).
+    """
+    if isinstance(value, bool):
+        return "up" if value else "down"
+    if isinstance(value, (int, float)):
         return "up"
-    return " ".join(low.split())[:40] or "unknown"
+    if isinstance(value, dict):
+        for key in ("up", "healthy", "ok"):
+            v = value.get(key)
+            if isinstance(v, bool):
+                return "up" if v else "down"
+        picked = ""
+        for key in ("state", "status", "text", "message"):
+            v = value.get(key)
+            if isinstance(v, str) and v.strip():
+                picked = v
+                break
+        if not picked:
+            parts = []
+            for k, v in sorted(value.items(), key=lambda kv: str(kv[0])):
+                if isinstance(v, (str, int, float)) and not isinstance(v, bool):
+                    parts.append(f"{k} {v}")
+            picked = " ".join(parts)
+        value = picked
+    if value is None:
+        return "down"
+    low = str(value).strip().lower()
+    if not low:
+        return "down"
+    toks = _TOKEN_RE.findall(low)
+    negated_health = False
+    for i, tok in enumerate(toks):
+        if tok not in WORKER_DOWN_WORDS:
+            continue
+        prev = toks[i - 1] if i > 0 else ""
+        nxt = toks[i + 1] if i + 1 < len(toks) else ""
+        if tok in _DOWN_COUNTED_WORDS and (prev in _NEG_TOKENS or nxt in _NEG_TOKENS):
+            negated_health = True
+            continue
+        return "down"
+    if any(t in WORKER_UP_WORDS for t in toks):
+        return "up"
+    if "ram" in toks and any(t[0].isdigit() for t in toks):
+        return "up"
+    if negated_health:
+        return "up"
+    return "down"
+
+
+def worker_snapshot(devs):
+    """Workers snapshot for the wake diff: real workers only, values normalized by worker_state."""
+    out = {}
+    if isinstance(devs, dict):
+        for k, v in sorted(devs.items(), key=lambda kv: str(kv[0])):
+            name = str(k).strip()
+            if name.lower() not in WORKER_DEVICES:
+                continue
+            out[name] = worker_state(v)
+    return out
 
 
 class RateLimited(Exception):
@@ -253,7 +319,7 @@ def host_tick(root, queue, results_root=None, log=lambda m: None, now=None, call
             "plans": {str(pl.get("work_id") or pl.get("id")): {"state": pl.get("state"), "note": pl.get("note") or ""}
                       for pl in plans},
             "queue": qfiles,
-            "workers": {str(k): worker_state(v) for k, v in sorted(devs.items())},
+            "workers": worker_snapshot(devs),
             "prs": {str(pr.get("number")): {"state": pr.get("state"), "draft": bool(pr.get("isDraft")),
                                            "head": pr.get("headRefOid")} for pr in prs},
         }

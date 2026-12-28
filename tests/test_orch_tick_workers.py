@@ -24,6 +24,90 @@ class WorkerTickTest(unittest.TestCase):
         self.assertEqual(hyper_wire.worker_state("down"), "down")
         self.assertEqual(hyper_wire.worker_state("offline, 0 jobs"), "down")
 
+    def test_worker_state_whole_word_negatives(self):
+        # "0 failed" and "no errors" are healthy, not down
+        self.assertEqual(hyper_wire.worker_state("0 failed jobs, no errors"), "up")
+        self.assertEqual(hyper_wire.worker_state("0 errors, 3 jobs"), "up")
+        self.assertEqual(hyper_wire.worker_state("ready, 0 failures"), "up")
+        # "broken" and "token" must never borrow the "ok" inside them
+        self.assertEqual(hyper_wire.worker_state("broken"), "down")
+        self.assertEqual(hyper_wire.worker_state("token"), "down")
+        # a real failure still reads down
+        self.assertEqual(hyper_wire.worker_state("failed: 2 jobs"), "down")
+        self.assertEqual(hyper_wire.worker_state("error: unreachable"), "down")
+
+    def test_worker_state_normalizes_non_string_values(self):
+        self.assertEqual(hyper_wire.worker_state({"up": True}), "up")
+        self.assertEqual(hyper_wire.worker_state({"up": False}), "down")
+        self.assertEqual(hyper_wire.worker_state({"status": "offline"}), "down")
+        self.assertEqual(hyper_wire.worker_state({"state": "down"}), "down")
+        self.assertEqual(hyper_wire.worker_state({"ram": 54.8, "jobs": 15}), "up")
+        self.assertEqual(hyper_wire.worker_state(54.8), "up")
+        for v in ({"weird": {"nested": 1}}, 12, None, "", "0 failed jobs, no errors", "broken"):
+            self.assertIn(hyper_wire.worker_state(v), ("up", "down"))
+        self.assertEqual(hyper_wire.worker_state(None), "down")
+        self.assertEqual(hyper_wire.worker_state(""), "down")
+        # scalar value (dict) inside devices never crashes host_tick
+        self.assertEqual(hyper_wire.worker_snapshot({"nuc2": {"ram": 54.8}, "nuc3": 12,
+                                                     "nuc": "down", "scar": "down"}), {"nuc2": "up", "nuc3": "up"})
+        # unrecognized free text no longer returns a 40-char snippet that churns the wake diff
+        self.assertEqual(hyper_wire.worker_state({"a": "some long free text that used to churn"}), "down")
+
+    def test_tick_filters_to_real_workers_and_ignores_other_devices(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            od = root / "orchestrator"
+            (od / "plans").mkdir(parents=True)
+            q = root / "queue"
+            q.mkdir()
+            sp = root / "device-router-status.json"
+            now = [1000.0]
+            base = {"enabled": True, "queued": 0, "devices": {
+                "nuc": "55.9% RAM, 0 jobs, head only",
+                "nuc2": "54.8% RAM, 15 jobs",
+                "nuc3": "61.8% RAM, 17 jobs",
+                "scar": "30.0% RAM, 1 jobs",
+                "acer": "offline"}}
+            sp.write_text(json.dumps(base), encoding="utf-8")
+            self.assertEqual(hyper_wire.host_tick(root, q, now=now[0])["wake"], [])
+            st = json.loads((od / "hyper-state.json").read_text(encoding="utf-8"))
+            self.assertTrue(st["wake"]["initialized"])
+            # non-worker entries (head, scar, acer) are never part of the workers wake snapshot
+            self.assertEqual(sorted(hyper_wire.worker_snapshot(base["devices"])), ["nuc2", "nuc3"])
+            self.assertEqual(hyper_wire.worker_snapshot(base["devices"]), {"nuc2": "up", "nuc3": "up"})
+            # churn in head or non-worker entries, or dict/number values, never triggers a workers change
+            churn = dict(base)
+            churn["devices"] = {"nuc": "down", "nuc2": "58.2% RAM, 12 jobs",
+                                "nuc3": "62.0% RAM, 19 jobs", "scar": "offline", "acer": "down"}
+            sp.write_text(json.dumps(churn), encoding="utf-8")
+            now[0] += 8
+            self.assertEqual(hyper_wire.host_tick(root, q, now=now[0])["wake"], [])
+            # a real worker going down still fires exactly one workers change
+            churn["devices"]["nuc3"] = "down"
+            sp.write_text(json.dumps(churn), encoding="utf-8")
+            now[0] += 8
+            self.assertEqual(hyper_wire.host_tick(root, q, now=now[0])["wake"], ["workers"])
+
+    def test_tick_fires_when_worker_reports_negated_text(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            od = root / "orchestrator"
+            (od / "plans").mkdir(parents=True)
+            q = root / "queue"
+            q.mkdir()
+            sp = root / "device-router-status.json"
+            now = [1000.0]
+            sp.write_text(status(nuc2="0 failed jobs, no errors"), encoding="utf-8")
+            self.assertEqual(hyper_wire.host_tick(root, q, now=now[0])["wake"], [])
+            # "broken" must read as down, so the worker going broken is a real change
+            sp.write_text(status(nuc2="broken"), encoding="utf-8")
+            now[0] += 8
+            self.assertEqual(hyper_wire.host_tick(root, q, now=now[0])["wake"], ["workers"])
+            # back to negated healthy text: one change back
+            sp.write_text(status(nuc2="0 failed jobs, no errors"), encoding="utf-8")
+            now[0] += 8
+            self.assertEqual(hyper_wire.host_tick(root, q, now=now[0])["wake"], ["workers"])
+
     def test_tick_reports_worker_down_then_back_once(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
