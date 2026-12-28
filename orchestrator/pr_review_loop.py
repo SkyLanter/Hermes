@@ -268,12 +268,22 @@ def _migrate_legacy(state):
     for rec in state.get("prs", {}).values():
         if not isinstance(rec, dict):
             continue
+        migrated_pass = False
         if "opus" in rec and "sonnet" not in rec:
-            rec["sonnet"] = rec.pop("opus")
+            old = rec.pop("opus")
+            if isinstance(old, dict):
+                if old.get("verdict") == "pass":
+                    migrated_pass = True  # an Opus PASS is NOT a Sonnet 5.6 PASS
+                old = dict(old, sha=None, verdict=None, notes="")
+            rec["sonnet"] = old
         elif "opus" in rec:
             rec.pop("opus", None)
         if rec.get("stage") in LEGACY_STAGES:
             rec["stage"] = LEGACY_STAGES[rec["stage"]]
+        if migrated_pass and rec.get("stage") in ("merge", "sonnet_review", "sonnet_fix"):
+            # Re-review with Sonnet 5.6 on this head before any signing or merge.
+            rec["stage"] = "deepseek_review"
+            rec["status"] = "pending"
         lease = rec.get("lease")
         if isinstance(lease, dict) and lease.get("stage") in LEGACY_STAGES:
             lease["stage"] = LEGACY_STAGES[lease["stage"]]
@@ -615,6 +625,14 @@ class PrReviewLoop:
         overrides = self.cfg.get("merge_policy_overrides") or {}
         return str(overrides.get(str(rec.get("number")), self.cfg.get("merge_policy") or "boss_ok") or "boss_ok").strip()
 
+    def _both_passed_on_sha(self, rec, sha):
+        """True only when BOTH reviewers passed the exact same full head SHA."""
+        for rv in REVIEWERS:
+            r = rec[rv]
+            if r.get("verdict") != "pass" or str(r.get("sha") or "") != str(sha or ""):
+                return False
+        return True
+
     def _do_review(self, rec, number, pr, sha):
         rv = "deepseek" if rec["stage"] == "deepseek_review" else "sonnet"
         r = rec[rv]
@@ -626,6 +644,7 @@ class PrReviewLoop:
             rec["status"] = "pending"
             return {"event": "reroute", "detail": "invalid merge policy"}
         if (rv == "sonnet" and r["verdict"] == "pass" and str(r["sha"] or "") == sha
+                and self._both_passed_on_sha(rec, sha)
                 and hasattr(self.adapters, "sign_review") and self._merge_policy_for(rec) == "boss_ok"):
             # Sonnet already passed this SHA but the signature write failed last time: retry signing
             # instead of running the review again or blocking at the merge gate.
@@ -677,6 +696,7 @@ class PrReviewLoop:
             if verdict == "pass":
                 r["notes"] = ""
                 if rv == "sonnet" and hasattr(self.adapters, "sign_review") \
+                        and self._both_passed_on_sha(rec, sha) \
                         and self._merge_policy_for(rec) == "boss_ok":
                     # The review step fills the PR body's Review signature block before the merge gate reads it.
                     ok, err = self._sign_with_retries(rec, number, sha, pr)
@@ -778,7 +798,7 @@ class PrReviewLoop:
         # A migrated record can arrive at stage "merge" with the sonnet PASS already on this
         # head SHA but no signature written yet: sign it here (bounded) instead of blocking.
         s = rec["sonnet"]
-        if (s["verdict"] == "pass" and str(s["sha"] or "") == sha
+        if (self._both_passed_on_sha(rec, sha)
                 and hasattr(self.adapters, "sign_review")
                 and self._merge_policy_for(rec) == "boss_ok"
                 and review_signature_problem(pr.get("body"), sha)):

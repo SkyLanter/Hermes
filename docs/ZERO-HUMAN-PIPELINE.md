@@ -24,12 +24,13 @@ handoff.submit
 - First reviewer: `deepseek-1214`, provider `custom:openkodo`, model `deepseek-v4.1-flash-1214`.
 - Second reviewer: `sonnet-5.6`, provider `claude-cli`, model `sonnet-5.6` (the Claude CLI
   alias `claude-sonnet-5-6`; it only runs on the Claude Code CLI subscription).
-- `merge_policy: boss_ok` is the only live policy: the merge gate always requires
+- The merge policy defaults to `boss_ok` in the engine config and is never read from
+  `reviewer.json`. `boss_ok` is the only live policy: the merge gate always requires
   `Boss OK: <sha>` from `boss_login` naming the exact head SHA, both reviewers PASS on that
   SHA, green checks, a mergeable PR and a complete PASS review signature. Any other policy
-  value blocks the PR (`unknown merge policy`) and never merges. `reviewer.json` never
-  sets the merge policy; an explicit per-run (`--merge-policy` or `--config`) or per-PR
-  (`merge_policy_overrides` map) override is required to change it.
+  value blocks the PR (`unknown merge policy`) and never merges. An explicit per-run
+  (`--merge-policy` or `--config`) or per-PR (`merge_policy_overrides` map) override is
+  required to change it.
 
 ## Engine and runner
 

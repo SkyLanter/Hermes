@@ -804,8 +804,13 @@ class LiveAdapterTests(unittest.TestCase):
             seen["stdin"] = stdin_text
             return R()
 
+        pre_calls = {"n": 0}
+
         def fake_gh(args, timeout=90):
             if "body,headRefOid" in args:
+                pre_calls["n"] += 1
+                if pre_calls["n"] == 1:
+                    return json.dumps({"body": body, "headRefOid": SHA_A})
                 return json.dumps({"body": seen.get("stdin") or "", "headRefOid": SHA_A})
             return json.dumps({"headRefOid": SHA_A})
 
@@ -987,6 +992,44 @@ class PersistenceTests(LoopTestBase):
         self.assertEqual(rec["lease"]["stage"], "sonnet_review")
         self.assertEqual(rec["history"][0]["stage"], "sonnet_review")
         self.assertEqual(rec["history"][0]["event"], "sonnet_pass")
+
+    def test_legacy_opus_pass_is_cleared_and_sent_back_for_sonnet_review(self):
+        state = eng.empty_state()
+        rec = eng.new_record("SkyLanter/Hermes", 12, "old")
+        rec.update(head_sha=SHA_A, stage="merge", status="pending")
+        rec["deepseek"].update(sha=SHA_A, verdict="pass")
+        rec.pop("sonnet")
+        rec["opus"] = {"sha": SHA_A, "verdict": "pass", "attempts": 1, "fix_rounds": 0,
+                       "fix_attempts": 0, "notes": "opus notes", "last_error": None}
+        state["prs"]["12"] = rec
+        eng.save_state(self.state_path, state)
+        loaded = eng.load_state(self.state_path)
+        got = loaded["prs"]["12"]
+        self.assertNotIn("opus", got)
+        self.assertIsNone(got["sonnet"]["sha"])
+        self.assertIsNone(got["sonnet"]["verdict"])
+        self.assertEqual(got["sonnet"]["notes"], "")
+        self.assertEqual(got["stage"], "deepseek_review")
+        self.fake.pass_at("deepseek")   # SHA_A
+        self.fake.pass_at("sonnet")       # SHA_A (fresh Sonnet review required)
+        loop = self.make_loop()
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(len(self.reviews("sonnet")), 1)
+
+    def test_no_signature_without_both_reviewers_passing_same_sha(self):
+        state = eng.empty_state()
+        rec = eng.new_record("SkyLanter/Hermes", 12, "T")
+        rec.update(head_sha=SHA_A, stage="sonnet_review", status="pending")
+        rec["deepseek"].update(sha=SHA_B, verdict="pass")
+        rec["sonnet"].update(sha=SHA_A, verdict="pass")
+        state["prs"]["12"] = rec
+        eng.save_state(self.state_path, state)
+        loop = self.make_loop()
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "deepseek_review")
+        self.assertEqual([c for c in self.fake.calls if c[0] == "sign_review"], [])
+        self.assertEqual(self.fake.prs[12]["body"], _sig_body(SHA_A))
 
     def test_state_file_written_and_resumed_without_repeating_review(self):
         self.fake.pass_at("deepseek")

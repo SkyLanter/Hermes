@@ -154,19 +154,22 @@ class LiveAdapters:
         """Fill the PR body's Review signature block with the passed review result (gh pr edit),
         then verify by re-reading the PR body and head SHA before reporting success."""
         want = str(sha or "").strip().lower()
-        pre_raw = _gh(["pr", "view", str(number), "--repo", self.repo, "--json", "headRefOid"])
+        pre_raw = _gh(["pr", "view", str(number), "--repo", self.repo, "--json", "body,headRefOid"])
         try:
-            pre_sha = str((json.loads(pre_raw) or {}).get("headRefOid") or "").strip().lower()
+            pre_data = json.loads(pre_raw) or {}
         except (ValueError, AttributeError):
-            pre_sha = ""
+            pre_data = {}
+        pre_sha = str(pre_data.get("headRefOid") or "").strip().lower()
         if pre_sha != want:
             raise AdapterError(f"PR #{number} head is {pre_sha[:12] or 'unknown'}, "
                                f"not the reviewed SHA {want[:12]}; refusing to sign")
         rv_cfg = self.cfg.get("reviewers") or {}
         ds = (rv_cfg.get("deepseek") or {}).get("model") or "deepseek-v4.1-flash-1214"
         sn = (rv_cfg.get("sonnet") or {}).get("model") or "sonnet-5.6"
+        # Render from the FRESH body read immediately before the edit so no newer PR body
+        # edit (for example a Boss OK line) is overwritten.
         body = engine.render_review_signature(
-            pr.get("body") or "", "DeepSeek 1214 + Sonnet 5.6", f"{ds} + {sn}", sha,
+            pre_data.get("body") or "", "DeepSeek 1214 + Sonnet 5.6", f"{ds} + {sn}", sha,
             verdict="PASS", signed_off="DeepSeek 1214 + Sonnet 5.6")
         p = _run(["gh", "pr", "edit", str(number), "--repo", self.repo, "--body-file", "-"],
                  timeout=90, stdin_text=body)
