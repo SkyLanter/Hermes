@@ -45,8 +45,8 @@ VERDICT_RE = re.compile(
     r"(?im)^\s*(?:#{1,6}\s*)?(?:[-*]\s*)?(?:\*\*)?verdict(?:\*\*)?\s*:?\s*(?:\*\*)?\s*(PASS|FAIL)\b(.*)$"
 )
 _SUMMARY_FAIL_RE = re.compile(
-    r"(?i)\b(check|test|verdict|gate|verification|agreement|qa|outcome|status)\s+(fail|failed)\b"
-    r"|^\s*(?:[-*]\s*)?(?:\*\*)?(?:outcome|status|result|qa)(?:\*\*)?\s*:\s*.*\b(fail|failed)\b"
+    r"(?i)\b(check|test|verdict|gate|verification|agreement|qa|outcome|status)\s+(?:failed|fail)(?![-\w])(?!\.[A-Za-z0-9])"
+    r"|^\s*(?:[-*]\s*)?(?:\*\*)?(?:outcome|status|result|qa)(?:\*\*)?\s*:\s*.*(?<![-\w])(?:failed|fail)(?![-\w])(?!\.[A-Za-z0-9])"
 )
 NON_SUMMARY_HEADING_RE = re.compile(
     r"(?i)^#+\s+(loop|loops|loop table|verification|verify|numbers ledger|number ledger|open items|open problems)\b"
@@ -66,7 +66,10 @@ _ZERO_FAIL_COUNT_RE = re.compile(
 _PAREN_COUNTS_RE = re.compile(
     r"(?i)\b(?:failed|fail|fails|failure|failures)\s*\(\s*((?:(?:failures?|errors?|skipped?)\s*[:=]?\s*\d+\s*,?\s*)+)\)"
 )
-_FAIL_TOKEN_RE = re.compile(r"(?i)\b(?:fail|failed)\b")
+# Hyphen-joined compounds (fail-fast, fail-safe) and filenames (fail.py) are not failure words;
+# same boundary rule as BANNED_WORD_RE so a heading like "fail-fast needs-fix" is not a failure.
+_FAIL_TOKEN_RE = re.compile(r"(?i)(?<![-\w])(?:failed|fail)(?![-\w])(?!\.[A-Za-z0-9])")
+_BOLD_FAILED_RE = re.compile(r"(?<![-\w])FAILED(?![-\w])(?!\.[A-Za-z0-9])")
 
 
 def _strip_zero_failure_counts(line: str) -> str:
@@ -89,7 +92,7 @@ def _line_reports_failure(line: str) -> bool:
     cleaned = _strip_zero_failure_counts(line)
     if not cleaned.strip():
         return False
-    return bool(_SUMMARY_FAIL_RE.search(cleaned) or re.search(r"\bFAILED\b", cleaned))
+    return bool(_SUMMARY_FAIL_RE.search(cleaned) or _BOLD_FAILED_RE.search(cleaned))
 # Result wording (plain reporting, v4):
 # - line 1 of result.md is always the verdict: "Verdict: PASS" or "Verdict: FAIL: <short reason>".
 # - a passing report never uses the banned words in its prose (fail, failed, error and their forms);
