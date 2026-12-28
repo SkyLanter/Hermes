@@ -1,0 +1,260 @@
+"""Regression tests for the SSH-session gateway auto-start guard.
+
+Loads the patched copy of ``hermes_cli/gateway_runtime_start.py`` next to this test with
+stdlib-only stubs for the hermes-agent modules it imports. No live Hermes install is
+needed and no real gateway is started.
+"""
+from __future__ import annotations
+
+import importlib.util
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import types
+import unittest
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+PATCHED = HERE / "gateway_runtime_start.py"
+_WINDOWS = sys.platform == "win32"
+DETACH_FLAGS = 0x00000200 | 0x08000000          # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+BREAKAWAY = 0x01000000                           # CREATE_BREAKAWAY_FROM_JOB
+
+CALLS: list[dict] = []
+
+
+class _RuntimeStartError(RuntimeError):
+    def __init__(self, reason: str, detail: str | None = None):
+        super().__init__(reason)
+        self.reason = reason
+        self.detail = detail
+
+
+class _FakeProc:
+    pid = 424242
+
+
+def _install_stubs(spawn_impl=None) -> None:
+    """Register minimal stubs for the hermes_cli/terminal modules the patched file imports."""
+    def _mod(name: str) -> types.ModuleType:
+        m = types.ModuleType(name)
+        sys.modules[name] = m
+        return m
+
+    hermes_cli = _mod("hermes_cli")
+    compat = _mod("hermes_cli._subprocess_compat")
+    compat._WINDOWS_GATEWAY_BREAKAWAY_ENV = "_HERMES_GATEWAY_BREAKAWAY"
+    compat.windows_detach_popen_kwargs = lambda: {"creationflags": DETACH_FLAGS | BREAKAWAY}
+    compat.windows_detach_flags_without_breakaway = lambda: DETACH_FLAGS
+    compat.reap_in_background = lambda proc: None
+
+    launchd = _mod("hermes_cli.gateway_launchd_runtime")
+    launchd.GatewayJob = type("GatewayJob", (), {})
+    launchd.start_gateway_job = lambda *a, **k: None
+
+    svc = _mod("hermes_cli.gateway_runtime_service")
+    svc.RuntimeStartError = _RuntimeStartError
+    svc.remaining = lambda deadline: None
+
+    def default_spawn(command, cwd=None, env=None, stdio=None, detach_kwargs=None,
+                      fallback_flags=None, on_fallback=None):
+        CALLS.append({"command": list(command), "cwd": str(cwd), "env": dict(env or {}),
+                      "detach_kwargs": dict(detach_kwargs or {}),
+                      "fallback_flags": fallback_flags})
+        return _FakeProc()
+
+    fallback = _mod("hermes_cli._spawn_fallback")
+    fallback.spawn_detached_with_fallback = spawn_impl or default_spawn
+
+    startup = _mod("hermes_cli._startup_fast")
+    startup.project_root_str = lambda: str(tempfile.gettempdir())
+
+    acl = _mod("hermes_dir_acl")
+    acl.TOKEN_ELEVATION_TYPE_DEFAULT = 1
+    acl.process_elevation_type = lambda: 1
+    acl.process_is_elevated = lambda: False
+
+    gw_win = _mod("hermes_cli.gateway_windows")
+    gw_win.windowless_gateway_restart_spec = lambda cmd: (list(cmd), None, {"PATH": "stub"})
+
+    tb = _mod("terminal_backends")
+    local = _mod("terminal_backends.local")
+    local.gateway_child_env = lambda home, base=None: dict(base or {})
+    policy = _mod("terminal_backends.local_env_policy")
+    policy.carry_gateway_profile_pin = lambda env: env
+    policy.strip_supervised_process_identity = lambda env: env
+    policy.GATEWAY_PROFILE_PIN_ENV = "HERMES_GATEWAY_PROFILE_PIN"
+
+    gw = _mod("gateway")
+    sc = _mod("gateway.session_context")
+    sc._VAR_MAP = {}
+    hermes_cli.__path__ = []  # type: ignore[attr-defined]
+    tb.__path__ = []  # type: ignore[attr-defined]
+    gw.__path__ = []  # type: ignore[attr-defined]
+
+
+def load_patched(spawn_impl=None):
+    """Import the patched module fresh with stubbed dependencies."""
+    CALLS.clear()
+    _install_stubs(spawn_impl)
+    name = f"patched_gateway_runtime_start_{time.monotonic_ns()}"
+    spec = importlib.util.spec_from_file_location(name, PATCHED)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    module._daemon_python = lambda root, home: sys.executable
+    return module
+
+
+def _clean_env(extra: dict | None = None) -> dict:
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")}
+    env.update(extra or {})
+    return env
+
+
+class SshSessionGatewayGuardTests(unittest.TestCase):
+    def test_env_markers_and_sshd_ancestor_are_detected(self):
+        mod = load_patched()
+        for marker in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
+            self.assertTrue(mod.in_ssh_session({marker: "x"}, ancestor_probe=lambda: ()), marker)
+        self.assertFalse(mod.in_ssh_session({}, ancestor_probe=lambda: ("bash.exe", "python.exe")))
+        self.assertTrue(mod.in_ssh_session({}, ancestor_probe=lambda: ("bash.exe", "SSHD.EXE")))
+        self.assertFalse(mod.in_ssh_session(
+            {}, ancestor_probe=lambda: (_ for _ in ()).throw(OSError("snapshot failed"))))
+
+    def test_spawn_refused_in_ssh_login_env(self):
+        mod = load_patched()
+        for marker in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as td, \
+                    mock.patch.dict(os.environ, _clean_env({marker: "10.0.0.1 5000 10.0.0.2 22"}), clear=True):
+                with self.assertRaises(_RuntimeStartError) as ctx:
+                    mod.spawn_unmanaged_gateway(Path(td), deadline=time.monotonic() + 5)
+                self.assertEqual(ctx.exception.reason, "ssh_session_refused")
+                self.assertIn("SSH", ctx.exception.detail or "")
+                self.assertEqual(CALLS, [], "no gateway process may be spawned in an SSH session")
+
+    def test_spawn_refused_under_sshd_ancestor_without_env_markers(self):
+        mod = load_patched()
+        mod._windows_ancestor_names = lambda limit=8: ("bash.exe", "sshd.exe", "services.exe")
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, _clean_env(), clear=True):
+            with self.assertRaises(_RuntimeStartError) as ctx:
+                mod.spawn_unmanaged_gateway(Path(td), deadline=time.monotonic() + 5)
+        self.assertEqual(ctx.exception.reason, "ssh_session_refused")
+        self.assertEqual(CALLS, [])
+
+    def test_user_session_spawn_is_allowed(self):
+        mod = load_patched(spawn_impl=None)
+        # Simulate an interactive user session: no SSH markers, no sshd ancestor.
+        mod._windows_ancestor_names = lambda limit=8: ("explorer.exe", "svchost.exe")
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, _clean_env({"HERMES_HOME": td}), clear=True):
+            child = mod.spawn_unmanaged_gateway(Path(td), deadline=time.monotonic() + 5,
+                                                idle_exit=True, sessions_only=True)
+        self.assertIsInstance(child, _FakeProc)
+        self.assertEqual(len(CALLS), 1)
+        call = CALLS[0]
+        self.assertIn("gateway", call["command"])
+        self.assertIn("--idle-exit", call["command"])
+        self.assertNotIn("SSH_CONNECTION", call["env"])
+        self.assertEqual(call["detach_kwargs"].get("creationflags"), DETACH_FLAGS | BREAKAWAY)
+
+    @unittest.skipUnless(_WINDOWS, "detached child liveness is checked with Win32 APIs")
+    def test_user_session_gateway_stays_alive_after_launcher_exits(self):
+        """A user-session gateway spawned by a client outlives that client and keeps running."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            root = Path(td) / "root"
+            pkg = root / "hermes_cli"
+            pkg.mkdir(parents=True)
+            (pkg / "__init__.py").write_text("", encoding="utf-8")
+            # Fake `hermes_cli.main` standing in for the gateway daemon: sleeps until killed.
+            (pkg / "main.py").write_text(
+                "import time, sys\n"
+                "from pathlib import Path\n"
+                "Path(sys.argv[0]).with_suffix('.started').write_text(str(__import__('os').getpid()))\n"
+                "time.sleep(120)\n", encoding="utf-8")
+            pid_file = Path(td) / "child.pid"
+            launcher = Path(td) / "launcher.py"
+            launcher.write_text(f'''
+import os, sys
+from pathlib import Path
+sys.path.insert(0, {str(HERE)!r})
+import test_ssh_session_gateway_guard as t
+import subprocess
+
+def real_spawn(command, cwd=None, env=None, stdio=None, detach_kwargs=None,
+               fallback_flags=None, on_fallback=None):
+    kwargs = {{"cwd": cwd, "env": env, "stdin": subprocess.DEVNULL,
+              "stdout": stdio, "stderr": stdio}}
+    flags = (detach_kwargs or {{}}).get("creationflags", 0)
+    try:
+        return subprocess.Popen(command, creationflags=flags, **kwargs)
+    except OSError:
+        if on_fallback:
+            on_fallback()
+        return subprocess.Popen(command, creationflags=fallback_flags, **kwargs)
+
+mod = t.load_patched(real_spawn)
+mod.project_root_str = lambda: {str(root)!r}
+mod._windows_ancestor_names = lambda limit=8: ("explorer.exe",)
+os.environ["PYTHONPATH"] = {str(root)!r}
+for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
+    os.environ.pop(k, None)
+child = mod.spawn_unmanaged_gateway(Path({str(root)!r}), deadline=__import__("time").monotonic() + 5)
+Path({str(pid_file)!r}).write_text(str(child.pid))
+''', encoding="utf-8")
+            env = _clean_env({"PYTHONPATH": str(root)})
+            proc = subprocess.run([sys.executable, str(launcher)], env=env, cwd=td,
+                                  capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            pid = int(pid_file.read_text().strip())
+            try:
+                time.sleep(0.8)
+                self.assertTrue(_pid_alive(pid), "user-session gateway child died with its launcher")
+            finally:
+                _kill_pid(pid)
+                for _ in range(20):
+                    if not _pid_alive(pid):
+                        break
+                    time.sleep(0.1)
+
+
+if _WINDOWS:
+    import ctypes
+    from ctypes import wintypes
+
+    _K32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    def _pid_alive(pid: int) -> bool:
+        _K32.OpenProcess.restype = wintypes.HANDLE
+        _K32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        _K32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        _K32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = _K32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = wintypes.DWORD()
+            return bool(_K32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
+        finally:
+            _K32.CloseHandle(handle)
+
+    def _kill_pid(pid: int) -> None:
+        _K32.OpenProcess.restype = wintypes.HANDLE
+        _K32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        _K32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = _K32.OpenProcess(0x0001, False, pid)  # PROCESS_TERMINATE
+        if handle:
+            try:
+                _K32.TerminateProcess(handle, 1)
+            finally:
+                _K32.CloseHandle(handle)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

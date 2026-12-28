@@ -1,0 +1,104 @@
+--- a/hermes_cli/gateway_runtime_start.py
++++ b/hermes_cli/gateway_runtime_start.py
+@@ -86,6 +86,90 @@
+     "which locks every normal Hermes window out of it. Start Hermes from a normal (non-administrator) window")
+ 
+ 
++# SSH logins must never auto-start a gateway: a daemon spawned inside an SSH session dies with
++# that login (a "background session" gateway), and a second daemon races the user-session service.
++SSH_SESSION_ENV_MARKERS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
++SSH_SESSION_REMEDY = (
++    "Hermes does not auto-start a gateway inside an SSH login, because it would end with that "
++    "session. Start the worker gateway from the logged-in desktop session (the Hermes_Gateway "
++    "scheduled task), then reconnect Hermes to it.")
++
++
++def ssh_session_markers(env: dict | None = None) -> tuple[str, ...]:
++    """Names of the SSH session environment markers present in *env* (default: os.environ)."""
++    values = os.environ if env is None else env
++    return tuple(name for name in SSH_SESSION_ENV_MARKERS if values.get(name))
++
++
++def _windows_ancestor_names(limit: int = 8) -> tuple[str, ...]:
++    """Executable names of this process's ancestors on Windows, nearest first (best effort)."""
++    if sys.platform != "win32":
++        return ()
++    try:
++        import ctypes
++        from ctypes import wintypes
++
++        class PROCESSENTRY32W(ctypes.Structure):
++            _fields_ = [
++                ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
++                ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_void_p),
++                ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
++                ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
++                ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260),
++            ]
++
++        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
++        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
++        kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
++        kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
++        kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
++        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
++        snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
++        if not snapshot or snapshot == wintypes.HANDLE(-1).value:
++            return ()
++        parents: dict[int, tuple[int, str]] = {}
++        try:
++            entry = PROCESSENTRY32W()
++            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
++            if not kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
++                return ()
++            while True:
++                parents[int(entry.th32ProcessID)] = (int(entry.th32ParentProcessID), str(entry.szExeFile))
++                if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
++                    break
++        finally:
++            kernel32.CloseHandle(snapshot)
++        names: list[str] = []
++        pid = os.getpid()
++        seen = {pid}
++        while len(names) < limit:
++            info = parents.get(pid)
++            if not info:
++                break
++            ppid = info[0]
++            ancestor = parents.get(ppid)
++            if not ppid or ppid in seen or not ancestor:
++                break
++            names.append(ancestor[1])
++            seen.add(ppid)
++            pid = ppid
++        return tuple(names)
++    except Exception:
++        return ()
++
++
++def in_ssh_session(env: dict | None = None, *, ancestor_probe=None) -> bool:
++    """True when this process runs under an SSH login (session env markers or sshd ancestor)."""
++    if ssh_session_markers(env):
++        return True
++    probe = _windows_ancestor_names if ancestor_probe is None else ancestor_probe
++    try:
++        ancestors = probe() or ()
++    except Exception:
++        ancestors = ()
++    return any(str(name).strip().lower() in ("sshd", "sshd.exe") for name in ancestors)
++
++
+ def _daemon_python(root: Path, home: Path) -> str:
+     """The interpreter an auto-started daemon of *home* runs on.
+ 
+@@ -157,6 +241,10 @@
+     # Administrator) every window of this user is elevated and attaches to this gateway.
+     if process_is_elevated() and process_elevation_type() != TOKEN_ELEVATION_TYPE_DEFAULT:
+         raise RuntimeStartError("client_elevated", detail=CLIENT_ELEVATED_REMEDY)
++    # An SSH login is transient: a gateway auto-started here would die with the login or
++    # linger as a background-session daemon racing the user's gateway. Refuse before spawning.
++    if in_ssh_session(dict(os.environ)):
++        raise RuntimeStartError("ssh_session_refused", detail=SSH_SESSION_REMEDY)
+     home = profile_home.resolve()
+     root = Path(project_root_str())
+     # A root home is only pinned by an explicit selector: without one the child's
