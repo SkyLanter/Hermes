@@ -184,10 +184,14 @@ Round 6 (DeepSeek 1214 FAIL fixes at head 8111c27):
     python -B -m unittest discover -s orchestrator/tests -p "test_*.py" -v
     python device-router/tests/test_parallel_dispatch.py
 
-The orchestrator suite runs from the command above (one pre-existing main failure in
-test_pr_review_loop, unrelated to this PR); the dispatcher suite has 99 tests covering parallel
-dispatch, head-guard, forbidden-alias, local-device refusal, loopback, config-sanitize,
-remote-command, review-window and pull-failure paths, stdlib only.
+Observed on the head that merged latest main into this branch: the orchestrator suite runs 374
+tests with one pre-existing main error in test_pr_review_loop
+(`test_review_cleans_prompt_dir_when_command_fails`, unrelated to this PR); the dispatcher suite
+(`device-router/tests/test_parallel_dispatch.py`) runs 128 tests, OK, covering parallel dispatch,
+head-guard, forbidden-alias, local-device refusal, loopback, config-sanitize, remote-command,
+review-window and pull-failure paths, stdlib only. The CI workflow commands (dispatcher never-idle,
+same-pass parallel launch, RAM gate and gateway spawn, orchestrator self-loop, review signature,
+lint, secret scan) all exit 0 on this head.
 
 `DEFAULT_CFG` marks `nuc` as `head` and routes `balance_devices` and
 `difficulty_map` to workers `nuc2` and `nuc3`, so a missing or partial
