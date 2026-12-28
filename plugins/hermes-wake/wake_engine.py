@@ -1167,7 +1167,7 @@ class WakeEngine:
         self.sink_calls = 0
         self.chat_calls = []  # stays empty: the engine has no chat path
         self.history = []
-        self.had_state, self.restart_pending = False, False
+        self.had_state, self.had_baseline_done, self.restart_pending = False, False, False
         self.turn_active, self.turn_active_since = False, None
         self.delivery_retry_at = 0.0
         self.delivery_failures = 0
@@ -1199,7 +1199,8 @@ class WakeEngine:
         self.filter.import_state(st.get("filter") or {})
         self.guard.import_state(st.get("guard") or {})
         self.last_note_hash = st.get("last_note_hash") or ""
-        self.baseline_done = bool(st.get("baseline_done"))
+        self.had_baseline_done = bool(st.get("baseline_done"))
+        self.baseline_done = False  # a new process always re-primes; had_baseline_done drives restart announce
         if isinstance(st.get("nudges"), dict):
             nd = st["nudges"]
             self.nudges.inbox_seen = set(nd.get("inbox_seen") or [])
@@ -1319,7 +1320,7 @@ class WakeEngine:
             fallback_nudge_prime = True
         self._nudges_preprimed = False
         note, status, raw, _warn = self.notes.read(now)
-        rst = self.had_state and self.baseline_done and self.cfg.get("restart_announce", True)
+        rst = self.had_state and self.had_baseline_done and self.cfg.get("restart_announce", True)
         if rst:  # after a restart
             self.restart_pending = bool(self.notes.record_wake(note, now, "restart", [], entry=True)[0])
         self.last_note_hash = self.notes.note_hash(note)
