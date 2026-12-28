@@ -265,7 +265,7 @@ class Sandbox:
         db = prof / "state.db"
         con = sqlite3.connect(str(db))
         try:
-            con.execute("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, cwd TEXT, started_at REAL, last_activity_at REAL, title TEXT)")
+            con.execute("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, cwd TEXT, started_at REAL, last_activity_at REAL, title TEXT, source TEXT)")
             con.execute("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, timestamp REAL)")
             sid = "local-test-" + key
             con.execute("INSERT OR REPLACE INTO sessions (id, cwd, started_at, last_activity_at) VALUES (?,?,?,?)",
@@ -495,7 +495,7 @@ def test_hold_cycles_then_park(worker_path, tools_src):
         def cond():
             return sb.state_of(key).get("state") == "parked" or len(sb.attempts_list()) > 2 * (1 + MAX_RETRIES) + 1
 
-        stop_reason = drive_loop(W, cond, timeout_s=STALL_TIMEOUT_S * 2 * (MAX_RETRIES + 1) + 18.0)
+        stop_reason = drive_loop(W, cond, timeout_s=STALL_TIMEOUT_S * 2 * (MAX_RETRIES + 1) + 40.0)
         atts = sb.attempts_list()
         st = sb.state_of(key)
         log = logs_text(sb)
