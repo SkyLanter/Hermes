@@ -262,6 +262,7 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
         if log:
             log(f"QUEUED {b['stem']} (room {room[0]}/{room_limit})")
         b["queued"] = True
+        b["queued_at"] = now
         room[0] -= 1
         queued.append(b["stem"])
 
