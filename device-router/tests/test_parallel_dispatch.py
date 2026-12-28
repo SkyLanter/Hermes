@@ -1007,14 +1007,23 @@ class TestSelectionAudit(unittest.TestCase):
         devices = {"x": {"ssh": "scar.lan", "max_jobs": None},
                    "y": {"ssh": "otherbox", "hostname": "Acer", "max_jobs": None},
                    "z": {"ssh": "scar-pc", "max_jobs": None},
+                   "u1": {"ssh": "user@scar", "max_jobs": None},
+                   "u2": {"ssh": "admin@acer.lan", "max_jobs": None},
                    "nuc2": {"local": True, "max_jobs": None}}
         cfg = make_cfg(devices)
         env, d, rep = self.make(cfg, [], {"nuc2": 50})
-        d.reports = self._reps({"x": 10, "y": 10, "z": 10, "nuc2": 50})
-        for n in ("x", "y", "z"):
+        d.reports = self._reps({"x": 10, "y": 10, "z": 10, "u1": 10, "u2": 10, "nuc2": 50})
+        for n in ("x", "y", "z", "u1", "u2"):
             ok, why = d.can_take(cfg, n)
             self.assertFalse(ok, n)
             self.assertEqual(why, "forbidden device")
+        # user@host and user@host.lan forms are caught on the device key too.
+        for alias in ("user@scar", "user@scar.lan", "admin@acer", "admin@acer.lan"):
+            self.assertTrue(disp.is_forbidden(alias), alias)
+            ok, why = d.can_take(cfg, alias)
+            self.assertFalse(ok, alias)
+            self.assertEqual(why, "forbidden device")
+        self.assertFalse(disp.is_forbidden("user@nuc2"))
 
     def test_74_refresh_reports_never_contacts_forbidden_devices(self):
         devices = copy.deepcopy(disp.DEFAULT_CFG["devices"])
@@ -1025,6 +1034,22 @@ class TestSelectionAudit(unittest.TestCase):
         self.assertNotIn("acer", rep.calls)
         self.assertIn("nuc2", rep.calls)
         self.assertIn("nuc3", rep.calls)
+
+    def test_75_refresh_reports_filters_explicit_names_list(self):
+        devices = {"machineA": {"ssh": "user@acer.lan", "max_jobs": None},
+                   "machineB": {"ssh": "nuc2", "max_jobs": None},
+                   "machineC": {"ssh": "scar.lan", "max_jobs": None}}
+        cfg = make_cfg(devices)
+        env, d, rep = self.make(cfg, [], {"machineA": 50, "machineB": 50, "machineC": 50})
+        got = d.refresh_reports(cfg, ["machineA", "machineB"])
+        self.assertNotIn("machineA", rep.calls,
+                         "explicitly passed forbidden name must never reach report()")
+        self.assertEqual(rep.calls, ["machineB"])
+        self.assertEqual([n for n, _ in got], ["machineB"])
+        got2 = d.refresh_reports(cfg, ["machineC", "machineB"])
+        self.assertNotIn("machineC", rep.calls)
+        self.assertEqual(rep.calls, ["machineB", "machineB"])
+        self.assertEqual([n for n, _ in got2], ["machineB"])
 
 
 if __name__ == "__main__":

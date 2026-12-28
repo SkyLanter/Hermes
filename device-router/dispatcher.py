@@ -74,6 +74,10 @@ def is_forbidden(name, dev=None):
         n = str(n or "").strip().lower()
         if not n:
             return False
+        # Strip a user@ prefix (ssh "user@host", "admin@host.lan"): match only the host part.
+        n = n.rsplit("@", 1)[-1]
+        if not n:
+            return False
         compact = re.sub(r"[\s_]+", "-", n)
         return bool(re.match(r"^(scar|acer)($|[.\-_])", compact))
 
@@ -1530,8 +1534,12 @@ class D:
     # ---- main loop ----------------------------------------------------------------------------------------
     def refresh_reports(self, c, names=None):
         """Read live worker reports in parallel (one thread per device, never sequential SSH)."""
-        names = list(names) if names is not None else [n for n, d in c["devices"].items()
-                                                        if not d.get("disabled") and not is_forbidden(n, d)]
+        if names is None:
+            names = [n for n, d in c["devices"].items() if not d.get("disabled")]
+        else:
+            names = list(names)
+        # Filter BOTH branches: an explicitly passed name can never reach report() either.
+        names = [n for n in names if not is_forbidden(n, c["devices"].get(n))]
 
         def _one(name):
             return name, report(name, c["devices"].get(name, {}))
