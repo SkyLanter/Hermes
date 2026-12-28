@@ -75,6 +75,35 @@ class HyperTickTest(unittest.TestCase):
             self.assertFalse(act("bogus", "x"))
             self.assertIsNone(E.hyper_handoff_act({}))
 
+    def test_handoff_validates_instruction_schema_before_success(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            inbox = d / "inbox"
+            inbox.mkdir()
+            act = E.hyper_handoff_act({"inbox_dir": str(inbox)})
+            # an incomplete old handoff for the same incident is never accepted as done
+            old = {"schema": "hermes-work-instruction/1", "id": "W-19990101-000000-abcdef",
+                   "from": "hermes-wake-hyper", "to": "orchestrator", "goal": "old goal",
+                   "done_means": "", "boss_words": "", "fingerprint": __import__("hashlib").sha1(
+                       b"fix:nuc3").hexdigest(), "idem_key": "hyper-fix-nuc3"}
+            (inbox / "hyper-W-19990101-000000-abcdef.json").write_text(json.dumps(old), encoding="utf-8")
+            self.assertTrue(act("fix", "nuc3"))
+            good = [json.loads(p.read_text(encoding="utf-8")) for p in inbox.glob("hyper-*.json")]
+            done = [x for x in good if x["idem_key"] == "hyper-fix-nuc3" and E.validate_work_instruction(x)]
+            self.assertEqual(len(done), 1)
+            self.assertTrue(done[0]["done_means"].strip())
+            self.assertTrue(done[0]["boss_words"].strip())
+            # the validator rejects every incomplete shape the orchestrator would reject or run blind
+            base = {"schema": "hermes-work-instruction/1", "id": "W-1", "from": "hermes-wake-hyper",
+                    "to": "orchestrator", "goal": "g", "done_means": "d", "boss_words": "b"}
+            self.assertTrue(E.validate_work_instruction(base))
+            for key in ("done_means", "boss_words", "goal"):
+                self.assertFalse(E.validate_work_instruction(dict(base, **{key: ""})), key)
+            self.assertFalse(E.validate_work_instruction(dict(base, schema="hermes-work-instruction/2")))
+            self.assertFalse(E.validate_work_instruction(dict(base, to="someone")))
+            self.assertFalse(E.validate_work_instruction(dict(base, id="bad id!")))
+            self.assertFalse(E.validate_work_instruction(None))
+
     def test_handoff_dedupes_on_stable_key_not_timestamped_path(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)

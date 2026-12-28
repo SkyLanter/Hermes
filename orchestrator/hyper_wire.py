@@ -27,11 +27,14 @@ REVIEW_ACTIVE_MAX_S = 6 * 3600  # a review job with no status update for 6h is s
 WORKER_DEVICES = ("nuc2", "nuc3")
 WORKER_DOWN_WORDS = frozenset((
     "down", "offline", "stopped", "dead", "unreachable", "missing",
-    "fail", "failed", "failing", "failure", "error", "errors", "broken",
+    "fail", "fails", "failed", "failing", "failure", "failures",
+    "error", "errors", "broken",
 ))
 WORKER_UP_WORDS = frozenset(("up", "ready", "online", "ok"))
-_DOWN_COUNTED_WORDS = frozenset(("fail", "failed", "failing", "failure", "error", "errors", "missing", "broken"))
+# Every down word is negatable by a zero/no count so "0 stopped jobs" or "no failures" is not down.
+_DOWN_COUNTED_WORDS = WORKER_DOWN_WORDS
 _NEG_TOKENS = frozenset(("0", "no", "zero", "none", "without"))
+_FALSE_STRINGS = frozenset(("", "false", "no", "0", "off", "down", "none", "null"))
 _TOKEN_RE = re.compile(r"[a-z]+|[0-9]+(?:\.[0-9]+)?")
 
 
@@ -52,6 +55,11 @@ def worker_state(value):
         for key in ("up", "healthy", "ok"):
             v = value.get(key)
             if isinstance(v, bool):
+                return "up" if v else "down"
+            if isinstance(v, str):
+                # String truthy/falsey field ("false", "no", "0", "" are down) wins over the token scan.
+                return "down" if v.strip().lower() in _FALSE_STRINGS else "up"
+            if isinstance(v, (int, float)):
                 return "up" if v else "down"
         picked = ""
         for key in ("state", "status", "text", "message"):
@@ -78,9 +86,12 @@ def worker_state(value):
             continue
         prev = toks[i - 1] if i > 0 else ""
         nxt = toks[i + 1] if i + 1 < len(toks) else ""
-        if tok in _DOWN_COUNTED_WORDS and (prev in _NEG_TOKENS or nxt in _NEG_TOKENS):
+        # "0 jobs" after a word ("offline, 0 jobs") is its own count, not a negation of the
+        # word before it, so a following zero/no only negates when it ends the text.
+        nxt_neg = nxt in _NEG_TOKENS and i + 2 >= len(toks)
+        if tok in _DOWN_COUNTED_WORDS and (prev in _NEG_TOKENS or nxt_neg):
             negated_health = True
-            continue
+            continue  # every down word is in the counted set now, so any zero/no count is negated
         return "down"
     if any(t in WORKER_UP_WORDS for t in toks):
         return "up"

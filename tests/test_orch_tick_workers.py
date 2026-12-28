@@ -36,6 +36,25 @@ class WorkerTickTest(unittest.TestCase):
         self.assertEqual(hyper_wire.worker_state("failed: 2 jobs"), "down")
         self.assertEqual(hyper_wire.worker_state("error: unreachable"), "down")
 
+    def test_worker_state_zero_counts_no_up_word(self):
+        # "0 failures" / "no failures" with no up word like "ready" must read up, not down.
+        for text in ("0 failures", "no failures", "0 stopped jobs", "0 offline", "0 dead",
+                     "0 unreachable", "zero errors", "0 fails", "none broken"):
+            self.assertEqual(hyper_wire.worker_state(text), "up", text)
+        # a real failure count still reads down
+        for text in ("failures: 2", "2 failures", "stopped", "dead", "unreachable", "offline",
+                     "fails: 3"):
+            self.assertEqual(hyper_wire.worker_state(text), "down", text)
+
+    def test_worker_state_dict_string_truthy_fields(self):
+        for v in ("false", "False", "no", "NO", "0", "", "  ", "off", "down"):
+            for key in ("up", "healthy", "ok"):
+                self.assertEqual(hyper_wire.worker_state({key: v}), "down", (key, v))
+        for v in ("true", "yes", "1", "up", "ok"):
+            self.assertEqual(hyper_wire.worker_state({"up": v}), "up", v)
+        # the string field wins over the token scan: "up": "false" must never classify as up
+        self.assertEqual(hyper_wire.worker_state({"up": "false", "status": "up"}), "down")
+
     def test_worker_state_normalizes_non_string_values(self):
         self.assertEqual(hyper_wire.worker_state({"up": True}), "up")
         self.assertEqual(hyper_wire.worker_state({"up": False}), "down")

@@ -1167,8 +1167,29 @@ def _handoff_seen(inbox_dir, idem_key, fp, max_age_s):
             if not isinstance(old, dict):
                 continue
             if old.get("idem_key") == idem_key or (fp and old.get("fingerprint") == fp):
-                return True
+                if validate_work_instruction(old):
+                    return True
+                continue  # an incomplete old handoff never counts as accepted
     return False
+
+
+def validate_work_instruction(ins):
+    """Match the orchestrator inbox acceptance checks (to=orchestrator, id, goal) plus the
+    fields the orchestrator plan needs from an instruction: the hermes-work-instruction/1
+    schema and non-empty done_means and boss_words."""
+    if not isinstance(ins, dict):
+        return False
+    if ins.get("schema") != "hermes-work-instruction/1":
+        return False
+    if ins.get("from") != "hermes-wake-hyper" or ins.get("to") != "orchestrator":
+        return False
+    if not re.match(r"^[A-Za-z0-9_-]{1,80}$", str(ins.get("id") or "")):
+        return False
+    for key in ("goal", "done_means", "boss_words"):
+        v = ins.get(key)
+        if not isinstance(v, str) or not v.strip():
+            return False
+    return True
 
 
 def hyper_handoff_act(cfg):
@@ -1225,9 +1246,18 @@ def hyper_handoff_act(cfg):
                "idem_key": idem_key, "boss_words": boss_words[kind].format(t=str(target)), "goal": goal,
                "parts": [], "context": "sent by the 2-minute wake", "done_means": done_means[kind].format(t=str(target)),
                "priority": "high"}
+        if not validate_work_instruction(ins):
+            return False
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(json.dumps(ins, indent=2), encoding="utf-8")
         os.replace(tmp, path)
+        # Only mark handled and report success after the written file reads back complete.
+        try:
+            written = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not validate_work_instruction(written):
+            return False
         _append_board_row((cfg or {}).get("jobs_md"), wid, idem_key, goal, time.time(), tz)
         return True
 
@@ -1625,6 +1655,7 @@ class WakeEngine:
 
     def _hyper_tick(self, snap, note, now):
         res = None
+        before_handled = set(self.hyper.handled) if getattr(self, "hyper", None) is not None else None
         try:
             HP = _load_hyper_module()
             if not hasattr(self, "hyper"):
@@ -1642,6 +1673,12 @@ class WakeEngine:
                     self.hyper.handled = set(self.hyper_handled)
             try:
                 res = self.hyper.tick(snap, note, now=now) if self.hyper else None
+            except Exception:
+                # The action did not finish: leave it unhandled so the next tick retries,
+                # even if tick added a key before it raised.
+                if getattr(self, "hyper", None) is not None and before_handled is not None:
+                    self.hyper.handled = before_handled
+                raise
             finally:
                 # Persist the handled set whatever tick returned (None, dict or a raise),
                 # so a restart never re-acts or loses track of an incident already handled.
