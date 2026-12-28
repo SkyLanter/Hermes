@@ -5,8 +5,9 @@ These tests are written so each one fails if that behavior is reverted:
 - advance with no explicit budget must take its slot count from the router status file
   (one piece per ready worker), hold the second piece while the first is in flight, and
   queue the next piece in the same tick room opens;
-- fast_pickup must drain the inbox, remove the consumed file, and keep watching the
-  wait window; watch_inbox must wake as soon as an instruction lands;
+- the orchestrator run loop (both the normal loop and the proactive loop) must wake from
+  watch_inbox and drain a handoff that arrives during the wait, and process_inbox must move
+  the consumed file to processed/; fast_pickup and watch_inbox are also tested directly;
 - a piece whose avoid_device/avoid list names the only ready worker must still be queued.
 """
 import json, os, sys, tempfile, time, types, unittest
@@ -143,7 +144,7 @@ class RoomOpensTest(unittest.TestCase):
 
 
 class InstantPickupTest(unittest.TestCase):
-    def test_fast_pickup_drains_inbox_and_consumes_the_file(self):
+    def test_fast_pickup_drains_waiting_inbox(self):
         with tempfile.TemporaryDirectory() as td:
             od = Path(td)
             inbox = od / "inbox"
@@ -158,7 +159,6 @@ class InstantPickupTest(unittest.TestCase):
 
             self.assertEqual(hp.fast_pickup(od, drain, wait_s=0), 1)
             self.assertEqual(len(calls), 1)
-            self.assertFalse(f.exists())
 
     def test_fast_pickup_watches_wait_window_and_drains_new_arrival(self):
         with tempfile.TemporaryDirectory() as td:
@@ -185,7 +185,6 @@ class InstantPickupTest(unittest.TestCase):
 
             self.assertEqual(hp.fast_pickup(od, drain, wait_s=3, poll_s=0.5, clock=clock, sleep=sleep), 1)
             self.assertEqual(drained, [["W-2.json"]])
-            self.assertEqual(list(inbox.glob("*.json")), [])
 
     def test_watch_inbox_returns_true_as_soon_as_work_lands(self):
         with tempfile.TemporaryDirectory() as td:
@@ -218,6 +217,112 @@ class InstantPickupTest(unittest.TestCase):
 
             self.assertFalse(hp.watch_inbox(inbox, wait_s=1, poll_s=0.5, clock=clock, sleep=sleep))
             self.assertAlmostEqual(now[0], 1.0)
+
+
+class RunLoopWiringTest(unittest.TestCase):
+    """Drives orc.main() with the real run loops and real process_inbox.
+
+    watch_inbox lands a valid handoff during its wait window, so deleting the
+    `not hyper_proactive.watch_inbox(...)` call from either loop makes the handoff
+    stay in inbox/ and the test fails.
+    """
+
+    HANDOFF = {"id": "w1", "to": "orchestrator", "goal": "do a thing"}
+
+    def _prep(self, td, proactive=False):
+        root = Path(td)
+        for d in ("inbox", "processed", "plans"):
+            (root / "orchestrator" / d).mkdir(parents=True)
+        if proactive:
+            vault = root / "vault"
+            vault.mkdir()
+            (root / "ALLOW-PROACTIVE").write_text(str(vault), encoding="utf-8")
+        return root
+
+    def _run_main(self, root, proactive, watch_factory):
+        od = root / "orchestrator"
+
+        class L:
+            def close(self):
+                pass
+
+        saved = (orc.advance, orc.write_summary, orc.send_reports, orc.acquire_lock,
+                 orc.acquire_lock_wait, orc.release_lock, orc.ask_manager, hp.watch_inbox,
+                 sys.argv, sys.modules.get("orchestrator_brain"), sys.modules.get("orchestrator"))
+        asked = []
+        watch_calls = []
+
+        def fake_ask(root_, ins, recent, cmd, timeout):
+            asked.append(ins.get("id"))
+            return {"reason": "one", "already_done": False, "subagents": [
+                {"piece": "p", "done_means": "x", "kind": "coding", "phase": 1, "needs": []}]}
+
+        def fake_watch(inbox, *a, **k):
+            watch_calls.append(str(inbox))
+            return watch_factory(inbox)
+
+        orc.advance = lambda *a, **k: 0
+        orc.write_summary = lambda *a, **k: None
+        orc.send_reports = lambda *a, **k: None
+        orc.acquire_lock = lambda *a, **k: L()
+        orc.acquire_lock_wait = lambda *a, **k: L()
+        orc.release_lock = lambda *a, **k: None
+        orc.ask_manager = fake_ask
+        hp.watch_inbox = fake_watch
+        sys.argv = ["orchestrator.py", "--root", str(root)]
+        if proactive:
+            fake_brain = types.ModuleType("orchestrator_brain")
+            fake_brain.observe = lambda *a, **k: {"budget": 0}
+            fake_brain.fresh_budget = lambda *a, **k: 0
+            fake_brain.think = lambda *a, **k: ([], "idle")
+            fake_brain.apply_round = lambda *a, **k: {"budget": 0}
+            sys.modules["orchestrator_brain"] = fake_brain
+        else:
+            sys.modules.pop("orchestrator_brain", None)
+        sys.modules["orchestrator"] = orc  # proactive main() looks itself up as sys.modules[__name__]
+        try:
+            rc = orc.main()
+        finally:
+            (orc.advance, orc.write_summary, orc.send_reports, orc.acquire_lock,
+             orc.acquire_lock_wait, orc.release_lock, orc.ask_manager, hp.watch_inbox,
+             sys.argv, brain_saved, orch_saved) = saved
+            if orch_saved is None:
+                sys.modules.pop("orchestrator", None)
+            else:
+                sys.modules["orchestrator"] = orch_saved
+            if brain_saved is None:
+                sys.modules.pop("orchestrator_brain", None)
+            else:
+                sys.modules["orchestrator_brain"] = brain_saved
+        return rc, asked, watch_calls
+
+    def _check(self, proactive):
+        with tempfile.TemporaryDirectory() as td:
+            root = self._prep(td, proactive=proactive)
+            inbox = root / "orchestrator" / "inbox"
+            processed = root / "orchestrator" / "processed"
+            state = {"sent": False}
+
+            def watch_factory(inbox_path):
+                if not state["sent"]:
+                    state["sent"] = True
+                    (inbox / "W-1.json").write_text(json.dumps(self.HANDOFF), encoding="utf-8")
+                    return True
+                return False
+
+            rc, asked, watch_calls = self._run_main(root, proactive, watch_factory)
+            self.assertEqual(rc, 0)
+            self.assertEqual(asked, ["w1"])
+            # The handoff that landed during the wait window was processed by the same run.
+            self.assertFalse((inbox / "W-1.json").exists())
+            self.assertTrue((processed / "W-1.json").exists())
+            self.assertTrue(watch_calls)
+
+    def test_normal_run_loop_drains_handoff_that_lands_during_wait(self):
+        self._check(proactive=False)
+
+    def test_proactive_run_loop_drains_handoff_that_lands_during_wait(self):
+        self._check(proactive=True)
 
 
 if __name__ == "__main__":
