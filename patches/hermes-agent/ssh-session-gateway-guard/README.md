@@ -10,11 +10,10 @@ When anyone logs into a worker over SSH and runs a Hermes client that asks for t
 is a background-session gateway: it dies with the SSH session or lingers to race the real
 user-session gateway started by the interactive logon task (`Hermes_Gateway`).
 
-Reproduced on NUC2 with the job reproduction script: the unpatched module spawned under
+The bug was reproduced on NUC2 in an earlier job run: the unpatched module spawned under
 `SSH_CONNECTION` (1 spawn call) and the patched module refused with `ssh_session_refused`
-(0 spawn calls). Exact output:
-`UPSTREAM: spawn_unmanaged_gateway SPAWNED under SSH env (bug present): calls=1` and
-`PATCHED: refused reason='ssh_session_refused' calls=0`.
+(0 spawn calls). `test_ssh_session_gateway_guard.py` is the committed reproduction:
+`test_spawn_refused_in_ssh_login_env` and `test_user_session_spawn_is_allowed` cover both paths.
 
 ## Fix
 
@@ -28,8 +27,35 @@ carries the worker job breakaway fallback) with one guard added in
   daemon survives logout. A non-Windows host can opt in with `HERMES_GATEWAY_SSH_GUARD=1`.
 - `in_ssh_session()` is true when any SSH login env marker is set (`SSH_CONNECTION`,
   `SSH_CLIENT`, `SSH_TTY`) or, on Windows, when a parent process in the ancestry chain is
-  `sshd.exe` (Win32 Toolhelp snapshot, stdlib only). The SSH check runs before any daemon
-  command is resolved or spawned.
+  `sshd.exe` or `sshd-session.exe` (Win32 Toolhelp snapshot, stdlib only). The SSH check runs
+  before any daemon command is resolved or spawned.
+- `start_detached_replacement()` (`gateway restart --detach`) runs after the caller already
+  stopped the old gateway, so there is always a stop-to-start window. On a Windows SSH login
+  (where the refusal applies) it hands the replacement to the registered `Hermes_Gateway`
+  scheduled task (`schtasks /Run`), which starts the gateway in the logged-in desktop session.
+  This handoff is best effort: it works only when the task is registered, enabled, and an
+  interactive session for the task's user exists. On an SSH-only host with no interactive
+  logon (for example after a reboot) the task cannot start, and `schtasks /Run` can still exit
+  0, so the outage is not detected. If the task is missing or disabled, or `schtasks` returns
+  non-zero, the function prints the refusal and returns 1. Outside an SSH session, and on Linux
+  and macOS even with the opt-in flag (a detached daemon survives logout), the restart keeps
+  the old detached spawn path.
+- Recovery after a failed restart handoff: log in at the console so the `Hermes_Gateway` task's
+  interactive session exists, then run `schtasks /Run /TN Hermes_Gateway` (or start the gateway
+  from the desktop session and reconnect). There is no automatic rollback.
+- The opt-in flag `HERMES_GATEWAY_SSH_GUARD` accepts `1`, `true`, `yes` or `on`
+  (case-insensitive, whitespace trimmed). Set it only on a non-Windows host that already has a
+  systemd user unit or launchd agent owning the gateway; otherwise leave it unset, because
+  every SSH-launched Hermes client would refuse auto-start and point at that unit.
+- Callers of `spawn_unmanaged_gateway()` (`ensure_gateway_runtime`) already catch
+  `RuntimeStartError` and surface `reason` and `detail` as the refusal message, so the new
+  `ssh_session_refused` reason shows the remedy text cleanly instead of a traceback.
+- Base module: the patch and the standalone full file were built against the v1.1.0 NUC2
+  payload `hermes_cli/gateway_runtime_start.py` (LF sha256
+  `0f8d235ce3558435aac1e9fb2176a5f6563a36469cd9bda408d6495a82b9096f`).
+  `gateway_runtime_start.patch` is the authoritative diff; use the standalone full file only
+  when the target payload hash matches, never over a newer payload. Verify on the target:
+  `python -c "import hashlib,pathlib;print(hashlib.sha256(pathlib.Path('hermes_cli/gateway_runtime_start.py').read_bytes().replace(b'\\r\\n',b'\\n')).hexdigest())"`.
 - When the guard is enabled and true, `spawn_unmanaged_gateway()` raises
   `RuntimeStartError("ssh_session_refused", detail=...)` before resolving the daemon command
   or calling `Popen`. On Windows the remedy text tells the caller to start the worker gateway
@@ -53,8 +79,9 @@ routing or restart any process.
   env markers on Windows, proves the interactive user-session spawn is still allowed with the
   detach flags, proves that on simulated Linux and macOS an SSH login keeps the old spawn
   path (one spawn call, no refusal), proves the non-Windows opt-in flag refuses with the
-  POSIX remedy text, and spawns a real detached child on Windows that must still be alive
-  after its launcher process exits.
+  POSIX remedy text, proves the restart path over SSH hands off to the `Hermes_Gateway` task
+  and fails loudly when the task cannot start while a non-SSH restart still spawns, and spawns
+  a real detached child on Windows that must still be alive after its launcher process exits.
 
 ## Run the tests
 
@@ -65,7 +92,10 @@ python -m unittest discover -s patches/hermes-agent/ssh-session-gateway-guard -p
 ```
 
 The CI workflow file is intentionally not edited here because several open PRs also edit
-`.github/workflows/ci.yml`; the command above is ready for the owner to add as a step.
+`.github/workflows/ci.yml`; the command above is the only gate until CI is wired up. Tests
+that need Win32 are guarded with `unittest.skipUnless(sys.platform == "win32", ...)` and skip
+on Linux and macOS (2 skipped there). The detached-child liveness test polls once after 0.8 s
+and kills the child in a `finally` block with a 2 s wait loop.
 
 ## Apply to a Hermes install
 

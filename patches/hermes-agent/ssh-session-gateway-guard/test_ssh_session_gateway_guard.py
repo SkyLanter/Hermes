@@ -6,7 +6,9 @@ needed and no real gateway is started.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -24,6 +26,8 @@ DETACH_FLAGS = 0x00000200 | 0x08000000          # CREATE_NEW_PROCESS_GROUP | CRE
 BREAKAWAY = 0x01000000                           # CREATE_BREAKAWAY_FROM_JOB
 
 CALLS: list[dict] = []
+TASKS: list[list[str]] = []
+TASK_STATE = {"registered": True, "code": 0, "err": ""}
 
 
 class _RuntimeStartError(RuntimeError):
@@ -79,6 +83,16 @@ def _install_stubs(spawn_impl=None) -> None:
 
     gw_win = _mod("hermes_cli.gateway_windows")
     gw_win.windowless_gateway_restart_spec = lambda cmd: (list(cmd), None, {"PATH": "stub"})
+    gw_win.is_task_registered = lambda: TASK_STATE["registered"]
+    gw_win.get_task_name = lambda: "Hermes_Gateway"
+    gw_win._TASK_NAME_DEFAULT = "Hermes_Gateway"
+
+    def fake_schtasks(args, timeout=None):
+        TASKS.append(list(args))
+        code = TASK_STATE["code"]
+        return (code, "" if code else "SUCCESS", TASK_STATE["err"])
+
+    gw_win._exec_schtasks = fake_schtasks
 
     tb = _mod("terminal_backends")
     local = _mod("terminal_backends.local")
@@ -99,6 +113,8 @@ def _install_stubs(spawn_impl=None) -> None:
 def load_patched(spawn_impl=None):
     """Import the patched module fresh with stubbed dependencies."""
     CALLS.clear()
+    TASKS.clear()
+    TASK_STATE.update({"registered": True, "code": 0, "err": ""})
     _install_stubs(spawn_impl)
     name = f"patched_gateway_runtime_start_{time.monotonic_ns()}"
     spec = importlib.util.spec_from_file_location(name, PATCHED)
@@ -123,6 +139,9 @@ class SshSessionGatewayGuardTests(unittest.TestCase):
             self.assertTrue(mod.in_ssh_session({marker: "x"}, ancestor_probe=lambda: ()), marker)
         self.assertFalse(mod.in_ssh_session({}, ancestor_probe=lambda: ("bash.exe", "python.exe")))
         self.assertTrue(mod.in_ssh_session({}, ancestor_probe=lambda: ("bash.exe", "SSHD.EXE")))
+        self.assertTrue(mod.in_ssh_session({}, ancestor_probe=lambda: ("bash.exe", "sshd-session.exe")))
+        self.assertTrue(mod.in_ssh_session({}, ancestor_probe=lambda: ("sshd-session",)))
+        self.assertFalse(mod.in_ssh_session({}, ancestor_probe=lambda: ("bash.exe", "ssh-agent.exe")))
         self.assertFalse(mod.in_ssh_session(
             {}, ancestor_probe=lambda: (_ for _ in ()).throw(OSError("snapshot failed"))))
 
@@ -133,8 +152,11 @@ class SshSessionGatewayGuardTests(unittest.TestCase):
         self.assertIsInstance(names, tuple)
         self.assertTrue(names, "expected at least one live ancestor for the test process")
         self.assertTrue(all(isinstance(n, str) and n for n in names))
-        self.assertFalse(mod.in_ssh_session({}, ancestor_probe=lambda: names)
-                         and "sshd" in [n.lower() for n in names])
+        # Non-vacuous: real Windows names carry a .exe suffix, so compare against the same set the
+        # detector uses (sshd, sshd.exe, sshd-session, sshd-session.exe) and check both directions.
+        sshd_names = ("sshd", "sshd.exe", "sshd-session", "sshd-session.exe")
+        expected = any(n.lower() in sshd_names for n in names)
+        self.assertEqual(mod.in_ssh_session({}, ancestor_probe=lambda: names), expected)
 
     def test_spawn_refused_in_ssh_login_env(self):
         mod = load_patched()
@@ -202,6 +224,100 @@ class SshSessionGatewayGuardTests(unittest.TestCase):
             self.assertFalse(mod.ssh_session_guard_enabled({"HERMES_GATEWAY_SSH_GUARD": "0"}))
             self.assertTrue(mod.ssh_session_guard_enabled({"HERMES_GATEWAY_SSH_GUARD": "1"}))
             self.assertTrue(mod.ssh_session_remedy() != mod.SSH_SESSION_REMEDY)
+
+    def test_restart_under_ssh_on_windows_hands_off_to_gateway_task(self):
+        """The caller already stopped the old gateway: over SSH the replacement comes from the
+        Hermes_Gateway scheduled task (desktop session), never an in-session daemon and never a
+        silent outage."""
+        mod = load_patched()
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.dict(os.environ, _clean_env(
+                    {"SSH_CONNECTION": "10.0.0.1 5000 10.0.0.2 22"}), clear=True), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            rc = mod.start_detached_replacement(Path(td))
+        self.assertEqual(rc, 0)
+        self.assertEqual(CALLS, [], "no daemon may be spawned inside the SSH session")
+        self.assertEqual(TASKS, [["Run", "/TN", "Hermes_Gateway"]])
+
+    def test_restart_under_ssh_fails_loudly_when_task_not_registered(self):
+        mod = load_patched()
+        TASK_STATE["registered"] = False
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.dict(os.environ, _clean_env(
+                    {"SSH_CONNECTION": "10.0.0.1 5000 10.0.0.2 22"}), clear=True), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            rc = mod.start_detached_replacement(Path(td))
+        self.assertEqual(rc, 1)
+        self.assertEqual(CALLS, [])
+        self.assertEqual(TASKS, [])
+        self.assertIn("ssh_session_refused", err.getvalue())
+        self.assertIn("Hermes_Gateway", err.getvalue())
+
+    def test_restart_under_ssh_fails_loudly_when_task_start_fails(self):
+        mod = load_patched()
+        TASK_STATE.update({"code": 1, "err": "ERROR: Access is denied."})
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.dict(os.environ, _clean_env(
+                    {"SSH_CONNECTION": "10.0.0.1 5000 10.0.0.2 22"}), clear=True), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            rc = mod.start_detached_replacement(Path(td))
+        self.assertEqual(rc, 1)
+        self.assertEqual(CALLS, [])
+        self.assertEqual(TASKS, [["Run", "/TN", "Hermes_Gateway"]])
+        self.assertIn("Access is denied", err.getvalue())
+
+    def test_restart_without_ssh_still_spawns(self):
+        """An interactive user-session restart keeps the old detached spawn path."""
+        mod = load_patched()
+        mod._windows_ancestor_names = lambda limit=8: ("explorer.exe", "svchost.exe")
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.dict(os.environ, _clean_env({"HERMES_HOME": td}), clear=True), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            rc = mod.start_detached_replacement(Path(td))
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(CALLS), 1)
+        self.assertIn("gateway", CALLS[0]["command"])
+        self.assertEqual(TASKS, [])
+
+    def test_non_windows_opt_in_restart_still_spawns(self):
+        """The opt-in flag guards auto-start only: on POSIX a restart over SSH keeps the old
+        spawn path, because a detached daemon survives logout and the old owner is stopped."""
+        mod = load_patched()
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(sys, "platform", "linux"), \
+                mock.patch.dict(os.environ, _clean_env(
+                    {"SSH_CONNECTION": "10.0.0.1 5000 10.0.0.2 22",
+                     "HERMES_GATEWAY_SSH_GUARD": "1", "HERMES_HOME": td}), clear=True), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            rc = mod.start_detached_replacement(Path(td))
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(CALLS), 1)
+        self.assertEqual(TASKS, [])
+
+    def test_restart_under_ssh_with_force_warns_about_task_arguments(self):
+        mod = load_patched()
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.dict(os.environ, _clean_env(
+                    {"SSH_CONNECTION": "10.0.0.1 5000 10.0.0.2 22"}), clear=True), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            rc = mod.start_detached_replacement(Path(td), force=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(TASKS, [["Run", "/TN", "Hermes_Gateway"]])
+        self.assertIn("--force", err.getvalue())
 
     def test_user_session_spawn_is_allowed(self):
         mod = load_patched(spawn_impl=None)

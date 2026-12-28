@@ -1,6 +1,6 @@
 --- a/hermes_cli/gateway_runtime_start.py
 +++ b/hermes_cli/gateway_runtime_start.py
-@@ -86,6 +86,111 @@
+@@ -86,6 +86,112 @@
      "which locks every normal Hermes window out of it. Start Hermes from a normal (non-administrator) window")
  
  
@@ -106,13 +106,24 @@
 +        ancestors = probe() or ()
 +    except Exception:
 +        ancestors = ()
-+    return any(str(name).strip().lower() in ("sshd", "sshd.exe") for name in ancestors)
++    return any(str(name).strip().lower() in ("sshd", "sshd.exe", "sshd-session", "sshd-session.exe")
++               for name in ancestors)
 +
 +
  def _daemon_python(root: Path, home: Path) -> str:
      """The interpreter an auto-started daemon of *home* runs on.
  
-@@ -157,6 +262,12 @@
+@@ -139,7 +245,8 @@
+ 
+ 
+ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: bool = False,
+-                            force: bool = False, sessions_only: bool = False) -> subprocess.Popen | GatewayJob:
++                            force: bool = False, sessions_only: bool = False,
++                            _restart_replacement: bool = False) -> subprocess.Popen | GatewayJob:
+     """Request a daemon, not readiness. A Windows job that refuses breakaway keeps the daemon
+     inside it, so it may end with that job.
+ 
+@@ -157,6 +264,17 @@
      # Administrator) every window of this user is elevated and attaches to this gateway.
      if process_is_elevated() and process_elevation_type() != TOKEN_ELEVATION_TYPE_DEFAULT:
          raise RuntimeStartError("client_elevated", detail=CLIENT_ELEVATED_REMEDY)
@@ -120,8 +131,81 @@
 +    # linger as a background-session daemon racing the user's gateway. Refuse before spawning. Other
 +    # platforms keep the old spawn path unless they opt in with HERMES_GATEWAY_SSH_GUARD=1.
 +    session_env = dict(os.environ)
-+    if ssh_session_guard_enabled(session_env) and in_ssh_session(session_env):
++    # A non-Windows restart replacement keeps the old spawn path even with the opt-in flag: a
++    # detached POSIX daemon survives the SSH logout, and the old owner is already stopped.
++    ssh_guard_applies = ssh_session_guard_enabled(session_env) and in_ssh_session(session_env)
++    if _restart_replacement and sys.platform != "win32":
++        ssh_guard_applies = False
++    if ssh_guard_applies:
 +        raise RuntimeStartError("ssh_session_refused", detail=ssh_session_remedy())
      home = profile_home.resolve()
      root = Path(project_root_str())
      # A root home is only pinned by an explicit selector: without one the child's
+@@ -228,13 +346,64 @@
+     return ": ".join(part for part in (code, exc.strerror) if part) or None
+ 
+ 
++def _start_via_gateway_task() -> tuple[bool, str]:
++    """Start the registered ``Hermes_Gateway`` task in the desktop session (Windows only).
++
++    Returns (started, task name or failure detail). Reuses the gateway_windows schtasks helper so
++    the task launches the gateway outside this SSH session, the way it starts at logon."""
++    if sys.platform != "win32":
++        return (False, "no scheduled task on this platform")
++    try:
++        from hermes_cli import gateway_windows as gw_windows
++    except Exception as exc:  # pragma: no cover - import failure is reported, never raised
++        return (False, f"gateway_windows unavailable: {exc}")
++    registered = getattr(gw_windows, "is_task_registered", None)
++    task_name = getattr(gw_windows, "get_task_name", None) or getattr(gw_windows, "_TASK_NAME_DEFAULT", None)
++    runner = getattr(gw_windows, "_exec_schtasks", None)
++    if not callable(runner) or not task_name:
++        return (False, "gateway_windows schtasks helper unavailable")
++    try:
++        name = task_name() if callable(task_name) else str(task_name)
++        if callable(registered) and not registered():
++            return (False, f"the {name} scheduled task is not registered")
++    except Exception as exc:  # pragma: no cover - a probe error is a loud failed start
++        return (False, f"scheduled task probe failed: {exc}")
++    try:
++        code, out, err = runner(["Run", "/TN", name])
++    except Exception as exc:  # pragma: no cover - helper already catches timeouts
++        return (False, f"schtasks Run failed: {exc}")
++    if code == 0:
++        return (True, name)
++    detail = (err or out or f"schtasks exit {code}").strip()
++    return (False, detail)
++
++
+ def start_detached_replacement(profile_home: Path, *, force: bool = False) -> int:
+     """``gateway restart --detach`` with no service: start the stopped owner's replacement the way
+     ``gateway ensure`` starts an absent one. In the foreground, the restarting client (Desktop's
+-    bounded, piped call) would itself become the long-lived gateway it only meant to restart."""
++    bounded, piped call) would itself become the long-lived gateway it only meant to restart.
++
++    The caller has already stopped the old owner. Inside an SSH login on Windows an in-session
++    daemon would only die with that login, so the replacement is handed to the registered
++    ``Hermes_Gateway`` scheduled task (it runs in the logged-in desktop session) instead of being
++    refused, which would leave the worker with no gateway. The scheduled task starts the gateway
++    it was installed for; ``force`` is not carried over to the task start (a warning says so)."""
+     import time
+-    try:
+-        spawn_unmanaged_gateway(profile_home, deadline=time.monotonic() + 30, force=force)
++    session_env = dict(os.environ)
++    if sys.platform == "win32" and ssh_session_guard_enabled(session_env) and in_ssh_session(session_env):
++        if force:
++            print("⚠ --force is not passed to the Hermes_Gateway scheduled task; using its installed arguments",
++                  file=sys.stderr)
++        started, info = _start_via_gateway_task()
++        if started:
++            print(f"✓ Started the gateway in the background from the {info} scheduled task")
++            return 0
++        print(f"✗ Could not start the gateway in the background: ssh_session_refused. "
++              f"{ssh_session_remedy()} Task start failed: {info}", file=sys.stderr)
++        return 1
++    try:
++        spawn_unmanaged_gateway(profile_home, deadline=time.monotonic() + 30, force=force,
++                                _restart_replacement=True)
+     except RuntimeStartError as exc:
+         print(f"✗ Could not start the gateway in the background: {exc}"
+               + (f". {exc.detail}" if exc.detail else ""), file=sys.stderr)
