@@ -86,13 +86,34 @@ CLIENT_ELEVATED_REMEDY = (
     "which locks every normal Hermes window out of it. Start Hermes from a normal (non-administrator) window")
 
 
-# SSH logins must never auto-start a gateway: a daemon spawned inside an SSH session dies with
-# that login (a "background session" gateway), and a second daemon races the user-session service.
+# SSH logins must never auto-start a gateway on a Windows worker: a daemon spawned inside an
+# SSH session dies with that login (a "background session" gateway), and a second daemon races
+# the user-session service. On Linux and macOS SSH is the normal way to run a headless host and
+# a detached daemon survives logout, so the refusal is off by default there; set
+# HERMES_GATEWAY_SSH_GUARD=1 to opt in.
 SSH_SESSION_ENV_MARKERS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
+SSH_SESSION_GUARD_ENV = "HERMES_GATEWAY_SSH_GUARD"
 SSH_SESSION_REMEDY = (
     "Hermes does not auto-start a gateway inside an SSH login, because it would end with that "
     "session. Start the worker gateway from the logged-in desktop session (the Hermes_Gateway "
     "scheduled task), then reconnect Hermes to it.")
+SSH_SESSION_REMEDY_POSIX = (
+    "Hermes does not auto-start a gateway inside an SSH login, because it would end with that "
+    "session. Start the gateway as a detached service (a systemd user unit or a launchd agent), "
+    "then reconnect Hermes to it.")
+
+
+def ssh_session_guard_enabled(env: dict | None = None) -> bool:
+    """Whether the SSH-session refusal applies here: always on Windows, opt-in elsewhere."""
+    if sys.platform == "win32":
+        return True
+    values = os.environ if env is None else env
+    return str(values.get(SSH_SESSION_GUARD_ENV, "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def ssh_session_remedy() -> str:
+    """The remedy text for the current platform, never pointing non-Windows users at a task."""
+    return SSH_SESSION_REMEDY if sys.platform == "win32" else SSH_SESSION_REMEDY_POSIX
 
 
 def ssh_session_markers(env: dict | None = None) -> tuple[str, ...]:
@@ -241,10 +262,12 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
     # Administrator) every window of this user is elevated and attaches to this gateway.
     if process_is_elevated() and process_elevation_type() != TOKEN_ELEVATION_TYPE_DEFAULT:
         raise RuntimeStartError("client_elevated", detail=CLIENT_ELEVATED_REMEDY)
-    # An SSH login is transient: a gateway auto-started here would die with the login or
-    # linger as a background-session daemon racing the user's gateway. Refuse before spawning.
-    if in_ssh_session(dict(os.environ)):
-        raise RuntimeStartError("ssh_session_refused", detail=SSH_SESSION_REMEDY)
+    # On Windows an SSH login is transient: a gateway auto-started here would die with the login or
+    # linger as a background-session daemon racing the user's gateway. Refuse before spawning. Other
+    # platforms keep the old spawn path unless they opt in with HERMES_GATEWAY_SSH_GUARD=1.
+    session_env = dict(os.environ)
+    if ssh_session_guard_enabled(session_env) and in_ssh_session(session_env):
+        raise RuntimeStartError("ssh_session_refused", detail=ssh_session_remedy())
     home = profile_home.resolve()
     root = Path(project_root_str())
     # A root home is only pinned by an explicit selector: without one the child's

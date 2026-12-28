@@ -23,14 +23,19 @@ Reproduced on NUC2 with the job reproduction script: the unpatched module spawne
 carries the worker job breakaway fallback) with one guard added in
 `spawn_unmanaged_gateway()` before any process is spawned:
 
+- The refusal applies only on Windows (`sys.platform == "win32"`). On Linux and macOS the old
+  spawn path is unchanged: SSH is the normal way to run a headless host there and a detached
+  daemon survives logout. A non-Windows host can opt in with `HERMES_GATEWAY_SSH_GUARD=1`.
 - `in_ssh_session()` is true when any SSH login env marker is set (`SSH_CONNECTION`,
   `SSH_CLIENT`, `SSH_TTY`) or, on Windows, when a parent process in the ancestry chain is
   `sshd.exe` (Win32 Toolhelp snapshot, stdlib only). The SSH check runs before any daemon
   command is resolved or spawned.
-- When true, `spawn_unmanaged_gateway()` raises
-  `RuntimeStartError("ssh_session_refused", detail=SSH_SESSION_REMEDY)` before resolving the
-  daemon command or calling `Popen`. The remedy text tells the caller to start the worker
-  gateway from the logged-in desktop session (the `Hermes_Gateway` scheduled task).
+- When the guard is enabled and true, `spawn_unmanaged_gateway()` raises
+  `RuntimeStartError("ssh_session_refused", detail=...)` before resolving the daemon command
+  or calling `Popen`. On Windows the remedy text tells the caller to start the worker gateway
+  from the logged-in desktop session (the `Hermes_Gateway` scheduled task); on non-Windows
+  hosts that opted in it points to a detached service (systemd user unit or launchd agent)
+  instead, never to the Windows task.
 - An interactive user session (no SSH markers, no sshd ancestor) keeps the existing spawn
   path unchanged: detached hidden child with the upstream detach flags, so the gateway
   outlives the client that started it and stays in the logged-in user session.
@@ -45,9 +50,11 @@ routing or restart any process.
 - `gateway_runtime_start.patch`: unified diff against the installed NUC2 payload module.
 - `test_ssh_session_gateway_guard.py`: stdlib-only regression tests. Stubs the hermes_cli
   imports, proves refusal under each SSH env marker and under an `sshd.exe` ancestor with no
-  env markers, proves the interactive user-session spawn is still allowed with the detach
-  flags, and spawns a real detached child on Windows that must still be alive after its
-  launcher process exits.
+  env markers on Windows, proves the interactive user-session spawn is still allowed with the
+  detach flags, proves that on simulated Linux and macOS an SSH login keeps the old spawn
+  path (one spawn call, no refusal), proves the non-Windows opt-in flag refuses with the
+  POSIX remedy text, and spawns a real detached child on Windows that must still be alive
+  after its launcher process exits.
 
 ## Run the tests
 

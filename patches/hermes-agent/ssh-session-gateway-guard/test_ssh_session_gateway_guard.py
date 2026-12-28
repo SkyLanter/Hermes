@@ -9,7 +9,6 @@ from __future__ import annotations
 import importlib.util
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -141,6 +140,7 @@ class SshSessionGatewayGuardTests(unittest.TestCase):
         mod = load_patched()
         for marker in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
             with self.subTest(marker=marker), tempfile.TemporaryDirectory() as td, \
+                    mock.patch.object(sys, "platform", "win32"), \
                     mock.patch.dict(os.environ, _clean_env({marker: "10.0.0.1 5000 10.0.0.2 22"}), clear=True):
                 with self.assertRaises(_RuntimeStartError) as ctx:
                     mod.spawn_unmanaged_gateway(Path(td), deadline=time.monotonic() + 5)
@@ -152,11 +152,56 @@ class SshSessionGatewayGuardTests(unittest.TestCase):
         mod = load_patched()
         mod._windows_ancestor_names = lambda limit=8: ("bash.exe", "sshd.exe", "services.exe")
         with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(sys, "platform", "win32"), \
                 mock.patch.dict(os.environ, _clean_env(), clear=True):
             with self.assertRaises(_RuntimeStartError) as ctx:
                 mod.spawn_unmanaged_gateway(Path(td), deadline=time.monotonic() + 5)
         self.assertEqual(ctx.exception.reason, "ssh_session_refused")
         self.assertEqual(CALLS, [])
+
+    def test_non_windows_ssh_login_keeps_old_spawn_path(self):
+        """Linux and macOS keep the old spawn path: an SSH login must not be refused there."""
+        for platform in ("linux", "darwin"):
+            for marker in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
+                with self.subTest(platform=platform, marker=marker), \
+                        tempfile.TemporaryDirectory() as td, \
+                        mock.patch.object(sys, "platform", platform), \
+                        mock.patch.dict(os.environ, _clean_env(
+                            {marker: "10.0.0.1 5000 10.0.0.2 22", "HERMES_HOME": td}), clear=True):
+                    mod = load_patched()
+                    child = mod.spawn_unmanaged_gateway(Path(td), deadline=time.monotonic() + 5)
+                    self.assertIsInstance(child, _FakeProc)
+                    self.assertEqual(len(CALLS), 1, "the old spawn path must still run on " + platform)
+                    self.assertIn("gateway", CALLS[0]["command"])
+
+    def test_non_windows_opt_in_refuses_with_posix_remedy(self):
+        """Behind HERMES_GATEWAY_SSH_GUARD=1 a non-Windows host refuses, without the Windows task text."""
+        for platform in ("linux", "darwin"):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as td, \
+                    mock.patch.object(sys, "platform", platform), \
+                    mock.patch.dict(os.environ, _clean_env(
+                        {"SSH_CONNECTION": "10.0.0.1 5000 10.0.0.2 22",
+                         "HERMES_GATEWAY_SSH_GUARD": "1"}), clear=True):
+                mod = load_patched()
+                with self.assertRaises(_RuntimeStartError) as ctx:
+                    mod.spawn_unmanaged_gateway(Path(td), deadline=time.monotonic() + 5)
+                self.assertEqual(ctx.exception.reason, "ssh_session_refused")
+                detail = ctx.exception.detail or ""
+                self.assertIn("SSH", detail)
+                self.assertNotIn("scheduled task", detail)
+                self.assertNotIn("Hermes_Gateway", detail)
+                self.assertEqual(CALLS, [])
+
+    def test_ssh_session_guard_enabled_by_platform(self):
+        mod = load_patched()
+        with mock.patch.object(sys, "platform", "win32"):
+            self.assertTrue(mod.ssh_session_guard_enabled({}))
+            self.assertTrue(mod.ssh_session_guard_enabled({"HERMES_GATEWAY_SSH_GUARD": "0"}))
+        with mock.patch.object(sys, "platform", "linux"):
+            self.assertFalse(mod.ssh_session_guard_enabled({}))
+            self.assertFalse(mod.ssh_session_guard_enabled({"HERMES_GATEWAY_SSH_GUARD": "0"}))
+            self.assertTrue(mod.ssh_session_guard_enabled({"HERMES_GATEWAY_SSH_GUARD": "1"}))
+            self.assertTrue(mod.ssh_session_remedy() != mod.SSH_SESSION_REMEDY)
 
     def test_user_session_spawn_is_allowed(self):
         mod = load_patched(spawn_impl=None)
