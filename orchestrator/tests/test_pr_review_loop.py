@@ -1221,6 +1221,7 @@ class ReviewerConfigAgreementTests(unittest.TestCase):
                     "isDraft": False, "headRefOid": sha,
                     "mergedAt": "2026-12-28T00:00:00Z" if merged else None,
                     "mergeCommit": {"oid": SHA_B} if merged else None,
+                    "mergeable": True, "mergeStateStatus": "CLEAN",
                     "body": "Predone report body for the gate.",
                     "author": {"login": "SkyLanter"},
                     "comments": [{"author": {"login": "SkyLanter"}, "body": f"Boss OK: {sha}"}],
