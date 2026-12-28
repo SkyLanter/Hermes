@@ -215,6 +215,7 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
         output = (logs / "gateway-stdio.log").open("ab", buffering=0)
     except OSError as exc:
         raise RuntimeStartError("stdio_log_unavailable", detail=os_refusal(exc)) from exc
+    fallback_used = False
     with output:
         remaining(deadline)  # a spent deadline is the caller's "deadline", not a refusal
         try:
@@ -239,6 +240,7 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
                                          stdin=subprocess.DEVNULL, stdout=output, stderr=output,
                                          # detached-spawn: ok, same launch without breakaway
                                          creationflags=_windows_detach_flags_without_breakaway())
+                fallback_used = True
             except OSError as exc2:
                 first = os_refusal(exc) or "breakaway refused"
                 second = os_refusal(exc2) or "unknown error"
@@ -246,10 +248,28 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
                     "windows_breakaway_unavailable",
                     detail=f"breakaway refused ({first}); retry without breakaway also failed ({second})",
                 ) from exc2
+    if fallback_used:
+        _warn_breakaway_fallback(logs)
     # The caller only polls the daemon while it starts. A dashboard or attached client can outlive
     # an idle-exit daemon, which would then stay a zombie of that client.
     reap_in_background(child)
     return child
+
+
+def _warn_breakaway_fallback(logs: Path) -> None:
+    """Warn that the gateway started inside the parent's job object, where kill-on-close can end it."""
+    warning = (
+        "warning: Windows denied job-object breakaway, so the gateway was started inside the "
+        "parent's job object. If that job uses kill-on-close, the gateway may die when the job ends."
+    )
+    print(warning, file=sys.stderr)
+    log_path = logs / "gateway-stdio.log"
+    try:
+        if log_path.exists():
+            with log_path.open("a", encoding="utf-8") as log:
+                log.write(warning + "\n")
+    except OSError:
+        pass  # the stderr warning already reached the caller
 
 
 def _is_breakaway_access_denied(exc: OSError) -> bool:

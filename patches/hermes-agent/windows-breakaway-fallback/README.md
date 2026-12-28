@@ -15,7 +15,8 @@ gateway never starts.
 ## Fix
 
 `gateway_runtime_start.py` here is a copy of upstream
-`NousResearch/hermes-agent` `hermes_cli/gateway_runtime_start.py` with a small change in
+`NousResearch/hermes-agent` `hermes_cli/gateway_runtime_start.py` at commit
+`f18e4083e53a66f41a38a44b0c93d9fb5cad15dc` (main, 2026-12-27) with a small change in
 `spawn_unmanaged_gateway()`:
 
 - On Windows, when the first `Popen` with breakaway flags raises an access-denied
@@ -32,6 +33,10 @@ gateway never starts.
 - `windows_detach_flags_without_breakaway` is loaded defensively with `getattr`. If an
   installed hermes-agent lacks that helper, the module still imports and falls back to
   stripping `CREATE_BREAKAWAY_FROM_JOB` from the normal detach flags locally.
+- After a successful fallback spawn, a warning goes to stderr and, when
+  `<profile_home>/logs/gateway-stdio.log` exists, is appended to that log. It says Windows
+  denied job-object breakaway, so the gateway is inside the parent's job object and may die
+  when the job ends if the job uses kill-on-close.
 
 ## Limitations
 
@@ -49,17 +54,26 @@ What to do about it:
   (`IsProcessInJob` returned false) and no Hermes/worker scheduled task exists there, so the
   kill-on-close case could not be confirmed on that host. Confirm it on any host that wraps
   the worker in a kill-on-close job before relying on the fallback to outlive that job.
+- On a successful fallback the CLI prints the warning to stderr and appends it to
+  `logs/gateway-stdio.log` when that file exists, so an operator can see the gateway is
+  running inside the parent job.
+- On a successful fallback the CLI prints the warning to stderr and appends it to
+  `logs/gateway-stdio.log` when that file exists, so an operator can see the gateway is
+  running inside the parent job.
 
 ## Files
 
 - `gateway_runtime_start.py`: patched module (replaces
   `hermes_cli/gateway_runtime_start.py` in a hermes-agent install after review).
-- `gateway_runtime_start.patch`: unified diff of the change against upstream main.
+- `gateway_runtime_start.patch`: unified diff of the change against upstream
+  `f18e4083e53a66f41a38a44b0c93d9fb5cad15dc`. Applying it to that upstream file reproduces
+  `gateway_runtime_start.py` byte for byte.
 - `test_gateway_breakaway_fallback.py`: stdlib-only regression test that stubs the
   hermes_cli imports, simulates WinError 5 breakaway denial, and proves the fallback spawn
   starts the gateway. Also covers double refusal, non-access-denied Windows errors
   (WinError 2 reported as `spawn_failed` with no retry), a missing
-  `windows_detach_flags_without_breakaway` helper, and non-Windows behavior.
+  `windows_detach_flags_without_breakaway` helper, the stderr and `gateway-stdio.log`
+  warning on the fallback path, and non-Windows behavior.
 
 ## Run the tests
 
@@ -71,8 +85,22 @@ python -m unittest discover -s patches/hermes-agent/windows-breakaway-fallback -
 
 ## Apply to a Hermes install
 
-After review, copy `gateway_runtime_start.py` over
-`<hermes-agent>/hermes_cli/gateway_runtime_start.py` in the payload and restart the
-gateway by the normal approved process. The patched file keeps the upstream module layout;
-it only adds the fallback retry, the defensive `windows_detach_flags_without_breakaway`
-lookup, and the updated docstring.
+Upstream base: `NousResearch/hermes-agent` commit
+`f18e4083e53a66f41a38a44b0c93d9fb5cad15dc`, file `hermes_cli/gateway_runtime_start.py`.
+Do not overwrite an installed file that differs from that base; port the change instead.
+
+After review:
+1. Confirm the installed `<hermes-agent>/hermes_cli/gateway_runtime_start.py` matches the
+   upstream base: `git -C <hermes-agent> rev-parse HEAD` returns
+   `f18e4083e53a66f41a38a44b0c93d9fb5cad15dc`, and
+   `git -C <hermes-agent> diff --quiet -- hermes_cli/gateway_runtime_start.py` exits 0.
+2. Then either apply the diff from the hermes-agent root,
+   `git apply patches/hermes-agent/windows-breakaway-fallback/gateway_runtime_start.patch`,
+   or copy `gateway_runtime_start.py` over
+   `<hermes-agent>/hermes_cli/gateway_runtime_start.py`.
+3. Restart the gateway by the normal approved process.
+
+If the installed file does not match the upstream base, do not copy the whole file.
+Re-diff against the installed file and port only the fallback retry, the fallback warning,
+the defensive `windows_detach_flags_without_breakaway` lookup, and the docstring update.
+The patched file keeps the upstream module layout.

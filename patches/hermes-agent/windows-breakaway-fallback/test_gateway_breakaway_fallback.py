@@ -7,7 +7,9 @@ and the gateway process is returned. Stdlib only; runs without hermes installed.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import sys
 import tempfile
 import types
@@ -112,6 +114,7 @@ class BreakawayFallbackTest(unittest.TestCase):
 
     def _run(self, platform: str, popen, *, with_helper: bool = True):
         stubs = build_stubs(with_helper=with_helper)
+        self.last_stdio_log = None
         saved = {k: sys.modules.get(k) for k in stubs}
         try:
             module = load_module(stubs)
@@ -135,6 +138,10 @@ class BreakawayFallbackTest(unittest.TestCase):
                         error = None
                     except RuntimeStartError as exc:
                         result, error = None, exc
+                log_file = home / "logs" / "gateway-stdio.log"
+                self.last_stdio_log = (
+                    log_file.read_text(encoding="utf-8", errors="replace") if log_file.exists() else None
+                )
         finally:
             for k, old in saved.items():
                 if old is None:
@@ -208,6 +215,29 @@ class BreakawayFallbackTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["kwargs"]["creationflags"], BREAKAWAY_FLAG)
         self.assertEqual(calls[0]["env"]["_HERMES_GATEWAY_BREAKAWAY"], "1")
+        self.assertNotIn("kill-on-close", self.last_stdio_log or "")
+
+    def test_breakaway_fallback_warns_on_stderr_and_stdio_log(self):
+        def popen(_argv, kwargs):
+            flags = kwargs.get("creationflags", 0)
+            if flags & BREAKAWAY_FLAG:
+                raise self._denied()
+            return FakeProc()
+
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            result, error, calls = self._run("win32", popen)
+        self.assertIsNone(error)
+        self.assertIsInstance(result, FakeProc)
+        self.assertEqual(len(calls), 2)
+        stderr_text = buf.getvalue()
+        self.assertIn("inside the parent's job object", stderr_text)
+        self.assertIn("kill-on-close", stderr_text)
+        self.assertIn("may die when the job ends", stderr_text)
+        self.assertIsNotNone(self.last_stdio_log)
+        self.assertIn("inside the parent's job object", self.last_stdio_log)
+        self.assertIn("kill-on-close", self.last_stdio_log)
+        self.assertIn("may die when the job ends", self.last_stdio_log)
 
     def test_non_windows_failure_raises_spawn_failed(self):
         def popen(_argv, _kwargs):
