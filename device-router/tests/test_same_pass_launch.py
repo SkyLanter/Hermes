@@ -205,7 +205,11 @@ class TestSamePassLaunch(unittest.TestCase):
 
     # ---- 3. no room anywhere: nothing launches, each worker read once -------------------------
     def test_03_no_room_launches_nothing_and_reads_each_worker_once(self):
-        cfg = make_cfg(REMOTE_WORKERS)
+        # The bounded wait loop (dispatch_wait_s / dispatch_wait_max_s) intentionally re-reads live RAM
+        # while queued work waits for room, so its read count depends on wall-clock time. Disable the
+        # wait here to isolate the single-pass contract: one RAM read per worker per pass, nothing
+        # launched when every worker is over the 92% gate. It runs again with the wait on in test_05.
+        cfg = make_cfg(REMOTE_WORKERS, dispatch_wait_s=0, dispatch_wait_max_s=0)
         jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(3)]
         env, d = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 93})
         env.one_pass()
@@ -215,6 +219,36 @@ class TestSamePassLaunch(unittest.TestCase):
         for dev in ("nuc2", "nuc3"):
             reads = [r for r in env.ram_reads if r["device"] == dev and r["pass"] == 1]
             self.assertEqual(len(reads), 1, "%s RAM must be read once in the pass, got %d" % (dev, len(reads)))
+
+    # ---- 5. with the bounded wait enabled, full workers re-read RAM and still launch nothing ------
+    def test_05_wait_loop_reenables_reads_and_never_launches_over_gate(self):
+        # Deterministic version of the wait path: the only time source the loop compares is
+        # time.monotonic, so a fake clock advances past dispatch_wait_max_s after a fixed number of
+        # sleeps. Expected reads: 1 first pass + 1 refresh per wait iteration (each refresh reads
+        # both workers), and the loop stops at the deadline with nothing launched.
+        cfg = make_cfg(REMOTE_WORKERS, dispatch_wait_s=0.25, dispatch_wait_max_s=5.0)
+        jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(3)]
+        env, d = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 93})
+        clock = {"now": 1000.0}
+        sleeps = []
+
+        def fake_monotonic():
+            return clock["now"]
+
+        def fake_sleep(sec):
+            sleeps.append(sec)
+            clock["now"] += 1.0   # each wait step jumps past the 5 s cap in a few sleeps
+
+        self.addCleanup(setattr, time, "monotonic", time.monotonic)
+        self.addCleanup(setattr, time, "sleep", time.sleep)
+        time.monotonic = fake_monotonic
+        time.sleep = fake_sleep
+        env.one_pass()
+        self.assertEqual(self.launches_in(env, 1), [], "over-gate workers must get no piece during the wait loop")
+        self.assertEqual(len(sleeps), 5, "the 5 s cap at wait_s 0.25 with a 1 s clock jump is 5 waits")
+        for dev in ("nuc2", "nuc3"):
+            reads = [r for r in env.ram_reads if r["device"] == dev and r["pass"] == 1]
+            self.assertEqual(len(reads), 6, "1 initial pass + 5 wait refreshes = 6 reads of %s, got %d" % (dev, len(reads)))
 
     # ---- 4. 92% gate is still a hard ceiling and no estimate is used ----------------------------
     def test_04_gate_92_hard_ceiling_and_no_ram_estimate(self):

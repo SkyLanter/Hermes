@@ -261,6 +261,32 @@ class PresenceTest(unittest.TestCase):
         self.assertIsNone(ok, "held pre-launch RAM reading must keep the device settling")
         self.assertEqual(why, "settling")
 
+    def test_11_tick_path_saves_report_fails_and_survives_restart(self):
+        # Review note 2 follow-up: prove the RUNNING dispatcher persists report_fails after a failed
+        # poll with nothing else changed. tick() ends with self.save() unconditionally, so each failed
+        # tick must be visible to a fresh D() built from STATEF (simulated restart between ticks).
+        self.sequence([good_rep(45), None, None, None])
+        d, c = self.make_d()
+        d.tick()                      # good poll, saved
+        self.assertEqual(disp.D().report_fails.get("nuc2", 0), 0)
+        d.tick()                      # failed poll 1: only report_fails changed in this tick
+        fresh1 = disp.D()             # real __init__ from STATEF, no manual save()
+        self.assertEqual(fresh1.report_fails.get("nuc2"), 1,
+                         "tick() must persist report_fails=1 after one failed poll")
+        fresh1.review = lambda c: None
+        fresh1.tick()                 # failed poll 2 on the rebuilt dispatcher
+        fresh2 = disp.D()
+        self.assertEqual(fresh2.report_fails.get("nuc2"), 2,
+                         "tick() must persist report_fails=2 after the second failed poll")
+        self.assertNotIn("nuc2", fresh2.down_since, "two failed polls must not mark the worker down yet")
+        fresh2.review = lambda c: None
+        fresh2.tick()                 # failed poll 3 on a second rebuild reaches max_fails
+        fresh3 = disp.D()
+        self.assertEqual(fresh3.report_fails.get("nuc2"), 3)
+        self.assertIn("nuc2", fresh2.down_since,
+                      "counter restored across two restarts must hit max_fails on the third failed tick")
+        self.assertNotIn("nuc2", fresh2.reports, "third failed tick marks the worker offline")
+
 
 if __name__ == "__main__":
     shutil.rmtree(TMP0, ignore_errors=True)
