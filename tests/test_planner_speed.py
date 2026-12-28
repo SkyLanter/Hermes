@@ -392,8 +392,12 @@ class EndToEndTests(TempCase):
         (root / "orchestrator" / "inbox").mkdir(parents=True)
         (root / "orchestrator" / "plans").mkdir()
         (root / "orchestrator" / "processed").mkdir()
-        decision = {"subagents": [{"piece": "do the thing", "done_means": "thing verified",
-                                   "kind": "coding", "phase": 1}], "reason": "one piece"}
+        decision = {"reason": "one atomic single-file change", "atomic": True,
+                    "subagents": [{"piece": "do the thing", "done_means": "thing verified",
+                                   "kind": "coding", "phase": 1, "owns": ["thing.txt"]},
+                                  {"piece": "check the thing with real tests", "done_means": "Verdict line",
+                                   "kind": "review", "phase": 2, "needs": [1], "check": True,
+                                   "owns": ["qa/check/"]}]}
         manager_code = "import json; print(json.dumps(" + repr(decision) + "))"
         manager_cmd = json.dumps([sys.executable, "-c", manager_code])
         ins = {"id": "W-20261226-130000-a1b2c3", "to": "orchestrator", "goal": "e2e goal",
@@ -417,7 +421,7 @@ class EndToEndTests(TempCase):
         plan_file = root / "orchestrator" / "plans" / "W-20261226-130000-a1b2c3.json"
         self.assertTrue(plan_file.exists())
         plan = json.loads(plan_file.read_text(encoding="utf-8"))
-        self.assertEqual(plan["count"], 1)
+        self.assertEqual(plan["count"], 2)
         stem = plan["briefs"][0]["stem"]
         self.assertTrue((root / "test-queue" / f"{stem}.md").exists())
         timing = json.loads((root / "orchestrator" / "tick-timing.json").read_text(encoding="utf-8"))

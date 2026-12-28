@@ -6,36 +6,83 @@ dropped on any machine reaches the NUC). Optional header lines at the very top o
     review: yes | no             (Hermes self-review gate, pass = self-score >= 9; default yes for hard, no for easy)
     notify: yes | no             (Slack start/result posts in #retard-hermes; default yes)
 Routing (config.json, all values editable live):
-  * Filesystem routing by config.json devices. Scar and Acer are NEVER selected (hard-coded), whatever the config says.
+  * Filesystem routing by config.json devices. Scar and Acer are NEVER selected and never contacted for
+    reports (hard-coded, matched on device key, ssh alias and hostname including FQDN forms), whatever the
+    config says.
   * The head NUC 1 (device "nuc"/"nuc1", or any device marked head) is NEVER selected: it coordinates only.
-  * Every ready queued job is launched in the same tick, on the least-loaded eligible device, as long as that device's
-    RAM is under its gate (ceiling 92%) and it has fewer than max_jobs running (hard cap 14 per device).
-  * After each launch the device's RAM is read again; the next launch on it needs only that fresh reading, not a wait.
+  * Worker utilization: every ready queued job is launched to the least-loaded eligible device (equal-load
+    ties rotate round-robin, least recent launch first, never pinned to the primary name) whose LIVE RAM
+    reading is under the single 92% gate and which has fewer than max_jobs running (hard cap 14). There is no
+    RAM reserve, no pre-estimate, no projected/pending RAM and no avoid lock: room is judged on the real live
+    reading only, and the 92% RAM gate (RAM_GATE_MAX) is the only RAM threshold.
+  * Default dispatch is one piece at a time (config batch_launch false or absent, matching the real_ram_only
+    rule dispatch_one_at_a_time = true): after each launch that device's RAM is read again before the next
+    launch decision. With config "batch_launch": true each pass batches every eligible queued piece per
+    worker into ONE concurrent launch pass (all SSH pushes run in parallel, one RAM reading per worker after
+    the batch; a real reading still under 92% lets the next batch launch at once). When no device has room, a
+    short bounded wait loop re-reads memory so the next piece leaves the moment room opens; each pass re-reads
+    config.json live and honors STOP/PAUSED/enabled:false before every launch attempt.
+  * The main loop never sits idle while queued work exists: with queued pieces it yields only poll_queued_s
+    (default 0.05 s) between ticks, so the next piece launches the moment capacity frees. With running work
+    only it polls at poll_busy_s. Only a truly empty queue backs off, from poll_idle_min_s up to poll_s.
+  * An avoid_device header or past failures never mark or reorder a worker; a worker is eligible purely on
+    its fresh live RAM reading.
   * If no device has room, the job stays queued; one full device never blocks a later job from another device.
 Results: C:\AI\shared\jobs\<id>\ (brief.md, status.json, result.md, output.txt, usage.json, review.md).
-Failures / lost / offline devices: re-queued up to max_retries (2). Kill switch: config.json "enabled": false
+Failures / lost / offline devices: re-queued up to max_retries (2). A dead dispatch (worker ended failed,
+exit 1, no output: gateway down signature) fails fast to state "needs-fix" on the first attempt, never
+retried. A failed review or failed check (self-review below the pass score, too few loops, or no self-score
+found in the finished result) also fails fast to state "needs-fix" in one step: no fix loop, no requeue,
+and the job is never left waiting open in needs-review. Kill switch: config.json "enabled": false
 or the file C:\AI\device-router\STOP (running jobs finish, nothing new starts).
 Model choice is NOT made here: every machine runs the same refusal-router plugin (synced), OpenKodo first.
 """
-import ctypes, json, os, re, shutil, sqlite3, subprocess, sys, time
+import ctypes, json, math, os, re, shutil, sqlite3, subprocess, sys, threading, time
+from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 from pathlib import Path
 
-BASE = Path(r"C:\AI\device-router")
-SHARED = Path(r"C:\AI\shared\jobs")
+# Env overrides exist so tests can point every path at a temp folder; production leaves them unset.
+BASE = Path(os.environ.get("DEVICE_ROUTER_BASE") or r"C:\AI\device-router")
+SHARED = Path(os.environ.get("DEVICE_ROUTER_SHARED") or r"C:\AI\shared\jobs")
 QUEUE = SHARED / "queue"
 DROPPED = SHARED / "dropped"
 PAUSED = SHARED / "PAUSED"
-JOBS_LOCAL = Path(r"C:\AI\jobs-local")
-HERMES_HOME = Path(r"C:\hermes\home")
+JOBS_LOCAL = Path(os.environ.get("DEVICE_ROUTER_JOBS_LOCAL") or r"C:\AI\jobs-local")
+HERMES_HOME = Path(os.environ.get("DEVICE_ROUTER_HERMES_HOME") or r"C:\hermes\home")
 CFGF = BASE / "config.json"
 STATEF = BASE / "dispatcher-state.json"
 LOG = BASE / "dispatcher.log"
 PY_REMOTE = r"C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe"
 WORKER = r"C:\AI\device-router\worker.py"
 # Hard safety ceilings. Config may make these stricter, never looser.
-RAM_GATE_MAX = 92.0        # no job is launched on a device at or above this RAM percent
+RAM_GATE_MAX = 92.0        # the ONLY RAM gate/reserve constant: no job is launched at or above this live RAM percent
 MAX_JOBS_PER_DEVICE = 14   # hard cap of concurrent jobs on one worker
+DISPATCH_WAIT_S = 0.25     # short wait between live RAM re-checks when all workers are full
+MAX_PUSH_PER_DEVICE = 6    # concurrent brief pushes per worker: below OpenSSH MaxStartups default 10
+DISPATCH_WAIT_MAX_S = 5.0  # cap on the wait loop per tick
+POLL_QUEUED_S = 0.05       # tiny yield between ticks while queued work exists (never a poll sleep)
+POLL_IDLE_MIN_S = 0.25     # first backoff step when the queue is truly empty (ramps up to poll_s)
 FORBIDDEN_DEVICES = {"scar", "acer"}  # never selected, even if a config enables them
+
+
+def is_forbidden(name, dev=None):
+    """True for Scar or Acer (the only two forbidden devices), matched on the device key, its
+    ssh alias or its hostname, including FQDN/suffix forms like scar.lan, scar-pc or Acer. Never
+    selected, never contacted by the router, even if a config enables them under another key."""
+    dev = dev or {}
+
+    def hit(n):
+        n = str(n or "").strip().lower()
+        if not n:
+            return False
+        # Strip a user@ prefix (ssh "user@host", "admin@host.lan"): match only the host part.
+        n = n.rsplit("@", 1)[-1]
+        if not n:
+            return False
+        compact = re.sub(r"[\s_]+", "-", n)
+        return bool(re.match(r"^(scar|acer)($|[.\-_])", compact))
+
+    return any(hit(n) for n in (name, dev.get("ssh"), dev.get("hostname")))
 # The head NUC 1 device coordinates only and never takes a dispatched job.
 HEAD_DEVICES = {"nuc", "nuc1", "nuc-1", "nuc_1", "head"}
 for _d in (QUEUE, BASE / "inbox", DROPPED):
@@ -43,12 +90,15 @@ for _d in (QUEUE, BASE / "inbox", DROPPED):
 
 DEFAULT_CFG = {
     "enabled": True, "poll_s": 5, "poll_busy_s": 1, "settle_s": 20,
+    "dispatch_wait_s": DISPATCH_WAIT_S, "dispatch_wait_max_s": DISPATCH_WAIT_MAX_S,
+    "poll_queued_s": POLL_QUEUED_S, "poll_idle_min_s": POLL_IDLE_MIN_S,
+    "batch_launch": False,  # default off: the real_ram_only rule (dispatch_one_at_a_time) is the default
     "devices": {
-        "nuc": {"local": True, "ram_gate_pct": 80, "max_jobs": None, "head": True},
-        "nuc2": {"ssh": "nuc2", "ram_gate_pct": 90, "max_jobs": None},
-        "nuc3": {"ssh": "nuc3", "ram_gate_pct": 90, "max_jobs": None},
-        "scar": {"ssh": "scar", "ram_gate_pct": 85, "max_jobs": None},
-        "acer": {"ssh": "acer", "ram_gate_pct": 85, "max_jobs": None},
+        "nuc": {"local": True, "ram_gate_pct": 92, "max_jobs": None, "head": True},
+        "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None},
+        "nuc3": {"ssh": "nuc3", "ram_gate_pct": 92, "max_jobs": None},
+        "scar": {"ssh": "scar", "ram_gate_pct": 92, "max_jobs": None},
+        "acer": {"ssh": "acer", "ram_gate_pct": 92, "max_jobs": None},
     },
     "primary": "nuc2",
     "balance_devices": ["nuc2", "nuc3"],
@@ -255,6 +305,32 @@ def notify_thread(c, text, job=None):
         log(f"SLACK-FAIL rc={rc} {err.strip()[:200]}")
 
 
+# ---- fail-fast to needs-fix (dead dispatch, failed review, failed check) ----------------
+NEEDS_FIX_STATE = "needs-fix"
+NEEDS_FIX_EXIT = 1
+NEEDS_FIX_KINDS = ("dispatch", "review", "check")
+NEEDS_FIX_CONFIRM_S = 30.0    # grace after a dead-dispatch signature so a lagging result pull is not final
+SELFREVIEW_WAIT_S = 120.0     # grace for result.md to appear before a missing self-score is a failed check
+
+
+def _exit_code(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def is_dead_dispatch(state, exit_code, output):
+    """Gateway-down signature: the worker attempt ended failed with exit 1 and wrote no output.
+
+    A worker whose Hermes gateway is down dies like this on its first action. Retrying it once
+    more on another device burns a second dead attempt (about 5 minutes each), so the job is
+    marked needs-fix on the first dead attempt instead of being requeued.
+    """
+    return (str(state or "").lower() == "failed" and _exit_code(exit_code) == NEEDS_FIX_EXIT
+            and not str(output or "").strip())
+
+
 def write_drop_marker(slug, state="dropped", reason="", job_id=""):
     DROPPED.mkdir(parents=True, exist_ok=True)
     clean = "-".join(slug_tokens(slug)) or str(slug)
@@ -286,6 +362,17 @@ def parse_stall_sec(text):
             except Exception:
                 return None
     return None
+
+
+def _num(v, default):
+    """Defensive float for live config values: bad, missing or non-finite values fall back to the default."""
+    if v is None:
+        return float(default)
+    try:
+        f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return float(default)
+    return f if math.isfinite(f) else float(default)
 
 
 def ensure_proto_header(text, name):
@@ -374,6 +461,126 @@ def _stage_of(text):
     return ""
 
 
+SYNCTHING_TMP_PREFIX = "~syncthing~"   # Syncthing writes incoming files under this temp name and renames on finish
+SYNCTHING_TMP_SUFFIX = ".tmp"
+QUEUE_SETTLE_S = 3.0                 # a queue file younger than this may still be syncing/being written
+QUEUE_TMP_STALE_S = 60.0             # recovered Syncthing temp brief must be at least this old (sync is over)
+TMP_RENAME_BACKOFF_S = 300.0         # after a failed rename, stop treating that temp brief as queued work this long
+_TMP_RENAME_FAILS = {}               # str(path) -> (mtime, failed_at) for temps whose os.replace failed
+
+
+def _brief_text(p):
+    """UTF-8 text of a brief file, or '' when the file is empty or a zero-filled Syncthing placeholder."""
+    try:
+        raw = p.read_bytes()
+    except OSError:
+        return ""
+    if not raw or b"\x00" in raw:
+        return ""  # empty/zero-filled placeholder or a preallocated file with a NUL tail: not a complete brief
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""  # binary/half-synced garbage is not a brief
+
+
+def syncthing_tmp_recoverable(p, now=None):
+    """Read-only check: True when p is an aged, non-empty Syncthing temp brief ready to be renamed.
+
+    Shares every check with finalize_syncthing_tmp (name shape, age, real UTF-8 text, target not taken)
+    so has_queued_work counts only temp briefs that can actually be recovered, never dead placeholders.
+    """
+    name = p.name
+    if not (name.startswith(SYNCTHING_TMP_PREFIX) and name.endswith(SYNCTHING_TMP_SUFFIX)):
+        return False
+    inner = name[len(SYNCTHING_TMP_PREFIX):-len(SYNCTHING_TMP_SUFFIX)]
+    if not inner.lower().endswith(".md"):
+        return False
+    now = time.time() if now is None else now
+    try:
+        if not p.is_file():
+            return False
+        st = p.stat()
+    except OSError:
+        return False
+    if now - st.st_mtime < QUEUE_TMP_STALE_S:
+        return False  # still being synced
+    failed = _TMP_RENAME_FAILS.get(str(p))
+    if failed and failed[0] == st.st_mtime and now - failed[1] < TMP_RENAME_BACKOFF_S:
+        return False  # rename keeps failing (for example the file is locked): do not fast-poll for it
+    if not _brief_text(p).strip():
+        return False  # zero-filled/empty placeholder: not a brief, leave it alone
+    if p.with_name(inner).exists():
+        return False  # never overwrite a brief already in the queue
+    return True
+
+
+def finalize_syncthing_tmp(p, now=None):
+    """Recover a complete Syncthing temp brief (``~syncthing~<name>.md.tmp``) to its real ``<name>.md``.
+
+    Syncthing receives a file as ``~syncthing~<name>.md.tmp`` and renames it after the sync completes. A sync
+    that dies mid-transfer leaves the temp file behind (often all NUL bytes); intake only globs ``*.md`` so a
+    real brief stuck under the temp name was never seen. This renames an aged temp file that holds real brief
+    text to ``<name>.md`` in the same folder and returns the new path. Incomplete/NUL temp files and any temp
+    file still being written are left untouched (never deleted). Returns None when nothing was recovered.
+    """
+    if not syncthing_tmp_recoverable(p, now=now):
+        return None
+    name = p.name
+    inner = name[len(SYNCTHING_TMP_PREFIX):-len(SYNCTHING_TMP_SUFFIX)]
+    target = p.with_name(inner)
+    try:
+        os.replace(p, target)
+    except OSError:
+        try:
+            mt = p.stat().st_mtime
+        except OSError:
+            mt = None
+        _TMP_RENAME_FAILS[str(p)] = (mt, time.time())
+        return None
+    _TMP_RENAME_FAILS.pop(str(p), None)
+    log(f"QUEUE-RECOVERED {name} -> {target.name}")
+    return target
+
+
+def queued_brief_files(now=None):
+    """Queue briefs ready for intake: plain ``*.md`` files plus recovered Syncthing temp briefs, oldest first."""
+    now = time.time() if now is None else now
+    files = {}
+    for p in QUEUE.glob("*.md"):
+        try:
+            if p.is_file():
+                files[p] = p.stat().st_mtime
+        except OSError:
+            pass
+    for p in QUEUE.glob(SYNCTHING_TMP_PREFIX + "*"):
+        try:
+            if not p.is_file():
+                continue
+        except OSError:
+            continue
+        final = finalize_syncthing_tmp(p, now=now)
+        if final is not None:
+            try:
+                files[final] = final.stat().st_mtime
+            except OSError:
+                pass
+    return sorted(files, key=lambda x: files[x])
+
+
+def measured_ram_pct(rep):
+    """The real measured RAM percent from a worker report, or None when there is no real reading.
+
+    Only rep["ram"] counts, and only as a number from 0 to 100. There is deliberately no fallback to
+    estimate, projection, reserve or pending fields.
+    """
+    v = (rep or {}).get("ram")
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    if not 0 <= v <= 100:  # also rejects NaN and infinity
+        return None
+    return float(v)
+
+
 class D:
     def __init__(self):
         st = lj(STATEF, {})
@@ -381,6 +588,7 @@ class D:
         self.last_launch = st.get("last_launch", {})
         self.reports = {}
         self.down_since = {}
+        self.dropped_reports = set()
         self.last_status_post = 0
         for j in self.jobs.values():
             if "counted_attempts" not in j:
@@ -453,6 +661,43 @@ class D:
             a.update(extra)
         j["attempts"].append(a)
         return a
+
+    def _set_needs_fix(self, c, j, reason, kind, info=None, notice=None):
+        """One-step write to terminal state needs-fix: state, reason, history, attempt, notice, status.json."""
+        now = time.time()
+        j["state"] = NEEDS_FIX_STATE
+        j["reason"] = reason
+        payload = {"reason": reason, "kind": kind, "device": j.get("device"), "at": now}
+        if info:
+            payload.update(info)
+        j["needs_fix"] = payload
+        j["ended"] = now
+        j["history"].append({"t": now, "event": NEEDS_FIX_STATE, "kind": kind, "why": reason,
+                             "key": j.get("key"), "device": j.get("device")})
+        self.mark_attempt(j, j.get("key"), NEEDS_FIX_STATE, {"ended": now, "reason": reason})
+        log(f"NEEDS-FIX {j['id']} on {str(j.get('device')).upper()} key={j.get('key')}: {reason}")
+        notify_thread(c, notice or f"[device-router] NEEDS-FIX {j.get('title')} on {str(j.get('device')).upper()}: "
+                                   f"{reason}", j)
+        self.jstatus(j)
+
+    def mark_needs_fix(self, c, j, state, exit_code, why=None):
+        """Fail fast on a dead dispatch: state needs-fix on the first dead attempt, no retry.
+        No avoid mark: routing always uses the fresh live RAM reading under the 92% gate only."""
+        code = _exit_code(exit_code)
+        reason = ("dead dispatch: worker ended %s exit %s with no output (gateway down signature); "
+                  "marked needs-fix, not retried" % (state or "failed", exit_code))
+        if why:
+            reason += "; " + str(why)
+        self._set_needs_fix(c, j, reason, "dispatch", {"exit": code},
+                            notice=f"[device-router] NEEDS-FIX {j.get('title')} on {str(j.get('device')).upper()}: "
+                                   f"dead dispatch (exit {exit_code}, no output, gateway down signature); not retrying")
+
+    def mark_needs_fix_review(self, c, j, why, kind="review", info=None):
+        """Fail fast on a failed review or failed check: one step to needs-fix, no fix loop, never waits open."""
+        reason = f"{kind} failed: {why}; marked needs-fix, not retried"
+        self._set_needs_fix(c, j, reason, kind, info,
+                            notice=f"[device-router] NEEDS-FIX {j.get('title')} on {str(j.get('device')).upper()}: "
+                                   f"{kind} failed ({why}); not retrying")
 
     def fail_job(self, c, j, why):
         j["state"] = "failed"
@@ -550,9 +795,12 @@ class D:
     def intake(self, c):
         if PAUSED.exists():
             return  # Boss pause: leave queue files untouched, start nothing
-        for f in sorted(QUEUE.glob("*.md"), key=lambda x: x.stat().st_mtime):
-            if time.time() - f.stat().st_mtime < 3:
-                continue  # still being written / synced
+        for f in queued_brief_files():
+            try:
+                if time.time() - f.stat().st_mtime < QUEUE_SETTLE_S:
+                    continue  # still being written / synced
+            except OSError:
+                continue
             jid = time.strftime("%Y%m%d-%H%M%S-") + re.sub(r"[^A-Za-z0-9_-]", "-", f.stem)[:40]
             d = SHARED / jid
             d.mkdir(parents=True, exist_ok=True)
@@ -586,6 +834,84 @@ class D:
             if is_retry_job(j):
                 self.supersede_older(c, j)
 
+    # ---- orphan recovery -----------------------------------------------------------------------------------
+    ADOPT_SKIP = {"queue", "dropped", "archive", "stage1", "PAUSED"}
+
+    def adopt_orphans(self, c):
+        """Re-adopt queued job dirs in SHARED that are missing from the dispatcher-state jobs map.
+
+        A job dir can be state queued on disk but absent from dispatcher-state.json (state reset, crash
+        between intake and save, a dir copied in by hand). dispatch_ready only looks at self.jobs, so
+        such a dir would sit queued forever. Every pass rebuilds its job record from status.json plus
+        brief.md, adds it to self.jobs, and lets the same tick route it. Queued dirs with no brief.md
+        cannot be routed and are skipped with a log line.
+        """
+        adopted = []
+        try:
+            dirs = sorted(p for p in SHARED.iterdir() if p.is_dir())
+        except OSError:
+            return adopted
+        for d in dirs:
+            jid = d.name
+            if jid in self.jobs or jid in self.ADOPT_SKIP:
+                continue
+            stf = d / "status.json"
+            if not stf.is_file():
+                continue
+            st = lj(stf, None)
+            if not isinstance(st, dict) or str(st.get("state", "")).lower() != "queued":
+                continue
+            bf = d / "brief.md"
+            if not bf.is_file():
+                log(f"ADOPT-SKIP {jid}: status queued but brief.md missing")
+                continue
+            try:
+                text = bf.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            diff, review, notify, title = parse_brief(text, c) if text else ("hard", True, True, None)
+            j = dict(st)
+            j["id"] = jid
+            j["title"] = j.get("title") or title or jid
+            if j.get("difficulty") not in ("hard", "easy"):
+                j["difficulty"] = diff
+            j["review"] = bool(j.get("review", review))
+            j["notify"] = bool(j.get("notify", notify))
+            j["state"] = "queued"
+            for k, dv in (("attempt", 0), ("counted_attempts", 0), ("retries", 0), ("review_loops", 0)):
+                try:
+                    j[k] = int(j.get(k, dv) or dv)
+                except (TypeError, ValueError):
+                    j[k] = dv
+            j["stage"] = j.get("stage") or _stage_of(text)
+            try:
+                j["queued_at"] = float(j.get("queued_at") or time.time())
+            except (TypeError, ValueError):
+                j["queued_at"] = time.time()
+            j["game"] = j.get("game") or derive_game_slug(j["title"], jid)
+            if not isinstance(j.get("history"), list):
+                j["history"] = []
+            if not isinstance(j.get("attempts"), list):
+                j["attempts"] = []
+            # Drop live-attempt fields from any stale status.json: the job starts fresh in the queue.
+            for k in ("key", "device", "started", "last_progress", "stalled", "stall_flagged", "stall_flag_act", "ended", "reason"):
+                j.pop(k, None)
+            stall_sec = parse_stall_sec(text) if text else None
+            if stall_sec:
+                j["stall_sec"] = stall_sec
+            m = re.search(r"slack:C0CQTK01328:(\d+\.\d+)", text)
+            if m:
+                j["thread"] = "slack:C0CQTK01328:" + m.group(1)
+            j["history"].append({"t": time.time(), "event": "adopted-orphan",
+                                 "why": "queued dir missing from dispatcher-state.json jobs map"})
+            self.jobs[jid] = j
+            self.jstatus(j)
+            log(f"ADOPT-ORPHAN {jid}: queued job dir missing from dispatcher-state jobs map; re-added to jobs and queued")
+            if is_retry_job(j):
+                self.supersede_older(c, j)
+            adopted.append(jid)
+        return adopted
+
     # ---- device eligibility ----------------------------------------------------------------------------------
     def is_head(self, name, dev=None):
         """True for the head NUC 1 device (or any device marked head): coordinates only, never takes a job."""
@@ -613,7 +939,7 @@ class D:
 
     def can_take(self, c, name):
         dev = c["devices"].get(name)
-        if str(name).lower() in FORBIDDEN_DEVICES or str((dev or {}).get("ssh", "")).lower() in FORBIDDEN_DEVICES:
+        if is_forbidden(name, dev):
             return False, "forbidden device"
         if self.is_head(name, dev):
             return False, "head device (NUC 1 never takes jobs)"
@@ -627,11 +953,17 @@ class D:
         last = float(self.last_launch.get(name, 0))
         if float(rep.get("at", 0)) <= last:
             return None, "settling"  # need a RAM reading taken AFTER the last launch on this device
-        gate = min(float(dev.get("ram_gate_pct", RAM_GATE_MAX)), RAM_GATE_MAX)
-        if rep["ram"] >= gate:
-            return False, f"RAM {rep['ram']}% >= {gate}%"
-        mj = dev.get("max_jobs")
-        mj = MAX_JOBS_PER_DEVICE if mj is None else min(int(mj), MAX_JOBS_PER_DEVICE)
+        # The single 92% gate from the real live RAM reading only. Per-device config gates and any
+        # reserve/projection math are ignored so no worker is idled by a stale safety margin.
+        ram = measured_ram_pct(rep)
+        if ram is None:  # never crash the tick or guess room; NaN must not pass the gate
+            raw = rep.get("ram")
+            if raw is None:
+                return False, "RAM reading missing or invalid"
+            return False, f"RAM reading invalid ({raw!r})"
+        if ram >= RAM_GATE_MAX:
+            return False, f"RAM {ram}% >= {RAM_GATE_MAX}%"
+        mj = self._job_cap(c, name)
         running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
         if running >= mj:
             return False, f"max_jobs {mj}"
@@ -650,37 +982,68 @@ class D:
             if not ok:
                 continue
             running = sum(1 for x in self.jobs.values() if x["state"] == "running" and x.get("device") == name)
-            key = (running, pos)
+            # Least-loaded first; equal load rotates round-robin by least-recent launch instead of
+            # always pinning ties to the primary machine.
+            key = (running, float(self.last_launch.get(name, 0) or 0), pos)
+            if best is None or key < best[0]:
+                best = (key, name)
+        return best[1] if best else None
+
+    def _pick_in_batch(self, c, j, extra):
+        """Same choice as pick(), counting pieces already assigned in the batch (`extra` per worker)."""
+        order = []
+        for n in [c.get("primary")] + list(c.get("balance_devices") or []) + list(c.get("difficulty_map", {}).get(j["difficulty"], [])):
+            if n and n not in order:
+                order.append(n)
+        best = None
+        for pos, name in enumerate(order):
+            ok, why = self.can_take(c, name)
+            if not ok:
+                continue
+            running = sum(1 for x in self.jobs.values() if x["state"] == "running" and x.get("device") == name) + int(extra.get(name, 0))
+            if running >= self._job_cap(c, name):
+                continue
+            # Same tie-break as pick(): round-robin by least-recent launch on equal load.
+            key = (running, float(self.last_launch.get(name, 0) or 0), pos)
             if best is None or key < best[0]:
                 best = (key, name)
         return best[1] if best else None
 
     # ---- launch / collect ---------------------------------------------------------------------------------
-    def launch(self, c, j, name):
-        dev = c["devices"][name]
-        if str(name).lower() in FORBIDDEN_DEVICES or str((dev or {}).get("ssh", "")).lower() in FORBIDDEN_DEVICES:
+    def _job_cap(self, c, name):
+        """Hard job cap for a worker: config max_jobs clamped to MAX_JOBS_PER_DEVICE (14)."""
+        dev = c.get("devices", {}).get(name) or {}
+        mj = dev.get("max_jobs")
+        return MAX_JOBS_PER_DEVICE if mj is None else min(int(mj), MAX_JOBS_PER_DEVICE)
+
+    def _prepare_launch(self, c, j, name):
+        """Validate and prepare one launch (checks, retry supersede, key). No push, no state=running yet."""
+        dev = c["devices"].get(name)
+        if is_forbidden(name, dev):
             log(f"LAUNCH-REFUSED forbidden device {name} for {j.get('id')}")
-            return False
+            return None
         if self.is_head(name, dev):
             log(f"LAUNCH-REFUSED head device {name} for {j.get('id')}")
-            return False
+            return None
         if j.get("state") == "dropped" or (SHARED / j["id"] / "DROPPED.md").exists():
             j["state"] = "dropped"
             self.jstatus(j)
-            return False
+            return None
         review_launch = bool(j.get("review_loop_pending"))
         cap = int(c.get("max_attempts", 2))
         old_attempt = int(j.get("attempt", 0))
         old_counted = int(j.get("counted_attempts", 0))
-        old_review_flag = bool(j.get("review_loop_pending"))
         if not review_launch and old_counted >= cap:
             self.fail_job(c, j, f"max attempts ({cap}) reached")
-            return False
+            return None
         old_key = j.get("key")
         attempt_total = old_attempt + 1
         new_key = f"{j['id']}__a{attempt_total}"
-        if old_key and j.get("state") != "running" and old_key != new_key:
-            # Retry replaces: kill any still-live previous attempt and mark it superseded in status.json.
+        need_kill = bool(old_key and j.get("state") != "running" and old_key != new_key)
+        need_record = need_kill and j.get("superseded_key") != old_key
+        if need_kill:
+            # Retry replaces: kill any still-live previous attempt. The kill is retried on every launch
+            # while the old key is being replaced, even if a previous kill failed.
             try:
                 old_j = dict(j); old_j["key"] = old_key
                 pid = self.live_pid(old_j)
@@ -688,18 +1051,24 @@ class D:
                     kill_pid(c.get("devices", {}).get(j.get("device"), {}), pid)
             except Exception as e:
                 log(f"SUPERSEDE-KILL-ERR {j['id']}: {e!r}")
+        if need_record:
+            # Mark it superseded in status.json and history once per old key.
+            j["superseded_key"] = old_key
             self.mark_attempt(j, old_key, "superseded", {"reason": "replaced by new attempt", "ended": time.time()})
             j["history"].append({"t": time.time(), "event": "superseded", "key": old_key, "why": "replaced by new attempt"})
             self.jstatus(j)
-        if not push_brief(name, dev, new_key, SHARED / j["id"] / "brief.md"):
-            self.reports.pop(name, None)
-            return False
-        j["attempt"] = attempt_total
+        return {"key": new_key, "attempt": attempt_total, "old_counted": old_counted,
+                "review_launch": review_launch}
+
+    def _commit_launch(self, c, j, name, prep, notify=True):
+        """After a successful brief push: mark the job running and record the launch."""
+        key = prep["key"]
+        review_launch = prep["review_launch"]
+        j["attempt"] = prep["attempt"]
         if review_launch:
             j["review_loop_pending"] = False
         else:
-            j["counted_attempts"] = old_counted + 1
-        key = new_key
+            j["counted_attempts"] = prep["old_counted"] + 1
         j.update({"state": "running", "device": name, "key": key, "started": time.time(), "last_progress": time.time()})
         j.pop("stalled", None)
         j.pop("stall_flagged", None)
@@ -712,8 +1081,130 @@ class D:
         self.jstatus(j); self.save()
         log(f"START {j['id']} on {name} (key {key}, difficulty {j['difficulty']}, RAM {(self.reports.get(name) or {}).get('ram')}%, "
             f"counted_attempt={j.get('counted_attempts')}, review_loop={review_launch})")
-        slack(c, f"[device-router] START {j['title']} on {name.upper()} ({j['difficulty']}, attempt {j.get('counted_attempts')})", j)
+        if notify:
+            slack(c, f"[device-router] START {j['title']} on {name.upper()} ({j['difficulty']}, attempt {j.get('counted_attempts')})", j)
+
+    def launch(self, c, j, name):
+        dev = c["devices"].get(name) or {}
+        prep = self._prepare_launch(c, j, name)
+        if not prep:
+            return False
+        if not push_brief(name, dev, prep["key"], SHARED / j["id"] / "brief.md"):
+            self.reports.pop(name, None)
+            if not hasattr(self, "dropped_reports"):
+                self.dropped_reports = set()
+            self.dropped_reports.add(name)
+            return False
+        self._commit_launch(c, j, name, prep)
         return True
+
+    def launch_batch(self, c, assignments):
+        """Launch every piece in `assignments` [(job, device)] in ONE concurrent pass.
+
+        All brief pushes run in parallel threads (each push runs its scp then ssh step sequentially; at
+        most MAX_PUSH_PER_DEVICE at once per worker so OpenSSH MaxStartups 10 is not flooded), then each
+        successful push is committed on its own (one commit error never blocks the rest), then the START
+        notifications are sent one at a time after the commits, never from concurrent threads (slack()
+        shares session/retry state). No per-piece sleep or RAM read happens here: the caller re-reads
+        live RAM once per worker after the whole batch returns.
+        Returns the number of pieces launched.
+        """
+        self._batch_failed = []  # reset first: an early return must never leave the previous batch's ids
+        self._batch_failed_devices = []
+        items = []
+        for j, name in assignments:
+            prep = self._prepare_launch(c, j, name)
+            if prep:
+                items.append((j, name, c["devices"].get(name) or {}, prep))
+        if not items:
+            return 0
+        t0 = time.monotonic()
+
+        def _push(it):
+            j, name, dev, prep = it
+            try:
+                return bool(push_brief(name, dev, prep["key"], SHARED / j["id"] / "brief.md"))
+            except Exception as e:
+                log(f"PUSH-ERR {j.get('id')} -> {name}: {e!r}")
+                return False
+
+        sems = {}
+        for _j, name, _dev, _prep in items:
+            sems.setdefault(name, threading.Semaphore(MAX_PUSH_PER_DEVICE))
+
+        def _bounded_push(it):
+            with sems[it[1]]:
+                return _push(it)
+
+        if len(items) == 1:
+            oks = [_push(items[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=min(len(items), 32)) as ex:
+                oks = list(ex.map(_bounded_push, items))
+        launched = []
+        failed = []
+        failed_devs = set()
+        for (j, name, dev, prep), ok in zip(items, oks):
+            if ok:
+                try:
+                    self._commit_launch(c, j, name, prep, notify=False)
+                except Exception as e:
+                    # The brief is already on the worker. Do the same bookkeeping in a guarded way and
+                    # persist it, so a restart can never leave the job queued for a second dispatch.
+                    # The START notice is emitted after the loop for every pushed piece (this fallback
+                    # is still added to `launched`), so an operator still sees the piece start.
+                    log(f"COMMIT-ERR {j.get('id')} -> {name}: {e!r}")
+                    try:
+                        j["attempt"] = prep["attempt"]
+                        if prep["review_launch"]:
+                            j["review_loop_pending"] = False
+                        else:
+                            j["counted_attempts"] = prep["old_counted"] + 1
+                        j.update({"state": "running", "device": name, "key": prep["key"],
+                                  "started": time.time(), "last_progress": time.time()})
+                        for k in ("stalled", "stall_flagged", "stall_flag_act"):
+                            j.pop(k, None)
+                        j["history"].append({"t": time.time(), "event": "start", "device": name,
+                                             "key": prep["key"], "commit_error": repr(e)[:120]})
+                        self.last_launch[name] = time.time()
+                        self.jstatus(j)
+                    except Exception as e2:
+                        log(f"COMMIT-ERR bookkeeping failed for {j.get('id')}: {e2!r}")
+                    try:
+                        self.save()
+                    except Exception as e2:
+                        log(f"COMMIT-ERR save failed for {j.get('id')}: {e2!r}")
+                launched.append((j, name))
+            else:
+                self.reports.pop(name, None)
+                if not hasattr(self, "dropped_reports"):
+                    self.dropped_reports = set()
+                self.dropped_reports.add(name)
+                failed.append(j["id"])
+                failed_devs.add(name)
+        self._batch_failed = failed
+        self._batch_failed_devices = sorted(failed_devs)
+        if launched:
+            if len(launched) == 1:
+                j, name = launched[0]
+                try:
+                    slack(c, f"[device-router] START {j['title']} on {name.upper()} ({j['difficulty']}, attempt {j.get('counted_attempts')})", j)
+                except Exception as e:
+                    log(f"SLACK-ERR {j.get('id')}: {e!r}")
+            else:
+                # Serialized on purpose: slack() shares session/retry state, so it is never called
+                # from concurrent threads; a failed notice is logged and never blocks the batch.
+                for j, name in launched:
+                    try:
+                        slack(c, f"[device-router] START {j['title']} on {name.upper()} ({j['difficulty']}, attempt {j.get('counted_attempts')})", j)
+                    except Exception as e:
+                        log(f"SLACK-ERR {j.get('id')}: {e!r}")
+        by_dev = {}
+        for _j, name in launched:
+            by_dev[name] = by_dev.get(name, 0) + 1
+        log(f"BATCH-PASS launched {len(launched)}/{len(items)} in {int((time.monotonic() - t0) * 1000)}ms "
+            f"concurrent across {by_dev or 'no worker'}")
+        return len(launched)
 
     def requeue(self, c, j, why):
         if PAUSED.exists():
@@ -742,6 +1233,33 @@ class D:
             log(f"REQUEUE {j['id']} ({why}) retry {j['retries']} counted_attempts={counted}/{cap}")
         self.jstatus(j)
 
+    def pending_holds(self, name, key, rep):
+        """True when a pending name in a worker report belongs to a still-running attempt for this
+        key, so the job is not requeued into a duplicate dispatch. The router's own latest attempt
+        for the key decides; a terminal latest attempt is dead evidence and not a hold. Pending
+        names never project RAM and never affect can_take/pick; routing stays on the live RAM
+        reading under the 92% gate."""
+        key = str(key or "").strip()
+        if not key:
+            return False
+        owner = None
+        for j in self.jobs.values():
+            keys = [j.get("key")] + [a.get("key") for a in (j.get("attempts") or [])]
+            if key in [k for k in keys if k]:
+                owner = j
+                break
+        if owner is None or owner.get("state") != "running" or owner.get("key") != key:
+            return False
+        dead = {"done", "failed", "cancelled", "superseded", "ready-for-qa", "review-failed",
+                "dropped", "parked", "needs-fix", "blocked"}
+        last = None
+        for a in (owner.get("attempts") or []):
+            if a.get("key") == key:
+                last = a
+        if last is not None:
+            return last.get("state") not in dead
+        return True
+
     def collect(self, c):
         for j in list(self.jobs.values()):
             if j["state"] != "running":
@@ -759,7 +1277,9 @@ class D:
             if js is None:
                 if PAUSED.exists():
                     continue
-                if j["key"] in rep.get("pending", []):
+                pending = rep.get("pending")
+                if (isinstance(pending, list) and j["key"] in pending
+                        and self.pending_holds(name, j["key"], rep)):
                     continue
                 if time.time() - j["started"] > 120:
                     self.requeue(c, j, "job vanished on worker")
@@ -848,6 +1368,21 @@ class D:
                 slack(c, f"[device-router] DONE {j['title']} on {name.upper()} in {int((j['ended'] - j['started']) / 60)} min"
                          + (" - waiting for Hermes self-review" if j["review"] else "") + f"\nResult: C:\\AI\\shared\\jobs\\{j['id']}", j)
                 self.jstatus(j)
+            elif is_dead_dispatch(st, js.get("exit"), out):
+                # Fail fast: the gateway-down signature gets state needs-fix on the first dead attempt,
+                # but only after a short grace so a lagging or failed result pull is not treated as final.
+                pending = getattr(self, "dead_pending", None)
+                if not isinstance(pending, dict):
+                    pending = {}
+                    self.dead_pending = pending
+                first = pending.setdefault(j["id"], time.time())
+                grace = float(c.get("dead_confirm_s", NEEDS_FIX_CONFIRM_S))
+                if time.time() - first < grace:
+                    log(f"DEAD-CONFIRM-WAIT {j['id']} on {name}: exit {js.get('exit')} no output yet; "
+                        f"re-pulling results for {int(grace)}s before needs-fix")
+                    continue
+                pending.pop(j["id"], None)
+                self.mark_needs_fix(c, j, st, js.get("exit"))
             else:
                 self.mark_attempt(j, j["key"], "failed", {"exit": js.get("exit"), "ended": time.time()})
                 self.requeue(c, j, f"{st} exit={js.get('exit')}" + ("" if out else " (no output)"))
@@ -909,6 +1444,8 @@ class D:
         self.save()
 
     def apply_review(self, c, rc_cfg, j, d, reviewer, out):
+        if int((rc_cfg or {}).get("max_loops", 0) or 0) > 0:
+            log("REVIEW-CONFIG max_loops is not used: fail-fast needs-fix has no fix loop")
         score = int(re.findall(r"SCORE:\s*(\d+)", out)[-1])
         (d / "review.md").write_text(f"Reviewer: {reviewer}\n\n{out}", encoding="utf-8")
         j["history"].append({"t": time.time(), "event": "review", "reviewer": reviewer, "score": score})
@@ -916,7 +1453,6 @@ class D:
         j.pop("review_note", None)
         proto = self.is_prototype(j, d)
         pass_score = 7 if proto else int(rc_cfg.get("pass_score", 8))
-        max_loops = 0 if proto else int(rc_cfg.get("max_loops", 2))
         if score >= pass_score:
             j["state"] = "ready-for-qa"
             slack(c, f"[device-router] REVIEW PASS {j['title']}: {reviewer} {score}/10 - ready for Retard QA", j)
@@ -928,20 +1464,9 @@ class D:
             self.drop_job(c, j, d, "dropped", reason,
                           f"[device-router] PROTOTYPE DROPPED {j['title']}: {reviewer} {score}/10 (needs 7) - concept dropped, no fix loop")
             return
-        if int(j.get("review_loops", 0)) < max_loops:
-            j["review_loops"] = int(j.get("review_loops", 0)) + 1
-            j["review_loop_pending"] = True
-            b = d / "brief.md"
-            b.write_text(b.read_text(encoding="utf-8") + f"\n\n## Review loop {j['review_loops']} ({reviewer} scored {score}/10). "
-                         "Fix everything in these notes, then rewrite result.md:\n\n" + out, encoding="utf-8")
-            j["state"] = "queued"
-            slack(c, f"[device-router] REVIEW {score}/10 {j['title']} - sent back to Hermes with {reviewer} notes (loop {j['review_loops']})", j)
-            log(f"REVIEW {j['id']} by {reviewer}: {score}/10 -> queued (fix loop {j['review_loops']}, not counted toward max_attempts)")
-            self.jstatus(j)
-            return
-        reason = f"{reviewer} {score}/10 after {j['review_loops']} fix loops"
-        self.drop_job(c, j, d, "parked", reason,
-                      f"[device-router] REVIEW FAIL {j['title']}: {score}/10 after {j['review_loops']} fix loops - parked, needs Retard")
+        # Fail fast: a failed review goes straight to needs-fix in one step, no fix loop and no parked wait.
+        self.mark_needs_fix_review(c, j, f"{reviewer} {score}/10 (needs {pass_score})", kind="review",
+                                   info={"reviewer": reviewer, "score": score, "pass_score": pass_score})
 
     def self_review(self, d):
         """Hermes self-review (Boss Dec 16 2026: Hermes reviews its own work on DeepSeek 1214; no Opus).
@@ -989,87 +1514,315 @@ class D:
         rc_cfg = c.get("review") or {}
         if not rc_cfg.get("enabled"):
             return
+        if int(rc_cfg.get("max_loops", 0) or 0) > 0:
+            log("REVIEW-CONFIG max_loops is not used: fail-fast needs-fix has no fix loop")
         pass_score = float(rc_cfg.get("pass_score", 9))
         min_loops = int(rc_cfg.get("min_loops", 5))
-        max_loops = int(rc_cfg.get("max_loops", 2))
         for j in [x for x in self.jobs.values() if x["state"] == "needs-review"]:
             d = SHARED / j["id"]
             score, loops, note = self.self_review(d)
             if score is None:
-                msg = "waiting for Hermes self-score in result.md (Opus review removed)"
-                if j.get("review_note") != msg:
-                    j["review_note"] = msg
-                    log(f"SELF-REVIEW {j['id']}: {note}; left in needs-review")
-                    self.jstatus(j)
+                # Grace first: a missing result or self-score can be a lagging copy. Only after the wait
+                # is a finished job with no self-score a failed check, and it never sits open in needs-review.
+                waits = getattr(self, "selfreview_wait", None)
+                if not isinstance(waits, dict):
+                    waits = {}
+                    self.selfreview_wait = waits
+                first = waits.setdefault(j["id"], time.time())
+                wait = float(rc_cfg.get("selfreview_wait_s", SELFREVIEW_WAIT_S))
+                if time.time() - first < wait:
+                    msg = f"waiting for Hermes self-score in result.md ({note or 'no self-score found'})"
+                    if j.get("review_note") != msg:
+                        j["review_note"] = msg
+                        log(f"SELF-REVIEW-WAIT {j['id']}: {note}; grace {int(wait)}s before needs-fix")
+                        self.jstatus(j)
+                    continue
+                waits.pop(j["id"], None)
+                self.mark_needs_fix_review(c, j, note or "no self-score found", kind="check",
+                                           info={"reviewer": "hermes-self"})
                 continue
+            if isinstance(getattr(self, "selfreview_wait", None), dict):
+                self.selfreview_wait.pop(j["id"], None)
             loops_ok = loops is None or loops >= min_loops
+            ok = score >= pass_score and loops_ok
             (d / "review.md").write_text(
                 f"Reviewer: hermes-self (DeepSeek self-score)\n\nSelf-score: {score:g}/10\nLoops: {loops if loops is not None else 'not stated'}\n"
-                f"Pass rule: self-score >= {pass_score:g} and at least {min_loops} loops.\n", encoding="utf-8")
+                f"Pass rule: self-score >= {pass_score:g} and at least {min_loops} loops.\n"
+                f"Verdict: {'PASS' if ok else 'FAIL'}\n", encoding="utf-8")
             j["history"].append({"t": time.time(), "event": "review", "reviewer": "hermes-self", "score": score, "loops": loops})
             j["review_score"] = score
             j.pop("review_note", None)
-            if score >= pass_score and loops_ok:
+            if ok:
                 j["state"] = "ready-for-qa"
                 slack(c, f"[device-router] SELF-REVIEW PASS {j['title']}: Hermes self-score {score:g}/10 - ready for Retard QA", j)
                 log(f"SELF-REVIEW {j['id']}: {score:g}/10 loops={loops} -> ready-for-qa")
                 self.jstatus(j)
                 continue
-            why = f"self-score {score:g}/10" + ("" if loops_ok else f", only {loops} loops (<{min_loops})")
-            if int(j.get("review_loops", 0)) < max_loops:
-                j["review_loops"] = int(j.get("review_loops", 0)) + 1
-                j["review_loop_pending"] = True
-                b = d / "brief.md"
-                b.write_text(b.read_text(encoding="utf-8", errors="replace") + f"\n\n## Self-review loop {j['review_loops']} ({why}; needs >= {pass_score:g}/10 after >= {min_loops} loops). "
-                             "Re-test the real game (Playwright, 5 viewports, ads, console), fix what you find, and rewrite result.md with the new self-score and loop count.\n", encoding="utf-8")
-                j["state"] = "queued"
-                slack(c, f"[device-router] SELF-REVIEW {why} {j['title']} - sent back to Hermes (loop {j['review_loops']})", j)
-                log(f"SELF-REVIEW {j['id']}: {why} -> queued (fix loop {j['review_loops']})")
-                self.jstatus(j)
-                continue
-            self.drop_job(c, j, d, "parked", f"{why} after {j['review_loops']} fix loops",
-                          f"[device-router] SELF-REVIEW FAIL {j['title']}: {why} after {j['review_loops']} fix loops - parked, needs Retard")
+            parts = []
+            if score < pass_score:
+                parts.append(f"self-score {score:g}/10 below {pass_score:g}/10")
+            if not loops_ok:
+                parts.append(f"only {loops} loops (<{min_loops})")
+            why = ", ".join(parts) or "self-review failed"
+            # Fail fast: one step to needs-fix. No fix-loop requeue, no parked drop that waits on a person.
+            self.mark_needs_fix_review(c, j, why, kind="review",
+                                       info={"reviewer": "hermes-self", "score": score, "loops": loops,
+                                             "pass_score": pass_score, "min_loops": min_loops})
 
     # ---- main loop ----------------------------------------------------------------------------------------
-    def tick(self):
-        c = cfg()
-        for name, dev in c["devices"].items():
-            if dev.get("disabled"):
-                continue
-            rep = report(name, dev)
+    def refresh_reports(self, c, names=None, only_alive=False, wait_candidates=False, timeout_s=None):
+        """Read live worker reports in parallel (one thread per device, never sequential SSH).
+
+        Mid-wait reads (only_alive=True) skip devices already known not alive (stored not-alive report or in
+        down_since) and re-read an unknown worker (for example one whose report was dropped by a failed push)
+        at most once: a None answer lands in down_since, so later wait passes skip it. wait_candidates=True
+        also skips the head and forbidden devices that can never take a job. timeout_s bounds how long a
+        mid-wait read may wait for replies so a slow worker cannot stall the tick past the wait deadline;
+        replies that arrive after it are discarded.
+        """
+        if names is None:
+            names = [n for n, d in c["devices"].items() if not d.get("disabled")]
+        else:
+            names = list(names)
+        # Filter BOTH branches: an explicitly passed name can never reach report() either.
+        names = [n for n in names if not is_forbidden(n, c["devices"].get(n))]
+        if only_alive:
+            names = [n for n in names
+                     if n not in self.down_since
+                     and not (n in self.reports and not (self.reports.get(n) or {}).get("worker_alive"))]
+        if wait_candidates:
+            names = [n for n in names
+                     if str(n).lower() not in FORBIDDEN_DEVICES and not self.is_head(n, c["devices"].get(n, {}))]
+        for n, d in c["devices"].items():
+            if d.get("disabled"):
+                self.reports.pop(n, None)  # never keep a stale reading for a disabled device
+
+        def _one(name):
+            return name, report(name, c["devices"].get(name, {}))
+
+        if not names:
+            got = []
+        elif len(names) == 1 and timeout_s is None:
+            got = [_one(names[0])]
+        elif timeout_s is not None:
+            # Bounded read: do not wait past timeout_s; unfinished replies are ignored, not applied.
+            ex = ThreadPoolExecutor(max_workers=len(names))
+            try:
+                futs = [ex.submit(_one, n) for n in names]
+                done, _pending = wait_futures(futs, timeout=max(0.0, float(timeout_s)))
+                got = [f.result() for f in futs if f in done]
+            finally:
+                ex.shutdown(wait=False, cancel_futures=True)
+        elif len(names) > 1:
+            with ThreadPoolExecutor(max_workers=len(names)) as ex:
+                got = list(ex.map(_one, names))
+        else:
+            got = []
+        for name, rep in got:
             if rep is None:
                 self.down_since.setdefault(name, time.time())
                 self.reports.pop(name, None)
+                getattr(self, "dropped_reports", set()).discard(name)
             else:
                 self.down_since.pop(name, None)
+                getattr(self, "dropped_reports", set()).discard(name)
                 self.reports[name] = rep
+        return got
+
+    def has_live_worker(self, c, include_dropped=False):
+        """True when a worker that may take a job is alive AND under its max_jobs cap, so waiting for
+        RAM to free makes sense. A cap-full worker cannot open room during a short wait.
+
+        include_dropped=True also counts an eligible worker whose report was dropped by a failed push
+        this tick: it is re-read once during the wait (never repeatedly), so a single worker whose first
+        push failed can still take the next queued piece in the same tick."""
+        dropped = getattr(self, "dropped_reports", set()) if include_dropped else set()
+        for name, rep in self.reports.items():
+            if not (rep or {}).get("worker_alive"):
+                continue
+            if self._eligible_wait_worker(c, name):
+                return True
+        for name in dropped:
+            if name in self.reports:
+                continue  # has a live report already checked above
+            if self._eligible_wait_worker(c, name):
+                return True
+        return False
+
+    def _eligible_wait_worker(self, c, name):
+        if name not in c.get("devices", {}):
+            return False  # device removed from live config
+        dev = c.get("devices", {}).get(name) or {}
+        if is_forbidden(name, dev) or str(name).lower() in FORBIDDEN_DEVICES or self.is_head(name, dev) or dev.get("disabled"):
+            return False
+        mj = self._job_cap(c, name)
+        running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
+        return running < mj
+
+    def _dispatch_one_at_a_time(self, c, live_cfg_from_file=False):
+        """Default one-at-a-time dispatch (real_ram_only rule: dispatch_one_at_a_time = true).
+
+        Room is judged on the fresh RAM reading only (never current + pending projection). After each launch the
+        worker's RAM is read again before the next piece is considered. When no worker has room, a short wait loop
+        re-reads memory until room opens or dispatch_wait_max_s passes, so the next piece leaves the moment memory
+        frees instead of piling up in the queue.
+        """
+        wait_s = max(0.0, _num(c.get("dispatch_wait_s"), DISPATCH_WAIT_S))
+        wait_max = min(max(0.0, _num(c.get("dispatch_wait_max_s"), DISPATCH_WAIT_MAX_S)), 30.0)
+        deadline = time.monotonic() + wait_max
+        launches = 0
+        failed = set()  # jobs whose launch() failed this tick; never retried in a tight loop
+        base_cfg = c
+
+        def live_cfg():
+            # Production tick() passes live_cfg_from_file=True so every pass re-reads config.json: a device
+            # removed, disabled or given a lower gate during the wait takes effect at once. A direct caller
+            # (a one-off dispatch_ready(cfg) in tests) keeps the config it passed.
+            if not live_cfg_from_file:
+                return base_cfg
+            try:
+                live = cfg()
+            except Exception:
+                return base_cfg
+            return live if isinstance(live, dict) else base_cfg
+
+        while True:
+            c = live_cfg()
+            if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
+                return launches
+            queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
+                            key=lambda x: x.get("queued_at", 0))
+            if not queued:
+                return launches
+            placed = False
+            for j in queued:
+                if j["id"] in failed:
+                    continue
+                # Recheck the kill switch before every launch attempt: several slow failed launches in one
+                # pass must not let a later job launch after STOP/PAUSED or enabled:false appears.
+                c = live_cfg()
+                if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
+                    return launches
+                name = self.pick(c, j)
+                if not name:
+                    continue
+                if self.launch(c, j, name):
+                    launches += 1
+                    placed = True
+                    rep = report(name, c["devices"].get(name, {}))  # fresh reading right after the launch
+                    if rep:
+                        self.reports[name] = rep
+                    else:
+                        self.reports.pop(name, None)
+                    break  # one piece at a time; next pass re-checks memory before sending another
+                failed.add(j["id"])
+            if placed:
+                continue
+            if all(j["id"] in failed for j in queued):
+                return launches  # nothing left worth waiting for this tick
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return launches
+            # Only wait when at least one live worker could free room; with every worker offline or refused
+            # there is nothing to wait for, so leave the pieces queued for the next poll.
+            if wait_s <= 0 or not self.has_live_worker(c, include_dropped=True):
+                return launches
+            time.sleep(min(wait_s, remaining))  # never sleep past the wait deadline
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return launches
+            self.refresh_reports(c, only_alive=True, wait_candidates=True, timeout_s=left)
+
+    def dispatch_ready(self, c, live_cfg_from_file=False):
+        """Dispatch queued pieces to whichever worker has room, using the live RAM reading and the 92% gate.
+
+        Default (config batch_launch false or absent, matching the real_ram_only rule
+        dispatch_one_at_a_time = true): pieces are dispatched one at a time; after each launch that worker's
+        RAM is read again before the next launch decision, and only a real live reading at or above the 92%
+        gate stops new launches. With config batch_launch true: each pass batches every eligible queued
+        piece per worker into one concurrent launch_batch() (all pushes in parallel, one RAM reading per
+        worker after the batch); if the real reading is still under 92% the next batch launches at once.
+        Never adds pending/projected RAM, never subtracts a reserve and never applies an avoid lock. When no
+        worker has room, a short bounded wait re-reads memory so the next piece leaves the moment room opens
+        instead of sitting queued.
+        """
+        if not c.get("batch_launch", False):
+            return self._dispatch_one_at_a_time(c, live_cfg_from_file=live_cfg_from_file)
+        wait_s = max(0.0, _num(c.get("dispatch_wait_s"), DISPATCH_WAIT_S))
+        wait_max = min(max(0.0, _num(c.get("dispatch_wait_max_s"), DISPATCH_WAIT_MAX_S)), 30.0)
+        deadline = time.monotonic() + wait_max
+        launches = 0
+        failed_ids = set()
+        while True:
+            queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
+                            key=lambda x: x.get("queued_at", 0))
+            if not queued:
+                return launches
+            # Batch every eligible queued piece for each worker in this pass (no RAM projection: use the live
+            # reading we have, respecting only the hard 14-job cap and the 92% gate already checked by can_take).
+            assignments = []
+            extra = {}
+            for j in queued:
+                if j["id"] in failed_ids:
+                    continue  # a push that already failed this tick waits for the next tick, no tight retry
+                name = self._pick_in_batch(c, j, extra)
+                if not name:
+                    continue
+                assignments.append((j, name))
+                extra[name] = extra.get(name, 0) + 1
+            if assignments:
+                n = self.launch_batch(c, assignments)
+                launches += n
+                failed_ids.update(getattr(self, "_batch_failed", []) or [])
+                if n:
+                    # One fresh real RAM reading per worker after the whole batch (parallel), never per piece.
+                    # A worker with a failed push already had its reading dropped; it is re-read on the next
+                    # wait pass or the next tick, never reused stale in this pass.
+                    failed_devs = set(getattr(self, "_batch_failed_devices", []) or [])
+                    names = sorted({name for _j, name in assignments if name not in failed_devs})
+                    if names:
+                        self.refresh_reports(c, names)
+                    continue
+                if getattr(self, "_batch_failed", None):
+                    return launches  # push failure, not RAM: let the next tick retry
+                # Nothing was prepared or launched (dropped, cap, refused device): do not spin on the
+                # same jobs until the wait deadline; the next tick re-reads them.
+                return launches
+            if failed_ids and not assignments:
+                return launches  # the only queued jobs left failed their push this tick: next tick
+            if time.monotonic() >= deadline:
+                return launches
+            if wait_s <= 0 or not self.has_live_worker(c, include_dropped=True):
+                return launches
+            time.sleep(min(wait_s, max(0.0, deadline - time.monotonic())))
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return launches
+            self.refresh_reports(c, only_alive=True, wait_candidates=True, timeout_s=left)
+
+    def tick(self):
+        c = cfg()
+        self.refresh_reports(c)
         paused = PAUSED.exists()
         if not paused:
             self.reconcile_retries(c)
             self.normalize_proto_briefs()
             self.intake(c)
+            self.adopt_orphans(c)
             self.check_drops(c)
         self.collect(c)
         active = c.get("enabled", True) and not (BASE / "STOP").exists() and not paused
         if active:
             self.enforce_attempt_cap(c)
-            for j in sorted([x for x in self.jobs.values() if x["state"] == "queued"], key=lambda x: x["queued_at"]):
-                name = self.pick(c, j)
-                if not name:
-                    continue  # no room for this one right now; later jobs may still fit on another device
-                if self.launch(c, j, name):
-                    rep = report(name, c["devices"][name])  # fresh reading right after launch
-                    if rep:
-                        self.reports[name] = rep
-                    else:
-                        self.reports.pop(name, None)
+            self.dispatch_ready(c, live_cfg_from_file=True)
+        paused = paused or PAUSED.exists()  # PAUSED may appear during the dispatch wait; do not review then
         if not paused:
             try:
                 self.review(c)
             except Exception as e:
                 log(f"REVIEW-ERR {e!r}")
         # dashboard
-        lines = {n: (f"{r['ram']}% RAM, {sum(1 for j in self.jobs.values() if j['state']=='running' and j.get('device')==n)} jobs"
+        lines = {n: (f"{r.get('ram', '?')}% RAM, {sum(1 for j in self.jobs.values() if j['state']=='running' and j.get('device')==n)} jobs"
                      if (r := self.reports.get(n)) else "offline") for n in c["devices"]}
         q = sum(1 for j in self.jobs.values() if j["state"] == "queued")
         sj(SHARED / "device-router-status.json", {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "enabled": active,
@@ -1081,10 +1834,71 @@ class D:
             slack(c, "[device-router] " + " | ".join(f"{n.upper()}: {v}" for n, v in lines.items()) + f" | queued: {q}")
         # forget finished jobs after 3 days
         for jid, j in list(self.jobs.items()):
-            if j["state"] in ("done", "failed", "cancelled", "superseded", "ready-for-qa", "review-failed") and time.time() - j.get("ended", j["queued_at"]) > 3 * 86400:
+            if j["state"] in ("done", "failed", "cancelled", "superseded", "ready-for-qa", "review-failed", NEEDS_FIX_STATE) and time.time() - j.get("ended", j["queued_at"]) > 3 * 86400:
                 self.jobs.pop(jid)
         self.save()
         return c
+
+
+def has_queued_work(jobs):
+    """True when any piece is queued or a brief file is waiting in the queue folder."""
+    return (any(j.get("state") == "queued" for j in jobs) or any(QUEUE.glob("*.md"))
+            or any(syncthing_tmp_recoverable(p)
+                   for p in QUEUE.glob(SYNCTHING_TMP_PREFIX + "*")))
+
+
+def loop_delay(c, queued, running, idle_streak=0):
+    """Seconds to sleep after a dispatcher tick.
+
+    Queued work: only a tiny yield (poll_queued_s), so the loop is tight and the next piece launches as
+    soon as capacity is free. Running work but nothing queued: poll_busy_s. Truly empty: short backoff
+    starting at poll_idle_min_s, doubling each empty tick, capped at poll_s.
+    """
+    if queued:
+        return max(0.0, float(c.get("poll_queued_s", POLL_QUEUED_S)))
+    if running:
+        return max(0.0, float(c.get("poll_busy_s", 1)))
+    base = max(0.0, float(c.get("poll_idle_min_s", POLL_IDLE_MIN_S)))
+    cap = max(base, float(c.get("poll_s", 5)))
+    return min(cap, base * (2 ** min(max(0, int(idle_streak)), 16)))
+
+
+def run_loop(d, sleep=time.sleep, max_steps=None, no_progress_cap=60, no_progress_s=0.25):
+    """Dispatcher main loop: tick, then sleep loop_delay(...). max_steps is for tests.
+
+    Fast path: while queued work exists the loop yields only poll_queued_s (0.05 s). If that many
+    consecutive queued ticks (default 60, about 3 s) make no state change at all (for example a
+    queued piece that no device can take), the yield rises to no_progress_s (0.25 s) until a state
+    change happens, so an unplaceable queue cannot spin the tick at 20 per second for hours.
+    A live full worker is already covered by dispatch_ready's bounded 5 s wait loop.
+    """
+    idle_streak = 0
+    no_progress = 0
+    steps = 0
+    while max_steps is None or steps < max_steps:
+        before = tuple(sorted((str(k), j.get("state"), j.get("started"))
+                              for k, j in d.jobs.items()))
+        try:
+            c = d.tick()
+        except Exception as e:
+            log(f"TICK-ERR {e!r}")
+            c = DEFAULT_CFG
+        after = tuple(sorted((str(k), j.get("state"), j.get("started"))
+                             for k, j in d.jobs.items()))
+        # Kill switch (config disabled, STOP file or PAUSED): back off like an empty queue, never hot-loop.
+        active = c.get("enabled", True) and not (BASE / "STOP").exists() and not PAUSED.exists()
+        queued = active and has_queued_work(d.jobs.values())
+        running = active and any(j.get("state") == "running" for j in d.jobs.values())
+        delay = loop_delay(c, queued, running, idle_streak)
+        no_progress = no_progress + 1 if (queued and after == before) else 0
+        if queued and no_progress > no_progress_cap:
+            delay = max(delay, no_progress_s)
+        idle_streak = 0 if (queued or running) else idle_streak + 1
+        steps += 1
+        if max_steps is not None and steps >= max_steps:
+            break
+        sleep(delay)
+    return d
 
 
 def main():
@@ -1099,14 +1913,7 @@ def main():
     sj(lock, {"pid": os.getpid()})
     d = D()
     log("dispatcher started pid=%d" % os.getpid())
-    while True:
-        try:
-            c = d.tick()
-        except Exception as e:
-            log(f"TICK-ERR {e!r}")
-            c = DEFAULT_CFG
-        busy = any(j["state"] == "queued" for j in d.jobs.values()) or any(QUEUE.glob("*.md"))
-        time.sleep(c.get("poll_busy_s", 1) if busy else c.get("poll_s", 5))
+    run_loop(d)
 
 
 if __name__ == "__main__":

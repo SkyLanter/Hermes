@@ -2,7 +2,8 @@
 """Hermes -> orchestrator handoff. LIVE (one orchestrator, Dec 22).
 
 Writes one instruction file, starts the orchestrator detached, and returns at once.
-A scheduled tick of orchestrator.py is still required as the backstop.
+The self-looping orch_loop.py watches the inbox and plans the handoff within seconds;
+its watchdog fallback (orch_loop.py --watchdog) covers the loop being down.
 """
 import argparse, datetime, hashlib, json, os, re, subprocess, sys
 from pathlib import Path
@@ -115,7 +116,7 @@ def main():
     od = root / "orchestrator"
     (od / "inbox").mkdir(parents=True, exist_ok=True)
     parts = [p.strip() for p in a.parts.split("|") if p.strip()]
-    norm = json.dumps([" ".join(a.goal.lower().split()), [p.lower() for p in parts]])
+    norm = json.dumps([" ".join(a.goal.lower().split()), [" ".join(p.lower().split()) for p in parts]])
     fp = hashlib.sha1(norm.encode()).hexdigest()
     key = (a.idem_key or "").strip()
     lock = handoff_lock(od)

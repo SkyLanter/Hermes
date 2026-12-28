@@ -1,0 +1,22 @@
+[package]
+name = "wise-spend"
+version = "0.1.0"
+edition = "2021"
+description = "Token-wise spending planner for Hermes turns: zero or one lookup for trivia, batched independent reads, PT-stamped status cache, heavy checks only on real failure signals (staged prebuild, not installed)"
+license = "MIT"
+
+[lib]
+name = "wise_spend"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wise-spend"
+path = "src/main.rs"
+
+# Reuses the std-only JSON value and Pacific time helpers already in this repo.
+# No external crates, so the crate builds offline.
+[dependencies]
+wake-collector = { path = "../hermes-wake/collector" }
+
+[profile.test]
+opt-level = 0

@@ -156,6 +156,7 @@ class WakeNote:
     background: list[BackgroundItem] = field(default_factory=list)
     session_notes: list[SessionNote] = field(default_factory=list)
     raw_sections: dict = field(default_factory=dict)
+    extra_blocks: list[list[str]] = field(default_factory=list)
 
 
 @dataclass
@@ -625,15 +626,30 @@ def merge_parse(text: str, updated: str = "", today: Optional[date] = None):
         end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), 0)
         lines = lines[end + 1:]
     sections, cur = {}, None
+    pre, extra, cur_extra = [], [], None
     for ln in lines:
         if ln.startswith("## "):
             title = _SECTION_ALIASES.get(ln[3:].strip().lower())
-            cur = sections.setdefault(title, []) if title in SECTION_TITLES else None
+            if title in SECTION_TITLES:
+                cur = sections.setdefault(title, [])
+                cur_extra = None
+            else:
+                cur = None
+                cur_extra = [ln]
+                extra.append(cur_extra)
         elif cur is not None:
             cur.append(ln)
+        elif cur_extra is not None:
+            cur_extra.append(ln)
+        else:
+            pre.append(ln)
     if not sections and _trim_raw(lines):  # no known section at all: keep the whole text
         sections["Last Session Notes"] = lines
+        pre, extra = [], []
     note = WakeNote(schema=SCHEMA, updated=updated or fmt_stamp(localize(None)))
+    if _trim_raw(pre):
+        note.raw_sections["__preamble__"] = _trim_raw(pre)
+    note.extra_blocks = [_trim_raw(b) for b in extra if _trim_raw(b)]
     for title, fn, attr in _RAW_PARSERS:
         raw = sections.get(title) or []
         try:
@@ -729,6 +745,9 @@ def render_sections(note: WakeNote) -> str:
     """Body sections only, canonical order, todos sorted. No frontmatter."""
     out: list[str] = []
     raw = note.raw_sections
+    if raw.get("__preamble__"):
+        out.extend(raw["__preamble__"])
+        out.append("")
     out.append("## Priority Todos")
     out.extend(raw["Priority Todos"] if raw.get("Priority Todos")
                else (_render_todo(t) for t in sort_todos(note.todos)))
@@ -746,6 +765,9 @@ def render_sections(note: WakeNote) -> str:
     for s in note.session_notes:
         out.append(f"### {_one_line(s.heading)}")
         out.extend(s.body)
+    for block in note.extra_blocks or []:
+        out.append("")
+        out.extend(block)
     return "\n".join(out).rstrip() + "\n"
 
 
@@ -839,7 +861,8 @@ def prepare_for_write(note: WakeNote, *, today: date, warnings: list[str]) -> tu
     prepared = WakeNote(schema=SCHEMA, updated=note.updated, updated_by=note.updated_by,
                         session_id=note.session_id, todos=sort_todos(kept_todos),
                         details=kept_details, background=kept_bg, session_notes=sessions,
-                        raw_sections=dict(note.raw_sections))
+                        raw_sections=dict(note.raw_sections),
+                        extra_blocks=[list(b) for b in note.extra_blocks or []])
     return prepared, pruned_todos, pruned_bg, pruned_sessions
 
 
@@ -898,6 +921,20 @@ def _atomic_write(path: Path, text: str) -> int:
         os.fsync(fh.fileno())
     os.replace(tmp, path)
     return len(data)
+
+
+def _existing_backup_matching(path: Path, raw: bytes):
+    """Return an existing sibling corrupt-backup with identical bytes, else None (no duplicate backups)."""
+    try:
+        for cand in sorted(path.parent.glob(path.name + ".corrupt-*.bak")):
+            try:
+                if cand.is_file() and cand.read_bytes() == raw:
+                    return cand
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return None
 
 
 def _backup_path_for(path: Path, tz: timezone, now: datetime) -> Path:
@@ -1009,12 +1046,31 @@ def load_note(path: str | os.PathLike, *, now: Optional[datetime] = None,
                                   warnings=["merged note: free text kept as-is"])
     if note is not None:
         return NoteReadResult(path=str(p), status="ok", note=note)
+    if merge and note is None:
+        # Merge-mode readers (the wake plugin) never rebuild over existing bytes:
+        # the corrupt bytes are backed up, the note is left untouched so no section
+        # text is lost, and the caller sees note=None (nothing is written over it).
+        backup_path = None
+        existing_bp = _existing_backup_matching(p, raw)
+        if existing_bp is not None:
+            backup_path = str(existing_bp)
+        else:
+            try:
+                bp = _backup_path_for(p, tz, dt)
+                bp.write_bytes(raw)
+                backup_path = str(bp)
+            except OSError as exc:
+                warnings.append(f"backup failed: {exc}")
+        warnings.append(f"kept existing note untouched: {reason or 'unreadable'}")
+        return NoteReadResult(path=str(p), status="corrupt", note=None, warnings=warnings,
+                              backup_path=backup_path)
 
     if not recover:
         raise NoteSchemaError(f"invalid note {p}: {reason}")
 
-    bp = _backup_path_for(p, tz, dt)
+    backup_path = None
     try:
+        bp = _backup_path_for(p, tz, dt)
         bp.write_bytes(raw)
         backup_path = str(bp)
     except OSError as exc:
@@ -1027,6 +1083,118 @@ def load_note(path: str | os.PathLike, *, now: Optional[datetime] = None,
         raise NoteLocked(f"could not rebuild corrupt note, lock held: {p}")
     return NoteReadResult(path=str(p), status="rebuilt_corrupt", note=res.note or clean,
                           warnings=warnings, backup_path=backup_path)
+
+
+def _sn_key(x):
+    return (str(x.heading).strip(), tuple(str(y) for y in x.body))
+
+
+def _is_timer_note(x):
+    return str(x.heading).strip().endswith("(timer)")
+
+
+def _is_quiet_timer_update(base_body, add_body):
+    """True when add_body is the base timer body plus one appended line, capped at 12 lines
+    (the quiet-tick rewrite done in WakeNoteAdapter.record_wake)."""
+    b = [str(y) for y in base_body]
+    a = [str(y) for y in add_body]
+    if not a:
+        return False
+    if a == b:
+        return True
+    if len(a) <= 1:
+        return False
+    return a[:-1] == b[-(len(a) - 1):]
+
+
+def merge_notes(base: WakeNote, add: WakeNote) -> WakeNote:
+    """Union two notes: base (from disk) wins, structured items from add are added by id.
+
+    The disk copy is authoritative for existing ids: an in-memory change to an existing todo,
+    detail or background item (for example checking a todo off) is not written, only new ids
+    and new session notes are appended. That fits the wake plugin's append-only session notes.
+    """
+    out = WakeNote(
+        schema=base.schema, updated=base.updated, updated_by=base.updated_by,
+        session_id=base.session_id,
+        todos=[replace(t) for t in base.todos],
+        details=[replace(d, steps=list(d.steps), links=list(d.links),
+                         guardrails=list(d.guardrails)) for d in base.details],
+        background=[replace(b) for b in base.background],
+        session_notes=[SessionNote(x.heading, list(x.body)) for x in base.session_notes],
+        raw_sections={k: list(v) for k, v in (base.raw_sections or {}).items()},
+        extra_blocks=[list(b) for b in (base.extra_blocks or [])],
+    )
+    for attr in ("todos", "details", "background"):
+        seen = {x.id for x in getattr(out, attr)}
+        for x in getattr(add, attr):
+            if x.id not in seen:
+                copy = replace(x)
+                if hasattr(copy, "steps"):
+                    copy = replace(copy, steps=list(copy.steps), links=list(copy.links),
+                                   guardrails=list(copy.guardrails))
+                getattr(out, attr).append(copy)
+                seen.add(x.id)
+    # A quiet timer tick rewrites the trailing "(timer)" session note in memory (same entry, one more
+    # line). Replace the disk copy instead of appending a duplicate timer heading on every tick.
+    if out.session_notes and add.session_notes:
+        b_last, a_last = out.session_notes[-1], add.session_notes[-1]
+        if (_is_timer_note(b_last) and _is_timer_note(a_last)
+                and _is_quiet_timer_update(b_last.body, a_last.body)):
+            out.session_notes[-1] = SessionNote(a_last.heading, list(a_last.body))
+    seen_sn = {_sn_key(x) for x in out.session_notes}
+    for x in add.session_notes:
+        if _sn_key(x) not in seen_sn:
+            out.session_notes.append(SessionNote(x.heading, list(x.body)))
+            seen_sn.add(_sn_key(x))
+    known_raw = set(out.raw_sections)
+    # The canonical sections always exist on the disk note as structured fields: never import an
+    # add raw copy over them, or older free-text bytes would overwrite newer schema-valid disk edits.
+    structured_sections = {"Priority Todos", "Task Details", "Background Info", "Last Session Notes"}
+    for k, v in (add.raw_sections or {}).items():
+        if k not in known_raw and k not in structured_sections and v:
+            out.raw_sections[k] = list(v)
+    if not out.extra_blocks and add.extra_blocks:
+        out.extra_blocks = [list(b) for b in add.extra_blocks]
+    return out
+
+
+def save_note_merging(path: str | os.PathLike, note: WakeNote, *, now: Optional[datetime] = None,
+                      tz: timezone = DEFAULT_TZ, updated_by: Optional[str] = None,
+                      lock_path: Optional[str | os.PathLike] = None,
+                      today: Optional[date] = None) -> WriteResult:
+    """Merge-safe save: re-read the note on disk, merge, then write once atomically.
+
+    Existing section text on disk is never replaced by the in-memory copy. An existing file that
+    cannot be decoded is left byte-for-byte untouched and the write is refused.
+    """
+    p = assert_safe_note_path(path)
+    dt = localize(now, tz)
+    use_today = today or dt.date()
+    existing = b""
+    if p.exists():
+        try:
+            existing = p.read_bytes()
+        except OSError as exc:
+            return WriteResult(ok=False, path=str(p), updated=fmt_stamp(dt),
+                               reason=f"existing_unreadable: {exc}")
+    if not existing.strip():
+        base = None
+    else:
+        try:
+            text = existing.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            return WriteResult(ok=False, path=str(p), updated=fmt_stamp(dt),
+                               reason=f"existing_unreadable: {exc}")
+        try:
+            base = parse_note(text, today=use_today)
+        except NoteSchemaError:
+            base, _merged = merge_parse(text, updated=fmt_stamp(dt), today=use_today)
+    if base is None:
+        return save_note(p, note, now=dt, tz=tz, updated_by=updated_by,
+                         lock_path=lock_path, today=use_today)
+    return save_note(p, merge_notes(base, note), now=dt, tz=tz, updated_by=updated_by,
+                     lock_path=lock_path, today=use_today)
 
 
 # --------------------------------------------------------------------------- #

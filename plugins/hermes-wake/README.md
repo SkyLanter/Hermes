@@ -120,6 +120,45 @@ JOBS.md flags, FLEET.md devices (the Updated line and volatile counters are nois
 and limit changes. Quiet hours exempt broken changes (`quiet_exemption:broken`) as well as
 finished reports and due items. Tests: 42 cases in `tests/test_wake_signals.py`.
 
+## Wake progress reporting to Boss without being asked
+
+The wake is event-driven: it tells Boss one short plain line only when the state changed since
+the last wake (a new problem, a fix started, something fixed, or an open PR reviewed, merged or
+blocked). When nothing changed the timer path is suppressed as `no_change` and nothing is sent.
+Why the old wake never reached the chat: its prompt told the turn to reply `[SILENT]` when it
+felt nothing was worth telling, and the gateway drops machinery turns that end with that silence
+token. The fix in code forbids the silence token, embeds the exact required plain line in the
+prompt and meta (`boss_line`), and returns `suppressed: repeat_state` when the persisted
+`last_report_marker` matches the last delivered state, so a repeated state stays silent across
+restarts. Repeat suppression applies only to timer state wakes; nudge and restart wakes are
+keyed by their own event id and always fire. Event lines come from a fixed phrase table
+(`boss_event_line`), never raw report text, so ids, paths, costs and token counts cannot leak.
+The phrases are: "something went wrong" for a problem or failed step, "I am fixing it" for a
+fix started, "it is fixed", "a pull request was reviewed", "a pull request went through" (only
+the word merged), "a pull request is blocked". Only finished outcomes count, so "needs",
+"pending", "requested" and "will be" lines stay empty. Job handoff and result nudges produce no
+Boss event line and the prompt then allows an [SILENT] reply. The repeat marker also hashes the
+normalized snapshot, so two different states that share the same change text both fire. When
+more than three phrases apply, failures and fixes are kept first. Tests:
+`tests/test_wake_event_report.py`
+(changed state emits the plain line, unchanged state emits nothing, marker persistence, no
+leaks, distinct nudge events both fire) and `tests/test_wake_progress.py`.
+
+Every fired wake still must tell Boss something, even when he did not ask:
+- the wake prompt names the progress point and requires the reply to open with ONE short plain
+  line about what changed or what the wake did (a merge, a verdict, a block, queue movement),
+  with no ids, paths, costs or lists. It also forbids `[SILENT]` on that turn, so the hidden
+  wake turn cannot end on the silence token the gateway drops for machinery turns.
+- a refused or dropped sink no longer consumes the wake: `_fire` leaves the baseline and the
+  nudge event pending (keeping the event's original kind), returns `suppressed: delivery_failed`
+  with `delivery_error` and `retry_in`, and retries with a doubling backoff from
+  `delivery_retry_seconds` (60 s, 120 s, 240 s, capped at 900 s). `CtxHost` records
+  `last_error` and `refused` when a core lacks the hidden seam instead of treating the wake as
+  delivered.
+- `tests/test_wake_progress.py` is a contract test: its simulated wake turn reads the
+  progress point from the prompt and echoes it, and the test asserts the prompt requires one
+  plain line, forbids `[SILENT]` on that turn, and emits the line.
+
 ## Nudge poll cache caveat
 
 The RESULTS headings cache in `FileNudgeSource` keys on `(mtime_ns, size)`. A same-length
