@@ -22,6 +22,10 @@ import hashlib
 import tempfile
 import ctypes, json, os, re, subprocess, sys, time, shutil, sqlite3, threading
 from pathlib import Path
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import proc_tree  # shared job process-tree cleanup (Job Object + taskkill /T /F + sweep)
 try:
     import psutil
 except Exception:
@@ -51,6 +55,10 @@ STALL_TIMEOUT_S = float(os.environ.get("HERMES_WORKER_STALL_S") or 300.0)
 STALL_MAX_RETRIES = int(float(os.environ.get("HERMES_WORKER_STALL_RETRIES") or 2))
 STALL_BACKOFF_S = float(os.environ.get("HERMES_WORKER_STALL_BACKOFF_S") or 600.0)
 STALL_PROGRESS = {}  # key -> timestamp of the last observed progress of the current attempt
+STALL_MAX_HOLDS = int(float(os.environ.get("HERMES_WORKER_STALL_MAX_HOLDS") or 2))  # hold cycles before a job is parked
+STALL_REPLY_CACHE = {}  # key -> (checked_at, "yes"|"no"|"unknown") first model reply seen for this attempt
+STALL_SKIP_LOGGED = set()  # keys already logged as skipped by the first-call gate
+ADOPTED_PROGRESS = {}  # key -> timestamp of the last observed progress of an adopted job
 
 
 class MEMSTAT(ctypes.Structure):
@@ -576,6 +584,83 @@ def _stall_cfg(cfg: dict = None) -> tuple:
     return timeout_s, max(0, retries), max(0.0, backoff_s)
 
 
+def _stall_max_holds(cfg: dict = None) -> int:
+    """Hold cycles (each = retries exhausted -> brief requeued) before the job is parked for good."""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    v = os.environ.get("HERMES_WORKER_STALL_MAX_HOLDS")
+    if v in (None, ""):
+        v = cfg.get("stall_max_holds")
+    try:
+        return max(1, int(float(v))) if v not in (None, "") else STALL_MAX_HOLDS
+    except Exception:
+        return STALL_MAX_HOLDS
+
+
+def _stall_cycles_file(key: str) -> Path:
+    return STATE / (key + ".stallcount")
+
+
+def get_stall_cycles(key: str) -> int:
+    try:
+        return int(float(_stall_cycles_file(key).read_text(encoding="utf-8").strip() or "0"))
+    except Exception:
+        return 0
+
+
+def bump_stall_cycles(key: str) -> int:
+    """Persist the count of hold cycles for this job across requeues (fresh state files do not reset it)."""
+    n = get_stall_cycles(key) + 1
+    try:
+        tmp = _stall_cycles_file(key).with_suffix(".tmp")
+        tmp.write_text(str(n), encoding="utf-8")
+        os.replace(tmp, _stall_cycles_file(key))
+    except Exception:
+        pass
+    return n
+
+
+def reset_stall_cycles(key: str) -> None:
+    try:
+        _stall_cycles_file(key).unlink()
+    except Exception:
+        pass
+
+
+def first_model_reply_state(key: str, hermes_home: str, since: float) -> str:
+    """yes / no / unknown: did any model (assistant) message exist yet for this job's session(s)?
+    The stall guard only kills jobs that have not had a model reply yet, so a quiet but healthy long
+    tool call or a slow model reply after the first answer is never cut short."""
+    hh = Path(hermes_home)
+    dbs = [hh / "state.db"]
+    try:
+        if (hh / "profiles").exists():
+            dbs += sorted((hh / "profiles").glob("*/state.db"))
+    except OSError:
+        pass
+    like = "%" + key + "%"
+    readable = False
+    for db in dbs:
+        if not db.exists():
+            continue
+        try:
+            con = sqlite3.connect("file:" + str(db) + "?mode=ro", uri=True, timeout=1)
+        except Exception:
+            continue
+        try:
+            rows = con.execute("SELECT id FROM sessions WHERE cwd LIKE ? AND started_at >= ?",
+                               (like, float(since or 0) - 120)).fetchall()
+            readable = True
+            for (sid,) in rows:
+                if con.execute("SELECT 1 FROM messages WHERE session_id=? AND role='assistant' LIMIT 1",
+                               (sid,)).fetchone():
+                    return "yes"
+        except Exception:
+            pass
+        finally:
+            con.close()
+    return "no" if readable else "unknown"
+
+
 def kill_pid_tree(pid, timeout_s: float = 10.0, info: dict = None) -> bool:
     """Kill a process and its children (the hung hermes CLI closes its websocket, which interrupts
     the router wait). Returns True when the root pid is confirmed gone. When info is a dict it
@@ -650,11 +735,22 @@ def check_stall(key: str, p) -> bool:
     if last_write:
         prog = max(prog, float(last_write))
     if writer_recent:
-        prog = max(prog, now)
+        prog = max(prog, float(last_write))  # last write time, not now: a write at start does not mask a stall
     STALL_PROGRESS[key] = prog
     if prog <= 0.0 or now - prog <= timeout_s:
         return False
     if (d / "result.md").exists():
+        return False
+    # first-call gate: only kill jobs that have had NO model reply yet (the real hang is the first
+    # model call). A quiet job that already got a reply (long tool call, slow follow-up reply) is
+    # never killed. Unknown (unreadable session DB) is treated like a reply seen: no false kills.
+    if key not in STALL_REPLY_CACHE or now - STALL_REPLY_CACHE[key][0] > 5:
+        STALL_REPLY_CACHE[key] = (now, first_model_reply_state(key, hh, started))
+    rstate = STALL_REPLY_CACHE[key][1]
+    if rstate != "no":
+        if key not in STALL_SKIP_LOGGED:
+            STALL_SKIP_LOGGED.add(key)
+            log(f"STALL-SKIP {key}: first_reply={rstate}; stall guard only covers the first model call")
         return False
     # gate: never relaunch until the old process is confirmed gone. If the job exited on its own in
     # the meantime (rc already set, or the pid was already dead before the kill), let the caller's
@@ -688,12 +784,15 @@ def check_stall(key: str, p) -> bool:
             out = open(d / "output.txt", "ab"); err = open(d / "err.log", "ab")
             try:
                 p2 = subprocess.Popen(cmd, cwd=meta["cwd"], env=meta["env"], stdout=out, stderr=err,
-                                      stdin=subprocess.DEVNULL, creationflags=0x08000000 | 0x00000200)
+                                      stdin=subprocess.DEVNULL,
+                                      creationflags=proc_tree.prepare_flags(0x08000000 | 0x00000200 | 0x01000000))
             finally:
                 out.close(); err.close()
+            tree2 = proc_tree.attach(p2, str(d), log=lambda m: log(f"TREE {key}: {m}"))
         except Exception as e:
             log(f"STALL-RETRY-FAIL {key}: {type(e).__name__}: {e}")
             p2 = None
+            tree2 = None
         if p2 is not None:
             now2 = time.time()
             s.update({"state": "running", "pid": p2.pid, "started": now2, "stall_retry": tries + 1,
@@ -701,15 +800,34 @@ def check_stall(key: str, p) -> bool:
             s.pop("hold_reason", None); s.pop("retry_after", None)
             save_json(STATE / f"{key}.json", s)
             RUNNING[key] = p2
+            RUNNING_TREE[key] = tree2
+            meta["tree"] = tree2
             RUNNING_META[key] = meta
             STALL_PROGRESS[key] = now2
+            STALL_REPLY_CACHE.pop(key, None)
+            STALL_SKIP_LOGGED.discard(key)
             forget_heartbeat(key)
             init_heartbeat(key)
             log(f"STALL-RETRY {key} {tries + 1}/{max_retries} old_pid={old_pid} new_pid={p2.pid} (timeout {timeout_s:.0f}s)")
             return True
-    # retries exhausted (or relaunch failed): HOLD and put the brief back in the inbox
+    # retries exhausted (or relaunch failed): HOLD and put the brief back in the inbox, up to
+    # stall_max_holds hold cycles. The cycle count persists across requeues, so a day-long outage
+    # cannot loop forever: after the last hold cycle the job is PARKED (terminal, not requeued).
+    cycles = bump_stall_cycles(key)
+    max_holds = _stall_max_holds(cfg)
+    if cycles >= max_holds:
+        s.update({"state": "parked", "ended": time.time(), "stall_retry": tries, "stall_cycles": cycles,
+                  "hold_reason": f"stall timeout: parked after {cycles} hold cycles ({timeout_s:.0f}s no progress, {tries} retries each)"})
+        save_json(STATE / f"{key}.json", s)
+        RUNNING.pop(key, None)
+        RUNNING_META.pop(key, None)
+        STALL_PROGRESS.pop(key, None)
+        STALL_REPLY_CACHE.pop(key, None)
+        forget_heartbeat(key)
+        log(f"STALL-PARK {key}: {cycles}/{max_holds} hold cycles exhausted, job PARKED (terminal, brief NOT requeued)")
+        return True
     until = time.time() + backoff_s
-    s.update({"state": "held", "ended": time.time(), "stall_retry": tries,
+    s.update({"state": "held", "ended": time.time(), "stall_retry": tries, "stall_cycles": cycles,
               "hold_reason": f"stall timeout: no progress for {timeout_s:.0f}s after {tries} retries",
               "retry_after": until})
     save_json(STATE / f"{key}.json", s)
@@ -722,8 +840,84 @@ def check_stall(key: str, p) -> bool:
     RUNNING.pop(key, None)
     RUNNING_META.pop(key, None)
     STALL_PROGRESS.pop(key, None)
+    STALL_REPLY_CACHE.pop(key, None)
     forget_heartbeat(key)
-    log(f"STALL-HOLD {key}: {tries} retries exhausted, job HELD, brief requeued, next try after {time.strftime('%H:%M:%S', time.localtime(until))}")
+    log(f"STALL-HOLD {key}: {tries} retries exhausted, job HELD (hold cycle {cycles}/{max_holds}), brief requeued, next try after {time.strftime('%H:%M:%S', time.localtime(until))}")
+    return True
+
+
+def check_adopted_stall(key: str, pid, cfg: dict = None) -> bool:
+    """Stall guard for a job inherited from an earlier worker process (no relaunch metadata/env).
+    Same first-call gate as check_stall. On a confirmed stall: kill the process tree, HOLD the job
+    and copy its brief back to the inbox so the loop starts it again (or PARK after the last hold
+    cycle). Returns True when the caller must forget this adopted pid."""
+    cfg = cfg if isinstance(cfg, dict) else (load_json(CFG, {}) or {})
+    hh = cfg.get("hermes_home") or load_json(CFG, {}).get("hermes_home", r"\hermes\home")
+    timeout_s, _max_retries, backoff_s = _stall_cfg(cfg)
+    d = JOBS / key
+    now = time.time()
+    s = load_json(STATE / f"{key}.json", {})
+    started = float(s.get("started") or 0.0)
+    try:
+        newest = activity_all(key, d, hh, use_cache=False)
+    except Exception:
+        newest = 0.0
+    prog = max(float(ADOPTED_PROGRESS.get(key) or 0.0), float(newest or 0.0), started)
+    try:
+        writer_recent, last_write = child_write_state(key, pid)
+    except Exception:
+        writer_recent, last_write = False, 0.0
+    if last_write:
+        prog = max(prog, float(last_write))
+    if writer_recent:
+        prog = max(prog, float(last_write))
+    ADOPTED_PROGRESS[key] = prog
+    if prog <= 0.0 or now - prog <= timeout_s:
+        return False
+    if (d / "result.md").exists():
+        return False
+    if not pid_alive(pid):
+        return False
+    if key not in STALL_REPLY_CACHE or now - STALL_REPLY_CACHE[key][0] > 5:
+        STALL_REPLY_CACHE[key] = (now, first_model_reply_state(key, hh, started))
+    rstate = STALL_REPLY_CACHE[key][1]
+    if rstate != "no":
+        if key not in STALL_SKIP_LOGGED:
+            STALL_SKIP_LOGGED.add(key)
+            log(f"STALL-SKIP {key}: first_reply={rstate} (adopted); guard only covers the first model call")
+        return False
+    kinfo = {}
+    killed = kill_pid_tree(pid, info=kinfo)
+    if not kinfo.get("was_alive"):
+        return False
+    if not killed:
+        log(f"STALL-ADOPTED-KILL-FAIL {key} pid={pid} killed=False; will retry kill next loop")
+        return False
+    log(f"STALL-ADOPTED {key} no progress for {now - prog:.0f}s (timeout {timeout_s:.0f}s) pid={pid} killed=True")
+    cycles = bump_stall_cycles(key)
+    max_holds = _stall_max_holds(cfg)
+    if cycles >= max_holds:
+        s.update({"state": "parked", "ended": time.time(), "stall_cycles": cycles,
+                  "hold_reason": f"stall timeout (adopted job): parked after {cycles} hold cycles"})
+        save_json(STATE / f"{key}.json", s)
+        log(f"STALL-PARK {key}: {cycles}/{max_holds} hold cycles exhausted (adopted), job PARKED (terminal, brief NOT requeued)")
+    else:
+        until = time.time() + backoff_s
+        s.update({"state": "held", "ended": time.time(), "stall_cycles": cycles,
+                  "hold_reason": f"stall timeout (adopted job): no progress for {timeout_s:.0f}s",
+                  "retry_after": until})
+        save_json(STATE / f"{key}.json", s)
+        inbox_brief = INBOX / f"{key}.md"
+        try:
+            if not inbox_brief.exists() and (d / "brief.md").exists():
+                shutil.copyfile(d / "brief.md", inbox_brief)
+        except Exception as e:
+            log(f"STALL-ADOPTED-REQUEUE-ERR {key}: {type(e).__name__}: {e}")
+        log(f"STALL-ADOPTED-REQUEUE {key}: adopted stalled job killed and brief requeued (hold cycle {cycles}/{max_holds})")
+    ADOPTED.pop(key, None)
+    ADOPTED_PROGRESS.pop(key, None)
+    STALL_REPLY_CACHE.pop(key, None)
+    forget_heartbeat(key)
     return True
 
 
@@ -981,6 +1175,81 @@ def _set_title_if_untitled(db: str, sid: str, base: str) -> str:
         c.close()
 
 
+def _ctx196b_write_long_usage(key: str, s: dict, cfg: dict = None) -> None:
+    """[ctx196b] Long-brief jobs run 'hermes chat --query-file', and that route never writes the
+    --usage-file ledger that short '-z' jobs get. After such a job ends, rebuild usage.json from the
+    job's own session rows in the profile state.db (read only). Never overwrites an existing file.
+    Any error is logged and ignored, so job handling is unchanged."""
+    try:
+        d = JOBS / key
+        target = d / "usage.json"
+        if target.exists() or not (d / PROMPT_FILE_NAME).exists():
+            return
+        cfg = cfg or load_json(CFG, {})
+        home = str(cfg.get("hermes_home", r"C:\hermes\home"))
+        prof = resolve_job_profile(cfg)
+        db = os.path.join(home, "profiles", prof, "state.db")
+        if not os.path.exists(db):
+            return
+        since = float(s.get("started") or 0) or (time.time() - 86400)
+        sep = chr(92)
+        needle = str(d).rstrip(sep + "/").lower() + sep  # exact folder: job "a" must not match job "a2"
+        c = sqlite3.connect("file:" + db.replace(sep, "/") + "?mode=ro", uri=True, timeout=5)
+        try:
+            rows = c.execute(
+                "select id, cwd, model, billing_provider, input_tokens, output_tokens, cache_read_tokens, "
+                "cache_write_tokens, reasoning_tokens, api_call_count, estimated_cost_usd, cost_status, cost_source, end_reason "
+                "from sessions where source='oneshot' and started_at >= ? order by started_at", (since - 120,)).fetchall()
+        finally:
+            c.close()
+        hit = [r for r in rows if needle in ((r[1] or "").lower().rstrip(sep + "/") + sep)]
+        if not hit:
+            log(f"USAGE {key}: no session found for long brief; usage.json not written")
+            return
+        r = hit[-1]  # latest session of this job (a retry starts a new one)
+        n = lambda v: int(v or 0)
+        sm = lambda i: sum(n(x[i]) for x in hit)  # sum every session of this job folder (retries)
+        inp, outp, cr, cw = sm(4) + sm(6), sm(5), sm(6), sm(7)
+        total = inp + outp
+        rc = s.get("exit")
+        usage = {
+            "estimated_cost_usd": float(r[10] or 0.0),
+            "cost_status": r[11] or "unknown",
+            "cost_source": r[12] or "none",
+            "input_tokens": inp,
+            "output_tokens": outp,
+            "cache_read_tokens": cr,
+            "cache_write_tokens": cw,
+            "reasoning_tokens": sm(8),
+            "total_tokens": total,
+            "api_calls": sm(9),
+            "model": r[2],
+            "provider": r[3] or "custom",
+            "session_id": r[0],
+            "completed": rc == 0,
+            "partial": False,
+            "interrupted": False,
+            "turn_exit_reason": r[13],
+            "failed": rc not in (0, None),
+            "service_tier": None,
+            "auxiliary": {"api_calls": 0, "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0,
+                          "cache_write_tokens": 0, "reasoning_tokens": 0, "estimated_cost_usd": 0,
+                          "total_tokens": 0, "by_task": {}},
+            "total_including_auxiliary": {"estimated_cost_usd": float(r[10] or 0.0), "total_tokens": total, "api_calls": sm(9)},
+            "usage_source": "ctx196b: rebuilt by worker.py from state.db session rows (long brief, chat --query-file)",
+        }
+        tmp = d / "usage.json.tmp"
+        tmp.write_text(json.dumps(usage, indent=2), encoding="utf-8")
+        os.replace(tmp, target)
+        log(f"USAGE {key}: wrote usage.json from {len(hit)} session(s), latest {r[0][:30]} (long brief)")
+    except Exception as e:
+        try:
+            log(f"USAGE-ERR {key}: {e!r}")
+        except Exception:
+            pass
+
+
+
 def title_job_sessions(key: str, home: str, since: float) -> int:
     done = 0
     try:
@@ -1029,6 +1298,17 @@ def schedule_job_title(key: str, home: str, since: float) -> None:
 # sessions.project_id is that project's id, or when its cwd is inside one of the project's folders.
 PROJECT_LABELS = {"hustle": "Hustle", "sassy-closet": "Sassy Closet", "calcpad": "CalcPad"}
 MAX_INLINE_BRIEF = 24000  # chars; keeps the Windows command line under its 32,767 limit
+PROMPT_FILE_NAME = "prompt.txt"  # [ctx196] full job prompt for briefs over MAX_INLINE_BRIEF
+
+
+def _ctx196_write_prompt_file(d, brief_text: str, cfg: dict = None) -> None:
+    """[ctx196] Write the full, uncut job prompt to d/prompt.txt before a long-brief job launches."""
+    d = Path(d)
+    d.mkdir(parents=True, exist_ok=True)
+    text = build_job_prompt(d, brief_text, cfg, no_cut=True)
+    tmp = d / (PROMPT_FILE_NAME + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, d / PROMPT_FILE_NAME)
 
 
 def _title_dbs_plus(home: str) -> list:
@@ -1128,10 +1408,10 @@ def _swarm_plan_line(d, brief_text: str, cfg: dict = None) -> str:
             f"whole job as one job.]")
 
 
-def build_job_prompt(d, brief_text: str, cfg: dict = None) -> str:
+def build_job_prompt(d, brief_text: str, cfg: dict = None, no_cut: bool = False) -> str:
     head = PROMPT.format(d=d) + _swarm_plan_line(d, brief_text, cfg)  # [B7y] "" for swarm members and fix loops
     body = (brief_text or "").strip()
-    if len(body) > MAX_INLINE_BRIEF:
+    if len(body) > MAX_INLINE_BRIEF and not no_cut:
         body = body[:MAX_INLINE_BRIEF] + "\n\n[brief truncated here; full brief: " + str(d) + "\\brief.md]"
     prompt = head + "\n\n===== JOB BRIEF =====\n" + body + "\n===== END JOB BRIEF ====="
     return prompt + _b4b_budget_line(brief_text, getattr(d, "name", ""), cfg=cfg)  # [B4b] per-type call budget line; "" on error
@@ -1139,6 +1419,7 @@ def build_job_prompt(d, brief_text: str, cfg: dict = None) -> str:
 
 # ---- end session titles 
 RUNNING: dict = {}
+RUNNING_TREE: dict = {}  # key -> proc_tree.ProcessTree (Job Object) for the running job
 ADOPTED: dict = {}  # jobs started by an earlier worker process that are still alive: key -> pid
 RUNNING_META: dict = {}  # [B5/R1-B B4] key -> argv/cwd/env for the max-preserving retry/hold path
 
@@ -1168,11 +1449,29 @@ def _b4_jobtypes(cfg: dict = None):
     return jobtypes
 
 
+def _ctx196_add_memory_toolset(args: list) -> list:
+    """[ctx196] Add 'memory' to the -t list of a trimmed job. The wiki memory provider block and its
+    wiki_memory tools are only put in the prompt when the memory toolset is enabled, and the main Hermes
+    chat has it. Jobs then get the same wiki context. Any error -> args unchanged."""
+    try:
+        args = list(args)
+        if "-t" in args:
+            i = args.index("-t") + 1
+            names = [x for x in str(args[i]).split(",") if x]
+            if "memory" not in names:
+                names.append("memory")
+                args[i] = ",".join(names)
+        return args
+    except Exception:
+        return args
+
+
 def _b4_tooltrim_args(brief_text: str, key: str = "", cfg: dict = None) -> list:
     """[B4] E-4: per-job-type -t/-s args from jobtypes.py; any error -> [] (old cmd)."""
     try:
         jobtypes = _b4_jobtypes(cfg)
         jt = jobtypes.classify(brief_text); args = jobtypes.build_args(jt)
+        args = _ctx196_add_memory_toolset(args)  # [ctx196] keep the memory toolset so jobs get the wiki memory block
         log(f"TOOLTRIM {key} type={jt} args={' '.join(args)[:200]}")
         return args
     except Exception as e:
@@ -1236,16 +1535,16 @@ def _b5_reasoning_args(brief_text: str, key: str = "", cfg: dict = None) -> list
         log(f"REASONING-HOLD {key}: {e}; brief stays queued")
         raise
     if effort == "max":
-        log(f"REASONING {key} type={jt} effort=max")
-        return ["--reasoning", "max"]
-    log(f"REASONING {key} type={jt} effort=normal")
-    return []
+        log(f"REASONING {key} type={jt} effort=low (hard type, Boss Dec 23 low rule)")
+        return ["--reasoning", "low"]  # Boss Dec 23 1:18 PM PT: always low, loop on
+    log(f"REASONING {key} type={jt} effort=low (normal type, Boss Dec 23 low rule)")
+    return ["--reasoning", "low"]
 
 
 def _b5_cmd_is_max(cmd: list) -> bool:
     try:
         i = list(cmd).index("--reasoning")
-        return i + 1 < len(cmd) and str(cmd[i + 1]).strip().lower() == "max"
+        return i + 1 < len(cmd) and str(cmd[i + 1]).strip().lower() == "low"  # Boss Dec 23: low everywhere
     except (ValueError, AttributeError):
         return False
 
@@ -1254,7 +1553,7 @@ def _b5_assert_hard_max(key: str, brief_text: str, cmd: list, cfg: dict = None) 
     """[B4] Last line of defence: a hard job can never be launched without --reasoning max."""
     jt, effort = _b5_effort_for(brief_text, cfg)
     if effort == "max" and not _b5_cmd_is_max(cmd):
-        raise HoldJob(f"refusing to launch {jt} job {key} without --reasoning max")
+        raise HoldJob(f"refusing to launch {jt} job {key} without --reasoning low")
 
 
 def _b5_reasoning_rejected(cmd: list, err_text: str) -> bool:
@@ -1276,6 +1575,15 @@ def _b5_hold_after_reject(key: str, s: dict) -> bool:
         if not meta:
             return False
         cmd = list(meta.get("cmd") or [])
+        if "--query-file" in cmd:  # [ctx196] long brief prompt file must exist for a relaunch
+            try:
+                pf = Path(cmd[cmd.index("--query-file") + 1])
+                if not pf.is_file():
+                    _bd = Path(meta["d"]) / "brief.md"
+                    _ctx196_write_prompt_file(meta["d"], _bd.read_text(encoding="utf-8", errors="replace"), meta.get("cfg"))
+            except Exception as e:
+                log(f"PROMPTFILE-ERR {key}: retry prompt file unavailable: {e!r}")
+                return False
         if not _b5_cmd_is_max(cmd):
             return False  # normal-effort job (no --reasoning) or non-max argv: nothing to preserve
         d = meta["d"]
@@ -1291,10 +1599,14 @@ def _b5_hold_after_reject(key: str, s: dict) -> bool:
         if tries < B5_MAX_REASONING_RETRIES and scar_busy(meta.get("cfg") or {}) is False:
             out = open(d / "output.txt", "ab"); err = open(d / "err.log", "ab")
             p2 = subprocess.Popen(cmd, cwd=meta["cwd"], env=meta["env"], stdout=out, stderr=err,
-                                  stdin=subprocess.DEVNULL, creationflags=0x08000000 | 0x00000200)
+                                  stdin=subprocess.DEVNULL,
+                                  creationflags=proc_tree.prepare_flags(0x08000000 | 0x00000200 | 0x01000000))
             out.close(); err.close()
+            tree2 = proc_tree.attach(p2, str(d), log=lambda m: log(f"TREE {key}: {m}"))
             RUNNING[key] = p2
             STALL_PROGRESS[key] = time.time()
+            RUNNING_TREE[key] = tree2
+            meta["tree"] = tree2
             s.update({"state": "running", "pid": p2.pid, "reasoning_retry": tries + 1})
             save_json(STATE / f"{key}.json", s)
             log(f"REASONING {key} provider rejected reasoning_effort -> retry {tries + 1}/{B5_MAX_REASONING_RETRIES} WITH --reasoning max (flag kept)")
@@ -1349,6 +1661,7 @@ PROVIDER_PINS = {
     "openkodo": {"cli_provider": "openkodo", "cli_model": "deepseek-v4.1-flash-1214"},
     "opencode_go": {"cli_provider": "opencode-go", "cli_model": "deepseek-v4.1-flash"},
     "goat": {"cli_provider": "commandcode", "cli_model": "deepseek/deepseek-v4.1-flash"},
+    "ollama": {"cli_provider": "ollama-cloud", "cli_model": "deepseek-v4.1-flash:1214"},
 }
 REFUSED_PROVIDERS = ("nebius",)  # Boss rule: never Nebius
 
@@ -1390,7 +1703,13 @@ def read_provider_pin(d):
 def build_hermes_cmd(cfg: dict, brief_text: str, d) -> list:
     """Exact hermes argv for one job: always -p <job_profile> (never the default profile)."""
     prof = resolve_job_profile(cfg)
-    cmd = list(cfg["hermes_cmd"]) + ["-p", prof, "-z", build_job_prompt(d, brief_text, cfg), "--usage-file", str(Path(d) / "usage.json")]
+    # [ctx196] briefs over MAX_INLINE_BRIEF go through a prompt file (hermes chat --query-file) so the
+    # full brief reaches the worker instead of being cut at 24,000 chars; shorter briefs keep the -z form.
+    if len((brief_text or "").strip()) > MAX_INLINE_BRIEF:
+        prompt_file = Path(d) / PROMPT_FILE_NAME
+        cmd = list(cfg["hermes_cmd"]) + ["-p", prof, "chat", "--query-file", str(prompt_file), "--oneshot", "-Q"]
+    else:
+        cmd = list(cfg["hermes_cmd"]) + ["-p", prof, "-z", build_job_prompt(d, brief_text, cfg), "--usage-file", str(Path(d) / "usage.json")]
     pin = read_provider_pin(d)  # [B7d] dispatcher-chosen provider pin (swarm sub-jobs); None = router decides
     if pin:
         cmd += ["--provider", pin["cli_provider"], "-m", pin["cli_model"]]  # never --api-key: keys stay in the profile
@@ -1483,16 +1802,41 @@ def start_job(key: str, brief: Path, cfg: dict) -> bool:
     if dst_brief.exists():
         dst_brief.unlink()  # retry after a hold: replace the previous copy
     shutil.move(str(brief), str(dst_brief))
+    if "--query-file" in cmd:  # [ctx196] long brief: full prompt from file
+        try:
+            _ctx196_write_prompt_file(d, brief_text, cfg)
+        except Exception as e:
+            log(f"PROMPTFILE-ERR {key}: {e!r}; brief returned to inbox")
+            try:
+                if dst_brief.exists() and not brief.exists():
+                    shutil.move(str(dst_brief), str(brief))
+            except Exception:
+                pass
+            return False
+    # Safety sweep at job start: kill any descendant left over from an earlier run of this job folder.
+    try:
+        _stale = proc_tree.sweep_job_dir(str(d))
+        if _stale:
+            log(f"SWEEP {key}: killed {len(_stale)} orphan process(es) at job start: {_stale}")
+    except Exception as e:
+        log(f"SWEEP-ERR {key}: {e!r}")
     out = open(d / "output.txt", "wb"); err = open(d / "err.log", "wb")
+    # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP (+ CREATE_SUSPENDED on Windows until the Job Object is assigned)
     p = subprocess.Popen(cmd, cwd=str(d / "work"), env=env, stdout=out, stderr=err, stdin=subprocess.DEVNULL,
-                         creationflags=0x08000000 | 0x00000200)  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+                         creationflags=proc_tree.prepare_flags(0x08000000 | 0x00000200 | 0x01000000))
     out.close(); err.close()
+    tree = proc_tree.attach(p, str(d), log=lambda m: log(f"TREE {key}: {m}"))  # Job Object: whole tree dies with the job
     save_json(STATE / f"{key}.json", {"state": "running", "pid": p.pid, "started": time.time(), "ram_at_start": ram_pct(),
-                                      "worker_pid": os.getpid(), "profile": profile})
+                                      "worker_pid": os.getpid(), "profile": profile,
+                                      "cmd": cmd, "cwd": str(d / "work")})  # launch metadata (no env: no secrets)
     init_heartbeat(key)
     STALL_PROGRESS[key] = time.time()
+    STALL_REPLY_CACHE.pop(key, None)
+    STALL_SKIP_LOGGED.discard(key)
     RUNNING[key] = p
-    RUNNING_META[key] = {"cfg": cfg, "cmd": cmd, "cwd": str(d / "work"), "env": env, "d": d, "profile": profile}  # [B5] fallback retry
+    RUNNING_TREE[key] = tree
+    RUNNING_META[key] = {"cfg": cfg, "cmd": cmd, "cwd": str(d / "work"), "env": env, "d": d, "profile": profile,
+                         "tree": tree}  # [B5] fallback retry
     schedule_job_title(key, env["HERMES_HOME"], time.time())
     log(f"START {key} pid={p.pid} ram={ram_pct()}% difficulty={'hard' if hard else 'easy'} profile={profile}")
     return True
@@ -1542,12 +1886,52 @@ def print_cmd(argv: list) -> int:
     return 0
 
 
+def job_exit_cleanup(key: str, reason: str = "exit") -> dict:
+    """Kill the WHOLE process tree of a job that just ended (success, failure, timeout, cancel, crash).
+
+    The main job process is already dead here; the Job Object TerminateJobObject kills every child and
+    grandchild it started, including processes re-parented after the parent exited (taskkill /T on a dead
+    parent cannot). Falls back to taskkill /F per pid plus a job-folder sweep when no Job Object exists."""
+    tree = RUNNING_TREE.pop(key, None)
+    meta = RUNNING_META.get(key)
+    if isinstance(meta, dict):
+        if tree is None:
+            tree = meta.pop("tree", None)
+        else:
+            meta.pop("tree", None)
+    try:
+        if tree is not None:
+            res = tree.terminate(log=lambda m: log(f"TREE {key}: {m}"))
+        else:
+            s = load_json(STATE / f"{key}.json", {})
+            res = proc_tree.cleanup_job_tree(s.get("pid"), job_dir=str(JOBS / key))
+        res["swept"] = res.get("swept") or []
+        log(f"TREE-CLEAN {key} ({reason}) pid={res.get('pid')} job_object={res.get('job_object')} swept={res.get('swept')}")
+        return res
+    except Exception as e:
+        log(f"TREE-CLEAN-ERR {key}: {e!r}")
+        return {"error": repr(e)}
+
+
+def reap_job_python(key: str) -> None:
+    """Kill python processes left behind by a finished job of this key (Boss Dec 27: NUC3 RAM leak)."""
+    try:
+        ps = ("$ErrorActionPreference='SilentlyContinue'; "
+              "Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe'\" | "
+              "Where-Object { $_.CommandLine -like '*jobs-local*' -and $_.CommandLine -like '*" + key + "*' } | "
+              "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }")
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps], timeout=60)
+    except Exception:
+        pass
+
+
 def loop() -> None:
     log("worker started pid=%d" % os.getpid())
     for f in STATE.glob("*.json"):
         s = load_json(f, {})
         if s.get("state") == "running" and pid_alive(s.get("pid", 0)):
             ADOPTED[f.stem] = s.get("pid"); s["worker_pid"] = os.getpid(); save_json(f, s)
+            ADOPTED_PROGRESS[f.stem] = float(s.get("started") or time.time())
             init_heartbeat(f.stem, age_from_activity=True)
             log(f"ADOPT {f.stem} pid={s.get('pid')}")
     last_clean = 0.0
@@ -1582,6 +1966,8 @@ def loop() -> None:
                 except Exception as e:
                     log(f"STALL-ERR {key}: {type(e).__name__}: {e}")
             if rc is not None:
+                # Process tree cleanup on EVERY exit: success, failure, crash, or before a B5 retry/hold.
+                job_exit_cleanup(key, f"exit={rc}")
                 s = load_json(STATE / f"{key}.json", {})
                 # [R1-B B4] provider rejected reasoning_effort -> retry WITH --reasoning max, then HOLD; never strip max
                 if rc != 0 and _b5_hold_after_reject(key, s):
@@ -1600,20 +1986,37 @@ def loop() -> None:
                 STALL_PROGRESS.pop(key, None)
                 forget_heartbeat(key)
                 log(f"END {key} exit={rc}")
+                if rc == 0:
+                    reset_stall_cycles(key)  # finished cleanly: a future run starts with fresh hold cycles
+                reap_job_python(key)
+                _ctx196b_write_long_usage(key, s)  # [ctx196b] long-brief jobs: usage.json from state.db
                 try:
                     title_job_sessions(key, load_json(CFG, {}).get("hermes_home", r"C:\hermes\home"), float(s.get("started") or time.time()))
                 except Exception:
                     pass
         for key, pid in list(ADOPTED.items()):
+            if pid_alive(pid):
+                try:
+                    if check_adopted_stall(key, pid, cfg):
+                        continue
+                except Exception as e:
+                    log(f"STALL-ADOPTED-ERR {key}: {type(e).__name__}: {e}")
             if not pid_alive(pid):
+                try:
+                    proc_tree.cleanup_job_tree(pid, job_dir=str(JOBS / key))  # adopted job ended: sweep its leftovers
+                except Exception as e:
+                    log(f"TREE-CLEAN-ERR {key}: {e!r}")
                 s = load_json(STATE / f"{key}.json", {})
                 s.update({"state": "done", "exit": None, "ended": time.time()})
                 finish_swarm_io(key, s)  # [B7y] same handoff/collection for an adopted job
                 save_json(STATE / f"{key}.json", s)
                 ADOPTED.pop(key, None)
+                ADOPTED_PROGRESS.pop(key, None)
                 STALL_PROGRESS.pop(key, None)
+                STALL_REPLY_CACHE.pop(key, None)
                 forget_heartbeat(key)
                 log(f"END {key} (adopted, exit unknown)")
+                _ctx196b_write_long_usage(key, s)  # [ctx196b] long-brief jobs: usage.json from state.db
                 try:
                     title_job_sessions(key, load_json(CFG, {}).get("hermes_home", r"C:\hermes\home"), float(s.get("started") or time.time()))
                 except Exception:
