@@ -394,7 +394,7 @@ class DispatchTest(unittest.TestCase):
             # o-t-p1s1 was queued before its retry retired it, so its queued flag must not hold the slot.
             self.assertEqual(hp.dispatch_ready(plan, {}, q, writer, slots=1, health=health), ["o-t-p1s2"])
 
-    def test_old_queue_file_matching_live_brief_in_another_plan_frees_stale_slot(self):
+    def test_old_queue_file_matching_live_queued_brief_in_another_plan_keeps_its_slot(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             plans = root / "orchestrator" / "plans"
@@ -405,7 +405,7 @@ class DispatchTest(unittest.TestCase):
                 {"stem": "o-y-p1s1", "phase": 1, "kind": "coding", "piece": "p", "queued": True}]}
             (plans / "W-OTHER.json").write_text(json.dumps(other_plan), encoding="utf-8")
             other = q / "o-y-p1s1.md"
-            other.write_text("stale brief from another plan intake passed over", encoding="utf-8")
+            other.write_text("live brief from another plan waiting for intake", encoding="utf-8")
             old = time.time() - hp.QUEUE_SETTLE_S - 3600
             os.utime(other, (old, old))
             plan = self._plan(1)
@@ -416,8 +416,14 @@ class DispatchTest(unittest.TestCase):
                 calls.append(b["stem"])
                 target.write_text("brief " + b["stem"], encoding="utf-8")
 
-            # Older than the shared settle window: intake already passed it over, so the stale
-            # file holds no slot and the ready piece takes it.
+            # Live brief marked queued: an old file is still waiting for dispatcher intake (the
+            # dispatcher only intakes files older than the settle window), so it holds the slot.
+            self.assertEqual(hp.dispatch_ready(plan, {}, q, writer, slots=1, health=health), [])
+            self.assertEqual(calls, [])
+            # Once the other plan no longer marks it queued it is a leftover: the old file is
+            # stale, holds no slot, and the ready piece takes the slot.
+            other_plan["briefs"][0]["queued"] = False
+            (plans / "W-OTHER.json").write_text(json.dumps(other_plan), encoding="utf-8")
             self.assertEqual(hp.dispatch_ready(plan, {}, q, writer, slots=1, health=health), ["o-x-p1s1"])
             self.assertEqual(calls, ["o-x-p1s1"])
             self.assertEqual((q / "o-x-p1s1.md").read_text(encoding="utf-8"), "brief o-x-p1s1")
@@ -430,6 +436,127 @@ class DispatchTest(unittest.TestCase):
             other.unlink()
             (q / "o-x-p1s1.md").unlink()
             self.assertEqual(hp.dispatch_ready(plan2, {}, q, writer, slots=1, health=health), ["o-x-p1s2"])
+
+    def test_live_queued_files_older_than_settle_window_still_hold_slots(self):
+        # Sonnet 5.6 finding: the dispatcher only intakes files at least QUEUE_SETTLE_S old, so
+        # an old file for a live queued brief is usually waiting for intake, not a stale orphan.
+        # 2 free slots, 2 live files queued 8 s ago: the next tick must queue nothing more and
+        # must never rewrite the waiting files (that would reset their age and delay intake).
+        with tempfile.TemporaryDirectory() as td:
+            q = Path(td)
+            now = time.time()
+            for i in (1, 2):
+                f = q / f"o-x-p1s{i}.md"
+                f.write_text(f"waiting brief {i}", encoding="utf-8")
+                os.utime(f, (now - 8, now - 8))
+            plan = self._plan(4)
+            for b in plan["briefs"][:2]:
+                b["queued"] = True
+            health = {"ok": True, "workers": ["nuc2"], "why": "ok", "free_slots": {"nuc2": 2}, "queued": 0}
+            calls = []
+
+            def writer(b, target):
+                calls.append(b["stem"])
+                target.write_text("brief " + b["stem"], encoding="utf-8")
+
+            out = hp.dispatch_ready(plan, {}, q, writer, health=health, now=now + 0.1)
+            self.assertEqual(out, [])
+            self.assertEqual(calls, [])
+            self.assertEqual((q / "o-x-p1s1.md").read_text(encoding="utf-8"), "waiting brief 1")
+            self.assertEqual((q / "o-x-p1s2.md").read_text(encoding="utf-8"), "waiting brief 2")
+            self.assertAlmostEqual((q / "o-x-p1s1.md").stat().st_mtime, now - 8, delta=0.01)
+            self.assertEqual(sorted(p.stem for p in q.glob("*.md")), ["o-x-p1s1", "o-x-p1s2"])
+
+    def test_live_layout_queue_outside_root_uses_plans_dir(self):
+        # DeepSeek finding: in live mode the queue (C:\AI\shared\jobs\queue) is outside the
+        # orchestrator root (C:\AI\orchestrator-home), so queue.parent/orchestrator/plans misses
+        # the live plans and a fresh orphan file would hold a slot. advance passes plans_dir.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "orchestrator-home"
+            plans = root / "orchestrator" / "plans"
+            plans.mkdir(parents=True)
+            q = Path(td) / "shared" / "jobs" / "queue"
+            q.mkdir(parents=True)
+            other_plan = {"work_id": "W-OTHER", "goal": "g", "state": "running", "briefs": [
+                {"stem": "o-y-p1s1", "phase": 1, "kind": "coding", "piece": "p", "queued": True}]}
+            (plans / "W-OTHER.json").write_text(json.dumps(other_plan), encoding="utf-8")
+            other = q / "o-y-p1s1.md"
+            other.write_text("live waiting", encoding="utf-8")
+            old = time.time() - 3600
+            os.utime(other, (old, old))
+            health = {"ok": True, "workers": ["nuc2"], "why": "ok"}
+            writer = lambda b, target: target.write_text("brief " + b["stem"], encoding="utf-8")
+            # Without plans_dir the wrong default resolves next to the queue and the live file
+            # is misread as an orphan, so a second piece is over-queued.
+            self.assertEqual(hp.dispatch_ready(self._plan(1), {}, q, writer, slots=1, health=health),
+                             ["o-x-p1s1"])
+            # With the live plans dir the waiting file holds the only slot: nothing is queued.
+            self.assertEqual(hp.dispatch_ready(self._plan(1), {}, q, writer, slots=1, health=health,
+                                               plans_dir=plans), [])
+
+    def test_two_plan_advance_with_numeric_budget_never_double_subtracts(self):
+        # Sonnet 5.6 finding: live advance passes a numeric budget. 6 free slots, budget 6, two
+        # plans of 4 ready briefs: the first advance queues 4 (budget -> 2), the second plan must
+        # queue the remaining 2 (budget 2, 6 - 4 waiting files = 2 free room), not 0.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "orchestrator" / "plans").mkdir(parents=True)
+            queue, results = root / "test-queue", root / "test-results"
+            queue.mkdir()
+            results.mkdir()
+            write_status(root / "device-router-status.json", {"nuc2": "70% RAM, 8 jobs"})
+            for k in (1, 2):
+                plan = {"work_id": f"W-{k}", "goal": "g", "state": "running", "briefs": [
+                    {"stem": f"o-w{k}-p1s{i}", "phase": 1, "kind": "coding", "piece": f"p{i}",
+                     "done_means": "proof", "queued": False} for i in range(1, 5)]}
+                (root / "orchestrator" / "plans" / f"W-{k}.json").write_text(json.dumps(plan), encoding="utf-8")
+            first = orc.advance(root, queue, results, lambda s: None, {"budget": 6})
+            self.assertEqual(first, 6)
+            self.assertEqual(len(list(queue.glob("*.md"))), 6)
+            second = orc.advance(root, queue, results, lambda s: None, {"budget": 6})
+            self.assertEqual(second, 0)
+            self.assertEqual(len(list(queue.glob("*.md"))), 6)
+
+    def test_running_queued_briefs_with_numeric_budget_are_not_subtracted_twice(self):
+        # DeepSeek 1214 regression: the live planner path passes a numeric budget. Status shows
+        # 8 running jobs (6 free slots), 8 briefs already queued and running (no queue file),
+        # 4 more ready, budget 6: all 4 must be queued, the 8 running ones never subtracted.
+        with tempfile.TemporaryDirectory() as td:
+            q = Path(td)
+            briefs = [{"stem": f"o-x-p1s{i}", "phase": 1, "kind": "coding", "piece": f"p{i}",
+                       "queued": i <= 8} for i in range(1, 13)]
+            plan = {"work_id": "W-RUNB", "goal": "g", "state": "running", "briefs": briefs}
+            health = {"ok": True, "workers": ["nuc2"], "why": "ok", "free_slots": {"nuc2": 6}, "queued": 0}
+            writer = lambda b, target: target.write_text("brief " + b["stem"], encoding="utf-8")
+            out = hp.dispatch_ready(plan, {}, q, writer, slots=6, health=health)
+            self.assertEqual(out, ["o-x-p1s9", "o-x-p1s10", "o-x-p1s11", "o-x-p1s12"])
+
+    def test_advance_live_layout_queue_outside_root_reserves_live_other_plan_file(self):
+        # End to end: root/orchestrator/plans holds another plan with a live queued brief whose
+        # queue file sits in a queue folder outside root. advance must pass plans_dir so that
+        # old waiting file reserves one of the 2 free slots and only 1 of 2 ready pieces queues.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "orchestrator-home"
+            (root / "orchestrator" / "plans").mkdir(parents=True)
+            queue = Path(td) / "shared" / "jobs" / "queue"
+            queue.mkdir(parents=True)
+            results = Path(td) / "shared" / "jobs" / "results"
+            results.mkdir(parents=True)
+            write_status(queue.parent / "device-router-status.json", {"nuc2": "70% RAM, 12 jobs"})
+            other = {"work_id": "W-OTHER", "goal": "g", "state": "running", "briefs": [
+                {"stem": "o-y-p1s1", "phase": 1, "kind": "coding", "piece": "p", "done_means": "proof",
+                 "queued": True}]}
+            (root / "orchestrator" / "plans" / "W-OTHER.json").write_text(json.dumps(other), encoding="utf-8")
+            f = queue / "o-y-p1s1.md"
+            f.write_text("live waiting brief", encoding="utf-8")
+            old = time.time() - 3600
+            os.utime(f, (old, old))
+            plan = {"work_id": "W-1", "goal": "g", "state": "running", "briefs": [
+                {"stem": f"o-x-p1s{i}", "phase": 1, "kind": "coding", "piece": f"p{i}",
+                 "done_means": "proof", "queued": False} for i in range(1, 3)]}
+            (root / "orchestrator" / "plans" / "W-1.json").write_text(json.dumps(plan), encoding="utf-8")
+            self.assertEqual(orc.advance(root, queue, results, lambda s: None, {"budget": None}), 1)
+            self.assertEqual(sorted(p.stem for p in queue.glob("*.md")), ["o-x-p1s1", "o-y-p1s1"])
 
     def test_running_queued_briefs_are_not_subtracted_twice_from_free_slots(self):
         # Sonnet 5.6 regression: nuc2 reports 8 running jobs (room_limit 14 - 8 = 6), 8 briefs are

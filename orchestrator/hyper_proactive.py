@@ -159,11 +159,13 @@ def worker_preflight(status_path: Path, now: float = None, max_age_s: float = HE
 
 # ---- 3. dispatch as room opens: never pile pieces into the queue ----
 def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=None, health=None,
-                   now: float = None, log=None, ready=None) -> list:
+                   now: float = None, log=None, ready=None, plans_dir=None) -> list:
     """Queue at most as many briefs as there are free worker slots.
     slots None means one slot per ready worker from the preflight. ready(b) is an optional
     per-piece readiness test (for example piece_ready from orchestrator.py); without it the
-    next open phase is used. Returns the stems queued."""
+    next open phase is used. plans_dir is the folder holding every plan json (advance passes
+    <root>/orchestrator/plans; when None it falls back to queue.parent/orchestrator/plans).
+    Returns the stems queued."""
     if plan.get("hold"):
         return []
     if callable(health):
@@ -182,18 +184,21 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
             log(f"PREFLIGHT not ok: {why}; dispatch held")
         return []
     briefs = plan.get("briefs") or []
-    if slots is not None:
-        room_limit = int(slots)
-    elif workers and free_slots is not None:
-        # Real free slots per ready worker (14 - running jobs, 0 at or above the 92% RAM gate) so a
-        # worker with room gets every piece it can take now, not one per worker per tick.
-        room_limit = 0
+    # Real free slots per ready worker (14 - running jobs, 0 at or above the 92% RAM gate) so a
+    # worker with room gets every piece it can take now, not one per worker per tick.
+    free_slot_sum = None
+    if workers and free_slots is not None:
+        free_slot_sum = 0
         for w in workers:
             v = free_slots.get(w)
             if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
-                room_limit += int(v)
+                free_slot_sum += int(v)
             elif v is None:
-                room_limit += 1  # worker reported without a job count: keep the old one-slot default
+                free_slot_sum += 1  # worker reported without a job count: keep the old one-slot default
+    if slots is not None:
+        room_limit = int(slots)
+    elif free_slot_sum is not None:
+        room_limit = free_slot_sum
     elif workers:
         room_limit = max(1, len(workers))
     else:
@@ -213,17 +218,18 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
             return bool(ready(b))
         return b.get("phase") == phase
 
-    # Reserve work that the free-slot count does not already include. That is, in the free-slot
-    # path (room_limit = 14 - running jobs per worker), only work that is NOT running yet:
-    #   - live queue files still sitting in the shared queue folder (this or any other plan),
-    #     at any age (the dispatcher may be busy, slow or paused; a real file keeps its slot and
-    #     is never rewritten, so its age is never reset and intake is never delayed), plus
+    # Reserve work that the free-slot count does not already include. In the free-slot path
+    # (free_slot_sum = 14 - running jobs per worker), only work that is NOT running yet:
+    #   - live queue files still waiting in the shared queue folder (any plan) whose brief is
+    #     marked queued, at ANY age: the dispatcher only intakes files older than QUEUE_SETTLE_S,
+    #     so an older waiting file is usually still waiting for intake, not a stale orphan. It
+    #     holds its slot and is never rewritten, so its age is never reset, plus
     #   - jobs the dispatcher has taken in but not launched yet (status "queued" count).
     # Briefs marked queued whose dispatcher job is already running are already inside the status
     # job count and must not be subtracted a second time (Sonnet 5.6 finding on 72e032b).
     # A stem retired by a retry or relaunch, or an exhausted piece, is dead work: a leftover queue
     # file for it never holds a slot that live pieces need.
-    free_slot_based = slots is None and bool(workers) and free_slots is not None
+    free_slot_based = free_slot_sum is not None
     retired = {h.get("from") for b in briefs for h in (b.get("retry_history") or []) if isinstance(h, dict)}
     retired |= {b.get("relaunch_of") for b in briefs if b.get("relaunch_of")}
     exhausted = {b["stem"] for b in briefs if b.get("stem") and b.get("relaunch_exhausted")}
@@ -231,7 +237,7 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
     # Live stems across every plan on disk, so a queue file from another plan is still treated
     # as real waiting work while its piece is live (the brief's other option, no age cutoff).
     other_plans = []
-    plans_dir = Path(queue).resolve().parent / "orchestrator" / "plans"
+    plans_dir = Path(plans_dir) if plans_dir is not None else Path(queue).resolve().parent / "orchestrator" / "plans"
     try:
         plan_paths = sorted(plans_dir.glob("*.json")) if plans_dir.is_dir() else []
     except OSError:
@@ -260,6 +266,7 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
         return bool(stem) and not passed.get(stem) and stem not in retired and stem not in exhausted
 
     live_stems = {b["stem"] for b in briefs if _live(b["stem"])}
+    queued_live_stems = {b["stem"] for b in briefs if _live(b["stem"]) and b.get("queued")}
     for pl in other_plans:
         if (own_id and pl.get("work_id") == own_id) or str(pl.get("state", "")).lower() == "done":
             continue
@@ -267,30 +274,38 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
             stem = b.get("stem") if isinstance(b, dict) else None
             if stem and stem not in retired and stem not in exhausted:
                 live_stems.add(stem)
+                if b.get("queued"):
+                    queued_live_stems.add(stem)
 
-    counted_file_stems = set()  # queue files counted in in_flight (fresh live brief, reserved a slot)
+    counted_file_stems = set()  # queue files counted in in_flight (waiting work, reserved a slot)
     try:
         for f in Path(queue).glob("*.md"):
+            stem = f.stem
+            if not _live(stem):
+                continue  # passed, retired or exhausted: leftover never holds a slot
             try:
                 fresh = now - f.stat().st_mtime <= QUEUE_SETTLE_S
             except OSError:
                 continue
-            if f.stem in live_stems:
-                # Younger than the dispatcher settle window: intake has not passed it over yet,
-                # so the file is really waiting and holds its slot. An older file was passed over
-                # by intake: it is stale, holds no slot, and gets rewritten when its piece is due.
+            if stem in queued_live_stems:
+                # Live brief marked queued: its file is real waiting work at any age. The
+                # dispatcher only intakes files older than the settle window, so an old file
+                # here is waiting for intake, not a stale orphan. Counted, never rewritten.
+                counted_file_stems.add(stem)
+                continue
+            if stem in live_stems:
+                # Live brief not marked queued yet: a file younger than the settle window may
+                # still be being written, so it reserves; an older one is a leftover and gets
+                # rewritten (and charged) when the piece is due.
                 if fresh:
-                    counted_file_stems.add(f.stem)
+                    counted_file_stems.add(stem)
                 continue
             if plan_files_found:
                 continue  # no live brief holds this stem: stale orphan, never holds a slot
-            # Dead stems known from this plan (passed, retired, exhausted) never count, even fresh.
-            known_dead = passed.get(f.stem) or f.stem in retired or f.stem in exhausted
-            if known_dead or f.stem in {b.get("stem") for b in briefs}:
-                continue
-            # No plan files readable (standalone caller): fall back to the dispatcher settle window.
+            # Dead stems already skipped above. No plan files readable (standalone caller): fall
+            # back to the dispatcher settle window for unknown stems.
             if fresh:
-                counted_file_stems.add(f.stem)
+                counted_file_stems.add(stem)
     except OSError:
         pass
     dispatcher_queued = health.get("queued") if isinstance(health, dict) else 0
@@ -298,13 +313,19 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
         dispatcher_queued = 0
     reserved_stems = set(counted_file_stems)
     if free_slot_based:
+        # free_slot_sum already has running jobs subtracted. Waiting queue files and jobs the
+        # dispatcher took in but has not launched reserve the rest; queued briefs already
+        # running are inside the job count and never subtracted twice. An explicit slots=
+        # budget caps the result instead of replacing the free-slot limit, and is not reduced
+        # again by waiting files (advance already decremented its budget for them).
         in_flight = len(reserved_stems) + dispatcher_queued
+        free_room = max(0, free_slot_sum - in_flight)
+        room = [min(int(slots), free_room) if slots is not None else free_room]
     else:
-        # Explicit slots= budget or the one-slot-per-worker default: running jobs are not part of
-        # room_limit here, so queued live plan briefs (launched or waiting) still reserve.
-        reserved_stems |= {b["stem"] for b in briefs if b.get("queued") and _live(b["stem"])}
-        in_flight = len(reserved_stems)
-    room = [max(0, room_limit - in_flight)]
+        # No real free-slot info (old health shape or no router status): running jobs are not
+        # part of room_limit here, so queued live plan briefs (launched or waiting) still reserve.
+        reserved_stems |= queued_live_stems
+        room = [max(0, room_limit - len(reserved_stems))]
     if room[0] <= 0:
         return []
     items = [b for b in briefs

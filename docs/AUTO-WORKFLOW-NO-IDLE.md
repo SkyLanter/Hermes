@@ -81,17 +81,19 @@ for this module; the loop process itself does not change.
 
 ### Rollout steps on NUC 1 (after the PR is published to main)
 
-1. Copy the merged files into place:
+1. Copy the shared constant file first, unconditionally, to BOTH trees (before
+   `hyper_proactive.py`: `hyper_proactive.py` loads it at import time, so a missing file makes
+   every orchestrator tick fail):
+   - `device-router/queue_settle.py` -> `C:\AI\device-router\queue_settle.py` (beside the dispatcher)
+   - `device-router/queue_settle.py` -> `C:\AI\orchestrator-home\device-router\queue_settle.py`
+   `hyper_proactive.py` loads the shared constant from `<parents[1]>\device-router\queue_settle.py`
+   (that is `C:\AI\orchestrator-home\device-router\queue_settle.py` when the root is
+   `C:\AI\orchestrator-home`). Keep both copies identical; the check compares the two values.
+2. Copy the updated modules into place:
+   - `device-router/dispatcher.py` -> `C:\AI\device-router\dispatcher.py`
    - `orchestrator/hyper_proactive.py` -> `C:\AI\orchestrator-home\orchestrator\hyper_proactive.py`
-   - `device-router/dispatcher.py` and `device-router/queue_settle.py` -> `C:\AI\device-router\`
-   - `hyper_proactive.py` loads the shared constant from `<parents[1]>\device-router\queue_settle.py`
-     (that is `C:\AI\orchestrator-home\device-router\queue_settle.py` when the root is
-     `C:\AI\orchestrator-home`). If the live tree has no `device-router\queue_settle.py`
-     there, the tick import fails and the check below reports it; place a copy of
-     `device-router/queue_settle.py` at that resolved path (and keep it identical to the
-     dispatcher copy; the check compares the two values).
-2. Wait one idle interval (about 8 s) so a tick finishes after the file update.
-3. Copy `scripts/admin/orchestrator-loop/check_free_slots_rollout.py` to
+3. Wait one idle interval (about 8 s) so a tick finishes after the file update.
+4. Copy `scripts/admin/orchestrator-loop/check_free_slots_rollout.py` to
    `C:\AI\device-router\check_free_slots_rollout.py` (or run it from a repo checkout on
    NUC 1), then run the rollout check on NUC 1:
 
