@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Duplicate-dispatch guard tests for Syncthing temp recovery in device-router/dispatcher.py (PR #46 note 5)."""
+import importlib.util
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location("disp_dedup", str(ROOT / "device-router" / "dispatcher.py"))
+disp = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(disp)
+
+BRIEF = "title: stuck queue brief\ndifficulty: easy\n\n# Test brief\nThis brief was already dispatched.\n"
+
+
+class TestQueueDedup(unittest.TestCase):
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="qd_")
+        self.q = Path(self.t) / "queue"
+        self.shared = Path(self.t) / "shared"
+        self.q.mkdir()
+        self.shared.mkdir()
+        self._orig = (disp.QUEUE, disp.SHARED)
+        disp.QUEUE, disp.SHARED = self.q, self.shared
+
+    def tearDown(self):
+        disp.QUEUE, disp.SHARED = self._orig
+
+    def drop_tmp(self, name, text=BRIEF, age_s=120):
+        p = self.q / name
+        p.write_bytes(text.encode("utf-8"))
+        t = time.time() - age_s
+        os.utime(p, (t, t))
+        return p
+
+    def job_dir(self, name, brief=BRIEF):
+        d = self.shared / name
+        d.mkdir()
+        (d / "brief.md").write_text(brief, encoding="utf-8")
+        return d
+
+    def test_same_stem_job_skips_recovery(self):
+        self.job_dir("20261226-120000-stuck-brief", brief="other text")
+        p = self.drop_tmp("~syncthing~stuck-brief.md.tmp")
+        self.assertFalse(disp.syncthing_tmp_recoverable(p))
+        self.assertIsNone(disp.finalize_syncthing_tmp(p))
+        self.assertTrue(p.exists(), "the temp must be left untouched, never deleted")
+
+    def test_identical_content_different_stem_skips_recovery(self):
+        self.job_dir("20261226-120000-old-name", brief=BRIEF)
+        p = self.drop_tmp("~syncthing~new-name.md.tmp")
+        self.assertFalse(disp.syncthing_tmp_recoverable(p))
+
+    def test_unrelated_job_still_recovers(self):
+        self.job_dir("20261226-120000-other-job", brief="title: other\n")
+        p = self.drop_tmp("~syncthing~fresh-brief.md.tmp")
+        self.assertTrue(disp.syncthing_tmp_recoverable(p))
+        self.assertEqual(disp.finalize_syncthing_tmp(p), self.q / "fresh-brief.md")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

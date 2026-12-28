@@ -483,6 +483,39 @@ def _brief_text(p):
         return ""  # binary/half-synced garbage is not a brief
 
 
+_SHARED_SKIP_DIRS = {"queue", "dropped", "archive", "stage1", "PAUSED"}
+
+
+def _brief_already_dispatched(p, text, shared=None):
+    """True when SHARED already has a job folder for this brief (same stem or identical content).
+
+    Intake removes a dispatched brief from the queue, so a leftover Syncthing temp with full text
+    for an already dispatched brief must never be renamed and run again as a second job.
+    """
+    name = p.name
+    inner = name[len(SYNCTHING_TMP_PREFIX):-len(SYNCTHING_TMP_SUFFIX)]
+    stem = inner[:-3] if inner.lower().endswith(".md") else inner
+    safe_stem = re.sub(r"[^A-Za-z0-9_-]", "-", stem)[:40]
+    want = " ".join(text.split())
+    root = SHARED if shared is None else shared
+    try:
+        for d in root.iterdir():
+            if not d.is_dir() or d.name in _SHARED_SKIP_DIRS:
+                continue
+            if d.name == stem or d.name.endswith("-" + stem) or d.name.endswith("-" + safe_stem):
+                return True
+            b = d / "brief.md"
+            if b.is_file():
+                try:
+                    if " ".join(_brief_text(b).split()) == want:
+                        return True
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return False
+
+
 def syncthing_tmp_recoverable(p, now=None):
     """Read-only check: True when p is an aged, non-empty Syncthing temp brief ready to be renamed.
 
@@ -507,8 +540,11 @@ def syncthing_tmp_recoverable(p, now=None):
     failed = _TMP_RENAME_FAILS.get(str(p))
     if failed and failed[0] == st.st_mtime and now - failed[1] < TMP_RENAME_BACKOFF_S:
         return False  # rename keeps failing (for example the file is locked): do not fast-poll for it
-    if not _brief_text(p).strip():
+    text = _brief_text(p)
+    if not text.strip():
         return False  # zero-filled/empty placeholder: not a brief, leave it alone
+    if _brief_already_dispatched(p, text):
+        return False  # this brief was already dispatched as a job: never run it twice
     if p.with_name(inner).exists():
         return False  # never overwrite a brief already in the queue
     return True
