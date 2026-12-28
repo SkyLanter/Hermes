@@ -663,12 +663,15 @@ class D:
         j["terminal_failure"] = rec
         j["history"].append({"t": now, "event": "terminal-failure", "kind": kind, "why": reason,
                              "device": j.get("device"), "key": j.get("key")})
-        last_state = None
+        key = j.get("key")
+        matched = None
         for a in (j.get("attempts") or []):
-            if a.get("key") == j.get("key"):
-                last_state = a.get("state")
-        keep = last_state if last_state in ("timed-out", "stalled", "blocked") else "failed"
-        self.mark_attempt(j, j.get("key"), keep, {"ended": now, "reason": reason})
+            if key is not None and a.get("key") == key:
+                matched = a
+        if matched is not None:
+            last_state = matched.get("state")
+            keep = last_state if last_state in ("timed-out", "stalled", "blocked") else "failed"
+            self.mark_attempt(j, key, keep, {"ended": now, "reason": reason})
         log(f"TERMINAL-FAILURE {j['id']} on {str(j.get('device')).upper()} kind={kind}: {reason}")
         notify_thread(c, notice or f"[device-router] FAILED {j['title']}: {reason}", j)
         self.jstatus(j)
@@ -1056,31 +1059,45 @@ class D:
         old_key = j.get("key")
         attempt_total = old_attempt + 1
         new_key = f"{j['id']}__a{attempt_total}"
-        if old_key and j.get("state") != "running" and old_key != new_key:
-            # Retry replaces: kill any still-live previous attempt and mark it superseded in status.json.
-            try:
-                old_j = dict(j); old_j["key"] = old_key
-                pid = self.live_pid(old_j)
-                if pid:
-                    kill_pid(c.get("devices", {}).get(j.get("device"), {}), pid)
-            except Exception as e:
-                log(f"SUPERSEDE-KILL-ERR {j['id']}: {e!r}")
-            self.mark_attempt(j, old_key, "superseded", {"reason": "replaced by new attempt", "ended": time.time()})
-            j["history"].append({"t": time.time(), "event": "superseded", "key": old_key, "why": "replaced by new attempt"})
-            self.jstatus(j)
+        supersede = bool(old_key and j.get("state") != "running" and old_key != new_key)
+        # Side-effect free: no kill, mark_attempt, history write or status write here. The retry
+        # supersede happens in _commit_launch only after push_brief succeeds, so a failed push
+        # leaves the job unchanged and the reroute reuses the same attempt/key numbering.
         return {"key": new_key, "attempt": attempt_total, "old_counted": old_counted,
-                "review_launch": review_launch}
+                "review_launch": review_launch, "old_key": old_key, "supersede": supersede}
+
+    def _supersede_old_attempt(self, c, j, old_key):
+        """Retry replaces: kill any still-live previous attempt and mark it superseded."""
+        if not old_key:
+            return
+        try:
+            old_j = dict(j); old_j["key"] = old_key
+            pid = self.live_pid(old_j)
+            if pid:
+                kill_pid(c.get("devices", {}).get(j.get("device"), {}), pid)
+        except Exception as e:
+            log(f"SUPERSEDE-KILL-ERR {j['id']}: {e!r}")
+        self.mark_attempt(j, old_key, "superseded", {"reason": "replaced by new attempt", "ended": time.time()})
+        j["history"].append({"t": time.time(), "event": "superseded", "key": old_key, "why": "replaced by new attempt"})
+        self.jstatus(j)
 
     def _commit_launch(self, c, j, name, prep, notify=True):
         """After a successful brief push: mark the job running and record the launch."""
         key = prep["key"]
         review_launch = prep["review_launch"]
+        if prep.get("supersede"):
+            self._supersede_old_attempt(c, j, prep.get("old_key"))
         j["attempt"] = prep["attempt"]
         if review_launch:
             j["review_loop_pending"] = False
         else:
             j["counted_attempts"] = prep["old_counted"] + 1
         j.update({"state": "running", "device": name, "key": key, "started": time.time(), "last_progress": time.time()})
+        # Clear earlier launch failures: the launch succeeded, so old failures must not keep a
+        # worker deprioritized or count toward max_launch_retries for later, unrelated launches.
+        j["launch_failures"] = 0
+        j["launch_failed_devices"] = []
+        j["launch_retry_at"] = 0
         j.pop("stalled", None)
         j.pop("stall_flagged", None)
         j.pop("stall_flag_act", None)
@@ -1169,6 +1186,8 @@ class D:
                     # is still added to `launched`), so an operator still sees the piece start.
                     log(f"COMMIT-ERR {j.get('id')} -> {name}: {e!r}")
                     try:
+                        if prep.get("supersede"):
+                            self._supersede_old_attempt(c, j, prep.get("old_key"))
                         j["attempt"] = prep["attempt"]
                         if prep["review_launch"]:
                             j["review_loop_pending"] = False
@@ -1176,6 +1195,9 @@ class D:
                             j["counted_attempts"] = prep["old_counted"] + 1
                         j.update({"state": "running", "device": name, "key": prep["key"],
                                   "started": time.time(), "last_progress": time.time()})
+                        j["launch_failures"] = 0
+                        j["launch_failed_devices"] = []
+                        j["launch_retry_at"] = 0
                         for k in ("stalled", "stall_flagged", "stall_flag_act"):
                             j.pop(k, None)
                         j["history"].append({"t": time.time(), "event": "start", "device": name,

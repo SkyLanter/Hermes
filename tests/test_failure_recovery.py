@@ -464,8 +464,9 @@ class TestFailedLaunchRecovery(unittest.TestCase):
         self.assertEqual(j["state"], "running", "rerouted launch succeeds on the other worker")
         self.assertEqual(j["device"], "nuc3")
         self.assertEqual([p[0] for p in env.pushes], ["nuc2", "nuc3"], "nuc2 failed then rerouted to nuc3")
-        self.assertEqual(j["launch_failures"], 1)
-        self.assertEqual(j["launch_failed_devices"], ["nuc2"])
+        self.assertEqual(j["launch_failures"], 0, "successful launch clears earlier launch failures")
+        self.assertEqual(j["launch_failed_devices"], [], "successful launch clears failed device list")
+        self.assertEqual(j["launch_retry_at"], 0, "successful launch clears launch retry cooldown")
         self.assertNotIn("terminal_failure", j)
         self.assertEqual(j["counted_attempts"], 1, "only the successful launch is counted as an attempt")
         events = [h.get("event") for h in j["history"]]
@@ -509,6 +510,98 @@ class TestFailedLaunchRecovery(unittest.TestCase):
         j["launch_retry_at"] = time.time() - 1
         d.tick()
         self.assertEqual(len(env.pushes), 4, "retry resumes after the cooldown")
+
+
+# --------------------------------------------------------------------------- F. review fixes for PR #82
+class TestDispatcherReviewFixes(unittest.TestCase):
+    def _job(self, jid):
+        return {"id": jid, "title": jid, "difficulty": "hard", "review": False, "notify": False,
+                "state": "queued", "attempt": 0, "counted_attempts": 0, "retries": 0, "review_loops": 0,
+                "stage": "coding", "queued_at": time.time() - 60, "game": jid, "history": [], "attempts": []}
+
+    def test_successful_launch_clears_failures_so_old_blips_do_not_accumulate(self):
+        env = DispEnv()
+        self.addCleanup(env.restore)
+        jid = "j-cleared"
+        j = self._job(jid)
+        j.update({"launch_failures": 2, "launch_failed_devices": ["nuc2"], "launch_retry_at": time.time() + 999})
+        cfg = make_cfg(max_launch_retries=3, launch_retry_cooldown_s=0)
+        d = env.install(cfg, [j], push_ok=True)
+        write_job(env.tmp / "shared", jid)
+        prep = d._prepare_launch(cfg, j, "nuc3")
+        d._commit_launch(cfg, j, "nuc3", prep, notify=False)
+        self.assertEqual(j["launch_failures"], 0)
+        self.assertEqual(j["launch_failed_devices"], [])
+        self.assertEqual(j["launch_retry_at"], 0)
+        # Two later unrelated push blips must not hit the cap of 3 from the stale count of 2.
+        self.assertTrue(d.record_launch_failure(cfg, j, "nuc2", "push failed"))
+        self.assertTrue(d.record_launch_failure(cfg, j, "nuc2", "push failed"))
+        self.assertNotIn("terminal_failure", j)
+        self.assertEqual(j["launch_failures"], 2)
+        # A successful launch after those blips resets everything again.
+        prep2 = d._prepare_launch(cfg, j, "nuc3")
+        d._commit_launch(cfg, j, "nuc3", prep2, notify=False)
+        self.assertEqual(j["launch_failures"], 0)
+        self.assertEqual(j["launch_failed_devices"], [])
+        self.assertEqual(j["launch_retry_at"], 0)
+
+    def test_terminal_failure_without_matching_attempt_does_not_add_bogus_attempt(self):
+        env = DispEnv()
+        self.addCleanup(env.restore)
+        jid = "j-no-attempt"
+        j = self._job(jid)
+        j["attempts"] = [{"key": jid + "__a1", "state": "running", "attempt": 1}]
+        j["key"] = None  # launch-cap path: the job never ran, so no attempt matches key None
+        cfg = make_cfg(max_launch_retries=1, launch_retry_cooldown_s=0)
+        d = env.install(cfg, [j], push_ok=False)
+        write_job(env.tmp / "shared", jid)
+        d._set_terminal_failure(cfg, j, "launch failed", "launch", {"tries": 1})
+        self.assertEqual(j["state"], "failed")
+        self.assertEqual(j["terminal_failure"]["kind"], "launch")
+        self.assertEqual(len(j["attempts"]), 1, "no bogus attempt appended for key None")
+        self.assertEqual(j["attempts"][0]["state"], "running", "unrelated attempt left untouched")
+        self.assertTrue(any(h.get("event") == "terminal-failure" for h in j["history"]))
+        # With a matching attempt the existing mark_attempt behaviour still applies.
+        j2 = self._job(jid + "b")
+        j2["key"] = jid + "b__a1"
+        j2["attempts"] = [{"key": j2["key"], "state": "timed-out", "attempt": 1}]
+        d._set_terminal_failure(cfg, j2, "timed out", "attempts", {"tries": 1})
+        self.assertEqual(j2["attempts"][0]["state"], "timed-out", "matching timed-out attempt state kept")
+
+    def test_prepare_launch_is_side_effect_free_and_failed_push_does_not_skip_numbering(self):
+        env = DispEnv()
+        self.addCleanup(env.restore)
+        jid = "j-prep"
+        j = self._job(jid)
+        j["attempt"] = 1
+        j["counted_attempts"] = 1
+        j["key"] = jid + "__a1"
+        j["attempts"] = [{"key": jid + "__a1", "state": "failed", "attempt": 1}]
+        j["history"] = [{"t": 1.0, "event": "requeue", "why": "test"}]
+        cfg = make_cfg(max_launch_retries=5, launch_retry_cooldown_s=0)
+        d = env.install(cfg, [j], push_ok=lambda name, key: name == "nuc3")
+        write_job(env.tmp / "shared", jid, state="queued")
+        before = copy.deepcopy({k: j.get(k) for k in ("attempt", "key", "state", "attempts", "history", "counted_attempts")})
+        prep = d._prepare_launch(cfg, j, "nuc2")
+        self.assertEqual(prep["attempt"], 2)
+        self.assertEqual(prep["key"], jid + "__a2")
+        self.assertEqual({k: j.get(k) for k in before}, before, "_prepare_launch must not mutate the job")
+        self.assertEqual(env.kills, [], "_prepare_launch must not kill anything")
+        # Push fails on nuc2: the job stays untouched and the reroute computes the same key.
+        self.assertFalse(d.launch(cfg, j, "nuc2"))
+        self.assertEqual(j["key"], jid + "__a1")
+        self.assertEqual(j["attempt"], 1)
+        self.assertEqual(len(j["attempts"]), 1)
+        self.assertFalse(any(h.get("event") == "superseded" for h in j["history"]))
+        self.assertEqual(env.pushes[-1], ("nuc2", jid + "__a2"))
+        self.assertTrue(d.launch(cfg, j, "nuc3"))
+        self.assertEqual(env.pushes[-1], ("nuc3", jid + "__a2"), "reroute reuses attempt/key numbering")
+        self.assertEqual(j["key"], jid + "__a2")
+        self.assertEqual(j["attempt"], 2)
+        self.assertEqual(j["state"], "running")
+        self.assertEqual(sum(1 for h in j["history"] if h.get("event") == "superseded"), 1)
+        self.assertEqual([a["key"] for a in j["attempts"]], [jid + "__a1", jid + "__a2"])
+        self.assertEqual(j["attempts"][0]["state"], "superseded")
 
 
 if __name__ == "__main__":
