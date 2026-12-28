@@ -128,8 +128,10 @@ class PipelineNoIdleE2E(unittest.TestCase):
             "enabled": True,
             "devices": {
                 "nuc": {"local": True, "head": True, "ram_gate_pct": 92, "max_jobs": None},
-                "nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None},
-                "nuc3": {"local": True, "ram_gate_pct": 92, "max_jobs": None},
+                # Workers are remote (ssh) devices: local:true marks the dispatcher host (NUC 1),
+                # which is a head device and never takes jobs. push/pull are faked below.
+                "nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None},
+                "nuc3": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None},
             },
             "primary": "nuc2",
             "balance_devices": ["nuc2", "nuc3"],
@@ -159,6 +161,25 @@ class PipelineNoIdleE2E(unittest.TestCase):
 
         mod.report = fake_report
         self._fake_report = fake_report
+
+        def fake_push_brief(name, dev, key, src):
+            (mod.BASE / "inbox").mkdir(parents=True, exist_ok=True)
+            tmp = mod.BASE / "inbox" / (key + ".tmp")
+            import shutil as _sh
+            _sh.copyfile(str(src), str(tmp))
+            os.replace(tmp, mod.BASE / "inbox" / (key + ".md"))
+            return True
+
+        def fake_pull_results(name, dev, key, dest):
+            dest.mkdir(parents=True, exist_ok=True)
+            import shutil as _sh
+            for f in ("output.txt", "result.md", "usage.json", "err.log"):
+                s = self.jobs_local / key / f
+                if s.exists():
+                    _sh.copyfile(str(s), str(dest / f))
+
+        mod.push_brief = fake_push_brief
+        mod.pull_results = fake_pull_results
 
     def write_status(self, devices, enabled=True):
         p = self.shared / "device-router-status.json"

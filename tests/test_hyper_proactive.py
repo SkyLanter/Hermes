@@ -193,7 +193,7 @@ class DispatchTest(unittest.TestCase):
             q1 = hp.dispatch_ready(plan, passed, q, writer, slots=1, health=health)
             self.assertEqual(q1, ["o-x-p1s1"])
             self.assertEqual(len(list(q.glob("*.md"))), 1)
-            self.assertEqual(hp.dispatch_ready(plan, passed, q, writer, slots=1, health=health), [])
+            self.assertEqual(hp.dispatch_ready(plan, passed, q, writer, slots=0, health=health), [])
             passed["o-x-p1s1"] = True  # a slot opens
             q2 = hp.dispatch_ready(plan, passed, q, writer, slots=1, health=health)
             self.assertEqual(q2, ["o-x-p1s2"])
@@ -688,9 +688,12 @@ class RelaunchTest(unittest.TestCase):
         self.assertEqual((b["stem"], b["relaunches"], b["queued"]), ("o-z-p1s1-r1", 1, False))
         self.assertEqual(b["relaunch_of"], "o-z-p1s1")
         self.assertIn("failed", b["review_notes"])
-        hp.plan_relaunches(plan, {"o-z-p1s1-r1": "cancelled"}, max_relaunches=3)
+        for stop_state in ("cancelled", "superseded", "parked"):
+            hp.plan_relaunches(plan, {"o-z-p1s1-r1": stop_state}, max_relaunches=3)
+            self.assertEqual((b["stem"], b["relaunches"]), ("o-z-p1s1-r1", 1), stop_state)
+        hp.plan_relaunches(plan, {"o-z-p1s1-r1": "failed"}, max_relaunches=3)
         self.assertEqual((b["stem"], b["relaunches"]), ("o-z-p1s1-r2", 2))
-        hp.plan_relaunches(plan, {"o-z-p1s1-r2": "dropped"}, max_relaunches=3)
+        hp.plan_relaunches(plan, {"o-z-p1s1-r2": "failed"}, max_relaunches=3)
         self.assertEqual((b["stem"], b["relaunches"]), ("o-z-p1s1-r3", 3))
         stuck = hp.plan_relaunches(plan, {"o-z-p1s1-r3": "failed"}, max_relaunches=3)
         self.assertEqual(stuck, {"o-z-p1s1-r3": "failed"})

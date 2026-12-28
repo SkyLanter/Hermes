@@ -17,6 +17,7 @@ HEALTH_MAX_AGE_S = 90.0
 MAX_RELAUNCH = 3
 RELAUNCH_BACKOFF_S = 0.0
 BAD_STATES = {"failed", "cancelled", "dropped", "parked", "review-failed", "needs-retard", "superseded"}
+RELAUNCH_STATES = {"failed", "review-failed", "needs-retard"}  # never cancelled/superseded/parked/dropped
 UNHEALTHY_WORDS = ("offline", "not used", "disabled", "down", "unreachable", "hold", "no room")
 HEAD_DEVICES = {"nuc", "nuc1", "scar", "acer", "main", "head"}
 # Free-slot math for dispatch: the device-router status line looks like "50.9% RAM, 12 jobs".
@@ -209,7 +210,7 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
     elif free_slot_sum is not None:
         room_limit = free_slot_sum
     elif workers:
-        room_limit = max(1, len(workers))
+        room_limit = max(1, len(workers))  # one slot per ready worker (PR #118 room-opens contract)
     else:
         room_limit = len(briefs) + 1  # no router slot info (no status file): budget-limited only
     if room_limit <= 0:
@@ -375,7 +376,7 @@ def plan_relaunches(plan: dict, states: dict, *, max_relaunches: int = MAX_RELAU
     stuck = {}
     for b in plan.get("briefs") or []:
         st = states.get(b["stem"])
-        if st not in BAD_STATES:
+        if st not in RELAUNCH_STATES:
             continue
         n = int(b.get("relaunches") or 0)
         if n >= max_relaunches:

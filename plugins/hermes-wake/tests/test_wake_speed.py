@@ -345,5 +345,31 @@ class ReadCostTest(SpeedFixture):
         self.assertEqual(jcalls.count(str(self.cfg["device_status"])), 1, "device status read once")
 
 
+class RestartPrimeFixTest(unittest.TestCase):
+    def test_saved_baseline_still_primes_and_announces_restart(self):
+        with base.tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            cfg, _ = base.make_env(d)
+            sink = base.Sink()
+            snap = {"prs": {"count": 1, "items": ["#12d"]},
+                    "devices": {"devices": {"nuc": "on"}}, "wake_note": {"present": True}}
+            sp = str(d / "state" / "wake-state.json")
+            now = [base.pt_ts(20, 0)]
+            e1 = E.WakeEngine(sink, cfg=cfg, clock=lambda: now[0], note_module=base.WN,
+                              snapshot_provider=lambda c: dict(snap), state_path=sp)
+            first = e1.poll()
+            self.assertEqual(first["suppressed"], "baseline")
+            self.assertTrue(e1.baseline_done)
+            now[0] += 60
+            e2 = E.WakeEngine(sink, cfg=cfg, clock=lambda: now[0], note_module=base.WN,
+                              snapshot_provider=lambda c: dict(snap), state_path=sp)
+            self.assertFalse(e2.baseline_done,
+                             "a new process must prime even when saved state has baseline_done")
+            out = e2.poll()
+            self.assertEqual(out["reason"], "prime")
+            self.assertTrue(e2.baseline_done)
+            self.assertTrue(out.get("restarted"), "restart announce must be detected from the saved baseline")
+
+
 if __name__ == "__main__":
     unittest.main()
