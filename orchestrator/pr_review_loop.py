@@ -791,10 +791,7 @@ class PrReviewLoop:
                     refreshed = None
                 if isinstance(refreshed, dict) and not review_signature_problem(refreshed.get("body"), sha):
                     pr = refreshed
-                else:
-                    pr = dict(pr, body=render_review_signature(
-                        pr.get("body") or "", "DeepSeek 1214 + Sonnet 5.6",
-                        "deepseek-v4.1-flash-1214 + sonnet-5.6", sha))
+                # else: keep the live PR record; the merge gate blocks on the missing signature.
             else:
                 # Signing failed: fall through so the merge gate blocks on the signature.
                 s["last_error"] = err
