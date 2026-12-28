@@ -1671,7 +1671,8 @@ def reap_job_python(key: str) -> int:
               "$_.CommandLine.IndexOf($m2,[StringComparison]::OrdinalIgnoreCase) -ge 0) }); "
               "$n=$procs.Count; foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force }; "
               "Write-Output $n")
-        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=20)
+        # 60s: Get-CimInstance can take 25s+ on a loaded host; a 20s timeout made the sweep silently return 0.
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=60)
         try:
             return int((r.stdout or "").strip().splitlines()[-1] or 0)
         except Exception:
