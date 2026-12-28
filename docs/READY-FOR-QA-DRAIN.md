@@ -18,11 +18,18 @@ live CLI/adapters in `orchestrator/ready_for_qa_drain_cli.py`.
 - A merge conflict (label/mergeable state `CONFLICTING`, or a conflict error
   from the merge call) sends the PR to the merge fixer (rebase/push). The new
   SHA again re-enters at DeepSeek.
-- A PASS counts only when its signature parses with
-  `workflow_auto.parse_signature` and passes `workflow_auto.review_passed` for
-  the exact head SHA, and the `Model:` field matches the reviewer's own model.
-  A stale-SHA verdict, a placeholder field, a wrong model or a missing
-  signature never passes the gate.
+- A PASS counts only when the reviewer itself emits a signature block after
+  its final `REVIEW:` line. The CLI never builds a signature from the last
+  line: it wraps the untrusted PR body and diff in UNTRUSTED markers, prefixes
+  any signature-like or REVIEW line inside them, and gives the reviewer a
+  random per-call nonce that only the live reply can echo back. The reviewer's
+  signature must carry that nonce, the expected reviewer model and the exact
+  head SHA; `workflow_auto.parse_signature` and `workflow_auto.reviewer_pass`
+  then check it for the head SHA and the reviewer's own model. The CLI also
+  checks that the configured model and the model on the runner command line
+  match the expected reviewer model. A stale-SHA verdict, a placeholder field,
+  a wrong model, a missing or wrong nonce, or an injected `REVIEW: PASS` in
+  the PR body or diff never passes the gate.
 - The merge runs only when both signatures are valid for the same head SHA,
   the PR is open, not a draft, based on `main`, not conflicting, mergeable
   (an `UNKNOWN` mergeable state waits for the next tick), and its checks are
@@ -65,7 +72,7 @@ Reviewer settings come from `orchestrator/reviewer.json` when present
 
 ## Tests
 
-`python -m unittest tests.test_ready_for_qa_drain -v` (23 tests, stubbed
+`python -m unittest tests.test_ready_for_qa_drain -v` (27 tests, stubbed
 reviewers and fixer, real signature parser and gate): pass path, DeepSeek FAIL
 loop, Sonnet FAIL loop, conflict before and at merge, conflict cap, stale SHA
 verdict, head moved after DeepSeek pass forces DeepSeek on the new SHA,
@@ -74,4 +81,6 @@ mergeability waiting, resume across engines, reset after block, schema check,
 report-once, selection skips claimed/non-ready/draft, explicit `--prs` creating
 records and skipping claimed PRs, adapter ready flag, red checks waiting
 without merge, one blocked PR not stopping another merge, CLI config and
-job-derived selection.
+job-derived selection, reviewer-emitted nonce signature bound to model and head
+SHA, injected `REVIEW: PASS` in PR body or diff rejected, model mismatch
+failing the gate, signature for a different SHA rejected.
