@@ -802,7 +802,7 @@ class TestDispatcherParallel(unittest.TestCase):
                              "default one-at-a-time mode must not run the batch path")
 
     def test_66_supersede_kill_runs_on_committed_launch_history_recorded_once(self):
-        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}})
+        cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}})
         j = mkjob("j1")
         j["key"] = "j1__a0"
         env = DispEnv()
