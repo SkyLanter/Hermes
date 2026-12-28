@@ -350,6 +350,28 @@ class DispatchTest(unittest.TestCase):
                                                slots=1, health=health, now=outside), ["o-x-p1s1"])
             self.assertEqual(f.read_text(encoding="utf-8"), "x")
 
+    def test_missing_queue_settle_file_falls_back_instead_of_breaking_import(self):
+        import importlib.util, shutil
+        repo = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as td:
+            orch = Path(td) / "orchestrator"
+            orch.mkdir()
+            mod_path = orch / "hyper_proactive.py"
+            shutil.copy(repo / "orchestrator" / "hyper_proactive.py", mod_path)
+            spec = importlib.util.spec_from_file_location("hp_no_settle", str(mod_path))
+            mod = importlib.util.module_from_spec(spec)
+            with self.assertLogs("hp_no_settle", level="WARNING") as logs:
+                spec.loader.exec_module(mod)  # must not raise FileNotFoundError
+            self.assertEqual(mod.QUEUE_SETTLE_S, 3.0)
+            self.assertTrue(any("queue_settle.py missing" in r.getMessage() for r in logs.records))
+            dr = Path(td) / "device-router"
+            dr.mkdir()
+            shutil.copy(repo / "device-router" / "queue_settle.py", dr / "queue_settle.py")
+            spec2 = importlib.util.spec_from_file_location("hp_with_settle", str(mod_path))
+            mod2 = importlib.util.module_from_spec(spec2)
+            spec2.loader.exec_module(mod2)
+            self.assertEqual(mod2.QUEUE_SETTLE_S, hp.QUEUE_SETTLE_S)
+
     def test_live_queue_file_from_another_plan_still_reserves_a_slot(self):
         with tempfile.TemporaryDirectory() as td:
             q = Path(td)

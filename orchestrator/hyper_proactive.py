@@ -23,15 +23,24 @@ HEAD_DEVICES = {"nuc", "nuc1", "scar", "acer", "main", "head"}
 # The same limits the dispatcher uses apply here (hard job cap 14 per worker, 92% RAM gate).
 MAX_JOBS_PER_DEVICE = 14
 RAM_GATE_PCT = 92.0
-# A queue file younger than this may still be syncing or waiting for the dispatcher intake; anything
-# older has been passed over by intake and is a stale orphan that must not hold a worker slot.
-# Imported from the single shared source device-router/queue_settle.py (dispatcher uses the same).
+# The dispatcher skips a queue file until it is at least this old (still syncing/being written).
+# The value comes from the single shared source device-router/queue_settle.py (dispatcher uses
+# the same). If that file is missing beside the orchestrator tree, fall back to the dispatcher
+# default so importing hyper_proactive never breaks every orchestrator tick.
 import importlib.util as _importlib_util
 _QUEUE_SETTLE_FILE = Path(__file__).resolve().parents[1] / "device-router" / "queue_settle.py"
-_queue_settle_spec = _importlib_util.spec_from_file_location("queue_settle", str(_QUEUE_SETTLE_FILE))
-_queue_settle_mod = _importlib_util.module_from_spec(_queue_settle_spec)
-_queue_settle_spec.loader.exec_module(_queue_settle_mod)
-QUEUE_SETTLE_S = _queue_settle_mod.QUEUE_SETTLE_S
+_SETTLE_FALLBACK_S = 3.0
+try:
+    _queue_settle_spec = _importlib_util.spec_from_file_location("queue_settle", str(_QUEUE_SETTLE_FILE))
+    _queue_settle_mod = _importlib_util.module_from_spec(_queue_settle_spec)
+    _queue_settle_spec.loader.exec_module(_queue_settle_mod)
+    QUEUE_SETTLE_S = float(_queue_settle_mod.QUEUE_SETTLE_S)
+except Exception:
+    QUEUE_SETTLE_S = _SETTLE_FALLBACK_S
+    import logging as _logging
+    _logging.getLogger(__name__).warning(
+        "queue_settle.py missing or unreadable at %s; using fallback QUEUE_SETTLE_S=%s",
+        _QUEUE_SETTLE_FILE, _SETTLE_FALLBACK_S)
 _RAM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%\s*ram", re.I)
 _JOBS_RE = re.compile(r"(\d+)\s*jobs?\b", re.I)
 
