@@ -56,18 +56,23 @@ or truncated while the gateway process was still alive.
   the real apply requires `--i-have-boss-ok` (Boss OK gate), backs up the touched files, copies
   the module into `gateway/`, applies the patch, compiles the results and rolls back on any
   failure.
-- `payload/hermes-agent/gateway-state-selfheal/test_gateway_state_selfheal.py`: 31 stdlib unit
+- `payload/hermes-agent/gateway-state-selfheal/test_gateway_state_selfheal.py`: 34 stdlib unit
   tests for the module policy.
-- `payload/hermes-agent/gateway-state-selfheal/test_gateway_patch_integration.py` (4 stdlib
-  tests): applies the patch to a real hermes-agent gateway tree in a temp overlay (tree from
-  `HERMES_AGENT_ROOT`, the repo payload dir, or the deployed `C:\hermes\payload\hermes-agent`),
+- `payload/hermes-agent/gateway-state-selfheal/test_gateway_patch_integration.py` (5 stdlib
+  tests): applies the patch to a hermes-agent gateway tree in a temp overlay (tree from
+  `HERMES_AGENT_ROOT`, the repo payload dir, the deployed `C:\hermes\payload\hermes-agent`,
+  or the committed stub tree under `fixtures/gateway-tree` so hosted CI runs the tests instead
+  of skipping them),
   imports the PATCHED `gateway.status` and `gateway.control_socket`, asserts
   `_get_process_hermes_home`, `_live_pid_from_record`, `_build_pid_record` and
   `in_memory_runtime_status` exist with matching call signatures, asserts the startup self-heal
   sits in its own guarded try/except that logs and continues before the initial status write,
   and asserts `build_identify_payload()` returns `served_profiles` after a missing state file
-  is healed from the live snapshot. Also tests the installer Boss OK gate and a temp-copy
-  install.
+  is healed from the live snapshot. Also tests the installer Boss OK gate, a temp-copy
+  install, and that the fixture stub tree is picked when no real tree exists.
+- `payload/hermes-agent/gateway-state-selfheal/fixtures/gateway-tree/gateway/`: minimal stub of
+  `status.py`, `control_socket.py` and `run_startup.py` containing the patch hunk context and
+  the functions the patched code and probe import, used on hosted CI with no hermes-agent tree.
 - `.github/workflows/ci.yml`: `gateway-state-selfheal-tests` job.
 
 Rust rule note: this patches the existing Python Hermes gateway (`gateway/*.py`) and its

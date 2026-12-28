@@ -13,8 +13,10 @@ imports the PATCHED gateway.status and gateway.control_socket and asserts:
   healing the file from the live in-memory snapshot.
 
 The tree comes from HERMES_AGENT_ROOT, then the repo payload dir, then the deployed Windows
-path C:\hermes\payload\hermes-agent. When no tree is present (a plain hosted CI runner) the
-test is skipped with a clear message; when HERMES_AGENT_ROOT is set but invalid the test fails.
+path C:\hermes\payload\hermes-agent, and finally the committed stub tree under
+fixtures/gateway-tree so hosted CI (no hermes-agent checkout, HERMES_AGENT_ROOT unset) runs the
+patched-import tests instead of skipping them. When HERMES_AGENT_ROOT is set but invalid the
+test fails.
 """
 
 import json
@@ -31,18 +33,23 @@ HERE = Path(__file__).resolve().parent
 PATCH = HERE / "gateway_state_selfheal.patch"
 MODULE = HERE.parent / "gateway" / "gateway_state_selfheal.py"
 FILES = ("status.py", "control_socket.py", "run_startup.py")
+FIXTURE_TREE = HERE / "fixtures" / "gateway-tree"
+REAL_TREE_CANDIDATES = [HERE.parent, Path(r"C:\hermes\payload\hermes-agent")]
+
+
+def _has_gateway_files(root):
+    return all((root / "gateway" / name).is_file() for name in FILES)
 
 
 def find_agent_tree():
     override = os.environ.get("HERMES_AGENT_ROOT")
     if override:
         root = Path(override)
-        if all((root / "gateway" / name).is_file() for name in FILES):
+        if _has_gateway_files(root):
             return root
         raise AssertionError(f"HERMES_AGENT_ROOT={override} has no gateway/{list(FILES)}")
-    candidates = [HERE.parent, Path(r"C:\hermes\payload\hermes-agent")]
-    for root in candidates:
-        if all((root / "gateway" / name).is_file() for name in FILES):
+    for root in [*REAL_TREE_CANDIDATES, FIXTURE_TREE]:
+        if _has_gateway_files(root):
             return root
     return None
 
@@ -175,9 +182,7 @@ class PatchedGatewayIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.tree = find_agent_tree()
         if self.tree is None:
-            self.skipTest(
-                "no hermes-agent gateway tree on this host and HERMES_AGENT_ROOT is unset; "
-                "set HERMES_AGENT_ROOT to run the patched-import integration test")
+            self.fail("no gateway tree found (real or fixture) and HERMES_AGENT_ROOT is unset")
 
     def test_patch_applies_and_patched_modules_import_with_served_profiles(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -293,6 +298,26 @@ class PatchedGatewayIntegrationTests(unittest.TestCase):
                              f"startup probe failed rc={proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
             line = next((l for l in proc.stdout.splitlines() if l.startswith("STARTUP_PROBE_OK:")), None)
             self.assertIsNotNone(line, f"no startup probe report:\n{proc.stdout}\n{proc.stderr}")
+
+
+class FixtureTreeTests(unittest.TestCase):
+    """The committed stub tree must be complete and usable when no real tree exists."""
+
+    def test_fixture_tree_is_used_when_no_real_tree_is_present(self):
+        import unittest.mock as mock
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HERMES_AGENT_ROOT", None)
+            with mock.patch.dict(globals(), {"REAL_TREE_CANDIDATES": []}):
+                tree = find_agent_tree()
+        self.assertEqual(tree, FIXTURE_TREE)
+        self.assertTrue(_has_gateway_files(tree), "fixture gateway tree is incomplete")
+        patch_tool = shutil.which("patch")
+        if patch_tool:
+            cmd = [patch_tool, "-p1", "--batch", "--dry-run", "-i", str(PATCH)]
+        else:
+            cmd = ["git", "apply", "-p1", "--check", str(PATCH)]
+        dry_run = subprocess.run(cmd, cwd=tree, capture_output=True, text=True)
+        self.assertEqual(dry_run.returncode, 0, dry_run.stdout + dry_run.stderr)
 
 
 class InstallerGateTests(unittest.TestCase):

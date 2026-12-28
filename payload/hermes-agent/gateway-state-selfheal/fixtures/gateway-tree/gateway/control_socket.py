@@ -1,0 +1,23 @@
+"""Minimal stub of hermes-agent gateway/control_socket.py used by CI patch-integration tests.
+
+Only build_identify_payload and its hunk context are modelled here.
+"""
+
+import contextlib
+
+from gateway.status import read_runtime_status
+
+
+def identity_fields():
+    return {"pid": 1}
+
+
+def build_identify_payload():
+    payload = {}
+    payload.update(identity_fields())  # ``sessions_only: true`` only on such a gateway
+    with contextlib.suppress(Exception):
+        # served_profiles (multiplex mode) is stamped into runtime status by the runner.
+        served = (read_runtime_status() or {}).get("served_profiles")
+        if isinstance(served, list) and served:
+            payload["served_profiles"] = served
+    return payload
