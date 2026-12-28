@@ -432,6 +432,11 @@ class DispatchRecoveryTests(unittest.TestCase):
         holder.kill()
         holder.wait(timeout=10)
         self.assertTrue(lock_path.exists(), "killed holder should leave the stale lock file behind")
+        # Wait past the stale window so the recovery tick cannot see the dead holder's last fresh
+        # heartbeat (the holder beat every 0.1s; ORCH_LOCK_STALE_S is 0.6s in this test).
+        stale_s = float(self.env()["ORCH_LOCK_STALE_S"])
+        time.sleep(stale_s + 0.3)
+        self.assertLess(read_lease(lock_path)["heartbeat"], time.time() - stale_s)
 
         # The next tick recovers the stale lease and plans + dispatches the waiting handoff.
         t0 = time.monotonic()
