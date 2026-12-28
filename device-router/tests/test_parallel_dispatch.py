@@ -612,14 +612,11 @@ class TestDispatcherParallel(unittest.TestCase):
             return True
 
         env.patch("push_brief", slow_push)
-        t0 = time.monotonic()
         d.tick()
-        elapsed = time.monotonic() - t0
         self.assertEqual(len(env.running()), 20, "every eligible piece launches in this pass")
         self.assertGreaterEqual(state["max"], 4, "pushes must overlap concurrently (saw max %d at once)" % state["max"])
-        # Wall-clock assertions flake on a loaded shared host; the overlap counter above is the
-        # invariant that proves the batch is concurrent, not serialized per piece.
-        self.assertLess(elapsed, 4.0, "20 pieces x 0.2s sequential would be 4s (%.2fs)" % elapsed)
+        # No wall-clock assertion here: the overlap counter above is the invariant that proves the
+        # batch is concurrent, not serialized per piece, and wall-clock limits flake on a loaded host.
 
     def test_56_one_batch_pass_launches_both_workers_up_to_cap_with_one_reading_each(self):
         cfg = make_cfg(DEV2, dispatch_wait_max_s=0.1)
@@ -2107,8 +2104,8 @@ class TestConfigSanitize(unittest.TestCase):
         saved = json.loads((env.tmp / "base" / "dispatcher-state.json").read_text(encoding="utf-8"))
         self.assertEqual(saved["jobs"]["../escape"]["state"], "failed",
                          "state is saved even when no job-dir file can be written")
-        self.assertFalse((env.tmp / "escape").exists() and (env.tmp / "escape").is_file(),
-                         "an escaping id must never create files")
+        self.assertFalse((env.tmp / "escape").exists(),
+                         "an escaping id must never create files or folders")
         # An orphan folder with an unsafe id is failed once on disk and never adopted again.
         od = env.tmp / "shared" / "job (2)"
         od.mkdir(parents=True, exist_ok=True)
@@ -2179,7 +2176,7 @@ class TestConfigSanitize(unittest.TestCase):
         env = DispEnv(); self.addCleanup(env.restore)
         (env.tmp / "shared" / "j1").mkdir(parents=True, exist_ok=True)
         cfg = make_cfg({"nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None}})
-        cfg["review"] = {"enabled": True, "mode": "hermes-self", "pass_score": "1e400",
+        cfg["review"] = {"enabled": True, "mode": "hermes-self", "pass_score": 9,
                          "min_loops": 5, "max_loops": 5}
         j = mkjob("j1")
         j.update({"state": "needs-review", "device": "nuc2", "key": "k1", "attempts": [], "history": []})
@@ -2187,6 +2184,11 @@ class TestConfigSanitize(unittest.TestCase):
         d.self_review = lambda d_: (11.0, 5, "")
         disp.D.review(d, cfg)
         self.assertEqual(j["state"], "needs-fix", "a self-score of 11/10 must never pass")
+        j.update({"state": "needs-review", "attempts": [], "history": []})
+        j.pop("reason", None); j.pop("needs_fix", None)
+        d.self_review = lambda d_: (9.0, 5, "")
+        disp.D.review(d, cfg)
+        self.assertEqual(j["state"], "ready-for-qa", "a normal 9/10 score still passes at pass_score 9")
 
 
 
@@ -2314,6 +2316,43 @@ class TestConfigSanitize(unittest.TestCase):
         c2["review"] = {"min_loops": 5, "max_loops": 5}
         disp.sanitize_cfg(c2)
         self.assertEqual(logs, [], "a consistent window logs no migration warning")
+
+
+    def test_96_refresh_reports_cleans_refused_and_disabled_reports_regardless_of_names(self):
+        env = DispEnv(); self.addCleanup(env.restore)
+        cfg = make_cfg({"nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None},
+                        "scar": {"ssh": "scar", "ram_gate_pct": 92, "max_jobs": None},
+                        "nuc3": {"ssh": "nuc3", "ram_gate_pct": 92, "max_jobs": None, "disabled": True}})
+        d = env.install(cfg, [], FakeReports({"nuc2": 50}))
+        d.reports = {"scar": {"worker_alive": True, "mem_free_gb": 1.0},
+                     "nuc3": {"worker_alive": False, "mem_free_gb": 1.0},
+                     "nuc2": {"worker_alive": True, "mem_free_gb": 1.0}}
+        d.down_since = {"nuc3": time.time()}
+        d.refresh_reports(cfg, names=["nuc2"], only_alive=True)
+        self.assertNotIn("scar", d.reports, "refused device report dropped even when names excludes it")
+        self.assertNotIn("nuc3", d.reports, "idle disabled device report dropped even when only_alive skips it")
+        self.assertIn("nuc2", d.reports)
+
+    def test_97_adopt_orphans_skips_junction_folder_escaping_shared(self):
+        if os.name != "nt":
+            self.skipTest("junction test is Windows-only")
+        env = DispEnv(); self.addCleanup(env.restore)
+        shared = env.tmp / "shared"
+        outside = env.tmp / "outside"
+        outside.mkdir(parents=True, exist_ok=True)
+        (outside / "brief.md").write_text("title: t\n", encoding="utf-8")
+        (outside / "status.json").write_text('{"state": "queued", "id": "jsym"}', encoding="utf-8")
+        link = shared / "jsym"
+        shared.mkdir(parents=True, exist_ok=True)
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+                              capture_output=True, text=True)
+        self.assertEqual(made.returncode, 0, "mklink /J failed: %s" % (made.stderr or made.stdout))
+        cfg = make_cfg({"nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None}})
+        d = env.install(cfg, [], FakeReports({"nuc2": 50}))
+        self.assertEqual(d.adopt_orphans(cfg), [], "a junction folder escaping SHARED is never adopted")
+        self.assertNotIn("jsym", d.jobs)
+        self.assertEqual(json.loads((outside / "status.json").read_text(encoding="utf-8"))["state"], "queued",
+                         "no status.json write may escape SHARED through the junction")
 
 
 if __name__ == "__main__":

@@ -1227,7 +1227,12 @@ class D:
             m = re.search(r"slack:C0CQTK01328:(\d+\.\d+)", text)
             if m:
                 j["thread"] = "slack:C0CQTK01328:" + m.group(1)
-            if not valid_job_key(jid):
+            if not valid_job_key(jid) or not self._safe_contained_id(jid):
+                if not self._safe_contained_id(jid):
+                    # Folder resolves outside SHARED (junction/symlink) or is not a safe Windows
+                    # name: fail closed and write nothing into the job folder.
+                    log(f"ADOPT-SKIP {jid!r}: job dir is not a contained folder under SHARED")
+                    continue
                 # Folder name is not a safe job id: fail it once on disk (the folder exists, so
                 # status.json/notify are safe) and never adopt it again.
                 j["history"].append({"t": time.time(), "event": "adopted-orphan",
@@ -2001,6 +2006,20 @@ class D:
             # Device removed from config: drop its stale report and start the offline clock.
             self.reports.pop(gone, None)
             self.down_since.setdefault(gone, time.time())
+        # Device-level cleanup runs for every configured device, independent of the names/only_alive
+        # probe filter: refused devices never keep a stale report, and an idle disabled device never
+        # keeps a stale reading.
+        for name, dev in c["devices"].items():
+            refused = (not isinstance(dev, dict)
+                       or is_forbidden_alias(name, dev.get("ssh"), dev.get("hostname"))
+                       or self.is_head(name, dev) or bool(dev.get("local"))
+                       or not has_remote_ssh(dev))
+            if refused:
+                self.reports.pop(name, None)
+                self.down_since.setdefault(name, time.time())
+            elif dev.get("disabled") and not any(j.get("state") == "running" and j.get("device") == name
+                                                 for j in self.jobs.values()):
+                self.reports.pop(name, None)
         if names is None:
             names = list(c["devices"])  # disabled devices are filtered in the probe loop below
         else:
@@ -2017,16 +2036,12 @@ class D:
                        or self.is_head(name, dev) or bool(dev.get("local"))
                        or not has_remote_ssh(dev))
             if refused:
-                # Never probe these devices, and drop any stale report so a job still recorded on
-                # one times out through collect() instead of hanging or crashing on a non-dict entry.
-                self.reports.pop(name, None)
-                self.down_since.setdefault(name, time.time())
+                # Never probe these devices (their stale report was dropped in the cleanup above).
                 continue
             if dev.get("disabled") and not any(j.get("state") == "running" and j.get("device") == name
                                                for j in self.jobs.values()):
                 # Idle disabled device: no probe (could block a tick on a dead worker); a disabled
                 # device that still owns a running job is probed so that job is collected normally.
-                self.reports.pop(name, None)
                 continue
             probe.append(name)
 
