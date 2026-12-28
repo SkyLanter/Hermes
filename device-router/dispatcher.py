@@ -1800,6 +1800,9 @@ class D:
             c = live_cfg()
             if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
                 return launches
+            if not c.get("batch_launch", False):
+                # Live config turned batching off during the wait: finish this tick one piece at a time.
+                return launches + self._dispatch_one_at_a_time(c, live_cfg_from_file=live_cfg_from_file)
             # Timing values are live-editable too (same rule as the one-at-a-time path).
             wait_s = max(0.0, _num(c.get("dispatch_wait_s"), DISPATCH_WAIT_S))
             live_wait_max = min(max(0.0, _num(c.get("dispatch_wait_max_s"), DISPATCH_WAIT_MAX_S)), 30.0)
@@ -1841,7 +1844,23 @@ class D:
                 assignments = fresh
                 if not assignments:
                     return launches  # live config change removed every eligible device; next tick reads again
-                # Final kill-switch check immediately before the batch push (the rebuild loop can be slow).
+                # Reload live config after the rebuild loop and revalidate the assignments against it.
+                c = live_cfg()
+                if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
+                    return launches
+                fresh2 = []
+                extra3 = {}
+                for j in queued:
+                    if j["id"] in failed_ids:
+                        continue
+                    name = self._pick_in_batch(c, j, extra3)
+                    if not name:
+                        continue
+                    fresh2.append((j, name))
+                    extra3[name] = extra3.get(name, 0) + 1
+                assignments = fresh2
+                if not assignments:
+                    return launches
                 if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
                     return launches
                 n = self.launch_batch(c, assignments)
