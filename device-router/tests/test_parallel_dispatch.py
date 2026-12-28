@@ -2175,7 +2175,7 @@ class TestConfigSanitize(unittest.TestCase):
     def test_87_head_alias_suffixes_refused_and_out_of_range_score_cannot_pass(self):
         for h in ("nuc.lan", "nuc.local", "nuc-pc", "head.lan", "head-hq"):
             self.assertTrue(disp.is_head_device("box", {"ssh": h}), h)
-            self.assertFalse(disp.has_remote_ssh({"ssh": h}) and not disp.is_head_device("box", {"ssh": h}), h)
+            self.assertTrue(disp.has_remote_ssh({"ssh": h}), h)
         for h in ("nuc2", "nuc-2", "nuc10", "nuc-10", "nuc2.lan"):
             self.assertFalse(disp.is_head_device("box", {"ssh": h}), h)
         env = DispEnv(); self.addCleanup(env.restore)
@@ -2231,13 +2231,13 @@ class TestConfigSanitize(unittest.TestCase):
 
     def test_90_local_device_policy_refused_by_every_helper(self):
         local = {"local": True}
+        env = DispEnv(); self.addCleanup(env.restore)
         self.assertIsNone(disp.report("fast", local))
         self.assertFalse(disp.push_brief("fast", local, "k1", "src"))
-        self.assertFalse(disp.pull_results("fast", local, "k1", Path(tempfile.mkdtemp(prefix="pd_pull_"))))
+        self.assertFalse(disp.pull_results("fast", local, "k1", env.tmp / "pull_dest"))
         self.assertFalse(disp.kill_pid("fast", local, 4242))
         with self.assertRaises(ValueError):
             disp.remote_report_args(local)
-        env = DispEnv(); self.addCleanup(env.restore)
         cfg = make_cfg({"fast": {"local": True, "ram_gate_pct": 92, "max_jobs": None},
                         "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None}})
         d = env.install(cfg, [], FakeReports({"fast": 5, "nuc2": 50}))
@@ -2317,8 +2317,8 @@ class TestConfigSanitize(unittest.TestCase):
         self.assertTrue(any("CFG-REVIEW-WINDOW" in m and "max_loops 2 < min_loops 5" in m for m in logs),
                         logs)
         logs.clear()
-        c2 = copy.deepcopy(disp.DEFAULT_CFG)
-        c2["review"] = {"min_loops": 5, "max_loops": 5}
+        c2 = copy.deepcopy(c)
+        c2["review"]["max_loops"] = 5
         disp.sanitize_cfg(c2)
         self.assertEqual(logs, [], "a consistent window logs no migration warning")
 
@@ -2330,17 +2330,14 @@ class TestConfigSanitize(unittest.TestCase):
                         "nuc3": {"ssh": "nuc3", "ram_gate_pct": 92, "max_jobs": None, "disabled": True}})
         d = env.install(cfg, [], FakeReports({"nuc2": 50}))
         d.reports = {"scar": {"worker_alive": True, "mem_free_gb": 1.0},
-                     "nuc3": {"worker_alive": False, "mem_free_gb": 1.0},
+                     "nuc3": {"worker_alive": True, "mem_free_gb": 1.0},
                      "nuc2": {"worker_alive": True, "mem_free_gb": 1.0}}
-        d.down_since = {"nuc3": time.time()}
         d.refresh_reports(cfg, names=["nuc2"], only_alive=True)
         self.assertNotIn("scar", d.reports, "refused device report dropped even when names excludes it")
         self.assertNotIn("nuc3", d.reports, "idle disabled device report dropped even when only_alive skips it")
         self.assertIn("nuc2", d.reports)
 
     def test_97_adopt_orphans_skips_junction_folder_escaping_shared(self):
-        if os.name != "nt":
-            self.skipTest("junction test is Windows-only")
         env = DispEnv(); self.addCleanup(env.restore)
         shared = env.tmp / "shared"
         outside = env.tmp / "outside"
@@ -2349,15 +2346,20 @@ class TestConfigSanitize(unittest.TestCase):
         (outside / "status.json").write_text('{"state": "queued", "id": "jsym"}', encoding="utf-8")
         link = shared / "jsym"
         shared.mkdir(parents=True, exist_ok=True)
-        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)],
-                              capture_output=True, text=True)
-        self.assertEqual(made.returncode, 0, "mklink /J failed: %s" % (made.stderr or made.stdout))
+        if os.name == "nt":
+            made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+                                  capture_output=True, text=True)
+            self.assertEqual(made.returncode, 0, "mklink /J failed: %s" % (made.stderr or made.stdout))
+        else:
+            os.symlink(outside, link, target_is_directory=True)
         cfg = make_cfg({"nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None}})
         d = env.install(cfg, [], FakeReports({"nuc2": 50}))
         self.assertEqual(d.adopt_orphans(cfg), [], "a junction folder escaping SHARED is never adopted")
         self.assertNotIn("jsym", d.jobs)
         self.assertEqual(json.loads((outside / "status.json").read_text(encoding="utf-8"))["state"], "queued",
                          "no status.json write may escape SHARED through the junction")
+        self.assertEqual((outside / "brief.md").read_text(encoding="utf-8"), "title: t\n",
+                         "brief.md outside SHARED is untouched")
 
 
 if __name__ == "__main__":
