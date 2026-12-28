@@ -134,8 +134,8 @@ class DispEnv:
 
 def make_cfg():
     c = copy.deepcopy(disp.DEFAULT_CFG)
-    c["devices"] = {"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None},
-                    "nuc3": {"local": True, "ram_gate_pct": 92, "max_jobs": None}}
+    c["devices"] = {"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None},
+                    "nuc3": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}}
     c["primary"] = "nuc2"
     c["balance_devices"] = ["nuc2", "nuc3"]
     c["difficulty_map"] = {"hard": ["nuc2", "nuc3"], "easy": ["nuc2", "nuc3"]}
