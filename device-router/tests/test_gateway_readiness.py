@@ -17,6 +17,7 @@ Covers:
   10. recovery plan commands contain no elevated verb (no runas/RunAs/Verb)
   11. CLI returns 0 when healthy and 2 when unhealthy with JSON output
 """
+import ctypes
 import importlib.util
 import json
 import os
@@ -68,6 +69,14 @@ def make_router(base: Path, pid=5151, hb_age_s=1.0, now=None):
 def alive_only(live):
     live = set(live)
     return lambda pid: int(pid) in live
+
+
+def dead_pid():
+    """Return a pid the real liveness check reports dead on this host."""
+    for candidate in range(4_000_000, 3_999_000, -1):
+        if not gr._default_alive(candidate):
+            return candidate
+    raise RuntimeError("could not find a dead pid")
 
 
 class TestGatewayHealth(unittest.TestCase):
@@ -191,16 +200,90 @@ class TestRecoveryPlanAndCli(unittest.TestCase):
         self.assertEqual(res["recovery_plan"], [])
 
     def test_13_cli_exit_codes(self):
-        home = make_home(self.base, now=time.time())
-        rdir = make_router(self.base, now=time.time())
+        # Drive the real CLI without assuming any pid is free: pick a pid the real
+        # liveness check already reports dead, so the unhealthy result is deterministic.
+        dead = dead_pid()
+        home = make_home(self.base, now=time.time(), pid=dead, lock_pid=dead)
+        rdir = make_router(self.base, now=time.time(), pid=dead)
         alive = subprocess.run([sys.executable, str(MOD_PATH), "--router-dir", str(rdir),
                                 "--hermes-home", str(home), "--json"], capture_output=True, text=True)
-        # pid 4242/5151 are not running in this test process, so the real alive check reports unhealthy
         self.assertEqual(alive.returncode, 2, alive.stdout + alive.stderr)
         data = json.loads(alive.stdout)
         self.assertFalse(data["ok"])
-        self.assertIn("gateway", data)
-        self.assertIn("worker", data)
+        self.assertIn("gateway_pid_dead:%s" % dead, data["gateway"]["reasons"])
+        self.assertIn("worker_pid_dead:%s" % dead, data["worker"]["reasons"])
+
+    def test_13b_cli_healthy_exit_zero(self):
+        # The current process pid is always alive, so this path is deterministic too.
+        me = os.getpid()
+        home = make_home(self.base, now=time.time(), pid=me, lock_pid=me)
+        rdir = make_router(self.base, now=time.time(), pid=me)
+        res = subprocess.run([sys.executable, str(MOD_PATH), "--router-dir", str(rdir),
+                              "--hermes-home", str(home), "--json"], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        data = json.loads(res.stdout)
+        self.assertTrue(data["ok"], data)
+
+    def test_14_live_but_unhealthy_worker_stops_before_start(self):
+        home = make_home(self.base, now=self.now)
+        rdir = make_router(self.base, hb_age_s=600, now=self.now)
+        res = gr.check_all(rdir, home, now=self.now, alive_fn=alive_only({4242, 5151}),
+                           include_plan=True)
+        self.assertFalse(res["ok"])
+        names = [a["action"] for a in res["recovery_plan"]]
+        self.assertTrue(any(r.startswith("worker_heartbeat_stale:") for r in res["worker"]["reasons"]))
+        self.assertIn("stop_unhealthy_worker", names)
+        self.assertIn("start_worker_non_elevated", names)
+        self.assertLess(names.index("stop_unhealthy_worker"), names.index("start_worker_non_elevated"))
+        stop = [a for a in res["recovery_plan"] if a["action"] == "stop_unhealthy_worker"][0]
+        self.assertEqual(stop["pid"], 5151)
+        starts = [a for a in res["recovery_plan"] if a["action"].startswith("start_")]
+        self.assertTrue(all(a.get("advisory") is True for a in starts), starts)
+
+    def test_15_gateway_command_matches_real_launcher(self):
+        home = make_home(self.base, now=self.now)
+        vbs = home / "gateway-service" / "Hermes_Gateway.vbs"
+        vbs.parent.mkdir(parents=True, exist_ok=True)
+        vbs.write_text("' test launcher", encoding="utf-8")
+        rdir = make_router(self.base, now=self.now)
+        saved = os.environ.pop("LOCALAPPDATA", None)
+        try:
+            cmd, kind = gr.gateway_launcher_command(home)
+            res = gr.check_all(rdir, home, now=self.now, alive_fn=alive_only(set()),
+                               http_ok=True, include_plan=True)
+        finally:
+            if saved is not None:
+                os.environ["LOCALAPPDATA"] = saved
+        self.assertEqual(kind, "wscript_vbs")
+        self.assertEqual(cmd, ["wscript.exe", "//B", "//Nologo", str(vbs)])
+        gw_start = [a for a in res["recovery_plan"] if a["action"] == "start_gateway_non_elevated"][0]
+        self.assertEqual(gw_start["command"], ["wscript.exe", "//B", "//Nologo", str(vbs)])
+        self.assertEqual(gw_start["launcher"], "wscript_vbs")
+        self.assertTrue(gw_start["advisory"])
+
+    def test_15b_gateway_command_fallback_names_hermes_exe(self):
+        home = make_home(self.base, now=self.now)
+        saved = os.environ.pop("LOCALAPPDATA", None)
+        try:
+            cmd, kind = gr.gateway_launcher_command(home)
+        finally:
+            if saved is not None:
+                os.environ["LOCALAPPDATA"] = saved
+        self.assertEqual(cmd[-2:], ["gateway", "run"])
+        self.assertTrue(cmd[0].lower().endswith("hermes.exe"), cmd)
+        self.assertTrue(kind.startswith("hermes_exe"), kind)
+
+    @unittest.skipUnless(os.name == "nt", "Windows handle path only")
+    def test_16_windows_alive_uses_handle_safe_types(self):
+        k32, wintypes = gr._win_kernel32()
+        self.assertEqual(k32.OpenProcess.restype, wintypes.HANDLE)
+        self.assertEqual(k32.CloseHandle.restype, wintypes.BOOL)
+        self.assertEqual(k32.GetExitCodeProcess.restype, wintypes.BOOL)
+        self.assertEqual(len(k32.OpenProcess.argtypes), 3)
+        self.assertEqual(k32.CloseHandle.argtypes, [wintypes.HANDLE])
+        self.assertEqual(k32.GetExitCodeProcess.argtypes, [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)])
+        self.assertTrue(gr._default_alive(os.getpid()))
+        self.assertFalse(gr._default_alive(dead_pid()))
 
 
 if __name__ == "__main__":

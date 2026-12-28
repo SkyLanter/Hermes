@@ -25,6 +25,31 @@ from pathlib import Path
 DEFAULT_MAX_AGE_S = 90.0
 
 
+_WIN_KERNEL32 = None
+
+
+def _win_kernel32():
+    """Load kernel32 with 64-bit-safe handle types (set once).
+
+    OpenProcess, GetExitCodeProcess and CloseHandle must use HANDLE restype and
+    explicit argtypes; ctypes defaults to c_int, which truncates a 64-bit HANDLE
+    and gives a wrong alive/dead answer.
+    """
+    global _WIN_KERNEL32
+    if _WIN_KERNEL32 is not None:
+        return _WIN_KERNEL32
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _WIN_KERNEL32 = (k32, wintypes)
+    return _WIN_KERNEL32
+
+
 def _default_alive(pid: int) -> bool:
     try:
         pid = int(pid)
@@ -33,13 +58,16 @@ def _default_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if os.name == "nt":
-        h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        k32, wintypes = _win_kernel32()
+        h = k32.OpenProcess(0x1000, False, pid)
         if not h:
             return False
-        code = ctypes.c_ulong()
-        ok = ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
-        ctypes.windll.kernel32.CloseHandle(h)
-        return bool(ok) and code.value == 259
+        try:
+            code = wintypes.DWORD()
+            ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+            return bool(ok) and code.value == 259
+        finally:
+            k32.CloseHandle(h)
     try:
         os.kill(pid, 0)
         return True
@@ -203,13 +231,37 @@ def worker_intake_health(router_dir, now=None, max_age_s=DEFAULT_MAX_AGE_S, aliv
     }
 
 
+def gateway_launcher_command(hermes_home):
+    """Match scripts/admin/worker-runtime/Start-WorkerRuntime.ps1 Get-GatewayLaunch.
+
+    Order: wscript.exe on the Hermes_Gateway.vbs in LOCALAPPDATA, then the one in
+    hermes_home, then hermes.exe gateway run. Returns (command_list, launcher_kind).
+    """
+    home = Path(hermes_home)
+    candidates = []
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata:
+        candidates.append(Path(local_appdata) / "hermes" / "gateway-service" / "Hermes_Gateway.vbs")
+    candidates.append(home / "gateway-service" / "Hermes_Gateway.vbs")
+    for vbs in candidates:
+        if vbs.is_file():
+            return ["wscript.exe", "//B", "//Nologo", str(vbs)], "wscript_vbs"
+    hermes_exe = Path(r"C:\hermes\payload\bin\hermes.exe")
+    if hermes_exe.is_file():
+        return [str(hermes_exe), "gateway", "run"], "hermes_exe"
+    # No launcher found on this host; still name the real fallback executable.
+    return ["hermes.exe", "gateway", "run"], "hermes_exe_fallback"
+
+
 def non_elevated_launch_commands(router_dir, hermes_home, python_exe=None):
     """Plain current-user commands to (re)start gateway and worker. Never elevated."""
     rdir = str(router_dir)
     home = str(hermes_home)
     py = python_exe or "pythonw.exe"
+    gw_cmd, gw_kind = gateway_launcher_command(hermes_home)
     return {
-        "gateway": ["python", "-m", "hermes_cli.main", "gateway", "run"],
+        "gateway": gw_cmd,
+        "gateway_launcher": gw_kind,
         "worker": [py, os.path.join(rdir, "worker.py")],
         "worker_cwd": rdir,
         "gateway_cwd": home,
@@ -217,22 +269,36 @@ def non_elevated_launch_commands(router_dir, hermes_home, python_exe=None):
 
 
 def recovery_plan(gateway, worker, router_dir, hermes_home, python_exe=None):
-    """Ordered, safe, non-elevated recovery actions for unhealthy statuses."""
+    """Ordered, safe, non-elevated recovery actions for unhealthy statuses.
+
+    Advisory only: the live repair path is Start-WorkerRuntime.ps1 (-Mode Repair/Start),
+    which stops a live-but-unhealthy pid before starting it and uses the real gateway
+    launcher. This plan mirrors that order and those commands.
+    """
     actions = []
+    cmds = non_elevated_launch_commands(router_dir, hermes_home, python_exe)
     if gateway.get("stale_lock"):
         actions.append({"action": "remove_stale_file", "path": gateway["stale_lock"],
                         "why": "gateway lock owner is not alive"})
     if not gateway.get("ok"):
+        if gateway.get("pid_alive") and gateway.get("pid"):
+            actions.append({"action": "stop_unhealthy_gateway", "pid": gateway["pid"],
+                            "why": "gateway pid is alive but unhealthy; stop it before restarting"})
         actions.append({"action": "start_gateway_non_elevated",
-                        "command": non_elevated_launch_commands(router_dir, hermes_home, python_exe)["gateway"],
+                        "command": cmds["gateway"],
+                        "launcher": cmds["gateway_launcher"],
                         "cwd": str(hermes_home),
+                        "advisory": True,
                         "why": "gateway not ready: " + ", ".join(gateway.get("reasons") or ["unknown"])})
     if worker.get("stale_pidfile"):
         actions.append({"action": "remove_stale_file", "path": str(Path(router_dir) / "worker.pid"),
                         "why": "worker.pid owner is not alive"})
     if not worker.get("ok"):
-        cmd = non_elevated_launch_commands(router_dir, hermes_home, python_exe)["worker"]
-        actions.append({"action": "start_worker_non_elevated", "command": cmd, "cwd": str(router_dir),
+        if worker.get("pid_alive") and worker.get("pid"):
+            actions.append({"action": "stop_unhealthy_worker", "pid": worker["pid"],
+                            "why": "worker pid is alive but unhealthy (for example stale heartbeat); stop it before restarting"})
+        actions.append({"action": "start_worker_non_elevated", "command": cmds["worker"], "cwd": str(router_dir),
+                        "advisory": True,
                         "why": "worker intake not ready: " + ", ".join(worker.get("reasons") or ["unknown"])})
     return actions
 
