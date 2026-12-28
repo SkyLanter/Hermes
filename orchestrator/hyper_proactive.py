@@ -23,6 +23,10 @@ HEAD_DEVICES = {"nuc", "nuc1", "scar", "acer", "main", "head"}
 # The same limits the dispatcher uses apply here (hard job cap 14 per worker, 92% RAM gate).
 MAX_JOBS_PER_DEVICE = 14
 RAM_GATE_PCT = 92.0
+# A queue file younger than this may still be syncing or waiting for the dispatcher intake; anything
+# older has been passed over by intake and is a stale orphan that must not hold a worker slot.
+# Matches QUEUE_SETTLE_S in device-router/dispatcher.py.
+QUEUE_SETTLE_S = 3.0
 _RAM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%\s*ram", re.I)
 _JOBS_RE = re.compile(r"(\d+)\s*jobs?\b", re.I)
 
@@ -204,17 +208,30 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
     # this or another plan, or waiting out the dispatcher settle delay) are queued work too.
     # Otherwise a second advance call before a dispatcher tick, or two plans in one tick, both
     # read the same stale free-slot snapshot and together queue more than the real free slots.
-    in_flight_stems = {b["stem"] for b in briefs
-                       if b.get("stem") and b.get("queued") and not passed.get(b["stem"])
-                       and not b.get("relaunch_exhausted")}
-    # A stem retired by a retry or relaunch is dead work; a leftover queue file for it must never
-    # hold a slot that live pieces need.
+    # A stem retired by a retry or relaunch, or an exhausted piece, is dead work: a leftover queue
+    # file for it must never hold a slot that live pieces need. One liveness test for both the
+    # plan briefs and the shared queue folder.
     retired = {h.get("from") for b in briefs for h in (b.get("retry_history") or []) if isinstance(h, dict)}
     retired |= {b.get("relaunch_of") for b in briefs if b.get("relaunch_of")}
+    exhausted = {b["stem"] for b in briefs if b.get("stem") and b.get("relaunch_exhausted")}
+
+    def _live(stem):
+        return bool(stem) and not passed.get(stem) and stem not in retired and stem not in exhausted
+
+    in_flight_stems = {b["stem"] for b in briefs if b.get("queued") and _live(b["stem"])}
     try:
         for f in Path(queue).glob("*.md"):
-            if not passed.get(f.stem) and f.stem not in retired:
-                in_flight_stems.add(f.stem)
+            if not _live(f.stem):
+                continue
+            try:
+                age = now - f.stat().st_mtime
+            except OSError:
+                continue
+            if age > QUEUE_SETTLE_S:
+                # Queue file older than the dispatcher settle window: intake has already passed it
+                # over (stale or orphaned file), so it is not queued work and never holds a slot.
+                continue
+            in_flight_stems.add(f.stem)
     except OSError:
         pass
     in_flight = len(in_flight_stems)

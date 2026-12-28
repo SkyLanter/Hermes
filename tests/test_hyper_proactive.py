@@ -263,6 +263,64 @@ class DispatchTest(unittest.TestCase):
             self.assertEqual(hp.dispatch_ready(plan, passed, q, writer, health=health), ["o-x-p1s3"])
             self.assertEqual(len(list(q.glob("*.md"))), 2)
 
+    def test_stale_orphaned_queue_file_does_not_hold_a_worker_slot(self):
+        with tempfile.TemporaryDirectory() as td:
+            q = Path(td)
+            orphan = q / "o-old-orphan-p1s9.md"
+            orphan.write_text("orphaned brief the dispatcher never picked up", encoding="utf-8")
+            old = time.time() - 3600
+            os.utime(orphan, (old, old))
+            plan = self._plan(2)
+            health = {"ok": True, "workers": ["nuc2"], "why": "ok"}
+            writer = lambda b, target: target.write_text("brief " + b["stem"], encoding="utf-8")
+            out = hp.dispatch_ready(plan, {}, q, writer, slots=1, health=health)
+            self.assertEqual(out, ["o-x-p1s1"])  # stale orphan file did not consume the only slot
+            self.assertEqual(len(list(q.glob("*.md"))), 2)
+
+    def test_live_queue_file_from_another_plan_still_reserves_a_slot(self):
+        with tempfile.TemporaryDirectory() as td:
+            q = Path(td)
+            other = q / "o-y-p1s1.md"
+            other.write_text("live brief from another plan, waiting for the dispatcher tick", encoding="utf-8")
+            plan = self._plan(1)
+            health = {"ok": True, "workers": ["nuc2"], "why": "ok"}
+            writer = lambda b, target: target.write_text("brief " + b["stem"], encoding="utf-8")
+            # Fresh queue file from another plan is queued work: it holds the single slot.
+            self.assertEqual(hp.dispatch_ready(plan, {}, q, writer, slots=1, health=health), [])
+            self.assertFalse((q / "o-x-p1s1.md").exists())
+            # Once the file is older than the dispatcher settle window it is a stale orphan and frees the slot.
+            old = time.time() - hp.QUEUE_SETTLE_S - 60
+            os.utime(other, (old, old))
+            self.assertEqual(hp.dispatch_ready(plan, {}, q, writer, slots=1, health=health), ["o-x-p1s1"])
+
+    def test_retired_and_exhausted_stems_never_hold_a_slot(self):
+        with tempfile.TemporaryDirectory() as td:
+            q = Path(td)
+            # Queue files left behind for a retired retry stem and an exhausted piece, both still fresh.
+            (q / "o-r-p1s1.md").write_text("retired retry stem", encoding="utf-8")
+            (q / "o-e-p1s1.md").write_text("exhausted piece", encoding="utf-8")
+            plan = {"work_id": "W-R", "goal": "g", "state": "running", "briefs": [
+                {"stem": "o-r-p1s2", "phase": 1, "kind": "coding", "piece": "p", "queued": True,
+                 "retry_history": [{"from": "o-r-p1s1", "stem": "o-r-p1s2"}]},
+                {"stem": "o-e-p1s1", "phase": 1, "kind": "coding", "piece": "p", "queued": True,
+                 "relaunch_exhausted": True},
+                {"stem": "o-n-p1s1", "phase": 1, "kind": "coding", "piece": "p", "queued": False}]}
+            health = {"ok": True, "workers": ["nuc2"], "why": "ok"}
+            writer = lambda b, target: target.write_text("brief " + b["stem"], encoding="utf-8")
+            self.assertEqual(hp.dispatch_ready(plan, {}, q, writer, slots=2, health=health), ["o-n-p1s1"])
+
+    def test_plan_side_retired_stem_does_not_hold_a_slot(self):
+        with tempfile.TemporaryDirectory() as td:
+            q = Path(td)
+            plan = {"work_id": "W-T", "goal": "g", "state": "running", "briefs": [
+                {"stem": "o-t-p1s1", "phase": 1, "kind": "coding", "piece": "p", "queued": True,
+                 "retry_history": [{"from": "o-t-p1s1", "stem": "o-t-p1s3"}]},
+                {"stem": "o-t-p1s2", "phase": 1, "kind": "coding", "piece": "p", "queued": False}]}
+            health = {"ok": True, "workers": ["nuc2"], "why": "ok"}
+            writer = lambda b, target: target.write_text("brief " + b["stem"], encoding="utf-8")
+            # o-t-p1s1 was queued before its retry retired it, so its queued flag must not hold the slot.
+            self.assertEqual(hp.dispatch_ready(plan, {}, q, writer, slots=1, health=health), ["o-t-p1s2"])
+
     def test_advance_twice_before_dispatcher_tick_stays_within_real_free_slots(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
