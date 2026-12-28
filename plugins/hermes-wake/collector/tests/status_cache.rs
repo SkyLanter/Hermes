@@ -607,16 +607,18 @@ fn cache_identity_mismatch_forces_live_and_refreshes() {
     assert!(!info1.hit);
 
     // Same identity inside max age is a real cache hit.
-    let (snap2, info2) = load_or_collect_for(Some(&cache), now + 10, 1800, Some("hostA:cfgA"), |n| {
-        mock_snap("live-for-a", n)
-    });
+    let (snap2, info2) =
+        load_or_collect_for(Some(&cache), now + 10, 1800, Some("hostA:cfgA"), |n| {
+            mock_snap("live-for-a", n)
+        });
     assert!(info2.hit, "same config identity should hit");
     assert_eq!(s(&snap2, "marker"), "a");
 
     // Different config on the same cache path must not get the other config's data.
-    let (snap3, info3) = load_or_collect_for(Some(&cache), now + 20, 1800, Some("hostA:cfgB"), |n| {
-        mock_snap("b", n)
-    });
+    let (snap3, info3) =
+        load_or_collect_for(Some(&cache), now + 20, 1800, Some("hostA:cfgB"), |n| {
+            mock_snap("b", n)
+        });
     assert!(!info3.hit, "different config identity must miss");
     assert_eq!(info3.source, "live");
     assert_eq!(s(&snap3, "marker"), "b");
@@ -628,9 +630,10 @@ fn cache_identity_mismatch_forces_live_and_refreshes() {
 
     // A legacy document with no config_id is not trusted by an identity caller.
     write_cache(&cache, &mock_snap("legacy", now + 30), now + 30, 1800).unwrap();
-    let (snap4, info4) = load_or_collect_for(Some(&cache), now + 40, 1800, Some("hostA:cfgB"), |n| {
-        mock_snap("c", n)
-    });
+    let (snap4, info4) =
+        load_or_collect_for(Some(&cache), now + 40, 1800, Some("hostA:cfgB"), |n| {
+            mock_snap("c", n)
+        });
     assert!(!info4.hit, "missing config identity must miss");
     assert_eq!(s(&snap4, "marker"), "c");
     assert!(
@@ -640,15 +643,258 @@ fn cache_identity_mismatch_forces_live_and_refreshes() {
     );
 
     // Writing with an identity records it in the document and a matching reader hits.
-    write_cache_with_id(&cache, &mock_snap("d", now + 50), now + 50, 1800, Some("hostA:cfgB"))
-        .unwrap();
+    write_cache_with_id(
+        &cache,
+        &mock_snap("d", now + 50),
+        now + 50,
+        1800,
+        Some("hostA:cfgB"),
+    )
+    .unwrap();
     let doc = parse_doc(&fs::read_to_string(&cache).unwrap()).unwrap();
     assert_eq!(doc.config_id.as_deref(), Some("hostA:cfgB"));
-    let (snap5, info5) = load_or_collect_for(Some(&cache), now + 60, 1800, Some("hostA:cfgB"), |n| {
-        mock_snap("live-for-cfgB", n)
-    });
+    let (snap5, info5) =
+        load_or_collect_for(Some(&cache), now + 60, 1800, Some("hostA:cfgB"), |n| {
+            mock_snap("live-for-cfgB", n)
+        });
     assert!(info5.hit);
     assert_eq!(s(&snap5, "marker"), "d");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn write_config_with_latest_max(dir: &Path, name: &str, latest_max: usize) -> PathBuf {
+    let fx = fixture_dir().to_string_lossy().replace('\\', "/");
+    let body = format!(
+        r#"{{
+  "hermes_home": "{fx}/hermes_home",
+  "vault": "{fx}/vault",
+  "device_status": "{fx}/router/device-router-status.json",
+  "router_heartbeat": "{fx}/router/heartbeat.json",
+  "orchestrator_results": "{fx}/orchestrator-home/RESULTS-FOR-HERMES.md",
+  "orchestrator_inbox": "{fx}/orchestrator-home/inbox",
+  "results_dir": "{fx}/shared_jobs",
+  "pr_json_file": "{fx}/prs.json",
+  "pr_repos": ["acme/app"],
+  "latest_results_max": {latest_max},
+  "router_fresh_secs": 600,
+  "router_aging_secs": 1800,
+  "fleet_fresh_secs": 3600,
+  "fleet_aging_secs": 21600,
+  "limits_fresh_secs": 600,
+  "limits_aging_secs": 3600,
+  "allow_network": false
+}}"#
+    );
+    let p = dir.join(name);
+    fs::write(&p, body).unwrap();
+    p
+}
+
+#[test]
+fn cli_two_configs_same_cache_path_miss_then_matching_config_hits() {
+    let tmp = temp_root("cli-config-id");
+    let cfg_a = write_config_with_latest_max(&tmp, "config-a.json", 5);
+    let cfg_b = write_config_with_latest_max(&tmp, "config-b.json", 2);
+    let cache = tmp.join("shared").join("fleet-status-cache.json");
+    let cache_s = cache.to_string_lossy().to_string();
+    let cfg_a_s = cfg_a.to_string_lossy().to_string();
+    let cfg_b_s = cfg_b.to_string_lossy().to_string();
+    let t = t0();
+
+    // Config A: no cache yet -> live collect, writes the cache with A's identity.
+    let out_a1 = tmp.join("a1.json");
+    let (ok, stdout, stderr) = run_cli(&[
+        "--config",
+        &cfg_a_s,
+        "--now",
+        &t.to_string(),
+        "--status-cache",
+        &cache_s,
+        "--out",
+        &out_a1.to_string_lossy(),
+        "--summary",
+    ]);
+    assert!(ok, "A run1 stderr: {}", stderr);
+    assert!(
+        stdout.contains("CACHE source=live hit=false fresh=true age_secs=0 max_age_secs=1800 cached_at=\"2026-12-25 20:05:00 PT\" reason=refreshed_cache_missing"),
+        "A run1 stdout:\n{}",
+        stdout
+    );
+    let doc_a = parse_doc(&fs::read_to_string(&cache).unwrap()).unwrap();
+    let id_a = doc_a
+        .config_id
+        .clone()
+        .expect("cache written by CLI must carry a config identity");
+
+    // Config A again 10 s later -> matching cache hit, no live refresh.
+    let out_a2 = tmp.join("a2.json");
+    let (ok, stdout, stderr) = run_cli(&[
+        "--config",
+        &cfg_a_s,
+        "--now",
+        &(t + 10).to_string(),
+        "--status-cache",
+        &cache_s,
+        "--out",
+        &out_a2.to_string_lossy(),
+        "--summary",
+    ]);
+    assert!(ok, "A run2 stderr: {}", stderr);
+    assert!(
+        stdout.contains("CACHE source=cache hit=true fresh=true age_secs=10 max_age_secs=1800 cached_at=\"2026-12-25 20:05:00 PT\" reason=hit_under_max_age"),
+        "A run2 stdout:\n{}",
+        stdout
+    );
+    let snap_a2 = Json::parse(&fs::read_to_string(&out_a2).unwrap()).unwrap();
+    assert_eq!(s(&snap_a2, "cache.source"), "cache");
+    assert!(b(&snap_a2, "cache.hit"));
+
+    // Config B on the same cache path -> must NOT get A's snapshot; live refresh.
+    let out_b1 = tmp.join("b1.json");
+    let (ok, stdout, stderr) = run_cli(&[
+        "--config",
+        &cfg_b_s,
+        "--now",
+        &(t + 20).to_string(),
+        "--status-cache",
+        &cache_s,
+        "--out",
+        &out_b1.to_string_lossy(),
+        "--summary",
+    ]);
+    assert!(ok, "B run1 stderr: {}", stderr);
+    assert!(
+        stdout.contains("CACHE source=live hit=false fresh=true age_secs=0 max_age_secs=1800 cached_at=\"2026-12-25 20:05:20 PT\" reason=refreshed_config_mismatch"),
+        "B run1 stdout:\n{}",
+        stdout
+    );
+    let snap_b1 = Json::parse(&fs::read_to_string(&out_b1).unwrap()).unwrap();
+    assert_eq!(s(&snap_b1, "cache.source"), "live");
+    assert!(!b(&snap_b1, "cache.hit"));
+    assert_eq!(i(&snap_b1, "collected_at_unix"), t + 20);
+    let doc_b = parse_doc(&fs::read_to_string(&cache).unwrap()).unwrap();
+    let id_b = doc_b
+        .config_id
+        .clone()
+        .expect("cache rewritten by CLI must carry B's config identity");
+    assert_ne!(
+        id_a, id_b,
+        "distinct effective configs must produce distinct cache identities"
+    );
+
+    // Config B again 10 s later -> matching cache hit for B.
+    let out_b2 = tmp.join("b2.json");
+    let (ok, stdout, stderr) = run_cli(&[
+        "--config",
+        &cfg_b_s,
+        "--now",
+        &(t + 30).to_string(),
+        "--status-cache",
+        &cache_s,
+        "--out",
+        &out_b2.to_string_lossy(),
+        "--summary",
+    ]);
+    assert!(ok, "B run2 stderr: {}", stderr);
+    assert!(
+        stdout.contains("CACHE source=cache hit=true fresh=true age_secs=10 max_age_secs=1800 cached_at=\"2026-12-25 20:05:20 PT\" reason=hit_under_max_age"),
+        "B run2 stdout:\n{}",
+        stdout
+    );
+    let snap_b2 = Json::parse(&fs::read_to_string(&out_b2).unwrap()).unwrap();
+    assert_eq!(s(&snap_b2, "cache.source"), "cache");
+    assert!(b(&snap_b2, "cache.hit"));
+    assert_eq!(i(&snap_b2, "collected_at_unix"), t + 20);
+
+    // Config A again -> cache now holds B's identity, so A must miss and refresh.
+    let out_a3 = tmp.join("a3.json");
+    let (ok, stdout, stderr) = run_cli(&[
+        "--config",
+        &cfg_a_s,
+        "--now",
+        &(t + 40).to_string(),
+        "--status-cache",
+        &cache_s,
+        "--out",
+        &out_a3.to_string_lossy(),
+        "--summary",
+    ]);
+    assert!(ok, "A run3 stderr: {}", stderr);
+    assert!(
+        stdout.contains("CACHE source=live hit=false fresh=true age_secs=0 max_age_secs=1800 cached_at=\"2026-12-25 20:05:40 PT\" reason=refreshed_config_mismatch"),
+        "A run3 stdout:\n{}",
+        stdout
+    );
+    let snap_a3 = Json::parse(&fs::read_to_string(&out_a3).unwrap()).unwrap();
+    assert_eq!(s(&snap_a3, "cache.source"), "live");
+    assert!(!b(&snap_a3, "cache.hit"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_unwritable_cache_reports_write_error_and_serves_live_snapshot() {
+    let tmp = temp_root("cli-unwritable");
+    let cfg = fixture_dir().join("config.json");
+    let cfg_s = cfg.to_string_lossy().to_string();
+    // A directory at the cache path makes the atomic rename fail on every OS.
+    let cache = tmp.join("cache-is-a-directory");
+    fs::create_dir_all(&cache).unwrap();
+    let cache_s = cache.to_string_lossy().to_string();
+    let out = tmp.join("out.json");
+    let t = t0();
+
+    let (ok, stdout, stderr) = run_cli(&[
+        "--config",
+        &cfg_s,
+        "--now",
+        &t.to_string(),
+        "--status-cache",
+        &cache_s,
+        "--out",
+        &out.to_string_lossy(),
+        "--summary",
+    ]);
+    assert!(
+        ok,
+        "unwritable cache must not fail the run; stderr: {}",
+        stderr
+    );
+    assert!(
+        stderr.contains("status cache write error:"),
+        "write-error diagnostic missing from stderr:\n{}",
+        stderr
+    );
+    let diag = stderr
+        .lines()
+        .find(|l| l.contains("status cache write error:"))
+        .unwrap();
+    assert!(
+        diag.len() > "status cache write error:".len() + 2,
+        "diagnostic has no detail: {}",
+        diag
+    );
+    // The live snapshot is still produced and served.
+    assert!(
+        stdout.contains("CACHE source=live hit=false fresh=true age_secs=0 max_age_secs=1800 cached_at=\"2026-12-25 20:05:00 PT\" reason=refreshed_cache_unreadable"),
+        "live snapshot summary missing:\n{}",
+        stdout
+    );
+    assert!(
+        stdout.contains("PRS 2 "),
+        "live snapshot data missing:\n{}",
+        stdout
+    );
+    let snap = Json::parse(&fs::read_to_string(&out).unwrap()).unwrap();
+    assert_eq!(s(&snap, "cache.source"), "live");
+    assert!(!b(&snap, "cache.hit"));
+    assert!(b(&snap, "cache.fresh"));
+    assert_eq!(i(&snap, "collected_at_unix"), t);
+    assert!(
+        cache.is_dir(),
+        "failed write must leave the destination untouched"
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }
