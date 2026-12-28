@@ -30,6 +30,7 @@ Covers:
   U. a brief-specific ValueError from start_job is counted per key, never CONFIG-FAIL queue block
   V. a job_profile refusal (ProfileRefused) still blocks the whole queue (CONFIG-FAIL)
   W. ram_pct works on non-Windows hosts (no unconditional ctypes.windll)
+  X. a swarm-input HOLD stays queued, is never counted, and does not block later briefs
 """
 import ctypes
 import importlib.util
@@ -671,6 +672,40 @@ class TestLifecycleLogic(WorkerLifecycleBase):
         self.assertIsInstance(v, float)
         self.assertGreaterEqual(v, 0.0)
         self.assertLessEqual(v, 100.0)
+        old = w.os.name
+        try:
+            w.os.name = "posix"  # forces the non-Windows branch even on a Windows test host
+            v2 = w.ram_pct()
+        finally:
+            w.os.name = old
+        self.assertIsInstance(v2, float)
+        self.assertGreaterEqual(v2, 0.0)
+        self.assertLessEqual(v2, 100.0)
+
+    def test_x_swarm_input_hold_keeps_brief_queued_and_next_brief_starts(self):
+        w = self.w
+        (w.CFG).write_text(json.dumps(self.cfg), encoding="utf-8")
+        bad_key, good_key = "wc-swarmhold-1", "wc-swarmhold-good-1"
+        bad = self._brief(bad_key)
+        os.utime(bad, (time.time() - 20, time.time() - 20))
+        good = self._brief(good_key)
+        real_start = w.start_job
+        def hold_start(key, b, cfg):
+            if key == bad_key:
+                raise w.SwarmInputHold("swarm input verification required but sidecar missing; holding the job")
+            return real_start(key, b, cfg)
+        w.start_job = hold_start
+        w.build_hermes_cmd = lambda cfg, text, d: [sys.executable, "-c", "import time; time.sleep(30)"]
+        w.run_cycle()
+        self.assertTrue(bad.exists(), "held brief must stay queued")
+        self.assertIsNone(w.LAUNCH_ATTEMPTS.get(bad_key), "a HOLD must never be counted as a launch failure")
+        self.assertIn(good_key, w.RUNNING, "later briefs may still start while one brief is on HOLD")
+        p = w.RUNNING.pop(good_key)
+        p.kill()
+        try:
+            p.wait(timeout=5)
+        except Exception:
+            pass
 
     def test_p_finalize_keeps_running_key_when_state_save_fails(self):
         w = self.w

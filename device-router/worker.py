@@ -425,20 +425,25 @@ def swarm_inputs_required(key, brief_text):
     return ""
 
 
+class SwarmInputHold(ValueError):
+    """Swarm input verification cannot pass yet. The brief stays queued as a HOLD (never counted as a
+    launch failure and never set aside) while later briefs may still start."""
+
+
 def require_swarm_inputs(meta, why):
     """[B7h] A job that requires input verification needs valid sidecar metadata with a non-empty "inputs" list of
-    {dir, receipt} objects. Raises ValueError (brief stays queued: HOLD, never START against an unverified tree)."""
+    {dir, receipt} objects. Raises SwarmInputHold (brief stays queued: HOLD, never START against an unverified tree)."""
     if not isinstance(meta, dict):
-        raise ValueError(f"swarm input verification required ({why}) but the swarm_child sidecar is missing or "
-                         "unreadable; holding the job")
+        raise SwarmInputHold(f"swarm input verification required ({why}) but the swarm_child sidecar is missing or "
+                             "unreadable; holding the job")
     inputs = meta.get("inputs")
     if not isinstance(inputs, list) or not inputs:
-        raise ValueError(f"swarm input verification required ({why}) but the swarm_child sidecar has no inputs; "
-                         "holding the job")
+        raise SwarmInputHold(f"swarm input verification required ({why}) but the swarm_child sidecar has no inputs; "
+                             "holding the job")
     for item in inputs:
         if not (isinstance(item, dict) and str(item.get("dir") or "").strip() and isinstance(item.get("receipt"), dict)):
-            raise ValueError(f"swarm input verification required ({why}) but the swarm_child sidecar has a malformed "
-                             "input entry; holding the job")
+            raise SwarmInputHold(f"swarm input verification required ({why}) but the swarm_child sidecar has a malformed "
+                                 "input entry; holding the job")
     return inputs
 
 
@@ -2167,6 +2172,12 @@ def run_cycle() -> None:
                 # F3-3 profile refusal: never mark the job failed or delete its brief; leave it queued
                 log(f"CONFIG-FAIL {b.stem}: {e}; brief stays queued")
                 break
+            except SwarmInputHold as e:
+                # swarm inputs not ready: brief stays queued as a HOLD (never counted), later briefs may still start
+                if time.time() - _B5_HOLD_LOGGED.get(b.stem, 0) > 60:
+                    log(f"SWARM-HOLD {b.stem}: {e}; brief stays queued")
+                    _B5_HOLD_LOGGED[b.stem] = time.time()
+                continue
             except Exception as e:
                 # unexpected exception from start_job: count it per key exactly like a launch failure
                 # (a transient locked file or disk fault must not shelve a good brief); only after
