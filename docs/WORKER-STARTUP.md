@@ -59,7 +59,11 @@ The VBS is kept only as a manual non-elevated fallback (it runs `worker-startup.
 from double-launching. With `-SkipGatewayStart` the worker task waits up to `-TimeoutSec` for the
 externally owned gateway to become ready, then exits 0 when the worker is ready and reports the
 gateway state in `gateway_ready`.
-If an older `HermesGateway` task exists, `Register-WorkerStartupTasks.ps1 -Apply` refreshes it with `-Force`.
+If an older `HermesGateway` or `HermesWorkerStartup` task exists (even with `RunLevel Highest`),
+`Register-WorkerStartupTasks.ps1 -Apply` refreshes it in place with `-Force` to `Limited` and leaves
+it enabled. Only legacy Highest tasks with other names are disabled; a task registered in the same
+run is never disabled. Regression test:
+`powershell -NoProfile -ExecutionPolicy Bypass -File scripts\admin\worker-runtime\test_register_legacy_refresh.ps1`.
 To remove a previously copied Startup-folder launcher on a host, delete the shortcut/VBS that was
 copied there by hand (nothing here deletes files).
 

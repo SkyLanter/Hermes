@@ -17,7 +17,10 @@ Creates two At-Logon scheduled tasks with RunLevel Limited (never Highest):
 Do not install the startup VBS in the Startup folder: the two Limited tasks above are the only logon
 launchers (a third launcher would race with them).
 Also finds legacy elevated (Highest) tasks that launch worker.py or the gateway and disables them
-when -Apply is given (disable only, nothing is deleted).
+when -Apply is given (disable only, nothing is deleted). A legacy Highest task whose name is the
+same as one of the new Limited tasks (HermesGateway, HermesWorkerStartup) is not treated as legacy:
+it is refreshed in place to Limited by Register-ScheduledTask -Force and stays enabled. Anything
+registered in the same run is never disabled afterwards.
 
 Without -Apply this only prints the plan (JSON with -Json). Nothing on the machine is changed.
 
@@ -56,12 +59,16 @@ $tasks = @(
   }
 )
 
+$taskNames = @($tasks | ForEach-Object { $_.name })
 $legacy = @()
 try {
   $all = Get-ScheduledTask -ErrorAction SilentlyContinue
   foreach ($t in $all) {
     $acts = ($t.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' '
     if ($acts -match '(worker\.py|worker-startup\.ps1|Hermes_Gateway)' -and [string]$t.Principal.RunLevel -eq 'Highest') {
+      # Same-named tasks are refreshed to Limited by Register-ScheduledTask -Force below, not
+      # disabled: they are the tasks this script owns, so keep them out of the legacy disable list.
+      if ($taskNames -contains [string]$t.TaskName) { continue }
       $legacy += [pscustomobject]@{ name = $t.TaskName; runLevel = [string]$t.Principal.RunLevel; actions = $acts }
     }
   }
@@ -86,6 +93,7 @@ if ($Apply) {
   foreach ($sw in @('SkipGatewayStart', "'Check', 'Repair', 'Start'")) {
     if ($runtimeText -notmatch [regex]::Escape($sw)) { throw "runtime script missing expected parameter $sw : $runtimeTarget" }
   }
+  $registered = @()
   foreach ($t in $tasks) {
     if ($t.name -like '*Gateway' -and -not (Test-Path -LiteralPath $vbs)) {
       $plan['warning'] = "gateway launcher not found, Gateway task skipped: $vbs"
@@ -96,8 +104,13 @@ if ($Apply) {
     $trigger = New-ScheduledTaskTrigger -AtLogOn
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
     Register-ScheduledTask -TaskName $t.name -Action $action -Principal $principal -Trigger $trigger -Settings $settings -Force | Out-Null
+    $registered += [string]$t.name
   }
   foreach ($old in $legacy) {
+    # Never disable a task that was just (re)registered in this run, including a same-named task
+    # that was refreshed from Highest to Limited: it must stay enabled so logon startup works.
+    if ($registered -contains [string]$old.name) { continue }
+    if ($taskNames -contains [string]$old.name) { continue }
     try { Disable-ScheduledTask -TaskName $old.name -ErrorAction Stop | Out-Null; $plan['disabled'] = @($plan['disabled']) + $old.name } catch {}
   }
   $plan['ok'] = $true
