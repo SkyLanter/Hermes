@@ -360,3 +360,34 @@ pub fn load_or_collect_for<F: FnOnce(i64) -> Json>(
     let snap = annotate(collected, &info);
     (snap, info)
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[test]
+    fn config_fingerprint_stable_for_identical_config_and_host() {
+        let a = Config::defaults();
+        let b = Config::defaults();
+        let fp = config_fingerprint(&a, "NUC2");
+        assert_eq!(fp, config_fingerprint(&b, "NUC2"));
+        assert_eq!(fp.len(), 64);
+        assert!(fp.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn config_fingerprint_changes_with_host_or_config() {
+        let base = Config::defaults();
+        let fp = config_fingerprint(&base, "NUC2");
+        assert_ne!(fp, config_fingerprint(&base, "NUC3"));
+        let mut other = base.clone();
+        other.router_fresh_secs += 1;
+        assert_ne!(fp, config_fingerprint(&other, "NUC2"));
+        let mut other = base.clone();
+        other.vault = "C:/Users/skyla/Documents/OtherVault".to_string();
+        assert_ne!(fp, config_fingerprint(&other, "NUC2"));
+        let mut other = base.clone();
+        other.allow_network = !base.allow_network;
+        assert_ne!(fp, config_fingerprint(&other, "NUC2"));
+    }
+}
