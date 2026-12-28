@@ -257,7 +257,8 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
         if now - _num(rec.get("at"), 0) < MERGE_RETRY_COOLDOWN_S:
             return "merge cooldown"
     if checks is None or not checks or any(
-            not isinstance(c, dict) or c.get("conclusion") != "SUCCESS" for c in checks):
+            not isinstance(c, dict) or str(c.get("conclusion") or "").strip().upper() != "SUCCESS"
+            for c in checks):
         return "checks red"
     return None
 
@@ -267,11 +268,15 @@ def _gate_reason(pr, rec, sig, now):
     return merge_block_reason(pr, rec, sig, [{"conclusion": "SUCCESS"}], now)
 
 
-def auto_merge(prs, sigs, st, gh, checks_for=None, now=None):
-    """Squash-merge priority PRs that pass review, checks and cooldown, then confirm MERGED."""
+def auto_merge(prs, sigs, st, gh, checks_for=None, now=None, merged_out=None):
+    """Squash-merge priority PRs that pass review, checks and cooldown, then confirm MERGED.
+
+    merged_out, when given, receives each confirmed merge immediately so a caller can keep
+    completed merges visible even if the loop raises later.
+    """
     now = _nw(now)
     merges = st.setdefault("merges", {})
-    merged = []
+    merged = merged_out if merged_out is not None else []
     for pr in prs:
         if not isinstance(pr, dict):
             continue
@@ -410,10 +415,14 @@ def run_tick(prs, plans, sigs, st, ops, checks_for=None, now=None, report=None):
                     pass
             return []
 
-    return {
+    merged_out = []
+    result = {
         "reviewed": safe(lambda: auto_review(prs, st, ops.review, now, done=_done, active=active_cb, sigs=sigs), "review"),
-        "merged": safe(lambda: auto_merge(prs, sigs, st, ops, checks_for, now), "merge"),
+        "merged": safe(lambda: auto_merge(prs, sigs, st, ops, checks_for, now, merged_out=merged_out), "merge"),
         "relaunched": safe(lambda: relaunch_blocked(plans, st, ops.relaunch, ops.get_plan, now,
                                                     save_plan=getattr(ops, "save_plan", None),
                                                     report=report), "relaunch"),
     }
+    if not result["merged"] and merged_out:
+        result["merged"] = list(merged_out)  # keep confirmed merges from a stage that raised later
+    return result
