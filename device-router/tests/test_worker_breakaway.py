@@ -15,8 +15,10 @@ and the launcher file checks still run.
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -181,14 +183,69 @@ class StartPathFiles(unittest.TestCase):
         self.assertIn("pythonw.exe", text)
         self.assertIn("worker.py", text)
 
-    def test_installer_replaces_scheduled_task_autostart_with_startup_launcher(self):
+    def test_installer_installs_startup_launcher_and_never_auto_unregisters(self):
         text = (REPO / "scripts" / "admin" / "worker-start" / "install-worker-start.ps1").read_text(encoding="utf-8")
         self.assertIn("HermesWorkerLimited", text)
         self.assertIn("HermesWorkerDesk", text)
-        self.assertIn("Unregister-ScheduledTask", text)
         self.assertIn("AI-device-router-worker.vbs", text)
         self.assertNotIn("New-ScheduledTaskAction", text)
         self.assertNotIn("Register-ScheduledTask", text)
+        # The only Unregister-ScheduledTask call must sit behind both the explicit
+        # Boss-approved switch and a non-empty approvals row guard.
+        self.assertEqual(text.count("Unregister-ScheduledTask"), 1)
+        unreg = text.index("Unregister-ScheduledTask")
+        switch_guard = text.index("if (-not $BossApprovedRemoveTasks)")
+        row_guard = text.index("IsNullOrWhiteSpace($ApprovalRow)")
+        self.assertLess(switch_guard, unreg)
+        self.assertLess(row_guard, unreg)
+        self.assertLess(row_guard, unreg)
+        self.assertIn("LEFT IN PLACE (default)", text)
+
+    def _run_installer(self, *script_args):
+        """Run the installer with mocked scheduled-task cmdlets in PowerShell."""
+        ps = shutil.which("powershell") or shutil.which("pwsh")
+        if not ps:
+            self.skipTest("PowerShell not available on this host")
+        target = REPO / "scripts" / "admin" / "worker-start" / "install-worker-start.ps1"
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = Path(tmp) / "harness.ps1"
+            arg_line = " ".join(script_args)
+            harness.write_text(
+                "function Copy-Item { param([string]$LiteralPath, [string]$Destination, [switch]$Force) }\n"
+                "function Get-ScheduledTask { [CmdletBinding()] param([string]$TaskName) "
+                "[pscustomobject]@{ TaskName = $TaskName } }\n"
+                "function Unregister-ScheduledTask { [CmdletBinding()] param([string]$TaskName, [switch]$Confirm) "
+                "Write-Output (\"MOCK-UNREGISTER \" + $TaskName) }\n"
+                "$ErrorActionPreference = 'Stop'\n"
+                "$global:LASTEXITCODE = 0\n"
+                "& '" + str(target) + "' " + arg_line + "\n"
+                "Write-Output (\"EXITCODE=\" + $LASTEXITCODE)\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
+                capture_output=True, text=True, timeout=120,
+            )
+        return proc.returncode, proc.stdout + proc.stderr
+
+    def test_installer_default_path_lists_tasks_without_unregistering(self):
+        code, out = self._run_installer()
+        self.assertEqual(code, 0)
+        self.assertIn("found legacy scheduled task HermesWorkerLimited", out)
+        self.assertIn("found legacy scheduled task HermesWorkerDesk", out)
+        self.assertIn("LEFT IN PLACE (default): HermesWorkerLimited, HermesWorkerDesk", out)
+        self.assertNotIn("MOCK-UNREGISTER", out)
+
+    def test_installer_refuses_switch_without_approval_row(self):
+        code, out = self._run_installer("-BossApprovedRemoveTasks")
+        self.assertIn("REFUSED", out)
+        self.assertIn("EXITCODE=2", out)
+        self.assertNotIn("MOCK-UNREGISTER", out)
+
+    def test_installer_unregisters_only_with_switch_and_approval_row(self):
+        code, out = self._run_installer("-BossApprovedRemoveTasks", "-ApprovalRow 'Hermes\\APPROVALS.md row 99'")
+        self.assertIn("MOCK-UNREGISTER HermesWorkerLimited", out)
+        self.assertIn("MOCK-UNREGISTER HermesWorkerDesk", out)
 
 
 if __name__ == "__main__":

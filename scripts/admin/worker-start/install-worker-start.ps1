@@ -4,16 +4,53 @@
 # whose job object refuses CREATE_BREAKAWAY_FROM_JOB (WinError 5), with the Startup
 # folder launcher that runs the worker in the normal interactive desktop session at
 # medium integrity. This script does not stop or start the running worker process.
+#
+# Safety: this script NEVER unregisters a scheduled task by default. It only lists the
+# legacy tasks and prints them for Boss. Removing a scheduled task deletes data and
+# needs Boss's OK first, so unregistering requires BOTH:
+#   -BossApprovedRemoveTasks   explicit switch, only after Boss approved the removal
+#   -ApprovalRow '<row ref>'   the row in Hermes\APPROVALS.md that records Boss's OK
+[CmdletBinding()]
+param(
+    [switch]$BossApprovedRemoveTasks,
+    [string]$ApprovalRow = ''
+)
 $ErrorActionPreference = 'Stop'
 $startup = [Environment]::GetFolderPath('Startup')
 $src = Join-Path $PSScriptRoot '..\startup-vbs\AI-device-router-worker.vbs'
 $dst = Join-Path $startup 'AI-device-router-worker.vbs'
 Copy-Item -LiteralPath $src -Destination $dst -Force
-foreach ($name in @('HermesWorkerLimited', 'HermesWorkerDesk')) {
+Write-Output ("installed " + $dst)
+
+$legacyTasks = @('HermesWorkerLimited', 'HermesWorkerDesk')
+$foundTasks = @()
+foreach ($name in $legacyTasks) {
     $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
     if ($task) {
-        Unregister-ScheduledTask -TaskName $name -Confirm:$false
-        Write-Output ("removed task " + $name)
+        $foundTasks += $name
+        Write-Output ("found legacy scheduled task " + $name + " ; still registered, not removed")
+    } else {
+        Write-Output ("legacy scheduled task not present " + $name)
     }
 }
-Write-Output ("installed " + $dst)
+
+if (-not $BossApprovedRemoveTasks) {
+    if ($foundTasks.Count -gt 0) {
+        Write-Output ("LEFT IN PLACE (default): " + ($foundTasks -join ', '))
+        Write-Output "Nothing was unregistered. Boss removes these tasks himself, or rerun with -BossApprovedRemoveTasks -ApprovalRow '<Hermes\APPROVALS.md row>' after Boss approves."
+    } else {
+        Write-Output "No legacy scheduled tasks found. Nothing was unregistered."
+    }
+    exit 0
+}
+
+if ([string]::IsNullOrWhiteSpace($ApprovalRow)) {
+    Write-Output "REFUSED: -BossApprovedRemoveTasks needs -ApprovalRow naming the Hermes\APPROVALS.md row that records Boss's approval. Nothing was unregistered."
+    exit 2
+}
+
+foreach ($name in $foundTasks) {
+    Unregister-ScheduledTask -TaskName $name -Confirm:$false
+    Write-Output ("removed task " + $name + " (approved, " + $ApprovalRow + ")")
+}
+Write-Output "done"

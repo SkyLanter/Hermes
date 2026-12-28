@@ -38,8 +38,11 @@ the same spawn without the flag succeeds.
   non-elevated (medium integrity) in the normal interactive desktop session, with no Task
   Scheduler job object. Its children can then use breakaway normally.
 - `scripts/admin/worker-start/install-worker-start.ps1`: copies the non-elevated Startup
-  launcher into the user's Startup folder and removes the `HermesWorkerLimited` and
-  `HermesWorkerDesk` scheduled tasks. It does not stop or start a running worker.
+  launcher into the user's Startup folder and lists the `HermesWorkerLimited` and
+  `HermesWorkerDesk` scheduled tasks for Boss. It does NOT unregister them by default.
+  Unregistering needs both the explicit `-BossApprovedRemoveTasks` switch and a non-empty
+  `-ApprovalRow` naming the `Hermes\APPROVALS.md` row that records Boss's OK. It does not
+  stop or start a running worker.
 
 ## Not wired into worker.py yet
 
