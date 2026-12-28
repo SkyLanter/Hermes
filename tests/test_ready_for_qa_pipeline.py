@@ -1,7 +1,8 @@
 """Tests for the ready-for-qa automatic review-to-merge pipeline.
 
-Covers the four required cases: pass-both, one-fail, conflict and missing-signature,
-plus same-SHA, reviewer order and auto-merge with no Boss OK.
+Covers pass-both (now ready-for-approval until Boss approves), one-fail, conflict and
+missing-signature, same-SHA, reviewer order, base/main gate, mergeable/mergeStateStatus
+wait, pre-merge re-fetch, model denylist, Pacific date normalization and error reporting.
 """
 import sys
 import unittest
@@ -47,44 +48,82 @@ def pr(n=64, sha=SHA, **k):
     return d
 
 
+def approved_pr(n=64, sha=SHA, **k):
+    d = pr(n, sha, boss_ok=True, boss_ok_sha=sha)
+    d.update(k)
+    return d
+
+
 class Ops:
-    def __init__(self, confirm=True):
-        self.calls, self.confirm = [], confirm
+    def __init__(self, confirm=True, sha=SHA, pr_view=None):
+        self.calls, self.confirm, self.sha = [], confirm, sha
+        self.pr_view = pr_view
+        self.merged = False
 
     def merge(self, n, sha):
         self.calls.append(("merge", n, sha))
+        self.merged = bool(self.confirm)
         return {"merged": self.confirm}
 
     def get_pr(self, n):
-        return {"state": "MERGED" if self.confirm else "OPEN", "merged": self.confirm}
+        if self.merged:
+            return {"state": "MERGED", "merged": True, "headRefOid": self.sha}
+        if self.pr_view is not None:
+            return dict(self.pr_view)
+        return approved_pr(n, self.sha)
 
 
 class ReadyForQaPipelineTests(unittest.TestCase):
-    # 1. pass-both -> automatic merge, no Boss OK required
-    def test_pass_both_merges_automatically(self):
+    # 1. pass-both -> ready-for-approval (approval row), merges only after Boss approval
+    def test_pass_both_requires_boss_approval(self):
         res = p.evaluate(piece(), pr(), {"64": both()}, GREEN)
-        self.assertEqual(res["action"], "merge")
-        self.assertTrue(res["merge"])
-        self.assertIsNone(res["reason"])
+        self.assertEqual(res["action"], "ready_for_approval")
+        self.assertFalse(res["merge"])
+        self.assertTrue(res["report"])
+        self.assertEqual(res["approval"]["status"], "pending_boss_approval")
+        self.assertEqual(res["approval"]["head_sha"], SHA)
         ops, reports = Ops(), []
         out = p.run_tick([{"piece": piece(), "pr": pr()}], {"64": both()}, ops,
                          checks_for=lambda n, s: GREEN, report=reports.append)
-        self.assertEqual(out["merged"], [64])
-        self.assertEqual(ops.calls, [("merge", 64, SHA)])
-        self.assertEqual(reports[0]["event"], "merged")
-        # no boss_ok field anywhere on the PR
-        self.assertNotIn("boss_ok", pr())
+        self.assertEqual(out["merged"], [])
+        self.assertEqual(ops.calls, [])
+        self.assertEqual(len(out["approvals"]), 1)
+        self.assertEqual(out["approvals"][0]["kind"], "merge_approval")
+        self.assertEqual(reports[0]["event"], "approval_needed")
+        # with Boss's explicit approval on that exact SHA, the merge runs
+        ok_pr = approved_pr()
+        res2 = p.evaluate(piece(), ok_pr, {"64": both()}, GREEN)
+        self.assertEqual(res2["action"], "merge")
+        self.assertTrue(res2["merge"])
+        self.assertIsNone(res2["reason"])
+        ops2, reports2 = Ops(), []
+        out2 = p.run_tick([{"piece": piece(), "pr": ok_pr}], {"64": both()}, ops2,
+                          checks_for=lambda n, s: GREEN, report=reports2.append)
+        self.assertEqual(out2["merged"], [64])
+        self.assertEqual(ops2.calls, [("merge", 64, SHA)])
+        self.assertEqual(reports2[0]["event"], "merged")
+
+    def test_approval_must_name_the_reviewed_sha(self):
+        stale_ok = approved_pr(boss_ok=True, boss_ok_sha=NEW)
+        res = p.evaluate(piece(), stale_ok, {"64": both()}, GREEN)
+        self.assertEqual(res["action"], "ready_for_approval")
+        self.assertFalse(res["merge"])
+        no_flag = pr(boss_ok=True)
+        self.assertEqual(p.evaluate(piece(), no_flag, {"64": both()}, GREEN)["action"],
+                         "ready_for_approval")
 
     def test_signature_mapping_accepts_list_and_single(self):
-        self.assertTrue(p.merge_check(pr(), {"64": [ds(), sn()]}, GREEN)[0])
+        self.assertTrue(p.merge_check(approved_pr(), {"64": [ds(), sn()]}, GREEN)[0])
         # single signature text is assigned by reviewer identity
-        self.assertTrue(p.merge_check(pr(), {"64": sig_text()}, GREEN)[0] is False)
+        self.assertTrue(p.merge_check(approved_pr(), {"64": sig_text()}, GREEN)[0] is False)
         self.assertEqual(p.evaluate(piece(), pr(), {"64": {"deepseek": ds()}}, GREEN)["action"], "run_review")
+        # merge_check requires approval too
+        self.assertFalse(p.merge_check(pr(), {"64": both()}, GREEN)[0])
 
     # 2. one-fail -> send back, never merge
     def test_deepseek_fail_sends_back_and_never_merges(self):
         sigs = {"deepseek": ds(verdict="FAIL: bug"), "sonnet": sn()}
-        res = p.evaluate(piece(), pr(), {"64": sigs}, GREEN)
+        res = p.evaluate(piece(), approved_pr(), {"64": sigs}, GREEN)
         self.assertEqual(res["action"], "send_back")
         self.assertEqual(res["reviewer"], "deepseek")
         self.assertFalse(res["merge"])
@@ -97,7 +136,7 @@ class ReadyForQaPipelineTests(unittest.TestCase):
 
     def test_sonnet_fail_sends_back_and_never_merges(self):
         sigs = {"deepseek": ds(), "sonnet": sn(verdict="FAIL: tests red")}
-        res = p.evaluate(piece(), pr(), {"64": sigs}, GREEN)
+        res = p.evaluate(piece(), approved_pr(), {"64": sigs}, GREEN)
         self.assertEqual(res["action"], "send_back")
         self.assertEqual(res["reviewer"], "sonnet")
         self.assertFalse(res["merge"])
@@ -111,7 +150,7 @@ class ReadyForQaPipelineTests(unittest.TestCase):
         for bad in ({"mergeable": False}, {"mergeable": "CONFLICTING"},
                     {"mergeStateStatus": "DIRTY"}, {"mergeStateStatus": "CONFLICTING"},
                     {"has_conflicts": True}):
-            res = p.evaluate(piece(), pr(**bad), {"64": both()}, GREEN)
+            res = p.evaluate(piece(), approved_pr(**bad), {"64": both()}, GREEN)
             self.assertEqual(res["action"], "send_back", bad)
             self.assertEqual(res["reason"], "merge conflict", bad)
             self.assertFalse(res["merge"], bad)
@@ -137,8 +176,8 @@ class ReadyForQaPipelineTests(unittest.TestCase):
         self.assertEqual(res2["action"], "run_review")
         self.assertEqual(res2["reviewer"], "sonnet")
         self.assertFalse(res2["merge"])
-        self.assertFalse(p.merge_check(pr(), {}, GREEN)[0])
-        self.assertFalse(p.merge_check(pr(), {"64": {"deepseek": ds()}}, GREEN)[0])
+        self.assertFalse(p.merge_check(approved_pr(), {}, GREEN)[0])
+        self.assertFalse(p.merge_check(approved_pr(), {"64": {"deepseek": ds()}}, GREEN)[0])
 
     def test_placeholder_or_incomplete_signature_never_merges(self):
         bad = wf.parse_signature("Reviewer: deepseek-1214\nModel: deepseek-v4.1-flash-1214\n"
@@ -158,10 +197,11 @@ class ReadyForQaPipelineTests(unittest.TestCase):
         res = p.evaluate(piece(), pr(), {"64": {"deepseek": ds(), "sonnet": opus}}, GREEN)
         self.assertEqual(res["action"], "run_review")
         self.assertFalse(res["merge"])
-        # DeepSeek verdict names the old SHA -> stale, never merges
-        res2 = p.evaluate(piece(), pr(), {"64": {"deepseek": ds(SHA), "sonnet": sn(SHA)}}, GREEN, )
-        self.assertTrue(res2["merge"])  # control: same SHA is fine
-        res3 = p.evaluate(piece(), pr(sha=NEW), {"64": {"deepseek": ds(SHA), "sonnet": sn(SHA)}}, GREEN)
+        # control: same SHA plus approval is fine
+        res2 = p.evaluate(piece(), approved_pr(), {"64": {"deepseek": ds(SHA), "sonnet": sn(SHA)}}, GREEN)
+        self.assertTrue(res2["merge"])
+        # head moved after review -> stale, never merges
+        res3 = p.evaluate(piece(), approved_pr(sha=NEW), {"64": {"deepseek": ds(SHA), "sonnet": sn(SHA)}}, GREEN)
         self.assertEqual(res3["action"], "run_review")
         self.assertFalse(res3["merge"])
 
@@ -180,12 +220,12 @@ class ReadyForQaPipelineTests(unittest.TestCase):
     def test_not_ready_for_qa_and_draft_and_checks_red_wait(self):
         self.assertEqual(p.evaluate({"state": "running"}, pr(), {"64": both()}, GREEN)["action"], "wait")
         self.assertEqual(p.evaluate(piece(), pr(isDraft=True), {"64": both()}, GREEN)["action"], "wait")
-        res = p.evaluate(piece(), pr(), {"64": both()}, [{"conclusion": "FAILURE"}])
+        res = p.evaluate(piece(), approved_pr(), {"64": both()}, [{"conclusion": "FAILURE"}])
         self.assertEqual(res["action"], "wait")
         self.assertFalse(res["merge"])
         # unconfirmed merge is not reported as merged
         ops = Ops(confirm=False)
-        out = p.run_tick([{"piece": piece(), "pr": pr()}], {"64": both()}, ops,
+        out = p.run_tick([{"piece": piece(), "pr": approved_pr()}], {"64": both()}, ops,
                          checks_for=lambda n, s: GREEN)
         self.assertEqual(out["merged"], [])
         self.assertEqual(out["held"][0]["action"], "wait")
@@ -196,6 +236,138 @@ class ReadyForQaPipelineTests(unittest.TestCase):
         self.assertTrue(p.merge_conflict({"has_conflicts": True}))
         self.assertFalse(p.merge_conflict(pr()))
         self.assertFalse(p.merge_conflict({"mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"}))
+
+
+class FixEdgeCaseTests(unittest.TestCase):
+    # Finding 2: baseRefName must be exactly "main"
+    def test_base_must_be_exactly_main(self):
+        for bad in ({"baseRefName": None}, {"baseRefName": ""}, {"baseRefName": "master"},
+                    {"baseRefName": "Main"}, {"baseRefName": "main2"}):
+            res = p.evaluate(piece(), approved_pr(**bad), {"64": both()}, GREEN)
+            self.assertEqual(res["action"], "hold_invalid_signature", bad)
+            self.assertEqual(res["reason"], "PR base is not main", bad)
+            self.assertFalse(res["merge"], bad)
+            self.assertTrue(res["report"], bad)
+        missing = approved_pr()
+        missing.pop("baseRefName")
+        self.assertEqual(p.evaluate(piece(), missing, {"64": both()}, GREEN)["action"],
+                         "hold_invalid_signature")
+
+    # Finding 3: mergeable UNKNOWN/None and mergeStateStatus UNKNOWN/None wait
+    def test_merge_state_unknown_waits(self):
+        for bad in ({"mergeable": "UNKNOWN"}, {"mergeable": None},
+                    {"mergeStateStatus": "UNKNOWN"}, {"mergeStateStatus": None}, {"mergeStateStatus": ""}):
+            for drop_mergeable in (False, True):
+                view = approved_pr(**bad)
+                if drop_mergeable:
+                    view.pop("mergeable", None)
+                res = p.evaluate(piece(), view, {"64": both()}, GREEN)
+                self.assertEqual(res["action"], "wait", (bad, drop_mergeable))
+                self.assertFalse(res["merge"], (bad, drop_mergeable))
+                self.assertFalse(res["report"], (bad, drop_mergeable))
+        no_mergeable = approved_pr()
+        no_mergeable.pop("mergeable", None)
+        self.assertEqual(p.evaluate(piece(), no_mergeable, {"64": both()}, GREEN)["action"], "wait")
+        no_state = approved_pr()
+        no_state.pop("mergeStateStatus", None)
+        self.assertEqual(p.evaluate(piece(), no_state, {"64": both()}, GREEN)["action"], "wait")
+        self.assertIsNotNone(p.merge_state_problem({"mergeable": "UNKNOWN"}))
+        self.assertIsNotNone(p.merge_state_problem({}))
+        self.assertIsNone(p.merge_state_problem(pr()))
+
+    # Finding 3: re-fetch right before merge; head SHA moved -> hold, no merge call
+    def test_premerge_refetch_rejects_moved_head(self):
+        moved = approved_pr(sha=NEW, boss_ok_sha=NEW)
+        ops, reports = Ops(pr_view=moved), []
+        out = p.run_tick([{"piece": piece(), "pr": approved_pr()}], {"64": both()}, ops,
+                         checks_for=lambda n, s: GREEN, report=reports.append)
+        self.assertEqual(ops.calls, [])
+        self.assertEqual(out["merged"], [])
+        self.assertEqual(out["held"][0]["reason"], "head sha changed before merge")
+        self.assertEqual(reports[0]["action"], "wait")
+
+    def test_premerge_refetch_conflict_or_error_holds(self):
+        conflict_view = approved_pr(mergeable="CONFLICTING")
+        ops = Ops(pr_view=conflict_view)
+        out = p.run_tick([{"piece": piece(), "pr": approved_pr()}], {"64": both()}, ops,
+                         checks_for=lambda n, s: GREEN)
+        self.assertEqual(ops.calls, [])
+        self.assertEqual(out["held"][0]["reason"], "merge conflict")
+
+        class BoomOps(Ops):
+            def get_pr(self, n):
+                raise RuntimeError("gh down")
+
+        ops2 = BoomOps()
+        out2 = p.run_tick([{"piece": piece(), "pr": approved_pr()}], {"64": both()}, ops2,
+                          checks_for=lambda n, s: GREEN)
+        self.assertEqual(ops2.calls, [])
+        self.assertIn("pre-merge PR fetch failed", out2["held"][0]["reason"])
+
+    # Finding 4: denylist tokens rejected in reviewer and model
+    def test_banned_tokens_rejected(self):
+        for token in ("uncensored", "abliterated", "heretic", "nebius", "omh-heretic"):
+            for field in ("reviewer", "model"):
+                sig = {"reviewer": "deepseek-1214", "model": "deepseek-v4.1-flash-1214",
+                       "commit": SHA, "date": "2026-12-27 10:00 PT", "verdict": "PASS",
+                       "signed_off": "bot"}
+                sig[field] = sig[field] + "-" + token
+                self.assertIsNotNone(p.signature_problem(sig, SHA, "deepseek"), (token, field))
+                self.assertIsNone(p.verdict_at_head(sig, SHA, "deepseek"), (token, field))
+                clean = dict(ds())
+                clean[field] = clean[field] + "-" + token
+                self.assertIsNotNone(p.signature_problem(clean, SHA, "deepseek"), (token, field))
+                self.assertIsNone(p.verdict_at_head(clean, SHA, "deepseek"), (token, field))
+        # banned Sonnet variant in the sonnet slot never merges
+        bad_sn = wf.parse_signature(sig_text("sonnet-5.6", "claude-sonnet-5-6-uncensored", SHA,
+                                             "2026-12-27 10:10 PT"))
+        res = p.evaluate(piece(), approved_pr(), {"64": {"deepseek": ds(), "sonnet": bad_sn}}, GREEN)
+        self.assertFalse(res["merge"])
+        self.assertEqual(res["action"], "run_review")
+
+    # Finding 5: PT marker or parseable timezone, normalized; malformed rejected
+    def test_dates_need_timezone_and_normalize_to_pt(self):
+        # no timezone marker -> rejected
+        for bad_date in ("2026-12-27 10:00", "TBD", "2026-13-40 10:00 PT",
+                         "2026-12-27 25:00 PT", "not a date"):
+            self.assertIsNone(p.parse_pt_time(bad_date), bad_date)
+            bad = dict(ds(), date=bad_date)
+            self.assertIsNotNone(p.signature_problem(bad, SHA, "deepseek"), bad_date)
+            self.assertIsNone(p.verdict_at_head(bad, SHA, "deepseek"), bad_date)
+        # UTC 18:00 = 10:00 PST
+        utc = p.parse_pt_time("2026-12-27 18:00 UTC")
+        self.assertIsNotNone(utc)
+        self.assertEqual((utc.hour, utc.minute), (10, 0))
+        off = p.parse_pt_time("2026-12-27 18:00+00:00")
+        self.assertEqual((off.hour, off.minute), (10, 0))
+        pst = p.parse_pt_time("2026-12-27 18:00-08:00")
+        self.assertEqual((pst.hour, pst.minute), (18, 0))
+        self.assertIsNotNone(p.parse_pt_time("2026-12-27T18:00:00Z"))
+        # order compares normalized times: DS 19:00 UTC (11:00 PT) after Sonnet 10:05 PT
+        res = p.evaluate(piece(), pr(), {"64": {"deepseek": ds(date="2026-12-27 19:00 UTC"),
+                                               "sonnet": sn(date="2026-12-27 10:05 PT")}}, GREEN)
+        self.assertEqual(res["action"], "hold_invalid_signature")
+        self.assertIn("review order violation", res["reason"])
+        # DS 17:00 UTC (09:00 PT) before Sonnet 10:05 PT is fine
+        res2 = p.evaluate(piece(), approved_pr(), {"64": {"deepseek": ds(date="2026-12-27 17:00 UTC"),
+                                                          "sonnet": sn(date="2026-12-27 10:05 PT")}}, GREEN)
+        self.assertTrue(res2["merge"])
+
+    # Finding 6: outer exception branch reports an error payload
+    def test_run_tick_exception_reports_error_payload(self):
+        ops, reports = Ops(), []
+
+        def boom(n, s):
+            raise RuntimeError("checks failed")
+
+        out = p.run_tick([{"piece": piece(), "pr": approved_pr()}], {"64": both()}, ops,
+                         checks_for=boom, report=reports.append)
+        self.assertEqual(out["held"][0]["action"], "error")
+        self.assertEqual(out["held"][0]["reason"], "RuntimeError: checks failed")
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(reports[0]["event"], "pipeline_error")
+        self.assertEqual(reports[0]["action"], "error")
+        self.assertIn("checks failed", reports[0]["reason"])
 
 
 class WiringTests(unittest.TestCase):
@@ -311,7 +483,8 @@ class FakeOps:
         if self.merged:
             return {"state": "MERGED", "merged": True}
         return {"state": "OPEN", "merged": False, "isDraft": False, "baseRefName": "main",
-                "headRefOid": self.sha, "mergeable": "MERGEABLE", "files": ["x.py"]}
+                "headRefOid": self.sha, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+                "boss_ok": True, "boss_ok_sha": self.sha, "files": ["x.py"]}
 
 
 class DriveTests(unittest.TestCase):
@@ -319,16 +492,24 @@ class DriveTests(unittest.TestCase):
 
     def test_pass_chain_deepseek_then_sonnet_same_sha_then_merge(self):
         ops = FakeOps(["PASS", "PASS"])
-        res = p.drive(piece(), pr(), {}, ops, checks_for=lambda n, s: self.GREEN)
+        res = p.drive(piece(), approved_pr(), {}, ops, checks_for=lambda n, s: self.GREEN)
         self.assertTrue(res["merged"])
         self.assertEqual([c[0] for c in ops.calls], ["review", "review", "merge"])
         self.assertEqual(ops.calls[0][1], "deepseek")
         self.assertEqual(ops.calls[1][1], "sonnet")
         self.assertEqual(ops.calls[0][2], ops.calls[1][2])  # same head SHA
 
+    def test_pass_chain_without_boss_approval_stops_for_approval(self):
+        ops = FakeOps(["PASS", "PASS"])
+        res = p.drive(piece(), pr(), {}, ops, checks_for=lambda n, s: self.GREEN)
+        self.assertFalse(res["merged"])
+        self.assertEqual(res["status"], "awaiting_approval")
+        self.assertEqual([c[0] for c in ops.calls], ["review", "review"])
+        self.assertEqual(res["approval"]["kind"], "merge_approval")
+
     def test_deepseek_fail_fixes_and_re_reviews_new_sha(self):
         ops = FakeOps(["FAIL: bug", "PASS", "PASS"])
-        res = p.drive(piece(), pr(), {}, ops, checks_for=lambda n, s: self.GREEN)
+        res = p.drive(piece(), approved_pr(), {}, ops, checks_for=lambda n, s: self.GREEN)
         self.assertTrue(res["merged"])
         self.assertEqual([c[0] for c in ops.calls],
                          ["review", "fix", "review", "review", "merge"])
@@ -336,7 +517,7 @@ class DriveTests(unittest.TestCase):
 
     def test_sonnet_fail_fixes_and_re_reviews_from_deepseek(self):
         ops = FakeOps(["PASS", "FAIL: tests", "PASS", "PASS"])
-        res = p.drive(piece(), pr(), {}, ops, checks_for=lambda n, s: self.GREEN)
+        res = p.drive(piece(), approved_pr(), {}, ops, checks_for=lambda n, s: self.GREEN)
         self.assertTrue(res["merged"])
         self.assertEqual([c[0] for c in ops.calls],
                          ["review", "review", "fix", "review", "review", "merge"])
@@ -344,16 +525,32 @@ class DriveTests(unittest.TestCase):
 
     def test_conflict_routes_back_to_fix_and_re_review(self):
         ops = FakeOps(["PASS", "PASS"])
-        res = p.drive(piece(), pr(mergeable=False), {}, ops, checks_for=lambda n, s: self.GREEN)
+        res = p.drive(piece(), approved_pr(mergeable=False), {}, ops, checks_for=lambda n, s: self.GREEN)
         self.assertTrue(res["merged"])
         self.assertEqual([c[0] for c in ops.calls], ["fix", "review", "review", "merge"])
 
     def test_merge_step_conflict_fixes_and_re_reviews(self):
         ops = FakeOps(["PASS", "PASS", "PASS", "PASS"], merge_conflict_once=True)
-        res = p.drive(piece(), pr(), {}, ops, checks_for=lambda n, s: self.GREEN)
+        res = p.drive(piece(), approved_pr(), {}, ops, checks_for=lambda n, s: self.GREEN)
         self.assertTrue(res["merged"])
         self.assertEqual([c[0] for c in ops.calls],
                          ["review", "review", "merge", "fix", "review", "review", "merge"])
+
+    def test_drive_refetch_moved_head_holds(self):
+        class MovedOps(FakeOps):
+            def get_pr(self, number):
+                if self.merged:
+                    return {"state": "MERGED", "merged": True}
+                return {"state": "OPEN", "merged": False, "isDraft": False, "baseRefName": "main",
+                        "headRefOid": NEW, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+                        "boss_ok": True, "boss_ok_sha": NEW}
+
+        ops = MovedOps(["PASS", "PASS"])
+        res = p.drive(piece(), approved_pr(), {}, ops, checks_for=lambda n, s: self.GREEN)
+        self.assertFalse(res["merged"])
+        self.assertEqual(res["status"], "held")
+        self.assertIn("head sha changed before merge", res["reason"])
+        self.assertEqual([c[0] for c in ops.calls], ["review", "review"])
 
     def test_auto_chain_flag_selects_sonnet_and_no_boss_ok(self):
         import review_loop as rl

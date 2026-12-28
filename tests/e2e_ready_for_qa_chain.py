@@ -134,7 +134,7 @@ def make_ops(work: Path, tmp: Path, pr: dict, log, reviewer_script: Path, fixer_
     def conflict_check():
         proc = subprocess.run(["git", "merge-tree", "--write-tree", "origin/main", "HEAD"],
                               cwd=str(work), capture_output=True, text=True)
-        return "mergeable" if proc.returncode == 0 else "CONFLICTING"
+        return "MERGEABLE" if proc.returncode == 0 else "CONFLICTING"
 
     class Ops:
         def review(self, number, sha, reviewer):
@@ -176,7 +176,9 @@ def make_ops(work: Path, tmp: Path, pr: dict, log, reviewer_script: Path, fixer_
             git(work, "push", "origin", branch)
             new_sha = git(work, "rev-parse", "HEAD")
             pr["headRefOid"] = new_sha
+            pr["boss_ok_sha"] = new_sha
             pr["mergeable"] = conflict_check()
+            pr["mergeStateStatus"] = "CLEAN" if pr["mergeable"] == "MERGEABLE" else "DIRTY"
             log("  fixer (%s) -> new head %s (mergeable=%s)" % (mode, new_sha[:12], pr["mergeable"]))
             return new_sha
 
@@ -203,6 +205,8 @@ def make_ops(work: Path, tmp: Path, pr: dict, log, reviewer_script: Path, fixer_
                 return {"state": "MERGED", "merged": True, "mergeCommit": pr.get("mergeCommit")}
             return {"state": "OPEN", "merged": False, "isDraft": False, "baseRefName": "main",
                     "headRefOid": pr.get("headRefOid"), "mergeable": pr.get("mergeable"),
+                    "mergeStateStatus": pr.get("mergeStateStatus"),
+                    "boss_ok": pr.get("boss_ok"), "boss_ok_sha": pr.get("boss_ok_sha"),
                     "files": ["piece.txt"]}
 
     return Ops(), conflict_check
@@ -228,13 +232,15 @@ def run_scenario(tmp: Path, name: str, content: str, main_extra: str, log):
     branch = "feat/" + name
     pr = {"number": 1 if name == "clean" else (2 if name == "fail" else 3),
           "state": "OPEN", "isDraft": False, "baseRefName": "main",
-          "headRefOid": sha, "mergeable": "MERGEABLE", "files": ["piece.txt"], "branch": branch}
+          "headRefOid": sha, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+          "boss_ok": True, "boss_ok_sha": sha, "files": ["piece.txt"], "branch": branch}
     reviewer_script = tmp / "reviewer.py"
     fixer_script = tmp / "fixer.py"
     reviewer_script.write_text(REVIEWER_SCRIPT, encoding="utf-8")
     fixer_script.write_text(FIXER_SCRIPT, encoding="utf-8")
     ops, conflict_check = make_ops(work, tmp, pr, log, reviewer_script, fixer_script)
     pr["mergeable"] = conflict_check()
+    pr["mergeStateStatus"] = "CLEAN" if pr["mergeable"] == "MERGEABLE" else "DIRTY"
     log("scenario %s: ready-for-qa piece at %s (mergeable=%s)" % (name, sha[:12], pr["mergeable"]))
     sigs = {}
     piece = {"piece_state": "ready-for-qa", "pr_number": pr["number"]}

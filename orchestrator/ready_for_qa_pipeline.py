@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Ready-for-qa automatic review-to-merge pipeline.
 
-When a work piece reaches ready-for-qa its PR must move with no human step:
+When a work piece reaches ready-for-qa its PR moves automatically with no human step:
 
     ready-for-qa
         -> DeepSeek 1214 review on the head SHA
         -> Sonnet 5.6 review on the SAME head SHA (only after DeepSeek PASS)
-        -> merge when BOTH reviews PASS with a valid signature on that head SHA
+        -> ready-for-approval when BOTH reviews PASS with a valid signature on that head SHA
+        -> merge only after Boss's explicit merge approval (boss_ok + boss_ok_sha) on that SHA
 
 Rules enforced here:
 - DeepSeek 1214 runs first, Sonnet 5.6 second; the recorded Pacific times must be
@@ -20,7 +21,17 @@ Rules enforced here:
   when both reviews passed.
 - A FAIL verdict sends the piece back to the fix stage; the chain re-enters at
   DeepSeek on the new head SHA.
-- Merge needs no Boss OK: the two valid PASS signatures are the gate.
+- A dual PASS is never merged automatically: it becomes ready-for-approval, records an
+  approval row, and merges only after Boss's explicit merge approval (boss_ok True and
+  boss_ok_sha equal to the reviewed head SHA).
+- baseRefName must be exactly "main"; a missing or different base is held and reported.
+- mergeable must be "MERGEABLE" and mergeStateStatus must be a known non-conflict value;
+  UNKNOWN or missing state waits. The PR is re-fetched right before merging and the merge
+  is refused when the head SHA no longer equals the reviewed SHA.
+- Reviewer and model must not carry banned tokens (uncensored, abliterated, heretic,
+  nebius, omh-heretic).
+- Signature dates need an explicit PT marker or a parseable timezone; they are validated
+  and normalized to Pacific time before any order comparison.
 
 Python is a deliberate exception to the Rust default: this is git/gh JSON and
 review-signature text glue beside workflow_auto.py, with no service or speed need.
@@ -42,7 +53,76 @@ REQUIRED_FIELDS = ("reviewer", "model", "date", "verdict", "signed_off", "commit
 _DEEPSEEK_MODEL = re.compile(r"deepseek.*1214|1214.*deepseek", re.I)
 _SONNET_MODEL = re.compile(r"sonnet.*5[.-]?6|5[.-]?6.*sonnet", re.I)
 _OPUS = re.compile(r"opus", re.I)
-_TIME = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})")
+_BANNED = re.compile(r"uncensored|abliterated|heretic|nebius|omh-heretic", re.I)
+_DATE_RE = re.compile(
+    r"(?P<y>\d{4})-(?P<mo>\d{1,2})-(?P<d>\d{1,2})[ T](?P<h>\d{1,2}):(?P<mi>\d{2})(?::(?P<s>\d{2}))?"
+    r"\s*(?:(?P<zone>PT|PST|PDT|UTC|GMT|Z)|(?P<sign>[+-])(?P<oh>\d{2}):?(?P<om>\d{2}))", re.I)
+
+
+def _pt_zone():
+    """Pacific timezone; falls back to PST (UTC-8) when tzdata is unavailable."""
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo("America/Los_Angeles")
+    except Exception:
+        from datetime import timedelta, timezone
+        return timezone(timedelta(hours=-8))
+
+
+def parse_pt_time(value):
+    """Parse a signature date with an explicit PT marker or timezone into Pacific time.
+
+    Returns an aware datetime normalized to Pacific time, or None when the text is
+    malformed, has no timezone marker, or names an impossible calendar date/time.
+    """
+    import datetime as _dt
+    text = str(value or "").strip()
+    if not text:
+        return None
+    m = _DATE_RE.fullmatch(text)
+    if not m:
+        return None
+    try:
+        base = _dt.datetime(int(m.group("y")), int(m.group("mo")), int(m.group("d")),
+                            int(m.group("h")), int(m.group("mi")), int(m.group("s") or 0))
+    except ValueError:
+        return None
+    zone = (m.group("zone") or "").upper()
+    if zone == "PT":
+        tz = _pt_zone()
+    elif zone == "PST":
+        tz = _dt.timezone(_dt.timedelta(hours=-8))
+    elif zone == "PDT":
+        tz = _dt.timezone(_dt.timedelta(hours=-7))
+    elif zone in ("UTC", "GMT", "Z"):
+        tz = _dt.timezone.utc
+    else:
+        try:
+            oh, om = int(m.group("oh")), int(m.group("om"))
+        except (TypeError, ValueError):
+            return None
+        if oh > 14 or om > 59:
+            return None
+        offset = _dt.timedelta(hours=oh, minutes=om)
+        if m.group("sign") == "-":
+            offset = -offset
+        tz = _dt.timezone(offset)
+    try:
+        return base.replace(tzinfo=tz).astimezone(_pt_zone())
+    except Exception:
+        return None
+
+
+def banned_token(sig):
+    """Reason when the reviewer or model carries a banned variant token, else None."""
+    if not isinstance(sig, dict):
+        return None
+    for field in ("reviewer", "model"):
+        text = str(sig.get(field) or "")
+        m = _BANNED.search(text)
+        if m:
+            return f"banned token {m.group(0).lower()} in {field}"
+    return None
 
 
 def is_ready_for_qa(piece):
@@ -134,6 +214,9 @@ def signature_problem(sig, sha, reviewer):
     for k in REQUIRED_FIELDS:
         if not wf._ok(sig.get(k)):
             return "incomplete signature"
+    banned = banned_token(sig)
+    if banned:
+        return banned
     who = str(sig.get("reviewer") or "")
     model = str(sig.get("model") or "")
     label = SLOT_LABELS.get(reviewer, reviewer)
@@ -147,8 +230,8 @@ def signature_problem(sig, sha, reviewer):
             return f"wrong reviewer for {label} slot"
     else:
         return "unknown reviewer slot"
-    if not _TIME.search(str(sig.get("date") or "")):
-        return "signature has no Pacific date/time"
+    if parse_pt_time(sig.get("date")) is None:
+        return "signature has no valid Pacific date/time"
     head = str(sha or "").strip().lower()
     commit = str(sig.get("commit") or "").strip().lower()
     if len(commit) < 7 or not (head.startswith(commit) or commit.startswith(head)):
@@ -165,6 +248,10 @@ def verdict_at_head(sig, sha, reviewer):
     if not isinstance(sig, dict):
         return None
     if not all(wf._ok(sig.get(k)) for k in REQUIRED_FIELDS):
+        return None
+    if banned_token(sig):
+        return None
+    if parse_pt_time(sig.get("date")) is None:
         return None
     head = str(sha or "").strip().lower()
     commit = str(sig.get("commit") or "").strip().lower()
@@ -187,10 +274,7 @@ def verdict_at_head(sig, sha, reviewer):
 
 
 def _sig_time(sig):
-    m = _TIME.search(str((_as_sig(sig) or {}).get("date") or ""))
-    if not m:
-        return None
-    return tuple(int(x) for x in m.groups())
+    return parse_pt_time((_as_sig(sig) or {}).get("date"))
 
 
 def order_problem(ds_sig, sn_sig):
@@ -217,6 +301,85 @@ def merge_conflict(pr):
         if str(pr.get(key) or "").strip().upper() in ("DIRTY", "CONFLICTING"):
             return True
     return False
+
+
+def merge_state_problem(pr):
+    """Reason to wait when mergeability is not yet known, else None.
+
+    Requires mergeable == "MERGEABLE" and a known non-conflict mergeStateStatus;
+    missing or UNKNOWN values wait instead of being treated as safe.
+    """
+    if not isinstance(pr, dict):
+        return "merge state unknown"
+    mergeable = str(pr.get("mergeable") or "").strip().upper()
+    if mergeable != "MERGEABLE":
+        if mergeable in ("FALSE", "CONFLICTING"):
+            return None  # conflict handled by merge_conflict
+        return "mergeable is %s" % (mergeable or "unknown")
+    state = None
+    for key in ("mergeStateStatus", "merge_state_status", "merge_state", "mergeStatus"):
+        if pr.get(key) is not None:
+            state = str(pr.get(key)).strip().upper()
+            break
+    if not state or state == "UNKNOWN":
+        return "merge state unknown"
+    if state in ("DIRTY", "CONFLICTING"):
+        return None  # conflict handled by merge_conflict
+    return None
+
+
+def boss_approved(pr, sha):
+    """True only when Boss explicitly approved merging this exact head SHA."""
+    if not isinstance(pr, dict):
+        return False
+    head = str(sha or "").strip().lower()
+    if not head:
+        return False
+    return (pr.get("boss_ok") is True
+            and str(pr.get("boss_ok_sha") or "").strip().lower() == head)
+
+
+def approval_row(piece, pr, decision=None):
+    """Approval row recorded when both reviews PASS and Boss approval is pending."""
+    decision = decision or {}
+    return {
+        "kind": "merge_approval",
+        "status": "pending_boss_approval",
+        "pr": (pr or {}).get("number", (piece or {}).get("pr_number")),
+        "head_sha": decision.get("head_sha") or str((pr or {}).get("headRefOid") or "").strip(),
+        "reason": "both reviews PASS; waiting for Boss merge approval",
+        "boss_ok": False,
+    }
+
+
+def _premerge_problem(ops, number, pr, sha):
+    """Re-fetch the PR right before merging; return a hold reason or None when safe."""
+    getter = getattr(ops, "get_pr", None)
+    if not callable(getter):
+        return "cannot re-fetch PR before merge"
+    try:
+        fresh = getter(number) or {}
+    except Exception as exc:
+        return "pre-merge PR fetch failed: %s: %s" % (type(exc).__name__, exc)
+    if not isinstance(fresh, dict):
+        return "pre-merge PR fetch returned no PR"
+    view = dict(pr or {})
+    view.update(fresh)
+    if str(view.get("state") or "OPEN").upper() == "MERGED" or view.get("merged"):
+        return "PR already merged"
+    fresh_sha = str(view.get("headRefOid") or "").strip().lower()
+    if not fresh_sha or fresh_sha != str(sha or "").strip().lower():
+        return "head sha changed before merge"
+    if str(view.get("baseRefName") or "") != "main":
+        return "PR base is not main"
+    if merge_conflict(view):
+        return "merge conflict"
+    state = merge_state_problem(view)
+    if state:
+        return state
+    if not boss_approved(view, sha):
+        return "Boss merge approval missing"
+    return None
 
 
 def _checks_green(checks):
@@ -260,7 +423,7 @@ def evaluate(piece, pr, signatures, checks=None, cfg=None):
         result["reason"] = "draft"
         return result
     base = pr.get("baseRefName")
-    if base and str(base).lower() != "main":
+    if str(base if base is not None else "") != "main":
         result["action"] = "hold_invalid_signature"
         result["reason"] = "PR base is not main"
         result["report"] = True
@@ -275,6 +438,12 @@ def evaluate(piece, pr, signatures, checks=None, cfg=None):
         result["action"] = "send_back"
         result["reason"] = "merge conflict"
         result["report"] = True
+        return result
+    state_problem = merge_state_problem(pr)
+    if state_problem:
+        # Mergeability not computed yet: wait instead of assuming no conflict.
+        result["action"] = "wait"
+        result["reason"] = state_problem
         return result
     sigs = signatures_for(signatures or {}, number)
 
@@ -314,10 +483,18 @@ def evaluate(piece, pr, signatures, checks=None, cfg=None):
         result["report"] = True
         return result
 
-    # 3. Both valid PASS signatures on the same head SHA: checks then merge.
+    # 3. Both valid PASS signatures on the same head SHA: checks then Boss approval.
     if cfg.get("require_checks", True) and not _checks_green(checks):
         result["action"] = "wait"
         result["reason"] = "checks not green"
+        return result
+    if not boss_approved(pr, sha):
+        # Dual PASS is ready-for-approval only; merge waits for Boss's explicit OK.
+        result["action"] = "ready_for_approval"
+        result["merge"] = False
+        result["reason"] = "awaiting Boss merge approval"
+        result["report"] = True
+        result["approval"] = approval_row(piece, pr, result)
         return result
     result["action"] = "merge"
     result["merge"] = True
@@ -336,7 +513,9 @@ def report_payload(piece, pr, decision):
     """Plain JSON payload for a held, failed or merged piece report."""
     return {
         "event": {"send_back": "review_failed", "hold_conflict": "conflict_hold",
-                  "hold_invalid_signature": "signature_hold", "merge": "merged"}.get(decision.get("action"), "wait"),
+                  "hold_invalid_signature": "signature_hold", "merge": "merged",
+                  "ready_for_approval": "approval_needed",
+                  "error": "pipeline_error"}.get(decision.get("action"), "wait"),
         "pr": (pr or {}).get("number", (piece or {}).get("pr_number")),
         "head_sha": decision.get("head_sha"),
         "action": decision.get("action"),
@@ -347,7 +526,7 @@ def report_payload(piece, pr, decision):
 
 def run_tick(items, signatures, ops, checks_for=None, cfg=None, report=None):
     """Advance ready-for-qa pieces: review gate decision, auto merge, hold report. Never raises."""
-    out = {"merged": [], "review": [], "sent_back": [], "held": []}
+    out = {"merged": [], "review": [], "sent_back": [], "held": [], "approvals": []}
     for item in items or []:
         if not isinstance(item, dict):
             continue
@@ -361,6 +540,13 @@ def run_tick(items, signatures, ops, checks_for=None, cfg=None, report=None):
             decision = evaluate(piece, pr, signatures, checks, cfg)
             action = decision["action"]
             if action == "merge":
+                premerge = _premerge_problem(ops, number, pr, sha)
+                if premerge:
+                    decision = dict(decision, action="wait", merge=False, reason=premerge)
+                    out["held"].append(report_payload(piece, pr, decision))
+                    if report:
+                        report(report_payload(piece, pr, decision))
+                    continue
                 try:
                     res = ops.merge(number, sha) or {}
                 except Exception as exc:
@@ -378,6 +564,12 @@ def run_tick(items, signatures, ops, checks_for=None, cfg=None, report=None):
                     out["held"].append(report_payload(piece, pr, decision))
                     if report:
                         report(report_payload(piece, pr, decision))
+            elif action == "ready_for_approval":
+                row = decision.get("approval") or approval_row(piece, pr, decision)
+                out["approvals"].append(row)
+                out["held"].append(report_payload(piece, pr, decision))
+                if report:
+                    report(report_payload(piece, pr, decision))
             elif action == "run_review":
                 out["review"].append({"pr": number, "reviewer": decision.get("reviewer"),
                                       "reason": decision.get("reason"), "head_sha": sha})
@@ -390,7 +582,12 @@ def run_tick(items, signatures, ops, checks_for=None, cfg=None, report=None):
                 if report:
                     report(report_payload(piece, pr, decision))
         except Exception as exc:
-            out["held"].append({"pr": number, "action": "error", "reason": f"{type(exc).__name__}: {exc}"})
+            err = {"event": "pipeline_error", "pr": number, "head_sha": sha,
+                   "action": "error", "reviewer": None,
+                   "reason": f"{type(exc).__name__}: {exc}"}
+            out["held"].append({"pr": number, "action": "error", "reason": err["reason"]})
+            if report:
+                report(err)
     return out
 
 def drive(piece, pr, signatures, ops, checks_for=None, cfg=None, log=None, max_steps=20):
@@ -469,7 +666,17 @@ def drive(piece, pr, signatures, ops, checks_for=None, cfg=None, log=None, max_s
             pr["merged"] = False
             emit({"action": "fix", "head_sha": new_sha, "reason": "new head %s" % new_sha[:12]})
             continue
+        if action == "ready_for_approval":
+            emit({"action": "ready_for_approval", "head_sha": sha, "reason": decision.get("reason")})
+            return {"status": "awaiting_approval", "merged": False, "steps": steps, "history": history,
+                    "head_sha": sha, "reason": decision.get("reason"),
+                    "approval": decision.get("approval") or approval_row(piece, pr, decision)}
         if action == "merge":
+            premerge = _premerge_problem(ops, number, pr, sha)
+            if premerge:
+                emit({"action": "hold", "head_sha": sha, "reason": premerge})
+                return {"status": "held", "merged": False, "steps": steps, "history": history,
+                        "head_sha": sha, "reason": premerge}
             emit({"action": "merge", "head_sha": sha})
             try:
                 res = ops.merge(number, sha) or {}
