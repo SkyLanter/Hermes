@@ -1540,10 +1540,11 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         self.assertEqual(state["nuc2"], 1, "no second bounded read while the first is still in flight")
         time.sleep(0.6)
         self.assertNotIn("nuc2", getattr(d, "_inflight_reads", set()), "in-flight mark clears when the read ends")
-        # Recovery: an unbounded refresh clears the mark and the worker takes the next piece.
+        # Recovery: a worker marked down is cleared by the next successful unbounded read.
         def fast_report(name, dev):
             return {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}
 
+        d.down_since["nuc2"] = time.time()
         env.patch("report", fast_report)
         d.refresh_reports(cfg)
         self.assertNotIn("nuc2", d.down_since, "a successful read clears the down mark")
@@ -1613,6 +1614,48 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         d.tick()
         self.assertEqual(len(env.running()), 1)
         self.assertEqual(len(env.queued()), 0)
+
+    def test_105_batch_launch_turned_off_before_launch_is_honored(self):
+        cfg = make_cfg(DEV2, batch_launch=True, dispatch_wait_s=0.01, dispatch_wait_max_s=1.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
+        state = {"off": False}
+
+        def cfg_live():
+            c2 = copy.deepcopy(cfg)
+            if state["off"]:
+                c2["batch_launch"] = False
+            return c2
+
+        orig_pick = disp.D._pick_in_batch
+
+        def pick_and_off(self_, c, j, extra):
+            name = orig_pick(self_, c, j, extra)
+            state["off"] = True
+            return name
+
+        env.patch("cfg", cfg_live)
+        with mock.patch.object(disp.D, "_pick_in_batch", pick_and_off):
+            d.tick()
+        self.assertEqual(len(env.running()), 0, "batch_launch false before launch must stop this pass")
+        self.assertEqual(env.pushes, [])
+        self.assertEqual(len(env.queued()), 1)
+
+    def test_106_bounded_read_marks_raising_device_down_without_skipping_others(self):
+        cfg = make_cfg(DEV2, batch_launch=False)
+        env, d, rep = self.make(cfg, [], {"nuc2": 50, "nuc3": 95})
+
+        def mixed_report(name, dev):
+            if name == "nuc3":
+                raise RuntimeError("report blew up")
+            time.sleep(0.5)
+            return {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}
+
+        env.patch("report", mixed_report)
+        got = d.refresh_reports(cfg, only_alive=True, wait_candidates=True, timeout_s=0.05)
+        self.assertEqual(got, [], "a raising report is logged and not applied")
+        self.assertIn("nuc2", d.down_since, "the timed-out device is still marked down")
+        self.assertIn("nuc3", d.down_since, "the raising device is marked down too")
 
 
 if __name__ == "__main__":

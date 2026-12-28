@@ -1639,6 +1639,7 @@ class D:
                         try:
                             got.append(f.result())
                         except Exception as e:
+                            self.down_since.setdefault(fut_to_name[f], time.time())
                             log(f"REPORT-ERR {fut_to_name[f]}: {e!r}")
             finally:
                 ex.shutdown(wait=False, cancel_futures=True)
