@@ -258,6 +258,10 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
             return "protected file"
     if rec.get("status") == "merged" and rec.get("sha") and rec.get("sha") == pr.get("headRefOid"):
         return "already merged"
+    if merge_conflict(pr):
+        return "merge conflict"
+    if mergeability_unknown(pr):
+        return "mergeability unknown"
     if not review_passed(sig or {}, pr.get("headRefOid")):
         return "no review"
     # Boss's OK is required before anything goes live (README, docs/PR-FLOW.md section 7).
@@ -274,6 +278,45 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
             for c in checks):
         return "checks red"
     return None
+
+
+def merge_conflict(pr):
+    """True when the PR data says the branch cannot merge cleanly (never merge a conflict).
+
+    GitHub's `gh pr view --json mergeable` returns the string enum "MERGEABLE",
+    "CONFLICTING" or "UNKNOWN". Older callers pass the boolean False, so both
+    shapes are treated as a conflict.
+    """
+    if not isinstance(pr, dict):
+        return False
+    mergeable = pr.get("mergeable")
+    if mergeable is False:
+        return True
+    if str(mergeable).strip().upper() == "CONFLICTING":
+        return True
+    for key in ("mergeStateStatus", "mergeable_state", "mergeableStatus"):
+        state = str(pr.get(key) or "").strip().upper()
+        if state in ("DIRTY", "CONFLICTING", "CONFLICT"):
+            return True
+    return bool(pr.get("has_conflict") or pr.get("conflict"))
+
+
+def mergeability_unknown(pr):
+    """True when GitHub has not reported a usable mergeability answer yet.
+
+    Fail closed: a missing, null or "UNKNOWN" mergeable with an empty or
+    "UNKNOWN" merge state means the gate must wait, never attempt a merge.
+    """
+    if not isinstance(pr, dict):
+        return True
+    mergeable = pr.get("mergeable")
+    if isinstance(mergeable, bool):
+        return False  # True = mergeable, False = conflict (already handled)
+    if str(mergeable).strip().upper() in ("MERGEABLE", "CONFLICTING"):
+        return False
+    # Any other mergeable value (missing, null, "", "UNKNOWN") is not a usable
+    # answer: wait even when mergeStateStatus reports CLEAN or BLOCKED.
+    return True
 
 
 def _gate_reason(pr, rec, sig, now):

@@ -76,7 +76,9 @@ def default_config(script_dir):
             data = {}
         for rv in data.get("reviewers") or []:
             name = str(rv.get("name") or "").lower()
-            key = "deepseek" if "deepseek" in name else "opus" if "opus" in name or "claude" in name else None
+            model = str(rv.get("model") or "").lower()
+            key = ("deepseek" if any(w in name or w in model for w in ("deepseek",)) else
+                   "opus" if any(w in name or w in model for w in ("opus", "sonnet", "claude")) else None)
             if key and key not in cfg.get("reviewers", {}):
                 cfg.setdefault("reviewers", {})[key] = dict(rv)
     return cfg
@@ -92,8 +94,8 @@ class LiveAdapters:
 
     # -- PR state --------------------------------------------------------
     def get_pr(self, number):
-        fields = ("number,title,state,isDraft,headRefOid,baseRefName,mergeable,mergeStateStatus,"
-                  "mergedAt,mergeCommit,body,author,comments,statusCheckRollup")
+        fields = ("number,title,state,isDraft,headRefOid,baseRefName,mergedAt,mergeCommit,"
+                  "mergeable,mergeStateStatus,body,author,comments,statusCheckRollup")
         out = _gh(["pr", "view", str(number), "--repo", self.repo, "--json", fields])
         try:
             pr = json.loads(out)
