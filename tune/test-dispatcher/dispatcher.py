@@ -92,6 +92,10 @@ Routing core (Batch C1, audit F3-4 / F3-6 / F3-7 / E-6). Every feature has a con
 import uuid
 import base64, ctypes, datetime, hashlib, json, math, os, queue, re, shutil, sqlite3, subprocess, sys, threading, time
 from pathlib import Path
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import proc_tree  # shared job process-tree cleanup (Job Object + taskkill /T /F + job-folder sweep)
 
 BASE = Path(r"C:\AI\shared\hermes-tuning\test-dispatcher")
 SHARED = Path(r"C:\AI\shared\jobs-tune")
@@ -922,6 +926,30 @@ def slack(c, text, job=None):
             _SLACK_THREAD = threading.Thread(target=_slack_loop, name="slack-send", daemon=True)
             _SLACK_THREAD.start()
     _SLACK_Q.put(cmd)
+
+
+def cleanup_job_tree(dev, pid, key):
+    """DONE path: after a job's results are pulled, kill any leftover descendant of its process tree.
+
+    The worker already terminates the job's Job Object when the job ends; this is the dispatcher-side
+    guarantee (covers an older/fallback worker, a timeout/cancel kill, or a crash): taskkill /T /F on the
+    pid (local or over SSH) plus a sweep for processes whose command line names the job folder."""
+    job_dir = str(JOBS_LOCAL / key)
+    try:
+        if dev.get("local"):
+            res = proc_tree.cleanup_job_tree(pid, job_dir=job_dir)
+            log(f"TREE-CLEAN {key} local pid={res.get('pid')} job_object={res.get('job_object')} "
+                f"taskkill_rc={res.get('taskkill_rc')} swept={res.get('swept')}")
+            return res
+        cmd = proc_tree.remote_cleanup_command(pid, job_dir)
+        rc, out, err = run(SSH + [dev.get("ssh", ""), cmd], 30)
+        swept = [x for x in (out or "").strip().split(",") if x.strip().isdigit()]
+        log(f"TREE-CLEAN {key} remote dev={dev.get('ssh', '')} pid={pid} rc={rc} swept={swept}")
+        return {"pid": pid, "remote": True, "rc": rc, "swept": swept,
+                "err": (err or "").strip()[:160]}
+    except Exception as e:
+        log(f"TREE-CLEAN-ERR {key}: {e!r}")
+        return {"pid": pid, "error": repr(e)}
 
 
 def kill_pid(dev, pid):
@@ -3105,6 +3133,13 @@ class D:
                                      "incomplete": deliv.get("incomplete"), "retries": deliv.get("retries")})
                 self.requeue(c, j, why, cls="infra")
                 continue
+            # DONE/CANCEL/TIMEOUT/CRASH: results are pulled - kill the job's whole process tree (no orphan children).
+            if js.get("pid") and j.get("_tree_cleaned_key") != j["key"]:
+                try:
+                    cleanup_job_tree(dev, js.get("pid"), j["key"])
+                    j["_tree_cleaned_key"] = j["key"]
+                except Exception as e:
+                    log(f"TREE-CLEAN-ERR {j['key']}: {e!r}")
             try:
                 si = swarm_io_mod()
             except Exception:

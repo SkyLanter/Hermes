@@ -2261,12 +2261,12 @@ Step 0 file over the live path). Never merge forward after a failed step without
 
 **Final-integration hashes populated by the operator (Retard, 2026-12-17) for the integrated tree; the merge source is repo tune fast-forwarded to this integrated commit. Re-verify with `test_source_hash_lines_match_all_files` and `test_merge_plan_source_hashes_match_files` before merging (section 2 row 1); any later code change requires refreshing these lines.**
 
-- `C:\AI\shared\hermes-tuning\repo\tune\test-dispatcher\dispatcher.py` = `2deaf7ec0ad56918c33d0cd9f7c2030e475de001ecc6d79ae3ca802f65d5ed7e`
+- `C:\AI\shared\hermes-tuning\repo\tune\test-dispatcher\dispatcher.py` = `17ce35bf10707442c63a550d6910a515b5eccaed5d560f01a1d4effcb72ba9fc`
 - `tune\proposed-live\laptop-profile\setup-laptop-slave-profile.ps1` = `6efb7a3c7f36567b69f45dc1d20fbc80089cf7528134f6fc43399186c2729d7e`
 - `tune\test-dispatcher\config.json` = `534cfce211ae6c5f77cd26c320be7df574fe65761edbe7524129d087a3d40b31` (test config, NOT copied live)
 - `tune\proposed-live\build-live-dispatcher.ps1` = `ea068e693bb17a7e66eaa8e5d1e7a1f54d5d192067f99feb2630c4db4ef9d90c`
 - `tune\templates\examples\game-build-example.md` = `9f75c853ee999612a7ed573c311f86e8ce410ca37700a4cb476d7403c5798b9f`
-- `tune\proposed-live\worker-reconciled.py` = `08ba70b03994bfa9d89af3e936856c3c1ed508b945b9990ca677a7ed57251d93` (body sha256 `86a255de9ccb6e3ab53bece5b8298529cc69fcccbdf028037e96970ddb3c8ac4`)
+- `tune\proposed-live\worker-reconciled.py` = `7d5d44317cb0028dcfcac66c560e8e38bf3b5ebeaef14277982734340fd23875` (body sha256 `72592d307bef70972d834f8d82b8831380444d6f627769b015ed6fddb91190e6`)
 - `repo-B\tune\tools-b\jobtypes.py` = `1b08d251fd7cd27089ea44c9d819fa93a7cecdd950c8db2cd88dcbf8df64fe85` (live `C:\AI\device-router\tools\jobtypes.py`, section 12.1b)
 - `repo-B\tune\config-b\job-types.json` = `6c8623395461f922d0fb3ecfe14e90babf2693c1fd524e6fb799b2c3c6e5c2d9` (live `C:\AI\device-router\tools\job-types.json`, section 12.1b)
 - `tune\test-dispatcher\swarm.py` = `3747f3a9142590c6e3750539d27eb09d1dac9f0c85c91fa095a85ac73dfc4a57`

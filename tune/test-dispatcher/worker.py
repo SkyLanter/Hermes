@@ -22,6 +22,10 @@ import hashlib
 import tempfile
 import ctypes, json, os, re, subprocess, sys, time, shutil, sqlite3, threading
 from pathlib import Path
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import proc_tree  # shared job process-tree cleanup (Job Object + taskkill /T /F + sweep)
 try:
     import psutil
 except Exception:
@@ -955,6 +959,7 @@ def build_job_prompt(d, brief_text: str, cfg: dict = None) -> str:
 
 # ---- end session titles 
 RUNNING: dict = {}
+RUNNING_TREE: dict = {}  # key -> proc_tree.ProcessTree (Job Object) for the running job
 ADOPTED: dict = {}  # jobs started by an earlier worker process that are still alive: key -> pid
 RUNNING_META: dict = {}  # [B5/R1-B B4] key -> argv/cwd/env for the max-preserving retry/hold path
 
@@ -1107,9 +1112,13 @@ def _b5_hold_after_reject(key: str, s: dict) -> bool:
         if tries < B5_MAX_REASONING_RETRIES and scar_busy(meta.get("cfg") or {}) is False:
             out = open(d / "output.txt", "ab"); err = open(d / "err.log", "ab")
             p2 = subprocess.Popen(cmd, cwd=meta["cwd"], env=meta["env"], stdout=out, stderr=err,
-                                  stdin=subprocess.DEVNULL, creationflags=0x08000000 | 0x00000200)
+                                  stdin=subprocess.DEVNULL,
+                                  creationflags=proc_tree.prepare_flags(0x08000000 | 0x00000200))
             out.close(); err.close()
+            tree2 = proc_tree.attach(p2, str(d), log=lambda m: log(f"TREE {key}: {m}"))
             RUNNING[key] = p2
+            RUNNING_TREE[key] = tree2
+            meta["tree"] = tree2
             s.update({"state": "running", "pid": p2.pid, "reasoning_retry": tries + 1})
             save_json(STATE / f"{key}.json", s)
             log(f"REASONING {key} provider rejected reasoning_effort -> retry {tries + 1}/{B5_MAX_REASONING_RETRIES} WITH --reasoning max (flag kept)")
@@ -1298,15 +1307,26 @@ def start_job(key: str, brief: Path, cfg: dict) -> bool:
     if dst_brief.exists():
         dst_brief.unlink()  # retry after a hold: replace the previous copy
     shutil.move(str(brief), str(dst_brief))
+    # Safety sweep at job start: kill any descendant left over from an earlier run of this job folder.
+    try:
+        _stale = proc_tree.sweep_job_dir(str(d))
+        if _stale:
+            log(f"SWEEP {key}: killed {len(_stale)} orphan process(es) at job start: {_stale}")
+    except Exception as e:
+        log(f"SWEEP-ERR {key}: {e!r}")
     out = open(d / "output.txt", "wb"); err = open(d / "err.log", "wb")
+    # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP (+ CREATE_SUSPENDED on Windows until the Job Object is assigned)
     p = subprocess.Popen(cmd, cwd=str(d / "work"), env=env, stdout=out, stderr=err, stdin=subprocess.DEVNULL,
-                         creationflags=0x08000000 | 0x00000200)  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+                         creationflags=proc_tree.prepare_flags(0x08000000 | 0x00000200))
     out.close(); err.close()
+    tree = proc_tree.attach(p, str(d), log=lambda m: log(f"TREE {key}: {m}"))  # Job Object: whole tree dies with the job
     save_json(STATE / f"{key}.json", {"state": "running", "pid": p.pid, "started": time.time(), "ram_at_start": ram_pct(),
                                       "worker_pid": os.getpid(), "profile": profile})
     init_heartbeat(key)
     RUNNING[key] = p
-    RUNNING_META[key] = {"cfg": cfg, "cmd": cmd, "cwd": str(d / "work"), "env": env, "d": d, "profile": profile}  # [B5] fallback retry
+    RUNNING_TREE[key] = tree
+    RUNNING_META[key] = {"cfg": cfg, "cmd": cmd, "cwd": str(d / "work"), "env": env, "d": d, "profile": profile,
+                         "tree": tree}  # [B5] fallback retry
     schedule_job_title(key, env["HERMES_HOME"], time.time())
     log(f"START {key} pid={p.pid} ram={ram_pct()}% difficulty={'hard' if hard else 'easy'} profile={profile}")
     return True
@@ -1356,6 +1376,33 @@ def print_cmd(argv: list) -> int:
     return 0
 
 
+def job_exit_cleanup(key: str, reason: str = "exit") -> dict:
+    """Kill the WHOLE process tree of a job that just ended (success, failure, timeout, cancel, crash).
+
+    The main job process is already dead here; the Job Object TerminateJobObject kills every child and
+    grandchild it started, including processes re-parented after the parent exited (taskkill /T on a dead
+    parent cannot). Falls back to taskkill /F per pid plus a job-folder sweep when no Job Object exists."""
+    tree = RUNNING_TREE.pop(key, None)
+    meta = RUNNING_META.get(key)
+    if isinstance(meta, dict):
+        if tree is None:
+            tree = meta.pop("tree", None)
+        else:
+            meta.pop("tree", None)
+    try:
+        if tree is not None:
+            res = tree.terminate(log=lambda m: log(f"TREE {key}: {m}"))
+        else:
+            s = load_json(STATE / f"{key}.json", {})
+            res = proc_tree.cleanup_job_tree(s.get("pid"), job_dir=str(JOBS / key))
+        res["swept"] = res.get("swept") or []
+        log(f"TREE-CLEAN {key} ({reason}) pid={res.get('pid')} job_object={res.get('job_object')} swept={res.get('swept')}")
+        return res
+    except Exception as e:
+        log(f"TREE-CLEAN-ERR {key}: {e!r}")
+        return {"error": repr(e)}
+
+
 def loop() -> None:
     log("worker started pid=%d" % os.getpid())
     for f in STATE.glob("*.json"):
@@ -1389,6 +1436,8 @@ def loop() -> None:
         for key, p in list(RUNNING.items()):
             rc = p.poll()
             if rc is not None:
+                # Process tree cleanup on EVERY exit: success, failure, crash, or before a B5 retry/hold.
+                job_exit_cleanup(key, f"exit={rc}")
                 s = load_json(STATE / f"{key}.json", {})
                 # [R1-B B4] provider rejected reasoning_effort -> retry WITH --reasoning max, then HOLD; never strip max
                 if rc != 0 and _b5_hold_after_reject(key, s):
@@ -1411,6 +1460,10 @@ def loop() -> None:
                     pass
         for key, pid in list(ADOPTED.items()):
             if not pid_alive(pid):
+                try:
+                    proc_tree.cleanup_job_tree(pid, job_dir=str(JOBS / key))  # adopted job ended: sweep its leftovers
+                except Exception as e:
+                    log(f"TREE-CLEAN-ERR {key}: {e!r}")
                 s = load_json(STATE / f"{key}.json", {})
                 s.update({"state": "done", "exit": None, "ended": time.time()})
                 finish_swarm_io(key, s)  # [B7y] same handoff/collection for an adopted job
