@@ -416,6 +416,31 @@ class MergeGatingTests(LoopTestBase):
         self.assertEqual(len(self.reviews("sonnet")), 1)
         self.assertEqual(len(self.merges()), 1)
 
+    def test_sign_review_total_cap_blocks_when_signing_keeps_failing(self):
+        loop = self.make_loop(merge_policy="boss_ok", max_sign_attempts=1,
+                              max_sign_total_attempts=2)
+        self.fake.pass_at("deepseek")
+        self.fake.pass_at("sonnet")
+        self.fake.sign_q = [RuntimeError("gh pr edit failed")] * 5
+        self.step(loop)  # deepseek pass
+        res = self.step(loop)  # sonnet pass, 1 sign failure (total 1) -> waiting
+        self.assertEqual(res["stage"], "sonnet_review")
+        self.assertEqual(res["status"], "waiting")
+        res = self.step(loop)  # second failure hits total cap (2) -> blocked, no endless retry
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("sign attempts cap", res["blocked_reason"])
+        self.assertEqual(self.merges(), [])
+
+    def test_unknown_merge_policy_blocks_before_mergeable_or_signature_checks(self):
+        loop = self.make_loop(merge_policy="two_reviewers")
+        self.fake.pass_at("deepseek")
+        self.fake.pass_at("sonnet")
+        self.fake.prs[12]["mergeable"] = None
+        self.fake.prs[12]["body"] = ""
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("unknown merge policy two_reviewers", res["blocked_reason"])
+
     def test_blank_or_missing_signature_blocks_at_merge_gate(self):
         loop = self.make_loop(merge_policy="boss_ok")
         self._advance_to_merge(loop)

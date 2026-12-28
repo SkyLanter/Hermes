@@ -103,6 +103,7 @@ DEFAULT_CONFIG = {
     "max_fix_attempts": 2,
     "max_merge_attempts": 3,
     "max_sign_attempts": 3,
+    "max_sign_total_attempts": 9,  # total sign_review calls per head across ticks before blocking
     "max_transient_errors": 5,
     "stale_lease_s": 3600,  # above fix_timeout_s (1800); a lease covers one adapter call
     "lock_stale_s": 7200,   # above review_timeout_s + fix_timeout_s (3300); refreshed each step
@@ -244,6 +245,7 @@ def _new_reviewer():
         "attempts": 0,
         "fix_rounds": 0,
         "fix_attempts": 0,
+        "sign_attempts": 0,
         "notes": "",
         "last_error": None,
     }
@@ -313,6 +315,12 @@ def save_state(path, state, now=None):
 
 def merge_gate_reason(rec, pr, sha, cfg):
     """None when the PR may be merged now, otherwise the reason it must wait or reroute."""
+    # Merge policy is checked FIRST so any non-boss_ok config fails closed immediately,
+    # never masked by a wait reason (unknown mergeable, missing signature).
+    overrides = cfg.get("merge_policy_overrides") or {}
+    policy = str(overrides.get(str(rec.get("number")), cfg.get("merge_policy") or "boss_ok") or "boss_ok").strip()
+    if policy != "boss_ok":
+        return f"unknown merge policy {policy}"  # boss_ok is the only live policy; there is no silent bypass
     state = str(pr.get("state") or "OPEN").upper()
     if state != "OPEN" or pr.get("merged") or pr.get("mergedAt") or state == "MERGED":
         return "not open"
@@ -349,11 +357,6 @@ def merge_gate_reason(rec, pr, sha, cfg):
     sig_problem = review_signature_problem(pr.get("body"), sha)
     if sig_problem:
         return sig_problem
-    # Merge policy is per-PR: an explicit per-PR override wins over the run policy (default boss_ok).
-    overrides = cfg.get("merge_policy_overrides") or {}
-    policy = str(overrides.get(str(rec.get("number")), cfg.get("merge_policy") or "boss_ok") or "boss_ok").strip()
-    if policy != "boss_ok":
-        return f"unknown merge policy {policy}"  # boss_ok is the only live policy; there is no silent bypass
     if pr.get("boss_ok") is not True or str(pr.get("boss_ok_sha") or "").lower() != sha.lower():
         return "no boss ok on head sha"
     return None
@@ -435,7 +438,7 @@ class PrReviewLoop:
         """A new head SHA invalidates every per-SHA review result and its counters."""
         for rv in REVIEWERS:
             r = rec[rv]
-            r.update(sha=None, verdict=None, attempts=0, fix_attempts=0, notes="", last_error=None)
+            r.update(sha=None, verdict=None, attempts=0, fix_attempts=0, sign_attempts=0, notes="", last_error=None)
             # fix_rounds stays: it bounds total fix pushes over the PR's life.
         rec["merge"] = {"attempts": 0, "last_error": None, "merged_sha": rec["merge"].get("merged_sha")}
         rec["lease"] = None
@@ -618,6 +621,8 @@ class PrReviewLoop:
             ok, err = self._sign_with_retries(rec, number, sha, pr)
             if not ok:
                 r["last_error"] = err
+                if int(r.get("sign_attempts") or 0) >= max(1, int(cfg.get("max_sign_total_attempts") or 9)):
+                    return self._block(rec, f"sonnet {err}")
                 rec["status"] = "waiting"
                 return {"event": "review_sign_error", "detail": err}
             self._history(rec, "review_signed", sha)
@@ -664,8 +669,10 @@ class PrReviewLoop:
                     # The review step fills the PR body's Review signature block before the merge gate reads it.
                     ok, err = self._sign_with_retries(rec, number, sha, pr)
                     if not ok:
-                        # Never advance to merge unsigned: wait and retry the signature write next tick.
+                        # Never advance to merge unsigned: wait and retry, or block once the cap is hit.
                         r["last_error"] = err
+                        if int(r.get("sign_attempts") or 0) >= max(1, int(cfg.get("max_sign_total_attempts") or 9)):
+                            return self._block(rec, f"sonnet {err}")
                         rec["stage"] = "sonnet_review"
                         rec["status"] = "waiting"
                         return {"event": "review_sign_error", "detail": err}
@@ -691,10 +698,15 @@ class PrReviewLoop:
         return {"event": f"{rv}_review_error", "detail": r["last_error"]}
 
     def _sign_with_retries(self, rec, number, sha, pr):
-        """Write the review signature into the PR body, retrying transient sign_review failures."""
-        attempts = max(1, int(self.cfg.get("max_sign_attempts") or 3))
+        """Write the review signature into the PR body, retrying transient sign_review failures.
+        Bounded per tick (max_sign_attempts) AND in total per head (max_sign_total_attempts)
+        so a permanent gh pr edit failure blocks instead of retrying forever."""
+        per_tick = max(1, int(self.cfg.get("max_sign_attempts") or 3))
+        total_cap = max(1, int(self.cfg.get("max_sign_total_attempts") or 9))
+        r = rec["sonnet"]
         last_err = "sign_review did not run"
-        for _ in range(attempts):
+        for _ in range(min(per_tick, max(0, total_cap - int(r.get("sign_attempts") or 0)))):
+            r["sign_attempts"] = int(r.get("sign_attempts") or 0) + 1
             rec["lease"] = {"stage": rec["stage"], "sha": sha, "at": self._t()}
             rec["status"] = "running"
             self._save()
@@ -707,6 +719,8 @@ class PrReviewLoop:
                 rec["lease"] = None
                 last_err = f"{type(exc).__name__}: {exc}"
                 self._history(rec, "review_sign_error", last_err)
+        if int(r.get("sign_attempts") or 0) >= total_cap:
+            return False, f"sign attempts cap ({total_cap}): {last_err}"
         return False, last_err
 
     def _do_fix(self, rec, number, pr, sha):

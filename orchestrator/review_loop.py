@@ -1293,6 +1293,11 @@ class LiveAdapters:
             return MergeOutcome(False, None,
                                 "merge blocked: PR #%d is not mergeable (mergeable=%r); "
                                 "a conflicting PR is never merged" % (pr, info.get("mergeable")))
+        info_sha = str(info.get("headRefOid") or "").strip()
+        if info_sha != sha:
+            return MergeOutcome(False, None,
+                                "merge blocked: PR #%d head is now %s, not the reviewed SHA %s"
+                                % (pr, (info_sha or "unknown")[:12], sha[:12]))
         sig_problem = review_signature_problem(info.get("body"), sha)
         if sig_problem:
             return MergeOutcome(False, None, "merge blocked: %s" % sig_problem)

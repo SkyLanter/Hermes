@@ -20,7 +20,6 @@
   "auto_review_scope": "code-pr-tuning",
   "when_limit_hit": "queue-until-reset",
   "max_fix_rounds": 3,
-  "merge_policy": "boss_ok",
   "updated_at": "2026-12-27T15:00:00-08:00",
   "updated_by": "zero-human-pipeline"
 }
