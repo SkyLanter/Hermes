@@ -2006,18 +2006,31 @@ def piece_ready(plan: dict, b: dict, passed: dict) -> bool:
     return all(passed.get(s) for s in dep_stems(plan, b))
 
 
-def resume_route(root: Path, queue: Path, snapshots, log, reason: str = "") -> bool:
+def resume_route(root: Path, queue: Path, snapshots, log, reason: str = "", ctx=None) -> bool:
     """Resume routing for the self-heal callback: re-run the live dispatch pass that advance()
     uses (hyper_proactive.dispatch_ready) for every running plan and re-touch queued briefs so
-    the device-router picks them up again. Returns True once the re-trigger has run."""
+    the device-router picks them up again. Returns True once the re-trigger has run.
+
+    Uses the same guards as advance(): a fresh worker preflight every call (never a snapshot
+    health from earlier in the tick), the remaining shared slot allowance in ctx["budget"], and
+    it decrements that budget per dispatched brief so the shared cap holds across resumes too.
+    """
     queued = 0
-    for plan, passed, write_brief, health in snapshots or []:
+    status_path = Path(queue).parent / "device-router-status.json"
+    for snap in snapshots or []:
+        plan, passed, write_brief = snap[0], snap[1], snap[2]
         if plan.get("state") != "running" or plan.get("hold"):
             continue
         try:
-            queued += len(hyper_proactive.dispatch_ready(
-                plan, passed, queue, write_brief, slots=None, health=health, now=_now(),
+            slots = (ctx or {}).get("budget")
+            health = (hyper_proactive.worker_preflight(status_path) if status_path.exists()
+                      else {"ok": True, "workers": [], "why": "no router status file; no slot limit"})
+            n = len(hyper_proactive.dispatch_ready(
+                plan, passed, queue, write_brief, slots=slots, health=health, now=_now(),
                 ready=lambda b, p=plan, ps=passed: piece_ready(p, b, ps), log=log))
+            queued += n
+            if ctx and ctx.get("budget") is not None:
+                ctx["budget"] = max(0, ctx["budget"] - n)
         except Exception as e:
             log(f"RESUME dispatch failed for {plan.get('work_id')}: {type(e).__name__}: {e}")
     touched = 0
@@ -2203,7 +2216,7 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
     # dispatcher log and goals, then repair reversible failures (locks, intake, reviews, routing).
     try:
         self_heal.tick(root, queue, results_root, log=log, now=time.time(),
-                       resume=lambda reason: resume_route(root, queue, dispatch_snapshots, log, reason))
+                       resume=lambda reason: resume_route(root, queue, dispatch_snapshots, log, reason, ctx=ctx))
     except Exception as e:
         log(f"SELF-HEAL tick failed: {type(e).__name__}: {e}")
     return queued_total

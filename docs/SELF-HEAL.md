@@ -5,11 +5,15 @@ every tick path (one-shot, `--watch`, `--live-queue`, the proactive brain and `o
 inspects the live state and repairs reversible failures before going back to sleep. `advance()`
 passes a real `resume` callback (`orchestrator.resume_route`): it re-runs the live dispatch pass
 (`hyper_proactive.dispatch_ready`) for running plans and re-touches queued briefs so the
-device-router picks them up again. Without a callback the resume repair is reported `ok=False`,
-never a no-op success.
+device-router picks them up again. The resume pass uses the same guards as `advance()`: a fresh
+worker preflight on every call (never the health snapshot from earlier in the tick), the
+remaining shared slot allowance from `ctx["budget"]`, and it decrements that budget per
+dispatched brief so the shared dispatch cap and budget guard hold across resumes too. Without
+a callback the resume repair is reported `ok=False`, never a no-op success.
 
 Lock pid parsing accepts only JSON `{"pid": N}`, a bare integer pid file, or the inbox claim form
-`<pid> <timestamp>`; dependency lockfiles and timestamps are never read as pids. Config
+`<pid> <timestamp>`; dependency lockfiles and timestamps are never read as pids (a bare integer
+above the 4194304 pid ceiling, such as an epoch timestamp, is rejected). Config
 `age_locks` entries are resolved to paths before matching. `dispatcher_log.ok` is false only
 while a finding is open, so a cooldown after a repair reads green.
 
@@ -61,13 +65,14 @@ never age-cleared.
 
 ## Tests
 
-`python -m unittest tests.test_self_heal -v` (21 tests). Simulated failures prove
+`python -m unittest tests.test_self_heal -v` (23 tests). Simulated failures prove
 detection and repair with logs for: queue stall, stuck retry marker, stale lock with live
 holder kept, configured `age_locks` string matching, pid parsing (dependency lockfiles and
 timestamps never cleared), stale gateway heartbeat/pid/lock, transient blocked piece vs sticky
 and capped piece, missing review trigger, review brief text (Sonnet 5.6 shared template),
 review launch cooldown, dispatcher log error and cooldown, no-callback resume reported failed,
-goals checks, bad input, and real `orchestrator.advance()` runs that repair a queue stall and
+goals checks, bad input, resume route shared slot cap and budget guard, resume route fresh
+health vs stale snapshot, and real `orchestrator.advance()` runs that repair a queue stall and
 a stale lock and prove the resume callback fires.
 
 ## Language rule

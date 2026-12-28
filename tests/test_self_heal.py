@@ -368,6 +368,10 @@ class ParsePidTest(Base):
         self.assertEqual(sh.parse_pid("999002 1766000000.5"), 999002)
         self.assertIsNone(sh.parse_pid("2026-12-27T10:00:00"))
         self.assertIsNone(sh.parse_pid("version = 3"))
+        # bare integer timestamps (epoch seconds, epoch milliseconds) are never pids
+        self.assertIsNone(sh.parse_pid("1766000000"))
+        self.assertIsNone(sh.parse_pid("1766000000000"))
+        self.assertIsNone(sh.parse_pid(json.dumps({"pid": 1766000000})))
 
     def test_dependency_lockfiles_survive_a_tick(self):
         for name, body in (("uv.lock", 'version = 1\nname = "x"\n'),
@@ -432,9 +436,9 @@ class AdvanceIntegrationTest(Base):
         calls = []
         real = M.resume_route
 
-        def spy(root, queue, snapshots, log, reason=""):
+        def spy(root, queue, snapshots, log, reason="", ctx=None):
             calls.append(reason)
-            return real(root, queue, snapshots, log, reason)
+            return real(root, queue, snapshots, log, reason, ctx=ctx)
 
         M.resume_route = spy
         logs = []
@@ -467,6 +471,63 @@ class AdvanceIntegrationTest(Base):
         queue_fix = [r for r in state["last"]["repairs"] if r["surface"] == "queue"]
         self.assertTrue(queue_fix, state["last"]["repairs"])
         self.assertIn("resume=True", queue_fix[0]["detail"])
+
+
+class ResumeRouteGuardTest(Base):
+    def _plan(self):
+        return {
+            "work_id": "o-rrrr",
+            "state": "running",
+            "briefs": [
+                {"stem": f"o-rrrr-p1s{i}", "phase": 1, "queued": False} for i in (1, 2, 3)
+            ],
+        }
+
+    def _writer(self):
+        def write_brief(b, target):
+            target.write_text("title: %s\n" % b["stem"], encoding="utf-8")
+        return write_brief
+
+    def _status(self, devices, age=0.0):
+        st = self.q.parent / "device-router-status.json"
+        st.write_text(json.dumps({"devices": devices}), encoding="utf-8")
+        if age:
+            t = time.time() - age
+            os.utime(st, (t, t))
+        return st
+
+    def test_resume_respects_shared_slot_cap_and_budget(self):
+        M = _load_orchestrator()
+        self._status({"nuc2": "60% ram free", "nuc3": "60% ram free"})
+        plan = self._plan()
+        stale_ok = {"ok": True, "workers": ["nuc2", "nuc3"], "why": "ok"}
+        ctx = {"budget": 1}
+        logs = []
+        ok = M.resume_route(self.root, self.q, [(plan, {}, self._writer(), stale_ok)],
+                            logs.append, "cap test", ctx=ctx)
+        self.assertTrue(ok)
+        self.assertEqual(ctx["budget"], 0)
+        self.assertEqual(len(list(self.q.glob("*.md"))), 1, logs)
+        # a second resume with the budget spent must not dispatch anything more
+        M.resume_route(self.root, self.q, [(plan, {}, self._writer(), stale_ok)],
+                       logs.append, "cap test 2", ctx=ctx)
+        self.assertEqual(len(list(self.q.glob("*.md"))), 1, logs)
+        self.assertEqual(sum(1 for b in plan["briefs"] if b.get("queued")), 1)
+
+    def test_resume_uses_fresh_health_not_stale_snapshot(self):
+        M = _load_orchestrator()
+        # status file on disk is old: fresh preflight must hold dispatch even though the
+        # snapshot health captured earlier in the tick still said ok
+        self._status({"nuc2": "60% ram free", "nuc3": "60% ram free"}, age=600.0)
+        plan = self._plan()
+        stale_ok = {"ok": True, "workers": ["nuc2", "nuc3"], "why": "ok"}
+        ctx = {"budget": 5}
+        logs = []
+        M.resume_route(self.root, self.q, [(plan, {}, self._writer(), stale_ok)],
+                       logs.append, "stale health", ctx=ctx)
+        self.assertEqual(list(self.q.glob("*.md")), [], logs)
+        self.assertEqual(ctx["budget"], 5)
+        self.assertFalse(any(b.get("queued") for b in plan["briefs"]))
 
 
 if __name__ == "__main__":

@@ -78,6 +78,10 @@ def _mtime(p):
 
 _PLAIN_PID_RE = re.compile(r"^(\d+)$")
 _CLAIM_PID_RE = re.compile(r"^(\d+)\s+\d+(?:\.\d+)?$")  # "<pid> <epoch timestamp>" inbox claim
+# Real PIDs stay far below epoch-timestamp magnitudes (current epoch seconds are 10 digits,
+# milliseconds 13). Linux pid_max tops out at 2^22 = 4194304, so anything above that is a
+# timestamp, never a live pid.
+_MAX_PID = 4_194_304
 
 
 def parse_pid(text):
@@ -85,7 +89,8 @@ def parse_pid(text):
 
     Accepted forms only: JSON dict {"pid": N} (any JSON without a usable pid field gives None),
     a bare positive integer (gateway.pid), or the claim form "<pid> <epoch timestamp>".
-    Anything else, including timestamps or dependency lockfiles, gives None.
+    Anything else, including timestamps or dependency lockfiles, gives None. A bare integer
+    timestamp (for example 1766000000) is rejected because it is above _MAX_PID.
     """
     text = str(text or "").strip()
     if not text:
@@ -101,12 +106,12 @@ def parse_pid(text):
             pid = int(obj["pid"])
         except (TypeError, ValueError):
             return None
-        return pid if pid > 0 else None
+        return pid if 0 < pid <= _MAX_PID else None
     m = _PLAIN_PID_RE.match(text) or _CLAIM_PID_RE.match(text)
     if not m:
         return None
     pid = int(m.group(1))
-    return pid if pid > 0 else None
+    return pid if 0 < pid <= _MAX_PID else None
 
 
 def pid_alive(pid):
