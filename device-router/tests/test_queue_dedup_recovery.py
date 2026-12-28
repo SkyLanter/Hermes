@@ -53,6 +53,20 @@ class TestQueueDedup(unittest.TestCase):
         p = self.drop_tmp("~syncthing~new-name.md.tmp")
         self.assertFalse(disp.syncthing_tmp_recoverable(p))
 
+    def test_suffix_share_does_not_block_unrelated_brief(self):
+        self.job_dir("20261226-120000-snake-login-fix", brief="title: other\n")
+        p = self.drop_tmp("~syncthing~login-fix.md.tmp")
+        self.assertTrue(disp.syncthing_tmp_recoverable(p),
+                        "a job whose name merely ends with the same words must not strand this brief")
+
+    def test_identical_content_with_proto_header_skips_recovery(self):
+        proto_text = "title: proto demo\ndifficulty: easy\n\n# Brief\nBuild it.\n"
+        saved = disp.ensure_proto_header(proto_text, "proto-demo")
+        self.job_dir("20261226-120000-some-other-name", brief=saved)
+        p = self.drop_tmp("~syncthing~proto-demo.md.tmp", text=proto_text)
+        self.assertFalse(disp.syncthing_tmp_recoverable(p),
+                         "intake adds stage: prototype, so the saved brief must still match")
+
     def test_unrelated_job_still_recovers(self):
         self.job_dir("20261226-120000-other-job", brief="title: other\n")
         p = self.drop_tmp("~syncthing~fresh-brief.md.tmp")
