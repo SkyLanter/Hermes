@@ -53,7 +53,7 @@ Live evidence from NUC 2 (2026-12-27 PT):
   of `spawn_unmanaged_gateway`, raising `RuntimeStartError(reason, detail=...)` before any
   spawn. An ssh client with a running user-session gateway still attaches through discovery; it
   only loses the ability to create a background-session gateway.
-- `test_gateway_session_guard.py`: 19 stdlib tests covering ssh-triggered start (refused before
+- `test_gateway_session_guard.py`: 20 stdlib tests covering ssh-triggered start (refused before
   spawn), user-session start (allowed), stale-record recovery (dead, recycled, invalid, bare pid,
   missing), live same-session owner kept, live other-session owner reported not cleared, and the
   existing split-token refusal.
@@ -76,7 +76,7 @@ keeps them from coming back.
 
 ```sh
 python -m unittest discover -s payload/hermes-agent/worker-gateway-session-guard -p "test_*.py" -v
-# Ran 19 tests, OK
+# Ran 20 tests, OK
 
 git apply --check gateway_runtime_start.patch   # against deployed gateway_runtime_start.py: exit 0
 ```

@@ -139,9 +139,12 @@ def record_verdict(record: dict | None, *, alive, process_start_time) -> tuple[s
         return "stale", pid
     recorded = record.get("start_time")
     if recorded is not None:
-        live = process_start_time(pid)
-        if live is not None and int(recorded) != int(live):
-            return "stale", pid
+        try:
+            live = process_start_time(pid)
+            if live is not None and int(recorded) != int(live):
+                return "stale", pid
+        except (TypeError, ValueError):
+            return "stale", pid  # malformed start_time cannot identify a live owner
     return "live", pid
 
 

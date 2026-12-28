@@ -225,6 +225,15 @@ class LiveOwnerTests(TempHome):
         self.assertEqual(decision["cleared"], [])
         self.assertTrue((self.home / "gateway.pid").exists())
 
+    def test_malformed_start_time_is_stale(self):
+        write_record(self.home, "gateway.pid", {"pid": 777, "start_time": "not-a-time"})
+        decision = guard.assess_gateway_start(
+            self.home, **SESSION1_USER, alive=lambda pid: True,
+            process_start_time=lambda pid: 42, session_of=lambda pid: 1)
+        self.assertEqual(decision["cleared"], ["gateway.pid"])
+        self.assertFalse((self.home / "gateway.pid").exists())
+        self.assertTrue(decision["allowed"])
+
 
 class ErrorPageTests(unittest.TestCase):
     """The 'why' of the bug in the remedy wording."""
