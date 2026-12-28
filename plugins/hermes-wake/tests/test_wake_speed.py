@@ -223,19 +223,39 @@ class ReadCostTest(SpeedFixture):
         E._read_text = counting
         try:
             src.prime()
-            self.assertEqual(calls.count(str(self.results)), 1, "prime reads RESULTS once")
+            self.assertEqual(calls.count(str(self.results)), 2, "prime hash-reads RESULTS once per lookup")
             self.assertEqual(src.poll(), [])
+            self.assertEqual(calls.count(str(self.results)), 4, "one hash read per lookup per poll")
             self.assertEqual(src.poll(), [])
-            self.assertEqual(calls.count(str(self.results)), 1, "unchanged poll must not re-read RESULTS")
+            self.assertEqual(calls.count(str(self.results)), 6, "one hash read per lookup per poll")
             with open(self.results, "a", encoding="utf-8") as fh:
                 fh.write("## W-9 done\n")
             events = src.poll()
             self.assertEqual([e["id"] for e in events], ["result:W-9 done"])
-            self.assertEqual(calls.count(str(self.results)), 2, "one read per changed poll, not two")
+            self.assertEqual(calls.count(str(self.results)), 8, "one hash read per lookup, not two")
             self.assertEqual(src.poll(), [])
-            self.assertEqual(calls.count(str(self.results)), 2)
+            self.assertEqual(calls.count(str(self.results)), 10)
         finally:
             E._read_text = orig
+
+    def test_same_size_same_tick_rewrite_is_seen(self):
+        import os
+        jd = self.dir / "jobs2"
+        jd.mkdir()
+        job = jd / "job-a"
+        job.mkdir()
+        sp = job / "status.json"
+        sp.write_text('{"id":"job-a","state":"running"}', encoding="utf-8")
+        src = E.FileNudgeSource(str(self.inbox), str(self.results), str(jd))
+        src.prime()
+        self.assertEqual(src.poll(), [])
+        st = os.stat(sp)
+        # Same byte length and same mtime_ns: only a content hash can see the change.
+        sp.write_text('{"id":"job-a","state":"done   "}', encoding="utf-8")
+        os.utime(sp, ns=(st.st_atime_ns, st.st_mtime_ns))
+        events = src.poll()
+        self.assertEqual([e["kind"] for e in events], ["jobdir_state"])
+        self.assertIn("running->done", events[0]["detail"])
 
     def test_inbox_detects_add_and_remove(self):
         src = E.FileNudgeSource(str(self.inbox), str(self.results))

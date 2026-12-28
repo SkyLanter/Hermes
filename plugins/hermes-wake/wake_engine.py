@@ -777,12 +777,11 @@ class FileNudgeSource:
     jobdir only records its baseline and does not fire.
 
     The poll loop runs every nudge_poll_seconds (2 s) inside the main chat process.
-    The RESULTS file headings are cached against (mtime_ns, size) so an unchanged
-    file costs one stat and a changed one is read once instead of twice. The inbox
+    The RESULTS file and jobdir status/progress caches key on a content hash (length
+    plus sha256), so a same-length rewrite inside one filesystem timestamp tick is
+    still seen and the parsed text is reused across headings and states. The inbox
     listing is a light scandir and is not cached: Windows updates directory mtimes
     lazily, and a new handoff must fire on the next poll, not a second late.
-    Cache caveat: a same-length rewrite that lands in the same filesystem timestamp
-    tick can share (mtime_ns, size) and be missed; inbox is never cached for that reason.
     """
 
     def __init__(self, inbox_dir="", results_path="", jobs_dir=""):
@@ -809,18 +808,13 @@ class FileNudgeSource:
             return []
 
     def _results_text(self):
-        """RESULTS-FOR-HERMES.md text cached against (mtime_ns, size); one read per change."""
+        """RESULTS-FOR-HERMES.md text cached against a content hash; one read per poll."""
         if not self.results_path:
             return ""
-        try:
-            st = os.stat(self.results_path)
-            sig = (st.st_mtime_ns, st.st_size)
-        except OSError:
-            self._head_sig, self._head_cache = None, None
-            return ""
+        text = _read_text(self.results_path)
+        sig = (len(text), hashlib.sha256(text.encode("utf-8", "replace")).hexdigest())
         if sig == self._head_sig and self._head_cache is not None:
             return self._head_cache
-        text = _read_text(self.results_path)
         self._head_sig, self._head_cache = sig, text
         return text
 
@@ -850,15 +844,15 @@ class FileNudgeSource:
 
         def sig_of(path):
             try:
-                st = os.stat(path)
-                return (st.st_mtime_ns, st.st_size)
+                txt = Path(path).read_text(encoding="utf-8-sig", errors="replace")
+            except FileNotFoundError:
+                return None, None
             except OSError:
-                return None
+                return None, UNREAD
+            return (len(txt), hashlib.sha256(txt.encode("utf-8", "replace")).hexdigest()), txt
 
-        def read_status(sp):
-            try:
-                txt = Path(sp).read_text(encoding="utf-8-sig")
-            except OSError:
+        def parse_status(txt):
+            if txt is UNREAD:
                 return UNREAD
             if not txt.strip():
                 return {}
@@ -868,11 +862,8 @@ class FileNudgeSource:
                 return UNREAD
             return data if isinstance(data, dict) else {}
 
-        def read_progress(pm):
-            try:
-                return Path(pm).read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                return UNREAD
+        def parse_progress(txt):
+            return txt
 
         out, seen = {}, set()
         for d in dirs:
@@ -880,13 +871,15 @@ class FileNudgeSource:
             seen.add(key)
             sp = d / "status.json"
             pm = d / "progress.md"
-            sig = (sig_of(sp), sig_of(pm))
+            ssig, sraw = sig_of(sp)
+            psig, praw = sig_of(pm)
+            sig = (ssig, psig)
             hit = cache.get(key)
             if hit is not None and hit[0] == sig:
                 jid, entry = hit[1], hit[2]
             else:
-                data = read_status(sp) if sig[0] is not None else {}
-                pmtext = read_progress(pm) if sig[1] is not None else ""
+                data = UNREAD if sraw is UNREAD else (parse_status(sraw) if sraw is not None else {})
+                pmtext = UNREAD if praw is UNREAD else (parse_progress(praw) if praw is not None else "")
                 if data is UNREAD or pmtext is UNREAD:
                     # An existing file could not be read or parsed right now (for example a Windows
                     # sharing violation): keep the previous entry as the baseline and do not cache the
