@@ -273,6 +273,91 @@ class TestFailFast(unittest.TestCase):
         self.assertEqual(j["retries"], 1)
 
 
+class TestDeadDispatchNeverRedispatched(unittest.TestCase):
+    """The dead-dispatch fail-fast is one attempt, never two, and the needs-fix piece is never dispatched again."""
+
+    def make(self, jobs, reports_extra=None):
+        env = DispEnv()
+        self.addCleanup(env.restore)
+        pushes = []
+        env.patch("push_brief", lambda name, dev, key, src: (pushes.append((name, key)), True)[1])
+        d = env.install(make_cfg(), jobs)
+        now = time.time()
+        d.reports["nuc2"] = {"at": now + 5, "ram": 30, "worker_alive": True, "hostname": "nuc2",
+                             "jobs": {jobs[0]["key"]: {"state": "failed", "exit": 1}}, "pending": []}
+        d.reports["nuc3"] = {"at": now + 5, "ram": 30, "worker_alive": True, "hostname": "nuc3",
+                             "jobs": {}, "pending": []}
+        if reports_extra:
+            d.reports.update(reports_extra)
+        return env, d, pushes
+
+    def test_one_dead_attempt_needs_fix_and_dispatch_loop_sends_nothing(self):
+        j = running_job("j-dead-once")
+        env, d, pushes = self.make([j])
+        cfg = make_cfg()
+        cfg["dead_confirm_s"] = 0
+        d.collect(cfg)
+        self.assertEqual(j["state"], "needs-fix")
+        self.assertEqual(j["attempt"], 1)
+        self.assertEqual(j["counted_attempts"], 1, "one dead attempt counted, not two")
+        self.assertEqual(j["retries"], 0)
+        self.assertEqual(j["key"], "j-dead-once__a1")
+        self.assertEqual(len(j["attempts"]), 1)
+        self.assertEqual(j["attempts"][0]["state"], "needs-fix")
+        # The dispatch loop must not send the needs-fix piece to either worker.
+        launched = d.dispatch_ready(cfg)
+        self.assertEqual(launched, 0)
+        self.assertEqual(pushes, [])
+        self.assertEqual(j["state"], "needs-fix")
+        self.assertEqual(j["attempt"], 1)
+        self.assertEqual(j["counted_attempts"], 1)
+        self.assertEqual(j["key"], "j-dead-once__a1")
+        self.assertEqual(len(j["attempts"]), 1)
+
+    def test_grace_then_needs_fix_never_starts_a_second_attempt(self):
+        j = running_job("j-dead-grace-once")
+        env, d, pushes = self.make([j])
+        cfg = make_cfg()
+        cfg["dead_confirm_s"] = 30
+        d.collect(cfg)
+        self.assertEqual(j["state"], "running", "inside the grace the job just waits and is not relaunched")
+        self.assertEqual(j["attempt"], 1)
+        self.assertEqual(j["retries"], 0)
+        d.dead_pending[j["id"]] = time.time() - 60
+        d.collect(cfg)
+        d.collect(cfg)
+        self.assertEqual(j["state"], "needs-fix")
+        self.assertEqual(j["attempt"], 1)
+        self.assertEqual(j["counted_attempts"], 1)
+        self.assertEqual(j["retries"], 0)
+        self.assertEqual([a["key"] for a in j["attempts"]], ["j-dead-grace-once__a1"])
+        self.assertNotIn("j-dead-grace-once__a2", str(j))
+        self.assertEqual(pushes, [])
+
+    def test_next_queued_piece_dispatches_while_dead_piece_stays_needs_fix(self):
+        dead = running_job("j-dead-head")
+        other = running_job("j-next", state="queued", device=None, key=None, started=None)
+        other.pop("key")
+        other.pop("started")
+        other.update({"attempt": 0, "counted_attempts": 0, "stage": "coding", "queued_at": time.time()})
+        env, d, pushes = self.make([dead])
+        d.jobs[other["id"]] = other
+        cfg = make_cfg()
+        cfg["dead_confirm_s"] = 0
+        d.collect(cfg)
+        self.assertEqual(dead["state"], "needs-fix")
+        launches = d.dispatch_ready(cfg)
+        self.assertEqual(launches, 1, "only the queued piece is dispatched")
+        self.assertEqual(pushes, [("nuc2", "j-next__a1")])
+        self.assertEqual(dead["state"], "needs-fix")
+        self.assertEqual(dead["attempt"], 1)
+        self.assertEqual(dead["counted_attempts"], 1)
+        self.assertEqual(len(dead["attempts"]), 1)
+        self.assertEqual(other["state"], "running")
+        self.assertEqual(other["counted_attempts"], 1)
+        self.assertEqual(other["attempt"], 1)
+
+
 class TestReviewFailFast(unittest.TestCase):
     """A failed review or failed check lands the job row in needs-fix in one step."""
 
