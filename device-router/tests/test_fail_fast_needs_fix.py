@@ -134,8 +134,8 @@ class DispEnv:
 
 def make_cfg():
     c = copy.deepcopy(disp.DEFAULT_CFG)
-    c["devices"] = {"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None},
-                    "nuc3": {"local": True, "ram_gate_pct": 92, "max_jobs": None}}
+    c["devices"] = {"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None},
+                    "nuc3": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}}
     c["primary"] = "nuc2"
     c["balance_devices"] = ["nuc2", "nuc3"]
     c["difficulty_map"] = {"hard": ["nuc2", "nuc3"], "easy": ["nuc2", "nuc3"]}
@@ -223,6 +223,14 @@ class TestFailFast(unittest.TestCase):
         d.collect(cfg)
         self.assertEqual(j["state"], "queued", "output showed up inside the grace, so it is a normal failure requeue")
         self.assertNotIn("needs_fix", j)
+        self.assertNotIn(j["id"], d.dead_pending, "the grace timer is cleared when the job recovers")
+        # a later dead sighting on the same id gets a fresh grace window
+        j["state"] = "running"
+        d.reports["nuc2"]["jobs"][j["key"]] = {"state": "failed", "exit": 1}
+        if out.exists():
+            out.unlink()
+        d.collect(cfg)
+        self.assertEqual(j["state"], "running", "fresh dead sighting waits for its own grace")
 
     def test_dead_dispatch_does_not_add_an_avoid_mark(self):
         j = running_job("j-avoid")
