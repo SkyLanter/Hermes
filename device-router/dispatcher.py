@@ -1579,6 +1579,11 @@ class D:
         for n, d in c["devices"].items():
             if d.get("disabled"):
                 self.reports.pop(n, None)  # never keep a stale reading for a disabled device
+                getattr(self, "dropped_reports", set()).discard(n)
+        dropped = getattr(self, "dropped_reports", None)
+        if dropped:
+            # Prune removed or disabled devices so the set cannot grow across config churn.
+            dropped.intersection_update({n for n, d in c["devices"].items() if not d.get("disabled")})
 
         def _one(name):
             return name, report(name, c["devices"].get(name, {}))
@@ -1593,6 +1598,9 @@ class D:
             try:
                 fut_names = {ex.submit(_one, n): n for n in names}
                 done, pending = wait_futures(fut_names, timeout=max(0.0, float(timeout_s)))
+                # A future that finished just after wait() returned is a real reply, not a timeout.
+                finished = [f for f in fut_names if f in done or f.done()]
+                pending = [f for f in fut_names if f not in finished]
                 # Mark timed-out reads down first so a later exception from one finished reply can
                 # never skip cleanup of the others. A tiny near-deadline timeout is treated as "no fresh
                 # reading", not as a worker outage.
@@ -1603,9 +1611,7 @@ class D:
                         self.reports.pop(n, None)
                         getattr(self, "dropped_reports", set()).discard(n)
                 got = []
-                for f in fut_names:
-                    if f not in done:
-                        continue
+                for f in finished:
                     try:
                         got.append(f.result())
                     except Exception as e:
@@ -1833,6 +1839,9 @@ class D:
                 assignments = fresh
                 if not assignments:
                     return launches  # live config change removed every eligible device; next tick reads again
+                # Final kill-switch check immediately before the batch push (the rebuild loop can be slow).
+                if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
+                    return launches
                 n = self.launch_batch(c, assignments)
                 launches += n
                 failed_ids.update(getattr(self, "_batch_failed", []) or [])
