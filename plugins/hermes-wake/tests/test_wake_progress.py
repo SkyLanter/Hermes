@@ -201,6 +201,35 @@ class WakeProgressTest(B.EngineBase):
         self.assertIn("boss_message:one", second["reason"])
         self.assertEqual([p["id"] for p in e.pending], ["boss_message:two"])
 
+    def test_11_structured_prefixes_and_negative_values_never_fake_outcomes(self):
+        self.assertEqual(E.boss_progress_line(["nudge:handoff:handoff-merge-pr12.json"]), "new work in the queue")
+        self.assertEqual(E.boss_progress_line(["nudge:boss_message:why did it fail?"]), "new activity")
+        self.assertEqual(E.boss_progress_line(["jobs.blocked: 1 -> 0"]), "something changed")
+        self.assertEqual(E.boss_progress_line(["prs.merged: false"]), "something changed")
+        self.assertEqual(E.boss_progress_line(["prs.merged: false -> true"]), "something changed")
+        self.assertEqual(E.boss_progress_line(["prs.state: open -> merged"]), "a pull request went through")
+        self.assertEqual(E.boss_progress_line(["quiet_exemption:broken"]), "something looks broken")
+        self.assertEqual(E.boss_progress_line(["devices.nuc2: offline -> on"]), "a device changed")
+
+    def test_12_failed_restart_announcement_retries_after_backoff(self):
+        sink = B.Sink(ok=False)
+        now = [B.pt_ts(20, 0)]
+        e = self.engine_for(sink, now)
+        e.poll()
+        e.restart_pending = True
+        first = e.poll()
+        self.assertFalse(first["fired"])
+        self.assertEqual(first["suppressed"], "delivery_failed")
+        self.assertTrue(e.restart_pending)
+        sink.ok = True
+        now[0] += 30
+        self.assertIsNone(e.poll())
+        now[0] += 31
+        second = e.poll()
+        self.assertTrue(second["fired"])
+        self.assertEqual(second["reason"], "restart")
+        self.assertFalse(e.restart_pending)
+
 
 if __name__ == "__main__":
     unittest.main()

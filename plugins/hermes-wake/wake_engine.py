@@ -41,15 +41,24 @@ SAFE_CHANGE_KEYS = frozenset({
 })
 
 
+def _is_negative_value(v):
+    """True for values that report absence/failure rather than a positive outcome."""
+    t = str(v or "").strip().lower()
+    if not t:
+        return True
+    tok = t.split()[0]
+    return tok in ("0", "0.0", "false", "none", "no", "off", "null") or tok.startswith("-")
+
+
 def _change_phrase(raw):
     """Plain words for one wake change, no ids, paths or costs."""
     c = str(raw or "").strip()
     low = c.lower()
     if not c:
         return ""
+    # Structured prefixes first: ids and message text never reach the keyword matches.
     if low.startswith("restart"):
         return "I am back online"
-    # A nudge id can contain words like "fail"; the nudge prefix wins so it maps to its own phrase.
     if low.startswith("nudge:"):
         kind = (low.split(":", 2)[1] if low.count(":") >= 1 else "").replace(" ", "_")
         if kind == "handoff":
@@ -59,15 +68,6 @@ def _change_phrase(raw):
         if kind in ("boss_message", "direct", "timer"):
             return "new activity"
         return "something new came in"
-    for pattern, phrase in ((r"\bverdict\b", "a verdict came in"),
-                            (r"\bblocked\b", "something is blocked"),
-                            (r"\bfail(?:s|ed|ure|ing)?\b", "something failed"),
-                            (r"\bmerge(?:d)?\b", "a pull request went through"),
-                            (r"\bboard\b", "queue movement")):
-        if re.search(pattern, low):
-            return phrase
-    if low.startswith("result:"):
-        return "a job result came in"
     if low.startswith("quiet_exemption:"):
         tag = low.split(":", 1)[1]
         return {"finished_report": "a finished job report", "due_item": "a due item",
@@ -76,6 +76,24 @@ def _change_phrase(raw):
         return "wake note updated"
     if low.startswith("devices.") or low.startswith("devices:"):
         return "a device changed"
+    # For "key: old -> new" changes, judge only the new value, never the key or old value.
+    if " -> " in c:
+        new_val = c.rsplit(" -> ", 1)[1]
+    elif ":" in c:
+        new_val = c.split(":", 1)[1]
+    else:
+        new_val = c
+    vlow = new_val.strip().lower()
+    if not _is_negative_value(vlow):
+        for pattern, phrase in ((r"\bverdict\b", "a verdict came in"),
+                                (r"\bblocked\b", "something is blocked"),
+                                (r"\bfail(?:s|ed|ure|ing)?\b", "something failed"),
+                                (r"\bmerge(?:d)?\b", "a pull request went through"),
+                                (r"\bboard\b", "queue movement")):
+            if re.search(pattern, vlow):
+                return phrase
+    if low.startswith("result:"):
+        return "a job result came in"
     key = c.split(":", 1)[0].rsplit(".", 1)[-1].strip().lower()
     key = key.replace("_", " ").replace("-", " ").strip()
     if key in SAFE_CHANGE_KEYS:
