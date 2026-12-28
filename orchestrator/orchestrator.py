@@ -7,7 +7,7 @@ Placement on NUC 2 / NUC 3 belongs to the device router; the orchestrator never 
 
 Live mode needs BOTH --live-queue and <root>/ALLOW-LIVE-QUEUE. Without it everything stays under <root>.
 """
-import argparse, datetime, fnmatch, hashlib, importlib.util, json, os, re, socket, subprocess, sys, threading, time, uuid
+import argparse, datetime, fnmatch, hashlib, importlib.util, json, os, re, shutil, socket, subprocess, sys, threading, time, uuid
 from pathlib import Path
 
 LIVE_QUEUE = Path(r"C:\AI\shared\jobs\queue")
@@ -647,7 +647,8 @@ def add_event(root: Path, wid: str, state: str, note: str = ""):
 LOCK_STALE_S = float(os.environ.get("ORCH_LOCK_STALE_S", "90"))  # heartbeat silence that marks a lease stale
 LOCK_HEARTBEAT_MIN_S = 0.05  # smallest heartbeat interval; 0 or a tiny value must never spin _beat
 LOCK_HEARTBEAT_S = max(float(os.environ.get("ORCH_LOCK_HEARTBEAT_S", "5")), LOCK_HEARTBEAT_MIN_S)
-LOCK_CLAIM_TIMEOUT_S = 5.0  # how long a tick waits for the sidecar claim lock before giving up
+LOCK_CLAIM_TIMEOUT_S = 5.0  # how long a tick waits for a live claim holder before giving up
+LOCK_CLAIM_STALE_S = max(float(os.environ.get("ORCH_LOCK_CLAIM_STALE_S", "30")), 0.2)  # claim older than this is abandoned
 
 
 def _lock_pid_alive(pid) -> bool:
@@ -768,60 +769,104 @@ def _lease_stale(path: Path, info, now: float):
 
 
 class _LeaseClaim:
-    """Short OS-level exclusive lock on a sidecar file beside the lease.
+    """Short exclusive claim on a sidecar directory beside the lease.
 
     Every mutation of the lease file (create, stale recovery, heartbeat, release) runs
-    inside this claim lock, so a stale check and the replace that follows it cannot
-    interleave with another waiter or with the holder's own heartbeat. The OS drops the
-    lock automatically if a process dies, so a crashed tick cannot wedge it.
+    inside this claim, so a stale check and the replace that follows it cannot interleave
+    with another waiter or with the holder's own heartbeat. The claim is an atomically
+    created directory holding an owner record (pid, host, time). It is not an OS byte
+    lock, so an inherited or hung file handle can never hold it; a claim whose owner is
+    gone (dead pid on this host) or older than LOCK_CLAIM_STALE_S is cleared and taken
+    over. The directory name is new (".claim.d") so a leftover ".claim" byte-lock file
+    from older versions is ignored rather than inherited.
     """
 
     def __init__(self, path: Path, timeout: float = None):
-        self.lock_path = Path(path).with_name(Path(path).name + ".claim")
+        self.claim_dir = Path(path).with_name(Path(path).name + ".claim.d")
         self.timeout = LOCK_CLAIM_TIMEOUT_S if timeout is None else timeout
-        self._fh = None
+        self._token = f"{os.getpid()}-{uuid.uuid4().hex}"
+        self._held = False
+
+    def _claim_stale(self, now: float):
+        """(stale, reason) for the current claim directory."""
+        try:
+            st = os.stat(self.claim_dir)
+        except FileNotFoundError:
+            return True, "claim vanished"
+        except OSError:
+            return False, ""
+        owner = None
+        try:
+            raw = (self.claim_dir / "owner.json").read_text(encoding="utf-8")
+            owner = json.loads(raw)
+        except (OSError, ValueError):
+            owner = None
+        if isinstance(owner, dict):
+            pid = owner.get("pid")
+            host = str(owner.get("host") or "")
+            if not host or host.lower() == socket.gethostname().lower():
+                if not _lock_pid_alive(pid):
+                    return True, f"claim owner pid {pid} is not running"
+            try:
+                age = now - float(owner.get("time") or 0)
+            except (TypeError, ValueError):
+                age = now - st.st_mtime
+        else:
+            age = now - st.st_mtime  # half-written or owner-less claim: judge by age only
+        if age > LOCK_CLAIM_STALE_S:
+            return True, f"claim is {age:.0f}s old"
+        return False, ""
+
+    def _clear_stale(self) -> bool:
+        moved = self.claim_dir.with_name(
+            f".{self.claim_dir.name}.{os.getpid()}.{uuid.uuid4().hex}.stale")
+        try:
+            os.rename(self.claim_dir, moved)
+        except OSError:
+            return False
+        shutil.rmtree(moved, ignore_errors=True)
+        return True
 
     def __enter__(self):
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        self.claim_dir.parent.mkdir(parents=True, exist_ok=True)
         deadline = time.monotonic() + self.timeout
         while True:
-            fh = open(self.lock_path, "a+b")
             try:
-                if os.name == "nt":
-                    import msvcrt
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                fh.close()
+                os.mkdir(self.claim_dir)
+            except FileExistsError:
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(f"lease claim lock busy: {self.lock_path}")
+                    raise TimeoutError(f"lease claim busy: {self.claim_dir}")
+                stale, _reason = self._claim_stale(time.time())
+                if stale:
+                    self._clear_stale()
                 time.sleep(0.01)
                 continue
-            self._fh = fh
+            try:
+                (self.claim_dir / "owner.json").write_text(json.dumps(
+                    {"pid": os.getpid(), "host": socket.gethostname(),
+                     "token": self._token, "time": time.time()}), encoding="utf-8")
+            except OSError:
+                pass  # the directory mtime still ages this claim out
+            self._held = True
             return self
 
     def __exit__(self, exc_type, exc, tb):
-        fh, self._fh = self._fh, None
-        if fh is None:
+        if not self._held:
             return False
+        self._held = False
         try:
-            if os.name == "nt":
-                import msvcrt
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            cur = json.loads((self.claim_dir / "owner.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cur = None
+        if not (isinstance(cur, dict) and cur.get("token") == self._token):
+            return False  # taken over as stale by a successor: leave its claim alone
+        moved = self.claim_dir.with_name(
+            f".{self.claim_dir.name}.{os.getpid()}.{uuid.uuid4().hex}.released")
+        try:
+            os.rename(self.claim_dir, moved)
         except OSError:
-            pass
-        finally:
-            try:
-                fh.close()
-            except OSError:
-                pass
+            return False
+        shutil.rmtree(moved, ignore_errors=True)
         return False
 
 
@@ -857,24 +902,74 @@ def _lease_relink(moved: Path, path: Path) -> bool:
     return True
 
 
-def _lease_refresh_if_token(path: Path, token: str) -> bool:
+_REFRESH_OK = "ok"      # heartbeat written
+_REFRESH_LOST = "lost"  # the lease no longer holds our token (or is gone): another tick owns it
+_REFRESH_ERROR = "error"  # transient I/O failure: keep beating and retry on the next interval
+
+
+def _lease_refresh_in_place(path: Path, token: str) -> str:
+    """Token-verified heartbeat rewrite without renaming the lease file.
+
+    Caller holds the claim lock, so no other claim-holder can interleave. Used when the lease
+    file cannot be renamed or replaced, for example a legacy tick that still holds the file
+    open without delete sharing on Windows. Returns _REFRESH_OK, _REFRESH_LOST or _REFRESH_ERROR.
+    """
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    except FileNotFoundError:
+        return _REFRESH_LOST
+    except OSError:
+        return _REFRESH_ERROR
+    try:
+        cur = json.loads(raw) if raw else None
+    except ValueError:
+        cur = None
+    if not isinstance(cur, dict) or cur.get("token") != token:
+        return _REFRESH_LOST
+    info = dict(cur)
+    info["heartbeat"] = time.time()
+    text = json.dumps(info)
+    try:
+        with open(path, "r+", encoding="utf-8") as fh:
+            fh.seek(0)
+            fh.write(text)
+            fh.truncate()
+            fh.flush()
+    except FileNotFoundError:
+        return _REFRESH_LOST
+    except OSError:
+        return _REFRESH_ERROR
+    return _REFRESH_OK
+
+
+def _lease_refresh_if_token(path: Path, token: str) -> str:
     """Heartbeat update that only touches a lease still holding token, atomically.
 
     Caller holds the claim lock. The lease file is renamed to a unique name, the moved
     record's token is verified, and only then is a refreshed record written back, so a
     read-then-replace can never overwrite a successor's lease. When the token does not
     match, the moved record is relinked so the successor's lease is never lost.
+
+    When the rename fails because the file cannot be moved (a legacy process holds it open
+    without delete sharing), a token-verified in-place rewrite is tried instead. Returns
+    _REFRESH_OK, _REFRESH_LOST (token mismatch or lease gone) or _REFRESH_ERROR (I/O
+    failure, so the caller retries on the next beat instead of giving the lease up).
     """
     moved = _lease_moved_name(path, "beat")
     try:
         os.rename(str(path), str(moved))
+    except FileNotFoundError:
+        return _REFRESH_LOST
     except OSError:
-        return False
+        return _lease_refresh_in_place(path, token)
     try:
         cur = _lease_read(moved)
-        if not cur or cur.get("token") != token:
+        if not cur:
             _lease_relink(moved, path)
-            return False
+            return _lease_refresh_in_place(path, token) if path.exists() else _REFRESH_LOST
+        if cur.get("token") != token:
+            _lease_relink(moved, path)
+            return _REFRESH_LOST
         info = dict(cur)
         info["heartbeat"] = time.time()
         _lease_write(path, info)
@@ -882,10 +977,10 @@ def _lease_refresh_if_token(path: Path, token: str) -> bool:
             moved.unlink()
         except OSError:
             pass
-        return True
+        return _REFRESH_OK
     except OSError:
         _lease_relink(moved, path)
-        return False
+        return _REFRESH_ERROR
 
 
 def _lease_release_if_token(path: Path, token: str) -> bool:
@@ -938,9 +1033,11 @@ class _LeaseLock:
         while not self._stop.wait(interval):
             try:
                 with _LeaseClaim(self.path):
-                    if not _lease_refresh_if_token(self.path, self.token):
-                        self.lost = True  # another tick recovered the lease; stop writing over it
-                        return
+                    status = _lease_refresh_if_token(self.path, self.token)
+                if status == _REFRESH_LOST:
+                    self.lost = True  # another tick recovered the lease; stop writing over it
+                    return
+                # _REFRESH_ERROR is a transient I/O failure: keep the lease and retry next beat.
             except (OSError, TimeoutError):
                 pass
 

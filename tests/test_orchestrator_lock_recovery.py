@@ -11,6 +11,7 @@ Run from the repo root:
 import importlib.util
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,7 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
@@ -70,8 +72,19 @@ def dead_pid():
     return p.pid
 
 
+def read_lease(path, tries=100):
+    """Read a live lease file. The heartbeat rewrites it by rename, so retry the brief gap."""
+    for _ in range(tries):
+        try:
+            return json.loads(Path(path).read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            time.sleep(0.01)
+    raise AssertionError(f"lease file never readable: {path}")
+
+
 def lease_json(pid, heartbeat, token="old-token"):
-    return json.dumps({"pid": pid, "host": os.environ.get("COMPUTERNAME", "host"),
+    # socket.gethostname() matches the host _lease_stale compares against, on Windows and Ubuntu CI alike.
+    return json.dumps({"pid": pid, "host": socket.gethostname(),
                        "token": token, "started": heartbeat, "heartbeat": heartbeat})
 
 
@@ -82,10 +95,12 @@ class LeaseUnitTests(unittest.TestCase):
         self.path.parent.mkdir(parents=True)
         self._old_hb = orch.LOCK_HEARTBEAT_S
         self._old_stale = orch.LOCK_STALE_S
+        self._old_claim_timeout = orch.LOCK_CLAIM_TIMEOUT_S
 
     def tearDown(self):
         orch.LOCK_HEARTBEAT_S = self._old_hb
         orch.LOCK_STALE_S = self._old_stale
+        orch.LOCK_CLAIM_TIMEOUT_S = self._old_claim_timeout
         self.tmp.cleanup()
 
     def test_lease_from_dead_pid_is_recovered(self):
@@ -159,9 +174,9 @@ class LeaseUnitTests(unittest.TestCase):
         lock = orch.acquire_lock(self.path)
         self.assertIsNotNone(lock)
         try:
-            before = json.loads(self.path.read_text(encoding="utf-8"))["heartbeat"]
+            before = read_lease(self.path)["heartbeat"]
             time.sleep(0.35)
-            after = json.loads(self.path.read_text(encoding="utf-8"))["heartbeat"]
+            after = read_lease(self.path)["heartbeat"]
             self.assertGreater(after, before)
         finally:
             lock.close()
@@ -170,12 +185,168 @@ class LeaseUnitTests(unittest.TestCase):
         lock = orch.acquire_lock(self.path)
         self.assertIsNotNone(lock)
         # Simulate another tick taking over the file after this holder went stale.
-        successor = {"pid": os.getpid(), "host": os.environ.get("COMPUTERNAME", "host"),
+        successor = {"pid": os.getpid(), "host": socket.gethostname(),
                      "token": "successor-token", "started": time.time(), "heartbeat": time.time()}
         self.path.write_text(json.dumps(successor), encoding="utf-8")
         lock.close()
         self.assertTrue(self.path.exists())
         self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["token"], "successor-token")
+
+
+    def _block_lease_renames(self):
+        """Emulate a legacy handle open without delete sharing (Windows): rename/replace of the lease fails."""
+        lease = self.path
+        real_rename, real_replace = os.rename, os.replace
+
+        def blocked_rename(src, dst, *a, **k):
+            if Path(src) == lease or Path(dst) == lease:
+                raise PermissionError(13, "legacy handle open without delete sharing", str(src))
+            return real_rename(src, dst, *a, **k)
+
+        def blocked_replace(src, dst, *a, **k):
+            if Path(src) == lease or Path(dst) == lease:
+                raise PermissionError(13, "legacy handle open without delete sharing", str(dst))
+            return real_replace(src, dst, *a, **k)
+
+        return [mock.patch.object(orch.os, "rename", side_effect=blocked_rename),
+                mock.patch.object(orch.os, "replace", side_effect=blocked_replace)]
+
+    def test_recovered_held_open_legacy_lock_heartbeat_keeps_advancing(self):
+        # A recovered legacy lock whose file is still held open without delete sharing: the rename
+        # heartbeat fails, so the in-place token-verified fallback must keep the lease fresh past
+        # the stale limit instead of marking it lost.
+        orch.LOCK_HEARTBEAT_S = 0.05
+        orch.LOCK_STALE_S = 0.4
+        with open(self.path, "a+", encoding="utf-8"):
+            old = time.time() - 3600
+            os.utime(self.path, (old, old))
+            patches = self._block_lease_renames()
+            for p in patches:
+                p.start()
+            try:
+                lock = orch.acquire_lock(self.path)
+                self.assertIsNotNone(lock)
+                try:
+                    first = read_lease(self.path)
+                    self.assertEqual(first["token"], lock.token)
+                    time.sleep(0.7)  # well past LOCK_STALE_S
+                    second = read_lease(self.path)
+                    self.assertGreater(second["heartbeat"], first["heartbeat"] + 0.3)
+                    self.assertEqual(second["token"], lock.token)
+                    self.assertNotEqual(second["token"], "old-token")
+                    self.assertFalse(lock.lost, "heartbeat must not mark a recovered held-open lease lost")
+                    self.assertTrue(lock._thread.is_alive())
+                    # Still fresh: a second waiter must be refused while the in-place heartbeat runs.
+                    self.assertIsNone(orch.acquire_lock(self.path))
+                finally:
+                    lock.close()
+            finally:
+                for p in patches:
+                    p.stop()
+
+    def test_refresh_distinguishes_token_mismatch_from_io_failure(self):
+        self.path.write_text(lease_json(os.getpid(), time.time(), token="mine"), encoding="utf-8")
+        before = json.loads(self.path.read_text(encoding="utf-8"))["heartbeat"]
+        self.assertEqual(orch._lease_refresh_if_token(self.path, "mine"), orch._REFRESH_OK)
+        self.assertGreater(json.loads(self.path.read_text(encoding="utf-8"))["heartbeat"], before)
+        # Wrong token: lost, and the live lease is not overwritten.
+        self.assertEqual(orch._lease_refresh_if_token(self.path, "someone-else"), orch._REFRESH_LOST)
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["token"], "mine")
+        # Rename fails AND the in-place rewrite fails with an I/O error: error, not lost.
+        patches = self._block_lease_renames()
+        for p in patches:
+            p.start()
+        try:
+            with mock.patch("builtins.open", side_effect=PermissionError(13, "share violation")):
+                self.assertEqual(orch._lease_refresh_if_token(self.path, "mine"), orch._REFRESH_ERROR)
+        finally:
+            for p in patches:
+                p.stop()
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["token"], "mine")
+
+    def test_beat_retries_after_transient_io_error(self):
+        orch.LOCK_HEARTBEAT_S = 0.05
+        lock = orch.acquire_lock(self.path)
+        self.assertIsNotNone(lock)
+        real_refresh = orch._lease_refresh_if_token
+        failing = {"on": True}
+
+        def flaky(path, token):
+            if failing["on"]:
+                return orch._REFRESH_ERROR
+            return real_refresh(path, token)
+
+        try:
+            with mock.patch.object(orch, "_lease_refresh_if_token", side_effect=flaky):
+                before = read_lease(self.path)["heartbeat"]
+                time.sleep(0.3)
+                self.assertFalse(lock.lost, "an I/O error must not mark the lease lost")
+                self.assertTrue(lock._thread.is_alive(), "an I/O error must not stop the heartbeat")
+                self.assertEqual(read_lease(self.path)["heartbeat"], before)
+                failing["on"] = False
+                time.sleep(0.4)
+                self.assertFalse(lock.lost)
+                self.assertGreater(read_lease(self.path)["heartbeat"], before)
+        finally:
+            lock.close()
+
+    def test_beat_marks_lost_when_token_mismatch(self):
+        orch.LOCK_HEARTBEAT_S = 0.05
+        lock = orch.acquire_lock(self.path)
+        self.assertIsNotNone(lock)
+        try:
+            self.path.write_text(lease_json(os.getpid(), time.time(), token="successor-token"), encoding="utf-8")
+            deadline = time.monotonic() + 3.0
+            while not lock.lost and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(lock.lost, "a replaced lease must mark this holder lost")
+            self.assertEqual(read_lease(self.path)["token"], "successor-token")
+        finally:
+            lock.close()
+
+    def test_stale_claim_directory_for_dead_owner_is_recovered(self):
+        claim = Path(str(self.path) + ".claim.d")
+        claim.mkdir(parents=True)
+        (claim / "owner.json").write_text(json.dumps(
+            {"pid": dead_pid(), "host": socket.gethostname(), "token": "dead", "time": time.time()}),
+            encoding="utf-8")
+        lock = orch.acquire_lock(self.path)
+        self.assertIsNotNone(lock, "a claim left by a dead process must not block dispatch")
+        self.assertFalse(claim.exists())
+        lock.close()
+        self.assertFalse(claim.exists(), "the claim directory must be released after use")
+        self.assertFalse(self.path.exists())
+
+    def test_stale_claim_directory_with_old_timestamp_is_recovered(self):
+        claim = Path(str(self.path) + ".claim.d")
+        claim.mkdir(parents=True)
+        (claim / "owner.json").write_text(json.dumps(
+            {"pid": os.getpid(), "host": socket.gethostname(), "token": "old", "time": time.time() - 3600}),
+            encoding="utf-8")
+        lock = orch.acquire_lock(self.path)
+        self.assertIsNotNone(lock, "a hung claim older than the stale limit must be taken over")
+        lock.close()
+
+    def test_legacy_claim_byte_lock_file_does_not_block(self):
+        # A leftover ".claim" OS byte-lock file from the old version (possibly held open by an
+        # inherited handle) is never touched; the new ".claim.d" directory claim ignores it.
+        legacy = Path(str(self.path) + ".claim")
+        with open(legacy, "a+", encoding="utf-8"):
+            lock = orch.acquire_lock(self.path)
+            self.assertIsNotNone(lock)
+            lock.close()
+
+    def test_live_claim_holder_times_out_and_is_not_removed(self):
+        orch.LOCK_CLAIM_TIMEOUT_S = 0.2
+        claim = Path(str(self.path) + ".claim.d")
+        claim.mkdir(parents=True)
+        (claim / "owner.json").write_text(json.dumps(
+            {"pid": os.getpid(), "host": socket.gethostname(), "token": "live", "time": time.time()}),
+            encoding="utf-8")
+        t0 = time.monotonic()
+        self.assertIsNone(orch.acquire_lock(self.path))
+        self.assertLess(time.monotonic() - t0, 5.0)
+        self.assertTrue(claim.exists(), "a live fresh claim must not be removed")
 
 
 class DispatchRecoveryTests(unittest.TestCase):
@@ -292,8 +463,8 @@ class DispatchRecoveryTests(unittest.TestCase):
         lock_path = self.od / "orchestrator.lock"
         script = Path(self.tmp.name) / "hung.py"
         script.write_text(
-            "import json, os, time\n"
-            "json.dump({'pid': os.getpid(), 'host': os.environ.get('COMPUTERNAME', 'host'),\n"
+            "import json, os, socket, time\n"
+            "json.dump({'pid': os.getpid(), 'host': socket.gethostname(),\n"
             "           'token': 'hung', 'started': time.time() - 3600, 'heartbeat': time.time() - 3600},\n"
             "          open(r'%s', 'w'))\n"
             "print('READY', flush=True)\n"
