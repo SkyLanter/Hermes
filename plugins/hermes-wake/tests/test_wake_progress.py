@@ -213,6 +213,10 @@ class WakeProgressTest(B.EngineBase):
         self.assertEqual(E.boss_progress_line(["not merged"]), "something changed")
         self.assertEqual(E.boss_progress_line(["pr 12: merge conflict"]), "something is blocked")
         self.assertEqual(E.boss_progress_line(["prs.state: open -> merge conflict"]), "something is blocked")
+        self.assertEqual(E.boss_progress_line(["prs.state: open -> never merged"]), "something changed")
+        self.assertEqual(E.boss_progress_line(["prs.state: open -> cannot merge"]), "something changed")
+        self.assertEqual(E.boss_progress_line(["prs.state: open -> unmerged"]), "something changed")
+        self.assertEqual(E.boss_progress_line(["jobs.state: -> not blocked"]), "something changed")
 
     def test_13_repeated_delivery_failure_backs_off_and_reports_error(self):
         sink = B.Sink(ok=False)

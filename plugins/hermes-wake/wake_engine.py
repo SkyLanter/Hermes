@@ -47,8 +47,10 @@ def _is_negative_value(v):
     if not t:
         return True
     tok = t.split()[0]
-    return (tok in ("0", "0.0", "false", "none", "no", "not", "off", "null", "never",
-                    "isn't", "aren't", "wasn't", "weren't") or tok.startswith("-"))
+    if tok in ("0", "0.0", "false", "none", "no", "not", "off", "null", "never",
+               "isn't", "aren't", "wasn't", "weren't", "unmerged", "unblocked") or tok.startswith("-"):
+        return True
+    return bool(re.search(r"\b(?:not|never|without|cannot|can't|unable)\b", t))
 
 
 def _change_phrase(raw):
