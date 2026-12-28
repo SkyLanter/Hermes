@@ -141,6 +141,7 @@ SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
 REPORT_TIMEOUT_REMOTE_S = 60   # worker.py --report takes several seconds on a busy worker; 40 s timed out under load
 REPORT_TIMEOUT_LOCAL_S = 30
 REPORT_QUICK_RETRY_S = 10      # retry once only when the failed attempt returned fast (SSH hiccup), never double a long timeout
+REPORT_KEYS = ("ram", "worker_alive")  # a real worker report has both; a JSON log line has neither
 
 
 def _report_once(name, dev, timeout):
@@ -150,7 +151,8 @@ def _report_once(name, dev, timeout):
         rc, out, err = run(SSH + [dev["ssh"], f"& '{PY_REMOTE}' {WORKER} --report"], timeout)
     if rc != 0:
         return None
-    # The report JSON is the last JSON-object line on stdout; ignore any noise lines (profiles, banners).
+    # The report JSON is the last JSON-object line on stdout; ignore any noise lines (profiles, banners)
+    # and trailing JSON log lines that are not the worker report (missing ram/worker_alive).
     for line in reversed(out.splitlines()):
         line = line.strip()
         if not line.startswith("{"):
@@ -159,8 +161,10 @@ def _report_once(name, dev, timeout):
             rep = json.loads(line)
         except Exception:
             continue
-        if isinstance(rep, dict):
-            rep["at"] = time.time()
+        if isinstance(rep, dict) and all(k in rep for k in REPORT_KEYS):
+            now = time.time()
+            rep["at"] = now
+            rep["reading_at"] = now   # time of the actual RAM/jobs reading (used by can_take settling)
             return rep
     return None
 
@@ -564,6 +568,16 @@ class D:
         self.last_launch = st.get("last_launch", {})
         self.reports = {}
         self.down_since = {}
+        # Consecutive failed presence polls per device; persisted in STATEF so a restart or rebuild
+        # between ticks does not reset the counter and leave a dead worker shown online forever.
+        raw_fails = st.get("report_fails") or {}
+        self.report_fails = {}
+        if isinstance(raw_fails, dict):
+            for k, v in raw_fails.items():
+                try:
+                    self.report_fails[str(k)] = max(0, int(v))
+                except (TypeError, ValueError):
+                    pass
         self.last_status_post = 0
         for j in self.jobs.values():
             if "counted_attempts" not in j:
@@ -602,7 +616,8 @@ class D:
                 pass
 
     def save(self):
-        sj(STATEF, {"jobs": self.jobs, "last_launch": self.last_launch})
+        sj(STATEF, {"jobs": self.jobs, "last_launch": self.last_launch,
+                    "report_fails": getattr(self, "report_fails", {})})
 
     def jstatus(self, j):
         sj(SHARED / j["id"] / "status.json", {k: v for k, v in j.items() if k != "brief_path"})
@@ -926,7 +941,10 @@ class D:
         if not rep.get("worker_alive"):
             return False, "worker not running"
         last = float(self.last_launch.get(name, 0))
-        if float(rep.get("at", 0)) <= last:
+        # Use the actual reading time (reading_at) so a held report whose "at" was refreshed during a
+        # failed poll still counts as a pre-launch reading until a fresh probe after the launch.
+        read_at = float(rep.get("reading_at", rep.get("at", 0)) or 0)
+        if read_at <= last:
             return None, "settling"  # need a RAM reading taken AFTER the last launch on this device
         # The single 92% gate from the real live RAM reading only. Per-device config gates and any
         # reserve/projection math are ignored so no worker is idled by a stale safety margin.
@@ -1546,12 +1564,24 @@ class D:
         for name, rep in got:
             if rep is None:
                 fails_all[name] = fails_all.get(name, 0) + 1
-                self.down_since.setdefault(name, time.time())
                 if fails_all[name] >= max_fails:
+                    # Same branch as the reports.pop: down_since (read by the offline requeue and any
+                    # down gate) starts only when the worker is actually marked offline, never on poll 1.
+                    self.down_since.setdefault(name, time.time())
                     self.reports.pop(name, None)
+                else:
+                    # Hysteresis hold: keep the last good reading but refresh "at" so no staleness/age
+                    # check flips the worker offline on one slow poll. The reading time stays in
+                    # "reading_at" for can_take's post-launch settling check.
+                    held = self.reports.get(name)
+                    if isinstance(held, dict):
+                        if "reading_at" not in held:
+                            held["reading_at"] = held.get("at", 0)
+                        held["at"] = time.time()
             else:
                 fails_all.pop(name, None)
                 self.down_since.pop(name, None)
+                rep.setdefault("reading_at", rep.get("at", time.time()))
                 self.reports[name] = rep
         return got
 
@@ -1596,9 +1626,17 @@ class D:
                     placed = True
                     rep = report(name, c["devices"].get(name, {}))  # fresh reading right after the launch
                     if rep:
+                        rep.setdefault("reading_at", rep.get("at", time.time()))
                         self.reports[name] = rep
                     else:
-                        self.reports.pop(name, None)
+                        # One failed post-launch probe is the same hysteresis hold as refresh_reports: keep
+                        # the old report and refresh "at" (so age checks stay fresh). Its reading_at stays
+                        # before last_launch, so can_take keeps returning "settling" until a fresh probe.
+                        held = self.reports.get(name)
+                        if isinstance(held, dict):
+                            if "reading_at" not in held:
+                                held["reading_at"] = held.get("at", 0)
+                            held["at"] = time.time()
                     break  # one piece per launch when batching is off; next pass re-checks live RAM
             if placed:
                 continue

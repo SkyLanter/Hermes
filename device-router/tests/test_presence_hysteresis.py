@@ -164,6 +164,104 @@ class PresenceTest(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
 
+    def test_06_down_since_only_set_when_worker_marked_offline(self):
+        self.sequence([good_rep(45), None, None, None, good_rep(47)])
+        d, c = self.make_d()
+        d.refresh_reports(c)          # good poll
+        self.assertNotIn("nuc2", d.down_since)
+        d.refresh_reports(c)          # fail 1: hysteresis hold, NOT down
+        self.assertNotIn("nuc2", d.down_since, "first failed poll must not set down_since")
+        self.assertIn("nuc2", d.reports)
+        d.refresh_reports(c)          # fail 2: still not down
+        self.assertNotIn("nuc2", d.down_since, "second failed poll must not set down_since")
+        self.assertIn("nuc2", d.reports)
+        d.refresh_reports(c)          # fail 3: offline, down_since starts now
+        self.assertIn("nuc2", d.down_since, "down_since must be set in the same branch as reports.pop")
+        self.assertNotIn("nuc2", d.reports)
+        d.refresh_reports(c)          # success clears it
+        self.assertNotIn("nuc2", d.down_since, "successful poll must pop down_since")
+        self.assertIn("nuc2", d.reports)
+
+    def test_07_report_fails_persisted_across_restart(self):
+        self.sequence([good_rep(45), None, None])
+        d, c = self.make_d()
+        d.refresh_reports(c)          # good
+        d.refresh_reports(c)          # fail 1
+        d.refresh_reports(c)          # fail 2
+        self.assertEqual(d.report_fails.get("nuc2"), 2)
+        d.save()
+        saved = __import__("json").loads(Path(disp.STATEF).read_text(encoding="utf-8"))
+        self.assertEqual(saved.get("report_fails", {}).get("nuc2"), 2, "save() must persist report_fails")
+        fresh = disp.D()              # real __init__ reads STATEF
+        self.assertEqual(fresh.report_fails.get("nuc2"), 2,
+                         "report_fails must be restored from STATEF in D.__init__")
+        # A dead worker must not restart the count at 0: counter 2 + one more failed poll = offline.
+        fresh.reports = {"nuc2": good_rep(45)}
+        fresh.last_launch = {}
+        fresh.last_status_post = 0
+        self.sequence([None])
+        fresh.refresh_reports(c)
+        self.assertNotIn("nuc2", fresh.reports, "restored counter 2 + 1 fail must reach max_fails and pop the report")
+        self.assertIn("nuc2", fresh.down_since)
+
+    def test_08_trailing_json_log_line_is_not_taken_as_report(self):
+        rep = {"ram": 57.0, "worker_alive": True, "jobs": {}, "pending": []}
+        out = (__import__("json").dumps(rep) + "\n"
+               + '{"level": "INFO", "msg": "worker loop done"}\n'
+               + '{"ram": 12, "note": "log line missing worker_alive"}\n')
+        self.patch("run", lambda cmd, timeout=40, inp=None: (0, out, ""))
+        got = disp.report("nuc2", {"ssh": "nuc2"})
+        self.assertIsNotNone(got)
+        self.assertEqual(got["ram"], 57.0, "trailing JSON log lines must be skipped; report read is 57")
+        self.assertTrue(got["worker_alive"])
+        # Only non-report JSON objects on stdout -> no report, not a dict full of log keys.
+        self.patch("run", lambda cmd, timeout=40, inp=None: (0, '{"level": "INFO"}\n{}\n', ""))
+        self.assertIsNone(disp._report_once("nuc2", {"ssh": "nuc2"}, 5))
+
+    def test_09_report_age_held_during_hysteresis_hold(self):
+        old_at = time.time() - 30
+        held_rep = {"at": old_at, "ram": 48.0, "worker_alive": True, "jobs": {}, "pending": []}
+        self.sequence([None, good_rep(49)])
+        d, c = self.make_d()
+        d.reports = {"nuc2": dict(held_rep)}
+        d.last_launch = {"nuc2": old_at + 5}   # launch happened AFTER the held RAM reading
+        now = time.time()
+        d.refresh_reports(c)                  # one failed poll: hysteresis hold
+        self.assertIn("nuc2", d.reports)
+        rep = d.reports["nuc2"]
+        self.assertGreaterEqual(rep["at"], now, "held report 'at' must be refreshed so age checks stay fresh")
+        self.assertEqual(rep["reading_at"], old_at, "actual reading time must be preserved")
+        ok, why = d.can_take(c, "nuc2")
+        self.assertIsNone(ok, "RAM reading is older than the last launch; must keep settling, got %r" % (why,))
+        self.assertEqual(why, "settling")
+        d.refresh_reports(c)                  # next poll succeeds with a post-launch reading
+        ok, why = d.can_take(c, "nuc2")
+        self.assertTrue(ok, "fresh post-launch reading must clear settling, got %r" % (why,))
+
+
+    def test_10_failed_post_launch_probe_holds_report_instead_of_offline(self):
+        d, c = self.make_d()
+        old_at = time.time() - 10
+        d.reports = {"nuc2": {"at": old_at, "reading_at": old_at, "ram": 40.0, "worker_alive": True,
+                              "jobs": {}, "pending": []}}
+        d.jobs = {"j0": {"id": "j0", "state": "queued", "queued_at": 1, "difficulty": "easy", "title": "t"}}
+
+        def fake_launch(cfg, j, name):
+            d.jobs["j0"]["state"] = "running"
+            d.jobs["j0"]["device"] = name
+            d.last_launch[name] = time.time()
+            return True
+
+        d.launch = fake_launch
+        self.sequence([None])
+        d._dispatch_one_at_a_time(c)
+        self.assertIn("nuc2", d.reports,
+                      "one failed probe right after launch must not drop the held report to offline")
+        ok, why = d.can_take(c, "nuc2")
+        self.assertIsNone(ok, "held pre-launch RAM reading must keep the device settling")
+        self.assertEqual(why, "settling")
+
+
 if __name__ == "__main__":
     shutil.rmtree(TMP0, ignore_errors=True)
     unittest.main(verbosity=2)
