@@ -42,6 +42,16 @@ itself via `spawn_unmanaged_gateway`.
   path and the split-token `client_elevated` refusal are unchanged.
 - `gateway_runtime_start.patch`: unified diff against the installed module;
   `patch -p1 --dry-run` applies cleanly.
+- `gateway_stop_guard.patch`: stop-side change for `hermes_cli/gateway.py::_cmd_restart`.
+  The manual restart path now calls `guarded_stop_then_replace()`, which runs the same
+  `assess_gateway_start()` guard BEFORE `stop_profile_gateway()`. A restart refused over
+  SSH or in Windows session 0 returns 1 with the current owner still running, so the
+  refusal's "attach to that running gateway" advice stays true and the host is not left
+  without a gateway. `patch -p1 --dry-run` applies cleanly.
+- A headless Windows host reached only through SSH or services no longer auto-starts a
+  gateway (and refuses `gateway restart` there before stopping the running one). This is
+  intended: start the gateway from the signed-in desktop session via the `Hermes_Gateway`
+  logon task or a desktop Hermes window.
 
 Do not restart or stop a running gateway when applying this; the guard takes effect on the
 next client or daemon start.
@@ -52,11 +62,12 @@ next client or daemon start.
 - `gateway_runtime_start.py` (patched module, copy to
   `<hermes-agent>/hermes_cli/gateway_runtime_start.py`)
 - `gateway_runtime_start.patch` (unified diff for the module)
-- `test_gateway_session_guard.py` (stdlib regression tests, 8 tests)
+- `gateway_stop_guard.patch` (unified diff for `hermes_cli/gateway.py`, stop-side guard)
+- `test_gateway_session_guard.py` (stdlib regression tests, 11 tests)
 - `EVIDENCE-NUC2.md` (real NUC2 command output)
 
 ## Run the tests
 
     python -m unittest discover -s patches/hermes-agent/ssh-session0-gateway-guard -p "test_*.py" -v
 
-On NUC 2 with the payload interpreter: 8 tests, OK (see EVIDENCE-NUC2.md).
+On NUC 2 with the payload interpreter: 11 tests, OK (see EVIDENCE-NUC2.md).

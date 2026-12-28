@@ -8,7 +8,7 @@ Host: NUC2. Worker session-1 gateway: PID 13916, SessionId 1. Current clock 03:2
   `HKLM\SOFTWARE\OpenSSH DefaultShell`), no ForceCommand, no SetEnv.
 - No `~/.bashrc`, `~/.bash_profile`, `~/.profile`, `~/.ssh/rc`, `/etc/ssh/sshrc`, no
   PowerShell profile (`OneDrive/Documents/WindowsPowerShell` does not exist).
-- Scheduled task `Hermes_Gateway` (LogonTrigger, Delay PT30S, InteractiveToken skyla) runs
+- Scheduled task `Hermes_Gateway` (LogonTrigger, Delay PT30S, InteractiveToken <redacted-user>) runs
   `wscript.exe //B //Nologo ...\AppData\Local\hermes\gateway-service\Hermes_Gateway.vbs`
   which starts `hermes gateway run` in the desktop logon session. LastRunTime 12/27/2026
   8:16:23 PM PT in SessionId 1, not an ssh login.
@@ -19,7 +19,7 @@ Host: NUC2. Worker session-1 gateway: PID 13916, SessionId 1. Current clock 03:2
 
 ## Live sshd sessions are Windows Session 0
 
-Sampled Win32_Process while the NUC1 dispatcher (100.87.220.115) was logging in every few
+Sampled Win32_Process while the NUC1 dispatcher (<redacted-internal-ip>) was logging in every few
 seconds:
 
     sshd.exe pid=4612 session=0
@@ -80,3 +80,23 @@ low -t ...`) run in desktop session 1 with the patched tree on PYTHONPATH:
     python -m unittest test_gateway_session_guard -v
     Ran 8 tests in 0.010s
     OK
+
+## Fix round 1 (Sonnet review), 2026-12-28 13:20 PT
+
+- Stop-side guard: `gateway_stop_guard.patch` adds `guarded_stop_then_replace()` to
+  `gateway_runtime_start.py` and calls it from `hermes_cli/gateway.py::_cmd_restart` so the
+  session guard runs BEFORE `stop_profile_gateway()`. A refused restart leaves the running
+  owner up and exits 1.
+- Regression tests now force `sys.platform = "win32"` with `mock.patch.object`, restore
+  `g.windows_session_id` / `sys.modules` stubs with `mock.patch.object` / `mock.patch.dict`,
+  and cover a refused restart not stopping the owner (3 new tests, 11 total).
+- `patch -p1 --dry-run` applies both `gateway_runtime_start.patch` and
+  `gateway_stop_guard.patch` cleanly to the installed payload.
+- Test output on NUC2 (Windows) and with `sys.platform` forced to `linux` before import:
+
+    python -m unittest discover -s patches/hermes-agent/ssh-session0-gateway-guard -p "test_*.py"
+    Ran 11 tests in 0.016s
+    OK
+    linux-sim: Ran 11 tests in 0.017s, OK
+
+- Internal IP and local username in this file redacted.

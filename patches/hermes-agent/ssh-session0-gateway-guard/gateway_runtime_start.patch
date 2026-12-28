@@ -14,3 +14,30 @@
      from hermes_dir_acl import TOKEN_ELEVATION_TYPE_DEFAULT, process_elevation_type, process_is_elevated
      # Only a split (UAC) token has a normal twin to lock out. With none (UAC off, the built-in
      # Administrator) every window of this user is elevated and attaches to this gateway.
+@@ -228,6 +235,26 @@
+     return ": ".join(part for part in (code, exc.strerror) if part) or None
+ 
+ 
++def guarded_stop_then_replace(*, stop_owner, after_stop, start_replacement) -> int:
++    """Stop the running gateway owner and start its replacement, or refuse BEFORE stopping.
++
++    The Windows SSH / session-0 guard runs before ``stop_owner``: a restart launched from an
++    SSH login or Windows session 0 would otherwise stop the working desktop-session gateway
++    and then refuse the replacement, leaving the host with no gateway and making the
++    refusal's "attach to that running gateway" advice untrue. On refusal the current owner
++    keeps running and this returns 1 without calling ``stop_owner`` or ``start_replacement``.
++    """
++    from gateway_session_guard import assess_gateway_start
++    reason, detail = assess_gateway_start()
++    if reason:
++        print(f"✗ Could not restart the gateway: {reason}"
++              + (f". {detail}" if detail else ""), file=sys.stderr)
++        return 1
++    stop_owner()
++    after_stop()
++    return start_replacement()
++
++
+ def start_detached_replacement(profile_home: Path, *, force: bool = False) -> int:
+     """``gateway restart --detach`` with no service: start the stopped owner's replacement the way
+     ``gateway ensure`` starts an absent one. In the foreground, the restarting client (Desktop's
