@@ -1996,8 +1996,15 @@ class TestConfigSanitize(unittest.TestCase):
         d = env.install(cfg, [j], FakeReports({"nuc2": 50}))
         d.self_review = lambda d_: (9.5, 5, "")
         disp.D.review(d, cfg)
-        self.assertEqual(j["state"], "ready-for-qa", "absent max_loops means no upper cap and must pass")
-        for bad in (0, None, "abc", -3):
+        self.assertEqual(j["state"], "ready-for-qa", "absent max_loops uses the shipped default 5 and passes min_loops 5")
+        for okval in (None, "abc"):
+            cfg2 = copy.deepcopy(cfg)
+            cfg2["review"] = {"enabled": True, "mode": "hermes-self", "pass_score": 9, "min_loops": 5, "max_loops": okval}
+            j.update({"state": "needs-review", "attempts": [], "history": []})
+            j.pop("reason", None); j.pop("needs_fix", None)
+            disp.D.review(d, cfg2)
+            self.assertEqual(j["state"], "ready-for-qa", "null or non-numeric max_loops %r resets to the default 5" % (okval,))
+        for bad in (0, -3):
             cfg2 = copy.deepcopy(cfg)
             cfg2["review"] = {"enabled": True, "mode": "hermes-self", "pass_score": 9, "min_loops": 5, "max_loops": bad}
             j.update({"state": "needs-review", "attempts": [], "history": []})

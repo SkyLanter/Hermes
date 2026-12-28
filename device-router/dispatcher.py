@@ -1907,13 +1907,18 @@ class D:
             min_loops = int(rc_cfg.get("min_loops", 5))
         except (TypeError, ValueError, OverflowError):
             min_loops = 5
-        if "max_loops" in rc_cfg:
-            try:
-                max_loops = int(rc_cfg.get("max_loops") or 0)
-            except (TypeError, ValueError, OverflowError):
-                max_loops = 0  # malformed upper window fails closed, never crashes review
+        # Same normalization as sanitize_cfg(): non-numeric or null resets to the shipped 5,
+        # positive overflow clamps to the 10 ceiling, negative overflow clamps to 0 (fail closed).
+        mx = _strict_num(rc_cfg.get("max_loops", 5))
+        if mx is None:
+            if _pos_overflow(rc_cfg.get("max_loops", 5)):
+                max_loops = 10
+            elif _neg_overflow(rc_cfg.get("max_loops", 5)):
+                max_loops = 0
+            else:
+                max_loops = 5
         else:
-            max_loops = min_loops  # absent upper window means no cap
+            max_loops = int(max(0, min(10, math.floor(mx))))
         window_ok = max_loops >= min_loops
         if not window_ok:
             log(f"REVIEW-CONFIG window max_loops {max_loops} < min_loops {min_loops}: gate fails closed")

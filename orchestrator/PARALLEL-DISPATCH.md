@@ -176,11 +176,13 @@ Round 6 (DeepSeek 1214 FAIL fixes at head 8111c27):
 - The review-window migration is an enforced deploy step: the window is never raised silently,
   `sanitize_cfg()` logs `CFG-REVIEW-WINDOW max_loops X < min_loops Y` on every load, `review()`
   fails closed, and the deploy note above requires raising any existing `max_loops: 2`.
-  Breaking config change: an explicit `max_loops: 0` or `max_loops: null` (and any malformed
-  value) also fails closed to 0 and every self-review ends in needs-fix until the deployed
-  config raises it to at least `min_loops`; an absent `max_loops` means no upper cap. The
-  shipped `DEFAULT_CFG` and the example config use `min_loops: 5, max_loops: 5`. `review()`
-  parses malformed `min_loops`/`max_loops` safely and never crashes (fails closed instead).
+  Breaking config change: an explicit `max_loops: 0` (or a negative number) clamps to 0 and
+  every self-review ends in needs-fix until the deployed config raises it to at least
+  `min_loops`. An explicit `max_loops: null` or non-numeric value resets to the shipped default
+  5 (and a huge positive overflow clamps to the 10 ceiling), so it only passes when
+  `min_loops <= 5`; an absent `max_loops` also defaults to 5 through `sanitize_cfg()`. The
+  shipped `DEFAULT_CFG` and example config use `min_loops: 5, max_loops: 5`. `review()` uses
+  the same normalization for a direct caller and never crashes on malformed values.
 - New tests 91-94 cover the junction/symlink escape, Windows-invalid and over-long ids with no job
   folder written, `remote_report_args()` refusals, and the migration log line.
 
