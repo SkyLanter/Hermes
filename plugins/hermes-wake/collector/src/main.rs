@@ -131,12 +131,21 @@ fn main() {
     };
     let now = now_override.unwrap_or_else(collect::now_unix);
     let cache_path = status_cache_path.as_ref().map(std::path::PathBuf::from);
-    let (snap, _cache_info) = status_cache::load_or_collect(
+    let cache_config_id = format!(
+        "{}:{}",
+        collect::hostname(),
+        status_cache::config_fingerprint(&cfg, &collect::hostname())
+    );
+    let (snap, cache_info) = status_cache::load_or_collect_for(
         cache_path.as_deref(),
         now,
         cache_max_age,
+        Some(&cache_config_id),
         |n| collect::collect(&cfg, n),
     );
+    if let Some(e) = &cache_info.write_error {
+        eprintln!("status cache write error: {}", e);
+    }
 
     if let Some(op) = &compare_path {
         match fs::read_to_string(op) {
