@@ -2,13 +2,13 @@
 d60f352d0db1404c70afb4bb8b2ca3fd1c610572aa40720e8a0b7baa7885418c       19  .gitattributes  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (written)
 a221ead76eba7f6e0383d364141498790e513e69833100d0d89427b3ebb21ff8      368  .github/CODEOWNERS  | origin/main dffcd6c (NUC2 job 20261226-014239-o-b52384cae200-p2s2)
 6b7ea74043ea3f9c03d1606baa23c6d375ddb3adf6fbf49c28161d7e6a17176a      676  .github/PULL_REQUEST_TEMPLATE.md  | origin/main dffcd6c (NUC2 job 20261226-014239-o-b52384cae200-p2s2)
-b4acc320ff99c2640a09d087dd59180484a225764f8cb9a6b8e89ef614546c0a     3192  .github/scripts/ci_lint.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+7f49d4bba47cd302d1fecd02a8af3b20281cb6b161b9e2729973afe67f0ac3f8     3467  .github/scripts/ci_lint.py  | origin/main 8100b44 (main moved; file unchanged by PR #24)
 52c1c05d365b26cb46018f8e7f889afe5e97e859ef0b93a62926d7f421cfe457    14581  .github/scripts/pr_review_loop_trigger.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 6fc41362819e04454673ab01b08eaf21fe4172efddb01f8e73e4de88240eb65d    13902  .github/scripts/review_signature_gate.js  | origin/main 88c105c
-6cb1e57f842073b2de056633b9517c7e0d7dff511192ab78277c4b1918e35443     5841  .github/scripts/secret_scan.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+92fe02b9dfc2d4fdb1bae6f1afa6f03a229b0688d37ef81814052b552f5583f0     12692  .github/scripts/secret_scan.py  | origin/main 8100b44 (main moved; file unchanged by PR #24)
 88a5fc2389bbd83e924e60eaf075001ee22eb2957f000449c93f1276866ffead    21240  .github/tests/test_pr_review_loop_trigger.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 9aa9e5182f6cafbfbcbb19ba4a1134fa9aadbdfea2321f9e4f572217b98038c5     7207  .github/tests/test_workflows.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
-9334751c646797182045c8602adf77e3117c0ade3cc3d50b57ed3ab361dea630     4847  .github/workflows/ci.yml  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+56962a07ca82cc0f37f12481da4a7e73777882002fb45005fafee191da914e5c     5133  .github/workflows/ci.yml  | origin/main 8100b44 (main moved; file unchanged by PR #24)
 6430bb7426aa36f83a5186db5852ad23d61929a6cb9cead0607e263497d942bf     5628  .github/workflows/pr-review-loop-auto.yml  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 b0322677525521e531003535af249388620ee756d5ca894f90a4ceec1eb44189     2004  .github/workflows/pr-review-loop.yml  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 896eac5becf9ee4ef5748a48558c6f9223e67bcfd51b965a7d52b61006bcfe97     2526  .github/workflows/review-signature.yml  | origin/main 88c105c
@@ -16,7 +16,7 @@ a9eb36569efd4b5455cf5640cfb56078a3ad21a67069c924d0fc1cafafe90147      500  .giti
 c5b567a7db64dc6fc04d52a8d6797a1724f870f50b92d0719138b13ebfe77713     3295  README.md  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (updated: scripts/admin, review-signature)
 439c7442d604f035c674e55f09dc0769a577c8f3631e89aa12c3fc0a52df0372     6982  device-router/BATCH-LAUNCH.md  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 c9a67940daaeb5930075523fd1789faaa8bbd0a86249c808e6b585a9baaca903     2682  device-router/NEVER-IDLE.md  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
-6a419625f6328c0553b49487af6673eaedf5a74f44bdf1c4b7d0b367706bef18    95902  device-router/dispatcher.py  | origin/main 78e7cff (main merged into this PR branch; unchanged here)
+49c1cd47b3521dee3f6c05490d40c74e47feabf3fe6fb4596c68ad2c0e67fc00    96377  device-router/dispatcher.py  | origin/main 8100b44 (main moved; file unchanged by PR #24)
 f3bba65113b85da56d89fea6f14e3138aa015a2de271b4ec21fbaead89be8d2a     4947  device-router/tests/repro_queue_fix.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 1f2e32753344212ad4be7572a2e83a4db752fada502b07a371bba99eac051945    20651  device-router/tests/test_fail_fast_needs_fix.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 debe29b7d052af115deba6147a2700f33dd75678a5965fa79da89b594d84fff8    12241  device-router/tests/test_orphan_adoption.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
@@ -38,14 +38,14 @@ bc15b49ad0fbcc771939618d7322cd0117e367a153890f90ecc995ea502f885c    25877  helpe
 14b407d1cf54ba375c189262c2e8d475db8cafb6336adb2ce74ab290ba20c3fa    13894  orchestrator/PLANNER-SPEED.md  | PR #24 review fix (NUC2 2026-12-28)
 c536c71dae9a69690fc2e284ebddb35309d099bd3deecbd0114c93f90e8c4fff     1753  orchestrator/RESULT-TEMPLATE.md  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 204ba7db34a7367c100617b750c2b2f1d747aa9bc4f904b0b57a628254362299     3542  orchestrator/fast_route.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
-749313469e2aecb8a825e80a7063a1c8fe43db80a6f2667a8bf5b91ec13a61ec     6855  orchestrator/handoff.py  | repo-master (sibling import, not present on this host)
+91fee905076a759df7e248abf24b6b50798e963046b48aa9509c059b0373a4fb     6873  orchestrator/handoff.py  | origin/main 8100b44 (main moved; file unchanged by PR #24)
 cc4ea3891426f997576657534ecc7c4e9657a701492b1b9058c69fc7674e8461     7331  orchestrator/hyper_active.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
-ac492ee4e0cd7ea3d8abc7c3ac844e733691ef5620b0d4fe032513ca29533c77    10525  orchestrator/hyper_proactive.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+494b5a02ab6a007f149385a01b8edecab2cbc42b4065eb50fbf963cd1fff860a    10554  orchestrator/hyper_proactive.py  | origin/main 8100b44 (main moved; file unchanged by PR #24)
 6a07d96f245374e39560d3b1b5837e62a26d7a169c94b67350268f2e5f25e00a    11225  orchestrator/hyper_wire.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 0a90e4f44327cc36ae8e7897cef4f5fbf8e28c5c800e4893c9142977af1e3cde    25951  orchestrator/inbox_tick.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 219e768c2c6969824813de36d5c64d68aba5f64ec396d0ae27da2895046729ab    14665  orchestrator/orch_loop.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 2cc8abbfe87be3a9ca26b8f850df833c40744d85398868902a663bc44b020eb5     2066  orchestrator/orchestrator-rules.json  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
-9039b3222f6e21d8736ffad8c575758987cf4e4404b7cf0ae61f0dfa08cada85   151256  orchestrator/orchestrator.py  | PR #24 review fix (NUC2 2026-12-28)
+9feee4db996afd129c36ff7b90d995bb4e156ce40d99ed38d24dba34612363f7   152575  orchestrator/orchestrator.py  | PR #24 review fix (NUC2 2026-12-28)
 3c5ff70dd747d9c373f5850ce7e1f66a13aab17fc66a9d3f2ec4e490ce7b2b4a     8280  orchestrator/planner_speed.py  | origin/main 1c5edf7 (main merged into this PR branch; unchanged here)
 4c8d9ce36aa3870788f212182f862acc9d121e86da4de00b3eb6264496463e60    29153  orchestrator/pr_review_loop.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 c9f6209cf35b78ff79eaf4ef238e6511c59db24c8c672adf5a00ab654e1d45dd    15610  orchestrator/pr_review_loop_cli.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
@@ -87,7 +87,7 @@ c6fb6fe5ccb3868bc49229c9a5884ea3fd253cbeb532c1aa8b29b3dc1f061190     5075  plugi
 97db26fcc199cf7892108a8c0a0c3807dca97087c549e105862523953ee06ae8     4494  plugins/cost-footer/test_footer_plan.py  | NUC2:C:\hermes\home\plugins\cost-footer
 396625391f0a87cd18da6308db57afa9157b62c3619ba9b03c0adc62d098a016     3349  plugins/cost-footer/test_footer_tokens.py  | NUC2:C:\hermes\home\plugins\cost-footer
 eefed65f9e990e324bf23739841d9613cce6b3bce201df8cbc7c12de5d863d72     1962  plugins/hermes-wake/CHECKLIST-WATCHER.md  | NUC2:C:/hermes/home/plugins/hermes-wake
-22985c96ed530af477e394cf735ef88ab7996603e936ea5dd2d6ff8330d95b1e     9481  plugins/hermes-wake/README.md  | PR #15 speed/wake-turn-path (NUC3 job 20261226-123612-o-a6a16f3cf57c-p1s2r1)
+90844cab938e695f862cdb512f9f7104e3c31d511443e9654d880b4b8cc2a89e     11354  plugins/hermes-wake/README.md  | origin/main 8100b44 (main moved; file unchanged by PR #24)
 fc65fa453a55011d8323bf36ba359efaa73b7a07db31b7d24f3da4337d62140a     2852  plugins/hermes-wake/ROLLOUT-INSTALL.md  | NUC2:C:/hermes/home/plugins/hermes-wake
 46c4d53df80b85ef8a3d791ff2a722ea05130b2956e3ca20eec79776d9bbaf31     7849  plugins/hermes-wake/__init__.py  | origin/main 78e7cff (main merged into this PR branch; unchanged here)
 ab960fa56bcf3610ac53348069bef337543f985dad3c8aa3fd74266395bd3c4c    10117  plugins/hermes-wake/bench_turn_path.py  | PR #15 speed/wake-turn-path (NUC3 job 20261226-123612-o-a6a16f3cf57c-p1s2r1)
@@ -140,7 +140,7 @@ a061310e9e57771532cdfbf462a09d9347b8c4f1be67138a35456e44fe0d376a     5813  plugi
 adfbda1325828fcb654d1ca7b40f1ef6f69e29473cd41bd68f21ac8ae6f347b2    13756  plugins/hermes-wake/tests/test_wake_progress.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 575789a6723f2536534ec038c08bf60cf717d3a902f9fc01ab828ba216428ff1    22020  plugins/hermes-wake/tests/test_wake_signals.py  | PR #1 squash (NUC2 job 20261226-014635-o-27f32d4a80ef-p1s1)
 7cc475cb53554c1047c8a986991f43ec38e9a29712150aaffa8faceefef20174    15103  plugins/hermes-wake/tests/test_wake_speed.py  | PR #15 speed/wake-turn-path (NUC3 job 20261226-123612-o-a6a16f3cf57c-p1s2r1)
-d32f0b3412d7c31bf3a96baf09ff4e234ed589ade3ef9fcfa4224b334c52a99b    63248  plugins/hermes-wake/wake_engine.py  | origin/main 78e7cff (main merged into this PR branch; unchanged here)
+e3cca97067e3ba45ced4341b61b47c4f278ef17355d3e4efd8e85fbc81a467d1    69672  plugins/hermes-wake/wake_engine.py  | origin/main 8100b44 (main moved; file unchanged by PR #24)
 74a1a1e74693cbc7c83ffe24477125a959d316d516a8905ca2d83cf648cc7447    50464  plugins/hermes-wake/wake_note.py  | NUC2:C:/hermes/home/plugins/hermes-wake
 6fb98faf4d62c8500031d04804dd93ccd5068dfa4df24b09bb7216125e40e74b    16506  plugins/hermes-wake/wake_signals.py  | PR #1 squash (NUC2 job 20261226-014635-o-27f32d4a80ef-p1s1)
 7d7acf9d9d675a1b5a9dddf43b51aa29985f4d7e783550d4c99975359574d7cb     8326  plugins/refusal-router/README.md  | NUC2:C:\hermes\home\plugins\refusal-router
