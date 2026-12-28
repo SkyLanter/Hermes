@@ -263,6 +263,99 @@ class AdmissionDispatchTests(unittest.TestCase):
         self.assertEqual(d._sizing(env.cfg, "nuc2")["slots"], 22)  # 9.9 - 1.28 - 0.70 = 7.92 -> 22
 
 
+class ReviewFixTests(unittest.TestCase):
+    """DeepSeek review findings on PR 98: reservations kept on failure paths, missing-ram
+    reports refused, and non-positive job_ram_gb clamped in admission_sizing."""
+
+    def test_11_missing_or_unparseable_ram_without_free_bytes_is_refused(self):
+        for bad in ({}, {"ram": None}, {"ram": "n/a"}, {"ram": ""}, {"worker_alive": True}):
+            sz = disp.admission_sizing(dict(bad, ram_total_gb=16.0))
+            self.assertEqual(sz["slots"], 0, bad)
+            self.assertFalse(sz["allowed"], bad)
+            self.assertFalse(sz.get("usable", True), bad)
+            with self.assertRaises(ValueError):
+                disp.report_mem_gb(dict(bad))
+        # An explicit free-bytes field is enough even when "ram" is absent.
+        sz = disp.admission_sizing({"ram_avail_gb": 6.0, "ram_total_gb": 16.0})
+        self.assertEqual(sz["free_gb"], 6.0)
+        self.assertEqual(sz["slots"], 13)  # (6.0 - 1.28) / 0.35 = 13.4
+        self.assertTrue(sz["allowed"])
+        sz2 = disp.admission_sizing({"mem_free_gb": 4.0, "ram_total_gb": 16.0})
+        self.assertEqual(sz2["free_gb"], 4.0)
+        self.assertGreater(sz2["slots"], 0)
+        self.assertTrue(sz2["allowed"])
+
+    def test_12_can_take_refuses_report_with_no_ram_reading(self):
+        env = Env(SizeModel(50.0, 0.32), [])
+        self.addCleanup(env.close)
+        d, cfg = env.d, env.cfg
+        now = time.time() + 100
+        for bad in ({"worker_alive": True, "at": now},
+                    {"worker_alive": True, "at": now, "ram": "bad"}):
+            d.reports["nuc2"] = dict(bad)
+            ok, why = d.can_take(cfg, "nuc2")
+            self.assertFalse(ok, bad)
+            self.assertIn("no usable RAM reading", why)
+        d.reports["nuc2"] = {"worker_alive": True, "at": now, "ram_total_gb": 16.0, "mem_free_gb": 8.0}
+        ok, why = d.can_take(cfg, "nuc2")
+        self.assertTrue(ok, why)
+
+    def test_13_zero_or_negative_job_ram_gb_is_clamped_not_zero_division(self):
+        for bad in (0, 0.0, -1.0):
+            sz = disp.admission_sizing({"ram": 50.0, "ram_total_gb": 16.0}, job_ram_gb=bad)
+            self.assertEqual(sz["job_ram_gb"], 0.05)
+            self.assertEqual(sz["slots"], 134)  # 6.72 / 0.05
+            self.assertTrue(sz["allowed"])
+        # Unparseable job_ram_gb falls back to the default 0.35 GB size.
+        sz = disp.admission_sizing({"ram": 50.0, "ram_total_gb": 16.0}, job_ram_gb="x")
+        self.assertEqual(sz["job_ram_gb"], 0.35)
+        self.assertEqual(sz["slots"], 19)
+        # Clamping still applies when the RAM reading is missing (refused, no exception).
+        sz = disp.admission_sizing({}, job_ram_gb=0)
+        self.assertEqual(sz["slots"], 0)
+        self.assertFalse(sz["allowed"])
+
+    def test_14_failure_paths_drop_report_only_and_keep_reservations(self):
+        env = Env(SizeModel(50.0, 0.32), [mkjob("j0")])
+        self.addCleanup(env.close)
+        d, cfg = env.d, env.cfg
+        good = {"ram": 50.0, "ram_total_gb": 16.0, "worker_alive": True, "at": time.time() + 50}
+        d._set_report("nuc2", good)
+        d.reserved_gb["nuc2"] = 1.05
+        # refresh_reports worker read failure: cached report dropped, reservation kept.
+        env.patch("report", lambda name, dev: None)
+        d.refresh_reports(cfg, ["nuc2"])
+        self.assertNotIn("nuc2", d.reports)
+        self.assertAlmostEqual(d.reserved_gb.get("nuc2", 0.0), 1.05, places=6)
+        # launch() push_brief failure: same.
+        d._set_report("nuc2", dict(good))
+        env.patch("push_brief", lambda name, dev, key, src: False)
+        self.assertFalse(d.launch(cfg, d.jobs["j0"], "nuc2"))
+        self.assertNotIn("nuc2", d.reports)
+        self.assertAlmostEqual(d.reserved_gb.get("nuc2", 0.0), 1.05, places=6)
+        # launch_batch failure path: same.
+        j1 = mkjob("j1", queued_at=1001)
+        d.jobs["j1"] = j1
+        d._set_report("nuc2", dict(good))
+        self.assertEqual(d.launch_batch(cfg, [(d.jobs["j0"], "nuc2"), (j1, "nuc2")]), 0)
+        self.assertAlmostEqual(d.reserved_gb.get("nuc2", 0.0), 1.05, places=6)
+        # _set_report(name, None) also keeps reservations.
+        d._drop_report("nuc2")
+        self.assertAlmostEqual(d.reserved_gb.get("nuc2", 0.0), 1.05, places=6)
+
+    def test_15_unusable_report_never_releases_reservation(self):
+        env = Env(SizeModel(50.0, 0.32), [])
+        self.addCleanup(env.close)
+        d = env.d
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 8.0})
+        d.reserved_gb["nuc2"] = 1.05
+        d._set_report("nuc2", {"ram": None, "ram_total_gb": 16.0})
+        self.assertAlmostEqual(d.reserved_gb.get("nuc2", 0.0), 1.05, places=6)
+        # A real report showing a free-RAM drop does release the matching reservation.
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 7.65})
+        self.assertAlmostEqual(d.reserved_gb.get("nuc2", 0.0), 0.70, places=6)
+
+
 def main():
     print("dispatcher copy:", STAGED)
     print("dispatcher.py bytes:", (STAGED / "device-router" / "dispatcher.py").stat().st_size)

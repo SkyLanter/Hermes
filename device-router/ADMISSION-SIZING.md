@@ -41,6 +41,18 @@ covered jobs launched moments ago whose memory had not yet appeared in the live 
 - `has_live_worker()` waits only when a running job can free RAM or a sized slot exists;
   a worker with no running jobs at/over the gate stops the wait loop (also fixes the
   previously failing `test_03` in `test_same_pass_launch.py`).
+- Failure paths (`launch()` push_brief failure, batch failure, failed worker read in
+  `refresh_reports`, and `_set_report(name, None)`) call `_drop_report(name)`, which drops
+  only the cached report and never pops `reserved_gb`. Reservations are released only by an
+  observed free-RAM drop against a real, usable report (measured against the last usable
+  reading in `D.last_free_gb`, kept across dropped or unusable reports).
+- `report_has_ram_reading()` requires a finite `ram` percent or an explicit free-bytes field
+  (`ram_avail_gb`/`mem_free_gb`/`free_gb`). `report_mem_gb()` raises `ValueError` on a report
+  with no usable reading; `admission_sizing()` returns slots 0 / `allowed` False (`usable`
+  False) and `can_take()` refuses with `no usable RAM reading`, so a partial report cannot
+  size a full burst.
+- `admission_sizing()` clamps `job_ram_gb` to at least 0.05 GB inside the function (bad or
+  non-positive values fall back/clamp, never ZeroDivisionError).
 
 ## Tests
 
