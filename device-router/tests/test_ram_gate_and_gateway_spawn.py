@@ -38,7 +38,7 @@ WORKERS = ("nuc2", "nuc3")
 
 def make_cfg(extra=None):
     c = copy.deepcopy(disp.DEFAULT_CFG)
-    c["devices"] = {n: dict({"local": True, "max_jobs": None, "ram_total_gb": 16.0}, **(extra or {})) for n in WORKERS}
+    c["devices"] = {n: dict({"ssh": "simworker", "max_jobs": None, "ram_total_gb": 16.0}, **(extra or {})) for n in WORKERS}
     c["slack"] = dict(c["slack"], enabled=False)
     c["review"] = dict(c["review"], enabled=False)
     c["dispatch_wait_s"] = 0
