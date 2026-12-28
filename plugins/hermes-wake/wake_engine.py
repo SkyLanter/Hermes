@@ -1197,6 +1197,21 @@ class WakeEngine:
             return {"schema": "hermes-wake-snapshot/1", "error": f"snapshot failed: {exc}",
                     "sources": []}
 
+    def _save_scan(self, dec):
+        """Persist the snapshot the nudge wake scanned, instead of re-reading sources (a change
+        landing between the two scans would be marked seen without ever reaching a prompt)."""
+        try:
+            import wake_signals as _WS
+        except Exception:
+            return
+        cfg = dict(self.cfg)
+        if self.state_path and not cfg.get("scan_state"):
+            cfg["scan_state"] = str(self.state_path.with_name(self.state_path.stem + "-scan.json"))
+        try:
+            _WS.save_scan_state(cfg, dec)
+        except Exception:
+            pass
+
     def _scan(self, now, save=True):
         """Run wake_signals.scan for this tick (persists its own state beside engine state)."""
         try:
@@ -1533,7 +1548,7 @@ class WakeEngine:
         # refresh baselines so our own write is not seen as a change next tick
         self.filter.commit(snapshot)
         if nudge_scan is not None:
-            self._scan(now)  # persist the scan state now that the nudge prompt was delivered
+            self._save_scan(nudge_scan)  # persist the snapshot this wake delivered, no re-read
         self.guard.record_wake(now)
         self.last_note_hash = self.notes.note_hash(note)
         self.last_report_marker = marker
