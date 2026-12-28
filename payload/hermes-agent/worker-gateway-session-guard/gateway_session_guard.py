@@ -129,8 +129,16 @@ def _windows_ancestor_names(limit: int = 8) -> tuple[str, ...]:
         return ()
 
 
-def in_ssh_session(env: dict | None = None, *, ancestor_probe=None) -> bool:
-    """True when this process runs under an SSH login (session env markers or sshd ancestor)."""
+def in_ssh_session(env: dict | None = None, *, ancestor_probe=None,
+                   platform: str | None = None) -> bool:
+    """True when this process runs under an SSH login on Windows (env markers or sshd ancestor).
+
+    The session-0/background-logon hazard is Windows-only. On Unix (Linux, macOS) a process
+    started over SSH is normal and may auto-start a gateway, so this returns False there.
+    """
+    plat = sys.platform if platform is None else platform
+    if plat != "win32":
+        return False
     if ssh_session_markers(env):
         return True
     probe = _windows_ancestor_names if ancestor_probe is None else ancestor_probe
@@ -159,16 +167,18 @@ def gateway_spawn_refusal(*, platform: str = "win32", session_id: int | None = N
                           ssh_session: bool = False) -> str | None:
     """Reason this client must not spawn an unmanaged gateway, or None when it may.
 
-    SSH login first (never auto-start a gateway inside an SSH session, whatever session id the
-    logon landed in), then a Windows background session (catches the admin ssh logon whose
-    token type is Default), then the existing upstream split-token rule: only a split (UAC)
-    token has a normal desktop twin to lock out; a Default elevated token is allowed only
-    outside session 0.
+    On non-Windows platforms this always returns None: the session-0/background-logon and
+    SSH-login hazards are Windows-only, and spawning a gateway over SSH on Unix is normal.
+    On Windows: an SSH login is refused first (never auto-start a gateway inside an SSH
+    session, whatever session id the logon landed in), then a Windows background session
+    (catches the admin ssh logon whose token type is Default), then the existing upstream
+    split-token rule: only a split (UAC) token has a normal desktop twin to lock out; a
+    Default elevated token is allowed only outside session 0.
     """
-    if ssh_session:
-        return REASON_SSH_SESSION
     if platform != "win32":
         return None
+    if ssh_session:
+        return REASON_SSH_SESSION
     # Fail closed: a Windows session or elevation fact that could not be probed must never
     # let an elevated Default-token ssh/service client spawn a session-0 gateway.
     if session_id is None:
@@ -454,9 +464,10 @@ def assess_gateway_start(home: str | Path, *, platform: str | None = None,
                          ssh_session: bool | None = None) -> dict:
     """Decision for spawning an unmanaged gateway for *home*.
 
-    Clears provably stale records first, then refuses an SSH login, a background-session
-    client, a split-token elevated client, an unknown Windows session/elevation fact (fail
-    closed), or a spawn while a live owner sits in another logon session.
+    Clears provably stale records first, then (on Windows only) refuses an SSH login, a
+    background-session client, a split-token elevated client, an unknown Windows
+    session/elevation fact (fail closed), or a spawn while a live owner sits in another
+    logon session. Non-Windows platforms are never refused for SSH or session reasons.
 
     Returns {'allowed': bool, 'reason': str | None, 'detail': str | None,
              'cleared': [names], 'kept': [names], 'live_owner': dict | None}.
@@ -476,7 +487,8 @@ def assess_gateway_start(home: str | Path, *, platform: str | None = None,
     session_of = session_of or _default_session_of
     if ssh_session is None:
         if live or env is not None or ancestor_probe is not None:
-            ssh_session = in_ssh_session(env, ancestor_probe=ancestor_probe)
+            ssh_session = in_ssh_session(env, ancestor_probe=ancestor_probe,
+                                          platform=platform)
         else:
             ssh_session = False
 

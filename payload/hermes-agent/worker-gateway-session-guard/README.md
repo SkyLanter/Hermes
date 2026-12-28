@@ -38,13 +38,16 @@ Live evidence from NUC 2 (2026-12-27 PT):
 ## Fix
 
 - `gateway_session_guard.py` (new, stdlib only):
-  - `in_ssh_session(env, ancestor_probe)`: True for any SSH login, from the OpenSSH session
-    environment markers (`SSH_CONNECTION`, `SSH_CLIENT`, `SSH_TTY`) or an `sshd` / `sshd-session`
-    ancestor process on Windows.
-  - `gateway_spawn_refusal(...)`: refuses any spawn from an SSH login (`ssh_session_refused`)
-    and from a Windows background session (`session_id == 0 and elevated`), checked before the
-    token-type rule so the admin ssh logon is caught; keeps the existing split-token
-    `client_elevated` refusal.
+  - `in_ssh_session(env, ancestor_probe, platform)`: True only on Windows (`win32`) for an SSH
+    login, from the OpenSSH session environment markers (`SSH_CONNECTION`, `SSH_CLIENT`,
+    `SSH_TTY`) or an `sshd` / `sshd-session` ancestor process. On Unix (Linux, macOS) it always
+    returns False, because the session-0/background-logon hazard is Windows-only and spawning a
+    gateway over SSH on Unix is normal.
+  - `gateway_spawn_refusal(...)`: returns None for any non-Windows platform before any SSH or
+    session check, so Unix SSH logins still auto-start a gateway. On Windows it refuses any
+    spawn from an SSH login (`ssh_session_refused`) and from a background session
+    (`session_id == 0 and elevated`), checked before the token-type rule so the admin ssh logon
+    is caught; keeps the existing split-token `client_elevated` refusal.
   - `clear_stale_gateway_records(home, ...)`: removes `gateway.pid`, `gateway.lock` and
     `gateway_state.json` only when their owner is provably gone: liveness was positively
     checked and the pid is dead, or the pid is alive but recycled (start-time mismatch). A live
@@ -69,15 +72,15 @@ Live evidence from NUC 2 (2026-12-27 PT):
   assess_gateway_start`), matching the neighboring `from hermes_dir_acl import ...` line, so
   `gateway_session_guard.py` is copied next to `hermes_dir_acl.py` at the hermes-agent root. An ssh client with a running user-session gateway still attaches through discovery; it
   only loses the ability to create a background-session gateway.
-- `test_gateway_session_guard.py`: 51 stdlib tests covering ssh-triggered start (session 0,
+- `test_gateway_session_guard.py`: 53 stdlib tests covering ssh-triggered start (session 0,
   elevated, type Default; and SSH env markers / sshd ancestors in any session) refused before
   spawn, user-session start (allowed), stale-record recovery (dead, recycled, malformed with no
   live owner, bare pid, missing), probe failures keep records (ImportError, OSError, None),
   unreadable records kept, malformed records kept while a sibling record is live, float and
   malformed `start_time` kept live, unknown session/elevation facts refused (fail closed), live
   same-session owner kept, live other-session owner (or unprobeable owner session) reported
-  not cleared, and the existing
-  split-token refusal.
+  not cleared, Unix (linux/darwin) SSH logins allowed to auto-start, Windows SSH refusal still
+  firing, and the existing split-token refusal.
 - `ssh_login_repro.py`: manual real-SSH check. Run inside an OpenSSH login (a temp local sshd is
   fine) against an unpatched and patched HERMES_HOME copy; the unpatched module calls Popen for a
   gateway, the patched module raises `ssh_session_refused` with 0 spawn calls (subprocess.Popen
@@ -114,7 +117,7 @@ keeps them from coming back.
 
 ```sh
 python -m unittest discover -s payload/hermes-agent/worker-gateway-session-guard -p "test_*.py" -v
-# Ran 51 tests, OK
+# Ran 53 tests, OK
 
 # against the deployed gateway_runtime_start.py (in C:\hermes\payload\hermes-agent):
 patch -p3 --dry-run < <guard folder>\gateway_runtime_start.patch

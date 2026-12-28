@@ -293,13 +293,13 @@ class SshLoginGuardTests(TempHome):
 
     def test_in_ssh_session_env_marker_true_without_ancestor_probe(self):
         self.assertTrue(guard.in_ssh_session({"SSH_CONNECTION": "a b c d"},
-                                             ancestor_probe=lambda: ()))
+                                             ancestor_probe=lambda: (), platform="win32"))
 
     def test_in_ssh_session_sshd_ancestors_true(self):
-        self.assertTrue(guard.in_ssh_session({}, ancestor_probe=lambda: ("powershell.exe", "sshd-session.exe")))
-        self.assertTrue(guard.in_ssh_session({}, ancestor_probe=lambda: ("sshd.exe",)))
-        self.assertFalse(guard.in_ssh_session({}, ancestor_probe=lambda: ("explorer.exe", "pythonw.exe")))
-        self.assertFalse(guard.in_ssh_session({}, ancestor_probe=lambda: (_ for _ in ()).throw(OSError("probe failed"))))
+        self.assertTrue(guard.in_ssh_session({}, ancestor_probe=lambda: ("powershell.exe", "sshd-session.exe"), platform="win32"))
+        self.assertTrue(guard.in_ssh_session({}, ancestor_probe=lambda: ("sshd.exe",), platform="win32"))
+        self.assertFalse(guard.in_ssh_session({}, ancestor_probe=lambda: ("explorer.exe", "pythonw.exe"), platform="win32"))
+        self.assertFalse(guard.in_ssh_session({}, ancestor_probe=lambda: (_ for _ in ()).throw(OSError("probe failed")), platform="win32"))
 
     def test_assess_refuses_ssh_env_and_keeps_live_owner(self):
         write_record(self.home, "gateway.pid", {"pid": 13488, "start_time": 555})
@@ -326,10 +326,39 @@ class SshLoginGuardTests(TempHome):
         self.assertIn("gateway_other_session", text)
         self.assertIn("attach", text)
 
-    def test_linux_ssh_also_refused(self):
+    def test_linux_ssh_auto_starts(self):
+        # The SSH/session-0 hazard is Windows-only: over SSH on Unix a gateway must auto-start.
         self.assertIsNone(guard.gateway_spawn_refusal(platform="linux", ssh_session=False))
-        self.assertEqual(guard.gateway_spawn_refusal(platform="linux", ssh_session=True),
-                         guard.REASON_SSH_SESSION)
+        self.assertIsNone(guard.gateway_spawn_refusal(
+            platform="linux", session_id=0, elevated=True, elevation_type=1, ssh_session=True))
+        self.assertIsNone(guard.gateway_spawn_refusal(platform="darwin", ssh_session=True))
+        decision = guard.assess_gateway_start(
+            self.home, platform="linux", session_id=0, elevated=True, elevation_type=1,
+            env={"SSH_CONNECTION": "127.0.0.1 1 127.0.0.1 22"},
+            ancestor_probe=lambda: ("sshd",), alive=lambda pid: False,
+            process_start_time=lambda pid: None, session_of=lambda pid: 0)
+        self.assertTrue(decision["allowed"])
+        self.assertIsNone(decision["reason"])
+
+    def test_in_ssh_session_false_on_unix(self):
+        self.assertFalse(guard.in_ssh_session(
+            {"SSH_CONNECTION": "127.0.0.1 1 127.0.0.1 22"}, ancestor_probe=lambda: ("sshd",),
+            platform="linux"))
+        self.assertFalse(guard.in_ssh_session({}, ancestor_probe=lambda: ("sshd",),
+                                              platform="darwin"))
+        self.assertTrue(guard.in_ssh_session(
+            {"SSH_CONNECTION": "127.0.0.1 1 127.0.0.1 22"}, ancestor_probe=lambda: (),
+            platform="win32"))
+
+    def test_windows_ssh_session_still_refused(self):
+        self.assertEqual(
+            guard.gateway_spawn_refusal(platform="win32", session_id=1, elevated=False,
+                                        elevation_type=3, ssh_session=True),
+            guard.REASON_SSH_SESSION)
+        self.assertEqual(
+            guard.gateway_spawn_refusal(platform="win32", session_id=0, elevated=True,
+                                        elevation_type=1, ssh_session=True),
+            guard.REASON_SSH_SESSION)
 
 
 class ProbeFailureTests(TempHome):
