@@ -30,6 +30,7 @@ SRC = Path(os.environ.get("REVIEWER_SRC_DIR", str(Path(__file__).resolve().paren
 sys.path.insert(0, str(SRC))
 import reviewer_slot
 import reviewer_gate
+import review_runner as rr
 
 CLAUDE = "C:/Users/skyla/.local/bin/claude.exe"
 CODEX = "C:/hermes/home/tools/node-26.12.1-win32-x64/codex.cmd"
@@ -1216,6 +1217,30 @@ class OpusFromWorkerWithoutCli(Base):
         self.assertIn("Claude CLI not found", why)
         self.assertIn("never falls back to OpenKodo", why)
 
+
+
+class SuffixedAndDotClaudeIds(unittest.TestCase):
+    def test_route_lock_blocks_suffixed_and_dot_prefixed_ids_on_openkodo(self):
+        for model in ("anthropic/claude-opus-5.6:thinking", "anthropic.claude-opus-5-6",
+                      "claude-opus-5.6:thinking"):
+            self.assertTrue(reviewer_slot.is_claude_model(model), model)
+            self.assertFalse(reviewer_slot.model_fits(model, "custom:openkodo"), model)
+            why = reviewer_slot.claude_route_error({"model": model, "provider": "custom:openkodo"})
+            self.assertTrue(why, model)
+            self.assertTrue(reviewer_slot.unsupported({"provider": "custom:openkodo", "model": model}))
+
+    def test_prefixed_claude_id_runs_on_claude_cli_with_canonical_model(self):
+        import tempfile
+        from pathlib import Path
+        for model in ("anthropic/claude-opus-5.6:thinking", "anthropic.claude-opus-5-6"):
+            self.assertTrue(reviewer_slot.model_fits(model, "claude-cli"), model)
+            cfg = {"provider": "claude-cli", "model": model, "cli": reviewer_slot.CLAUDE_EXE}
+            self.assertIsNone(reviewer_slot.unsupported(cfg), model)
+            with tempfile.TemporaryDirectory() as d:
+                pf = Path(d) / "prompt.md"
+                pf.write_text("hi", encoding="utf-8")
+                argv, stdin = rr.command(cfg, pf)
+            self.assertEqual(argv[argv.index("--model") + 1], "claude-opus-5-6", model)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

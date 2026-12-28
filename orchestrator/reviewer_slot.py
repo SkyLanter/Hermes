@@ -95,6 +95,38 @@ def claude_alias(model):
     return "claude-" + m.group(1) + "-" + m.group(2).replace(".", "-")
 
 
+def is_claude_model(model):
+    """True for any Opus/Sonnet/Haiku/Fable/claude-* name, including provider-prefixed ids
+    (anthropic/claude-opus-5.6), suffixed variants (claude-opus-5.6:thinking), dot-prefixed
+    ids (anthropic.claude-opus-5-6) and versionless aliases (opus-latest)."""
+    m = str(model or "").strip().lower()
+    if CLAUDE_RE.match(m):
+        return True
+    for part in re.split(r"[/:.]+", m):
+        if not part:
+            continue
+        if CLAUDE_RE.match(part):
+            return True
+        if re.match(r"^(?:opus|sonnet|haiku|fable|claude)(?![a-z])", part):
+            return True
+    return False
+
+
+def claude_cli_id(model):
+    """Canonical Claude CLI model id for a name, including provider/dot prefixed and :suffixed ids."""
+    raw = str(model or "").strip().lower()
+    m = raw.rsplit("/", 1)[-1]
+    m = m.split(":", 1)[0]
+    if m.startswith("anthropic."):
+        m = m.split(".", 1)[1]
+    if CLAUDE_RE.match(m):
+        return m.replace(".", "-") if m.startswith("claude-") else claude_alias(m)
+    for part in re.split(r"[/:.]+", raw):
+        if part and (CLAUDE_RE.match(part) or re.match(r"^(?:opus|sonnet|haiku|fable|claude)(?![a-z])", part)):
+            return part.replace(".", "-") if part.startswith("claude-") else claude_alias(part)
+    return claude_alias(m)
+
+
 def model_fits(model, provider):
     """True when the model can run on the provider. A Claude model (Opus, Sonnet, Haiku, Fable,
     claude-* id) runs ONLY on the Claude Code CLI subscription (claude-cli), never on OpenKodo,
@@ -199,7 +231,7 @@ def apply_choice(cfg, model=None, provider=None, cli=None):
         rs = reviewers_of(cfg)
         prior = rs[0]
         if model and not provider:
-            if CLAUDE_RE.match(model):
+            if is_claude_model(model):
                 provider = "claude-cli"
             elif model == "codex" or CODEX_RE.match(model):
                 provider = "codex-cli"
@@ -231,7 +263,7 @@ def apply_choice(cfg, model=None, provider=None, cli=None):
         return new
     picked = model is not None
     if model and not provider:
-        if CLAUDE_RE.match(model):
+        if is_claude_model(model):
             provider = "claude-cli"
         elif model == "codex":
             provider = "codex-cli"
@@ -276,7 +308,7 @@ def unsupported(cfg):
     if prov == "claude-cli":
         if os.path.normcase(os.path.normpath(str(cfg.get("cli") or ""))) != os.path.normcase(os.path.normpath(CLAUDE_EXE)):
             return "the reviewer program is not the tested Claude CLI"
-        if not CLAUDE_RE.match(str(cfg.get("model"))):
+        if not is_claude_model(str(cfg.get("model"))):
             return "Claude CLI only runs Claude models"
     if prov == "codex-cli":
         m = str(cfg.get("model"))
