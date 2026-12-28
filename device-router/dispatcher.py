@@ -522,11 +522,48 @@ def syncthing_tmp_recoverable(p, now=None):
     failed = _TMP_RENAME_FAILS.get(str(p))
     if failed and failed[0] == st.st_mtime and now - failed[1] < TMP_RENAME_BACKOFF_S:
         return False  # rename keeps failing (for example the file is locked): do not fast-poll for it
-    if not _brief_text(p).strip():
+    text = _brief_text(p)
+    if not text.strip():
         return False  # zero-filled/empty placeholder: not a brief, leave it alone
     if p.with_name(inner).exists():
         return False  # never overwrite a brief already in the queue
+    if brief_already_dispatched(inner, text):
+        return False  # already ran as a job: never recover and dispatch a duplicate
     return True
+
+
+def brief_already_dispatched(inner, text):
+    """True when a job folder with this brief stem or identical brief text already exists.
+
+    Intake removes a dispatched brief from the queue, so a leftover Syncthing temp with full
+    text for an already dispatched brief must not be renamed and run a second time.
+    """
+    stem = inner[:-3] if inner.lower().endswith(".md") else inner
+    san = re.sub(r"[^A-Za-z0-9_-]", "-", stem)[:40]
+    norm = " ".join(str(text or "").split())
+    roots = [SHARED]
+    arch = SHARED / "archive"
+    if arch.is_dir():
+        roots.append(arch)
+    for root in roots:
+        try:
+            dirs = [d for d in root.iterdir() if d.is_dir()]
+        except OSError:
+            continue
+        for d in dirs:
+            if d.name in ("queue", "dropped", "stage1", "wake-actions"):
+                continue
+            if d.name == stem or d.name.endswith("-" + san):
+                return True
+            bf = d / "brief.md"
+            if not bf.is_file():
+                continue
+            try:
+                if " ".join(bf.read_text(encoding="utf-8", errors="replace").split()) == norm:
+                    return True
+            except OSError:
+                continue
+    return False
 
 
 def finalize_syncthing_tmp(p, now=None):

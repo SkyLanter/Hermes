@@ -18,6 +18,8 @@ Stdlib unittest only, no network. Proves:
   8. has_queued_work counts only recoverable temp briefs, never placeholders
   9. a text prefix with a NUL tail (preallocated partial sync) is never recovered
   10. a temp brief whose rename fails does not keep has_queued_work True
+  11. a temp brief whose stem already has a job folder is not recovered or dispatched again
+  12. a temp brief with identical text to an existing job brief is not recovered or dispatched again
 """
 import copy
 import importlib.util
@@ -241,6 +243,28 @@ class TestQueueIntake(unittest.TestCase):
         self.assertEqual(len(d.jobs), 0, "a brief with a NUL tail must not be dispatched as complete")
         self.assertEqual(env.pushes, [])
         self.assertEqual(env.queue(), ["~syncthing~partial.md.tmp"], "the partial file stays untouched")
+
+    def test_11_tmp_brief_with_existing_job_stem_is_not_dispatched_again(self):
+        env, d = self.make()
+        job = env.tmp / "shared" / "20261228-000000-stuck-brief"
+        job.mkdir(parents=True)
+        (job / "brief.md").write_text("older different text", encoding="utf-8")
+        tmp = env.drop("~syncthing~stuck-brief.md.tmp")
+        d.tick()
+        self.assertEqual(len(d.jobs), 0, "a brief whose stem already has a job folder must not run again")
+        self.assertTrue(tmp.exists(), "the skipped temp file is left in place, never deleted")
+        self.assertFalse((env.tmp / "queue" / "stuck-brief.md").exists())
+
+    def test_12_tmp_brief_with_identical_job_text_is_not_dispatched_again(self):
+        env, d = self.make()
+        job = env.tmp / "shared" / "20261228-000000-some-other-name"
+        job.mkdir(parents=True)
+        (job / "brief.md").write_text(BRIEF, encoding="utf-8")
+        tmp = env.drop("~syncthing~renamed-copy.md.tmp")
+        d.tick()
+        self.assertEqual(len(d.jobs), 0, "identical brief text already dispatched must not run again")
+        self.assertTrue(tmp.exists())
+        self.assertFalse((env.tmp / "queue" / "renamed-copy.md").exists())
 
     def test_10_failed_rename_does_not_keep_has_queued_work_true(self):
         env, d = self.make()
