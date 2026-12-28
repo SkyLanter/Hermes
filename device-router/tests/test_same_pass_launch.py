@@ -205,7 +205,10 @@ class TestSamePassLaunch(unittest.TestCase):
 
     # ---- 3. no room anywhere: nothing launches, each worker read once -------------------------
     def test_03_no_room_launches_nothing_and_reads_each_worker_once(self):
-        cfg = make_cfg(REMOTE_WORKERS)
+        # One-pass scan contract: disable the bounded RAM wait loop (dispatch_wait_max_s=0) so this
+        # pass reads each worker once. With the wait loop on, dispatch_ready intentionally re-reads
+        # RAM every dispatch_wait_s until dispatch_wait_max_s while a live under-cap worker is full.
+        cfg = make_cfg(REMOTE_WORKERS, dispatch_wait_s=0, dispatch_wait_max_s=0)
         jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(3)]
         env, d = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 93})
         env.one_pass()
