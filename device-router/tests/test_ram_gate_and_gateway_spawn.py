@@ -133,10 +133,16 @@ class DispatchGate(unittest.TestCase):
     def test_reserve_config_and_estimate_fields_never_block_a_real_reading(self):
         self.cfg = make_cfg({"ram_reserve_gb": 64, "ram_gate_pct": 80})
         for name in WORKERS:
-            self.d.reports[name] = mkreport(ram=50, mem_free_gb=0, ram_estimate=99, ram_reserve_gb=64)
+            # Per-device config reserve (64 GB) and estimate fields are ignored; only the built-in
+            # 1.2 GB free-RAM reserve (RAM_RESERVE_GB) counts against the real live reading.
+            self.d.reports[name] = mkreport(ram=50, mem_free_gb=8.0, ram_estimate=99, ram_reserve_gb=64)
             self.assertEqual(self.d.can_take(self.cfg, name), (True, "ok"))
             self.d.reports[name]["ram"] = 91.9
             self.assertEqual(self.d.can_take(self.cfg, name), (True, "ok"))
+            self.d.reports[name] = mkreport(ram=50, mem_free_gb=0, ram_estimate=99, ram_reserve_gb=64)
+            ok, why = self.d.can_take(self.cfg, name)
+            self.assertFalse(ok)
+            self.assertIn("reserve", why)
 
 
 class MeasuredRam(unittest.TestCase):
