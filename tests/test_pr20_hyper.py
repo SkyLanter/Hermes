@@ -9,13 +9,14 @@ import hyper_active as h
 import workflow_auto as w
 
 SHA, NEW = "a" * 40, "b" * 40
-SIG = ("Reviewer: r1\nModel: opus\nCommit reviewed: {sha}\nDate (PT): 2026-12-26 03:00\n"
+SIG = ("Reviewer: r1\nModel: Opus 5.6\nCommit reviewed: {sha}\nDate (PT): 2026-12-26 03:00 PT\n"
        "Verdict: PASS\nSigned-off: r1")
 
 
 def pr(n=12, sha=SHA, **k):
     d = {"number": n, "state": "OPEN", "isDraft": False, "headRefOid": sha,
-         "baseRefName": "main", "files": ["orchestrator/x.py"], "boss_ok": True, "boss_ok_sha": sha}
+         "baseRefName": "main", "files": ["orchestrator/x.py"], "mergeable": "MERGEABLE",
+         "mergeStateStatus": "CLEAN"}
     d.update(k)
     return d
 
@@ -70,7 +71,7 @@ class WFTests(unittest.TestCase):
         A, F = self.assertTrue, self.assertFalse
         A(w.review_passed(sig(), SHA))
         F(w.review_passed(sig(), NEW))
-        F(w.review_passed(w.parse_signature(SIG.format(sha=SHA).replace("opus", "TODO")), SHA))
+        F(w.review_passed(w.parse_signature(SIG.format(sha=SHA).replace("Opus 5.6", "TODO")), SHA))
         F(w.review_passed(dict(sig(), verdict="FAIL"), SHA))
         F(w.review_passed(dict(sig(), reviewer="<name>"), SHA))
         F(w.review_passed(dict(sig(), date="n/a"), SHA))
@@ -113,7 +114,9 @@ class WFTests(unittest.TestCase):
         A(AM([pr(12)], {"12": sig()}, st, o, GO, now=100), [12])
         for p, s, g in [(pr(12, sha=NEW), sig(), GO), (pr(12), sig(), BAD), (pr(12), {}, GO),
                         (pr(99), sig(), GO), (pr(12, isDraft=True), sig(), GO),
-                        (pr(12, boss_ok=False), sig(), GO)]:
+                        (pr(12, mergeable="CONFLICTING"), sig(), GO),
+                        (pr(12, mergeStateStatus="DIRTY"), sig(), GO),
+                        (pr(12, mergeable=None), sig(), GO)]:
             o2 = Ops()
             A(AM([p], {"99" if p["number"] == 99 else "12": s}, {}, o2, g, now=100), [])
             A(o2.calls, [])
@@ -128,10 +131,10 @@ class WFTests(unittest.TestCase):
 
         A(AM([pr(12)], {"12": sig()}, {}, o4, boom_checks, now=100), [])
         A(o4.calls, [])
-        # Boss's OK must name the exact head sha.
+        # No human OK step: a passing signature for the head sha merges without boss_ok.
         o5 = Ops()
-        A(AM([pr(12, boss_ok_sha="c" * 40)], {"12": sig()}, {}, o5, GO, now=100), [])
-        A(o5.calls, [])
+        A(AM([pr(12, boss_ok=False, boss_ok_sha="")], {"12": sig()}, {}, o5, GO, now=100), [12])
+        A(o5.calls, [("merge", 12, SHA)])
         A(w.PRIORITY_MERGE_SET, (12, 13, 20, 24, 25, 26, 27, 28, 47))
         b, st2 = Ops(m=False), {}
         A(AM([pr(12)], {"12": sig()}, st2, b, GO, now=100), [])

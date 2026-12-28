@@ -737,9 +737,12 @@ class OrchestratorIntegrationTests(Base):
         self.assertEqual(rec["status"], "started")
         self.assertEqual(rec["attempts"], 2)
 
-    def test_orchestrator_pr_opened_skips_non_priority_pr(self):
+    def test_orchestrator_ready_piece_routes_non_priority_pr(self):
+        # Any piece that reaches ready-for-qa enters the automatic review chain,
+        # even when its PR is not on the priority roster (no human waiting step).
         calls = self._run_advance(55)
-        self.assertEqual(calls, [])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "fake-loop")
 
     def test_orchestrator_foreign_repo_priority_number_skipped(self):
         saved = hook.lookup_pr_info

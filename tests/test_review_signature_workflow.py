@@ -235,8 +235,8 @@ class MergeGateTests(unittest.TestCase):
             "headRefOid": HEAD,
             "baseRefName": "main",
             "files": ["orchestrator/x.py"],
-            "boss_ok": True,
-            "boss_ok_sha": HEAD,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
         }
 
     def sig(self):
@@ -266,6 +266,17 @@ class MergeGateTests(unittest.TestCase):
         # A 12-char prefix (what the gate accepts) also passes the merge gate.
         short = dict(self.sig(), commit=HEAD[:12])
         self.assertIsNone(self.wa.merge_block_reason(pr_obj, {}, short, [{"conclusion": "SUCCESS"}], now=1000))
+        # A conflicting PR is never merged; unknown mergeable state also blocks.
+        self.assertEqual(
+            self.wa.merge_block_reason(dict(pr_obj, mergeable="CONFLICTING"), {}, self.sig(),
+                                       [{"conclusion": "SUCCESS"}], now=1000),
+            "conflict",
+        )
+        self.assertEqual(
+            self.wa.merge_block_reason(dict(pr_obj, mergeable=None), {}, self.sig(),
+                                       [{"conclusion": "SUCCESS"}], now=1000),
+            "mergeable unknown",
+        )
         # Red checks still block.
         self.assertEqual(
             self.wa.merge_block_reason(pr_obj, {}, self.sig(), [{"conclusion": "FAILURE"}], now=1000),

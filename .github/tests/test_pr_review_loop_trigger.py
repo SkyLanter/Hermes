@@ -372,6 +372,7 @@ class RealEngineIntegrationTests(unittest.TestCase):
                     "number": number, "title": "new feature", "state": "OPEN", "isDraft": False,
                     "headRefOid": self.head, "merged": self.merged, "mergedAt": None,
                     "checks": [{"name": "ci", "conclusion": "SUCCESS"}],
+                    "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
                     "boss_ok": True, "boss_ok_sha": self.head,
                 }
 
@@ -434,6 +435,7 @@ class RealEngineIntegrationTests(unittest.TestCase):
                     "number": number, "title": "t", "state": "OPEN", "isDraft": False,
                     "headRefOid": SHA1, "merged": False, "mergedAt": None,
                     "checks": [{"name": "ci", "conclusion": "SUCCESS"}],
+                    "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
                     "boss_ok": False, "boss_ok_sha": "",
                 }
 

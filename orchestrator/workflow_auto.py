@@ -10,6 +10,11 @@ Every action is guarded and no helper raises out of a tick. State is plain JSON-
 import re
 import time
 
+try:
+    from . import review_chain
+except ImportError:  # imported as a top-level module from orchestrator/
+    import review_chain
+
 # Boss's priority merge set (Dec 26 2026): #12, #13, #20, #24, #25, #26, #27, #28
 # and the hyper-proactive orchestration PR #47 (job W-20261226-155754-7719b9).
 # Full entries with repo, head SHA and state: orchestrator/priority_merge_list.json.
@@ -138,17 +143,16 @@ def verdict_at_head(sig, sha):
 
 
 def review_passed(sig, sha):
-    """True only when every signature field is filled, the verdict is PASS and it names this head sha."""
+    """True only when the full review signature gate holds at this head sha.
+
+    Gate fields: reviewer, model+version (a version digit), time PT (YYYY-MM-DD HH:MM PT),
+    commit reviewed (7+ char sha prefix or full sha matching head), verdict PASS, signed-off.
+    """
     if not isinstance(sig, dict) or not sha:
         return False
     if not all(_ok(sig.get(k)) for k, _ in FIELDS):
         return False
-    if str(sig.get("verdict", "")).strip().upper() != "PASS":
-        return False
-    # Accept the full head sha or a 7+ char prefix, same rule as the GitHub gate script.
-    commit = str(sig.get("commit", "")).strip().lower()
-    head = str(sha).strip().lower()
-    return len(commit) >= 7 and (head.startswith(commit) or commit.startswith(head))
+    return not review_chain.signature_problems(sig, sha, require_pass=True)
 
 
 def auto_review(prs, st, go, now=None, done=None, active=None, sigs=None):
@@ -247,10 +251,11 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
         return "already merged"
     if not review_passed(sig or {}, pr.get("headRefOid")):
         return "no review"
-    # Boss's OK is required before anything goes live (README, docs/PR-FLOW.md section 7).
-    # The approval names the exact head sha Boss approved, so new commits need a fresh OK.
-    if pr.get("boss_ok") is not True or str(pr.get("boss_ok_sha") or "").lower() != str(pr.get("headRefOid") or "").lower():
-        return "no boss ok"
+    # Automatic merge: the review signature is the approval, no human OK step.
+    # Never merge a conflicting PR; unknown mergeable state also blocks (fail closed).
+    conflict = review_chain.conflict_reason(pr)
+    if conflict:
+        return conflict
     if rec.get("sha") == pr.get("headRefOid") and rec.get("status") == "error":
         if _int(rec.get("attempts"), 0) >= MERGE_MAX_ATTEMPTS:
             return "merge limit"
@@ -262,13 +267,18 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
     return None
 
 
-def _gate_reason(pr, rec, sig, now):
+def _gate_reason(pr, rec, sig, now, skip_conflict=False):
     """Merge gate without checks, so checks are only fetched for a PR that could merge."""
-    return merge_block_reason(pr, rec, sig, [{"conclusion": "SUCCESS"}], now)
+    probe = dict(pr, mergeable="MERGEABLE") if skip_conflict else pr
+    return merge_block_reason(probe, rec, sig, [{"conclusion": "SUCCESS"}], now)
 
 
-def auto_merge(prs, sigs, st, gh, checks_for=None, now=None):
-    """Squash-merge priority PRs that pass review, checks and cooldown, then confirm MERGED."""
+def auto_merge(prs, sigs, st, gh, checks_for=None, now=None, mergeable_for=None):
+    """Squash-merge priority PRs that pass review, checks, conflict and cooldown, then confirm MERGED.
+
+    mergeable_for(number, sha) fetches the live {"mergeable", "mergeStateStatus"} right
+    before merge; when absent the PR dict itself must carry them (tests).
+    """
     now = _nw(now)
     merges = st.setdefault("merges", {})
     merged = []
@@ -281,7 +291,16 @@ def auto_merge(prs, sigs, st, gh, checks_for=None, now=None):
         if not isinstance(rec, dict):
             rec = merges[str(number)] = {}
         sig = (sigs or {}).get(str(number))
-        if _gate_reason(pr, rec, sig, now):
+        if _gate_reason(pr, rec, sig, now, skip_conflict=True):
+            continue
+        target = pr
+        if mergeable_for is not None:
+            try:
+                extra = mergeable_for(number, sha)
+            except Exception:
+                extra = None
+            target = dict(pr, **(extra if isinstance(extra, dict) else {"mergeable": None}))
+        if _gate_reason(target, rec, sig, now):
             continue
         checks = None
         if checks_for:
@@ -289,7 +308,7 @@ def auto_merge(prs, sigs, st, gh, checks_for=None, now=None):
                 checks = checks_for(number, sha)
             except Exception:
                 checks = None  # a failed checks fetch blocks the merge, never raises
-        if merge_block_reason(pr, rec, sig, checks, now):
+        if merge_block_reason(target, rec, sig, checks, now):
             continue
         attempts = _int(rec.get("attempts"), 0) + 1 if rec.get("sha") == sha else 1
         rec.update(sha=sha, attempts=attempts)
@@ -386,6 +405,7 @@ def run_tick(prs, plans, sigs, st, ops, checks_for=None, now=None, report=None):
 
     return {
         "reviewed": safe(lambda: auto_review(prs, st, ops.review, now, done=_done, active=active_cb, sigs=sigs), "review"),
-        "merged": safe(lambda: auto_merge(prs, sigs, st, ops, checks_for, now), "merge"),
+        "merged": safe(lambda: auto_merge(prs, sigs, st, ops, checks_for, now,
+                                          mergeable_for=getattr(ops, "mergeable_for", None)), "merge"),
         "relaunched": safe(lambda: relaunch_blocked(plans, st, ops.relaunch, ops.get_plan, now), "relaunch"),
     }
