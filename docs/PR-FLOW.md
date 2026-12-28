@@ -24,7 +24,7 @@ How a change gets into `main` in this repo. Applies to every Hermes change pushe
 
 ## 4. Review signature
 
-Every PR needs a review signature before it can go live. Put it in the PR body in the `Review signature` section, or in the review comment (a PR comment or a review body both count). The gate reads the PR body first, then review bodies and comments, and uses the newest filled value for each field.
+Every PR needs a review signature before it can go live. Put it in the PR body in the `Review signature` section, or in the review comment (a PR comment or a review body both count). The gate reads each signature block as a whole: the PR body first, then review bodies and comments (dismissed reviews never count). Review bodies and comments are ordered by timestamp, and the newest block that carries a Verdict is the signature that counts; any review or comment verdict therefore overrides the PR body. Every field must come from that same block; fields are never stitched across sources, so a later partial comment cannot rebind an old PASS to a new head SHA.
 
 The signature fields (names are matched without case, with or without bold markers):
 
@@ -41,7 +41,7 @@ Field rules:
 
 - `Reviewer` and `Signed-off` are the person or bot that reviewed the change. Both are required. `Signed-off-by` is accepted as the same field.
 - `Model` is the reviewer model (for example Opus, GPT, DeepSeek). Required.
-- `Commit reviewed` is the reviewed head sha. Optional in the gate, but the ledger expects it, so fill it in.
+- `Commit reviewed` is the reviewed head sha. Optional in the gate, but the ledger expects it, so fill it in. When it is given it must match the PR head commit.
 - `Date (PT)` is the date and time in Pacific with the letters PT, for example `2026-12-26 02:10 PT`. Required. `Time (PT)` and `Date/time (PT)` are accepted as the same field.
 - `Verdict` must be `PASS` or `FAIL`. Required. A `FAIL` verdict keeps the gate red.
 - Placeholders such as `<...>`, `TBD`, `TODO`, `N/A` or `YYYY-MM-DD` do not count as filled.
