@@ -54,14 +54,6 @@ def _plan(n=3):
 
 
 class NoAvoidLockTest(unittest.TestCase):
-    def test_brief_text_drops_avoid_hints(self):
-        plan = {"work_id": "W-P2", "goal": "g", "context": "", "boss_words": "", "priority": "normal"}
-        b = {"stem": "o-p2-p1s1", "kind": "coding", "phase": 1, "piece": "p", "done_means": "d",
-             "avoid_device": "nuc2", "avoid": ["nuc2"]}
-        text = orc.brief_text(plan, b, [])
-        self.assertNotIn("avoid_device", text)
-        self.assertFalse(any(line.startswith("avoid") for line in text.splitlines()))
-
     def test_dispatch_ready_ignores_avoid_marks(self):
         with tempfile.TemporaryDirectory() as td:
             q, plan = Path(td), _plan(2)
@@ -85,7 +77,9 @@ class RoomOpensTest(unittest.TestCase):
             plan = _plan(3)
             (root / "orchestrator" / "plans" / "W-P2.json").write_text(json.dumps(plan), encoding="utf-8")
             logs = []
-            self.assertEqual(orc.advance(root, queue, results, logs.append, {"budget": 1}), 1)
+            # ctx=None: the one-slot limit must come from the router status file (only nuc2 is
+            # a ready worker there), not from an explicit budget override.
+            self.assertEqual(orc.advance(root, queue, results, logs.append, None), 1)
             self.assertEqual([p.stem for p in queue.glob("*.md")], ["o-p2-p1s1"])
             txt = (queue / "o-p2-p1s1.md").read_text(encoding="utf-8")
             self.assertNotIn("avoid_device", txt)
@@ -94,16 +88,67 @@ class RoomOpensTest(unittest.TestCase):
             d.mkdir()
             (d / "status.json").write_text(json.dumps({"state": "done", "device": "nuc2"}), encoding="utf-8")
             (d / "result.md").write_text("Verdict: PASS\n", encoding="utf-8")
-            self.assertEqual(orc.advance(root, queue, results, logs.append, {"budget": 1}), 1)
+            self.assertEqual(orc.advance(root, queue, results, logs.append, None), 1)
             self.assertEqual(sorted(p.stem for p in queue.glob("*.md")), ["o-p2-p1s1", "o-p2-p1s2"])
+
+    def test_advance_holds_when_no_ready_worker_in_status(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "orchestrator" / "plans").mkdir(parents=True)
+            queue, results = root / "test-queue", root / "test-results"
+            queue.mkdir()
+            results.mkdir()
+            (root / "device-router-status.json").write_text(json.dumps(
+                {"enabled": True, "devices": {"nuc2": "70% RAM, no room", "nuc": "50% RAM, head"}}),
+                encoding="utf-8")
+            plan = _plan(2)
+            (root / "orchestrator" / "plans" / "W-P2.json").write_text(json.dumps(plan), encoding="utf-8")
+            self.assertEqual(orc.advance(root, queue, results, [].append, None), 0)
+            self.assertEqual(list(queue.glob("*.md")), [])
 
     def test_fast_pickup_takes_queued_work_at_once(self):
         with tempfile.TemporaryDirectory() as td:
             od = Path(td)
-            (od / "inbox").mkdir()
-            (od / "inbox" / "W-1.json").write_text("{}", encoding="utf-8")
-            self.assertTrue(hp.inbox_ready(od / "inbox"))
-            self.assertEqual(hp.fast_pickup(od, lambda: None, wait_s=0), 1)
+            inbox = od / "inbox"
+            inbox.mkdir()
+            (inbox / "W-1.json").write_text("{}", encoding="utf-8")
+            self.assertTrue(hp.inbox_ready(inbox))
+            calls = []
+
+            def drain():
+                calls.append(1)
+                for f in inbox.glob("*.json"):
+                    f.unlink()
+
+            self.assertEqual(hp.fast_pickup(od, drain, wait_s=0), 1)
+            self.assertEqual(len(calls), 1)
+            self.assertFalse((inbox / "W-1.json").exists())
+
+    def test_fast_pickup_drains_arrival_during_wait_window(self):
+        with tempfile.TemporaryDirectory() as td:
+            od = Path(td)
+            inbox = od / "inbox"
+            inbox.mkdir()
+            (inbox / "W-1.json").write_text("{}", encoding="utf-8")
+            t, arrived, calls = [0.0], [False], []
+
+            def clock():
+                return t[0]
+
+            def sleep(s):
+                t[0] += s
+                if not arrived[0]:
+                    arrived[0] = True
+                    (inbox / "W-2.json").write_text("{}", encoding="utf-8")
+
+            def drain():
+                calls.append(1)
+                for f in inbox.glob("*.json"):
+                    f.unlink()
+
+            self.assertEqual(hp.fast_pickup(od, drain, wait_s=1.0, poll_s=0.5, clock=clock, sleep=sleep), 2)
+            self.assertEqual(len(calls), 2)
+            self.assertFalse(list(inbox.glob("*.json")))
 
 
 if __name__ == "__main__":
