@@ -20,8 +20,12 @@ Routing (config.json, all values editable live):
     reading still under 92% lets the next batch launch at once). When no device has room, a short bounded
     wait loop re-reads memory so the next piece leaves the moment room opens.
   * Failed brief pushes retry automatically (launch_retries, default 2 extra tries, short
-    launch_retry_delay_s pause). A piece whose push still fails after all retries stays queued (no
-    attempt counted, no tight loop in the same tick) and is retried on the next tick.
+    launch_retry_delay_s pause). Launch is idempotent per key: before a retry the worker is checked
+    for the key (inbox, job folder, state file, live report) and "already present" counts as success,
+    so an ambiguous push failure never runs one piece twice. After all retries fail, the worker gets
+    a push_cooldown and the piece a retry_after timestamp (launch_cooldown_s, default 30 s); both are
+    skipped until it expires, so a dead worker gets no pushes or retry sleeps on every 0.05 s tick
+    and healthy-worker launches are not blocked. The piece stays queued and no attempt is counted.
   * The main loop never sits idle while queued work exists: with queued pieces it yields only poll_queued_s
     (default 0.05 s) between ticks, so the next piece launches the moment capacity frees. With running work
     only it polls at poll_busy_s. Only a truly empty queue backs off, from poll_idle_min_s up to poll_s.
@@ -62,6 +66,7 @@ MAX_PUSH_PER_DEVICE = 6    # concurrent brief pushes per worker: below OpenSSH M
 DISPATCH_WAIT_MAX_S = 5.0  # cap on the wait loop per tick
 LAUNCH_RETRIES = 2         # extra automatic tries for a failed brief push (1 + 2 = 3 total tries)
 LAUNCH_RETRY_DELAY_S = 0.15  # short pause between push retries
+LAUNCH_COOLDOWN_S = 30.0   # after all push retries fail: skip that worker and that piece until this expires
 POLL_QUEUED_S = 0.05       # tiny yield between ticks while queued work exists (never a poll sleep)
 POLL_IDLE_MIN_S = 0.25     # first backoff step when the queue is truly empty (ramps up to poll_s)
 FORBIDDEN_DEVICES = {"scar", "acer"}  # never selected, even if a config enables them
@@ -76,6 +81,7 @@ DEFAULT_CFG = {
     "poll_queued_s": POLL_QUEUED_S, "poll_idle_min_s": POLL_IDLE_MIN_S,
     "batch_launch": False,  # default off: the real_ram_only rule (dispatch_one_at_a_time) is the default
     "launch_retries": LAUNCH_RETRIES, "launch_retry_delay_s": LAUNCH_RETRY_DELAY_S,
+    "launch_cooldown_s": LAUNCH_COOLDOWN_S,
     "devices": {
         "nuc": {"local": True, "ram_gate_pct": 92, "max_jobs": None, "head": True},
         "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None},
@@ -546,6 +552,7 @@ class D:
         self.last_launch = st.get("last_launch", {})
         self.reports = {}
         self.down_since = {}
+        self.push_cooldown = {}  # device -> epoch until which pushes are skipped (in-memory; per-piece retry_after persists on the job)
         self.last_status_post = 0
         for j in self.jobs.values():
             if "counted_attempts" not in j:
@@ -902,6 +909,9 @@ class D:
             return False, "head device (NUC 1 never takes jobs)"
         if not dev or dev.get("disabled"):
             return False, "disabled"
+        until = float((getattr(self, "push_cooldown", {}) or {}).get(name, 0) or 0)
+        if until > time.time():
+            return False, f"push cooldown {int(until - time.time())}s"
         rep = self.reports.get(name)
         if not rep:
             return False, "offline"
@@ -921,9 +931,78 @@ class D:
             return False, f"max_jobs {mj}"
         return True, "ok"
 
+    def _next_key(self, j):
+        """Attempt key the next launch of j will use (matches _prepare_launch)."""
+        return f"{j['id']}__a{int(j.get('attempt', 0)) + 1}"
+
+    def _brief_present(self, c, name, key):
+        """True if brief `key` already reached this worker, False if confirmed absent, None if unknown.
+
+        A push can fail after the brief already landed (ssh died after the write). Checking the
+        worker's inbox, job folder, state file and live report lets a retry treat "already present"
+        as success instead of pushing the same key again and running the piece twice.
+        """
+        dev = (c.get("devices") or {}).get(name) or {}
+        rep = self.reports.get(name) or {}
+        if rep.get("worker_alive"):
+            if key in (rep.get("jobs") or {}) or key in (rep.get("pending") or []):
+                return True
+        if dev.get("local"):
+            return bool((BASE / "inbox" / (key + ".md")).exists()
+                        or (JOBS_LOCAL / key).exists()
+                        or (BASE / "state" / (key + ".json")).exists())
+        sh = dev.get("ssh")
+        if not sh:
+            return False
+        cmd = ("$p=@('C:\\AI\\device-router\\inbox\\" + key + ".md','C:\\AI\\jobs-local\\" + key
+               + "','C:\\AI\\device-router\\state\\" + key + ".json');"
+               "if($p | Where-Object { Test-Path -LiteralPath $_ }) {'PRESENT'} else {'ABSENT'}")
+        rc, out, _err = run(SSH + [sh, cmd], 30)
+        if rc != 0:
+            return None
+        if "PRESENT" in out:
+            return True
+        if "ABSENT" in out:
+            return False
+        return None
+
+    def _resolve_unconfirmed(self, c, j):
+        """Resolve any earlier ambiguous push for the next key.
+
+        Returns (forced_device, blocked): forced_device is the worker that already has the brief
+        (route there and the push becomes a no-op success); blocked True means presence is unknown
+        so routing the piece anywhere could double-run it.
+        """
+        unconf = j.get("push_unconfirmed")
+        if not isinstance(unconf, dict) or not unconf:
+            return None, False
+        key = self._next_key(j)
+        forced, blocked = None, False
+        for pname, pkey in list(unconf.items()):
+            if pkey != key:
+                unconf.pop(pname, None)
+                continue
+            present = self._brief_present(c, pname, key)
+            if present is True:
+                forced = pname
+                break
+            if present is False:
+                unconf.pop(pname, None)
+            else:
+                blocked = True
+        if not unconf:
+            j.pop("push_unconfirmed", None)
+        return forced, blocked
+
     def pick(self, c, j):
         """-> device name, or None (wait). Eligible device with the fewest running jobs; a device that
         needs a fresh reading is skipped, not treated as the end of the queue. The head NUC 1 is never picked."""
+        forced, blocked = self._resolve_unconfirmed(c, j)
+        if blocked:
+            return None
+        if forced:
+            ok, _why = self.can_take(c, forced)
+            return forced if ok else None
         order = []
         for n in [c.get("primary")] + list(c.get("balance_devices") or []) + list(c.get("difficulty_map", {}).get(j["difficulty"], [])):
             if n and n not in order:
@@ -941,6 +1020,15 @@ class D:
 
     def _pick_in_batch(self, c, j, extra):
         """Same choice as pick(), counting pieces already assigned in the batch (`extra` per worker)."""
+        forced, blocked = self._resolve_unconfirmed(c, j)
+        if blocked:
+            return None
+        if forced:
+            ok, _why = self.can_take(c, forced)
+            if not ok:
+                return None
+            running = sum(1 for x in self.jobs.values() if x["state"] == "running" and x.get("device") == forced) + int(extra.get(forced, 0))
+            return forced if running < self._job_cap(c, forced) else None
         order = []
         for n in [c.get("primary")] + list(c.get("balance_devices") or []) + list(c.get("difficulty_map", {}).get(j["difficulty"], [])):
             if n and n not in order:
@@ -1030,33 +1118,66 @@ class D:
     def _push_with_retry(self, c, j, name, dev, key):
         """Push one brief to a worker, retrying a failed push automatically (bounded, never tight).
 
-        Total tries = 1 + config launch_retries (default 2 -> 3 tries), with launch_retry_delay_s
-        between tries. A failed push never counts as an attempt (the piece never started); the job
-        stays queued and is retried again on the next tick if all tries fail.
+        Idempotent per key: an ambiguous failure (ssh died after the brief landed) is resolved by
+        checking the worker for the key before any retry, and "already present" counts as success,
+        so the same piece never runs twice. Total tries = 1 + config launch_retries (default 2 ->
+        3 tries), with launch_retry_delay_s between tries. After all tries fail the worker and the
+        piece get a launch_cooldown_s cooldown (push_cooldown / retry_after) so a dead worker is
+        skipped until it expires instead of being pushed on every 0.05 s tick; the piece stays
+        queued and no attempt is counted.
         """
         tries = 1 + max(0, int(c.get("launch_retries", LAUNCH_RETRIES)))
         delay = max(0.0, float(c.get("launch_retry_delay_s", LAUNCH_RETRY_DELAY_S)))
+        cooldown = max(0.0, float(c.get("launch_cooldown_s", LAUNCH_COOLDOWN_S)))
         src = SHARED / j["id"] / "brief.md"
+        unconf = j.get("push_unconfirmed")
+        if not isinstance(unconf, dict):
+            unconf = {}
+            j["push_unconfirmed"] = unconf
         for n in range(1, tries + 1):
+            if unconf.get(name) == key:
+                present = self._brief_present(c, name, key)
+                if present is True:
+                    unconf.pop(name, None)
+                    if not unconf:
+                        j.pop("push_unconfirmed", None)
+                    j.setdefault("history", []).append({"t": time.time(), "event": "launch-already-present",
+                                                        "device": name, "key": key})
+                    log(f"LAUNCH-ALREADY-PRESENT {j['id']} -> {name} key={key}; treating as success, no duplicate push")
+                    return True
+                if present is False:
+                    unconf.pop(name, None)
             try:
                 ok = bool(push_brief(name, dev, key, src))
             except Exception as e:
                 log(f"PUSH-ERR {j.get('id')} -> {name}: {e!r}")
                 ok = False
             if ok:
+                unconf.pop(name, None)
+                if not unconf:
+                    j.pop("push_unconfirmed", None)
                 if n > 1:
                     j.setdefault("history", []).append({"t": time.time(), "event": "launch-retry-ok",
                                                         "device": name, "try": n})
                     log(f"LAUNCH-RETRY-OK {j['id']} -> {name} try {n}/{tries}")
                 return True
+            unconf[name] = key
+            j["push_unconfirmed"] = unconf
             j["launch_tries"] = int(j.get("launch_tries", 0)) + 1
             if n < tries:
                 log(f"LAUNCH-RETRY {j['id']} -> {name} try {n}/{tries} failed; retrying")
                 if delay:
                     time.sleep(delay)
+        until = time.time() + cooldown
+        if cooldown > 0:
+            if not isinstance(getattr(self, "push_cooldown", None), dict):
+                self.push_cooldown = {}
+            self.push_cooldown[name] = until
+            j["retry_after"] = until
         j.setdefault("history", []).append({"t": time.time(), "event": "launch-failed",
-                                            "device": name, "tries": tries})
-        log(f"LAUNCH-FAILED {j['id']} -> {name} after {tries} tries; job stays queued for next tick")
+                                            "device": name, "tries": tries, "retry_after": until})
+        log(f"LAUNCH-FAILED {j['id']} -> {name} after {tries} tries; worker {name} and piece cooling down "
+            f"{int(cooldown)}s, job stays queued")
         return False
 
     def launch(self, c, j, name):
@@ -1587,7 +1708,9 @@ class D:
         deadline = time.monotonic() + wait_max
         launches = 0
         while True:
-            queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
+            now = time.time()
+            queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"
+                             and float(x.get("retry_after") or 0) <= now],
                             key=lambda x: x.get("queued_at", 0))
             if not queued:
                 return launches
@@ -1635,7 +1758,9 @@ class D:
         launches = 0
         failed_ids = set()
         while True:
-            queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
+            now = time.time()
+            queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"
+                             and float(x.get("retry_after") or 0) <= now],
                             key=lambda x: x.get("queued_at", 0))
             if not queued:
                 return launches
@@ -1718,8 +1843,10 @@ class D:
 
 
 def has_queued_work(jobs):
-    """True when any piece is queued or a brief file is waiting in the queue folder."""
-    return (any(j.get("state") == "queued" for j in jobs) or any(QUEUE.glob("*.md"))
+    """True when any piece is queued (not in a push-failure cooldown) or a brief file is waiting."""
+    now = time.time()
+    return (any(j.get("state") == "queued" and float(j.get("retry_after") or 0) <= now for j in jobs)
+            or any(QUEUE.glob("*.md"))
             or any(syncthing_tmp_recoverable(p)
                    for p in QUEUE.glob(SYNCTHING_TMP_PREFIX + "*")))
 
