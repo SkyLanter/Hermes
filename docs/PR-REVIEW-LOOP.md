@@ -132,6 +132,7 @@ waits at the merge gate (`merge conflict`) and an unknown mergeability waits (`m
 unknown`); neither is ever merged. The live PR producer for `workflow_auto` (the orchestrator's
 `prs.json`) must include `mergeable` and `mergeStateStatus` on each PR, because the gate fails
 closed when `mergeable` is missing or UNKNOWN. A merge is confirmed by re-reading the PR; an unconfirmed merge
+counts as a failed attempt.
 
 ## State file and resumability
 
@@ -309,3 +310,25 @@ confirmed merge through the real live adapters with a fake transport, a differen
 serving model being refused by the gate, and the adapter reading the serving model from
 transport metadata (hermes stream-json init, claude-cli JSON `modelUsage`, joined names
 on fallback) and refusing output with no model metadata instead of using config.
+
+## Scope clarification: the review-loop component paths
+
+The review-loop component is these three paths, all under `orchestrator/`:
+
+- `orchestrator/workflow_auto.py` (the merge gate: `merge_block_reason`, `merge_conflict`, signature checks)
+- `orchestrator/pr_review_loop.py` (the durable per-PR review state machine)
+- `orchestrator/pr_review_loop_cli.py` (the CLI and live adapters)
+
+They are not orchestrator dispatch/routing. Dispatch, brief planning and handoff live in
+`orchestrator.py`, `hyper_proactive.py` and `handoff.py`. A review-loop piece may edit the
+three review-loop paths; a dispatch piece should not.
+
+## Known pre-existing error outside the merge gate
+
+In a full `python -m unittest discover -s orchestrator/tests -p "test_*.py"` run (374 tests),
+`test_pr_review_loop.LiveAdapterTests.test_review_cleans_prompt_dir_when_command_fails` errors with
+`AttributeError: module 'review_runner' has no attribute 'command'`. It reproduces identically on
+baseline 53f5acc and on main 892e8f2, so it is a pre-existing review-loop failure, not caused by
+dispatch or merge-gate changes. The in-scope suites pass clean on main: `tests/` 447 OK,
+`ci_lint.py` ok, `secret_scan.py` 0 hits.
+
