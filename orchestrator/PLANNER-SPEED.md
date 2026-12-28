@@ -177,7 +177,7 @@ a sub-second watch plus a reconciliation sweep:
 
 ## Tests for PR #24 additions
 
-- `tests/test_inbox_tick.py` (34 tests): watch pickup, sweep and startup recovery,
+- `tests/test_inbox_tick.py` (36 tests): watch pickup, sweep and startup recovery,
   atomic claim (empty in-progress claim not stolen, 8 concurrent reclaimers one winner),
   orphan dead-PID claim recovery, live claim not actionable and stale live-PID claim
   actionable again, singleton lock, safe shutdown, `--watch` CLI stop file, malformed
@@ -190,7 +190,8 @@ a sub-second watch plus a reconciliation sweep:
   pending check only when a tick is due, future-mtime malformed file does not stall,
   change during the settle poll not lost, invalid file rejected after the 1 s window
   with a long sweep, busy (124) tick backoff, env None unsets and restores, second root
-  refused while another root's tick is alive.
+  refused while another root's tick is alive, locked rejected handoff move logs MOVE-ERR
+  and does not drop a valid plan in the same batch.
 - `tests/test_manager_parallel_planning.py` (21 tests): prompt sizes, same plan JSON per
   work id in sequential vs parallel, speedup, bounded concurrency, duplicate work id,
   per-item failure, pool fallback, atomic claim, CLI end to end, per-item prompt cleanup,
@@ -204,7 +205,10 @@ a sub-second watch plus a reconciliation sweep:
   fast proactive mark, bounded retries escalate once, non-proactive blocks, outage
   survives minutes after fast tries, outage gives up after the time window.
 - Full suite: `PYTHONPATH=tests/stubs python -m unittest discover -s tests -p "test_*.py"`
-  ran 316 tests, OK. `python -m unittest discover -s orchestrator/tests` ran 374 tests with
+  ran 358 tests on NUC2 at 2026-12-28; 357 passed and 1 failed on a Windows temp-file unlink
+  race in `tests/test_hyper_proactive.py` (`test_watch_inbox_real_time_arrival`, passes
+  alone; the test file is not changed by this PR).
+  `python -m unittest discover -s orchestrator/tests` ran 374 tests with
   1 pre-existing order-dependent error (test_pr_review_loop review_runner stub pollution)
   that also fails on origin/main alone. Prompt keeps main's swarm split (Never collapse a
   job into one giant piece), INDEPENDENT CHECK PIECE and FILE OWNERSHIP rules plus the PR's

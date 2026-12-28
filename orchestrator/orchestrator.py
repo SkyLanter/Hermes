@@ -2148,7 +2148,13 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None, plan_c
             wid = str(ins.get("id") or f.stem) if isinstance(ins, dict) else f.stem
             if not isinstance(ins, dict) or ins.get("to") != "orchestrator" or not ID_RE.match(wid) or not ins.get("goal"):
                 log(f"REJECT {f.name}")
-                os.replace(f, od / "processed" / (f.name + ".rejected"))
+                try:
+                    os.replace(f, od / "processed" / (f.name + ".rejected"))
+                except OSError as ex:
+                    # Locked for now (antivirus, sync): leave the handoff for the next tick
+                    # instead of crashing the whole batch and dropping every valid plan.
+                    log(f"MOVE-ERR {f.name}: {type(ex).__name__}: {ex}")
+                    continue
                 add_event(root, f.stem, "rejected", "instruction file was not valid")
                 try:
                     since = report_since(od)

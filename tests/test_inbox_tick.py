@@ -16,6 +16,7 @@ Pinned contract:
 """
 import json, os, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 ORCH_DIR = ROOT / "orchestrator"
@@ -832,6 +833,30 @@ class InboxTickTests(unittest.TestCase):
         self.assertTrue(lines, "rejected handoff did not write a report line")
         self.assertIn("| bad | blocked |", lines[-1])
         self.assertIn("bad one", lines[-1])
+
+    def test_locked_rejected_handoff_does_not_crash_batch(self):
+        """A rejected handoff locked during its move must not stop valid handoffs in the batch."""
+        root = self.make_root()
+        od = root / "orchestrator"
+        mgr, _counter = self.make_manager(root)
+        bad = od / "inbox" / "bad-locked.json"
+        bad.write_text(json.dumps({"id": "not-an-id!", "to": "orchestrator", "goal": "x"}),
+                       encoding="utf-8")
+        self.write_handoff(od)
+        real_replace = os.replace
+
+        def locked(src, dst):
+            if Path(str(src)).name == "bad-locked.json":
+                raise PermissionError("locked by antivirus")
+            return real_replace(src, dst)
+
+        with mock.patch("orchestrator.os.replace", side_effect=locked):
+            orchestrator.process_inbox(root, mgr, 20, noop)
+        self.assertTrue((od / "plans" / f"{WID}.json").exists(),
+                        "a locked rejected handoff must not drop a valid plan in the same batch")
+        self.assertTrue(bad.exists(), "the locked handoff stays in the inbox for the next tick")
+        self.assertFalse((od / "processed" / "bad-locked.json.rejected").exists(),
+                         "no rejected record is written while the move is locked")
 
 
 if __name__ == "__main__":

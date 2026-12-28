@@ -327,7 +327,8 @@ class ParallelPlanning(Base):
         calls = root / "calls.tsv"
         cmd = self._script_manager(root, calls)
         planned = []
-        orchestrator.process_inbox(root, cmd, 30, lambda *_a: planned.append(time.time()), plan_concurrency=4)
+        orchestrator.process_inbox(root, cmd, 30, noop, on_plan=lambda: planned.append(time.time()),
+                                   plan_concurrency=4)
         ends = {l.split("\t")[1]: float(l.split("\t")[2]) for l in self.call_lines(calls) if l.startswith("END")}
         self.assertEqual(len(planned), 2)
         self.assertLess(planned[0], ends["W-slow-1"],
