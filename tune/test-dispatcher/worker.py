@@ -576,15 +576,21 @@ def _stall_cfg(cfg: dict = None) -> tuple:
     return timeout_s, max(0, retries), max(0.0, backoff_s)
 
 
-def kill_pid_tree(pid, timeout_s: float = 10.0) -> bool:
+def kill_pid_tree(pid, timeout_s: float = 10.0, info: dict = None) -> bool:
     """Kill a process and its children (the hung hermes CLI closes its websocket, which interrupts
-    the router wait). Returns True when the root pid is confirmed gone."""
+    the router wait). Returns True when the root pid is confirmed gone. When info is a dict it
+    records info["was_alive"] = True only if the root pid was alive when the kill started, so the
+    caller can tell a real kill from a process that had already exited on its own."""
+    if isinstance(info, dict):
+        info["was_alive"] = False
     try:
         pid = int(pid or 0)
     except Exception:
         return True
     if not pid or not pid_alive(pid):
         return True
+    if isinstance(info, dict):
+        info["was_alive"] = True
     try:
         if psutil is not None:
             try:
@@ -650,15 +656,32 @@ def check_stall(key: str, p) -> bool:
         return False
     if (d / "result.md").exists():
         return False
+    # gate: never relaunch until the old process is confirmed gone. If the job exited on its own in
+    # the meantime (rc already set, or the pid was already dead before the kill), let the caller's
+    # normal END path handle it instead of launching a duplicate process.
+    if p.poll() is not None:
+        return False
     old_pid = getattr(p, "pid", 0)
-    killed = kill_pid_tree(old_pid)
+    kinfo = {}
+    killed = kill_pid_tree(old_pid, info=kinfo)
     try:
         p.wait(timeout=5)
     except Exception:
         pass
+    rc_after = p.poll()
     tries = int(s.get("stall_retry") or 0)
     silent = now - prog
-    log(f"STALL {key} no progress for {silent:.0f}s (timeout {timeout_s:.0f}s) pid={old_pid} killed={killed} retries={tries}/{max_retries}")
+    if not kinfo.get("was_alive"):
+        # the process was already gone before the kill started: it finished on its own. Do not relaunch;
+        # the next loop pass sees rc and runs the normal END handling.
+        log(f"STALL-EXIT-RACE {key} pid={old_pid} exited on its own before kill (rc={rc_after}); not relaunching")
+        return False
+    if not killed or rc_after is None:
+        # kill not confirmed (root still alive, or the handle has not reaped it yet). Do not relaunch
+        # and do not hold: try the kill again on the next loop pass.
+        log(f"STALL-KILL-FAIL {key} pid={old_pid} killed={killed} rc={rc_after}; will retry kill next loop")
+        return False
+    log(f"STALL {key} no progress for {silent:.0f}s (timeout {timeout_s:.0f}s) pid={old_pid} killed={killed} rc={rc_after} retries={tries}/{max_retries}")
     if tries < max_retries:
         cmd = list(meta.get("cmd") or [])
         try:
