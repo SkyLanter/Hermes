@@ -196,6 +196,12 @@ class PipelineNoIdleE2E(unittest.TestCase):
         return d, c
 
     def test_new_item_flows_queue_dispatch_review_report_without_manual_step(self):
+        # In a full discovery run another test module may already have put a shared review_gate
+        # stub in sys.modules whose tick returns "running"; pin this test's review gate outcome
+        # so the result does not depend on test import order.
+        orig_tick = O.review_gate.tick
+        O.review_gate.tick = lambda *a, **k: "done"
+        self.addCleanup(setattr, O.review_gate, "tick", orig_tick)
         self.plan()
         self.assertEqual(O.advance(self.shared, self.queue, self.shared, lambda m: None), 4,
                          "every ready piece must be queued while both workers have free slots")
