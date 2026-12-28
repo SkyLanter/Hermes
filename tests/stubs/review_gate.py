@@ -1,6 +1,6 @@
 """Test-only stand-in for the live `review_gate` sibling module (not shipped in this repo).
 
-Tests put tests/planner_stubs on sys.path so orchestrator.py imports this instead.
+Tests put tests/stubs on sys.path so orchestrator.py imports this instead.
 Counts load_settings calls so tests can prove settings are loaded once per tick.
 """
 CALLS = {"load_settings": 0, "collect": 0, "tick": 0, "filter_reports": 0}
