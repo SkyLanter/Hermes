@@ -52,11 +52,15 @@ def main():
                 "state": "queued", "attempt": 0, "counted_attempts": 0, "retries": 0, "review_loops": 0,
                 "stage": "", "queued_at": queued_at, "game": "", "history": [], "attempts": []}
 
+    case = {"n": 0}
+
     def setup(rams, jobs):
-        disp.BASE = tmp / "base"; disp.SHARED = tmp / "shared"; disp.QUEUE = tmp / "queue"
-        disp.DROPPED = tmp / "dropped"; disp.STATEF = tmp / "base" / "dispatcher-state.json"
-        disp.PAUSED = tmp / "base" / "PAUSED"
-        disp.LOG = tmp / "base" / "dispatcher.log"
+        case["n"] += 1
+        root = tmp / ("case%d" % case["n"])
+        disp.BASE = root / "base"; disp.SHARED = root / "shared"; disp.QUEUE = root / "queue"
+        disp.DROPPED = root / "dropped"; disp.STATEF = root / "base" / "dispatcher-state.json"
+        disp.PAUSED = root / "base" / "PAUSED"
+        disp.LOG = root / "base" / "dispatcher.log"
         disp.slack = lambda c, text, job=None: None
         disp.push_brief = lambda name, dev, key, src: (pushes.append((name, key)) or True)
         disp.report = fake_report(rams)

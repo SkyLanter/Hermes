@@ -1749,6 +1749,8 @@ class D:
             c = live_cfg()
             if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
                 return launches
+            live_wait_max = min(max(0.0, _num(c.get("dispatch_wait_max_s"), DISPATCH_WAIT_MAX_S)), 30.0)
+            deadline = min(deadline, time.monotonic() + live_wait_max)
             left = deadline - time.monotonic()
             if left <= 0:
                 return launches
@@ -1870,6 +1872,8 @@ class D:
             c = live_cfg()
             if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
                 return launches
+            live_wait_max = min(max(0.0, _num(c.get("dispatch_wait_max_s"), DISPATCH_WAIT_MAX_S)), 30.0)
+            deadline = min(deadline, time.monotonic() + live_wait_max)
             left = deadline - time.monotonic()
             if left <= 0:
                 return launches

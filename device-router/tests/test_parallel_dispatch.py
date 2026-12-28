@@ -1359,11 +1359,13 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         jobs = [mkjob("j1", queued_at=1000)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 95})
         calls = {"n": 0}
+        slow_done = threading.Event()
 
         def report_slow(name, dev):
             calls["n"] += 1
             if calls["n"] > 2:
                 time.sleep(2.5)
+                slow_done.set()
                 return {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}
             return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": []}
 
@@ -1376,7 +1378,8 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         self.assertEqual(calls["n"], 4, "each slow worker is read once in the wait, not thread after thread")
         self.assertIn("nuc2", d.down_since)
         self.assertIn("nuc3", d.down_since)
-        time.sleep(2.6)  # let the abandoned slow replies finish
+        self.assertTrue(slow_done.wait(5.0), "the abandoned slow report threads must finish")
+        time.sleep(0.05)  # let the executor thread record the finished future
         self.assertEqual(len(env.running()), 0, "a late reply arriving after the tick must not launch anything")
         self.assertNotIn(50, [r.get("ram") for r in d.reports.values()], "the stale late reply is never cached")
         self.assertEqual(calls["n"], 4, "no re-read after the slow workers were marked down")
