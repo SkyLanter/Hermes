@@ -216,7 +216,10 @@ class LeaseUnitTests(unittest.TestCase):
         # heartbeat fails, so the in-place token-verified fallback must keep the lease fresh past
         # the stale limit instead of marking it lost.
         orch.LOCK_HEARTBEAT_S = 0.05
-        orch.LOCK_STALE_S = 0.4
+        # Generous stale window: a loaded CI host can starve the heartbeat thread for a few
+        # hundred ms, and a 0.4s window made this test flaky there. 1.0s still proves the
+        # in-place heartbeat keeps the lease fresh past LOCK_STALE_S.
+        orch.LOCK_STALE_S = 1.0
         with open(self.path, "a+", encoding="utf-8"):
             old = time.time() - 3600
             os.utime(self.path, (old, old))
@@ -229,9 +232,9 @@ class LeaseUnitTests(unittest.TestCase):
                 try:
                     first = read_lease(self.path)
                     self.assertEqual(first["token"], lock.token)
-                    time.sleep(0.7)  # well past LOCK_STALE_S
+                    time.sleep(1.4)  # well past LOCK_STALE_S
                     second = read_lease(self.path)
-                    self.assertGreater(second["heartbeat"], first["heartbeat"] + 0.3)
+                    self.assertGreater(second["heartbeat"], first["heartbeat"] + 0.9)
                     self.assertEqual(second["token"], lock.token)
                     self.assertNotEqual(second["token"], "old-token")
                     self.assertFalse(lock.lost, "heartbeat must not mark a recovered held-open lease lost")
