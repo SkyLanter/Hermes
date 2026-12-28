@@ -153,16 +153,23 @@ def cfg():
     return c
 
 
+def _real_number(v):
+    """A finite int/float (never a bool, never a string), or None."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    if not math.isfinite(v):
+        return None
+    return float(v)
+
+
 def _explicit_free_gb(rep):
     """Free RAM in GB from an explicit free-bytes report field, or None."""
+    if not isinstance(rep, dict):
+        return None
     for k in ("ram_avail_gb", "mem_free_gb", "free_gb"):
-        try:
-            if rep.get(k) is not None:
-                v = float(rep[k])
-                if math.isfinite(v) and v >= 0:
-                    return v
-        except (TypeError, ValueError):
-            pass
+        v = _real_number(rep.get(k))
+        if v is not None and v >= 0:
+            return v
     return None
 
 
@@ -170,20 +177,16 @@ def report_has_ram_reading(rep):
     """True when a worker report carries a usable RAM reading.
 
     Usable means an explicit free-bytes field (ram_avail_gb/mem_free_gb/free_gb) or a finite
-    "ram" percent. A report missing "ram" and with no free-bytes field is refused, never treated
-    as 0% used (which would size a full burst on a 16 GB worker from an unknown reading).
+    "ram" percent number from 0 to 100. A report missing "ram" and with no free-bytes field is
+    refused, never treated as 0% used (which would size a full burst on a 16 GB worker from an
+    unknown reading).
     """
     if not isinstance(rep, dict):
         return False
     if _explicit_free_gb(rep) is not None:
         return True
-    if rep.get("ram") is None:
-        return False
-    try:
-        ram = float(rep.get("ram"))
-    except (TypeError, ValueError):
-        return False
-    return math.isfinite(ram) and 0.0 <= ram <= 100.0
+    ram = _real_number(rep.get("ram"))
+    return ram is not None and 0.0 <= ram <= 100.0
 
 
 def _report_total_gb(rep, total_hint=None):
@@ -221,7 +224,9 @@ def report_mem_gb(rep, total_hint=None):
     total = _report_total_gb(rep, total_hint)
     free = _explicit_free_gb(rep)
     if free is None:
-        ram = float(rep.get("ram"))
+        ram = _real_number(rep.get("ram"))
+        if ram is None:
+            raise ValueError("report has no usable RAM reading (missing ram and no free-bytes field)")
         free = total * max(0.0, 100.0 - ram) / 100.0
     return total, max(0.0, free)
 
@@ -280,11 +285,8 @@ def admission_sizing(rep, reserve_gb=RAM_RESERVE_GB, job_ram_gb=DEFAULT_JOB_RAM_
                 "job_ram_gb": round(jram, 3), "reserved_gb": round(held, 3),
                 "allowed": False, "usable": False, "reason": "no usable RAM reading"}
     total, free = report_mem_gb(rep, total_hint)
-    try:
-        ram = float(rep.get("ram"))
-        if not math.isfinite(ram):
-            raise ValueError
-    except (TypeError, ValueError):
+    ram = _real_number(rep.get("ram"))
+    if ram is None or not 0.0 <= ram <= 100.0:
         ram = max(0.0, 100.0 * (1.0 - free / total)) if total > 0 else 0.0
     gate_free = total * max(0.0, 100.0 - float(gate)) / 100.0
     floor_gb = max(reserve, gate_free)
@@ -718,6 +720,33 @@ def queued_brief_files(now=None):
                 pass
     return sorted(files, key=lambda x: files[x])
 
+
+def measured_ram_pct(rep):
+    """The real measured RAM percent from a worker report, or None when there is no real reading.
+
+    Only rep["ram"] counts, and only as a number from 0 to 100. There is deliberately no fallback to
+    estimate, projection, reserve or pending fields.
+    """
+    v = (rep or {}).get("ram")
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    if not 0 <= v <= 100:  # also rejects NaN and infinity
+        return None
+    return float(v)
+
+
+def measured_ram_pct(rep):
+    """The real measured RAM percent from a worker report, or None when there is no real reading.
+
+    Only rep["ram"] counts, and only as a number from 0 to 100. There is deliberately no fallback to
+    estimate, projection, reserve or pending fields.
+    """
+    v = (rep or {}).get("ram")
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    if not 0 <= v <= 100:  # also rejects NaN and infinity
+        return None
+    return float(v)
 
 class D:
     def __init__(self):
