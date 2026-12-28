@@ -61,10 +61,12 @@ Field rules:
 - Until the plan changes, the review-signature workflow is the enforced check and the branch + PR + review signature steps above are the team rule.
 - When a paid plan is available, set a rule on `main`: require a pull request before publishing, at least one approving review, block direct pushes, and require the review-signature check. Read it back with the API to confirm it is on.
 
-## 7. Automatic review chain to merge (no human step)
+## 7. Automatic review chain and merge gate (Boss OK required)
 
-- No human OK step: any piece that reaches ready-for-qa is routed automatically by the orchestrator (`orchestrator/review_chain.py`, `orchestrator/review_loop.py`).
-- Chain: DeepSeek V4.1 Flash 1214 reviews the head SHA, then Sonnet 5.6 reviews the same head SHA. A FAIL or FIX sends the PR back for a fix; the new head SHA restarts at DeepSeek 1214. Both PASS on the same head SHA with a valid review signature (reviewer, model+version, time PT, sha, verdict) merges the PR.
+- Automatic review chain: a piece that reaches ready-for-qa is routed automatically by the orchestrator (`orchestrator/review_chain.py`, `orchestrator/review_loop.py`, `orchestrator/pr_review_loop.py`).
+- Chain: DeepSeek V4.1 Flash 1214 reviews the head SHA, then Sonnet 5.6 reviews the same head SHA. A FAIL or FIX sends the PR back for a fix; the new head SHA restarts at DeepSeek 1214.
+- Both PASS reviews must carry a valid review signature (reviewer, model+version, time PT, sha, verdict, signed-off) for the exact head SHA. A bare PASS without the signed block never counts.
+- Boss OK is required before any merge to main: the merge gate stays on `merge_policy: boss_ok` and needs Boss's explicit OK naming the exact head SHA. Two passing reviews are never enough on their own; without Boss OK the merge waits. Any other merge policy blocks instead of merging.
 - A conflicting PR is never merged: GitHub must report mergeable MERGEABLE (mergeStateStatus not DIRTY or CONFLICTING), otherwise it goes back or waits.
 - The merge command pins the reviewed head SHA (`--match-head-commit`).
 - Never force push `main`, never rewrite history on `main`, and never delete a branch that has an open PR.

@@ -376,11 +376,17 @@ class RealEngineIntegrationTests(unittest.TestCase):
                     "boss_ok": True, "boss_ok_sha": self.head,
                 }
 
+            def _sig(self, reviewer, sha):
+                return {"reviewer": reviewer, "model": engine.review_chain.REVIEWER_MODELS[reviewer],
+                        "commit": sha, "date": "2026-12-28 00:30 PT", "verdict": "PASS",
+                        "signed_off": reviewer}
+
             def review(self, reviewer, number, sha, pr):
                 events.append(("review", reviewer, sha))
-                if reviewer == "deepseek" and sha == SHA1:
+                if reviewer == "deepseek-1214" and sha == SHA1:
                     return {"verdict": "fail", "sha": sha, "detail": "fix the bug", "why": "fix the bug"}
-                return {"verdict": "pass", "sha": sha, "detail": "ok", "why": ""}
+                return {"verdict": "pass", "sha": sha, "signature": self._sig(reviewer, sha),
+                        "detail": "ok", "why": ""}
 
             def fix(self, reviewer, number, sha, notes, pr):
                 events.append(("fix", reviewer, sha))
@@ -414,17 +420,19 @@ class RealEngineIntegrationTests(unittest.TestCase):
                     break
             self.assertEqual(summary["stage"], "done")
             self.assertEqual(summary["status"], "done")
-            # DeepSeek reviewed SHA1 (fail), fix pushed SHA2, DeepSeek re-reviewed SHA2, Opus on same SHA2.
+            # DeepSeek 1214 reviewed SHA1 (fail), fix pushed SHA2, DeepSeek 1214 re-reviewed SHA2,
+            # then Sonnet 5.6 on the same SHA2.
             reviews = [e for e in events if e[0] == "review"]
-            self.assertEqual(reviews, [("review", "deepseek", SHA1), ("review", "deepseek", SHA2), ("review", "opus", SHA2)])
+            self.assertEqual(reviews, [("review", "deepseek-1214", SHA1), ("review", "deepseek-1214", SHA2),
+                                       ("review", "sonnet-5.6", SHA2)])
             fixes = [e for e in events if e[0] == "fix"]
-            self.assertEqual(fixes, [("fix", "deepseek", SHA1)])
+            self.assertEqual(fixes, [("fix", "deepseek-1214", SHA1)])
             merges = [e for e in events if e[0] == "merge"]
             self.assertEqual(merges, [("merge", 99, SHA2)])
-            # Merge happened after the Opus pass on the same head SHA.
-            idx_opus = events.index(("review", "opus", SHA2))
+            # Merge happened after the Sonnet 5.6 pass on the same head SHA, with Boss OK.
+            idx_sonnet = events.index(("review", "sonnet-5.6", SHA2))
             idx_merge = events.index(("merge", 99, SHA2))
-            self.assertLess(idx_opus, idx_merge)
+            self.assertLess(idx_sonnet, idx_merge)
 
     def test_boss_ok_policy_waits_before_merge(self):
         engine = self._load_engine()
@@ -440,7 +448,10 @@ class RealEngineIntegrationTests(unittest.TestCase):
                 }
 
             def review(self, reviewer, number, sha, pr):
-                return {"verdict": "pass", "sha": sha, "detail": "ok", "why": ""}
+                sig = {"reviewer": reviewer, "model": engine.review_chain.REVIEWER_MODELS[reviewer],
+                       "commit": sha, "date": "2026-12-28 00:30 PT", "verdict": "PASS",
+                       "signed_off": reviewer}
+                return {"verdict": "pass", "sha": sha, "signature": sig, "detail": "ok", "why": ""}
 
             def fix(self, reviewer, number, sha, notes, pr):
                 return {"pushed": False, "new_sha": sha, "error": "unused"}
