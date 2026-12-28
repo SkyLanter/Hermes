@@ -228,17 +228,33 @@ def report_mem_gb(rep, total_hint=None):
         if ram is None:
             raise ValueError("report has no usable RAM reading (missing ram and no free-bytes field)")
         free = total * max(0.0, 100.0 - ram) / 100.0
-    return total, max(0.0, free)
+    # A free-bytes field can never exceed the worker's total RAM (a bad or hostile report must
+    # not open a burst larger than the machine).
+    return total, min(total, max(0.0, free))
+
+
+def _sanitize_reserve(raw):
+    """Reserve floor from config: finite and at least the 1.2 GB minimum, else the default."""
+    n = _real_number(raw)
+    if n is None or n <= 0:
+        return RAM_RESERVE_GB
+    return max(RAM_RESERVE_GB, n)
+
+
+def _sanitize_gate(raw):
+    """RAM gate percent from config: finite in (0, 100], else the default 92% gate."""
+    n = _real_number(raw)
+    if n is None or not (0.0 < n <= 100.0):
+        return RAM_GATE_MAX
+    return n
 
 
 def reserve_gb_for(c, name):
-    """Free-RAM floor on a worker: config may raise the 1.2 GB reserve, never lower it."""
+    """Free-RAM floor on a worker: config may raise the 1.2 GB reserve, never lower it.
+    Non-finite, NaN or non-positive values fall back to the 1.2 GB floor."""
     dev = (c.get("devices", {}) or {}).get(name) or {}
     raw = dev.get("reserve_gb", c.get("reserve_gb", RAM_RESERVE_GB))
-    try:
-        return max(RAM_RESERVE_GB, float(raw))
-    except (TypeError, ValueError):
-        return RAM_RESERVE_GB
+    return _sanitize_reserve(raw)
 
 
 def job_ram_gb_for(c, name):
@@ -273,11 +289,14 @@ def admission_sizing(rep, reserve_gb=RAM_RESERVE_GB, job_ram_gb=DEFAULT_JOB_RAM_
     except (TypeError, ValueError):
         jram = DEFAULT_JOB_RAM_GB
     jram = max(0.05, jram)
-    reserve = max(RAM_RESERVE_GB, float(reserve_gb))
-    held = max(0.0, float(reserved_gb))
+    reserve = _sanitize_reserve(reserve_gb)
+    gate = _sanitize_gate(gate)
+    held_n = _real_number(reserved_gb)
+    held = max(0.0, held_n) if held_n is not None else 0.0
     if not report_has_ram_reading(rep):
         total = _report_total_gb(rep, total_hint)
-        gate_free = total * max(0.0, 100.0 - float(gate)) / 100.0
+        reserve = min(reserve, total)
+        gate_free = total * max(0.0, 100.0 - gate) / 100.0
         floor_gb = max(reserve, gate_free)
         return {"slots": 0, "ram": 0.0, "total_gb": round(total, 3), "free_gb": 0.0,
                 "floor_gb": round(floor_gb, 3), "reserve_gb": round(reserve, 3),
@@ -285,13 +304,14 @@ def admission_sizing(rep, reserve_gb=RAM_RESERVE_GB, job_ram_gb=DEFAULT_JOB_RAM_
                 "job_ram_gb": round(jram, 3), "reserved_gb": round(held, 3),
                 "allowed": False, "usable": False, "reason": "no usable RAM reading"}
     total, free = report_mem_gb(rep, total_hint)
+    reserve = min(reserve, total)  # a reserve above the worker's total RAM is bounded to the total
     ram = _real_number(rep.get("ram"))
     if ram is None or not 0.0 <= ram <= 100.0:
         ram = max(0.0, 100.0 * (1.0 - free / total)) if total > 0 else 0.0
-    gate_free = total * max(0.0, 100.0 - float(gate)) / 100.0
+    gate_free = total * max(0.0, 100.0 - gate) / 100.0
     floor_gb = max(reserve, gate_free)
     budget = free - floor_gb - held
-    if ram < float(gate) and budget >= jram:
+    if ram < gate and budget >= jram:
         slots = int(budget // jram)
     else:
         slots = 0
@@ -299,7 +319,7 @@ def admission_sizing(rep, reserve_gb=RAM_RESERVE_GB, job_ram_gb=DEFAULT_JOB_RAM_
             "floor_gb": round(floor_gb, 3), "reserve_gb": round(reserve, 3),
             "gate_free_gb": round(gate_free, 3), "budget_gb": round(budget, 3),
             "job_ram_gb": round(jram, 3), "reserved_gb": round(held, 3),
-            "allowed": ram < float(gate) and slots > 0, "usable": True, "reason": ""}
+            "allowed": ram < gate and slots > 0, "usable": True, "reason": ""}
 
 
 NOWIN = 0x08000000
@@ -755,6 +775,7 @@ class D:
         self.last_launch = st.get("last_launch", {})
         self.reports = {}
         self.reserved_gb = {}                   # device -> admitted job RAM not yet visible in a live reading
+        self.job_res_gb = {}                    # job id -> {"device": name, "gb": outstanding admitted RAM}
         self.down_since = {}
         self.dropped_reports = set()
         self.last_status_post = 0
@@ -834,6 +855,7 @@ class D:
         """One-step write to terminal state needs-fix: state, reason, history, attempt, notice, status.json."""
         now = time.time()
         j["state"] = NEEDS_FIX_STATE
+        self._release_job_reservation(j)
         j["reason"] = reason
         payload = {"reason": reason, "kind": kind, "device": j.get("device"), "at": now}
         if info:
@@ -869,6 +891,7 @@ class D:
 
     def fail_job(self, c, j, why):
         j["state"] = "failed"
+        self._release_job_reservation(j)
         j["reason"] = why
         j["ended"] = time.time()
         j["history"].append({"t": time.time(), "event": "failed", "why": why, "device": j.get("device")})
@@ -891,6 +914,7 @@ class D:
                 log(f"KILL-ERR {j['id']}: {e!r}")
             self.mark_attempt(j, key, new_state, {"reason": reason, "ended": time.time()})
         j["state"] = new_state
+        self._release_job_reservation(j)
         j["reason"] = reason
         j["ended"] = time.time()
         j["history"].append({"t": time.time(), "event": new_state, "reason": reason, "device": j.get("device"), "key": key})
@@ -949,6 +973,7 @@ class D:
         """Paused mid-run: keep the current attempt and checkpoint, never requeue or mark failed."""
         now = time.time()
         j["state"] = "paused"
+        self._release_job_reservation(j)
         j["paused_at"] = now
         j["paused_reason"] = why
         j["ended"] = now
@@ -1110,6 +1135,7 @@ class D:
         reservations held for already-launched jobs whose memory is not yet in the reading."""
         rep = rep if rep is not None else (self.reports.get(name) or {})
         dev = (c.get("devices", {}) or {}).get(name) or {}
+        self._reconcile_job_reservations()
         return admission_sizing(rep, reserve_gb=reserve_gb_for(c, name), job_ram_gb=job_ram_gb_for(c, name),
                                 gate=RAM_GATE_MAX,
                                 reserved_gb=getattr(self, "reserved_gb", {}).get(name, 0.0) + float(extra_reserved_gb or 0.0),
@@ -1246,6 +1272,73 @@ class D:
         return {"key": new_key, "attempt": attempt_total, "old_counted": old_counted,
                 "review_launch": review_launch}
 
+    def _reserve_for_job(self, c, j, name):
+        """Hold one job's admitted RAM on `name` until it leaves running or the drop is observed."""
+        if not hasattr(self, "reserved_gb"):
+            self.reserved_gb = {}
+        if not hasattr(self, "job_res_gb"):
+            self.job_res_gb = {}
+        self._release_job_reservation(j)  # a re-launch after requeue never double counts
+        amt = job_ram_gb_for(c, name)
+        self.job_res_gb[j.get("id")] = {"device": name, "gb": amt}
+        self.reserved_gb[name] = self.reserved_gb.get(name, 0.0) + amt
+
+    def _release_job_reservation(self, j):
+        """Release the outstanding reservation held for one job (job id or job dict)."""
+        ledger = getattr(self, "job_res_gb", None)
+        if not ledger:
+            return 0.0
+        jid = j.get("id") if isinstance(j, dict) else j
+        ent = ledger.pop(jid, None)
+        if not ent:
+            return 0.0
+        name = ent.get("device")
+        amt = max(0.0, float(ent.get("gb") or 0.0))
+        if name and amt > 0:
+            res = getattr(self, "reserved_gb", None)
+            if res is None:
+                res = {}
+                self.reserved_gb = res
+            left = max(0.0, res.get(name, 0.0) - amt)
+            if left > 1e-9:
+                res[name] = left
+            else:
+                res.pop(name, None)
+        return amt
+
+    def _consume_job_reservations(self, name, amount):
+        """Reduce per-job outstanding reservations FIFO by a free-RAM drop already released."""
+        ledger = getattr(self, "job_res_gb", None)
+        if not ledger or amount <= 0:
+            return
+        left = float(amount)
+        for jid, ent in list(ledger.items()):
+            if ent.get("device") != name:
+                continue
+            gb = max(0.0, float(ent.get("gb") or 0.0))
+            take = min(gb, left)
+            if take <= 0:
+                continue
+            gb -= take
+            left -= take
+            if gb <= 1e-9:
+                ledger.pop(jid, None)
+            else:
+                ent["gb"] = gb
+            if left <= 1e-9:
+                break
+
+    def _reconcile_job_reservations(self):
+        """Drop reservations for jobs that are no longer running (every exit path, even a missed one)."""
+        ledger = getattr(self, "job_res_gb", None)
+        if not ledger:
+            return
+        jobs = getattr(self, "jobs", {}) or {}
+        for jid in list(ledger.keys()):
+            j = jobs.get(jid)
+            if j is None or j.get("state") != "running":
+                self._release_job_reservation(jid)
+
     def _commit_launch(self, c, j, name, prep, notify=True):
         """After a successful brief push: mark the job running and record the launch."""
         key = prep["key"]
@@ -1264,9 +1357,7 @@ class D:
                              "ram": (self.reports.get(name) or {}).get("ram"),
                              "counted_attempt": j.get("counted_attempts"), "review_loop": review_launch})
         self.last_launch[name] = time.time()
-        if not hasattr(self, "reserved_gb"):
-            self.reserved_gb = {}
-        self.reserved_gb[name] = self.reserved_gb.get(name, 0.0) + job_ram_gb_for(c, name)
+        self._reserve_for_job(c, j, name)
         self.jstatus(j); self.save()
         log(f"START {j['id']} on {name} (key {key}, difficulty {j['difficulty']}, RAM {(self.reports.get(name) or {}).get('ram')}%, "
             f"counted_attempt={j.get('counted_attempts')}, review_loop={review_launch})")
@@ -1358,9 +1449,7 @@ class D:
                         j["history"].append({"t": time.time(), "event": "start", "device": name,
                                              "key": prep["key"], "commit_error": repr(e)[:120]})
                         self.last_launch[name] = time.time()
-                        if not hasattr(self, "reserved_gb"):
-                            self.reserved_gb = {}
-                        self.reserved_gb[name] = self.reserved_gb.get(name, 0.0) + job_ram_gb_for(c, name)
+                        self._reserve_for_job(c, j, name)
                         self.jstatus(j)
                     except Exception as e2:
                         log(f"COMMIT-ERR bookkeeping failed for {j.get('id')}: {e2!r}")
@@ -1401,6 +1490,7 @@ class D:
         return len(launched)
 
     def requeue(self, c, j, why):
+        self._release_job_reservation(j)
         if PAUSED.exists():
             self.pause_job(c, j, why)
             return
@@ -1558,6 +1648,7 @@ class D:
                 j["history"].append({"t": time.time(), "event": "done", "device": name})
                 self.mark_attempt(j, j["key"], "done", {"ended": time.time()})
                 j["state"] = "needs-review" if j["review"] else "done"
+                self._release_job_reservation(j)
                 log(f"DONE {j['id']} on {name} in {int(j['ended'] - j['started'])}s -> {j['state']}")
                 slack(c, f"[device-router] DONE {j['title']} on {name.upper()} in {int((j['ended'] - j['started']) / 60)} min"
                          + (" - waiting for Hermes self-review" if j["review"] else "") + f"\nResult: C:\\AI\\shared\\jobs\\{j['id']}", j)
@@ -1629,6 +1720,7 @@ class D:
         except Exception as e:
             log(f"DROP-CANCEL-ERR {slug}: {e!r}")
         j["state"] = "dropped"
+        self._release_job_reservation(j)
         j["reason"] = reason
         j["ended"] = time.time()
         j["history"].append({"t": time.time(), "event": "dropped", "kind": kind, "reason": reason, "job": j["id"]})
@@ -1797,13 +1889,23 @@ class D:
                 if prev is not None and report_has_ram_reading(prev):
                     _, base = report_mem_gb(prev, hint)
             if base is not None and self.reserved_gb.get(name, 0.0) > 0:
+                cur = self.reserved_gb.get(name, 0.0)
                 drop = max(0.0, base - nf)
-                left = max(0.0, self.reserved_gb.get(name, 0.0) - drop)
-                if left > 1e-9:
-                    self.reserved_gb[name] = left
-                else:
-                    self.reserved_gb.pop(name, None)
-            self.last_free_gb[name] = nf
+                released = min(cur, drop)
+                if released > 0:
+                    left = max(0.0, cur - released)
+                    if left > 1e-9:
+                        self.reserved_gb[name] = left
+                    else:
+                        self.reserved_gb.pop(name, None)
+                    self._consume_job_reservations(name, released)
+            # The baseline never rises while reservations are still outstanding: a free-RAM rise
+            # must not let a later fall release the same reservation again (RAM oscillation).
+            still = self.reserved_gb.get(name, 0.0)
+            if still > 0 and base is not None:
+                self.last_free_gb[name] = min(base, nf)
+            else:
+                self.last_free_gb[name] = nf
         self.reports[name] = rep
 
     def _drop_report(self, name):

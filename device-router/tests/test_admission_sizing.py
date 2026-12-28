@@ -462,6 +462,111 @@ class Round2FixTests(unittest.TestCase):
         self.assertLess(elapsed, 1.0, "wait loop spun without a running job: %.2fs" % elapsed)
 
 
+class Round3FixTests(unittest.TestCase):
+    """Reviewer notes 2, 3 and 5: release reservations when a job leaves running, keep the
+    release baseline from rising while reservations are outstanding, bound free bytes by total
+    RAM and sanitize reserve/gate config values."""
+
+    def _env(self, jobs=None):
+        env = Env(SizeModel(50.0, 0.35), jobs if jobs is not None else [])
+        self.addCleanup(env.close)
+        return env
+
+    def test_19_reservation_released_when_job_leaves_running(self):
+        env = self._env([mkjob("j0")])
+        d, cfg = env.d, env.cfg
+        # Launch one job through the real launch path (push_brief faked by Env).
+        d.reports["nuc2"] = {"ram": 50.0, "ram_total_gb": 16.0, "worker_alive": True, "at": time.time() + 100}
+        self.assertTrue(d.launch(cfg, d.jobs["j0"], "nuc2"))
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.35, places=6)
+        self.assertIn("j0", d.job_res_gb)
+        # Job finishes (collect path sets state done), its reservation is released even though
+        # no later RAM reading ever showed the drop.
+        d.jobs["j0"]["state"] = "done"
+        d._release_job_reservation(d.jobs["j0"])  # explicit done-path call
+        self.assertAlmostEqual(d.reserved_gb.get("nuc2", 0.0), 0.0, places=6)
+        self.assertNotIn("j0", d.job_res_gb)
+        # Reconcile catches any exit path that missed the explicit call.
+        j = mkjob("j1")
+        d.jobs["j1"] = j
+        d._reserve_for_job(cfg, j, "nuc2")
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.35, places=6)
+        j["state"] = "failed"
+        d._reconcile_job_reservations()
+        self.assertNotIn("nuc2", d.reserved_gb)
+        self.assertFalse(d.job_res_gb)
+        # Per-job release never releases other running jobs' reservations.
+        ja, jb = mkjob("ja"), mkjob("jb")
+        ja["state"] = "running"; jb["state"] = "running"
+        d.jobs["ja"], d.jobs["jb"] = ja, jb
+        d._reserve_for_job(cfg, ja, "nuc2")
+        d._reserve_for_job(cfg, jb, "nuc2")
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.70, places=6)
+        d.fail_job(cfg, ja, "test exit")
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.35, places=6)
+        # A free-RAM drop releases the observed amount and consumes the job ledger, so the
+        # later job exit does not release the same memory twice.
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 8.0,
+                               "worker_alive": True, "at": time.time() + 200})
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 7.65,
+                               "worker_alive": True, "at": time.time() + 201})
+        self.assertNotIn("nuc2", d.reserved_gb)
+        self.assertFalse(d.job_res_gb)
+        jb["state"] = "done"
+        d._release_job_reservation(jb)
+        self.assertNotIn("nuc2", d.reserved_gb)
+
+    def test_20_baseline_does_not_rise_while_reservations_outstanding(self):
+        env = self._env([])
+        d = env.d
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 8.0})
+        d.reserved_gb["nuc2"] = 0.70  # two jobs not yet visible
+        # Falls 0.35 -> releases 0.35.
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 7.65})
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.35, places=6)
+        self.assertAlmostEqual(d.last_free_gb["nuc2"], 7.65, places=6)
+        # Free RAM rises back to 8.0: no release, baseline must not rise.
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 8.0})
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.35, places=6)
+        self.assertAlmostEqual(d.last_free_gb["nuc2"], 7.65, places=6)
+        # Falls again to the same 7.65: an oscillation, not new memory -> no second release.
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 7.65})
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.35, places=6)
+        # A real further fall to 7.3 releases the last 0.35.
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 7.3})
+        self.assertNotIn("nuc2", d.reserved_gb)
+        self.assertAlmostEqual(d.last_free_gb["nuc2"], 7.3, places=6)
+
+    def test_21_free_bytes_bounded_and_reserve_gate_sanitized(self):
+        # Free bytes above total RAM are clamped to total RAM, never a burst bigger than the box.
+        total, free = disp.report_mem_gb({"ram_total_gb": 16.0, "mem_free_gb": 999.0})
+        self.assertEqual(total, 16.0)
+        self.assertEqual(free, 16.0)
+        sz = disp.admission_sizing({"ram_total_gb": 16.0, "mem_free_gb": 999.0})
+        self.assertEqual(sz["free_gb"], 16.0)
+        self.assertEqual(sz["slots"], int((16.0 - 1.28) // 0.35))
+        # Non-finite / NaN / non-positive reserve and gate fall back to the safe defaults.
+        for bad in (float("inf"), float("-inf"), float("nan"), "x", None, -5):
+            self.assertEqual(disp.reserve_gb_for({"devices": {"nuc2": {"reserve_gb": bad}}}, "nuc2"), 1.2)
+            self.assertEqual(disp._sanitize_gate(bad), 92.0)
+        for bad in (float("inf"), float("nan"), 200, -1, "x"):
+            sz = disp.admission_sizing({"ram": 50.0, "ram_total_gb": 16.0}, gate=bad)
+            self.assertEqual(sz["slots"], 19, bad)  # bad gate falls back to default 92
+        for bad in (float("inf"), float("nan"), -1, "x", None):
+            sz = disp.admission_sizing({"ram": 50.0, "ram_total_gb": 16.0}, reserve_gb=bad)
+            self.assertEqual(sz["reserve_gb"], 1.2, bad)
+            self.assertEqual(sz["slots"], 19, bad)
+        # A finite reserve above the worker's total RAM is bounded to the total (zero slots).
+        sz = disp.admission_sizing({"ram": 50.0, "ram_total_gb": 16.0}, reserve_gb=200)
+        self.assertEqual(sz["reserve_gb"], 16.0)
+        self.assertEqual(sz["slots"], 0)
+        self.assertFalse(sz["allowed"])
+        sz = disp.admission_sizing({"ram": 50.0, "ram_total_gb": 16.0}, reserved_gb=float("nan"))
+        self.assertEqual(sz["reserved_gb"], 0.0)
+        sz = disp.admission_sizing({"ram": 50.0, "ram_total_gb": 16.0}, reserved_gb=float("inf"))
+        self.assertEqual(sz["reserved_gb"], 0.0)
+
+
 def main():
     print("dispatcher copy:", STAGED)
     print("dispatcher.py bytes:", (STAGED / "device-router" / "dispatcher.py").stat().st_size)

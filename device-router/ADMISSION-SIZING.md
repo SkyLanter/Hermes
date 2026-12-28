@@ -43,20 +43,39 @@ covered jobs launched moments ago whose memory had not yet appeared in the live 
   previously failing `test_03` in `test_same_pass_launch.py`).
 - Failure paths (`launch()` push_brief failure, batch failure, failed worker read in
   `refresh_reports`, and `_set_report(name, None)`) call `_drop_report(name)`, which drops
-  only the cached report and never pops `reserved_gb`. Reservations are released only by an
-  observed free-RAM drop against a real, usable report (measured against the last usable
-  reading in `D.last_free_gb`, kept across dropped or unusable reports).
+  only the cached report and never pops `reserved_gb`.
+- Reservations are held per job (`D.job_res_gb`: job id -> device + outstanding GB) and
+  released two ways: (1) a free-RAM drop against a real usable report in `_set_report`, and
+  (2) when the job leaves running (`_release_job_reservation` on done, failed, needs-fix,
+  requeued, stalled, cancelled, dropped, paused; `_reconcile_job_reservations` in `_sizing`
+  catches any missed exit). A job that finishes early or uses less than its reservation
+  never leaks reservation.
+- The release baseline `D.last_free_gb` never rises while reservations are outstanding
+  (`min(base, new_free)`), so a RAM rise followed by a fall cannot release the same
+  reservation twice; the baseline resets once the reservation reaches zero.
+- `_set_report` derives the device `ram_total_gb` hint (arg or config) and passes the same
+  hint to `report_mem_gb` for both the new report and the previous baseline, so percent-only
+  reports release the right amount on 8 GB and 32 GB workers.
 - `report_has_ram_reading()` requires a finite `ram` percent or an explicit free-bytes field
   (`ram_avail_gb`/`mem_free_gb`/`free_gb`). `report_mem_gb()` raises `ValueError` on a report
   with no usable reading; `admission_sizing()` returns slots 0 / `allowed` False (`usable`
   False) and `can_take()` refuses with `no usable RAM reading`, so a partial report cannot
-  size a full burst.
+  size a full burst. `can_take()` and `has_live_worker()` never parse the raw `ram` field:
+  a report with free bytes and null/non-numeric `ram` sizes safely from the free bytes.
 - `admission_sizing()` clamps `job_ram_gb` to at least 0.05 GB inside the function (bad or
   non-positive values fall back/clamp, never ZeroDivisionError).
+- Input bounds: free-bytes fields are clamped to the worker's total RAM (`report_mem_gb`);
+  `reserve_gb` must be finite and positive (else the 1.2 GB floor) and is bounded by the
+  worker's total RAM; `gate` must be finite in (0, 100] (else 92%); `reserved_gb` NaN/Inf
+  counts as 0. `can_take()` uses the safe percent from `admission_sizing()`.
+- `has_live_worker()` returns True only when a running job can free RAM or a sized slot
+  exists; an idle worker at/over the gate returns False even with `wait_for_finish=True`.
 
 ## Tests
 
 - New: `device-router/tests/test_admission_sizing.py` (pure sizing calc, 1.2 GB reserve
-  floor, reservations, report bytes, live dispatch above the old 14 cap).
+  floor, reservations, report bytes, live dispatch above the old 14 cap; review-fix tests
+  11-21 cover missing/unparseable ram, failure-path reservation retention, total hints on
+  8/32 GB workers, wait_for_finish, job-exit release, oscillation baseline, input bounds).
 - Updated: existing tests that asserted the removed fixed 14 cap and "no reserve" rules
   (`test_parallel_dispatch.py`, `test_two_worker_memory_model.py`, `test_same_pass_launch.py`).
