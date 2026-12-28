@@ -89,19 +89,39 @@ function validCommitToken(v) {
 }
 
 function analyse({ body, reviews = [], comments = [], headSha = '' }) {
-  const sources = [{ kind: 'pull request body', text: body || '' }];
-  for (const r of reviews || []) if (r && r.body) sources.push({ kind: 'review', text: r.body });
-  for (const c of comments || []) if (c && c.body) sources.push({ kind: 'comment', text: c.body });
+  // The PR body is the fallback and comes first; reviews and comments share one
+  // timeline sorted by timestamp, so any review/comment verdict overrides the body.
+  const timeline = [];
+  for (const r of reviews || []) {
+    if (!r || !r.body) continue;
+    const state = String(r.state || '').toUpperCase();
+    if (state === 'DISMISSED' || state === 'PENDING') continue; // a dismissed review never counts
+    timeline.push({ kind: 'review', text: r.body, ts: String(r.submitted_at || r.submittedAt || '') });
+  }
+  for (const c of comments || []) if (c && c.body) timeline.push({ kind: 'comment', text: c.body, ts: String(c.created_at || c.createdAt || '') });
+  timeline.sort((a, b) => a.ts.localeCompare(b.ts));
+  const sources = [{ kind: 'pull request body', text: body || '', ts: '' }].concat(timeline);
 
-  const fields = {};
-  const where = {};
+  // One signature block is one source. Fields are never stitched across sources, so a
+  // later partial comment cannot rebind an old PASS to a new head SHA. The newest
+  // source that carries a non-placeholder Verdict is the signature that counts.
+  let chosen = null;
   for (const s of sources) {
     const parsed = parseFields(s.text);
+    const clean = {};
     for (const key of Object.keys(parsed)) {
-      const val = parsed[key];
-      if (isPlaceholder(val)) continue;
-      fields[key] = val;
-      where[key] = s.kind;
+      if (!isPlaceholder(parsed[key])) clean[key] = parsed[key];
+    }
+    const block = { kind: s.kind, fields: clean };
+    if (Object.prototype.hasOwnProperty.call(clean, 'verdict')) chosen = block;
+    else if (!chosen && Object.keys(clean).length) chosen = block;
+  }
+  const fields = {};
+  const where = {};
+  if (chosen) {
+    for (const key of Object.keys(chosen.fields)) {
+      fields[key] = chosen.fields[key];
+      where[key] = chosen.kind;
     }
   }
 
@@ -182,6 +202,11 @@ function selfTest() {
     ['no PT letters', { body: good.replace('2026-12-26 02:10 PT', '2026-12-26 02:10'), headSha: sha }, false],
     ['html comment ignored', { body: '<!-- Reviewer: Ghost\nSigned-off: Ghost -->\n' + good, headSha: sha }, true],
     ['signed-off-by label', { body: good.replace('Signed-off:', 'Signed-off-by:'), headSha: sha }, true],
+    ['dismissed review does not count', { body: '', reviews: [{ body: good, state: 'DISMISSED' }], headSha: sha }, false],
+    ['pending review does not count', { body: '', reviews: [{ body: good, state: 'PENDING' }], headSha: sha }, false],
+    ['newer FAIL review beats older PASS comment', { body: '', reviews: [{ body: good.replace('Verdict: PASS', 'Verdict: FAIL'), state: 'COMMENTED', submitted_at: '2026-12-27T10:00:00Z' }], comments: [{ body: good, created_at: '2026-12-27T09:00:00Z' }], headSha: sha }, false],
+    ['comment verdict overrides PR body signature', { body: good, comments: [{ body: good.replace('Verdict: PASS', 'Verdict: FAIL'), created_at: '2026-12-27T08:00:00Z' }], headSha: sha }, false],
+    ['newer PASS comment beats older FAIL review', { body: '', reviews: [{ body: good.replace('Verdict: PASS', 'Verdict: FAIL'), state: 'COMMENTED', submitted_at: '2026-12-27T09:00:00Z' }], comments: [{ body: good, created_at: '2026-12-27T10:00:00Z' }], headSha: sha }, true],
   ];
   let bad = 0;
   for (const [name, input, want] of cases) {
