@@ -1230,15 +1230,23 @@ class WakeEngine:
             return None
 
     def _scan_state_backup(self):
-        """Raw bytes of the scan state file before this poll's scan advances it, or None."""
+        """Raw bytes of the scan state file before this poll's scan advances it, or None.
+
+        (path, None) means the file is really absent, so a refused delivery removes the
+        state a fresh scan relied on. Any other read error (permission, IO, sharing
+        violation) returns None and skips restoration, so an existing but temporarily
+        unreadable state file is never deleted or restored over.
+        """
         path = self._scan_cfg().get("scan_state")
         if not path:
             return None
         path = Path(path)
         try:
             return path, path.read_bytes()
-        except OSError:
+        except FileNotFoundError:
             return path, None
+        except OSError:
+            return None
 
     def _restore_scan_state(self, backup):
         """Put the pre-scan state back so a retried delivery still sees the change it missed."""

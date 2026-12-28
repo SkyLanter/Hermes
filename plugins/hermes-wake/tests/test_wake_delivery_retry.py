@@ -10,6 +10,7 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -90,6 +91,53 @@ class DeliveryRetryScanTest(S.Base):
         before = Path(self.state).read_bytes()
         eng.poll(S.NOON + 301)
         self.assertEqual(Path(self.state).read_bytes(), before)
+
+    def test_backup_read_error_never_deletes_or_restores_scan_state(self):
+        # An existing but temporarily unreadable state file must never be treated as
+        # absent: a refused delivery skips restoration, so the file is kept as-is.
+        sink = Sink(ok=False)
+        eng = self.make_engine(sink)
+        eng.prime(S.NOON)
+        self.edit(self.results, "4/9", "5/9")
+        before = Path(self.state).read_bytes()
+        real_read_bytes = Path.read_bytes
+        state = Path(self.state).resolve()
+
+        def failing_read_bytes(self_path):
+            if self_path.resolve() == state:
+                raise PermissionError("simulated unreadable state file")
+            return real_read_bytes(self_path)
+
+        with mock.patch.object(Path, "read_bytes", failing_read_bytes):
+            self.assertIsNone(eng._scan_state_backup())
+            first = eng.poll(S.NOON + 300)
+            # A read failure is not missing-file evidence, so restoration is skipped.
+            eng._restore_scan_state(None)
+
+        self.assertFalse(first["fired"])
+        self.assertEqual(first.get("reason"), "timer")
+        self.assertEqual(first.get("suppressed"), "delivery_failed")
+        self.assertTrue(first.get("delivery_failed"))
+        self.assertTrue(Path(self.state).exists(), "unreadable state file was deleted")
+        after = Path(self.state).read_bytes()
+        self.assertNotEqual(after, before, "state file was restored over by the old bytes")
+
+    def test_missing_scan_state_still_deleted_after_refused_delivery(self):
+        # FileNotFoundError keeps the old behavior: a truly absent pre-scan state means
+        # the fresh scan created the file, so a refused delivery removes it again.
+        sink = Sink(ok=False)
+        eng = self.make_engine(sink)
+        eng.prime(S.NOON)
+        Path(self.state).unlink()
+        backup = eng._scan_state_backup()
+        self.assertEqual(backup, (Path(self.state), None))
+        self.edit(self.fleet, "NUC 3: online", "NUC 3: offline")
+        first = eng.poll(S.NOON + 300)
+        self.assertFalse(first["fired"])
+        self.assertEqual(first.get("reason"), "timer")
+        self.assertEqual(first.get("suppressed"), "delivery_failed")
+        self.assertTrue(first.get("delivery_failed"))
+        self.assertFalse(Path(self.state).exists(), "missing pre-scan state should be removed")
 
 
 if __name__ == "__main__":
