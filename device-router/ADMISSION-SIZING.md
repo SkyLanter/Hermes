@@ -113,6 +113,8 @@ covered jobs launched moments ago whose memory had not yet appeared in the live 
   input bounds; round 4 tests 28-32 cover invalid ledger timestamps, non-finite persisted
   reservations, total-hint rescale, running job with unusable report, and rise/fall/exit/fall
   release idempotence; round 5 tests 33-37 cover max_jobs zero cap, dropped-report baseline,
-  bool totals/job_ram_gb, idle dropped worker wait, and exact gate-boundary slot counts).
+  bool totals/job_ram_gb, idle dropped worker wait, and exact gate-boundary slot counts;
+  round 6 tests 38-41 cover malformed persisted device/gb, future timestamps, missing baseline
+  metadata, and the non-positive job_ram_gb fallback).
 - Updated: existing tests that asserted the removed fixed 14 cap and "no reserve" rules
   (`test_parallel_dispatch.py`, `test_two_worker_memory_model.py`, `test_same_pass_launch.py`).

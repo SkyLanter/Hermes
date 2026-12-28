@@ -319,7 +319,7 @@ def admission_sizing(rep, reserve_gb=RAM_RESERVE_GB, job_ram_gb=DEFAULT_JOB_RAM_
     # would raise ZeroDivisionError. Reject bool/non-finite/unparseable like job_ram_gb_for,
     # then clamp to the same 0.05 GB floor.
     jram = _config_number(job_ram_gb)
-    if jram is None:
+    if jram is None or jram <= 0:
         jram = DEFAULT_JOB_RAM_GB
     jram = max(0.05, jram)
     reserve = _sanitize_reserve(reserve_gb)
@@ -803,13 +803,21 @@ class D:
         for jid, ent in self.job_res_gb.items():
             if not isinstance(ent, dict):
                 continue
+            dev = ent.get("device")
+            if not isinstance(dev, str) or not dev:
+                continue  # unhashable/empty device would crash reserved_gb lookup
+            raw_gb = ent.get("gb")
+            if isinstance(raw_gb, bool):
+                continue
             try:
-                dev = ent.get("device"); gb = float(ent.get("gb") or 0.0)
+                gb = float(raw_gb or 0.0)
             except (AttributeError, TypeError, ValueError):
                 continue
             # Persisted state is untrusted input: skip non-finite/negative sizes so an inf or NaN
             # entry can never make reserved_gb infinite (and unreleasable).
-            if dev and math.isfinite(gb) and gb > 0:
+            if math.isfinite(gb) and gb > 0:
+                ent = dict(ent)
+                ent["gb"] = gb  # normalize the stored value for release/consume
                 clean_ledger[jid] = ent
                 self.reserved_gb[dev] = self.reserved_gb.get(dev, 0.0) + gb
         self.job_res_gb = clean_ledger
@@ -1363,7 +1371,12 @@ class D:
         if not ent:
             return 0.0
         name = ent.get("device")
-        amt = max(0.0, float(ent.get("gb") or 0.0))
+        try:
+            amt = float(ent.get("gb") or 0.0)
+        except (TypeError, ValueError):
+            amt = 0.0
+        if not math.isfinite(amt) or amt < 0:
+            amt = 0.0
         if name and amt > 0:
             res = getattr(self, "reserved_gb", None)
             if res is None:
@@ -1385,7 +1398,12 @@ class D:
         for jid, ent in list(ledger.items()):
             if ent.get("device") != name:
                 continue
-            gb = max(0.0, float(ent.get("gb") or 0.0))
+            try:
+                gb = float(ent.get("gb") or 0.0)
+            except (TypeError, ValueError):
+                gb = 0.0
+            if not math.isfinite(gb) or gb < 0:
+                gb = 0.0
             take = min(gb, left)
             if take <= 0:
                 continue
@@ -1415,7 +1433,8 @@ class D:
             # treat it as expired: a corrupted persisted entry must never hold a reservation forever.
             try:
                 tf = float(t)
-                expired = (not math.isfinite(tf)) or (now - tf) > RESERVATION_TTL_S
+                expired = ((not math.isfinite(tf)) or (now - tf) > RESERVATION_TTL_S
+                           or tf > now + 5.0)
             except (TypeError, ValueError):
                 expired = True
             if j is None or j.get("state") != "running" or expired:
@@ -1976,6 +1995,10 @@ class D:
                     prev_total, base = report_mem_gb(prev, hint)
                     prev_src = "bytes" if _explicit_free_gb(prev) is not None else "pct"
                     base_meta = {"total": prev_total, "src": prev_src}
+            if base is not None and not base_meta:
+                # Unknown baseline basis (legacy/manual state): do not release against it; the
+                # current reading becomes the new same-basis baseline.
+                base = None
             if base is not None:
                 # Keep both sides of the drop on the same total-RAM basis: a percent-derived
                 # baseline is rescaled when the device total/hint changes; an explicit-bytes
@@ -2273,6 +2296,8 @@ class D:
                     for j in queued:
                         if j["id"] in failed:
                             continue
+                        if deadline - time.monotonic() <= 0:
+                            return launches  # a slow refresh must not let a launch run past the deadline
                         c = live_cfg()
                         if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
                             return launches

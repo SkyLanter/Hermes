@@ -303,8 +303,8 @@ class ReviewFixTests(unittest.TestCase):
     def test_13_zero_or_negative_job_ram_gb_is_clamped_not_zero_division(self):
         for bad in (0, 0.0, -1.0):
             sz = disp.admission_sizing({"ram": 50.0, "ram_total_gb": 16.0}, job_ram_gb=bad)
-            self.assertEqual(sz["job_ram_gb"], 0.05)
-            self.assertEqual(sz["slots"], 134)  # 6.72 / 0.05
+            self.assertEqual(sz["job_ram_gb"], 0.35)
+            self.assertEqual(sz["slots"], 19)
             self.assertTrue(sz["allowed"])
         # Unparseable job_ram_gb falls back to the default 0.35 GB size.
         sz = disp.admission_sizing({"ram": 50.0, "ram_total_gb": 16.0}, job_ram_gb="x")
@@ -992,6 +992,69 @@ class MeasuredJobSizeTests(unittest.TestCase):
         self.assertFalse(ok, "no queued piece is admitted while at the gate: " + why)
         self.assertEqual(len([j for j in d.jobs.values() if j["state"] == "queued"]),
                          60 - len(env.running()))
+
+class Round6FixTests(unittest.TestCase):
+    """DeepSeek review findings on head 8138e71: malformed persisted device/gb, future
+    timestamps, missing baseline metadata, and job_ram_gb non-positive fallback."""
+
+    def _env(self, jobs=None):
+        env = Env(SizeModel(50.0, 0.35), jobs if jobs is not None else [])
+        self.addCleanup(env.close)
+        return env
+
+    def test_38_init_rejects_unhashable_device_and_bool_gb(self):
+        env = self._env([])
+        state = {
+            "jobs": {}, "last_launch": {},
+            "job_res_gb": {
+                "listdev": {"device": [], "gb": 0.35, "t": time.time()},
+                "dictdev": {"device": {}, "gb": 0.35, "t": time.time()},
+                "boolgb": {"device": "nuc2", "gb": True, "t": time.time()},
+                "strgb": {"device": "nuc2", "gb": "0.5", "t": time.time()},
+            },
+        }
+        (env.tmp / "base" / "dispatcher-state.json").write_text(
+            __import__("json").dumps(state), encoding="utf-8")
+        d2 = disp.D()
+        self.assertEqual(list(d2.job_res_gb.keys()), ["strgb"])
+        self.assertEqual(d2.job_res_gb["strgb"]["gb"], 0.5)
+        self.assertAlmostEqual(d2.reserved_gb["nuc2"], 0.5, places=6)
+
+    def test_39_release_and_consume_defensive_on_bad_gb(self):
+        env = self._env([])
+        d = env.d
+        d.job_res_gb = {"bad": {"device": "nuc2", "gb": "oops"}}
+        d.reserved_gb = {"nuc2": 0.5}
+        self.assertEqual(d._release_job_reservation("bad"), 0.0)
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.5, places=6)
+        d.job_res_gb = {"bad": {"device": "nuc2", "gb": "oops"}}
+        d._consume_job_reservations("nuc2", 0.5)
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.5, places=6)
+
+    def test_40_reconcile_expires_future_timestamp(self):
+        env = self._env([])
+        d, cfg = env.d, env.cfg
+        j = mkjob("fut")
+        j["state"] = "running"
+        d.jobs["fut"] = j
+        d._reserve_for_job(cfg, j, "nuc2")
+        d.job_res_gb["fut"]["t"] = time.time() + 10000.0
+        d._reconcile_job_reservations()
+        self.assertNotIn("nuc2", d.reserved_gb)
+        self.assertNotIn("fut", d.job_res_gb)
+
+    def test_41_set_report_missing_meta_no_release(self):
+        env = self._env([])
+        d = env.d
+        d.last_free_gb = {"nuc2": 8.0}
+        d.last_free_meta = {}
+        d.reserved_gb = {"nuc2": 0.70}
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 7.0})
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.70, places=6)
+        self.assertAlmostEqual(d.last_free_gb["nuc2"], 7.0, places=6)
+        self.assertEqual(d.last_free_meta["nuc2"]["src"], "bytes")
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 6.65})
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.35, places=6)
 
 
 def main():
