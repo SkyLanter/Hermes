@@ -55,29 +55,36 @@ DEFAULTS = dict(E.DEFAULTS, **{
 
 
 MSG_DEDUPE_SECONDS = 10.0
-
+# The gateway hook records the message when it arrives; the LLM hook reuses that id even
+# if the message waited longer than the duplicate window (for example behind an active turn).
+MSG_PAIR_SECONDS = 300.0
 
 _MSG_RECENT_EVENTS = {}
 
 
-def _msg_event_id(text, now=None, recent=None):
+def _msg_event_id(text, now=None, recent=None, role="gateway"):
     """Event id for one Boss message.
 
-    The gateway and LLM hooks fire for the same message seconds apart and must share an
-    id (recent maps text hash -> (first_seen_ts, event_id) for MSG_DEDUPE_SECONDS). The
-    same words sent again later get a fresh id, so a repeated "todo" or "subs" still
-    nudges instead of being dropped forever by a pure content hash. When no recent map
-    is passed, a module-level map is used so one-argument callers still dedupe.
+    The gateway hook (role="gateway") creates the id and the LLM hook (role="llm") reuses
+    and claims it, so the two hooks share an id even when the LLM hook runs more than the
+    10 s duplicate window later (recent maps text hash -> (first_seen_ts, event_id, claimed)).
+    A repeated gateway receipt of the same text after the earlier id was claimed, or later
+    than MSG_DEDUPE_SECONDS, gets a fresh id, so "todo" or "subs" sent again still nudges.
+    When no recent map is passed, a module-level map is used so one-argument callers still
+    dedupe.
     """
     h = hashlib.sha256(str(text).encode("utf-8", "replace")).hexdigest()[:12]
     now = time.time() if now is None else float(now)
     if recent is None:
         recent = _MSG_RECENT_EVENTS
     hit = recent.get(h)
-    if hit and (now - hit[0]) < MSG_DEDUPE_SECONDS:
+    if role == "llm" and hit and not hit[2] and (now - hit[0]) < MSG_PAIR_SECONDS:
+        recent[h] = (hit[0], hit[1], True)
+        return hit[1]
+    if role != "llm" and hit and not hit[2] and (now - hit[0]) < MSG_DEDUPE_SECONDS:
         return hit[1]
     ev = "boss_message:%s:%d" % (h, int(now * 1000))
-    recent[h] = (now, ev)
+    recent[h] = (now, ev, role == "llm")
     if len(recent) > 64:
         for key in sorted(recent, key=lambda k: recent[k][0])[:len(recent) - 64]:
             recent.pop(key, None)
@@ -169,7 +176,7 @@ def register(ctx):
             text = user_message if isinstance(user_message, str) else ""
             if text and not text.lstrip().startswith(WAKE_PREFIX) and platform not in ("subagent", "cron"):
                 engine.set_turn_active(True)
-                engine.nudge(_msg_event_id(text, recent=recent_messages), "boss message")
+                engine.nudge(_msg_event_id(text, recent=recent_messages, role="llm"), "boss message")
         except Exception:
             pass
         return None

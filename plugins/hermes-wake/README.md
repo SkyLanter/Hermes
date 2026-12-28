@@ -82,14 +82,19 @@ What is new and what is a guard on existing behavior:
    Keys are recorded only after a successful delivery, so a refused wake is retried. A
    snapshot flag key is cleared when the flag turns off, so true -> false -> true wakes
    again. A new due item, a changed finished-report item, or a new flag still wakes once.
-4. New fix: Boss message event ids use a 10 s dedupe window per text hash plus a timestamp
-   nonce, so the gateway and LLM hooks for one message still share an id, while the same
-   word sent again later ("todo", "subs") is a new event instead of a permanent duplicate
-   (main's pure content hash dropped repeats forever). One-argument calls use a
-   module-level cache, which prunes to the 64 newest entries.
-5. Regression tests: `tests/test_wake_event_reporting.py` (19 cases). On main before the
-   fix, the 4 quiet-hours repeat tests and the 2 boss-message tests fail; the deferred and
-   burst tests pass on main too and guard that behavior from regressing.
+4. New fix: Boss message event ids use a 10 s duplicate window per text hash plus a
+   timestamp nonce. The gateway hook creates the id and the LLM hook reuses and claims it,
+   so the two hooks share an id even when the LLM hook runs more than 10 s later (pairing
+   window 300 s). A repeated gateway receipt of the same word after the earlier id was
+   claimed, or later than 10 s, gets a fresh id, so "todo" or "subs" sent again is a new
+   event instead of a permanent duplicate (main's pure content hash dropped repeats
+   forever). One-argument calls use a module-level cache, which prunes to the 64 newest
+   entries.
+5. Regression tests: `tests/test_wake_event_reporting.py` (21 cases). On main before the
+   fix, 8 fail and 7 error (the quiet-exemption repeat, changed-item, snapshot-flag,
+   session-note, trim and boss-message cases); the other 6 pass on main too (deferred
+   handoff, cooldown retry, burst, consumed direct/boss_message/timer nudge, duplicate
+   logged once, failed-delivery retry) and guard that behavior from regressing.
 
 ## Main chat turn path speed (PR speed/wake-turn-path, staged only)
 

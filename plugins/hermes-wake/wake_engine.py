@@ -956,13 +956,15 @@ def quiet_exemption_entries(note, snapshot, nudge_detail="", today=None):
                 entries.append(("quiet_exemption:finished_report",
                                 "bg:%s:%s" % (getattr(b, "id", ""), _sha(text, 12))))
         for sn in getattr(note, "session_notes", []) or []:
-            # Key each matching line, not the whole note body: an unrelated append (for
-            # example the engine's own "(wake)" note) must not change the key and re-wake.
+            # Key each matching line with its session note heading, not the whole note
+            # body: an unrelated append (for example the engine's own "(wake)" note) must
+            # not change the key, but the same line in a later session note is a new source.
+            heading = str(getattr(sn, "heading", ""))
             for line in getattr(sn, "body", []) or []:
                 line_text = str(line)
                 if "finished report" in line_text.lower():
                     entries.append(("quiet_exemption:finished_report",
-                                    "session:" + _sha(line_text.strip(), 16)))
+                                    "session:%s:%s" % (_sha(heading, 12), _sha(line_text.strip(), 16))))
         for todo in getattr(note, "todos", []) or []:
             due = str(getattr(todo, "due", "none"))
             status = str(getattr(todo, "status", "open"))

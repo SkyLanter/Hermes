@@ -110,6 +110,8 @@ class DeferredEventTest(EventBase):
                          snapshot_provider=lambda c: dict(self.snap), state_path=str(self.dir / "s.json"))
         e.poll()
         e.set_turn_active(True, now[0])
+        e.nudge("direct:x", "x")
+        self.assertEqual(e.pending[-1]["kind"], "direct")
         e.nudge("boss_message:x", "x")
         e.pending[-1]["kind"] = "boss_message"
         e.nudge("timer:1", "1")
@@ -118,6 +120,7 @@ class DeferredEventTest(EventBase):
         out = e.poll()
         self.assertFalse(out["fired"])
         self.assertEqual(out["suppressed"], "turn_active")
+        self.assertEqual(e.pending, [], "consumed direct/boss_message/timer nudges must not stay pending")
         e.set_turn_active(False)
         now[0] += 60
         again = e.poll()
@@ -365,6 +368,28 @@ class QuietExemptionRepeatTest(EventBase):
             self.assertFalse(out["fired"], "engine wake write-back must not re-trigger the exemption")
         self.assertEqual(len(self.sink.calls), 1)
 
+    def test_same_session_line_in_a_new_session_note_wakes_once(self):
+        note = WN.load_note(self.note_path, now=datetime(2026, 12, 25, 22, 0, tzinfo=PACIFIC)).note
+        WN.append_session_note(note, "2026-12-25 21:00 PT (wake)", ["- did: finished report sent"])
+        WN.save_note(self.note_path, note, now=datetime(2026, 12, 25, 22, 0, tzinfo=PACIFIC))
+        now = [pt_ts(23, 30)]
+        e = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
+                         snapshot_provider=lambda c: dict(self.snap), state_path=str(self.dir / "s.json"))
+        e.poll()
+        now[0] += 300
+        self.assertTrue(e.poll()["fired"])
+        now[0] += 300
+        self.assertFalse(e.poll()["fired"])
+        note = WN.load_note(self.note_path, now=datetime(2026, 12, 26, 23, 40, tzinfo=PACIFIC)).note
+        WN.append_session_note(note, "2026-12-26 21:00 PT (wake)", ["- did: finished report sent"])
+        WN.save_note(self.note_path, note, now=datetime(2026, 12, 26, 23, 40, tzinfo=PACIFIC))
+        e.last_note_hash = e.notes.note_hash(e.notes.read(now[0])[0])
+        now[0] += 300
+        second = e.poll()
+        self.assertTrue(second["fired"], "same line in a later session note is a new exemption source")
+        self.assertIn("quiet_exemption:finished_report", second["changes"])
+        self.assertEqual(len(self.sink.calls), 2)
+
     def test_trim_evicts_oldest_key_not_alphabetical_first(self):
         make_note(self.note_path, background=[
             WN.BackgroundItem(id="bg-fin", date="2026-12-25", kind="reminder",
@@ -424,6 +449,17 @@ class BossMessageEventIdTest(unittest.TestCase):
         self.assertEqual(a, same)
         edge = W._msg_event_id("subs", now=1000.0 + W.MSG_DEDUPE_SECONDS, recent=recent)
         self.assertNotEqual(a, edge, "an id at exactly the window edge is a new event")
+
+    def test_llm_hook_reuses_gateway_id_after_long_delay_and_repeat_is_new(self):
+        W = self.load_plugin()
+        recent = {}
+        g = W._msg_event_id("todo", now=1000.0, recent=recent, role="gateway")
+        l = W._msg_event_id("todo", now=1030.0, recent=recent, role="llm")
+        self.assertEqual(g, l, "LLM hook must reuse the gateway id even more than 10 s later")
+        g2 = W._msg_event_id("todo", now=1040.0, recent=recent, role="gateway")
+        l2 = W._msg_event_id("todo", now=1042.0, recent=recent, role="llm")
+        self.assertNotEqual(g, g2, "a repeated gateway receipt is a new Boss message")
+        self.assertEqual(g2, l2)
 
     def test_cache_prunes_to_64_entries(self):
         W = self.load_plugin()
