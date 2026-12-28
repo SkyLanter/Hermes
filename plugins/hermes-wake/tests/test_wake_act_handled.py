@@ -1,6 +1,7 @@
 """WakeActor handled retention: a persistent handled condition is skipped, lower-priority
 work behind it is still acted on, and handled keys are kept per condition until gone."""
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -80,6 +81,36 @@ class WakeActorHandledTest(unittest.TestCase):
         self.assertEqual(todo[:2], ("retry", "job-2"))
         actor.handled.add("retry:job-2")
         self.assertIsNone(actor.pick(s, info))
+
+    def test_second_inbox_handoff_picked_after_first_is_handled(self):
+        with tempfile.TemporaryDirectory() as d:
+            inbox = Path(d)
+            (inbox / "handoff-1.json").write_text("{}", encoding="utf-8")
+            (inbox / "handoff-2.json").write_text("{}", encoding="utf-8")
+            calls = []
+            actor = A.WakeActor(act=lambda k, t: calls.append((k, t)) or True,
+                                playbook_text="# playbook\n", inbox_dir=str(inbox))
+            out = actor.tick(snap(), None, now=PT1400)
+            self.assertEqual(out["action"]["target"], "handoff-1")
+            out = actor.tick(snap(), None, now=PT1400 + 120)
+            self.assertEqual(out["action"]["target"], "handoff-2")
+            out = actor.tick(snap(), None, now=PT1400 + 240)
+            self.assertFalse(out["acted"])
+            self.assertEqual(calls, [("dispatch", "handoff-1"), ("dispatch", "handoff-2")])
+
+    def test_second_todo_picked_after_first_is_handled(self):
+        calls = []
+        actor = A.WakeActor(act=lambda k, t: calls.append((k, t)) or True, playbook_text="# playbook\n")
+        todos = [type("Todo", (), {"id": "t-1", "status": "open"})(),
+                 type("Todo", (), {"id": "t-2", "status": "open"})()]
+        note = type("Note", (), {"todos": todos})()
+        out = actor.tick(snap(), note, now=PT1400)
+        self.assertEqual(out["action"]["target"], "t-1")
+        out = actor.tick(snap(), note, now=PT1400 + 120)
+        self.assertEqual(out["action"]["target"], "t-2")
+        out = actor.tick(snap(), note, now=PT1400 + 240)
+        self.assertFalse(out["acted"])
+        self.assertEqual(calls, [("start_next_todo", "t-1"), ("start_next_todo", "t-2")])
 
 
 if __name__ == "__main__":

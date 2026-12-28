@@ -185,8 +185,8 @@ class WakeActor:
             if st in ("queued", "pending", "waiting"):
                 out.append(("dispatch", jid, "job %s is queued" % jid))
         inbox = info.get("inbox") or []
-        if inbox:
-            out.append(("dispatch", inbox[0][:-5] if inbox[0].endswith(".json") else inbox[0],
+        for name in inbox:
+            out.append(("dispatch", name[:-5] if name.endswith(".json") else name,
                         "inbox handoff waiting"))
         queued = 0
         try:
@@ -199,8 +199,8 @@ class WakeActor:
             any(w in st for w in ACTIVE_WORDS) for st in jobs.values())
         todos = info.get("todos") or []
         if todos and not busy:
-            t0 = todos[0]
-            out.append(("start_next_todo", str(getattr(t0, "id", "todo")), "open todo, nothing is busy"))
+            for t in todos:
+                out.append(("start_next_todo", str(getattr(t, "id", "todo")), "open todo, nothing is busy"))
         return out
 
     def pick(self, snapshot, info):
