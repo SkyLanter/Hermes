@@ -434,6 +434,65 @@ class QuietExemptionRepeatTest(EventBase):
         self.assertIn("quiet_exemption:finished_report", second["changes"])
         self.assertEqual(len(self.sink.calls), 2)
 
+    def test_overdue_todo_wakes_again_on_the_next_night(self):
+        make_note(self.note_path, todos=[
+            WN.Todo(id="t-old", title="old overdue", priority="P1", boss_set=True,
+                    boss_priority_raw="today", due="2026-12-01", status="open"),
+        ])
+        now = [pt_ts(23, 30)]
+        e = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
+                         snapshot_provider=lambda c: dict(self.snap), state_path=str(self.dir / "s.json"))
+        e.poll()
+        now[0] += 300
+        first = e.poll()
+        self.assertTrue(first["fired"])
+        self.assertIn("quiet_exemption:due_item", first["changes"])
+        now[0] += 300
+        self.assertFalse(e.poll()["fired"], "same night: the overdue todo must not wake again")
+        # Next night (Dec 26 PT): the still-open overdue todo gets one wake again.
+        now[0] = pt_ts(23, 30, day=26)
+        second_night = e.poll()
+        self.assertTrue(second_night["fired"], "a still-open overdue todo wakes on the next night")
+        self.assertIn("quiet_exemption:due_item", second_night["changes"])
+        now[0] += 300
+        self.assertFalse(e.poll()["fired"], "second night: at most once per night")
+        self.assertEqual(len(self.sink.calls), 2)
+
+    def test_popped_snapshot_flag_persists_across_reload(self):
+        class PopOnlyEngine(E.WakeEngine):
+            def _suppressed(self, *args, **kwargs):
+                # Isolate the pop save: no later quiet-hours save can mask a missing one.
+                return {"fired": False, "suppressed": "quiet_hours", "changes": [],
+                        "reason": "timer", "at": "", "injected": False, "hidden": True,
+                        "sink_calls": self.sink_calls}
+
+        snap = dict(self.snap, quiet_exempt={"finished_report": True})
+        state = str(self.dir / "s.json")
+        now = [pt_ts(23, 30)]
+        e = PopOnlyEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
+                          snapshot_provider=lambda c: dict(snap), state_path=state)
+        e.poll()
+        now[0] += 300
+        self.assertTrue(e.poll()["fired"], "flag true wakes once")
+        # Flag turns off: the key is popped and saved right away (reset the hyper
+        # baseline so the flag toggle itself is not what wakes).
+        snap.pop("quiet_exempt")
+        e.hyper_state = {}
+        now[0] += 300
+        self.assertFalse(e.poll()["fired"])
+        saved = json.loads(Path(state).read_text(encoding="utf-8"))["quiet_exempt_seen"]
+        self.assertNotIn("flag:finished_report", saved, "flag pop must be persisted at once")
+        # Reload with the flag true again: true -> false -> true must wake again.
+        snap["quiet_exempt"] = {"finished_report": True}
+        now[0] += 300
+        e2 = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
+                          snapshot_provider=lambda c: dict(snap), state_path=state)
+        e2.hyper_state = {}
+        again = e2.poll()
+        self.assertTrue(again["fired"], "true -> false -> true must wake again after a reload")
+        self.assertIn("quiet_exemption:finished_report", again["changes"])
+        self.assertEqual(len(self.sink.calls), 2)
+
     def test_trim_evicts_oldest_key_not_alphabetical_first(self):
         make_note(self.note_path, background=[
             WN.BackgroundItem(id="bg-fin", date="2026-12-25", kind="reminder",

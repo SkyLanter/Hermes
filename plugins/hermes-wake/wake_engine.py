@@ -937,6 +937,7 @@ def quiet_exemption_entries(note, snapshot, nudge_detail="", today=None):
     """
     entries = []
     today = today or date.today()
+    today_iso = today.isoformat()  # PT date: each due/bg/session source wakes at most once per night
     snap = snapshot if isinstance(snapshot, dict) else {}
     exempt = snap.get("quiet_exempt") or snap.get("exemptions") or {}
     if isinstance(exempt, dict):
@@ -954,7 +955,7 @@ def quiet_exemption_entries(note, snapshot, nudge_detail="", today=None):
             text = str(getattr(b, "text", ""))
             if "finished report" in text.lower():
                 entries.append(("quiet_exemption:finished_report",
-                                "bg:%s:%s" % (getattr(b, "id", ""), _sha(text, 12))))
+                                "bg:%s:%s:%s" % (getattr(b, "id", ""), _sha(text, 12), today_iso)))
         for sn in getattr(note, "session_notes", []) or []:
             # Key each matching line with its session note heading, not the whole note
             # body: an unrelated append (for example the engine's own "(wake)" note) must
@@ -964,7 +965,7 @@ def quiet_exemption_entries(note, snapshot, nudge_detail="", today=None):
                 line_text = str(line)
                 if "finished report" in line_text.lower():
                     entries.append(("quiet_exemption:finished_report",
-                                    "session:%s:%s" % (_sha(heading, 12), _sha(line_text.strip(), 16))))
+                                    "session:%s:%s:%s" % (_sha(heading, 12), _sha(line_text.strip(), 16), today_iso)))
         for todo in getattr(note, "todos", []) or []:
             due = str(getattr(todo, "due", "none"))
             status = str(getattr(todo, "status", "open"))
@@ -972,7 +973,7 @@ def quiet_exemption_entries(note, snapshot, nudge_detail="", today=None):
                 try:
                     if date.fromisoformat(due) <= today:
                         entries.append(("quiet_exemption:due_item",
-                                        "due:%s:%s" % (getattr(todo, "id", ""), due)))
+                                        "due:%s:%s:%s" % (getattr(todo, "id", ""), due, today_iso)))
                 except ValueError:
                     pass
     return entries
@@ -1282,11 +1283,18 @@ class WakeEngine:
         # A snapshot exemption flag that is off again must forget its key, so the flag
         # firing a second time later (true -> false -> true) wakes again.
         exempt_now = snap.get("quiet_exempt") or snap.get("exemptions") or {}
+        flagged = False
         if isinstance(exempt_now, dict):
             if not exempt_now.get("finished_report"):
-                self.quiet_exempt_seen.pop("flag:finished_report", None)
+                if self.quiet_exempt_seen.pop("flag:finished_report", None) is not None:
+                    flagged = True
             if not exempt_now.get("due_item"):
-                self.quiet_exempt_seen.pop("flag:due_item", None)
+                if self.quiet_exempt_seen.pop("flag:due_item", None) is not None:
+                    flagged = True
+        if flagged:
+            # Persist the pop now, so a restart cannot restore a flag key that was
+            # already cleared (true -> false -> true must wake again after a reload).
+            self._save_state()
 
         # quiet hours: timer suppressed unless exempt (finished report / due item / broken)
         if in_quiet_hours(now, self.cfg["quiet_start_hour"], self.cfg["quiet_end_hour"]):

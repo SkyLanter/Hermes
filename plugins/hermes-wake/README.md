@@ -74,14 +74,16 @@ What is new and what is a guard on existing behavior:
    (event, reason) instead of on every poll.
 2. Burst handling also already worked on main (the rest of a burst stayed in `pending`);
    kept as is and covered by a regression test.
-3. New fix: quiet-hour exemptions fire once per source. The engine stores the exemption
-   keys (todo id + due date, background item id + text hash, per matching session-note
-   line, snapshot flag) in `quiet_exempt_seen` in the state file in insertion order
-   (trim keeps the newest 512) and persists them across restart, so an old overdue todo
-   or a stale "finished report" note line no longer wakes every timer tick all night.
-   Keys are recorded only after a successful delivery, so a refused wake is retried. A
-   snapshot flag key is cleared when the flag turns off, so true -> false -> true wakes
-   again. A new due item, a changed finished-report item, or a new flag still wakes once.
+3. New fix: quiet-hour exemptions fire once per source per PT night. The engine stores the
+   exemption keys (todo id + due date + PT date, background item id + text hash + PT date,
+   per matching session-note line + PT date, snapshot flag) in `quiet_exempt_seen` in the
+   state file in insertion order (trim keeps the newest 512) and persists them across
+   restart, so an old overdue todo or a stale "finished report" note line no longer wakes
+   every timer tick all night, but a still-open overdue todo wakes once again on the next
+   night. Keys are recorded only after a successful delivery, so a refused wake is retried.
+   A snapshot flag key is cleared and saved when the flag turns off, so true -> false ->
+   true wakes again, even after a restart. A new due item, a changed finished-report item,
+   or a new flag still wakes once.
 4. New fix: Boss message event ids use a 10 s duplicate window per text hash plus a
    timestamp nonce. The gateway hook creates the id and the LLM hook reuses and claims it,
    so the two hooks share an id even when the LLM hook runs more than 10 s later (pairing
@@ -91,7 +93,7 @@ What is new and what is a guard on existing behavior:
    id). So "todo" or "subs" sent again is a new event instead of a permanent duplicate
    (main's pure content hash dropped repeats forever). One-argument calls use a
    module-level cache, which prunes to the 64 newest entries.
-5. Regression tests: `tests/test_wake_event_reporting.py` (25 cases). On main before the
+5. Regression tests: `tests/test_wake_event_reporting.py` (27 cases). On main before the
    fix, the quiet-exemption cases (repeat, changed item, snapshot flag, session note,
    trim) and the boss-message cases fail or error; the deferred, burst, consumed-nudge,
    duplicate-log, failed-delivery and bounded-log cases pass on main too and guard that
