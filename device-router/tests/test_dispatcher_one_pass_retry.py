@@ -266,6 +266,27 @@ class TestDispatcherRoutingUnit(unittest.TestCase):
         self.assertFalse(d._push_with_retry(cfg0, mkjob("j2"), "nuc2", cfg["devices"]["nuc2"], "j2__a1"))
         self.assertEqual(calls["n"], 1)
 
+    def test_20_nonzero_retry_delay_is_honored_between_bounded_tries(self):
+        cfg = make_cfg(launch_retries=2, launch_retry_delay_s=0.05, launch_cooldown_s=60)
+        env, d = self.make(cfg, [mkjob("j0")], {})
+        calls = {"n": 0}
+
+        def always_fail(name, dev, key, src):
+            calls["n"] += 1
+            env.pushes.append((name, key))
+            return False
+
+        env.push_fn = always_fail
+        t0 = time.monotonic()
+        ok = d._push_with_retry(cfg, d.jobs["j0"], "nuc2", cfg["devices"]["nuc2"], "j0__a1")
+        elapsed = time.monotonic() - t0
+        self.assertFalse(ok)
+        self.assertEqual(calls["n"], 3, "bounded to 1 + launch_retries tries")
+        self.assertGreaterEqual(elapsed, 0.09, "two 0.05s delays between three tries must be slept (%.3fs)" % elapsed)
+        self.assertLess(elapsed, 1.0, "delays are bounded, not a tight loop (%.3fs)" % elapsed)
+        self.assertIn("nuc2", d.push_cooldown, "non-zero cooldown recorded on the worker")
+        self.assertGreater(float(d.jobs["j0"].get("retry_after") or 0), time.time(), "non-zero retry_after on the piece")
+
 
 class TestDispatcherOnePassIntegration(unittest.TestCase):
     def make(self, cfg, jobs, rams):
