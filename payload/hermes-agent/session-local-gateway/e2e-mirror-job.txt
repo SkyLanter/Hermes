@@ -1,0 +1,9 @@
+Real session-local gateway on the session mirror (NUC2, 2026-12-28)
+mirror=C:\hermes\home.session-homes\session-1\home
+HERMES_HOME=<mirror>; HERMES_SESSION_GATEWAY_MIRROR=1
+PYTHONPATH=<work/patched-tree>;C:/hermes/payload/venv/Lib/site-packages
+cmd=python -m hermes_cli.main -p hermes-slave -z "Reply with exactly: MIRROR_OK" --reasoning low
+result: EXIT 0 elapsed 72.5
+OUT MIRROR_OK
+ERR (empty)
+gateway started on mirror: PID 944 python -m hermes_cli.main --profile default gateway run --quiet --idle-exit --sessions-only (session 1); stopped after the test; live gateway PID 13916 unchanged

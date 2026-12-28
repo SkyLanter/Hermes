@@ -1,0 +1,9 @@
+cmd=C:\hermes\payload\tools\python-3.14.9+20261021-win32-x64\python.exe -m hermes_cli.main -p hermes-slave -z Reply with exactly: E2E_OK --reasoning low
+tree=C:\AI\jobs-local\20261228-014509-o-bee023dba43c-p1s1r1__a2\work\patched-tree
+exit=0 elapsed=188.5s
+gateway_other_session_in_output=false
+--- stdout ---
+E2E_OK
+
+--- stderr ---
+
