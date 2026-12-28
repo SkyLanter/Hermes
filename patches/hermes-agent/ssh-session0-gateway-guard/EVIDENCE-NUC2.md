@@ -81,7 +81,7 @@ low -t ...`) run in desktop session 1 with the patched tree on PYTHONPATH:
     Ran 8 tests in 0.010s
     OK
 
-## Fix round 1 (Sonnet review), 2026-12-28 13:20 PT
+## Fix round 1 (Sonnet review), 2026-12-28 05:20 PT
 
 - Stop-side guard: `gateway_stop_guard.patch` adds `guarded_stop_then_replace()` to
   `gateway_runtime_start.py` and calls it from `hermes_cli/gateway.py::_cmd_restart` so the
