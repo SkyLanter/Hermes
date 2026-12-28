@@ -70,18 +70,9 @@ def is_forbidden(name, dev=None):
     selected, never contacted by the router, even if a config enables them under another key."""
     dev = dev or {}
 
-    def hit(n):
-        n = str(n or "").strip().lower()
-        if not n:
-            return False
-        # Strip a user@ prefix (ssh "user@host", "admin@host.lan"): match only the host part.
-        n = n.rsplit("@", 1)[-1]
-        if not n:
-            return False
-        compact = re.sub(r"[\s_]+", "-", n)
-        return bool(re.match(r"^(scar|acer)($|[.\-_])", compact))
-
-    return any(hit(n) for n in (name, dev.get("ssh"), dev.get("hostname")))
+    # Delegate to the alias matcher: strips user@, :port and matches word forms
+    # (scar, scar.lan, scar-pc, scar2, my-scar) while never matching scarlet.
+    return is_forbidden_alias(name, dev.get("ssh"), dev.get("hostname"))
 # The head NUC 1 device coordinates only and never takes a dispatched job.
 HEAD_DEVICES = {"nuc", "nuc1", "nuc-1", "nuc_1", "head"}
 for _d in (QUEUE, BASE / "inbox", DROPPED):

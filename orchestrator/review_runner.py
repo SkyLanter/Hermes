@@ -258,6 +258,35 @@ def run(plan_file, settings_file, out_file, runner=subprocess.run, check_cli=Non
     return body
 
 
+def unsupported(cfg):
+    """Why these reviewer settings must not be run, or None (shared guard)."""
+    return reviewer_slot.unsupported(cfg)
+
+
+def busy(reviews_dir):
+    """True when any review folder under reviews_dir is still marked running."""
+    d = Path(reviews_dir)
+    if not d.is_dir():
+        return False
+    for p in d.glob("*/status.json"):
+        try:
+            st = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        if isinstance(st, dict) and st.get("status") == "running":
+            return True
+    return False
+
+
+def launch(orchestrator_dir, plan, folders):
+    """Start a review gate for a finished plan when review_gate is present."""
+    try:
+        import review_gate
+    except ImportError:
+        return None
+    return review_gate.start(Path(orchestrator_dir), plan, folders)
+
+
 def start(root: Path, plan: dict, settings: dict, out_path: Path):
     """Default starter used by reviewer_gate: detached, returns at once."""
     out_path.parent.mkdir(parents=True, exist_ok=True)

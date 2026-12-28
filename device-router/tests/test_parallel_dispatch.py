@@ -1001,7 +1001,7 @@ class TestHeadGuardNUC1NeverTakesAJob(unittest.TestCase):
         (shared / "jrev" / "result.md").write_text("Self-score: 9.5/10\n", encoding="utf-8")
         (shared / "jrev" / "brief.md").write_text("brief\n", encoding="utf-8")
         disp.D.review(d, cfg2)
-        self.assertEqual(j["state"], "queued", "score 9.5 with no loop count must not pass the gate")
+        self.assertEqual(j["state"], "needs-fix", "score 9.5 with no loop count must not pass the gate")
         # With 5 loops stated it passes.
         j["state"] = "needs-review"
         (shared / "jrev" / "result.md").write_text("Self-score: 9.5/10\nCompleted 5 loops\n", encoding="utf-8")
@@ -1053,7 +1053,9 @@ class TestSelectionAudit(unittest.TestCase):
             "scarlet": {"ssh": "scarlet", "ram_gate_pct": 92, "max_jobs": None},
             "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None},
         }
-        env, d, cfg, _ = self.make(devices)
+        cfg = make_cfg(devices)
+        env, d, rep = self.make(cfg, [], {n: 50 for n in devices})
+        d.reports = self._reps({n: 50 for n in devices})
         for name in ("fast", "quick", "other", "scar-2", "scar2", "acer1", "mixed"):
             ok, why = d.can_take(cfg, name)
             self.assertFalse(ok, "%s is a Scar/Acer alias and must be refused" % name)
