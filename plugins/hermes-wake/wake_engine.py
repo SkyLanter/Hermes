@@ -1198,8 +1198,12 @@ class WakeEngine:
             return {"schema": "hermes-wake-snapshot/1", "error": f"snapshot failed: {exc}",
                     "sources": []}
 
-    def _scan(self, now):
-        """Run wake_signals.scan for this tick (persists its own state beside engine state)."""
+    def _scan(self, now, save=True):
+        """Run wake_signals.scan for this tick (persists its own state beside engine state).
+
+        save=False peeks without consuming milestones, so a nudge wake can include a scan
+        change in its prompt and only persist it after the wake is delivered.
+        """
         try:
             import wake_signals as _WS
         except Exception:
@@ -1208,7 +1212,7 @@ class WakeEngine:
         if self.state_path and not cfg.get("scan_state"):
             cfg["scan_state"] = str(self.state_path.with_name(self.state_path.stem + "-scan.json"))
         try:
-            return _WS.scan(cfg, now=float(now))
+            return _WS.scan(cfg, now=float(now), save=save)
         except Exception:
             return None
 
@@ -1449,6 +1453,14 @@ class WakeEngine:
                 changes.append("wake_note")
 
         changes = list(changes) or [f"nudge:{event_id or 'direct'}"]
+        if not is_timer:
+            # A nudge wake must carry any wake_signals change (for example a job state change)
+            # into the prompt; peek without saving, then persist only after delivery succeeds.
+            dec = self._scan(now, save=False)
+            if dec and dec.get("wake"):
+                scan_summary = str(dec.get("summary") or "resultwatch change")
+                if scan_summary not in changes:
+                    changes.append(scan_summary)
         if not is_timer and in_quiet_hours(now, self.cfg["quiet_start_hour"], self.cfg["quiet_end_hour"]):
             # Disclosed for review F1-1: direct nudge path adds the same quiet_exemption:broken
             # label the timer path already adds, so a broken change is never hidden by quiet hours.
@@ -1524,7 +1536,7 @@ class WakeEngine:
         # refresh baselines so our own write is not seen as a change next tick
         self.filter.commit(snapshot)
         if not is_timer:
-            self._scan(now)  # a nudge wake also consumes the scan milestones it delivered
+            self._scan(now, save=True)  # persist the scan milestones this nudge wake delivered
         self.guard.record_wake(now)
         self.last_note_hash = self.notes.note_hash(note)
         self.last_report_marker = marker
