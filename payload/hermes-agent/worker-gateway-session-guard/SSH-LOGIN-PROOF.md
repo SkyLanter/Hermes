@@ -68,3 +68,7 @@ WORKER_JOB_OK_20261227
 ```
 
 No `gateway_other_session` in output or stderr; the session-1 gateway PID 8248 stayed up.
+
+## Update after review fixes (2026-12-27 PT)
+
+`gateway_runtime_start.patch` now imports the guard as the top-level module `gateway_session_guard`, matching the neighboring `from hermes_dir_acl import ...` line, and `gateway_session_guard.py` is copied next to `hermes_dir_acl.py` at the hermes-agent root instead of into `hermes_cli/`. The guard behavior proven above (SSH login refused, 0 Popen calls) is unchanged. The unpatched/patched run above was recorded before this import-path fix.

@@ -2,8 +2,8 @@
 
 Run this file from inside an OpenSSH login (for example a throwaway local sshd on a free
 port, or a real ssh login to the worker), once with PYTHONPATH pointing at the unpatched
-hermes-agent tree and once at the patched tree (patch applied, gateway_session_guard.py in
-hermes_cli/). subprocess.Popen is replaced by a recorder, so NO daemon is ever launched; the
+hermes-agent tree and once at the patched tree (patch applied, gateway_session_guard.py next to
+hermes_dir_acl.py at the hermes-agent root, same top-level import style). subprocess.Popen is replaced by a recorder, so NO daemon is ever launched; the
 result says whether the module tried to spawn (old code: bug reproduced) or refused before any
 spawn (patched: outcome REFUSED, reason ssh_session_refused, popen_calls 0).
 
@@ -60,7 +60,10 @@ try:
 except Exception as exc:
     out["elevated_err"] = type(exc).__name__
 try:
-    import hermes_cli.gateway_session_guard as gsg
+    try:
+        import gateway_session_guard as gsg
+    except ImportError:
+        import hermes_cli.gateway_session_guard as gsg
     out["in_ssh"] = gsg.in_ssh_session()
     out["decision"] = {k: gsg.assess_gateway_start(home).get(k) for k in ("allowed", "reason")}
 except Exception as exc:

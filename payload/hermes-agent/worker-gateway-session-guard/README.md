@@ -46,22 +46,38 @@ Live evidence from NUC 2 (2026-12-27 PT):
     token-type rule so the admin ssh logon is caught; keeps the existing split-token
     `client_elevated` refusal.
   - `clear_stale_gateway_records(home, ...)`: removes `gateway.pid`, `gateway.lock` and
-    `gateway_state.json` only when their owner is provably gone (dead pid, recycled pid from a
-    start-time mismatch, invalid/empty record). A live owner is never removed.
+    `gateway_state.json` only when their owner is provably gone: liveness was positively
+    checked and the pid is dead, or the pid is alive but recycled (start-time mismatch). A live
+    or unknown owner is kept, a probe failure (`ImportError`, `OSError`, any probe error) is
+    treated as unknown, an unreadable record (transient `OSError`, locked or permission-denied)
+    is always kept, and a malformed record (empty, non-JSON, dict without a usable `pid`) is
+    cleared only when no other record in the home holds a live owner and any pid recoverable
+    from its text is positively dead. A live pid whose `start_time` cannot be compared as an
+    int (for example `"42.0"`) stays live.
+  - `assess_gateway_start(home, ...)`: fails closed: on Windows a session id or elevation fact
+    that could not be probed is unknown (`None`) and refuses the spawn
+    (`windows_session_unknown` / `windows_elevation_unknown`) instead of allowing an elevated
+    Default-token spawn.
   - `assess_gateway_start(home, ...)`: clears stale records, then returns
     `allowed/reason/detail`. A live owner in another logon session is reported as
     `gateway_other_session` (naming PID and session) instead of clearing a held lock or
-    spawning a competing gateway.
+    spawning a competing gateway. Unknown session/elevation facts refuse the spawn.
 - `gateway_runtime_start.patch`: applies to the deployed/upstream
   `hermes_cli/gateway_runtime_start.py` and calls `assess_gateway_start(profile_home)` at the top
   of `spawn_unmanaged_gateway`, raising `RuntimeStartError(reason, detail=...)` before any
-  spawn. An ssh client with a running user-session gateway still attaches through discovery; it
+  spawn. It imports the guard as a top-level module (`from gateway_session_guard import
+  assess_gateway_start`), matching the neighboring `from hermes_dir_acl import ...` line, so
+  `gateway_session_guard.py` is copied next to `hermes_dir_acl.py` at the hermes-agent root. An ssh client with a running user-session gateway still attaches through discovery; it
   only loses the ability to create a background-session gateway.
-- `test_gateway_session_guard.py`: 28 stdlib tests covering ssh-triggered start (session 0,
+- `test_gateway_session_guard.py`: 51 stdlib tests covering ssh-triggered start (session 0,
   elevated, type Default; and SSH env markers / sshd ancestors in any session) refused before
-  spawn, user-session start (allowed), stale-record recovery (dead, recycled, invalid, bare pid,
-  missing), live same-session owner kept, live other-session owner reported not cleared, and the
-  existing split-token refusal.
+  spawn, user-session start (allowed), stale-record recovery (dead, recycled, malformed with no
+  live owner, bare pid, missing), probe failures keep records (ImportError, OSError, None),
+  unreadable records kept, malformed records kept while a sibling record is live, float and
+  malformed `start_time` kept live, unknown session/elevation facts refused (fail closed), live
+  same-session owner kept, live other-session owner (or unprobeable owner session) reported
+  not cleared, and the existing
+  split-token refusal.
 - `ssh_login_repro.py`: manual real-SSH check. Run inside an OpenSSH login (a temp local sshd is
   fine) against an unpatched and patched HERMES_HOME copy; the unpatched module calls Popen for a
   gateway, the patched module raises `ssh_session_refused` with 0 spawn calls (subprocess.Popen
@@ -69,12 +85,25 @@ Live evidence from NUC 2 (2026-12-27 PT):
 
 ## Apply (when this change is approved to go live)
 
-From the hermes-agent checkout (or the deployed `C:\hermes\payload\hermes-agent`):
+The patch paths are `a/payload/hermes-agent/hermes_cli/gateway_runtime_start.py`, so `-p1` only
+matches from a root that contains `payload/hermes-agent/hermes_cli/gateway_runtime_start.py`.
+On the hermes-agent source tree / deployed `C:\hermes\payload\hermes-agent` use `-p3`, and copy
+`gateway_session_guard.py` next to `hermes_dir_acl.py` at the hermes-agent root (not into
+`hermes_cli/`), because the patch imports it as a top-level module like its neighbor
+`hermes_dir_acl`:
 
 ```sh
-patch -p1 < gateway_runtime_start.patch
-# copy gateway_session_guard.py into hermes_cli/
-cp worker-gateway-session-guard/gateway_session_guard.py hermes_cli/gateway_session_guard.py
+cd C:\hermes\payload\hermes-agent
+patch -p3 < <guard folder>\gateway_runtime_start.patch
+copy <guard folder>\gateway_session_guard.py .\gateway_session_guard.py
+```
+
+Or, from a repo/root that has `payload/hermes-agent/hermes_cli/gateway_runtime_start.py`:
+
+```sh
+patch -p1 < payload/hermes-agent/worker-gateway-session-guard/gateway_runtime_start.patch
+cp payload/hermes-agent/worker-gateway-session-guard/gateway_session_guard.py \
+   payload/hermes-agent/gateway_session_guard.py
 ```
 
 Existing stray session-0 gateways (if any are still alive) are not killed by this change; an
@@ -85,9 +114,11 @@ keeps them from coming back.
 
 ```sh
 python -m unittest discover -s payload/hermes-agent/worker-gateway-session-guard -p "test_*.py" -v
-# Ran 28 tests, OK
+# Ran 51 tests, OK
 
-git apply --check gateway_runtime_start.patch   # against deployed gateway_runtime_start.py: exit 0
+# against the deployed gateway_runtime_start.py (in C:\hermes\payload\hermes-agent):
+patch -p3 --dry-run < <guard folder>\gateway_runtime_start.patch
+# exit 0
 ```
 
 Real SSH login proof on NUC 3 (2026-12-27 21:36 PT, see `SSH-LOGIN-PROOF.md`): over a real

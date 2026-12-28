@@ -13,10 +13,13 @@ Stdlib only; no process is spawned and no live host state is touched.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gateway_session_guard as guard  # noqa: E402
@@ -225,14 +228,39 @@ class LiveOwnerTests(TempHome):
         self.assertEqual(decision["cleared"], [])
         self.assertTrue((self.home / "gateway.pid").exists())
 
-    def test_malformed_start_time_is_stale(self):
+    def test_malformed_start_time_is_kept(self):
+        # Review note 3: an alive pid whose start_time cannot be parsed as an int stays live.
         write_record(self.home, "gateway.pid", {"pid": 777, "start_time": "not-a-time"})
         decision = guard.assess_gateway_start(
             self.home, **SESSION1_USER, alive=lambda pid: True,
             process_start_time=lambda pid: 42, session_of=lambda pid: 1)
-        self.assertEqual(decision["cleared"], ["gateway.pid"])
-        self.assertFalse((self.home / "gateway.pid").exists())
-        self.assertTrue(decision["allowed"])
+        self.assertEqual(decision["cleared"], [])
+        self.assertEqual(decision["kept"], ["gateway.pid"])
+        self.assertTrue((self.home / "gateway.pid").exists())
+        self.assertEqual(decision["live_owner"],
+                         {"pid": 777, "session": 1, "other_session": False})
+
+    def test_float_start_time_string_is_kept(self):
+        # Review note 3: a float string such as "42.0" is not an int, so the record stays live.
+        write_record(self.home, "gateway.pid", {"pid": 777, "start_time": "42.0"})
+        self.assertEqual(
+            guard.record_verdict({"pid": 777, "start_time": "42.0"},
+                                 alive=lambda pid: True, process_start_time=lambda pid: 42),
+            ("live", 777))
+        decision = guard.assess_gateway_start(
+            self.home, **SESSION1_USER, alive=lambda pid: True,
+            process_start_time=lambda pid: 42, session_of=lambda pid: 1)
+        self.assertEqual(decision["cleared"], [])
+        self.assertEqual(decision["kept"], ["gateway.pid"])
+        self.assertTrue((self.home / "gateway.pid").exists())
+
+    def test_float_start_time_value_is_kept(self):
+        write_record(self.home, "gateway.pid", {"pid": 777, "start_time": 42.5})
+        decision = guard.assess_gateway_start(
+            self.home, **SESSION1_USER, alive=lambda pid: True,
+            process_start_time=lambda pid: 42, session_of=lambda pid: 1)
+        self.assertEqual(decision["cleared"], [])
+        self.assertTrue((self.home / "gateway.pid").exists())
 
 
 class ErrorPageTests(unittest.TestCase):
@@ -302,6 +330,220 @@ class SshLoginGuardTests(TempHome):
         self.assertIsNone(guard.gateway_spawn_refusal(platform="linux", ssh_session=False))
         self.assertEqual(guard.gateway_spawn_refusal(platform="linux", ssh_session=True),
                          guard.REASON_SSH_SESSION)
+
+
+class ProbeFailureTests(TempHome):
+    """Review note 1: a failed liveness probe is unknown, never 'dead'."""
+
+    def test_alive_probe_returns_none_keeps_record(self):
+        write_record(self.home, "gateway.pid", {"pid": 777, "start_time": 42})
+        write_record(self.home, "gateway.lock", {"pid": 777, "start_time": 42})
+        write_record(self.home, "gateway_state.json",
+                     {"pid": 777, "start_time": 42, "gateway_state": "running"})
+        decision = guard.assess_gateway_start(
+            self.home, **SESSION1_USER, alive=lambda pid: None,
+            process_start_time=lambda pid: None, session_of=lambda pid: 1)
+        self.assertEqual(decision["cleared"], [])
+        self.assertEqual(sorted(decision["kept"]), sorted(guard.RECORD_NAMES))
+        for name in guard.RECORD_NAMES:
+            self.assertTrue((self.home / name).exists())
+
+    def test_alive_probe_exception_keeps_record(self):
+        write_record(self.home, "gateway.pid", {"pid": 777, "start_time": 42})
+
+        def broken_alive(pid):
+            raise OSError("probe failed")
+
+        decision = guard.assess_gateway_start(
+            self.home, **SESSION1_USER, alive=broken_alive,
+            process_start_time=lambda pid: None, session_of=lambda pid: 1)
+        self.assertEqual(decision["cleared"], [])
+        self.assertEqual(decision["kept"], ["gateway.pid"])
+        self.assertTrue((self.home / "gateway.pid").exists())
+        self.assertEqual(guard.record_verdict(
+            {"pid": 777}, alive=broken_alive, process_start_time=lambda pid: None),
+            ("live", 777))
+
+    def test_default_alive_returns_none_on_import_error(self):
+        with mock.patch.dict(sys.modules, {"gateway.status": None}):
+            self.assertIsNone(guard._default_alive(12345))
+
+    def test_default_alive_returns_none_on_probe_error(self):
+        fake = types.ModuleType("gateway.status")
+
+        def broken(pid):
+            raise OSError("access denied")
+        fake._pid_exists = broken
+        with mock.patch.dict(sys.modules, {"gateway.status": fake}):
+            self.assertIsNone(guard._default_alive(12345))
+
+    def test_default_alive_returns_real_bool_when_checked(self):
+        fake = types.ModuleType("gateway.status")
+        fake._pid_exists = lambda pid: pid == 4242
+        with mock.patch.dict(sys.modules, {"gateway.status": fake}):
+            self.assertIs(guard._default_alive(4242), True)
+            self.assertIs(guard._default_alive(1), False)
+
+
+    def test_live_owner_with_unknown_session_is_refused(self):
+        write_record(self.home, "gateway.pid", {"pid": 9376, "start_time": 555})
+
+        def broken_session(pid):
+            raise OSError("session probe failed")
+
+        decision = guard.assess_gateway_start(
+            self.home, **SESSION1_USER, alive=lambda pid: True,
+            process_start_time=lambda pid: 555, session_of=broken_session)
+        self.assertFalse(decision["allowed"])
+        self.assertEqual(decision["reason"], guard.REASON_OTHER_SESSION_OWNER)
+        self.assertEqual(decision["cleared"], [])
+        self.assertTrue((self.home / "gateway.pid").exists())
+
+    def test_stated_platform_with_omitted_facts_refused(self):
+        decision = guard.assess_gateway_start(
+            self.home, platform="win32", alive=lambda pid: False,
+            process_start_time=lambda pid: None, session_of=lambda pid: None)
+        self.assertFalse(decision["allowed"])
+        self.assertEqual(decision["reason"], guard.REASON_SESSION_UNKNOWN)
+
+
+class UnreadableRecordTests(TempHome):
+    """Review note 2: an unreadable record (OSError/locked/permission denied) is kept."""
+
+    def test_unreadable_lock_file_is_kept(self):
+        (self.home / "gateway.lock").mkdir()  # read_text raises IsADirectoryError (OSError)
+        decision = guard.assess_gateway_start(
+            self.home, **SESSION1_USER, alive=lambda pid: False,
+            process_start_time=lambda pid: None, session_of=lambda pid: 1)
+        self.assertIn("gateway.lock", decision["kept"])
+        self.assertNotIn("gateway.lock", decision["cleared"])
+        self.assertTrue((self.home / "gateway.lock").exists())
+
+    def test_read_record_unreadable_is_kept(self):
+        write_record(self.home, "gateway.pid", {"pid": 777, "start_time": 42})
+        real_read = guard._read_record
+
+        def fake_read(path):
+            if Path(path).name == "gateway.pid":
+                return "unreadable", None, ""
+            return real_read(path)
+
+        with mock.patch.object(guard, "_read_record", side_effect=fake_read):
+            report = guard.clear_stale_gateway_records(
+                self.home, alive=lambda pid: False, process_start_time=lambda pid: None)
+        self.assertEqual(report["cleared"], [])
+        self.assertEqual(report["kept"], ["gateway.pid"])
+        self.assertTrue((self.home / "gateway.pid").exists())
+
+
+class MalformedRecordTests(TempHome):
+    """Review note 2: malformed lock/state cleared only when the owner is proven gone."""
+
+    def test_malformed_records_kept_while_sibling_record_live(self):
+        write_record(self.home, "gateway.pid", {"pid": 777, "start_time": 42})
+        write_record(self.home, "gateway.lock", "")
+        write_record(self.home, "gateway_state.json", {"gateway_state": "running"})
+        decision = guard.assess_gateway_start(
+            self.home, **SESSION1_USER, alive=lambda pid: True,
+            process_start_time=lambda pid: 42, session_of=lambda pid: 1)
+        self.assertEqual(decision["cleared"], [])
+        self.assertEqual(sorted(decision["kept"]), sorted(guard.RECORD_NAMES))
+        for name in guard.RECORD_NAMES:
+            self.assertTrue((self.home / name).exists())
+
+    def test_malformed_records_cleared_when_no_live_owner(self):
+        write_record(self.home, "gateway.lock", "")
+        write_record(self.home, "gateway_state.json", {"gateway_state": "running"})
+        decision = guard.assess_gateway_start(
+            self.home, **SESSION1_USER, alive=lambda pid: False,
+            process_start_time=lambda pid: None, session_of=lambda pid: 1)
+        self.assertEqual(sorted(decision["cleared"]),
+                         ["gateway.lock", "gateway_state.json"])
+        self.assertEqual(decision["kept"], [])
+        self.assertFalse((self.home / "gateway.lock").exists())
+        self.assertFalse((self.home / "gateway_state.json").exists())
+
+    def test_truncated_record_with_live_pid_is_kept(self):
+        (self.home / "gateway.pid").write_text('{"pid": 777, "start_time": 4', encoding="utf-8")
+        decision = guard.assess_gateway_start(
+            self.home, **SESSION1_USER, alive=lambda pid: True,
+            process_start_time=lambda pid: 42, session_of=lambda pid: 1)
+        self.assertEqual(decision["cleared"], [])
+        self.assertEqual(decision["kept"], ["gateway.pid"])
+        self.assertEqual(decision["live_owner"],
+                         {"pid": 777, "session": 1, "other_session": False})
+        self.assertTrue((self.home / "gateway.pid").exists())
+
+    def test_truncated_record_with_dead_pid_is_cleared(self):
+        (self.home / "gateway.pid").write_text('{"pid": 777, "start_time": 4', encoding="utf-8")
+        decision = guard.assess_gateway_start(
+            self.home, **SESSION1_USER, alive=lambda pid: False,
+            process_start_time=lambda pid: None, session_of=lambda pid: 1)
+        self.assertEqual(decision["cleared"], ["gateway.pid"])
+        self.assertFalse((self.home / "gateway.pid").exists())
+
+    def test_dict_without_pid_is_malformed(self):
+        write_record(self.home, "gateway_state.json", {"gateway_state": "running"})
+        self.assertEqual(guard._read_record(self.home / "gateway_state.json")[0], "invalid")
+
+
+class FailClosedFactsTests(TempHome):
+    """Review note 4: unknown session/elevation facts refuse the spawn (fail closed)."""
+
+    def test_missing_session_id_refused(self):
+        decision = guard.assess_gateway_start(
+            self.home, platform="win32", session_id=None, elevated=True, elevation_type=1,
+            alive=lambda pid: False, process_start_time=lambda pid: None,
+            session_of=lambda pid: 1)
+        self.assertFalse(decision["allowed"])
+        self.assertEqual(decision["reason"], guard.REASON_SESSION_UNKNOWN)
+
+    def test_missing_session_id_even_non_elevated_refused(self):
+        self.assertEqual(
+            guard.gateway_spawn_refusal(platform="win32", session_id=None, elevated=False,
+                                        elevation_type=3),
+            guard.REASON_SESSION_UNKNOWN)
+
+    def test_unknown_elevation_refused(self):
+        decision = guard.assess_gateway_start(
+            self.home, platform="win32", session_id=1, elevated=None, elevation_type=None,
+            alive=lambda pid: False, process_start_time=lambda pid: None,
+            session_of=lambda pid: 1)
+        self.assertFalse(decision["allowed"])
+        self.assertEqual(decision["reason"], guard.REASON_ELEVATION_UNKNOWN)
+
+    def test_elevated_default_token_with_unknown_elevation_type_refused(self):
+        self.assertEqual(
+            guard.gateway_spawn_refusal(platform="win32", session_id=1, elevated=True,
+                                        elevation_type=None),
+            guard.REASON_ELEVATION_UNKNOWN)
+
+    def test_assess_live_mode_with_unknown_facts_refused(self):
+        with mock.patch.object(guard, "current_facts", return_value={
+                "platform": "win32", "session_id": None, "elevated": None,
+                "elevation_type": None}):
+            decision = guard.assess_gateway_start(
+                self.home, ssh_session=False, alive=lambda pid: False,
+                process_start_time=lambda pid: None, session_of=lambda pid: None)
+        self.assertFalse(decision["allowed"])
+        self.assertEqual(decision["reason"], guard.REASON_SESSION_UNKNOWN)
+
+    @unittest.skipUnless(os.name == "nt", "Windows current_facts path")
+    def test_current_facts_probe_failure_is_unknown_not_permissive(self):
+        with mock.patch.dict(sys.modules, {
+                "hermes_platform.host": None, "hermes_dir_acl": None}):
+            facts = guard.current_facts()
+        self.assertEqual(facts, {"platform": "win32", "session_id": None,
+                                 "elevated": None, "elevation_type": None})
+        self.assertEqual(
+            guard.gateway_spawn_refusal(platform="win32", session_id=facts["session_id"],
+                                        elevated=facts["elevated"],
+                                        elevation_type=facts["elevation_type"]),
+            guard.REASON_SESSION_UNKNOWN)
+
+    def test_unknown_facts_remedy_mentions_desktop(self):
+        self.assertIn("signed-in user", guard.remedy_for(guard.REASON_SESSION_UNKNOWN))
+        self.assertIn("normal", guard.remedy_for(guard.REASON_ELEVATION_UNKNOWN))
 
 
 if __name__ == "__main__":

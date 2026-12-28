@@ -1,6 +1,6 @@
 --- a/payload/hermes-agent/hermes_cli/gateway_runtime_start.py
 +++ b/payload/hermes-agent/hermes_cli/gateway_runtime_start.py
-@@ -152,6 +152,14 @@
+@@ -152,6 +152,15 @@
      ``sessions_only``: with ``idle_exit``, the daemon starts no messaging platform and no cron ticker
      (the dashboard's session relay; ``gateway.run_sessions_only``).
      """
@@ -9,7 +9,7 @@
 +    # locks every signed-in user window and worker job out (gateway_other_session). Refuse any
 +    # SSH login and any Windows background logon session before any spawn, and clear a provably
 +    # stale gateway record/lock (dead or recycled pid only) on the way.
-+    from hermes_cli.gateway_session_guard import assess_gateway_start
++    from gateway_session_guard import assess_gateway_start
 +    decision = assess_gateway_start(profile_home)
 +    if not decision["allowed"]:
 +        raise RuntimeStartError(decision["reason"], detail=decision["detail"])

@@ -16,8 +16,10 @@ This module is the pure, stdlib-only policy used by the patched ``spawn_unmanage
   elevated, e.g. an administrator ssh login, whatever the token elevation type);
 * keep the existing upstream ``client_elevated`` refusal for an elevated split token;
 * safely clear a stale gateway record/lock (``gateway.pid``, ``gateway.lock``,
-  ``gateway_state.json``) only when its owner is provably gone: dead pid, recycled pid
-  (start-time mismatch), invalid/empty record. A live owner is never removed;
+  ``gateway_state.json``) only when its owner is provably gone: liveness was positively
+  checked and the pid is dead, or the pid is alive but recycled (start-time mismatch). A live
+  or unknown owner, an unreadable record, and a malformed record while any owner may be live
+  are never removed;
 * when a live owner exists in another Windows logon session (the legacy ssh-started gateway),
   refuse a competing spawn with ``gateway_other_session`` and name the pid/session instead of
   clearing a held lock.
@@ -30,6 +32,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -38,6 +41,8 @@ REASON_BACKGROUND_SESSION = "windows_service_session"
 REASON_CLIENT_ELEVATED = "client_elevated"
 REASON_OTHER_SESSION_OWNER = "gateway_other_session"
 REASON_SSH_SESSION = "ssh_session_refused"
+REASON_SESSION_UNKNOWN = "windows_session_unknown"
+REASON_ELEVATION_UNKNOWN = "windows_elevation_unknown"
 
 TOKEN_ELEVATION_TYPE_DEFAULT = 1  # hermes_dir_acl.TOKEN_ELEVATION_TYPE_DEFAULT (no split token)
 
@@ -164,10 +169,19 @@ def gateway_spawn_refusal(*, platform: str = "win32", session_id: int | None = N
         return REASON_SSH_SESSION
     if platform != "win32":
         return None
+    # Fail closed: a Windows session or elevation fact that could not be probed must never
+    # let an elevated Default-token ssh/service client spawn a session-0 gateway.
+    if session_id is None:
+        return REASON_SESSION_UNKNOWN
+    if elevated is None:
+        return REASON_ELEVATION_UNKNOWN
     if is_background_service_session(session_id=session_id, elevated=elevated):
         return REASON_BACKGROUND_SESSION
-    if elevated and elevation_type != TOKEN_ELEVATION_TYPE_DEFAULT:
-        return REASON_CLIENT_ELEVATED
+    if elevated:
+        if elevation_type is None:
+            return REASON_ELEVATION_UNKNOWN
+        if elevation_type != TOKEN_ELEVATION_TYPE_DEFAULT:
+            return REASON_CLIENT_ELEVATED
     return None
 
 
@@ -177,6 +191,17 @@ def remedy_for(reason: str, *, pid: int | None = None, owner_session: int | None
         return SSH_SESSION_REMEDY
     if reason == REASON_BACKGROUND_SESSION:
         return BACKGROUND_SESSION_REMEDY
+    if reason == REASON_SESSION_UNKNOWN:
+        return ("Hermes could not determine this process's Windows logon session, so it cannot "
+                "prove a gateway started here would run in the signed-in user's session. Start "
+                "Hermes from the signed-in user's desktop window, or let the Hermes_Gateway "
+                "logon task start the gateway in the user session; an ssh client can still "
+                "attach to that running gateway.")
+    if reason == REASON_ELEVATION_UNKNOWN:
+        return ("Hermes could not determine whether this process is elevated or its token "
+                "elevation type, so it cannot prove a gateway it starts would be reachable "
+                "from a normal window. Start Hermes from a normal (non-administrator) window "
+                "in the signed-in user's desktop session.")
     if reason == REASON_CLIENT_ELEVATED:
         return ("Hermes is running as administrator, and a gateway it started would run as "
                 "administrator too, which locks every normal Hermes window out of it. Start Hermes "
@@ -190,23 +215,32 @@ def remedy_for(reason: str, *, pid: int | None = None, owner_session: int | None
     return reason
 
 
-def _read_record(path: Path) -> tuple[str, dict | None]:
-    """('missing'|'unreadable'|'invalid'|'ok', record). A bare integer pid is a valid record."""
+def _read_record(path: Path) -> tuple[str, dict | None, str]:
+    """('missing'|'unreadable'|'invalid'|'ok', record, raw text).
+
+    A bare integer pid is a valid record; a dict is valid only with a usable ``pid``. The real
+    on-disk format is a JSON dict (``pid``, ``kind``, ``argv``, ``start_time``, ``hermes_home``,
+    ``pidns``; ``gateway_state.json`` adds ``gateway_state`` etc.), so anything else is malformed.
+    """
     try:
         raw = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
-        return "missing", None
+        return "missing", None, ""
     except OSError:
-        return "unreadable", None
+        return "unreadable", None, ""
     try:
         data = json.loads(raw)
     except (ValueError, TypeError):
-        return "invalid", None
+        return "invalid", None, raw
     if isinstance(data, int) and not isinstance(data, bool):
-        return "ok", {"pid": data}
-    if not isinstance(data, dict):
-        return "invalid", None
-    return "ok", data
+        record = {"pid": data}
+    elif isinstance(data, dict):
+        record = data
+    else:
+        return "invalid", None, raw
+    if _record_pid(record) is None:
+        return "invalid", None, raw
+    return "ok", record, raw
 
 
 def _record_pid(record: dict | None) -> int | None:
@@ -219,26 +253,69 @@ def _record_pid(record: dict | None) -> int | None:
     return pid if pid > 0 else None
 
 
+_PID_RE = re.compile(r'"pid"\s*:\s*(\d+)')
+
+
+def _salvage_pid(raw: str) -> int | None:
+    """Best-effort pid recovered from a malformed (for example truncated) record text."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if text.isdigit():
+        pid = int(text)
+        return pid if pid > 0 else None
+    match = _PID_RE.search(text)
+    if match:
+        pid = int(match.group(1))
+        return pid if pid > 0 else None
+    return None
+
+
+def _safe_alive(alive, pid: int) -> bool | None:
+    """True/False when liveness was positively checked, None when the probe failed."""
+    try:
+        value = alive(pid)
+    except Exception:
+        return None
+    if value is None:
+        return None
+    return bool(value)
+
+
 def record_verdict(record: dict | None, *, alive, process_start_time) -> tuple[str, int | None]:
     """('stale'|'live', pid) for one parsed record.
 
-    Stale only when the owner is provably gone: no valid pid, the pid is not alive, or the pid
-    is alive but its start time differs from the recorded one (PID recycled). When the live
-    start time cannot be read the record stays 'live' (never delete what we cannot prove dead).
+    Stale only when the owner is provably gone: the pid is positively checked and not alive, or
+    the pid is alive but its start time differs from the recorded one (PID recycled). A probe
+    failure (None or exception) is unknown and keeps the record. When the live start time or
+    the recorded start_time cannot be compared as ints, the record stays 'live' (never delete
+    what we cannot prove dead).
     """
     pid = _record_pid(record)
     if pid is None:
         return "stale", None
-    if not alive(pid):
+    live = _safe_alive(alive, pid)
+    if live is False:
         return "stale", pid
+    if live is None:
+        return "live", pid  # liveness unknown: keep
     recorded = record.get("start_time")
     if recorded is not None:
         try:
-            live = process_start_time(pid)
-            if live is not None and int(recorded) != int(live):
-                return "stale", pid
+            recorded_int = int(recorded)
         except (TypeError, ValueError):
-            return "stale", pid  # malformed start_time cannot identify a live owner
+            return "live", pid  # malformed start_time cannot identify a live owner
+        try:
+            actual = process_start_time(pid)
+        except Exception:
+            actual = None
+        if actual is not None:
+            try:
+                actual_int = int(actual)
+            except (TypeError, ValueError):
+                return "live", pid
+            if recorded_int != actual_int:
+                return "stale", pid
     return "live", pid
 
 
@@ -248,70 +325,114 @@ def clear_stale_gateway_records(home: str | Path, *, alive, process_start_time,
 
     Returns {'cleared': [file names], 'kept': [file names], 'live_owner': dict | None} where
     ``live_owner`` is {'pid', 'session', 'other_session'} for the first live record found.
-    Never removes gateway.pid, gateway.lock or gateway_state.json while their owner is live.
+    Never removes gateway.pid, gateway.lock or gateway_state.json while their owner is live or
+    unknown, never removes a record it could not read, and clears a malformed record only when
+    its owner is independently proven gone (no live owner among the home's other records, and
+    any pid recoverable from the malformed text is positively dead).
     """
     home = Path(home)
     cleared: list[str] = []
     kept: list[str] = []
     live_owner = None
+
+    def note_live(pid: int | None) -> None:
+        nonlocal live_owner
+        if live_owner is not None or pid is None:
+            return
+        try:
+            session = session_of(pid) if session_of is not None else None
+        except Exception:
+            session = None
+        # On Windows (own_session known) an owner whose session cannot be probed is treated as
+        # another session: never spawn a competing gateway on an unproven same-session owner.
+        other = own_session is not None and (session is None or session != own_session)
+        live_owner = {"pid": pid, "session": session, "other_session": bool(other)}
+
+    loaded = []
     for name in RECORD_NAMES:
         path = home / name
-        status, record = _read_record(path)
+        status, record, raw = _read_record(path)
         if status == "missing":
             continue
-        verdict, pid = ("stale", None) if status == "invalid" else record_verdict(
-            record, alive=alive, process_start_time=process_start_time)
-        if verdict == "stale":
-            try:
-                path.unlink()
-                cleared.append(name)
-            except FileNotFoundError:
-                pass
-            except OSError:
+        if status in ("unreadable", "invalid"):
+            loaded.append((name, path, status, None, raw))
+            continue
+        verdict, pid = record_verdict(record, alive=alive,
+                                      process_start_time=process_start_time)
+        loaded.append((name, path, verdict, pid, raw))
+        if verdict == "live":
+            note_live(pid)
+
+    def unlink(name: str, path: Path) -> None:
+        try:
+            path.unlink()
+            cleared.append(name)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            kept.append(name)
+
+    for name, path, status, pid, raw in loaded:
+        if status == "unreadable":
+            kept.append(name)  # transient/locked/permission-denied: never clear
+            continue
+        if status == "invalid":
+            if live_owner is not None:
+                kept.append(name)  # a live owner exists in this home: may be its lock/state
+                continue
+            salvage = _salvage_pid(raw)
+            if salvage is not None and _safe_alive(alive, salvage) is not False:
+                note_live(salvage)
                 kept.append(name)
+                continue
+            unlink(name, path)
+            continue
+        if status == "stale":
+            unlink(name, path)
             continue
         kept.append(name)
-        if live_owner is None and pid is not None:
-            session = session_of(pid) if session_of is not None else None
-            other = (session is not None and own_session is not None and session != own_session)
-            live_owner = {"pid": pid, "session": session, "other_session": bool(other)}
     return {"cleared": cleared, "kept": kept, "live_owner": live_owner}
 
 
 # ---- live Win32 probes (lazy imports; only used when a caller passes no test callbacks) ----
 
 def current_facts() -> dict:
-    """Best-effort (platform, session_id, elevated, elevation_type) for this process."""
+    """(platform, session_id, elevated, elevation_type) for this process.
+
+    On Windows a fact that cannot be probed is None (unknown), never a permissive default:
+    gateway_spawn_refusal refuses the spawn when session identity or elevation is unknown.
+    """
     if os.name != "nt":
-        return {"platform": "linux", "session_id": None, "elevated": False, "elevation_type": None}
+        return {"platform": "linux", "session_id": None, "elevated": None, "elevation_type": None}
     try:
         from hermes_platform.host import windows_session_id
         session_id = windows_session_id()
-    except (AttributeError, ImportError, OSError, TypeError, ValueError):
+    except Exception:
         session_id = None
     try:
         from hermes_dir_acl import process_elevation_type, process_is_elevated
         elevated = bool(process_is_elevated())
         elevation_type = process_elevation_type()
-    except (AttributeError, ImportError, OSError, TypeError, ValueError):
-        elevated, elevation_type = False, None
+    except Exception:
+        elevated, elevation_type = None, None
     return {"platform": "win32", "session_id": session_id, "elevated": elevated,
             "elevation_type": elevation_type}
 
 
-def _default_alive(pid: int) -> bool:
+def _default_alive(pid: int) -> bool | None:
+    """True/False when liveness was positively checked, None when the probe failed."""
     try:
         from gateway.status import _pid_exists
         return bool(_pid_exists(pid))
-    except (ImportError, OSError, TypeError, ValueError):
-        return False
+    except Exception:
+        return None
 
 
 def _default_process_start_time(pid: int):
     try:
         from gateway.status import _get_process_start_time
         return _get_process_start_time(pid)
-    except (ImportError, OSError, TypeError, ValueError):
+    except Exception:
         return None
 
 
@@ -321,7 +442,7 @@ def _default_session_of(pid: int):
     try:
         from gateway.runtime_bootstrap_windows import _session_of
         return _session_of(pid)
-    except (ImportError, AttributeError, OSError, TypeError, ValueError):
+    except Exception:
         return None
 
 
@@ -334,8 +455,8 @@ def assess_gateway_start(home: str | Path, *, platform: str | None = None,
     """Decision for spawning an unmanaged gateway for *home*.
 
     Clears provably stale records first, then refuses an SSH login, a background-session
-    client, a split-token elevated client, or a spawn while a live owner sits in another logon
-    session.
+    client, a split-token elevated client, an unknown Windows session/elevation fact (fail
+    closed), or a spawn while a live owner sits in another logon session.
 
     Returns {'allowed': bool, 'reason': str | None, 'detail': str | None,
              'cleared': [names], 'kept': [names], 'live_owner': dict | None}.
@@ -344,7 +465,7 @@ def assess_gateway_start(home: str | Path, *, platform: str | None = None,
     if live:
         facts = current_facts()
     else:  # caller stated the platform (tests, or a probe that already ran): no live import
-        facts = {"platform": platform, "session_id": None, "elevated": False, "elevation_type": None}
+        facts = {"platform": platform, "session_id": None, "elevated": None, "elevation_type": None}
     platform = facts["platform"] if platform is None else platform
     session_id = facts["session_id"] if session_id is None else session_id
     elevated = facts["elevated"] if elevated is None else elevated
