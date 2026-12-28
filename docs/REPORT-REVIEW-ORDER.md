@@ -1,7 +1,10 @@
 # Report review order: predone report, then DeepSeek 1214, then Sonnet 5.6
 
-`orchestrator/report_review_order.py` enforces one fixed order for every report
-and its reviews, on one head SHA:
+`orchestrator/report_review_order.py` is the order gate for one report and its reviews,
+on one head SHA. It is enforced inside the PR review loop engine
+(`orchestrator/pr_review_loop.py`), which consults the gate before every review dispatch
+and requires `check_merge_ready(state, live_head_sha)` before any merge; the CLI can
+also drive the gate by hand:
 
 ```
 report predone    non-empty report recorded with its sha256
@@ -32,20 +35,38 @@ done              merge-ready
    | `deepseek-1214` | `deepseek`, `deepseek-1214`, `deepseek-v4.1-flash-1214` | `deepseek-v4.1-flash-1214` |
    | `sonnet-5.6` | `sonnet`, `sonnet-5.6`, `sonnet-5-6`, `claude-sonnet-5-6` | `claude-sonnet-5-6` |
 
-   A `model`, if given, must be exactly the model in the table (case ignored). If
-   omitted, the table's model is recorded.
-5. **FAIL starts a new round.** The report must be predone again, then DeepSeek
+   `model` is required and must be exactly the model in the table (case ignored);
+   an omitted or different model is rejected. The table's model is never filled in
+   for an unverified verdict.
+5. **Every verdict names the report it reviewed.** A review must carry
+   `report_sha256` (the sha256 of the predone report) or `round` (the round number),
+   or both; both, when given, must match. A missing value, a wrong digest or an old
+   round (for example a late verdict from before a FAIL and a new report) is rejected
+   as stale, so a verdict cannot be stamped onto a report that replaced it.
+6. **FAIL starts a new round.** The report must be predone again, then DeepSeek
    reviews again, then Sonnet.
-6. **No duplicates, no swaps.** A reviewer answers once per round, and a predone
+7. **No duplicates, no swaps.** A reviewer answers once per round, and a predone
    report cannot be replaced until a FAIL or a new head SHA.
-7. **New head SHA resets the gate.** The report and all reviews are cleared;
+8. **New head SHA resets the gate.** The report and all reviews are cleared;
    `history` keeps the record.
-8. **Rejection changes nothing.** A rejected call raises `OrderError` and leaves
+9. **Rejection changes nothing.** A rejected call raises `OrderError` and leaves
    the state as it was.
 
 `check_merge_ready(state, head_sha=None)` returns `(ready, reasons)`. Loading and
 checking a state also verifies that its stage agrees with its report and reviews
 (SHA, model, report hash, order), so a damaged or edited file is not merge-ready.
+Pass the live branch head SHA every time; the CLI `check` command requires `--sha`.
+
+## Relation to `opus_review` then merge
+
+The loop engine's stages stay `deepseek_review`, `opus_review`, `merge`. Inside the
+loop the second reviewer slot is still keyed `opus` (and configured under `opus` in
+`reviewer.json`), but for this gate it is the Sonnet 5.6 reviewer: the slot's model
+must be `claude-sonnet-5-6` and each verdict must report that model. `deepseek_review`
+is the DeepSeek 1214 review of the predone report, `opus_review` is the Sonnet 5.6
+review on the same head SHA and the same report, and `merge` requires
+`check_merge_ready(gate_state, live_head_sha)` in addition to the existing merge gate
+(checks, Boss OK on the head SHA).
 
 ## State file (`hermes-report-review-order/1`)
 
@@ -76,16 +97,21 @@ writer at a time per state file.
 python orchestrator/report_review_order.py new    --state S --sha <40hex>
 python orchestrator/report_review_order.py report --state S --file result.md [--sha <40hex>]
 python orchestrator/report_review_order.py review --state S --reviewer deepseek|sonnet \
-       --verdict PASS|FAIL --sha <40hex> [--findings TEXT] [--model NAME]
+       --verdict PASS|FAIL --sha <40hex> --model <exact model> \
+       [--report-sha256 <64hex>] [--round N] [--findings TEXT]
 python orchestrator/report_review_order.py status --state S [--sha <40hex>]
-python orchestrator/report_review_order.py check  --state S [--sha <40hex>]
+python orchestrator/report_review_order.py check  --state S --sha <40hex>
 ```
 
 - `new` creates the state. On an existing state, a different SHA resets the gate
   and the same SHA changes nothing. **Run it whenever the branch head moves.**
+- `review` requires `--model` (no default) and at least one of `--report-sha256`
+  or `--round`; a verdict without them or with a mismatching value is rejected.
 - `status` and `check` take the live branch head in `--sha`; a state for another
-  SHA is then not merge-ready.
-- `check` exits 0 when merge-ready and 1 when not.
+  SHA is then not merge-ready. `check` requires `--sha`, so a stale state cannot
+  pass by omission.
+- `check` exits 0 when merge-ready and 1 when not; a missing required option exits 2
+  with the argparse usage error.
 - Rejections and unreadable files exit 2 with `{"ok": false, "error": "..."}` on
   stderr.
 
@@ -96,3 +122,7 @@ The gate reads no git data itself: the caller supplies the head SHA.
 ```
 python -m unittest discover -s orchestrator/tests -p "test_report_review_order.py" -v
 ```
+
+21 tests cover the order itself, missing or wrong model, missing or stale report
+sha256/round (including a late verdict from an earlier round), required `--sha` on
+`check`, and required `--model` plus report binding on `review`.

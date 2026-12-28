@@ -13,18 +13,47 @@ deepseek_review (DeepSeek 1214 on head SHA)
   |  FAIL -> deepseek_fix (apply fixes, commit, push) -> deepseek_review on the NEW head SHA
   |  PASS (same SHA)
   v
-opus_review (Opus 5.6 through the Claude Code CLI on the SAME head SHA)
+opus_review (second reviewer slot: Sonnet 5.6, model claude-sonnet-5-6, on the SAME head SHA)
   |  FAIL -> opus_fix (apply fixes, commit, push) -> deepseek_review on the NEW head SHA
   |  PASS (same SHA as DeepSeek)
   v
 merge (gated) -> done -> report
 ```
 
-## Report review order
+## Report review order (enforced before every review and before merge)
 
-Every report is predone first, then reviewed by DeepSeek 1214, then by Sonnet 5.6, in
-that order on the same head SHA (`orchestrator/report_review_order.py`; see
-`docs/REPORT-REVIEW-ORDER.md`). Out-of-order reviews are rejected.
+The loop engine calls the order gate `orchestrator/report_review_order.py` (see
+`docs/REPORT-REVIEW-ORDER.md`) before every review dispatch and before any merge:
+
+- Before a review is dispatched, the engine asks the adapter
+  `predone_report(number, sha, pr)` for the predone report (a file from
+  `predone_report_file`, or the PR body) and records it in the PR's `report_order`
+  gate state. With no predone report the PR stays `waiting` (`await_report`) and no
+  review is dispatched.
+- The gate decides which reviewer may run now: the deepseek slot (`deepseek-1214`,
+  model `deepseek-v4.1-flash-1214`) only at gate stage `await_deepseek`, and the
+  second slot (`sonnet-5.6`, model `claude-sonnet-5-6`) only at gate stage
+  `await_sonnet`. Any other stage refuses the dispatch before the review adapter is
+  called.
+- The review adapter receives the predone report sha256 and round in its request
+  (`pr.report_sha256`, `pr.report_round`) and must return `model` and `report_sha256`
+  with its verdict. The gate rejects a verdict with a wrong or missing model, a
+  missing or stale `report_sha256` or round, or one out of order; the verdict does
+  not count, the attempt is counted and the PR is re-reviewed or blocked at the
+  attempts cap.
+- Before merge, after the merge gate below, the engine calls
+  `check_merge_ready(gate_state, live_head_sha)`. If it is not ready the PR is blocked
+  with `report review order refused merge: <reasons>` and the merge adapter is never
+  called.
+
+How this relates to `opus_review` then merge: the loop's stage names and the second
+reviewer's internal key are unchanged (`deepseek_review` then `opus_review` then
+`merge`, and the `opus` entry in `reviewer.json`). For the report review order gate
+that second slot is the Sonnet 5.6 reviewer: its configured and reported model must be
+`claude-sonnet-5-6`, or the gate refuses its verdict. So `deepseek_review` is the
+DeepSeek 1214 review, `opus_review` is the Sonnet 5.6 review on the same head SHA and
+the same predone report, and `merge` runs only after both gate reviews PASS on the
+live head SHA.
 
 ## Same-SHA rule
 
@@ -64,6 +93,7 @@ fix or `reset`).
 | `reviewers` | from `orchestrator/reviewer.json` | deepseek and opus reviewer settings (provider, model, cli, ssh_host). |
 | `fix_commands` | `{}` | Per reviewer argv template for the fixer. Without one, a FAIL blocks with "fixer unavailable". |
 | `report_file` | `<state>.reports.jsonl` | Where `report` appends one JSON line per merged or blocked PR. |
+| `predone_report_file` | `""` | Optional path template (`{number}`, `{sha}`) for the predone report the order gate records before the first review; empty uses the PR body. |
 
 Merge is called only when all of these hold: PR open and not draft, DeepSeek PASS on
 the head SHA, Opus PASS on the same head SHA, DeepSeek SHA equals Opus SHA equals the
@@ -89,6 +119,7 @@ One JSON file, schema `hermes-pr-review-loop/1`:
                    "fix_attempts": 0, "notes": "", "last_error": null},
       "opus": {"sha": null, "verdict": null, "attempts": 0, "fix_rounds": 0,
                "fix_attempts": 0, "notes": "", "last_error": null},
+      "report_order": {"schema": "hermes-report-review-order/1", "head_sha": "<sha>", "stage": "await_deepseek", "...": "gate state, see docs/REPORT-REVIEW-ORDER.md"},
       "merge": {"attempts": 0, "last_error": null, "merged_sha": null},
       "lease": null,
       "reported": {"merged": false, "blocked": false},
@@ -163,7 +194,8 @@ Adapter object contract (methods the engine calls):
 | Method | Returns |
 | --- | --- |
 | `get_pr(number)` | `{number, title, state, isDraft, headRefOid, merged, checks: [{name, conclusion}], boss_ok, boss_ok_sha}` |
-| `review(reviewer, number, sha, pr)` | `{verdict: "pass"\|"fail"\|"error", sha: <reviewed sha>, detail, why}` |
+| `review(reviewer, number, sha, pr)` | `{verdict: "pass"\|"fail"\|"error", sha: <reviewed sha>, detail, why}`; `pr` carries `report_sha256` and `report_round`, and a pass/fail verdict must return `model` and `report_sha256` |
+| `predone_report(number, sha, pr)` | `{text, path}` for the predone report, or `None`; without one no review is dispatched |
 | `fix(reviewer, number, sha, notes, pr)` | `{pushed: bool, new_sha, error}` (raise `FixerUnavailable` if no fixer) |
 | `merge(number, sha, pr)` | `{merged: bool, merge_sha, error}` |
 | `report(payload)` | appended once per `merged` or `blocked` event |
@@ -176,7 +208,9 @@ Adapter object contract (methods the engine calls):
   PR, or a comment written by that login. Any other author is ignored.
 - `gh pr diff` plus `review_runner.command()` to run DeepSeek 1214 through
   `hermes chat` and Opus 5.6 through the Claude Code CLI (`claude -p --model ...`),
-  prompt ending in `REVIEW: PASS` or `REVIEW: FIX`. A diff larger than `DIFF_CAP`
+  prompt asking for a `REPORT-SHA256: <64hex>` line naming the predone report and
+  ending in `REVIEW: PASS` or `REVIEW: FIX`; a reply without the echoed
+  `REPORT-SHA256` line or with the wrong model is refused as `verdict: error`. A diff larger than `DIFF_CAP`
   (180,000 chars) is refused with `verdict: error` (never reviewed truncated). The PR
   head is re-read after the review; if it moved, the result is returned with the new SHA
   and discarded by the same-SHA check.
@@ -219,7 +253,7 @@ CLI.
 python -m unittest discover -s orchestrator/tests -p "test_pr_review_loop.py" -v
 ```
 
-62 tests cover: full PASS path on both reviewers and same SHA, DeepSeek FAIL then
+73 tests cover: full PASS path on both reviewers and same SHA, DeepSeek FAIL then
 fix push then re-review, Opus FAIL then fix push returning to DeepSeek on the new
 SHA, stale/wrong-SHA verdict rejection, head change between reviews and after a review
 error, every merge gate
@@ -229,5 +263,8 @@ notes cleanup, state lock concurrency/stale-takeover/heartbeat/reset/unreadable-
 fresh-state read, retry caps (fix rounds, fix attempts, review attempts, merge attempts,
 transient get_pr errors), report retry after failure, fixer unavailable, state persistence
 and resume, corrupt state, lease busy/expiry, closed and already-merged PRs (merge commit
-oid), report-once, manual reset, multiple PRs, CLI contract helpers, and tick exit codes
-(0 progressing, 2 blocked, 1 usage error).
+oid), report-once, manual reset, multiple PRs, CLI contract helpers, tick exit codes
+(0 progressing, 2 blocked, 1 usage error), and the report review order gate: review
+held until the report is predone, report sha256 and round passed to the reviewer,
+verdict refused for a wrong model or a stale report hash, and the loop refusing an
+out-of-order, incomplete or missing gate merge without calling the merge adapter.

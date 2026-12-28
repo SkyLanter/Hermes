@@ -14,7 +14,9 @@ SHA clears the report and every review.
 State file (JSON) schema: hermes-report-review-order/1. See
 docs/REPORT-REVIEW-ORDER.md for the CLI and the state layout.
 
-Standalone, stdlib only: no imports from other orchestrator modules.
+Stdlib only: no imports from other orchestrator modules. The gate is enforced inside the
+PR review loop engine (orchestrator/pr_review_loop.py) before each review dispatch and
+before any merge; this module stays a pure, injectable state machine.
 """
 from __future__ import annotations
 
@@ -180,8 +182,12 @@ def submit_report(state: dict, report_text: str, *, sha: str | None = None,
 def record_review(state: dict, review: dict) -> dict:
     """Record one verdict in strict order. Returns a new state.
 
-    Required keys: reviewer, verdict (PASS or FAIL), sha. Optional: model (must
-    be the reviewer's pinned model), findings, valid (anything but True rejects).
+    Required keys: reviewer, verdict (PASS or FAIL), sha, model (must be the
+    reviewer's pinned model), and either report_sha256 (the sha256 of the predone
+    report the reviewer read) or round (the round the verdict answers). A verdict
+    with neither, or with a report_sha256 or round that does not match the current
+    predone report, is stale and rejected. Optional: findings, valid (anything but
+    True rejects). A round key, when given next to report_sha256, must also match.
     """
     st = copy.deepcopy(validate_state(state))
     if not isinstance(review, dict):
@@ -202,9 +208,9 @@ def record_review(state: dict, review: dict) -> dict:
         raise OrderError(f"review rejected: {key} verdict is marked invalid")
 
     model = review.get("model")
-    if model is not None and (
-        not isinstance(model, str) or model.strip().lower() != MODELS[key]
-    ):
+    if not isinstance(model, str) or not model.strip():
+        raise OrderError(f"review rejected: missing model for {key}; expected {MODELS[key]}")
+    if model.strip().lower() != MODELS[key]:
         raise OrderError(
             f"review rejected: model {model!r} does not match {key}; expected {MODELS[key]}"
         )
@@ -212,6 +218,32 @@ def record_review(state: dict, review: dict) -> dict:
     if st["stage"] == AWAIT_REPORT:
         raise OrderError(f"review rejected: report is not predone for {head}")
     round_no = st["round"]
+    digest = st["report"]["sha256"]
+    raw_digest = review.get("report_sha256")
+    has_digest = raw_digest is not None and not (isinstance(raw_digest, str) and not raw_digest.strip())
+    has_round = review.get("round") is not None
+    if not has_digest and not has_round:
+        raise OrderError(
+            "review rejected: missing report sha256 or round; a verdict must name "
+            "the predone report it reviewed"
+        )
+    if has_digest:
+        given = raw_digest
+        given = given.strip().lower() if isinstance(given, str) else ""
+        if not HASH_RE.fullmatch(given):
+            raise OrderError(
+                f"review rejected: report sha256 must be 64 hex characters, got {review.get('report_sha256')!r}"
+            )
+        if given != digest:
+            raise OrderError(
+                f"review rejected: stale verdict for report {given}, current report is {digest}"
+            )
+    if has_round:
+        given_round = review.get("round")
+        if type(given_round) is not int or given_round != round_no:
+            raise OrderError(
+                f"review rejected: stale verdict for round {given_round!r}, current round is {round_no}"
+            )
     if any(r.get("round") == round_no and r.get("reviewer") == key for r in st["reviews"]):
         raise OrderError(f"review rejected: {key} already answered in round {round_no}")
     if st["stage"] == AWAIT_DEEPSEEK and key != DEEPSEEK:
@@ -305,9 +337,13 @@ def _parser() -> argparse.ArgumentParser:
     commands["review"].add_argument("--verdict", required=True)
     commands["review"].add_argument("--sha", required=True)
     commands["review"].add_argument("--findings", default="")
-    commands["review"].add_argument("--model")
+    commands["review"].add_argument("--model", required=True,
+                                    help="exact reviewer model; must match the pinned model")
+    commands["review"].add_argument("--report-sha256", dest="report_sha256",
+                                    help="sha256 of the predone report the verdict reviewed")
+    commands["review"].add_argument("--round", type=int, help="round the verdict answers")
     commands["status"].add_argument("--sha", help="current branch head")
-    commands["check"].add_argument("--sha", help="current branch head")
+    commands["check"].add_argument("--sha", required=True, help="current branch head")
     return parser
 
 
@@ -330,9 +366,13 @@ def _run(args) -> int:
         st = submit_report(st, text, sha=args.sha, path=args.file)
         save_state(args.state, st)
     elif args.cmd == "review":
-        st = record_review(st, {"reviewer": args.reviewer, "verdict": args.verdict,
-                                "sha": args.sha, "findings": args.findings,
-                                "model": args.model})
+        review = {"reviewer": args.reviewer, "verdict": args.verdict, "sha": args.sha,
+                  "findings": args.findings, "model": args.model}
+        if args.report_sha256 is not None:
+            review["report_sha256"] = args.report_sha256
+        if args.round is not None:
+            review["round"] = args.round
+        st = record_review(st, review)
         save_state(args.state, st)
 
     out = {"ok": True, "stage": st["stage"], "round": st["round"], "head_sha": st["head_sha"]}

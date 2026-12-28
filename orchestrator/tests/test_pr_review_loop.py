@@ -21,6 +21,7 @@ if str(ORCH) not in sys.path:
     sys.path.insert(0, str(ORCH))
 
 import pr_review_loop as eng  # noqa: E402
+import report_review_order as rro  # noqa: E402
 
 SHA_A = "a" * 40
 SHA_B = "b" * 40
@@ -46,6 +47,8 @@ class FakeAdapters:
         self.merge_q = []
         self.calls = []
         self.report_calls = []
+        self.report_text = "PR predone report body for review."
+        self.review_prs = []
 
     # script helpers
     def pass_at(self, reviewer, sha=None):
@@ -73,8 +76,12 @@ class FakeAdapters:
         pr = self.prs.get(number)
         return copy.deepcopy(pr) if pr else None
 
+    def predone_report(self, number, sha, pr):
+        return {"text": self.report_text, "path": "PR body"} if self.report_text else None
+
     def review(self, reviewer, number, sha, pr):
         self.calls.append(("review", reviewer, number, sha))
+        self.review_prs.append((reviewer, dict(pr)))
         q = self.review_q[reviewer]
         item = q.pop(0) if q else {"verdict": "error", "why": "no scripted review"}
         if isinstance(item, Exception):
@@ -83,6 +90,8 @@ class FakeAdapters:
             item = item(self, number, sha)
         out = dict(item)
         out.setdefault("sha", sha)
+        out.setdefault("model", "deepseek-v4.1-flash-1214" if reviewer == "deepseek" else "claude-sonnet-5-6")
+        out.setdefault("report_sha256", pr.get("report_sha256"))
         return out
 
     def fix(self, reviewer, number, sha, notes, pr):
@@ -204,6 +213,128 @@ class HappyPathTests(LoopTestBase):
         self.assertEqual(self.reviews("opus"), [
             ("review", "opus", 12, SHA_A), ("review", "opus", 12, SHA_B)])
         self.assertEqual(self.merges(), [("merge", 12, SHA_B)])
+
+
+class ReportOrderGateTests(LoopTestBase):
+    """The loop engine calls the report review order gate before dispatch and before merge."""
+
+    def rec_at_merge(self, report_order=None):
+        rec = eng.new_record("SkyLanter/Hermes", 12)
+        rec["head_sha"] = SHA_A
+        rec["stage"] = "merge"
+        rec["status"] = "pending"
+        rec["deepseek"].update(sha=SHA_A, verdict="pass")
+        rec["opus"].update(sha=SHA_A, verdict="pass")
+        rec["report_order"] = report_order
+        return rec
+
+    def done_gate_state(self):
+        st = rro.submit_report(rro.new_state(SHA_A), "Report body.")
+        st = rro.record_review(st, {"reviewer": "deepseek-1214", "model": "deepseek-v4.1-flash-1214",
+                                    "sha": SHA_A, "verdict": "PASS", "round": 1})
+        st = rro.record_review(st, {"reviewer": "sonnet-5.6", "model": "claude-sonnet-5-6",
+                                    "sha": SHA_A, "verdict": "PASS", "round": 1})
+        return st
+
+    def test_review_is_not_dispatched_until_report_is_predone(self):
+        self.fake.report_text = ""
+        self.fake.pass_at("deepseek")
+        loop = self.make_loop()
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "deepseek_review")
+        self.assertEqual(res["status"], "waiting")
+        self.assertEqual(res["step"]["event"], "await_report")
+        self.assertEqual(self.reviews(), [])
+        # Once the report exists the same PR moves on through the gate.
+        self.fake.report_text = "PR predone report body for review."
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "opus_review")
+        self.assertEqual(res["report_order"], "await_sonnet")
+        self.assertEqual(res["deepseek"]["verdict"], "pass")
+
+    def test_review_dispatch_carries_predone_report_sha_and_round(self):
+        self.fake.pass_at("deepseek")
+        loop = self.make_loop()
+        self.step(loop)
+        self.assertEqual(len(self.fake.review_prs), 1)
+        _, pr_seen = self.fake.review_prs[0]
+        gate = loop.state["prs"]["12"]["report_order"]
+        self.assertEqual(pr_seen["report_sha256"], gate["report"]["sha256"])
+        self.assertEqual(pr_seen["report_round"], 1)
+        self.assertEqual(gate["reviews"][0]["reviewer"], "deepseek-1214")
+        self.assertEqual(gate["reviews"][0]["report_sha256"], gate["report"]["sha256"])
+
+    def test_gate_refuses_verdict_with_wrong_model(self):
+        self.fake.review_q["deepseek"] = [{"verdict": "pass", "model": "deepseek-v3"}]
+        self.fake.pass_at("deepseek")
+        self.fake.pass_at("opus")
+        loop = self.make_loop()
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "deepseek_review")
+        self.assertEqual(res["step"]["event"], "order_gate_refused")
+        self.assertIsNone(res["deepseek"]["verdict"])  # the wrong-model PASS never counts
+        self.assertEqual(loop.state["prs"]["12"]["report_order"]["stage"], "await_deepseek")
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "done")
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_gate_refuses_stale_verdict_for_another_report(self):
+        self.fake.review_q["deepseek"] = [{"verdict": "pass", "report_sha256": "f" * 64}]
+        self.fake.pass_at("deepseek")
+        self.fake.pass_at("opus")
+        loop = self.make_loop()
+        res = self.step(loop)
+        self.assertEqual(res["step"]["event"], "order_gate_refused")
+        self.assertIsNone(res["deepseek"]["verdict"])
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "done")
+
+    def test_loop_refuses_out_of_order_merge(self):
+        gate = self.done_gate_state()
+        gate["reviews"].reverse()  # reviews recorded in the wrong order in the gate state
+        loop = self.make_loop()
+        loop.state["prs"]["12"] = self.rec_at_merge(gate)
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("report review order refused merge", res["blocked_reason"])
+        self.assertEqual(self.merges(), [])
+
+    def test_loop_refuses_merge_when_gate_state_is_missing(self):
+        loop = self.make_loop()
+        loop.state["prs"]["12"] = self.rec_at_merge(None)
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("report review order refused merge", res["blocked_reason"])
+        self.assertEqual(self.merges(), [])
+
+    def test_loop_refuses_merge_when_gate_is_not_done(self):
+        gate = rro.submit_report(rro.new_state(SHA_A), "Report body.")
+        gate = rro.record_review(gate, {"reviewer": "deepseek-1214", "model": "deepseek-v4.1-flash-1214",
+                                        "sha": SHA_A, "verdict": "PASS", "round": 1})
+        loop = self.make_loop()
+        loop.state["prs"]["12"] = self.rec_at_merge(gate)
+        res = self.step(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("order not complete", res["blocked_reason"])
+        self.assertEqual(self.merges(), [])
+
+    def test_fail_starts_new_gate_round_and_new_report_hash(self):
+        self.fake.fail_at("deepseek")
+        self.fake.fix_q["deepseek"] = [self.fake.push_to(SHA_B)]
+        loop = self.make_loop()
+        res = self.step(loop)  # deepseek FAIL -> deepseek_fix
+        self.assertEqual(res["stage"], "deepseek_fix")
+        gate = loop.state["prs"]["12"]["report_order"]
+        self.assertEqual((gate["stage"], gate["round"]), ("await_report", 2))
+        self.fake.pass_at("deepseek")
+        self.fake.pass_at("opus")
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "done")
+        gate = loop.state["prs"]["12"]["report_order"]
+        self.assertEqual(gate["stage"], "done")
+        self.assertEqual(gate["head_sha"], SHA_B)
+        self.assertGreaterEqual(gate["round"], 3)
+        self.assertEqual(len(self.merges()), 1)
 
 
 class SameShaTests(LoopTestBase):
@@ -610,6 +741,30 @@ class LiveAdapterTests(unittest.TestCase):
         self.assertFalse(pr["boss_ok"])
         pr = self._get_pr(self._pr_json(body=f"Boss OK: {SHA_A}", author="SkyLanter"))
         self.assertTrue(pr["boss_ok"])
+
+    def test_predone_report_uses_pr_body_when_no_file_configured(self):
+        rep = self.ad.predone_report(42, SHA_A, {"title": "T", "body": "Report body."})
+        self.assertEqual(rep, {"text": "Report body.", "path": "PR body"})
+        self.assertIsNone(self.ad.predone_report(42, SHA_A, {"title": "T", "body": "  "}))
+
+    def test_predone_report_reads_configured_file_template(self):
+        import tempfile as tf
+        with tf.TemporaryDirectory() as d:
+            path = Path(d) / "42-report.md"
+            path.write_text("Report from file.", encoding="utf-8")
+            ad = self.cli.LiveAdapters("SkyLanter/Hermes", {
+                "reviewers": {}, "report_file": "",
+                "predone_report_file": str(Path(d) / "{number}-report.md")})
+            rep = ad.predone_report(42, SHA_A, {"title": "T", "body": ""})
+            self.assertEqual(rep, {"text": "Report from file.", "path": str(path)})
+            self.assertIsNone(ad.predone_report(99, SHA_A, {"title": "T", "body": "ignored"}))
+
+    def test_echoed_report_sha_parses_report_line(self):
+        digest = "a" * 64
+        text = f"findings\nREPORT-SHA256: {digest.upper()}\nREVIEW: PASS"
+        self.assertEqual(self.cli._echoed_report_sha(text), digest)
+        self.assertIsNone(self.cli._echoed_report_sha("REVIEW: PASS"))
+        self.assertIsNone(self.cli._echoed_report_sha("REPORT-SHA256: nothex"))
 
     def test_review_refuses_diff_over_cap(self):
         ad = self.cli.LiveAdapters("SkyLanter/Hermes", {"reviewers": {

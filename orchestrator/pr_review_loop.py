@@ -26,11 +26,23 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 from pathlib import Path
 
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+import report_review_order as rro  # noqa: E402
+
 STATE_SCHEMA = "hermes-pr-review-loop/1"
 REVIEWERS = ("deepseek", "opus")
+# The loop's two reviewer slots map onto the report review order gate: the deepseek slot
+# is DeepSeek 1214 (deepseek-1214) and the second slot (named "opus" here for history) is
+# the Sonnet 5.6 reviewer (sonnet-5.6). The gate is consulted before every review dispatch
+# and check_merge_ready(gate, live_head_sha) is required before any merge.
+GATE_REVIEWERS = {"deepseek": rro.DEEPSEEK, "opus": rro.SONNET}
 STAGES = ("deepseek_review", "deepseek_fix", "opus_review", "opus_fix", "merge", "done", "blocked")
 MERGE_WAIT_REASONS = frozenset({"draft", "checks not green", "no boss ok on head sha"})
 
@@ -46,6 +58,7 @@ DEFAULT_CONFIG = {
     "require_checks": True,
     "priority_prs": [12, 13, 15, 20, 24, 25, 26, 27, 28],
     "repo": "",
+    "predone_report_file": "",  # optional path template ({number}, {sha}); empty uses the PR body
 }
 
 
@@ -162,6 +175,7 @@ def new_record(repo, number, title=""):
         "blocked_reason": None,
         "deepseek": _new_reviewer(),
         "opus": _new_reviewer(),
+        "report_order": None,
         "merge": {"attempts": 0, "last_error": None, "merged_sha": None},
         "lease": None,
         "transient_errors": 0,
@@ -401,6 +415,7 @@ class PrReviewLoop:
                 rec["deepseek"] = _new_reviewer()
                 rec["opus"] = _new_reviewer()
                 rec["merge"] = {"attempts": 0, "last_error": None, "merged_sha": None}
+                rec["report_order"] = None
                 rec["reported"] = {"merged": False, "blocked": False}
                 rec.pop("last_report_error", None)
                 self._history(rec, "manual_reset", key)
@@ -495,12 +510,67 @@ class PrReviewLoop:
         elif stage == "merge":
             rec["merge"]["attempts"] += 1
 
+    def _gate_for(self, rec, sha):
+        """Return (gate_state, error): a gate state for this PR at sha, validated.
+
+        A missing gate state starts fresh at await_report; a gate state for an older head
+        SHA is reset for the new SHA; a damaged gate state returns an error.
+        """
+        gate = rec.get("report_order")
+        try:
+            if not isinstance(gate, dict):
+                return rro.new_state(sha), None
+            if gate.get("head_sha") != sha:
+                return rro.reset_for_sha(gate, sha), None
+            return rro.validate_state(gate), None
+        except (rro.OrderError, ValueError) as exc:
+            return None, str(exc)
+
+    def _predone_report(self, number, sha, pr):
+        """Ask the adapter for the predone report text: {text, path}, a str, or None."""
+        if not hasattr(self.adapters, "predone_report"):
+            return None
+        return self._call("predone_report", number, sha, pr)
+
     def _do_review(self, rec, number, pr, sha):
         rv = "deepseek" if rec["stage"] == "deepseek_review" else "opus"
         r = rec[rv]
         cfg = self.cfg
         if r["attempts"] >= int(cfg["max_review_attempts"]):
             return self._block(rec, f"{rv} review attempts cap ({cfg['max_review_attempts']})")
+        # Report review order gate: predone report, then DeepSeek 1214, then Sonnet 5.6,
+        # all on this head SHA. The gate is consulted before every review dispatch.
+        gate, gate_err = self._gate_for(rec, sha)
+        if gate_err is not None:
+            return self._block(rec, f"report review order state invalid: {gate_err}")
+        if gate["stage"] == rro.AWAIT_REPORT:
+            report = self._predone_report(number, sha, pr)
+            text = report.get("text") if isinstance(report, dict) else report
+            path = report.get("path") if isinstance(report, dict) else None
+            if not isinstance(text, str) or not text.strip():
+                rec["report_order"] = gate
+                rec["status"] = "waiting"
+                self._history(rec, "await_report", f"no predone report for {sha}")
+                return {"event": "await_report", "detail": "predone report missing"}
+            try:
+                gate = rro.submit_report(gate, text, sha=sha, path=path)
+            except rro.OrderError as exc:
+                rec["report_order"] = gate
+                return self._block(rec, f"report review order refused report: {exc}")
+            self._history(rec, "report_predone",
+                          f"sha {sha} round {gate['round']} sha256 {gate['report']['sha256']}")
+        rec["report_order"] = gate
+        gate_key = GATE_REVIEWERS[rv]
+        expected_gate_stage = rro.AWAIT_DEEPSEEK if rv == "deepseek" else rro.AWAIT_SONNET
+        if gate["stage"] != expected_gate_stage:
+            # Refused before any adapter call: the gate does not allow this reviewer now.
+            self._history(rec, "order_gate_refused",
+                          f"{gate_key} dispatch needs gate stage {expected_gate_stage}, gate is {gate['stage']}")
+            if rv == "opus" and gate["stage"] == rro.AWAIT_DEEPSEEK:
+                rec["stage"] = "deepseek_review"
+                rec["status"] = "pending"
+                return {"event": "order_gate_reroute", "detail": f"{rro.DEEPSEEK} must pass first"}
+            return self._block(rec, f"report review order refused {gate_key} review: gate stage {gate['stage']}")
         if rv == "opus":
             ds = rec["deepseek"]
             if ds["verdict"] != "pass" or str(ds["sha"] or "") != sha:
@@ -508,12 +578,15 @@ class PrReviewLoop:
                 rec["status"] = "pending"
                 self._history(rec, "deepseek_pass_required", sha)
                 return {"event": "reroute", "detail": "no deepseek pass on this sha"}
+        review_pr = dict(pr)
+        review_pr["report_sha256"] = gate["report"]["sha256"]
+        review_pr["report_round"] = gate["round"]
         rec["lease"] = {"stage": rec["stage"], "sha": sha, "at": self._t()}
         rec["status"] = "running"
         self._save()
         self._heartbeat(rec)
         try:
-            res = self._call("review", rv, number, sha, pr) or {}
+            res = self._call("review", rv, number, sha, review_pr) or {}
         except Exception as exc:
             res = {"verdict": "error", "why": f"{type(exc).__name__}: {exc}"}
         self._heartbeat(rec)
@@ -532,6 +605,25 @@ class PrReviewLoop:
                     return self._block(rec, f"{rv} stale review cap ({cfg['max_review_attempts']})")
                 rec["status"] = "pending"
                 return {"event": "stale_review", "detail": got_sha}
+            entry = {"reviewer": gate_key, "sha": sha, "verdict": verdict.upper(),
+                     "model": res.get("model"),
+                     "findings": str(res.get("detail") or res.get("notes") or "")[:8000]}
+            if res.get("report_sha256") is not None:
+                entry["report_sha256"] = res.get("report_sha256")
+            if res.get("round") is not None:
+                entry["round"] = res.get("round")
+            try:
+                gate = rro.record_review(rec["report_order"], entry)
+            except rro.OrderError as exc:
+                # The gate refused the verdict (model mismatch, stale report, out of order).
+                # The gate changes nothing and the verdict does not count as pass or fail.
+                r["last_error"] = f"order gate refused {gate_key} verdict: {exc}"[:300]
+                self._history(rec, "order_gate_refused", r["last_error"])
+                if r["attempts"] >= int(cfg["max_review_attempts"]):
+                    return self._block(rec, f"{rv} review attempts cap ({cfg['max_review_attempts']})")
+                rec["status"] = "pending"
+                return {"event": "order_gate_refused", "detail": r["last_error"]}
+            rec["report_order"] = gate
             r.update(sha=sha, verdict=verdict, last_error=None)
             if verdict == "pass":
                 r["notes"] = ""
@@ -609,6 +701,15 @@ class PrReviewLoop:
             rec["status"] = "pending"
             self._history(rec, "merge_reroute", reason)
             return {"event": "merge_reroute", "detail": reason}
+        # Report review order gate: no merge without check_merge_ready(state, live_head_sha).
+        gate = rec.get("report_order")
+        if not isinstance(gate, dict):
+            ready, why = False, ["report review order state missing"]
+        else:
+            ready, why = rro.check_merge_ready(gate, sha)
+        if not ready:
+            self._history(rec, "order_gate_merge_refused", "; ".join(why))
+            return self._block(rec, "report review order refused merge: " + "; ".join(why))
         m = rec["merge"]
         if m["attempts"] >= int(cfg["max_merge_attempts"]):
             return self._block(rec, f"merge attempts cap ({cfg['max_merge_attempts']})")
@@ -651,6 +752,7 @@ class PrReviewLoop:
             "blocked_reason": rec.get("blocked_reason"),
             "deepseek": {k: rec["deepseek"][k] for k in ("sha", "verdict", "attempts", "fix_rounds")},
             "opus": {k: rec["opus"][k] for k in ("sha", "verdict", "attempts", "fix_rounds")},
+            "report_order": (rec.get("report_order") or {}).get("stage") if isinstance(rec.get("report_order"), dict) else None,
             "merge": {"attempts": rec["merge"]["attempts"], "merged_sha": rec["merge"]["merged_sha"]},
             "step": step,
         }
