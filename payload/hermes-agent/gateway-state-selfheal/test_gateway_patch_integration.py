@@ -66,6 +66,8 @@ inspect.signature(st._build_pid_record).bind()
 inspect.signature(st.in_memory_runtime_status).bind()
 
 record = st._build_pid_record()
+for key in ("pid", "hermes_home", "start_time", "argv"):
+    assert key in record, f"_build_pid_record() missing {key!r}, read by the startup self-heal"
 home = st._get_process_hermes_home()
 served = [
     {"home": str(home), "profile_id": "default"},
@@ -132,6 +134,8 @@ class PatchedGatewayIntegrationTests(unittest.TestCase):
             self.assertIsNotNone(guarded, "startup self-heal is not in its own guarded try/except")
             self.assertIn("ensure_startup_state", guarded.group(1))
             self.assertIn("_build_pid_record", guarded.group(1))
+            self.assertIn("_get_process_hermes_home", guarded.group(1))
+            self.assertNotIn('_selfheal_identity["hermes_home"]', guarded.group(1))
             self.assertIn("logger.warning", guarded.group(2))
             self.assertIn("exc_info=True", guarded.group(2))
 

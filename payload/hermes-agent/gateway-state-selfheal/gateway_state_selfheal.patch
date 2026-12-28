@@ -1,8 +1,7 @@
 diff --git a/gateway/control_socket.py b/gateway/control_socket.py
-index a2a620f..fe3e2f5 100644
 --- a/gateway/control_socket.py
 +++ b/gateway/control_socket.py
-@@ -218,7 +218,14 @@ def build_identify_payload() -> dict[str, Any]:
+@@ -218,7 +218,14 @@
      payload.update(identity_fields())  # ``sessions_only: true`` only on such a gateway
      with contextlib.suppress(Exception):
          # served_profiles (multiplex mode) is stamped into runtime status by the runner.
@@ -19,10 +18,9 @@ index a2a620f..fe3e2f5 100644
              payload["served_profiles"] = served
      return payload
 diff --git a/gateway/run_startup.py b/gateway/run_startup.py
-index cba5508..00fce94 100644
 --- a/gateway/run_startup.py
 +++ b/gateway/run_startup.py
-@@ -968,6 +968,24 @@ class GatewayStartupMixin:
+@@ -968,6 +968,25 @@
              _profile = get_active_profile_name()  # launch profile, pre-identity (boot log)
              if _profile and _profile != "default":
                  logger.info("Active profile: %s", _profile)
@@ -33,12 +31,13 @@ index cba5508..00fce94 100644
 +            # Guarded on its own so an import or heal failure can never skip the initial
 +            # "starting" status write below.
 +            from gateway.gateway_state_selfheal import ensure_startup_state
-+            from gateway.status import _build_pid_record
++            from gateway.status import _build_pid_record, _get_process_hermes_home
 +            _selfheal_identity = _build_pid_record()
++            _selfheal_home = _get_process_hermes_home()
 +            ensure_startup_state(
-+                _selfheal_identity["hermes_home"], pid=_selfheal_identity["pid"],
++                _selfheal_home, pid=_selfheal_identity["pid"],
 +                start_time=_selfheal_identity.get("start_time"),
-+                hermes_home=_selfheal_identity["hermes_home"],
++                hermes_home=_selfheal_home,
 +                argv=_selfheal_identity.get("argv") or [])
 +        except Exception:
 +            logger.warning(
@@ -48,10 +47,9 @@ index cba5508..00fce94 100644
              from gateway.status import write_runtime_status
              persisted = await asyncio.to_thread(
 diff --git a/gateway/status.py b/gateway/status.py
-index 5cee8b4..247c22b 100644
 --- a/gateway/status.py
 +++ b/gateway/status.py
-@@ -1181,6 +1181,17 @@ def read_runtime_status(path: Optional[Path] = None) -> Optional[dict[str, Any]]
+@@ -1181,6 +1181,17 @@
      return _read_json_file(path or _get_runtime_status_path())
  
  
