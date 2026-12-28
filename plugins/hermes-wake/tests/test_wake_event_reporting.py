@@ -83,12 +83,17 @@ class EventBase(unittest.TestCase):
         return E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: ts, note_module=WN,
                             snapshot_provider=fn, state_path=str(self.dir / "s.json"))
 
+    def eng(self, now, snap=None, sink=None, state=None):
+        sn = self.snap if snap is None else snap
+        return E.WakeEngine(sink or self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
+                            snapshot_provider=lambda c: dict(sn),
+                            state_path=state or str(self.dir / "s.json"))
+
 
 class DeferredEventTest(EventBase):
     def test_event_blocked_by_active_turn_is_delivered_after_turn(self):
         now = [pt_ts(20, 0)]
-        e = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
-                         snapshot_provider=lambda c: dict(self.snap), state_path=str(self.dir / "s.json"))
+        e = self.eng(now)
         e.poll()
         e.set_turn_active(True, now[0])
         e.nudge("handoff:late.json", "late.json")
@@ -100,14 +105,13 @@ class DeferredEventTest(EventBase):
         e.set_turn_active(False)
         now[0] += 60
         out2 = e.poll()
-        self.assertTrue(out2["fired"], "deferred event must fire once the turn is idle")
+        self.assertTrue(out2["fired"])
         self.assertIn("nudge:handoff:late.json", out2["reason"])
         self.assertEqual(len(self.sink.calls), 1)
 
     def test_direct_and_boss_message_nudges_during_active_turn_are_consumed(self):
         now = [pt_ts(20, 0)]
-        e = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
-                         snapshot_provider=lambda c: dict(self.snap), state_path=str(self.dir / "s.json"))
+        e = self.eng(now)
         e.poll()
         e.set_turn_active(True, now[0])
         e.nudge("direct:x", "x")
@@ -120,7 +124,7 @@ class DeferredEventTest(EventBase):
         out = e.poll()
         self.assertFalse(out["fired"])
         self.assertEqual(out["suppressed"], "turn_active")
-        self.assertEqual(e.pending, [], "consumed direct/boss_message/timer nudges must not stay pending")
+        self.assertEqual(e.pending, [])
         e.set_turn_active(False)
         now[0] += 60
         again = e.poll()
@@ -138,8 +142,7 @@ class DeferredEventTest(EventBase):
             return good(prompt, meta)
 
         now = [pt_ts(20, 0)]
-        e = E.WakeEngine(flaky_sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
-                         snapshot_provider=lambda c: dict(self.snap), state_path=str(self.dir / "s.json"))
+        e = self.eng(now, sink=flaky_sink)
         e.poll()
         e.nudge("handoff:fail.json", "fail.json")
         e.pending[-1]["kind"] = "handoff"
@@ -149,7 +152,7 @@ class DeferredEventTest(EventBase):
         self.assertEqual(failed.get("suppressed"), "delivery_failed")
         self.assertFalse(e.guard.is_seen("handoff:fail.json"),
                          "failed delivery must not mark the event seen")
-        self.assertEqual(e.pending[0]["id"], "handoff:fail.json", "failed event stays queued for retry")
+        self.assertEqual(e.pending[0]["id"], "handoff:fail.json")
         state["fail"] = False
         now[0] += 900
         retry = e.poll()
@@ -159,8 +162,7 @@ class DeferredEventTest(EventBase):
 
     def test_deferred_log_stays_bounded(self):
         now = [pt_ts(20, 0)]
-        e = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
-                         snapshot_provider=lambda c: dict(self.snap), state_path=str(self.dir / "s.json"))
+        e = self.eng(now)
         e.poll()
         e.nudge("handoff:dup2.json", "dup2.json")
         now[0] += 1
@@ -174,8 +176,7 @@ class DeferredEventTest(EventBase):
 
     def test_reemitted_duplicate_event_logs_history_once(self):
         now = [pt_ts(20, 0)]
-        e = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
-                         snapshot_provider=lambda c: dict(self.snap), state_path=str(self.dir / "s.json"))
+        e = self.eng(now)
         e.poll()
         e.nudge("handoff:dup.json", "dup.json")
         now[0] += 1
@@ -185,13 +186,12 @@ class DeferredEventTest(EventBase):
             now[0] += 1
             e.poll()
         dups = [h for h in e.history if h.get("suppressed") == "duplicate_event"]
-        self.assertEqual(len(dups), 1, "duplicate event must be logged once, not every poll")
+        self.assertEqual(len(dups), 1)
 
     def test_event_blocked_by_cooldown_is_delivered_after_cooldown(self):
         self.cfg["nudge_cooldown_seconds"] = 30
         now = [pt_ts(20, 0)]
-        e = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
-                         snapshot_provider=lambda c: dict(self.snap), state_path=str(self.dir / "s.json"))
+        e = self.eng(now)
         e.poll()
         e.nudge("boss_message:first", "first")
         now[0] += 1
@@ -203,7 +203,7 @@ class DeferredEventTest(EventBase):
         self.assertEqual(mid["suppressed"], "nudge_cooldown")
         now[0] += 40
         out = e.poll()
-        self.assertTrue(out["fired"], "event blocked by cooldown must fire later")
+        self.assertTrue(out["fired"])
         self.assertIn("nudge:boss_message:second", out["reason"])
         self.assertEqual(len(self.sink.calls), 2)
 
@@ -211,8 +211,7 @@ class DeferredEventTest(EventBase):
 class BurstEventTest(EventBase):
     def test_two_handoffs_in_one_poll_are_not_dropped(self):
         now = [pt_ts(20, 0)]
-        e = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
-                         snapshot_provider=lambda c: dict(self.snap), state_path=str(self.dir / "s.json"))
+        e = self.eng(now)
         e.poll()
         (self.dir / "inbox" / "a.json").write_text('{"goal": "a"}', encoding="utf-8")
         (self.dir / "inbox" / "b.json").write_text('{"goal": "b"}', encoding="utf-8")
@@ -221,7 +220,7 @@ class BurstEventTest(EventBase):
         self.assertTrue(first["fired"])
         now[0] += 1
         second = e.poll()
-        self.assertTrue(second["fired"], "second event of a burst must not be lost")
+        self.assertTrue(second["fired"])
         reasons = [first["reason"], second["reason"]]
         self.assertTrue(any("a.json" in r for r in reasons))
         self.assertTrue(any("b.json" in r for r in reasons))
@@ -236,8 +235,7 @@ class QuietExemptionRepeatTest(EventBase):
                     boss_priority_raw="today", due="2026-12-01", status="open"),
         ])
         now = [pt_ts(23, 30)]
-        e = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
-                         snapshot_provider=lambda c: dict(self.snap), state_path=str(self.dir / "s.json"))
+        e = self.eng(now)
         e.poll()
         now[0] += 300
         first = e.poll()
@@ -245,7 +243,7 @@ class QuietExemptionRepeatTest(EventBase):
         self.assertIn("quiet_exemption:due_item", first["changes"])
         now[0] += 300
         second = e.poll()
-        self.assertFalse(second["fired"], "unchanged overdue todo must not wake every quiet tick")
+        self.assertFalse(second["fired"])
         self.assertEqual(second["suppressed"], "quiet_hours")
         self.assertEqual(len(self.sink.calls), 1)
 
@@ -255,8 +253,7 @@ class QuietExemptionRepeatTest(EventBase):
                               text="Finished report ready for Boss"),
         ])
         now = [pt_ts(23, 30)]
-        e = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
-                         snapshot_provider=lambda c: dict(self.snap), state_path=str(self.dir / "s.json"))
+        e = self.eng(now)
         e.poll()
         now[0] += 300
         first = e.poll()
@@ -284,7 +281,7 @@ class QuietExemptionRepeatTest(EventBase):
         e2 = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
                           snapshot_provider=lambda c: dict(self.snap), state_path=state)
         out = e2.poll()
-        self.assertFalse(out["fired"], "already reported quiet exemption must stay reported after restart")
+        self.assertFalse(out["fired"])
         self.assertEqual(out["suppressed"], "quiet_hours")
         self.assertEqual(len(self.sink.calls), 1)
 
@@ -294,8 +291,7 @@ class QuietExemptionRepeatTest(EventBase):
                     boss_priority_raw="today", due="2026-12-01", status="open"),
         ])
         now = [pt_ts(23, 30)]
-        e = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
-                         snapshot_provider=lambda c: dict(self.snap), state_path=str(self.dir / "s.json"))
+        e = self.eng(now)
         e.poll()
         now[0] += 300
         self.assertTrue(e.poll()["fired"])
@@ -320,8 +316,7 @@ class QuietExemptionRepeatTest(EventBase):
                               text="Finished report ready for Boss"),
         ])
         now = [pt_ts(23, 30)]
-        e = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
-                         snapshot_provider=lambda c: dict(self.snap), state_path=str(self.dir / "s.json"))
+        e = self.eng(now)
         e.poll()
         now[0] += 300
         self.assertTrue(e.poll()["fired"])
@@ -335,7 +330,7 @@ class QuietExemptionRepeatTest(EventBase):
         e.last_note_hash = e.notes.note_hash(e.notes.read(now[0])[0])
         now[0] += 300
         changed = e.poll()
-        self.assertTrue(changed["fired"], "changed finished-report item must wake once")
+        self.assertTrue(changed["fired"])
         now[0] += 300
         quiet = e.poll()
         self.assertFalse(quiet["fired"])
@@ -363,7 +358,7 @@ class QuietExemptionRepeatTest(EventBase):
         e.hyper_state = {}
         now[0] += 300
         again = e.poll()
-        self.assertTrue(again["fired"], "flag true -> false -> true must wake again")
+        self.assertTrue(again["fired"])
         self.assertEqual(len(self.sink.calls), 2)
 
     def test_failed_delivery_does_not_mark_exemption_seen(self):
@@ -380,8 +375,7 @@ class QuietExemptionRepeatTest(EventBase):
             return good(prompt, meta)
 
         now = [pt_ts(23, 30)]
-        e = E.WakeEngine(flaky_sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
-                         snapshot_provider=lambda c: dict(self.snap), state_path=str(self.dir / "s.json"))
+        e = self.eng(now, sink=flaky_sink)
         e.poll()
         now[0] += 300
         failed = e.poll()
@@ -390,7 +384,7 @@ class QuietExemptionRepeatTest(EventBase):
         state["fail"] = False
         now[0] += 900
         retry = e.poll()
-        self.assertTrue(retry["fired"], "exemption must be delivered on retry after a failed wake")
+        self.assertTrue(retry["fired"])
         self.assertIn("quiet_exemption:due_item", retry["changes"])
         self.assertEqual(len(good.calls), 1)
 
@@ -399,8 +393,7 @@ class QuietExemptionRepeatTest(EventBase):
         WN.append_session_note(note, "2026-12-25 21:00 PT (wake)", ["- did: finished report sent"])
         WN.save_note(self.note_path, note, now=datetime(2026, 12, 25, 22, 0, tzinfo=PACIFIC))
         now = [pt_ts(23, 30)]
-        e = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
-                         snapshot_provider=lambda c: dict(self.snap), state_path=str(self.dir / "s.json"))
+        e = self.eng(now)
         e.poll()
         now[0] += 300
         first = e.poll()
@@ -409,7 +402,7 @@ class QuietExemptionRepeatTest(EventBase):
         for _ in range(3):
             now[0] += 300
             out = e.poll()
-            self.assertFalse(out["fired"], "engine wake write-back must not re-trigger the exemption")
+            self.assertFalse(out["fired"])
         self.assertEqual(len(self.sink.calls), 1)
 
     def test_same_session_line_in_a_new_session_note_wakes_once(self):
@@ -417,22 +410,40 @@ class QuietExemptionRepeatTest(EventBase):
         WN.append_session_note(note, "2026-12-25 21:00 PT (wake)", ["- did: finished report sent"])
         WN.save_note(self.note_path, note, now=datetime(2026, 12, 25, 22, 0, tzinfo=PACIFIC))
         now = [pt_ts(23, 30)]
-        e = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
-                         snapshot_provider=lambda c: dict(self.snap), state_path=str(self.dir / "s.json"))
+        e = self.eng(now)
         e.poll()
         now[0] += 300
         self.assertTrue(e.poll()["fired"])
         now[0] += 300
         self.assertFalse(e.poll()["fired"])
+        now[0] = pt_ts(23, 45, day=26)  # next PT night: the same line wakes once again
         note = WN.load_note(self.note_path, now=datetime(2026, 12, 26, 23, 40, tzinfo=PACIFIC)).note
-        WN.append_session_note(note, "2026-12-26 21:00 PT (wake)", ["- did: finished report sent"])
+        WN.append_session_note(note, "2026-12-26 21:00 PT", ["- did: finished report sent"])
         WN.save_note(self.note_path, note, now=datetime(2026, 12, 26, 23, 40, tzinfo=PACIFIC))
         e.last_note_hash = e.notes.note_hash(e.notes.read(now[0])[0])
-        now[0] += 300
         second = e.poll()
-        self.assertTrue(second["fired"], "same line in a later session note is a new exemption source")
+        self.assertTrue(second["fired"])
         self.assertIn("quiet_exemption:finished_report", second["changes"])
         self.assertEqual(len(self.sink.calls), 2)
+
+    def test_wake_writeback_repeat_line_new_heading_same_night_stays_quiet(self):
+        note = WN.load_note(self.note_path, now=datetime(2026, 12, 25, 22, 0, tzinfo=PACIFIC)).note
+        WN.append_session_note(note, "2026-12-25 21:00 PT", ["- did: finished report sent"])
+        WN.save_note(self.note_path, note, now=datetime(2026, 12, 25, 22, 0, tzinfo=PACIFIC))
+        now = [pt_ts(23, 30)]
+        e = self.eng(now)
+        e.poll()
+        now[0] += 300
+        self.assertTrue(e.poll()["fired"])
+        for i in range(3):
+            note = WN.load_note(self.note_path, now=datetime(2026, 12, 25, 23, 35, tzinfo=PACIFIC)).note
+            WN.append_session_note(note, "2026-12-25 23:%02d PT (wake)" % (35 + i),
+                                   ["- did: finished report sent"])
+            WN.save_note(self.note_path, note, now=datetime(2026, 12, 25, 23, 35, tzinfo=PACIFIC))
+            now[0] += 300
+            out = e.poll()
+            self.assertFalse(out["fired"])
+        self.assertEqual(len(self.sink.calls), 1)
 
     def test_overdue_todo_wakes_again_on_the_next_night(self):
         make_note(self.note_path, todos=[
@@ -440,22 +451,21 @@ class QuietExemptionRepeatTest(EventBase):
                     boss_priority_raw="today", due="2026-12-01", status="open"),
         ])
         now = [pt_ts(23, 30)]
-        e = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
-                         snapshot_provider=lambda c: dict(self.snap), state_path=str(self.dir / "s.json"))
+        e = self.eng(now)
         e.poll()
         now[0] += 300
         first = e.poll()
         self.assertTrue(first["fired"])
         self.assertIn("quiet_exemption:due_item", first["changes"])
         now[0] += 300
-        self.assertFalse(e.poll()["fired"], "same night: the overdue todo must not wake again")
+        self.assertFalse(e.poll()["fired"])
         # Next night (Dec 26 PT): the still-open overdue todo gets one wake again.
         now[0] = pt_ts(23, 30, day=26)
         second_night = e.poll()
-        self.assertTrue(second_night["fired"], "a still-open overdue todo wakes on the next night")
+        self.assertTrue(second_night["fired"])
         self.assertIn("quiet_exemption:due_item", second_night["changes"])
         now[0] += 300
-        self.assertFalse(e.poll()["fired"], "second night: at most once per night")
+        self.assertFalse(e.poll()["fired"])
         self.assertEqual(len(self.sink.calls), 2)
 
     def test_popped_snapshot_flag_persists_across_reload(self):
@@ -473,7 +483,7 @@ class QuietExemptionRepeatTest(EventBase):
                           snapshot_provider=lambda c: dict(snap), state_path=state)
         e.poll()
         now[0] += 300
-        self.assertTrue(e.poll()["fired"], "flag true wakes once")
+        self.assertTrue(e.poll()["fired"])
         # Flag turns off: the key is popped and saved right away (reset the hyper
         # baseline so the flag toggle itself is not what wakes).
         snap.pop("quiet_exempt")
@@ -481,7 +491,7 @@ class QuietExemptionRepeatTest(EventBase):
         now[0] += 300
         self.assertFalse(e.poll()["fired"])
         saved = json.loads(Path(state).read_text(encoding="utf-8"))["quiet_exempt_seen"]
-        self.assertNotIn("flag:finished_report", saved, "flag pop must be persisted at once")
+        self.assertNotIn("flag:finished_report", saved)
         # Reload with the flag true again: true -> false -> true must wake again.
         snap["quiet_exempt"] = {"finished_report": True}
         now[0] += 300
@@ -489,7 +499,7 @@ class QuietExemptionRepeatTest(EventBase):
                           snapshot_provider=lambda c: dict(snap), state_path=state)
         e2.hyper_state = {}
         again = e2.poll()
-        self.assertTrue(again["fired"], "true -> false -> true must wake again after a reload")
+        self.assertTrue(again["fired"])
         self.assertIn("quiet_exemption:finished_report", again["changes"])
         self.assertEqual(len(self.sink.calls), 2)
 
@@ -499,8 +509,7 @@ class QuietExemptionRepeatTest(EventBase):
                               text="Finished report ready for Boss"),
         ])
         now = [pt_ts(23, 30)]
-        e = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
-                         snapshot_provider=lambda c: dict(self.snap), state_path=str(self.dir / "s.json"))
+        e = self.eng(now)
         # 512 old keys that sort AFTER the new "bg:" key; alphabetical trim would evict the new one.
         e.quiet_exempt_seen = {"z:%03d" % i: True for i in range(512)}
         e.poll()
@@ -508,8 +517,8 @@ class QuietExemptionRepeatTest(EventBase):
         self.assertTrue(e.poll()["fired"])
         saved = json.loads((self.dir / "s.json").read_text(encoding="utf-8"))["quiet_exempt_seen"]
         self.assertEqual(len(saved), 512)
-        self.assertTrue(any(k.startswith("bg:bg-fin:") for k in saved), "newest key must survive the trim")
-        self.assertNotIn("z:000", saved, "oldest key must be evicted first")
+        self.assertTrue(any(k.startswith("bg:bg-fin:") for k in saved))
+        self.assertNotIn("z:000", saved)
 
 
 class BossMessageEventIdTest(unittest.TestCase):
@@ -524,14 +533,14 @@ class BossMessageEventIdTest(unittest.TestCase):
         recent = {}
         a = W._msg_event_id("todo", now=1000.0, recent=recent)
         b = W._msg_event_id("todo", now=1002.0, recent=recent)
-        self.assertEqual(a, b, "both hooks for one message must share the event id")
+        self.assertEqual(a, b)
 
     def test_same_text_later_is_a_new_event(self):
         W = self.load_plugin()
         recent = {}
         a = W._msg_event_id("todo", now=1000.0, recent=recent)
         b = W._msg_event_id("todo", now=1100.0, recent=recent)
-        self.assertNotEqual(a, b, "repeating the same word later is a new Boss message")
+        self.assertNotEqual(a, b)
         c = W._msg_event_id("subs", now=1101.0, recent=recent)
         self.assertNotEqual(b, c)
 
@@ -540,7 +549,7 @@ class BossMessageEventIdTest(unittest.TestCase):
         text = "todo-default-cache-check"
         a = W._msg_event_id(text, now=5000.0)
         b = W._msg_event_id(text, now=5004.0)
-        self.assertEqual(a, b, "one-argument callers must still share an id inside the window")
+        self.assertEqual(a, b)
         c = W._msg_event_id(text, now=5020.0)
         self.assertNotEqual(a, c)
 
@@ -551,17 +560,17 @@ class BossMessageEventIdTest(unittest.TestCase):
         same = W._msg_event_id("subs", now=1000.0 + W.MSG_DEDUPE_SECONDS - 0.01, recent=recent)
         self.assertEqual(a, same)
         edge = W._msg_event_id("subs", now=1000.0 + W.MSG_DEDUPE_SECONDS, recent=recent)
-        self.assertNotEqual(a, edge, "an id at exactly the window edge is a new event")
+        self.assertNotEqual(a, edge)
 
     def test_llm_hook_reuses_gateway_id_after_long_delay_and_repeat_is_new(self):
         W = self.load_plugin()
         recent = {}
         g = W._msg_event_id("todo", now=1000.0, recent=recent, role="gateway")
         l = W._msg_event_id("todo", now=1030.0, recent=recent, role="llm")
-        self.assertEqual(g, l, "LLM hook must reuse the gateway id even more than 10 s later")
+        self.assertEqual(g, l)
         g2 = W._msg_event_id("todo", now=1040.0, recent=recent, role="gateway")
         l2 = W._msg_event_id("todo", now=1042.0, recent=recent, role="llm")
-        self.assertNotEqual(g, g2, "a repeated gateway receipt is a new Boss message")
+        self.assertNotEqual(g, g2)
         self.assertEqual(g2, l2)
 
     def test_llm_hook_repeated_call_reuses_same_id(self):
@@ -571,16 +580,16 @@ class BossMessageEventIdTest(unittest.TestCase):
         first = W._msg_event_id("subs", now=2001.0, recent=recent, role="llm")
         second = W._msg_event_id("subs", now=2003.0, recent=recent, role="llm")
         self.assertEqual(g, first)
-        self.assertEqual(first, second, "repeat LLM hook call for one message must not mint a new event")
+        self.assertEqual(first, second)
 
     def test_llm_only_repeat_after_window_is_new_event(self):
         W = self.load_plugin()
         recent = {}
         a = W._msg_event_id("subs", now=3000.0, recent=recent, role="llm")
         c = W._msg_event_id("subs", now=3005.0, recent=recent, role="llm")
-        self.assertEqual(a, c, "LLM-only retry inside the 10 s window reuses the id")
+        self.assertEqual(a, c)
         b = W._msg_event_id("subs", now=3060.0, recent=recent, role="llm")
-        self.assertNotEqual(a, b, "LLM-only repeat more than 10 s later must be a new event")
+        self.assertNotEqual(a, b)
 
     def test_cache_prunes_to_64_entries(self):
         W = self.load_plugin()
@@ -699,13 +708,31 @@ class LlmHookRepeatTest(unittest.TestCase):
         self.assertEqual(len(ids), 2)
         self.assertNotEqual(ids[0], ids[1])
 
+    def test_unclaimed_gateway_id_already_seen_not_reused_by_llm_only_message(self):
+        seen = set()
+
+        class _Guard:
+            def is_seen(self, ev):
+                return ev in seen
+
+        self.engine.guard = _Guard()
+        self.gw(event=_HookEvent("todo"))
+        first = self.ids()[0]
+        seen.add(first)  # gateway nudge for the first message was already delivered
+        self.now[0] = 1100.0
+        self.llm(user_message="todo")  # new same-text message whose gateway hook did not run
+        ids = self.ids()
+        self.assertEqual(len(ids), 2)
+        self.assertNotEqual(ids[0], ids[1],
+                            "an already delivered gateway id must not swallow a new LLM-only message")
+
     def test_llm_hook_retry_inside_10s_reuses_id(self):
         self.llm(user_message="todo")
         self.now[0] = 1004.0
         self.llm(user_message="todo")
         ids = self.ids()
         self.assertEqual(len(ids), 2)
-        self.assertEqual(ids[0], ids[1], "retry of the same message keeps its event id")
+        self.assertEqual(ids[0], ids[1])
 
     def test_claimed_gateway_id_not_reused_by_second_llm_only_message(self):
         self.gw(event=_HookEvent("subs"))
@@ -715,7 +742,7 @@ class LlmHookRepeatTest(unittest.TestCase):
         self.llm(user_message="subs")  # 150 s after the gateway receipt, still < 300 s
         ids = self.ids()
         self.assertEqual(len(ids), 3)
-        self.assertEqual(ids[0], ids[1], "first LLM hook claims the unclaimed gateway id")
+        self.assertEqual(ids[0], ids[1])
         self.assertNotEqual(ids[1], ids[2],
                             "claimed gateway id must not be reused for another message")
 
@@ -730,8 +757,8 @@ class LlmHookRepeatTest(unittest.TestCase):
         ids = self.ids()
         self.assertEqual(len(ids), 4)
         self.assertEqual(ids[0], ids[1])
-        self.assertEqual(ids[1], ids[2], "retry within 10 s of the claim reuses the id")
-        self.assertNotEqual(ids[2], ids[3], "a later LLM-only repeat mints a new id")
+        self.assertEqual(ids[1], ids[2])
+        self.assertNotEqual(ids[2], ids[3])
 
 
 if __name__ == "__main__":

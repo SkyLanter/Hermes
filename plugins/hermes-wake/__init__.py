@@ -62,7 +62,11 @@ MSG_PAIR_SECONDS = 300.0
 _MSG_RECENT_EVENTS = {}
 
 
-def _msg_event_id(text, now=None, recent=None, role="gateway"):
+def _msg_hash(text):
+    return hashlib.sha256(str(text).encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def _msg_event_id(text, now=None, recent=None, role="gateway", force_new=False):
     """Event id for one Boss message.
 
     recent maps text hash -> (first_seen_ts, event_id, claimed_ts or None). The gateway
@@ -71,15 +75,18 @@ def _msg_event_id(text, now=None, recent=None, role="gateway"):
     A claimed id is reused only within the 10 s duplicate window of its claim (a hook
     retry for the same message); an LLM-only call, a repeated gateway receipt after the
     claim, or any repeat later than the window gets a fresh id, so "todo" or "subs" sent
-    again still nudges. When no recent map is passed, a module-level map is used so
-    one-argument callers still dedupe.
+    again still nudges. force_new=True (the caller saw that the unclaimed gateway id was
+    already delivered by the engine) mints a fresh id instead of pairing, so a new
+    same-text message that reaches only the LLM hook is never swallowed as a duplicate.
+    When no recent map is passed, a module-level map is used so one-argument callers
+    still dedupe.
     """
-    h = hashlib.sha256(str(text).encode("utf-8", "replace")).hexdigest()[:12]
+    h = _msg_hash(text)
     now = time.time() if now is None else float(now)
     if recent is None:
         recent = _MSG_RECENT_EVENTS
     hit = recent.get(h)
-    if role == "llm" and hit:
+    if role == "llm" and hit and not force_new:
         claimed_ts = hit[2]
         if claimed_ts is None and (now - hit[0]) < MSG_PAIR_SECONDS:
             # First LLM hook for a gateway receipt: claim the id.
@@ -178,12 +185,27 @@ def register(ctx):
 
     recent_messages = {}
 
+    def _llm_event_id(text):
+        # An unclaimed gateway receipt pairs with this LLM call. If the engine already
+        # delivered that gateway event, this call is either the same message arriving
+        # late (an extra nudge is harmless) or a new same-text message whose gateway hook
+        # never ran (must not be lost), so mint a fresh id instead of pairing.
+        hit = recent_messages.get(_msg_hash(text))
+        force_new = False
+        guard = getattr(engine, "guard", None)
+        if hit and hit[2] is None and guard is not None:
+            try:
+                force_new = bool(guard.is_seen(hit[1]))
+            except Exception:
+                force_new = False
+        return _msg_event_id(text, recent=recent_messages, role="llm", force_new=force_new)
+
     def pre_llm_call(user_message=None, platform=None, **_kw):
         try:
             text = user_message if isinstance(user_message, str) else ""
             if text and not text.lstrip().startswith(WAKE_PREFIX) and platform not in ("subagent", "cron"):
                 engine.set_turn_active(True)
-                engine.nudge(_msg_event_id(text, recent=recent_messages, role="llm"), "boss message")
+                engine.nudge(_llm_event_id(text), "boss message")
         except Exception:
             pass
         return None
