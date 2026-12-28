@@ -1302,6 +1302,67 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         self.assertEqual([n for n, _ in env.pushes].count("nuc2"), 2)
 
 
+    def test_94_offline_worker_is_not_repolled_on_every_wait_pass(self):
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=0.2)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95})
+        calls = {"nuc2": 0, "nuc3": 0}
+
+        def report_offline(name, dev):
+            calls[name] += 1
+            if name == "nuc3":
+                return None
+            return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": []}
+
+        env.patch("report", report_offline)
+        d.tick()
+        self.assertEqual(calls["nuc3"], 1, "an offline worker is read once, then skipped for the rest of the wait")
+        self.assertGreater(calls["nuc2"], 1, "the alive but full worker is still re-read while waiting")
+        self.assertEqual(len(env.queued()), 1)
+
+    def test_95_single_worker_whose_first_push_fails_still_launches_next_piece_in_same_tick(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None}}, batch_launch=False,
+                       dispatch_wait_s=0.01, dispatch_wait_max_s=1.0)
+        jobs = [mkjob("j1", queued_at=1000), mkjob("j2", queued_at=1001)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50})
+        state = {"failed_once": False}
+
+        def flaky_push(name, dev, key, src):
+            env.pushes.append((name, key))
+            if not state["failed_once"]:
+                state["failed_once"] = True
+                return False
+            return True
+
+        env.patch("push_brief", flaky_push)
+        t0 = time.time()
+        d.tick()
+        self.assertLess(time.time() - t0, 1.0)
+        self.assertEqual(len(env.running("nuc2")), 1, "the next piece launches in the same tick after the one dropped report is re-read")
+        self.assertEqual(len(env.queued()), 1, "only the piece whose push failed waits for the next tick")
+        self.assertEqual([n for n, _ in env.pushes].count("nuc2"), 2)
+
+    def test_96_slow_midwait_report_does_not_stall_past_wait_deadline(self):
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=0.3)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 95})
+        calls = {"n": 0}
+
+        def report_slow(name, dev):
+            calls["n"] += 1
+            if calls["n"] > 2:
+                time.sleep(1.0)
+                return {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}
+            return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": []}
+
+        env.patch("report", report_slow)
+        t0 = time.time()
+        d.tick()
+        self.assertLess(time.time() - t0, 0.9, "a slow mid-wait reply must not stall the tick past the wait deadline")
+        self.assertEqual(len(env.running()), 0, "a late reply is discarded, not used to launch")
+        self.assertEqual(len(env.queued()), 1)
+
+
 if __name__ == "__main__":
     print("dispatcher copy:", STAGED)
     print("dispatcher.py bytes:", (STAGED / "device-router" / "dispatcher.py").stat().st_size)
