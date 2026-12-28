@@ -122,6 +122,8 @@ jobs:
         run: GATE_SELF_TEST=1 node .github/scripts/review_signature_gate.js
       - name: Run review-signature workflow and merge gate tests
         run: python -m unittest tests/test_review_signature_workflow.py -v
+      - name: Run ready-for-qa drain tests
+        run: python -m unittest tests.test_ready_for_qa_drain -v
   rust-tests:
     name: rust tests (wake-collector)
     runs-on: ubuntu-latest
