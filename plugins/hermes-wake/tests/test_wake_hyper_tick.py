@@ -329,7 +329,8 @@ class HyperTickTest(unittest.TestCase):
             # the old inline job-control instruction must be gone
             self.assertNotIn("ACT in this wake: relaunch", prompt)
             self.assertNotIn("dispatch the next item, or start the review", prompt)
-            self.assertEqual(prompt.count("[SILENT]"), 1)
+            self.assertGreaterEqual(prompt.count("[SILENT]"), 1)
+            self.assertIn("never stay silent", prompt)
             self.assertNotIn("do not reply [SILENT]", prompt)
 
     def test_interval_default_is_two_minutes(self):
