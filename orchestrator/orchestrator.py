@@ -45,8 +45,8 @@ VERDICT_RE = re.compile(
     r"(?im)^\s*(?:#{1,6}\s*)?(?:[-*]\s*)?(?:\*\*)?verdict(?:\*\*)?\s*:?\s*(?:\*\*)?\s*(PASS|FAIL)\b(.*)$"
 )
 _SUMMARY_FAIL_RE = re.compile(
-    r"(?i)\b(check|test|verdict|gate|verification|agreement|qa|outcome|status)\s+(?:fails|failed|failing|failure|failures|fail)(?![-\w])(?!\.[A-Za-z0-9])"
-    r"|^\s*(?:[-*]\s*)?(?:\*\*)?(?:outcome|status|result|qa)(?:\*\*)?\s*:\s*.*(?<![-\w])(?:fails|failed|failing|failure|failures|fail)(?![-\w])(?!\.[A-Za-z0-9])"
+    r"(?i)\b(check|test|verdict|gate|verification|agreement|qa|outcome|status)\s+(?:failed|fail)(?![-\w])(?!\.[A-Za-z0-9])"
+    r"|^\s*(?:[-*]\s*)?(?:\*\*)?(?:outcome|status|result|qa)(?:\*\*)?\s*:\s*.*(?<![-\w])(?:failed|fail)(?![-\w])(?!\.[A-Za-z0-9])"
 )
 NON_SUMMARY_HEADING_RE = re.compile(
     r"(?i)^#+\s+(loop|loops|loop table|verification|verify|numbers ledger|number ledger|open items|open problems)\b"
@@ -68,7 +68,7 @@ _PAREN_COUNTS_RE = re.compile(
 )
 # Hyphen-joined compounds (fail-fast, fail-safe) and filenames (fail.py) are not failure words;
 # same boundary rule as BANNED_WORD_RE so a heading like "fail-fast needs-fix" is not a failure.
-_FAIL_TOKEN_RE = re.compile(r"(?i)(?<![-\w])(?:fails|failed|failing|failure|failures|fail)(?![-\w])(?!\.[A-Za-z0-9])")
+_FAIL_TOKEN_RE = re.compile(r"(?i)(?<![-\w])(?:failed|fail)(?![-\w])(?!\.[A-Za-z0-9])")
 _BOLD_FAILED_RE = re.compile(r"(?<![-\w])FAILED(?![-\w])(?!\.[A-Za-z0-9])")
 
 

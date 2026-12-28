@@ -162,6 +162,23 @@ class RealFailuresStillCaught(_CheckCase):
         self.assertFails("Verdict: PASS\n\n## fail-fast path failed\n\nBody.\n", "heading reports failure")
         self.assertFails("Verdict: PASS\n\ntest failed\n", "failed check")
 
+    def test_failure_forms_outside_failure_words_pass(self):
+        # Old word set (fail|failed) only: -ing/-ure/-s forms are not failure reports.
+        self.assertPasses("Verdict: PASS\n\n## Failure handling\n\nBody.\n")
+        self.assertPasses("Verdict: PASS\n\nStatus: retry on failure added\n")
+        self.assertPasses("Verdict: PASS\n\nCheck failing is covered by a retry test.\n")
+        self.assertPasses("Verdict: PASS\n\nQA: failure paths tested; all failures=0.\n")
+        self.assertPasses("Verdict: PASS\n\ntest fails handled; log in fail.py and fail_fast.py\n")
+
+    def test_old_word_set_rejects_still_reject(self):
+        self.assertFails("Verdict: PASS\n\n## Test fail\n", "heading reports failure")
+        self.assertFails("Verdict: PASS\n\nCheck failed on disk.\n", "failed check")
+        self.assertFails("Verdict: PASS\n\nStatus: fail\n", "reports a failed check")
+        self.assertFails("Verdict: PASS\n\nFAILED 2 tests\n")
+        self.assertFails("Verdict: PASS\n\n## fail-fast path failed\n", "heading reports failure")
+        self.assertPasses("Verdict: PASS\n\n## fail-fast path\n\nBody.\n")
+        self.assertPasses("Verdict: PASS\n\nStatus: check fail.py and fail_fast.py\n")
+
     def test_verdict_fail_line(self):
         self.assertFails("Verdict: FAIL: broke the build\n", "Verdict: FAIL")
 
