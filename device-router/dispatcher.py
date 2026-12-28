@@ -1771,6 +1771,11 @@ class D:
                 pending.pop(j["id"], None)
                 self.mark_needs_fix(c, j, st, js.get("exit"))
             else:
+                # A live/ordinary failure clears the dead-dispatch grace timer so a later dead
+                # attempt on the same job id gets its own full grace window.
+                pending = getattr(self, "dead_pending", None)
+                if isinstance(pending, dict):
+                    pending.pop(j["id"], None)
                 self.mark_attempt(j, j["key"], "failed", {"exit": js.get("exit"), "ended": time.time()})
                 self.requeue(c, j, f"{st} exit={js.get('exit')}" + ("" if out else " (no output)"))
 

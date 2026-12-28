@@ -129,7 +129,7 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
     if slots is not None:
         room_limit = int(slots)  # remaining NEW-brief budget for this tick (in-flight already spent it)
     elif workers:
-        room_limit = max(1, len(workers)) * 14  # real per-worker cap (MAX_JOBS_PER_DEVICE)
+        room_limit = max(1, len(workers))  # one slot per ready worker (PR #118 room-opens contract)
     else:
         room_limit = len(briefs) + 1  # no router slot info (no status file): budget-limited only
     if room_limit <= 0:
