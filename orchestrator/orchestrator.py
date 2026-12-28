@@ -98,9 +98,9 @@ def _line_reports_failure(line: str) -> bool:
 # Hyphen-joined compounds (fail-safe, pre-fail) and filenames (fail.py) are not prose words.
 BANNED_WORD_RE = re.compile(
     r"(?i)(?<![-\w])(?:fails|failed|failing|failure|failures|fail|errors|error)(?![-\w])(?!\.[A-Za-z0-9])")
-CODE_FENCE_OPEN_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)?\s*(`{3,}|~{3,})")
+CODE_FENCE_OPEN_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])?\s*(`{3,}|~{3,})")
 CODE_FENCE_CLOSE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*$")
-INLINE_CODE_RE = re.compile(r"``[^`\n]*``|`[^`\n]*`")
+_BACKTICK_RUN_RE = re.compile(r"`+")
 # Only a closed earlier-result block is exempt; an unclosed BEGIN marker is scanned as prose.
 EARLIER_BLOCK_RE = re.compile(r"(?s)--- BEGIN earlier result.*?--- END earlier result ---")
 WORKER_RESULT_PASS_TEMPLATE = """Verdict: PASS
@@ -1038,7 +1038,7 @@ def result_wording_problems(text: str) -> list:
     # Earlier-result blocks go first, so an unclosed fence inside one cannot pair with a later fence.
     body = EARLIER_BLOCK_RE.sub("\n", rest)
     body = _strip_closed_code_fences(body)
-    body = INLINE_CODE_RE.sub(" ", body)
+    body = _strip_inline_code_spans(body)
     lines = [line.strip() for line in body.splitlines() if line.strip()]
     # Quoted lines are not the report's own prose, but a report whose whole body is quoted is still prose.
     prose = [line for line in lines if not line.startswith(">")] or lines
@@ -1050,6 +1050,32 @@ def result_wording_problems(text: str) -> list:
             if len(problems) >= 5:
                 break
     return problems
+
+
+def _strip_inline_code_spans(text: str) -> str:
+    """Replace CommonMark inline code spans (per line) with a space.
+
+    Backtick runs are tokenized at their maximal length; a span opens with a run of N
+    backticks and closes at the next run of exactly N backticks on the same line.
+    Runs of any other length inside are content, and an unmatched run stays prose.
+    """
+    out = []
+    for line in text.splitlines(keepends=True):
+        runs = [(m.start(), m.end(), m.end() - m.start()) for m in _BACKTICK_RUN_RE.finditer(line)]
+        pieces, last, k = [], 0, 0
+        while k < len(runs):
+            start, end, length = runs[k]
+            close = next((k2 for k2 in range(k + 1, len(runs)) if runs[k2][2] == length), None)
+            if close is None:
+                k += 1
+                continue
+            pieces.append(line[last:start])
+            pieces.append(" ")
+            last = runs[close][1]
+            k = close + 1
+        pieces.append(line[last:])
+        out.append("".join(pieces))
+    return "".join(out)
 
 
 def _strip_closed_code_fences(text: str) -> str:

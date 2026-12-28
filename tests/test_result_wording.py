@@ -312,6 +312,32 @@ class ResultWordingTests(unittest.TestCase):
         report = "Verdict: PASS\n\nVerified:\n- ``40 passed, 0 failed``\n"
         self.assertEqual(orch.result_wording_problems(report), [])
 
+    def test_double_backtick_span_may_contain_a_shorter_backtick_run(self):
+        # DeepSeek 1214 finding: a double-backtick span may hold a single-backtick run.
+        report = "Verdict: PASS\n\nVerified:\n- `` `failed` and ok ``\n- `` `failed ``\n"
+        self.assertEqual(orch.result_wording_problems(report), [])
+
+    def test_unequal_backtick_runs_do_not_hide_prose(self):
+        # DeepSeek 1214 finding: a run of a different length is not a matching delimiter.
+        for body in ("- `failed`` was seen\n",
+                     "- ``failed` was seen\n",
+                     "- ``a``` failed\n"):
+            report = "Verdict: PASS\n\nVerified:\n" + body
+            self.assertTrue(orch.result_wording_problems(report), body)
+
+    def test_double_backtick_span_without_close_stays_prose(self):
+        report = "Verdict: PASS\n\nVerified:\n- ``failed here\n"
+        self.assertTrue(orch.result_wording_problems(report))
+
+    def test_fence_opened_on_a_paren_ordered_list_item_is_recognised(self):
+        # DeepSeek 1214 finding: CommonMark ordered list markers include "1)".
+        report = ("Verdict: PASS\n\nVerified:\n1) ```\n   output with failed word\n   ```\n"
+                  "All checks ran real tests.\n")
+        self.assertEqual(orch.result_wording_problems(report), [])
+        # An unclosed paren-marker fence must not hide the prose after it.
+        bad = "Verdict: PASS\n\n1) ```\nthe build failed\n"
+        self.assertTrue(orch.result_wording_problems(bad))
+
     def test_brief_and_template_state_the_unfenced_rule(self):
         plan = {"work_id": "W-test", "goal": "goal text", "priority": "normal",
                 "context": "", "boss_words": "", "done_means": "proof text"}

@@ -13,7 +13,7 @@ a31191c3e6a6693a0f3467d683e3fc0eb420531750b8ca468543f9ee8e83f56f    29520  devic
 5dd7a35e542dad556e4cf23f42202361840a9d47c7fab11c6c475c96c5e7c287     8748  docs/REVIEWER-SLOT.md  | NUC3 job 20261226-095627-o-9806ffc1cdef-p1s1 (Opus reviewer route lock) (Opus ssh_host worker route) (Opus route review r2) (Opus route review r3)
 391fac206b4f893566ec4ae0cccce65e32fea4d33eb30faa6c8a01d4eef4dbcb     4609  orchestrator/PARALLEL-DISPATCH.md  | origin/main ee04c75
 5fa4eb8c7f842502a42050d71990e92ec0bb884032a559bf306280301186ff27     6764  orchestrator/handoff.py  | repo-master (sibling import, not present on this host)
-17c28d11e69a8988c343ac50b46b1821b5e25b6ca81c598eea44414141d8763e    90049  orchestrator/orchestrator.py  | repo-master (sibling import, not present on this host)
+38dba0acfc69e5673eb13608330e407b6d0d379739b4390408f66dc4b862825d    132393  orchestrator/orchestrator.py  | repo-master (sibling import, not present on this host)
 a7c8a40c769a1d2f6d312fac9411f9b082f5df091bdba550aea039b0977f837e    15164  orchestrator/review_runner.py  | NUC3 job 20261226-095627-o-9806ffc1cdef-p1s1 (Opus reviewer route lock) (Opus ssh_host worker route)
 4c5f12398308d873fc04980172b9844b98b30a4e13fbe65f7e0a0c5947f4611d      547  orchestrator/reviewer.json  | PR #2 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s2)
 a532e2e80ba8ee1e519cd8dcbe7a011a55f731934858c3c892f1b252b61ac41c     7243  orchestrator/reviewer_gate.py  | NUC3 job 20261226-095627-o-9806ffc1cdef-p1s1 (Opus reviewer route lock)
