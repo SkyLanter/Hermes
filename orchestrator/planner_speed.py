@@ -75,7 +75,11 @@ class TickCache:
         try:
             val = json.loads(path.read_text(encoding="utf-8-sig"))
         except Exception:
-            val = default
+            # A failed parse is never cached: caching one caller's default would hand it to a
+            # caller with a different default (a corrupt plan cached as None crashed write_summary).
+            self._json.pop(slot, None)
+            self.stats["json_reads"] += 1
+            return default
         self.stats["json_reads"] += 1
         self._json[slot] = (key, val)
         return val

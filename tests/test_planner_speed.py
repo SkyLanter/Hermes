@@ -145,6 +145,21 @@ class TickCacheTests(TempCase):
         p.unlink()
         self.assertEqual(cache.read_json(p, "gone"), "gone")
 
+    def test_failed_json_read_is_not_cached_for_other_defaults(self):
+        p = self.tmp / "corrupt.json"
+        p.write_text("{not json", encoding="utf-8")
+        cache = planner_speed.TickCache()
+        self.assertEqual(cache.read_json(p, {}), {})
+        # second caller with a different default must get its own default, not the cached {}
+        self.assertIsNone(cache.read_json(p, None))
+        cache2 = planner_speed.TickCache()
+        self.assertEqual(cache2.read_json(p, {"k": 1}), {"k": 1})
+        self.assertIsNone(cache2.read_json(p, None))
+        self.assertEqual(cache2.stats["json_reads"], 2)
+        # once the file is fixed it reads cleanly
+        p.write_text('{"plan": 1}', encoding="utf-8")
+        self.assertEqual(cache2.read_json(p, None), {"plan": 1})
+
     def test_text_cache_avoids_second_read(self):
         p = self.tmp / "r.md"
         p.write_text("hello", encoding="utf-8")
