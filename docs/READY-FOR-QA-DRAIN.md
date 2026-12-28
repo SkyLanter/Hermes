@@ -65,12 +65,13 @@ Reviewer settings come from `orchestrator/reviewer.json` when present
 
 ## Tests
 
-`python -m unittest tests.test_ready_for_qa_drain -v` (21 tests, stubbed
+`python -m unittest tests.test_ready_for_qa_drain -v` (23 tests, stubbed
 reviewers and fixer, real signature parser and gate): pass path, DeepSeek FAIL
 loop, Sonnet FAIL loop, conflict before and at merge, conflict cap, stale SHA
 verdict, head moved after DeepSeek pass forces DeepSeek on the new SHA,
 placeholder/wrong-model signature rejection, checks waiting, UNKNOWN
 mergeability waiting, resume across engines, reset after block, schema check,
 report-once, selection skips claimed/non-ready/draft, explicit `--prs` creating
-records and skipping claimed PRs, adapter ready flag, CLI config and
+records and skipping claimed PRs, adapter ready flag, red checks waiting
+without merge, one blocked PR not stopping another merge, CLI config and
 job-derived selection.

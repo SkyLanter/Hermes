@@ -553,5 +553,33 @@ class ReadyForQaSelectionDetails(DrainTestBase):
         self.assertEqual(gh.merge_calls, [(304, SHA_A)])
 
 
+class ReadyForQaIsolation(DrainTestBase):
+    def test_22_red_checks_wait_and_never_merge(self):
+        gh = FakeGitHub([make_pr(401, SHA_A, checks=("FAILURE",))])
+        eng = self.engine(gh, ScriptedReviewers())
+        for _ in range(4):
+            eng.tick()
+        rec = eng.state["prs"]["401"]
+        self.assertEqual(rec["stage"], "merge")
+        self.assertEqual(rec["status"], "pending")
+        self.assertEqual(gh.merge_calls, [])
+
+    def test_23_one_blocked_pr_does_not_stop_another_merging(self):
+        gh = FakeGitHub([make_pr(402, SHA_A), make_pr(403, SHA_A)])
+        fixer = ScriptedFixer(gh, shas=[SHA_B])
+        fixer.always_push = False
+        reviewers = ScriptedReviewers()
+        # 402: deepseek PASS, sonnet FAIL forever -> fixer cannot push -> blocked.
+        # 403: both PASS -> merged in the same tick.
+        reviewers.script = {"deepseek": ["PASS", "PASS"], "sonnet": ["FAIL", "PASS"]}
+        # route orders: 402 gets DS PASS, 403 gets DS PASS; 402 gets SONNET FAIL, 403 gets SONNET PASS.
+        eng = self.engine(gh, reviewers, fixer, config={"max_fix_attempts": 1, "max_fix_rounds": 2})
+        for _ in range(4):
+            eng.tick()
+        self.assertEqual(eng.state["prs"]["402"]["stage"], "blocked")
+        self.assertEqual(eng.state["prs"]["403"]["status"], "merged")
+        self.assertEqual(gh.merge_calls, [(403, SHA_A)])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
