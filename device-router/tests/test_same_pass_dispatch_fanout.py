@@ -270,6 +270,41 @@ class TestSamePassDispatchFanout(unittest.TestCase):
         self.assertEqual(rep.calls.count("nuc2"), 1)
         self.assertEqual(rep.calls.count("nuc3"), 2)
 
+    def test_05_three_workers_nine_pieces_same_pass_ram_read_once(self):
+        """Integration case: 3 workers, 9 queued pieces, 3 per worker in ONE pass.
+
+        Proves the same parallel pass scales past two workers: every fitting piece leaves in
+        the same pass, all three workers are used, launches overlap, and each worker's RAM is
+        read once at the start plus once after its batch (never once per piece).
+        """
+        devices = {
+            "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None},
+            "nuc3": {"ssh": "nuc3", "ram_gate_pct": 92, "max_jobs": None},
+            "nuc4": {"ssh": "nuc4", "ram_gate_pct": 92, "max_jobs": None},
+        }
+        cfg = make_cfg(devices)
+        jobs = [mkjob("k%d" % i, queued_at=2000 + i) for i in range(9)]
+        r0 = {"nuc2": 50, "nuc3": 45, "nuc4": 60}
+        env, d, rep = self.make(cfg, jobs, r0, delay_s=0.15)
+
+        env.one_pass()
+
+        self.assertEqual(env.foreign_cmds, [], "no real ssh/scp call may run during the pass")
+        self.assertEqual(len(env.launcher.launches), 9, "all 9 fitting pieces must leave in one pass")
+        self.assertTrue(all(r["pass_no"] == 1 for r in env.launcher.launches),
+                        "every launch must happen in the SAME pass")
+        self.assertEqual({r["device"] for r in env.launcher.launches}, {"nuc2", "nuc3", "nuc4"},
+                         "all three workers must take pieces in the pass")
+        self.assertEqual(len(env.running()), 9)
+        self.assertEqual(len(env.queued()), 0)
+        self.assertGreaterEqual(env.launcher.max_in_flight, 3,
+                                "3 or more launches must overlap, max in flight was %d"
+                                % env.launcher.max_in_flight)
+        for name in ("nuc2", "nuc3", "nuc4"):
+            self.assertEqual(rep.calls.count(name), 2,
+                             "%s RAM read at start + once after its batch, got %d"
+                             % (name, rep.calls.count(name)))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
