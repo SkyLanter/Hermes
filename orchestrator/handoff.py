@@ -72,13 +72,26 @@ def save_alias(od, wid, key):
     atomic_write(od / "aliases.json", json.dumps(a, indent=2))
 
 
-def handoff_lock(od):
-    fh = open(od / "handoff.lock", "a+")
-    try:
+def _lock_file(fh, platform=None, fcntl_mod=None):
+    """Take an exclusive whole-file lock on an open handle (msvcrt on Windows, flock elsewhere)."""
+    plat = os.name if platform is None else platform
+    if plat == "nt":
         import msvcrt
         fh.seek(0)
         msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
-    except OSError:
+        return
+    if fcntl_mod is None:
+        import fcntl as fcntl_mod
+    fcntl_mod.flock(fh.fileno(), fcntl_mod.LOCK_EX)
+
+
+def handoff_lock(od):
+    fh = open(od / "handoff.lock", "a+")
+    try:
+        _lock_file(fh)
+    except (OSError, ImportError):
+        # Busy (msvcrt waits about 10 s) or no file-lock module on this platform: caller reports
+        # the handoff as busy and writes nothing, so two handoffs can never write at once.
         fh.close()
         return None
     return fh
