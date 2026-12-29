@@ -932,7 +932,43 @@ def syncthing_tmp_recoverable(p, now=None):
         return False  # cannot verify dispatch history: defer recovery, leave the temp untouched
     if p.with_name(inner).exists():
         return False  # never overwrite a brief already in the queue
+    if brief_already_dispatched(inner, text):
+        return False  # already ran as a job: never recover and dispatch a duplicate
     return True
+
+
+def brief_already_dispatched(inner, text):
+    """True when a job folder already holds a brief with the same normalized text.
+
+    Intake removes a dispatched brief from the queue, so a leftover Syncthing temp with full
+    text for an already dispatched brief must not be renamed and run a second time. A stem
+    match alone is not enough: a new brief that reuses an old filename (for example "fix.md")
+    must still be recovered and dispatched.
+    """
+    norm = " ".join(str(text or "").split())
+    if not norm:
+        return False
+    roots = [SHARED]
+    arch = SHARED / "archive"
+    if arch.is_dir():
+        roots.append(arch)
+    for root in roots:
+        try:
+            dirs = [d for d in root.iterdir() if d.is_dir()]
+        except OSError:
+            continue
+        for d in dirs:
+            if d.name in ("queue", "dropped", "stage1", "wake-actions"):
+                continue
+            bf = d / "brief.md"
+            if not bf.is_file():
+                continue
+            try:
+                if " ".join(bf.read_text(encoding="utf-8", errors="replace").split()) == norm:
+                    return True
+            except OSError:
+                continue
+    return False
 
 
 def finalize_syncthing_tmp(p, now=None):
