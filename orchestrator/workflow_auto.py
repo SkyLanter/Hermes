@@ -377,8 +377,13 @@ def relaunch_block_reason(plan, rec, now=None):
     return None
 
 
-def relaunch_blocked(plans, st, launch, get_plan, now=None):
-    """Relaunch blocked plans whose failure is transient, capped and rate limited."""
+def relaunch_blocked(plans, st, launch, get_plan, now=None, save_plan=None, report=None):
+    """Relaunch blocked plans whose failure is transient, capped and rate limited.
+
+    When the relaunch limit is reached the plan gets one clear terminal_failure record and is
+    saved (through save_plan when the caller supplies one), so the failure stays visible and
+    is never retried again. A failed save is logged and flagged on the plan, never swallowed.
+    """
     now = _nw(now)
     relaunches = st.setdefault("relaunches", {})
     launched = []
@@ -394,6 +399,27 @@ def relaunch_blocked(plans, st, launch, get_plan, now=None):
         except Exception:
             continue
         if reason:
+            if reason == "limit" and not plan.get("terminal_failure"):
+                note = str(plan.get("note") or plan.get("blocked_reason") or "").strip()
+                rec["status"] = "terminal"
+                plan["terminal_failure"] = {
+                    "kind": "plan-relaunch",
+                    "reason": f"relaunch limit ({RELAUNCH_LIMIT}) reached" + (f": {note}" if note else ""),
+                    "attempts": _int(rec.get("count"), 0),
+                    "at": now,
+                }
+                if save_plan:
+                    try:
+                        save_plan(work_id, plan)
+                    except Exception as exc:
+                        plan["terminal_failure_persist_failed"] = True
+                        plan["terminal_failure_persist_error"] = f"{type(exc).__name__}: {exc}"
+                        if report:
+                            try:
+                                report(f"WORKFLOW relaunch save_plan ERROR {work_id}: "
+                                       f"{type(exc).__name__}: {exc}")
+                            except Exception:
+                                pass
             continue
         # Every attempt counts toward RELAUNCH_LIMIT, even one that fails or never starts.
         rec.update(count=_int(rec.get("count"), 0) + 1, at=now)
@@ -436,7 +462,9 @@ def run_tick(prs, plans, sigs, st, ops, checks_for=None, now=None, report=None):
     result = {
         "reviewed": safe(lambda: auto_review(prs, st, ops.review, now, done=_done, active=active_cb, sigs=sigs), "review"),
         "merged": safe(lambda: auto_merge(prs, sigs, st, ops, checks_for, now, merged_out=merged_out), "merge"),
-        "relaunched": safe(lambda: relaunch_blocked(plans, st, ops.relaunch, ops.get_plan, now), "relaunch"),
+        "relaunched": safe(lambda: relaunch_blocked(plans, st, ops.relaunch, ops.get_plan, now,
+                                                    save_plan=getattr(ops, "save_plan", None),
+                                                    report=report), "relaunch"),
     }
     if not result["merged"] and merged_out:
         result["merged"] = list(merged_out)  # keep confirmed merges from a stage that raised later

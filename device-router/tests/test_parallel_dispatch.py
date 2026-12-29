@@ -888,7 +888,7 @@ class TestDispatcherParallel(unittest.TestCase):
             self.assertNotIn("BATCH-PASS", logf.read_text(encoding="utf-8"),
                              "default one-at-a-time mode must not run the batch path")
 
-    def test_66_failed_supersede_kill_is_retried_history_recorded_once(self):
+    def test_66_supersede_kill_runs_on_committed_launch_history_recorded_once(self):
         cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}})
         j = mkjob("j1")
         j["key"] = "j1__a0"
@@ -908,18 +908,15 @@ class TestDispatcherParallel(unittest.TestCase):
 
         def push(name, dev, key, src):
             pushes["n"] += 1
-            if pushes["n"] == 1:
-                return False
             env.pushes.append((name, key))
             return True
 
         env.patch("kill_pid", fake_kill)
         env.patch("push_brief", push)
         d.tick()
-        self.assertEqual(len(env.running()), 0, "first push failed, job stays queued")
-        d.tick()
-        self.assertEqual(len(env.running()), 1, "job launches on the next tick")
-        self.assertEqual(kills["n"], 2, "a failed kill is retried on the next launch attempt")
+        self.assertEqual(len(env.running()), 1, "push succeeds, launch commits")
+        # Side-effect-free prepare: the supersede kill only runs once the launch commits.
+        self.assertEqual(kills["n"], 1, "supersede kill runs on the committed launch")
         sup = [h for h in d.jobs["j1"]["history"] if h.get("event") == "superseded"]
         self.assertEqual(len(sup), 1, "superseded history recorded once")
         self.assertEqual(d.jobs["j1"].get("superseded_key"), "j1__a0")
@@ -1379,7 +1376,7 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
             t0 = time.time()
             d.tick()
         self.assertLess(time.time() - t0, 0.4, "all launches failed -> return without waiting the deadline")
-        self.assertEqual(calls["n"], 2, "each job tried once per tick, no tight retry loop")
+        self.assertEqual(calls["n"], 4, "each job tried each worker once per tick, no tight retry loop")
         self.assertEqual(len(env.queued()), 2)
         self.assertEqual(len(env.running()), 0)
 
