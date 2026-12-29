@@ -16,7 +16,7 @@ a9eb36569efd4b5455cf5640cfb56078a3ad21a67069c924d0fc1cafafe90147      500  .giti
 c5b567a7db64dc6fc04d52a8d6797a1724f870f50b92d0719138b13ebfe77713     3295  README.md  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (updated: scripts/admin, review-signature)
 439c7442d604f035c674e55f09dc0769a577c8f3631e89aa12c3fc0a52df0372     6982  device-router/BATCH-LAUNCH.md  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 c9a67940daaeb5930075523fd1789faaa8bbd0a86249c808e6b585a9baaca903     2682  device-router/NEVER-IDLE.md  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
-49c1cd47b3521dee3f6c05490d40c74e47feabf3fe6fb4596c68ad2c0e67fc00    96377  device-router/dispatcher.py  | origin/main 8100b44 (main moved; file unchanged by PR #24)
+e1b737158aa581bfd5286ca32959f33dafd02620329899af9f84ca6d7712f494    99245  device-router/dispatcher.py  | fix/pr6-postmerge-fixes (d0561eb content)
 f3bba65113b85da56d89fea6f14e3138aa015a2de271b4ec21fbaead89be8d2a     4947  device-router/tests/repro_queue_fix.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 1f2e32753344212ad4be7572a2e83a4db752fada502b07a371bba99eac051945    20651  device-router/tests/test_fail_fast_needs_fix.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 debe29b7d052af115deba6147a2700f33dd75678a5965fa79da89b594d84fff8    12241  device-router/tests/test_orphan_adoption.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
@@ -213,3 +213,4 @@ b0254f56995ecc42a1bae85a6e3116bb612144bdd53fe0a8ee9c7b7bb53dabfb    1266  patche
 6fae9d567697efb1304cd005de20c49cda6cfaf5b606d7c23a0afbcd85269465    10402  plugins/hermes-wake/tests/test_wake_event_report.py  | origin/main c7f0996 (added by main merge)
 b1137a55a5cd98f7b5881241db9176c715d6358e36bb43bae43d1278df309dd2    9508  tests/test_dispatch_audit_p1s1r2.py  | origin/main c7f0996 (added by main merge)
 a2797b59bd8f03acfadfb10a5bdb2f61d5a15abd08eabffb69a755872b31ae3c    17622  tests/test_review_loop_gate_audit.py  | origin/main c7f0996 (added by main merge)
+93981e4718be483da6bf79dd4295c502ff9bed8a1e3688b5ac9a36c608f77c48  3772  device-router/tests/test_postmerge_fixes.py  | fix/pr6-postmerge-fixes (d0561eb content)
