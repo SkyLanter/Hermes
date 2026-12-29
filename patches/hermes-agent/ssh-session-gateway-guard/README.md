@@ -33,11 +33,17 @@ carries the worker job breakaway fallback) with one guard added in
   stopped the old gateway, so there is always a stop-to-start window. On a Windows SSH login
   (where the refusal applies) it hands the replacement to the registered `Hermes_Gateway`
   scheduled task (`schtasks /Run`), which starts the gateway in the logged-in desktop session.
-  This handoff is best effort: it works only when the task is registered, enabled, and an
-  interactive session for the task's user exists. On an SSH-only host with no interactive
-  logon (for example after a reboot) the task cannot start, and `schtasks /Run` can still exit
-  0, so the outage is not detected. If the task is missing or disabled, or `schtasks` returns
-  non-zero, the function prints the refusal and returns 1. Outside an SSH session, and on Linux
+  This handoff works only when the task is registered, enabled, and an interactive session
+  for the task's user exists. On an SSH-only host with no interactive logon (for example after
+  a reboot) the task cannot start, and `schtasks /Run` can still exit 0, so a successful
+  request is not treated as proof the gateway started: after `schtasks /Run` returns 0,
+  `_start_via_gateway_task()` polls for a live gateway for up to
+  `GATEWAY_TASK_READY_TIMEOUT_S` (15 s, 0.5 s interval) using the gateway_windows readiness
+  poll (`_wait_for_gateway_ready`, scoped to the requested profile home) or its own bounded
+  live-PID poll when that helper is absent. If no gateway is up within the timeout, the
+  handoff reports failure (`no gateway became ready within 15s`) and the function prints the
+  refusal and returns 1. If the task is missing or disabled, or `schtasks` returns non-zero,
+  the function also prints the refusal and returns 1. Outside an SSH session, and on Linux
   and macOS even with the opt-in flag (a detached daemon survives logout), the restart keeps
   the old detached spawn path.
 - Recovery after a failed restart handoff: log in at the console so the `Hermes_Gateway` task's
@@ -80,8 +86,10 @@ routing or restart any process.
   detach flags, proves that on simulated Linux and macOS an SSH login keeps the old spawn
   path (one spawn call, no refusal), proves the non-Windows opt-in flag refuses with the
   POSIX remedy text, proves the restart path over SSH hands off to the `Hermes_Gateway` task
-  and fails loudly when the task cannot start while a non-SSH restart still spawns, and spawns
-  a real detached child on Windows that must still be alive after its launcher process exits.
+  and fails loudly when the task cannot start while a non-SSH restart still spawns, proves an
+  accepted `schtasks /Run` that never starts the gateway returns failure (and that the bounded
+  readiness poll times out without a gateway and succeeds when one appears), and spawns a real
+  detached child on Windows that must still be alive after its launcher process exits.
 
 ## Run the tests
 

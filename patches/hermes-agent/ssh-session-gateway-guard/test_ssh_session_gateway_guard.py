@@ -27,7 +27,8 @@ BREAKAWAY = 0x01000000                           # CREATE_BREAKAWAY_FROM_JOB
 
 CALLS: list[dict] = []
 TASKS: list[list[str]] = []
-TASK_STATE = {"registered": True, "code": 0, "err": ""}
+TASK_STATE = {"registered": True, "code": 0, "err": "", "ready": True,
+              "ready_calls": 0, "ready_home": None}
 
 
 class _RuntimeStartError(RuntimeError):
@@ -94,6 +95,18 @@ def _install_stubs(spawn_impl=None) -> None:
 
     gw_win._exec_schtasks = fake_schtasks
 
+    def fake_live_pids(all_profiles=False, home=None, pid_filter=None):
+        return [424242] if TASK_STATE["ready"] else []
+
+    def fake_wait_ready(timeout_s=6.0, interval_s=0.4, confirm_s=2.0, all_profiles=False,
+                        home=None, pid_filter=None):
+        TASK_STATE["ready_calls"] += 1
+        TASK_STATE["ready_home"] = home
+        return fake_live_pids(all_profiles=all_profiles, home=home)
+
+    gw_win._live_gateway_pids = fake_live_pids
+    gw_win._wait_for_gateway_ready = fake_wait_ready
+
     tb = _mod("terminal_backends")
     local = _mod("terminal_backends.local")
     local.gateway_child_env = lambda home, base=None: dict(base or {})
@@ -114,7 +127,8 @@ def load_patched(spawn_impl=None):
     """Import the patched module fresh with stubbed dependencies."""
     CALLS.clear()
     TASKS.clear()
-    TASK_STATE.update({"registered": True, "code": 0, "err": ""})
+    TASK_STATE.update({"registered": True, "code": 0, "err": "", "ready": True,
+                       "ready_calls": 0, "ready_home": None})
     _install_stubs(spawn_impl)
     name = f"patched_gateway_runtime_start_{time.monotonic_ns()}"
     spec = importlib.util.spec_from_file_location(name, PATCHED)
@@ -240,6 +254,56 @@ class SshSessionGatewayGuardTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(CALLS, [], "no daemon may be spawned inside the SSH session")
         self.assertEqual(TASKS, [["Run", "/TN", "Hermes_Gateway"]])
+        self.assertEqual(TASK_STATE["ready_calls"], 1, "the handoff must confirm the gateway is up")
+
+    def test_restart_under_ssh_fails_when_task_accepted_but_gateway_never_starts(self):
+        """A successful schtasks /Run is not proof the gateway started: with no interactive logon
+        the task is accepted and never runs, so the handoff must fail instead of claiming success."""
+        mod = load_patched()
+        TASK_STATE["ready"] = False
+        out, err = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.dict(os.environ, _clean_env(
+                    {"SSH_CONNECTION": "10.0.0.1 5000 10.0.0.2 22"}), clear=True), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            rc = mod.start_detached_replacement(Path(td))
+        self.assertEqual(rc, 1)
+        self.assertEqual(CALLS, [])
+        self.assertEqual(TASKS, [["Run", "/TN", "Hermes_Gateway"]])
+        self.assertEqual(TASK_STATE["ready_calls"], 1)
+        self.assertEqual(TASK_STATE["ready_home"], Path(td))
+        self.assertNotIn("Started the gateway", out.getvalue())
+        self.assertIn("Hermes_Gateway", err.getvalue())
+        self.assertIn("ready", err.getvalue())
+
+    def test_wait_for_gateway_task_ready_times_out_without_gateway(self):
+        """The readiness poll is bounded: a gateway that never appears fails within the timeout."""
+        mod = load_patched()
+        TASK_STATE["ready"] = False
+        gw = sys.modules["hermes_cli.gateway_windows"]
+        del gw._wait_for_gateway_ready  # exercise the module's own bounded poll
+        started = time.monotonic()
+        ready = mod._wait_for_gateway_task_ready(gw, None, timeout_s=0.3, interval_s=0.05)
+        elapsed = time.monotonic() - started
+        self.assertFalse(ready)
+        self.assertGreaterEqual(elapsed, 0.25)
+        self.assertLess(elapsed, 2.0)
+
+    def test_wait_for_gateway_task_ready_succeeds_when_gateway_appears(self):
+        mod = load_patched()
+        gw = sys.modules["hermes_cli.gateway_windows"]
+        del gw._wait_for_gateway_ready  # exercise the module's own bounded poll
+        polls = {"n": 0}
+
+        def live(all_profiles=False, home=None, pid_filter=None):
+            polls["n"] += 1
+            return [424242] if polls["n"] >= 3 else []
+
+        gw._live_gateway_pids = live
+        self.assertTrue(mod._wait_for_gateway_task_ready(gw, None, timeout_s=2.0, interval_s=0.02))
+        self.assertEqual(polls["n"], 3)
 
     def test_restart_under_ssh_fails_loudly_when_task_not_registered(self):
         mod = load_patched()
