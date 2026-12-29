@@ -410,6 +410,42 @@ class TestRecoveryPlanAndCli(unittest.TestCase):
         self.assertTrue(gr._default_alive(os.getpid()))
         self.assertFalse(gr._default_alive(dead_pid()))
 
+    def test_17_non_dict_gateway_state_does_not_raise(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            home.mkdir()
+            (home / "gateway_state.json").write_text("[]", encoding="utf-8")
+            res = gr.gateway_health(home, now=time.time(), alive_fn=alive_only(set()), http_ok=True)
+            self.assertIn("gateway_state_missing", res["reasons"])
+
+    def test_18_naive_timestamp_is_utc(self):
+        aware = gr._parse_ts("2026-12-29T01:38:57+00:00")
+        naive = gr._parse_ts("2026-12-29T01:38:57")
+        self.assertEqual(naive, aware)
+
+    @unittest.skipIf(os.name == "nt", "POSIX os.kill path only")
+    def test_19_posix_permission_error_is_alive(self):
+        from unittest import mock
+        with mock.patch.object(gr.os, "kill", side_effect=PermissionError()):
+            self.assertTrue(gr._default_alive(os.getpid()))
+        with mock.patch.object(gr.os, "kill", side_effect=ProcessLookupError()):
+            self.assertFalse(gr._default_alive(os.getpid()))
+
+    @unittest.skipUnless(os.name == "nt", "Windows OpenProcess path only")
+    def test_20_windows_access_denied_is_alive(self):
+        from unittest import mock
+
+        class FakeK32:
+            def OpenProcess(self, *a):
+                return 0
+
+        with mock.patch.object(gr, "_win_kernel32", return_value=(FakeK32(), None)), \
+                mock.patch.object(gr.ctypes, "get_last_error", return_value=5):
+            self.assertTrue(gr._default_alive(os.getpid()))
+        with mock.patch.object(gr, "_win_kernel32", return_value=(FakeK32(), None)), \
+                mock.patch.object(gr.ctypes, "get_last_error", return_value=87):
+            self.assertFalse(gr._default_alive(os.getpid()))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

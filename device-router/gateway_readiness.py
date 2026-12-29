@@ -64,7 +64,9 @@ def _default_alive(pid: int) -> bool:
         k32, wintypes = _win_kernel32()
         h = k32.OpenProcess(0x1000, False, pid)
         if not h:
-            return False
+            # ERROR_ACCESS_DENIED (5): the process exists but we cannot open it.
+            # Treat as alive/unknown so a live gateway is never reported dead.
+            return ctypes.get_last_error() == 5
         try:
             code = wintypes.DWORD()
             ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
@@ -74,8 +76,12 @@ def _default_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
         return True
-    except (OSError, ProcessLookupError):
+    except ProcessLookupError:
         return False
+    except OSError:
+        # PermissionError (EPERM) and other errors mean the pid exists but is
+        # not ours to signal; only ProcessLookupError proves it is gone.
+        return True
 
 
 def _read_json(path: Path):
@@ -86,7 +92,11 @@ def _read_json(path: Path):
 
 
 def _parse_ts(value):
-    """ISO-8601 string (with Z or offset), epoch int/float, or None."""
+    """ISO-8601 string (with Z or offset), epoch int/float, or None.
+
+    The gateway writes updated_at in UTC (aware, e.g. +00:00). A naive ISO
+    timestamp is treated as UTC to match that producer timezone.
+    """
     if value is None:
         return None
     if isinstance(value, (int, float)):
@@ -172,7 +182,9 @@ def gateway_health(hermes_home, now=None, max_age_s=DEFAULT_MAX_AGE_S, alive_fn=
     alive = alive_fn or _default_alive
     now = time.time() if now is None else float(now)
     reasons = []
-    state = _read_json(home / "gateway_state.json") or {}
+    state = _read_json(home / "gateway_state.json")
+    if not isinstance(state, dict):
+        state = {}
     pid_file_pid = _pid_from_pidfile(home / "gateway.pid") if (home / "gateway.pid").exists() else None
     state_pid = None
     try:
