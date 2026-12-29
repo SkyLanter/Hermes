@@ -47,10 +47,15 @@ def _write_json(path, obj):
 class HostOps:
     """Real adapters for workflow_auto: gh CLI for PRs, plan files for relaunch."""
 
-    def __init__(self, od, queue, plan_files, log=lambda m: None, timeout=45, results_root=None):
+    def __init__(self, od, queue, plan_files, log=lambda m: None, timeout=45, results_root=None, abort=None):
         self.od, self.queue, self.plan_files = Path(od), Path(queue), plan_files
         self.log, self.timeout = log, timeout
         self.results_root = Path(results_root) if results_root else None
+        self.abort = abort
+
+    def _check_abort(self):
+        if self.abort is not None:
+            self.abort()  # lease lost: stop before the next queue write, merge or relaunch
 
     def _gh(self, *args):
         exe = shutil.which("gh")
@@ -103,6 +108,7 @@ class HostOps:
         return age < REVIEW_ACTIVE_MAX_S  # a dead job is not active forever
 
     def review(self, number, sha):
+        self._check_abort()
         f = self.queue / f"pr-review-{number}-{str(sha)[:8]}.md"
         if not f.exists():
             self.queue.mkdir(parents=True, exist_ok=True)
@@ -123,6 +129,7 @@ class HostOps:
             return None
 
     def merge(self, number, sha):
+        self._check_abort()
         self._gh("pr", "merge", str(number), "--squash", "--match-head-commit", str(sha))
         self.log(f"HYPER MERGED PR #{number} {str(sha)[:8]}")
 
@@ -133,6 +140,7 @@ class HostOps:
         return {"state": "MERGED" if merged else d.get("state"), "merged": merged}
 
     def relaunch(self, work_id, plan):
+        self._check_abort()
         path = self.plan_files.get(str(work_id))
         if path is None:
             raise RuntimeError(f"no plan file for {work_id}")
@@ -203,7 +211,7 @@ def manager_route(root, cmd, run, now=None):
             pass
 
 
-def host_tick(root, queue, results_root=None, log=lambda m: None, now=None, call=None):
+def host_tick(root, queue, results_root=None, log=lambda m: None, now=None, call=None, abort=None):
     """One hyper-active tick from the live orchestrator files; never raises."""
     try:
         import hyper_active as HA
@@ -241,7 +249,7 @@ def host_tick(root, queue, results_root=None, log=lambda m: None, now=None, call
             "prs": {str(pr.get("number")): {"state": pr.get("state"), "draft": bool(pr.get("isDraft")),
                                            "head": pr.get("headRefOid")} for pr in prs},
         }
-        ops = HostOps(od, qdir, plan_files, log, results_root=results_root)
+        ops = HostOps(od, qdir, plan_files, log, results_root=results_root, abort=abort)
         res = HA.hyper_tick(
             snap, st.setdefault("wake", {}), now, [], [], lambda _w: 0, lambda _h, _i: None,
             provs, st.setdefault("route", {}), call, prs=prs, plans=plans, sigs=sigs,
@@ -259,6 +267,8 @@ def host_tick(root, queue, results_root=None, log=lambda m: None, now=None, call
             pass
         return res
     except Exception as exc:
+        if abort is not None:
+            abort()  # re-raises the lease-lost error if the abort check is what failed
         try:
             log(f"HYPER tick error {type(exc).__name__}")
         except Exception:

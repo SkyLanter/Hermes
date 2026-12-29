@@ -192,6 +192,32 @@ class LeaseUnitTests(unittest.TestCase):
         self.assertTrue(self.path.exists())
         self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["token"], "successor-token")
 
+    def test_release_marks_record_released_when_unlink_fails_and_reacquires(self):
+        # A legacy handle holds the file open so unlink fails on release. The record must be
+        # marked released in place so the same process can reacquire at once.
+        lock = orch.acquire_lock(self.path)
+        self.assertIsNotNone(lock)
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError(13, "held open")):
+            lock.close()
+        cur = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertTrue(cur.get("released"))
+        self.assertEqual(cur["token"], lock.token)
+        again = orch.acquire_lock(self.path)
+        self.assertIsNotNone(again, "a released lease must not block reacquire")
+        self.assertNotEqual(again.token, lock.token)
+        again.close()
+
+    def test_transient_read_failure_does_not_drop_a_valid_lease(self):
+        lock = orch.acquire_lock(self.path)
+        self.assertIsNotNone(lock)
+        try:
+            with mock.patch.object(orch, "_lease_read_checked", return_value=(None, True)):
+                self.assertTrue(lock.held(), "a transient read failure must not drop the lease")
+                self.assertFalse(lock.lost)
+            self.assertTrue(lock.held())
+        finally:
+            lock.close()
+
     def test_held_reports_false_and_marks_lost_after_takeover(self):
         lock = orch.acquire_lock(self.path)
         self.assertIsNotNone(lock)

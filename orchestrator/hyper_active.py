@@ -171,6 +171,8 @@ def hyper_tick(snap, wake_st, now, queue, workers, room, start, provs, route_st,
         else:
             result = workflow
     except Exception as exc:
+        if getattr(exc, "_lease_lost", False):
+            raise  # a lease-lost abort must stop the tick, never be swallowed
         workflow_error = type(exc).__name__
         result = {"error": workflow_error}
         report("WORKFLOW ERROR " + workflow_error)

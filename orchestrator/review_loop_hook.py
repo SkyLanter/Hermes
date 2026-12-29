@@ -610,7 +610,7 @@ def trigger_review_loop(pr, *, repo_dir=None, state_root=None, roster=None, conf
 
 def tick(root, *, repo_dir=None, roster=None, config=None, launcher=None, info_lookup=None,
          sha_lookup=None, now=None, log=None, max_attempts=MAX_LAUNCH_ATTEMPTS,
-         retry_backoff_s=None) -> dict:
+         retry_backoff_s=None, abort=None) -> dict:
     """Per-tick sweep: retry failed/stale/non-final heads and pending sha lookups.
 
     Backoff after attempt N is retry_backoff_s * 2^(N-1); a record is retried on
@@ -643,6 +643,8 @@ def tick(root, *, repo_dir=None, roster=None, config=None, launcher=None, info_l
         last = rec.get("started_at") or rec.get("at") or 0
         if (now - float(last)) < backoff * (2 ** (attempts - 1)):
             continue
+        if abort is not None:
+            abort()  # lease lost: stop before launching another review
         pr = {"number": rec.get("pr"), "repo": rec.get("repo"), "headRefOid": rec.get("sha")}
         res = trigger_review_loop(pr, state_root=root, repo_dir=repo_dir, roster=roster, config=config,
                                   event=rec.get("event") or "job_done", launcher=launcher,
@@ -660,6 +662,8 @@ def tick(root, *, repo_dir=None, roster=None, config=None, launcher=None, info_l
         # No saved sha, branch or labels carry over: the retry re-resolves the
         # current head and fresh branch/labels so a stale sha or removed label
         # can never launch the loop for the wrong head or the wrong priority.
+        if abort is not None:
+            abort()  # lease lost: stop before launching another review
         pr = {"number": prec.get("pr"), "repo": prec.get("repo")}
         if prec.get("title"):
             pr["title"] = prec["title"]

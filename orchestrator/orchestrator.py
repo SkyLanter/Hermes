@@ -694,19 +694,31 @@ def _lock_pid_alive(pid) -> bool:
         return True
 
 
-def _lease_read(path: Path):
-    """The lease record, or None when missing, empty, legacy or unreadable."""
+def _lease_read_checked(path: Path):
+    """(info, unreadable): the lease record, or None when missing, empty or legacy.
+
+    unreadable is True only when the read failed with an OSError other than a missing file
+    (for example a transient Windows sharing violation), so callers can retry instead of
+    treating a live lease as gone.
+    """
     try:
         raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    except FileNotFoundError:
+        return None, False
     except OSError:
-        return None
+        return None, True
     if not raw:
-        return None
+        return None, False
     try:
         data = json.loads(raw)
     except ValueError:
-        return None
-    return data if isinstance(data, dict) else None
+        return None, False
+    return (data if isinstance(data, dict) else None), False
+
+
+def _lease_read(path: Path):
+    """The lease record, or None when missing, empty, legacy or unreadable."""
+    return _lease_read_checked(path)[0]
 
 
 def _lease_write(path: Path, info: dict, expect_token=None):
@@ -781,6 +793,8 @@ def _lease_stale(path: Path, info, now: float):
         if age > LOCK_STALE_S:
             return True, f"lock file has no owner record and is {age:.0f}s old"
         return False, ""
+    if info.get("released"):
+        return True, "lease was released"
     pid = info.get("pid")
     host = str(info.get("host") or "")
     if not host or host.lower() == socket.gethostname().lower():
@@ -1082,15 +1096,14 @@ def _lease_refresh_if_token(path: Path, token: str) -> str:
     Returns _REFRESH_OK, _REFRESH_LOST (token mismatch or lease gone) or _REFRESH_ERROR
     (I/O failure, so the caller retries on the next beat instead of giving the lease up).
     """
-    try:
-        cur = _lease_read(path)
-    except OSError:
+    cur, unreadable = _lease_read_checked(path)
+    if unreadable:
         return _REFRESH_ERROR
     if cur is None:
         if not path.exists():
             return _REFRESH_LOST
         return _lease_refresh_in_place(path, token)
-    if cur.get("token") != token:
+    if cur.get("token") != token or cur.get("released"):
         return _REFRESH_LOST
     info = dict(cur)
     info["heartbeat"] = time.time()
@@ -1108,26 +1121,44 @@ def _lease_release_if_token(path: Path, token: str) -> bool:
 
     Caller holds the claim lock, so the token check and the unlink cannot interleave with
     another claim-holder. A successor's lease is never touched. When a legacy handle still
-    holds the file open without delete sharing the unlink fails and False is returned; the
-    record stays and is recovered by the next tick after the holder is gone.
+    holds the file open without delete sharing the unlink fails; the record is then marked
+    released in place (same token) so the next acquire treats it as stale at once instead of
+    seeing this process's live pid and fresh heartbeat as a live holder.
     """
-    cur = _lease_read(path)
-    if not isinstance(cur, dict) or cur.get("token") != token:
+    cur, unreadable = _lease_read_checked(path)
+    if unreadable or not isinstance(cur, dict) or cur.get("token") != token:
         return False
     try:
         path.unlink()
     except OSError:
-        return False
+        info = dict(cur)
+        info["released"] = True
+        try:
+            _lease_write(path, info, expect_token=token)
+        except OSError:
+            return False
+        return True
     return True
 
 
 def _lease_owned(path: Path, token: str) -> bool:
-    """Token-verified read of the live lease, done under the claim lock."""
+    """Token-verified read of the live lease, done under the claim lock.
+
+    A transient read failure is retried briefly and then raised as OSError so the caller
+    keeps its last known state; only a missing lease or a different token counts as lost.
+    """
     with _LeaseClaim(path) as claim:
         if not claim.still_owned():
             return False
-        cur = _lease_read(path)
-        return bool(cur and cur.get("token") == token)
+        for attempt in range(3):
+            cur, unreadable = _lease_read_checked(path)
+            if not unreadable:
+                break
+            if attempt < 2:
+                time.sleep(0.02)
+        if unreadable:
+            raise OSError("lease record unreadable")
+        return bool(cur and cur.get("token") == token and not cur.get("released"))
 
 
 class _LeaseLock:
@@ -1186,6 +1217,7 @@ class _LeaseLock:
 
 
 class _LeaseLost(RuntimeError):
+    _lease_lost = True
     """The tick no longer owns the orchestrator lease: stop before any further side effect."""
 
 
@@ -1199,6 +1231,13 @@ def _lease_abort(lock):
     """abort callback for a lease lock, or None for a simple/fake lock without held()."""
     held = getattr(lock, "held", None)
     return held if callable(held) else None
+
+
+def _lease_abort_raiser(abort):
+    """Callable that raises _LeaseLost when abort reports the lease lost, else returns None."""
+    def check():
+        _check_abort(abort)
+    return check
 
 
 def _legacy_byte_lock_held(path: Path) -> bool:
@@ -3423,8 +3462,9 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
 
     # Priority review loop: retry failed or stale launches on every tick (with backoff).
     _check_abort(abort)
+    abort_check = _lease_abort_raiser(abort)
     try:
-        review_loop_hook.tick(root, log=log)
+        review_loop_hook.tick(root, log=log, abort=abort_check)
     except _LeaseLost:
         raise
     except Exception as e:
@@ -3432,7 +3472,7 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
 
     # Hyper active host tick: wake report, provider order and auto workflow over the live files.
     _check_abort(abort)
-    hyper_wire.host_tick(root, queue, results_root, log=log, now=time.time())
+    hyper_wire.host_tick(root, queue, results_root, log=log, now=time.time(), abort=abort_check)
     return queued_total
 
 

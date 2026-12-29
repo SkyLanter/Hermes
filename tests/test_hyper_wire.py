@@ -113,6 +113,44 @@ class HostWireTest(unittest.TestCase):
             hw.host_tick(root, q, results_root=res, now=100 + 7400)
             self.assertEqual(sorted(x.name for x in q.glob("*.md")), ["pr-review-20-bbbbbbbb.md"])
 
+    def test_host_tick_abort_stops_queue_write(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, od, q, res = Path(d), Path(d) / "orchestrator", Path(d) / "queue", Path(d) / "results"
+            od.mkdir()
+            (od / "plans").mkdir()
+            q.mkdir()
+            res.mkdir()
+            sha = "a" * 40
+            (od / "prs.json").write_text(json.dumps(
+                [{"number": 20, "state": "OPEN", "isDraft": False, "headRefOid": sha}]), encoding="utf-8")
+
+            class LeaseLost(RuntimeError):
+                _lease_lost = True
+
+            def abort():
+                raise LeaseLost("lease lost")
+
+            with self.assertRaises(LeaseLost):
+                hw.host_tick(root, q, results_root=res, now=100, abort=abort)
+            self.assertEqual(list(q.glob("*.md")), [], "abort must stop the review queue write")
+
+    def test_host_ops_review_checks_abort_before_write(self):
+        with tempfile.TemporaryDirectory() as d:
+            od, q = Path(d) / "orchestrator", Path(d) / "queue"
+            od.mkdir()
+            q.mkdir()
+
+            class LeaseLost(RuntimeError):
+                _lease_lost = True
+
+            def abort():
+                raise LeaseLost("lease lost")
+
+            ops = hw.HostOps(od, q, {}, abort=abort)
+            with self.assertRaises(LeaseLost):
+                ops.review(20, "a" * 40)
+            self.assertEqual(list(q.glob("*.md")), [])
+
     def test_wake_restricted_label_and_transient_killed(self):
         self.assertTrue(h.wf.is_restricted_host("scar.local"))
         self.assertTrue(h.wf.is_restricted_host("nuc-1.local"))

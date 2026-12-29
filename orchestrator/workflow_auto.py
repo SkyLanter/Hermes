@@ -151,6 +151,11 @@ def review_passed(sig, sha):
     return len(commit) >= 7 and (head.startswith(commit) or commit.startswith(head))
 
 
+
+def _is_lease_lost(exc):
+    """True when exc is the orchestrator lease-lost abort, which must never be swallowed."""
+    return bool(getattr(exc, "_lease_lost", False))
+
 def auto_review(prs, st, go, now=None, done=None, active=None, sigs=None):
     """Start a review for each open, non-draft priority PR whose head changed since the last review.
 
@@ -205,7 +210,9 @@ def auto_review(prs, st, go, now=None, done=None, active=None, sigs=None):
         reviews[str(number)] = {"sha": sha, "status": "running", "at": now, "attempts": attempts}
         try:
             go(number, sha)
-        except Exception:
+        except Exception as exc:
+            if _is_lease_lost(exc):
+                raise
             reviews[str(number)] = {"sha": sha, "status": "error", "at": now, "attempts": attempts}
             continue
         queued.append(number)  # go() may replace the record: keep its result
@@ -349,7 +356,9 @@ def auto_merge(prs, sigs, st, gh, checks_for=None, now=None, merged_out=None):
             rec.update(status="merged", at=now)
             merged.append(number)
             break  # one merge per tick: later PRs get checks re-read on the next pass
-        except Exception:
+        except Exception as exc:
+            if _is_lease_lost(exc):
+                raise
             rec.update(status="error", at=now)
     return merged
 
@@ -403,6 +412,8 @@ def relaunch_blocked(plans, st, launch, get_plan, now=None):
                 raise RuntimeError("relaunch not confirmed")
             launched.append(work_id)
         except Exception as exc:
+            if _is_lease_lost(exc):
+                raise
             rec["last_error"] = type(exc).__name__
     return launched
 
@@ -425,6 +436,8 @@ def run_tick(prs, plans, sigs, st, ops, checks_for=None, now=None, report=None):
         try:
             return fn()
         except Exception as exc:
+            if _is_lease_lost(exc):
+                raise
             if report:
                 try:
                     report(f"WORKFLOW {name} ERROR {type(exc).__name__}")
