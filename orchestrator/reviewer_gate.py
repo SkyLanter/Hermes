@@ -4,6 +4,7 @@ import json, math, re, time
 from pathlib import Path
 
 import reviewer_slot
+import second_review_fallback
 
 MAX_FIX_ROUNDS = 3
 MAX_ERRORS = 2
@@ -94,10 +95,23 @@ def gate(root: Path, plan: dict, start, log, make_fix, now=None) -> str:
         if r["round"] == 1 and cfg.get("auto_review_scope", "code-pr-tuning") != "all" and not in_scope(plan):
             r["status"] = "skipped-scope"
             return "done"
+        # Second-review fallback: when the Sonnet 5.6 second review is unavailable or failed
+        # to start on an earlier attempt, run Sol 6.2 instead and record which reviewer ran.
+        fb_why = second_review_fallback.second_review_unavailable(cfg) or r.get("second_review_failed")
+        r.pop("second_review_fallback", None)
+        if fb_why and second_review_fallback.is_second_reviewer(second_review_fallback.second_reviewer(cfg)):
+            try:
+                cfg = second_review_fallback.apply_fallback(cfg, fb_why, now)
+                r["second_review_fallback"] = cfg.get("second_review_fallback")
+            except (ValueError, TypeError) as e:
+                _signal(plan, "blocker", "second-review fallback failed: " + str(e)[:120], "revfb:" + str(e)[:60])
+                return "running"
         bad = [why for why in (reviewer_slot.unsupported(rv) for rv in reviewer_slot.reviewers_of(cfg)) if why]
         if bad:
             _signal(plan, "blocker", "reviewer cannot run: " + bad[0], "revunsup:" + bad[0])
             return "running"
+        r.pop("signature", None)
+        r.pop("verdicts", None)
         r["settings"], r["started_at"], r["status"] = dict(cfg), now, "running"
         try:
             start(root, plan, cfg, verdict_path(root, plan))
@@ -123,6 +137,15 @@ def gate(root: Path, plan: dict, start, log, make_fix, now=None) -> str:
     if isinstance(v.get("verdicts"), dict):
         r["verdicts"] = {str(k): (x.get("verdict") if isinstance(x, dict) else None)
                          for k, x in v["verdicts"].items()}
+        rv = second_review_fallback.second_reviewer(r["settings"])
+        if second_review_fallback.is_second_reviewer(rv):
+            fail_why = second_review_fallback.failed_to_start(v["verdicts"], rv["name"])
+            if fail_why:
+                r["second_review_failed"] = fail_why
+                if v.get("status") != "limit":
+                    # Give Sol a distinct verdict file even on the last allowed attempt.
+                    r.update(status="pending", errors=r["errors"] + 1)
+                    return "running"
     if v.get("status") == "limit":
         raw = v.get("reset_at")
         reset_at = float(raw) if (isinstance(raw, (int, float)) and not isinstance(raw, bool)
@@ -142,8 +165,10 @@ def gate(root: Path, plan: dict, start, log, make_fix, now=None) -> str:
             verdict = "error"  # PASS text without the recorded verdicts backing it is never a pass
     if verdict == "pass":
         r["status"] = "pass"
+        _sign(plan, r, now, log)
         return "done"
     if verdict == "fix":
+        _sign(plan, r, now, log)
         if not r["settings"].get("loop_on_no", r["settings"].get("require_all", True)):
             return _exhaust(plan, "review said no and loop on no is off")
         if r["fix_rounds"] >= int(r["settings"].get("max_fix_rounds", MAX_FIX_ROUNDS)):
@@ -163,3 +188,22 @@ def _error(plan, r):
         return _exhaust(plan, "review could not run")
     r["status"] = "pending"
     return "running"
+
+
+def _sign(plan, r, now, log):
+    """Record which reviewer actually ran (name, model, Pacific time) in the review signature."""
+    rv = second_review_fallback.second_reviewer(r["settings"])
+    if not rv:
+        return
+    verdict = r.get("verdicts", {}).get(rv["name"])
+    if verdict not in ("pass", "fix"):
+        return
+    try:
+        sha = plan.get("head_sha") or plan.get("commit_sha") or ""
+        ledger = plan.get("review_ledger") or second_review_fallback._review_sig().LEDGER_PATH
+        rec = second_review_fallback.record_signature(plan, r.get("settings") or {}, verdict, sha,
+                                                      now=now, ledger_path=ledger)
+        if rec:
+            r["signature"] = rec
+    except Exception as exc:
+        log(f"REVIEW signature failed {plan['work_id']}: {type(exc).__name__}")
