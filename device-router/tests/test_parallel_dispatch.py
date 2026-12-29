@@ -724,9 +724,9 @@ class TestDispatcherParallel(unittest.TestCase):
         reads = {"n": 0}
         real_refresh = d.refresh_reports
 
-        def counting_refresh(c, names=None):
+        def counting_refresh(c, names=None, **kw):
             reads["n"] += 1
-            return real_refresh(c, names)
+            return real_refresh(c, names, **kw)
 
         d.refresh_reports = counting_refresh
         d.dispatch_ready(cfg)
@@ -1524,6 +1524,76 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         t_pre = time.monotonic() - 1.0
         d._apply_reports([("nuc2", {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}, t_pre)])
         self.assertEqual(d.reports["nuc2"]["ram"], 94, "a pre-launch read must not overwrite the post-launch reading")
+
+    def test_104_full_refresh_drops_stale_low_reading_while_read_in_flight(self):
+        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": 1},
+                        "nuc3": {"local": True, "ram_gate_pct": 92, "max_jobs": None}},
+                       batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=0.3)
+        r0 = mkjob("r0", queued_at=1)
+        r0.update({"state": "running", "device": "nuc2", "key": "k0", "started": time.time(),
+                   "last_progress": time.time()})
+        jobs = [r0, mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 60, "nuc3": 95})
+        calls = {"nuc2": 0}
+        release = threading.Event()
+
+        def report_slow(name, dev):
+            if name == "nuc2":
+                calls["nuc2"] += 1
+                if calls["nuc2"] >= 2:
+                    release.wait(2.0)
+                return {"worker_alive": True, "ram": 60, "at": time.time(), "pending": [], "jobs": {}}
+            return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": [], "jobs": {}}
+
+        env.patch("report", report_slow)
+        d.tick()  # nuc2 at cap, nuc3 full: the wait loop leaves nuc2's mid-wait read in flight
+        self.assertEqual(calls["nuc2"], 2)
+        self.assertEqual(len(env.running("nuc2")), 1, "nothing new launched on nuc2 while it is at its cap")
+        # The cap frees and a new piece arrives while nuc2's old read is still hanging.
+        r0["state"] = "done"
+        jobs.append(mkjob("j2", queued_at=1001))
+        d.tick()
+        self.assertEqual(len(env.running("nuc2")), 0, "a stale 60% reading must not launch on nuc2 while its read is in flight")
+        self.assertNotIn("nuc2", d.reports)
+        release.set()
+        time.sleep(0.05)
+        d._collect_report_futures()
+        self.assertEqual((d.reports.get("nuc2") or {}).get("ram"), 60, "the late reply is applied when it lands")
+        d.tick()
+        self.assertEqual(len(env.running("nuc2")), 1, "once the fresh reply lands, nuc2 takes the next piece")
+
+    def test_105_full_refresh_drops_stale_report_and_force_reads_inflight_worker(self):
+        cfg = make_cfg(DEV2, batch_launch=True, dispatch_wait_s=0.01, dispatch_wait_max_s=0.05)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
+        calls = {"nuc2": 0}
+        release = threading.Event()
+
+        def report_slow(name, dev):
+            if name == "nuc2":
+                calls["nuc2"] += 1
+                if calls["nuc2"] == 1:
+                    release.wait(2.0)  # hangs: stays in flight
+                    return {"worker_alive": True, "ram": 50, "at": time.time(), "pending": [], "jobs": {}}
+                return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": [], "jobs": {}}
+            return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": [], "jobs": {}}
+
+        env.patch("report", report_slow)
+        d.refresh_reports(cfg, ["nuc2"], timeout_s=0.05)  # leaves nuc2 in flight
+        self.assertEqual(calls["nuc2"], 1)
+        d.reports["nuc2"] = {"worker_alive": True, "ram": 50, "at": time.time(), "pending": [], "jobs": {}}
+        # A full refresh must drop the stale reading for an in-flight worker.
+        d.refresh_reports(cfg, ["nuc2"])
+        self.assertNotIn("nuc2", d.reports, "a stale reading must not survive a full refresh while a read is in flight")
+        self.assertIn("nuc2", d.dropped_reports)
+        # A forced post-launch read (batch path) reads the worker again and applies the fresh 95%.
+        d.refresh_reports(cfg, ["nuc2"], force=True)
+        self.assertEqual(calls["nuc2"], 2, "the forced post-launch read must not be skipped for an in-flight worker")
+        self.assertEqual(d.reports["nuc2"]["ram"], 95, "the fresh post-launch reading is applied")
+        release.set()
+        time.sleep(0.05)
+        d._collect_report_futures()
+        self.assertEqual(d.reports["nuc2"]["ram"], 95, "the older in-flight reply must not overwrite the fresh reading")
 
     def test_100_slow_worker_does_not_block_dispatch_to_worker_with_room(self):
         cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=3.0)

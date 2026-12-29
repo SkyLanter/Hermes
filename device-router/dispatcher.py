@@ -1602,7 +1602,11 @@ class D:
                 continue
             name, t0 = futs.pop(f)
             if inflight is not None:
-                inflight.discard(name)
+                left = inflight.get(name, 0) - 1
+                if left > 0:
+                    inflight[name] = left
+                else:
+                    inflight.pop(name, None)
             if f.cancelled():
                 continue
             try:
@@ -1612,7 +1616,7 @@ class D:
         self._apply_reports(got)
         return got
 
-    def refresh_reports(self, c, names=None, only_alive=False, wait_candidates=False, timeout_s=None):
+    def refresh_reports(self, c, names=None, only_alive=False, wait_candidates=False, timeout_s=None, force=False):
         """Read live worker reports in parallel (one thread per device, never sequential SSH).
 
         Mid-wait reads (only_alive=True) skip devices already known not alive (stored not-alive report or in
@@ -1640,16 +1644,35 @@ class D:
                      if str(n).lower() not in FORBIDDEN_DEVICES and not self.is_head(n, c["devices"].get(n, {}))]
         inflight = getattr(self, "_report_inflight", None)
         if inflight is None:
-            inflight = set()
+            inflight = {}
             self._report_inflight = inflight
         futs_map = getattr(self, "_report_futures", None)
         if futs_map is None:
             futs_map = {}
             self._report_futures = futs_map
-        names = [n for n in names if n not in inflight]  # never re-submit a still-running slow read
+        if timeout_s is None:
+            # A full refresh must never leave a stale reading in place for a worker whose older read is
+            # still in flight: drop it so nothing launches on old RAM; the late reply is applied when it lands.
+            dropped = getattr(self, "dropped_reports", None)
+            if dropped is None:
+                dropped = set()
+                self.dropped_reports = dropped
+            for n in names:
+                if inflight.get(n):
+                    self.reports.pop(n, None)
+                    dropped.add(n)
+        if not force:
+            names = [n for n in names if not inflight.get(n)]  # never re-submit a still-running slow read
         for n, d in c["devices"].items():
             if d.get("disabled"):
                 self.reports.pop(n, None)  # never keep a stale reading for a disabled device
+
+        def _release(n):
+            left = inflight.get(n, 0) - 1
+            if left > 0:
+                inflight[n] = left
+            else:
+                inflight.pop(n, None)
 
         def _one(name):
             t0 = time.monotonic()
@@ -1668,7 +1691,7 @@ class D:
                 for n in names:
                     f = ex.submit(_one, n)
                     submitted[f] = (n, time.monotonic())
-                    inflight.add(n)
+                    inflight[n] = inflight.get(n, 0) + 1
                 # Watch older in-flight reads too: a worker that answers late must wake this wait even
                 # when the reads submitted on this pass are all still hanging.
                 watch = list(submitted) + list(futs_map)
@@ -1678,7 +1701,7 @@ class D:
                 for f in done:
                     if f in submitted:
                         n, t0 = submitted[f]
-                        inflight.discard(n)
+                        _release(n)
                         if f.cancelled():
                             continue
                         try:
@@ -1690,7 +1713,7 @@ class D:
                         if item is None:
                             continue
                         n, t0 = item
-                        inflight.discard(n)
+                        _release(n)
                         if f.cancelled():
                             continue
                         try:
@@ -1888,10 +1911,16 @@ class D:
                         if last_launch is None:
                             last_launch = {}
                             self._last_launch = last_launch
+                        dropped = getattr(self, "dropped_reports", None)
+                        if dropped is None:
+                            dropped = set()
+                            self.dropped_reports = dropped
                         now = time.monotonic()
                         for nm in names:
                             last_launch[nm] = now
-                        self.refresh_reports(c, names)
+                            self.reports.pop(nm, None)  # never keep the pre-launch reading
+                            dropped.add(nm)
+                        self.refresh_reports(c, names, force=True)
                     continue
                 if getattr(self, "_batch_failed", None):
                     return launches  # push failure, not RAM: let the next tick retry
