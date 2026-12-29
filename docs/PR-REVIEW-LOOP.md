@@ -284,11 +284,35 @@ live `tick` runs on the orchestrator host (it needs the local reviewer CLIs and 
 write `gh` token), from the orchestrator tick or a scheduled task, calling the same
 CLI.
 
+## Report text in the prompt and freshness checks
+
+The live adapter (`LiveAdapters.review`) puts the recorded predone report text into the
+reviewer prompt in full (predone file text or the full PR body), never a truncated copy.
+A report over `REPORT_CAP` (60,000 chars) is refused with `verdict: error` instead of
+being truncated. The prompt carries the report sha256 and round the verdict is bound to.
+
+`FreshReviewLoop` (used by the `tick` CLI) re-reads the current report before every
+reviewer dispatch and again before merge and compares its sha256 with the recorded one.
+When it no longer matches (the PR body or predone file was edited after a PASS), the
+loop starts a new gate round (`round + 1`, report must be predone again, then DeepSeek
+and Sonnet on the new report) instead of dispatching a reviewer against a stale hash or
+merging on old verdicts. The exact text that passed the freshness check is the text
+passed to `review()`.
+
 ## Tests
 
 ```
 python -m unittest discover -s orchestrator/tests -p "test_pr_review_loop.py" -v
+python -m unittest tests.test_review_prompt -v
+python -m unittest tests.test_reviewer_config -v
 ```
+
+`tests/test_review_prompt.py` covers the live prompt contents (full predone file text,
+full PR body, oversize refusal, changed report refused before dispatch) and the
+body-edited-after-PASS cases (new round before Sonnet dispatch and before merge, for
+both the PR body and a predone file). `tests/test_reviewer_config.py` loads the real
+`orchestrator/reviewer.json` and checks both slot models against `rro.MODELS`. CI runs
+both suites in the `python tests (hermes-wake)` job.
 
 81 tests cover: full PASS path on both reviewers and same SHA, DeepSeek FAIL then
 fix push then re-review, Sonnet 5.6 FAIL then fix push returning to DeepSeek on the new
