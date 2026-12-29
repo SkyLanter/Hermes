@@ -45,11 +45,11 @@ class BoundedFailTests(unittest.TestCase):
         )
         self.m._settings = lambda: self.cfg
 
-    def call(self, runner=None, terminal=None):
+    def call(self, runner=None, terminal=None, model=None):
         return (runner or self.m.llm_execution_middleware)(
             request={"messages": [{"role": "user", "content": "hi"}], "model": "fb"},
             next_call=terminal or (lambda req=None: "native"),
-            model=self.cfg["fallback"]["model"],
+            model=model or self.cfg["fallback"]["model"],
             base_url="https://api.openuncensored.com/v1",
             api_mode="chat_completions",
             session_id="s1",
@@ -79,10 +79,39 @@ class BoundedFailTests(unittest.TestCase):
 
     def test_zero_means_unlimited_and_interrupt_hands_to_next_call(self):
         self.cfg["all_limited_max_passes"] = 0
-        self.m._nap = Mock(side_effect=[True, True, True, True, False])
-        out = self.call()
-        self.assertEqual(out, "native")
-        self.assertEqual(len(self.attempts), 5)
+        # 0 = unlimited: more than one interrupted pass (Hermes /stop) still hands
+        # the call to next_call and never returns a fail-fast error.
+        for passes in (1, 2, 4):
+            self.attempts.clear()
+            self.m._nap = Mock(side_effect=[True] * (passes - 1) + [False])
+            out = self.call()
+            self.assertEqual(out, "native")
+            self.assertEqual(len(self.attempts), passes)
+
+    def test_other_retry_reason_resets_consecutive_passes(self):
+        # A non-all-limited _RetryProviders reason (here "uncensored-off" from a
+        # paused provider) must reset the consecutive all-limited budget.
+        self.cfg["all_limited_max_passes"] = 2
+        self.cfg["fallback_enabled"] = False
+        self.cfg["trigger_models"] = ["trigger-model"]
+        cd = self.m._CD("provx")
+        naps = []
+
+        def nap(s):
+            naps.append(s)
+            if len(naps) == 1:
+                cd.update(until=__import__("time").monotonic() + 300, why="timeout")
+            elif len(naps) == 2:
+                cd.update(until=0.0, why="")
+            return True
+
+        self.m._nap = nap
+        response = self.call(model="trigger-model")
+        self.assertIn("2 passes", response.choices[0].message.content)
+        # pass 1 all-limited (count 1), pass 2 paused -> uncensored-off (reset),
+        # pass 3 all-limited (count 1), pass 4 all-limited (count 2 -> fail fast).
+        self.assertEqual(len(self.attempts), 3)
+        self.assertEqual(len(naps), 3)
 
     def test_missing_chain_resets_consecutive_passes(self):
         self.cfg["all_limited_max_passes"] = 2
@@ -140,6 +169,15 @@ class BoundedFailTests(unittest.TestCase):
         self.assertLessEqual(int(wait.group(1)), 10)
         self.assertGreaterEqual(int(passes.group(1)), 1)
         self.assertLessEqual(int(wait.group(1)) * (int(passes.group(1)) - 1), 60)
+        # 0 = unlimited: with the router.yaml settings, overriding max passes to 0
+        # must keep waiting across more than one interrupted pass and never fail fast.
+        self.cfg["all_limited_max_passes"] = 0
+        for n in (2, 3):
+            self.attempts.clear()
+            self.m._nap = Mock(side_effect=[True] * (n - 1) + [False])
+            out = self.call()
+            self.assertEqual(out, "native")
+            self.assertEqual(len(self.attempts), n)
 
 
 if __name__ == "__main__":
