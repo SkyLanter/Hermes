@@ -392,8 +392,8 @@ class RestartPrimeFixTest(unittest.TestCase):
             now[0] += 60
             e2 = E.WakeEngine(sink, cfg=cfg, clock=lambda: now[0], note_module=base.WN,
                               snapshot_provider=lambda c: dict(snap), state_path=sp)
-            self.assertFalse(e2.baseline_done,
-                             "a new process must prime even when saved state has baseline_done")
+            self.assertTrue(e2.baseline_done,
+                            "persisted baseline_done is loaded; _primed_once still forces one prime per process")
             out = e2.poll()
             self.assertEqual(out["reason"], "prime")
             self.assertTrue(e2.baseline_done)

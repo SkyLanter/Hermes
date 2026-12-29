@@ -1125,7 +1125,7 @@ class WakeEngine:
         self.guard.import_state(st.get("guard") or {})
         self.last_note_hash = st.get("last_note_hash") or ""
         self.had_baseline_done = bool(st.get("baseline_done"))
-        self.baseline_done = False  # a new process always re-primes; had_baseline_done drives restart announce
+        self.baseline_done = self.had_baseline_done  # persisted flag is loaded; _primed_once still forces one prime per process
         if isinstance(st.get("nudges"), dict):
             nd = st["nudges"]
             self.nudges.inbox_seen = set(nd.get("inbox_seen") or [])
