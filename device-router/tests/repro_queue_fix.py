@@ -61,8 +61,8 @@ def main():
         disp.push_brief = lambda name, dev, key, src: (pushes.append((name, key)) or True)
         disp.report = fake_report(rams)
         cfg = copy.deepcopy(disp.DEFAULT_CFG)
-        cfg["devices"] = {"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None},
-                          "nuc3": {"local": True, "ram_gate_pct": 92, "max_jobs": None}}
+        cfg["devices"] = {"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None},
+                          "nuc3": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}}
         cfg["primary"] = "nuc2"; cfg["balance_devices"] = ["nuc2", "nuc3"]
         cfg["difficulty_map"] = {"hard": ["nuc2", "nuc3"], "easy": ["nuc2", "nuc3"]}
         cfg["slack"] = dict(cfg["slack"], enabled=False)
