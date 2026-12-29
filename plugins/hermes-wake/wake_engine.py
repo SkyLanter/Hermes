@@ -177,12 +177,12 @@ def _clause_event(vlow, pr_field):
         return ""
     # A finished resolution of a problem, error or conflict reads as fixed, not as a new failure.
     if re.search(r"\b(?:fixed|resolved|cleared)\b", vlow) and \
-            re.search(r"\bproblem\b|\berror\b|\bissue\b|\bfail|\bbroken\b|\bconflict", vlow):
-        rest = re.sub(r"\b(?:fixed|resolved|cleared|problem|error|issue|broken|conflict(?:s|ed)?)\b", " ", vlow)
-        if not re.search(r"\bfail(?:s|ed|ure|ing)?\b|\berror\b|\bbroken\b|\bproblem\b|\bemergency\b", rest):
+            re.search(r"\bproblem\b|\berror\b|\bissue\b|\bfail|\bbroken\b|\bconflict|\boffline\b|\bdown\b|\bunreachable\b", vlow):
+        rest = re.sub(r"\b(?:fixed|resolved|cleared|problem|error|issue|broken|conflict(?:s|ed)?|offline|down|unreachable)\b", " ", vlow)
+        if not re.search(r"\bfail(?:s|ed|ure|ing)?\b|\berror\b|\bbroken\b|\bproblem\b|\bemergency\b|\boffline\b|\bdown\b|\bunreachable\b", rest):
             return "it is fixed"
     # Report failures first so "fixing failed" is never read as "I am fixing it".
-    if re.search(r"\bproblem\b|\bfail(?:s|ed|ure|ing)?\b|\bbroken\b|\berror\b|\bemergency\b", vlow):
+    if re.search(r"\bproblem\b|\bfail(?:s|ed|ure|ing)?\b|\bbroken\b|\berror\b|\bemergency\b|\boffline\b|\bdown\b|\bunreachable\b", vlow):
         return "something went wrong"
     if pr_field and re.search(r"\bblocked\b|\bconflict(?:s|ed|ing)?\b", vlow):
         return "a pull request is blocked"
@@ -982,9 +982,12 @@ _BROKEN_RE = re.compile(r"\b(?:failed|fail|blocked|block|stuck|offline|off|down|
 def _change_broken(change):
     """True when a change line's new value looks broken (failed job, offline device)."""
     text = str(change or "")
-    if "->" not in text:
-        return False
-    new = text.rsplit("->", 1)[1]
+    if "->" in text:
+        new = text.rsplit("->", 1)[1]
+    elif ":" in text:
+        new = text.split(":", 1)[1]
+    else:
+        new = text
     if "(absent)" in new and ("jobdir:" in text or "fleet" in text):
         return True
     return bool(_BROKEN_RE.search(new))
