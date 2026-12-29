@@ -90,7 +90,7 @@ def _patch_cmd(target: Path, patch: Path, *, reverse: bool = False, dry_run: boo
                forward: bool = False) -> list[str]:
     patch_tool = shutil.which("patch")
     if patch_tool:
-        cmd = [patch_tool, "-p1", "--batch", "-i", str(patch)]
+        cmd = [patch_tool, "-p1", "--batch", "--no-backup-if-mismatch", "-i", str(patch)]
         if forward:
             # Without --forward, GNU patch --batch silently reverse-applies an already-applied
             # patch and reports success, which would strip the fix.
@@ -150,21 +150,29 @@ def apply(target: Path, patch: Path, module: Path) -> tuple[bool, list[str]]:
     touched = PATCHED_FILES + (INSTALLED_MODULE,)
     before_bytecode = _bytecode_files(target, touched)
     before_rej = {target / (rel + ".rej") for rel in touched if (target / (rel + ".rej")).exists()}
+    before_orig = {target / (rel + ".orig") for rel in touched if (target / (rel + ".orig")).exists()}
     with tempfile.TemporaryDirectory() as backup_dir:
         backups: list[tuple[Path, Path]] = []
         backup_root = Path(backup_dir)
-        for rel in touched:
-            dst = target / rel
-            if dst.is_file():
-                saved = backup_root / rel
-                saved.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(dst, saved)
-                backups.append((dst, saved))
-            else:
-                backups.append((dst, backup_root / (rel + ".absent")))
+        try:
+            for rel in touched:
+                dst = target / rel
+                if dst.is_file():
+                    saved = backup_root / rel
+                    saved.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(dst, saved)
+                    backups.append((dst, saved))
+                else:
+                    backups.append((dst, backup_root / (rel + ".absent")))
+        except OSError as exc:
+            return False, [f"backup failed, nothing changed: {exc}"]
         try:
             (target / INSTALLED_MODULE).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(module, target / INSTALLED_MODULE)
+            dest_module = target / INSTALLED_MODULE
+            # Running the installer from inside the deployed tree means source == destination;
+            # shutil.copy2 raises SameFileError there, so skip the copy.
+            if module.resolve() != dest_module.resolve():
+                shutil.copy2(module, dest_module)
             result = _run(_patch_cmd(target, patch, forward=True), target)
             if result.returncode != 0:
                 raise RuntimeError(f"patch failed: {result.stdout}{result.stderr}")
@@ -187,9 +195,10 @@ def apply(target: Path, patch: Path, module: Path) -> tuple[bool, list[str]]:
                         shutil.copy2(saved, dst)
                 _remove_new_bytecode(target, touched, before_bytecode)
                 for rel in touched:
-                    rej = target / (rel + ".rej")
-                    if rej.exists() and rej not in before_rej:
-                        rej.unlink()
+                    for suffix, before in ((".rej", before_rej), (".orig", before_orig)):
+                        extra = target / (rel + suffix)
+                        if extra.exists() and extra not in before:
+                            extra.unlink()
             except Exception as rb_exc:
                 return False, [f"apply failed: {exc}; rollback also failed: {rb_exc}"]
             return False, [f"apply failed, rolled back: {exc}"]

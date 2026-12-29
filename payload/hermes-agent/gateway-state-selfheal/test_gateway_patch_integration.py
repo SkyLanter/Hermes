@@ -592,6 +592,27 @@ class InstallerApplyTests(unittest.TestCase):
             self.assertIn("ensure_startup_state", (target / "gateway" / "run_startup.py").read_text(encoding="utf-8"))
 
 
+    def test_apply_in_place_from_deployed_tree_does_not_hit_same_file(self):
+        # Installer living inside the target tree: source module == destination module.
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            (target / "gateway").mkdir()
+            for name in FILES:
+                shutil.copy2(self.tree / "gateway" / name, target / "gateway" / name)
+            shutil.copy2(HERE.parent / "gateway" / "gateway_state_selfheal.py",
+                         target / "gateway" / "gateway_state_selfheal.py")
+            tool_dir = target / "gateway-state-selfheal"
+            tool_dir.mkdir()
+            shutil.copy2(HERE / "install_gateway_state_selfheal.py", tool_dir / "install_gateway_state_selfheal.py")
+            shutil.copy2(PATCH, tool_dir / "gateway_state_selfheal.patch")
+            proc = subprocess.run(
+                [sys.executable, str(tool_dir / "install_gateway_state_selfheal.py"),
+                 "--hermes-agent", str(target), "--i-have-boss-ok"],
+                capture_output=True, text=True, timeout=120)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("in_memory_runtime_status", (target / "gateway" / "status.py").read_text(encoding="utf-8"))
+
+
 class InstallerReadOnlyTests(unittest.TestCase):
     """Note 4: --check must write nothing, apply must not leave .pyc, rollback cleans bytecode."""
 
