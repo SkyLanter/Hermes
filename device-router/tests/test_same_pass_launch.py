@@ -216,6 +216,20 @@ class TestSamePassLaunch(unittest.TestCase):
         cfg = make_cfg(REMOTE_WORKERS, dispatch_wait_s=wait_s, dispatch_wait_max_s=wait_max)
         jobs = [mkjob("j%02d" % i, queued_at=1000 + i) for i in range(25)]
         env, d = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 93})
+        # Clock-controlled so the assertion is deterministic (no wall-clock jitter on a busy host):
+        # each wait sleep advances the clock by wait_s and the loop stops exactly at wait_max.
+        clock = {"now": 1000.0}
+        real_monotonic, real_sleep = time.monotonic, time.sleep
+
+        def fake_monotonic():
+            return clock["now"]
+
+        def fake_sleep(sec):
+            clock["now"] += sec
+
+        self.addCleanup(setattr, time, "monotonic", real_monotonic)
+        self.addCleanup(setattr, time, "sleep", real_sleep)
+        time.monotonic, time.sleep = fake_monotonic, fake_sleep
         t0 = time.monotonic()
         env.one_pass()
         elapsed = time.monotonic() - t0
@@ -232,7 +246,9 @@ class TestSamePassLaunch(unittest.TestCase):
                                  % (dev, max_reads, len(reads)))
             self.assertLess(len(reads), 25,
                             "%s RAM must not be re-probed once per queued piece; got %d" % (dev, len(reads)))
-        self.assertLess(elapsed, wait_max + 2.0, "a no-room pass must end after the bounded wait (%.2fs)" % elapsed)
+        self.assertLessEqual(elapsed, wait_max + 1e-6, "a no-room pass must end at the wait cap (%.2fs)" % elapsed)
+        self.assertEqual(len([r for r in env.ram_reads if r["device"] == "nuc2" and r["pass"] == 1]),
+                         5, "1 initial pass + 4 wait refreshes with a 0.05 s step to the 0.2 s cap = 5 reads")
 
     # ---- 4. 92% gate is still a hard ceiling and no estimate is used ----------------------------
     def test_04_gate_92_hard_ceiling_and_no_ram_estimate(self):
