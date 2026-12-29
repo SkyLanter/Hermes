@@ -69,6 +69,12 @@ jobs:
         run: python -m unittest discover -s plugins/hermes-wake/tests -p "test_wake_*.py"
       - name: Run PR review loop engine unit tests
         run: python -m unittest discover -s orchestrator/tests -p "test_pr_review_loop.py" -v
+      - name: Run report review order gate tests
+        run: python -m unittest discover -s orchestrator/tests -p "test_report_review_order.py" -v
+      - name: Run live review prompt and report freshness tests
+        run: python -m unittest tests.test_review_prompt -v
+      - name: Run real reviewer config agreement tests
+        run: python -m unittest tests.test_reviewer_config -v
 
   device-router-tests:
     name: python tests (device-router)

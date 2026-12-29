@@ -76,6 +76,8 @@ def command(settings: dict, prompt_file: Path):
         cli = settings.get("cli") or "claude"
         args = ["-p", "--model", reviewer_slot.claude_alias(model), "--tools", "",
                 "--strict-mcp-config", "--no-session-persistence"]
+        if settings.get("output_format") == "json":
+            args += ["--output-format", "json"]
         prompt = prompt_file.read_text(encoding="utf-8")
         host = settings.get("ssh_host")
         if host:
@@ -89,8 +91,11 @@ def command(settings: dict, prompt_file: Path):
         extra = [] if model == "codex" else ["-m", model]
         return ([settings.get("cli") or "codex", "exec", "--sandbox", "read-only", *extra, "-"],
                 prompt_file.read_text(encoding="utf-8"))
-    return ([settings.get("cli") or "hermes", "chat", "-Q", "--provider", prov, "-m",
-             MODEL_IDS.get((prov, model), model), "--query-file", str(prompt_file)], None)
+    argv = [settings.get("cli") or "hermes", "chat", "-Q", "--provider", prov, "-m",
+            MODEL_IDS.get((prov, model), model), "--query-file", str(prompt_file)]
+    if settings.get("output_format") == "stream-json":
+        argv += ["--format", "stream-json"]
+    return (argv, None)
 
 
 def compact_diff(text, cap=COMPACT_CAP):

@@ -2,7 +2,7 @@
 
 The reviewer settings file is `reviewer.json`, beside `reviewer_slot.py` in `orchestrator/`.
 The slot can hold a list of reviewers instead of one, and they run in list order: DeepSeek 1214
-first, Opus 5.6 second.
+first, Sonnet 5.6 second.
 
 ## List format
 
@@ -16,7 +16,7 @@ Top level keys:
 - `reviewers` (list): one object per reviewer with `name`, `provider`, `model`, `cli`.
   `name` is unique and is the key its verdict is recorded under. A malformed entry is rejected
   with a clear error naming the bad field. A `claude-cli` entry may also set `ssh_host` to run
-  the same CLI on another host over SSH (see "Running Opus 5.6 from a worker that has no
+  the same CLI on another host over SSH (see "Running Sonnet 5.6 from a worker that has no
   claude.exe" below).
 
 Shipped config (enabled false):
@@ -28,7 +28,7 @@ Shipped config (enabled false):
   "loop_on_no": true,
   "reviewers": [
     {"name": "deepseek-1214", "provider": "custom:openkodo", "model": "deepseek-v4.1-flash-1214", "cli": "hermes"},
-    {"name": "opus-5.6", "provider": "claude-cli", "model": "opus-5.6", "cli": "C:\\Users\\skyla\\.local\\bin\\claude.exe"}
+    {"name": "opus-5.6", "provider": "claude-cli", "model": "claude-sonnet-5-6", "cli": "C:\\Users\\skyla\\.local\\bin\\claude.exe"}
   ],
   "fallback_model": null,
   "auto_review_scope": "code-pr-tuning",
@@ -43,7 +43,7 @@ a hand written file; the loader fills them from the defaults shown above.
 
 ## Order
 
-The runner walks the `reviewers` list in order. DeepSeek 1214 reviews first, Opus 5.6 second,
+The runner walks the `reviewers` list in order. DeepSeek 1214 reviews first, Sonnet 5.6 second,
 and the same order is kept on every re-review round.
 
 ## Approval rule
@@ -78,9 +78,9 @@ A file with no `reviewers` list, like the old
 behaves as before: it is normalized to a one element list named after its model (here `opus`),
 with `require_all` defaulting to true. No manual migration is needed.
 
-## Opus 5.6 route lock (hard guard)
+## Claude route lock (hard guard)
 
-- Opus 5.6 runs only on the Claude Code CLI subscription: provider `claude-cli`, cli
+- Sonnet 5.6 runs only on the Claude Code CLI subscription: provider `claude-cli`, cli
   `C:\Users\skyla\.local\bin\claude.exe`, command
   `claude.exe -p --model <id> --tools "" --strict-mcp-config --no-session-persistence`.
 - Every Claude model (`opus`, `opus-5.6`, `sonnet`, `haiku`, `fable`, `claude-*` ids) is refused on
@@ -96,34 +96,34 @@ with `require_all` defaulting to true. No manual migration is needed.
   same way, and the lock covers every provider other than `claude-cli`, not only a named list.
 - DeepSeek routes (for example `custom:openkodo` with `deepseek-v4.1-flash-1214`) are unchanged.
 
-## Running Opus 5.6 from a worker that has no claude.exe
+## Running Sonnet 5.6 from a worker that has no claude.exe
 
 The signed-in Claude Code CLI is only on the host with the Claude subscription (NUC 1). A
-worker (NUC 2 or NUC 3) runs the same Opus 5.6 reviewer by adding an optional `ssh_host` to the
+worker (NUC 2 or NUC 3) runs the same Sonnet 5.6 reviewer by adding an optional `ssh_host` to the
 `claude-cli` entry, set to an SSH host or alias that worker can reach with key auth. This is
-the reviewer step the orchestrator goal names (Opus 5.6 via Claude CLI on NUC 1): one read-only
+the reviewer step the orchestrator goal names (Sonnet 5.6 via Claude CLI on NUC 1): one read-only
 review command piped on stdin over SSH, not a dispatched job placed on NUC 1, and the workers
 still take no dispatched jobs there. Auth is SSH key only (`BatchMode=yes`, no password
 prompt); no key, password or other secret is stored in the repo or in reviewer.json:
 
 ```json
-{"name": "opus-5.6", "provider": "claude-cli", "model": "opus-5.6", "cli": "C:\\Users\\skyla\\.local\\bin\\claude.exe", "ssh_host": "nuc1"}
+{"name": "opus-5.6", "provider": "claude-cli", "model": "claude-sonnet-5-6", "cli": "C:\\Users\\skyla\\.local\\bin\\claude.exe", "ssh_host": "nuc1"}
 ```
 
 Exact invocations:
 
 - On the host that has the CLI (omit `ssh_host`), the prompt goes on stdin:
 
-  `"C:\Users\skyla\.local\bin\claude.exe" -p --model claude-opus-5-6 --tools "" --strict-mcp-config --no-session-persistence < prompt.md`
+  `"C:\Users\skyla\.local\bin\claude.exe" -p --model claude-sonnet-5-6 --tools "" --strict-mcp-config --no-session-persistence < prompt.md`
 
 - From a worker with no local CLI (`ssh_host` set), the same command runs on that host, prompt
   on stdin, no password prompt (`BatchMode=yes`), 15 second connect timeout:
 
-  `ssh -o BatchMode=yes -o ConnectTimeout=15 nuc1 "C:\Users\skyla\.local\bin\claude.exe" -p --model claude-opus-5-6 --tools "" --strict-mcp-config --no-session-persistence < prompt.md`
+  `ssh -o BatchMode=yes -o ConnectTimeout=15 nuc1 "C:\Users\skyla\.local\bin\claude.exe" -p --model claude-sonnet-5-6 --tools "" --strict-mcp-config --no-session-persistence < prompt.md`
 
 - The runner builds that ssh argv itself; the prompt is always piped on stdin, never passed as
-  an argument.  `model` `opus-5.6` becomes the canonical CLI id `claude-opus-5-6`; the alias match ignores case, so
-  `Opus-5.6` gives the same canonical id.
+  an argument.  `model` `claude-sonnet-5-6` stays `claude-sonnet-5-6`; the alias match ignores case, so
+  `Sonnet-5.6` gives the same canonical id.
 - With `ssh_host` set, no local claude.exe is required; the runner only needs `ssh`. Without
   it, the local claude.exe check is unchanged. If `ssh` or `claude.exe` is missing, the run
   writes `status: error` with a clear `why` and never calls another provider.

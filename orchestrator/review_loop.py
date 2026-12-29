@@ -84,7 +84,7 @@ DEFAULT_REVIEWER_CMD_1 = (
     "--query-file {prompt_file}"
 )
 DEFAULT_REVIEWER_CMD_2 = (
-    'claude -p --model claude-opus-5-6 --tools "" --strict-mcp-config --no-session-persistence'
+    'claude -p --model claude-sonnet-5-6 --tools "" --strict-mcp-config --no-session-persistence'
 )
 DEFAULT_FIX_CMD = (
     "hermes chat -Q --provider custom:openkodo -m deepseek-v4.1-flash-1214 "

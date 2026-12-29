@@ -376,11 +376,19 @@ class RealEngineIntegrationTests(unittest.TestCase):
                     "mergeable": True, "mergeStateStatus": "CLEAN",
                 }
 
+            def predone_report(self, number, sha, pr):
+                return {"text": f"Predone report for PR {number} at {sha}", "path": "PR body"}
+
             def review(self, reviewer, number, sha, pr):
                 events.append(("review", reviewer, sha))
+                model = "deepseek-v4.1-flash-1214" if reviewer == "deepseek" else "claude-sonnet-5-6"
                 if reviewer == "deepseek" and sha == SHA1:
-                    return {"verdict": "fail", "sha": sha, "detail": "fix the bug", "why": "fix the bug"}
-                return {"verdict": "pass", "sha": sha, "detail": "ok", "why": ""}
+                    return {"verdict": "fail", "sha": sha, "model": model,
+                            "report_sha256": pr.get("report_sha256"),
+                            "detail": "fix the bug", "why": "fix the bug"}
+                return {"verdict": "pass", "sha": sha, "model": model,
+                        "report_sha256": pr.get("report_sha256"),
+                        "detail": "ok", "why": ""}
 
             def fix(self, reviewer, number, sha, notes, pr):
                 events.append(("fix", reviewer, sha))
@@ -438,8 +446,14 @@ class RealEngineIntegrationTests(unittest.TestCase):
                     "boss_ok": False, "boss_ok_sha": "",
                 }
 
+            def predone_report(self, number, sha, pr):
+                return {"text": f"Predone report for PR {number} at {sha}", "path": "PR body"}
+
             def review(self, reviewer, number, sha, pr):
-                return {"verdict": "pass", "sha": sha, "detail": "ok", "why": ""}
+                model = "deepseek-v4.1-flash-1214" if reviewer == "deepseek" else "claude-sonnet-5-6"
+                return {"verdict": "pass", "sha": sha, "model": model,
+                        "report_sha256": pr.get("report_sha256"),
+                        "detail": "ok", "why": ""}
 
             def fix(self, reviewer, number, sha, notes, pr):
                 return {"pushed": False, "new_sha": sha, "error": "unused"}
