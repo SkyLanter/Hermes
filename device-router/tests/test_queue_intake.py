@@ -61,8 +61,8 @@ notify: no
 # Test brief
 This brief was dropped in the queue and must be dispatched.
 """
-WORKERS = {"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None},
-           "nuc3": {"local": True, "ram_gate_pct": 92, "max_jobs": None}}
+WORKERS = {"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None},
+           "nuc3": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}}
 
 
 def make_cfg():

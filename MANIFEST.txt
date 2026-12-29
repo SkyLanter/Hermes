@@ -1,108 +1,218 @@
 # Included files manifest: sha256  bytes  path  | source (sha256 over the committed LF-normalized file bytes)
-
-d60f352d0db1404c70afb4bb8b2ca3fd1c610572aa40720e8a0b7baa7885418c       19  .gitattributes  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (written)
-a221ead76eba7f6e0383d364141498790e513e69833100d0d89427b3ebb21ff8      368  .github/CODEOWNERS  | origin/main dffcd6c (NUC2 job 20261226-014239-o-b52384cae200-p2s2)
-1dee1cdd50ad32a7c122346238cb7549b5a419bd3ddacc348015c948eca70c92      621  .github/PULL_REQUEST_TEMPLATE.md  | origin/main dffcd6c (NUC2 job 20261226-014239-o-b52384cae200-p2s2)
-6c4f539dd456627c9813ff07de00fbac1291ad2523281a0c96fe44133592875d    10094  .github/scripts/review_signature_gate.js  | origin/main 88c105c
-1072ad1e22e7e2afd31db20f387d8653a72f0fc54398615d5660b03e621e0dc1      854  .github/workflows/review-signature.yml  | origin/main 88c105c
-a9eb36569efd4b5455cf5640cfb56078a3ad21a67069c924d0fc1cafafe90147      500  .gitignore  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (written)
-4469262a1a901080456562c8ee5def69e4d90821618ca6f06fadd25ec0049063     3109  README.md  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (updated: scripts/admin, review-signature)
-325b8cd67db80926f8d0ea93413f37c0cafaecb160ba2b5072284e1b8284c36d   109119  device-router/dispatcher.py  | origin/main ee04c75
-a31191c3e6a6693a0f3467d683e3fc0eb420531750b8ca468543f9ee8e83f56f    29520  device-router/tests/test_parallel_dispatch.py  | origin/main ee04c75
-3844749f8c1c4b45ff7a1f30f339aa7e3e92897fa4af7caeddd0542e131bb06d     3943  docs/PR-FLOW.md  | origin/main dffcd6c (NUC2 job 20261226-014239-o-b52384cae200-p2s2)
-5dd7a35e542dad556e4cf23f42202361840a9d47c7fab11c6c475c96c5e7c287     8748  docs/REVIEWER-SLOT.md  | NUC3 job 20261226-095627-o-9806ffc1cdef-p1s1 (Opus reviewer route lock) (Opus ssh_host worker route) (Opus route review r2) (Opus route review r3)
-391fac206b4f893566ec4ae0cccce65e32fea4d33eb30faa6c8a01d4eef4dbcb     4609  orchestrator/PARALLEL-DISPATCH.md  | origin/main ee04c75
-5fa4eb8c7f842502a42050d71990e92ec0bb884032a559bf306280301186ff27     6764  orchestrator/handoff.py  | repo-master (sibling import, not present on this host)
-52c9e48f411123a5fb6c0099c96a14e743a9ae716352f3907558b35e4731b4a1   136233  orchestrator/orchestrator.py  | repo-master (sibling import, not present on this host)
-76a74834167d852e7a2e9db315da7e20861503edca3b85f657aded4518dda983    15188  orchestrator/review_runner.py  | NUC3 job 20261226-095627-o-9806ffc1cdef-p1s1 (Opus reviewer route lock) (Opus ssh_host worker route)
-4c5f12398308d873fc04980172b9844b98b30a4e13fbe65f7e0a0c5947f4611d      547  orchestrator/reviewer.json  | PR #2 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s2)
-a532e2e80ba8ee1e519cd8dcbe7a011a55f731934858c3c892f1b252b61ac41c     7243  orchestrator/reviewer_gate.py  | NUC3 job 20261226-095627-o-9806ffc1cdef-p1s1 (Opus reviewer route lock)
-f2f3c83a5472453b5857521174b57fe817ccedc2a10b7cf4c31134be0875aa53    29637  orchestrator/reviewer_slot.py  | NUC3 job 20261226-095627-o-9806ffc1cdef-p1s1 (Opus reviewer route lock) (Opus ssh_host worker route) (Opus route review r2)
-054f10060d43b462dcd3c9efb93942a221b0581dc30636843c6870de33ec20bd    17423  orchestrator/reviewer_slot_live.py  | NUC2:C:\AI\shared\omh7-review\reviewer_slot_live.py
-d09a6d16b6c363c83a277519334999bb4c6328ef8e84956e939ef62019b979de    17410  orchestrator/tests/test_parallel_dispatch.py  | origin/main ee04c75
-0d00b987469f3aa24f619202a509634f59af3fcab5a768a4e92d8033fdcd34fd     4299  playbooks/AUTO-SYNC.md  | NUC2:01-RULES/AUTO-SYNC.md
-df3eda9251e475861fd4132fc047ac2b6e59e804d2259c39db39496a47b26478    31200  playbooks/HUGE-TODO-PLAYBOOK.md  | NUC2:01-RULES/HUGE-TODO-PLAYBOOK.md
-7ea990b300878616e61c955682debb43d93352f7fada6760e262bdd1e66429de     2827  playbooks/LOW-RAM-PLAYBOOK.md  | NUC2:01-RULES/LOW-RAM-PLAYBOOK.md
-69cd44c49e77b9fe6de6462772b518b31f9c46729b4b3119afd81adcc243b824     7012  playbooks/NUC4-ONBOARDING.md  | NUC2:01-RULES/NUC4-ONBOARDING.md
-05f7d92132831539524ffeec7f9b974c5024610d2da3d216f66cc384c774adfa      895  playbooks/PR-HANDLING.md  | NUC2:01-RULES/PR-HANDLING.md
-0fb0d7cd5c976872331177972cb65cca315e1229bc09f569c469e08ffee61314   100601  playbooks/PROACTIVE-PLAYBOOK.md  | NUC2:01-RULES/PROACTIVE-PLAYBOOK.md
-9d9915a2925256740046858d45258091ad438056201d659612ab03c8da67c26d    13881  playbooks/WORKFLOW-MAP.md  | NUC2:01-RULES/WORKFLOW-MAP.md
-20d1ff9c880cbee21cb6e2375d1824954d64c61cc406a19a189dadb81aab7956      818  playbooks/_INDEX.md  | NUC2:01-RULES/_INDEX.md
-4e2b44eeee01183fc9f2a4e2f6f67c8e4c42448ea471ffa18ff6e53d101f87e1    66762  plugins/cost-footer/__init__.py  | NUC2:C:\hermes\home\plugins\cost-footer
-b86c8ad9a72841ba209d28dccc2e16b35e92522d6d46717658aebb2d1070a705       18  plugins/cost-footer/cost-footer.json  | NUC2:C:/hermes/home/cost-footer.json (settings, enabled flag only)
-94336876106575ca629d63a471730e8f3cc1ca73bb1c4404d89b52b5d53eea79      641  plugins/cost-footer/plugin.yaml  | NUC2:C:\hermes\home\plugins\cost-footer
-9febc155242a90a30910ec642c43c985ebb7637cf035ef8dbae3cf508aa0bdf4     3596  plugins/cost-footer/prices.yaml  | NUC2:C:\hermes\home\plugins\cost-footer
-da812cb74e763bd0851b2a7e18e0b8621bff0ef0192e24d33e3d024e00507ba6     2666  plugins/cost-footer/refresh-openkodo-usage.py  | NUC2:C:\hermes\home\plugins\cost-footer
-76fac7688854a1cb03ba857f5f685d7cbc9fa4ed63a921ba2743b7e85de6c4d0      284  plugins/cost-footer/refresh-openkodo-usage.vbs  | NUC2:C:\hermes\home\plugins\cost-footer
-547efd3ee6eece71c9164267c857befddc0ce865b91a761391aefe5ee79c1a72    11620  plugins/cost-footer/test_footer_limits.py  | NUC2:C:\hermes\home\plugins\cost-footer
-c6fb6fe5ccb3868bc49229c9a5884ea3fd253cbeb532c1aa8b29b3dc1f061190     5075  plugins/cost-footer/test_footer_peak.py  | NUC2:C:\hermes\home\plugins\cost-footer
-97db26fcc199cf7892108a8c0a0c3807dca97087c549e105862523953ee06ae8     4494  plugins/cost-footer/test_footer_plan.py  | NUC2:C:\hermes\home\plugins\cost-footer
-396625391f0a87cd18da6308db57afa9157b62c3619ba9b03c0adc62d098a016     3349  plugins/cost-footer/test_footer_tokens.py  | NUC2:C:\hermes\home\plugins\cost-footer
-eefed65f9e990e324bf23739841d9613cce6b3bce201df8cbc7c12de5d863d72     1962  plugins/hermes-wake/CHECKLIST-WATCHER.md  | NUC2:C:/hermes/home/plugins/hermes-wake
-b4ac837068384a2f7136341f5389ff6c1feeb9bc5c356d9f3005a0d1148bdfc7     8281  plugins/hermes-wake/README.md  | PR #15 speed/wake-turn-path (NUC3 job 20261226-123612-o-a6a16f3cf57c-p1s2r1)
-fc65fa453a55011d8323bf36ba359efaa73b7a07db31b7d24f3da4337d62140a     2852  plugins/hermes-wake/ROLLOUT-INSTALL.md  | NUC2:C:/hermes/home/plugins/hermes-wake
-aecf639a777265486493b82dfee97d8bcddabdfd8c53a84a9d0b886d451d42b6     7886  plugins/hermes-wake/__init__.py  | PR #15 speed/wake-turn-path (NUC3 job 20261226-123612-o-a6a16f3cf57c-p1s2r1)
-ab960fa56bcf3610ac53348069bef337543f985dad3c8aa3fd74266395bd3c4c    10117  plugins/hermes-wake/bench_turn_path.py  | PR #15 speed/wake-turn-path (NUC3 job 20261226-123612-o-a6a16f3cf57c-p1s2r1)
-dc279fa0dab57fd9d83baf9705d64a901acae4fe48abbf3347f2e045b9078995     5512  plugins/hermes-wake/collector/CHECKLIST.md  | NUC2:C:/hermes/home/plugins/hermes-wake
-2f6c89d49ec42070c0d5459760693c07431653281179015116b5228cae57f1f3      158  plugins/hermes-wake/collector/Cargo.lock  | repo-master (sibling import, not present on this host)
-f084979e75738c64d54f341b566dd38e58d713b1de7b96bbf18d7700c4ec292b      396  plugins/hermes-wake/collector/Cargo.toml  | NUC2:C:/hermes/home/plugins/hermes-wake
-9e935ea1f51c062a1ff8910bed61169e47e80d2534c357f486a7fffd1b6d7f57     5799  plugins/hermes-wake/collector/README.md  | NUC2:C:/hermes/home/plugins/hermes-wake
-1b4d46bd029e1d5537a6317a0b086f74644fe272cbf1736ef93691c08f6d14f1     4455  plugins/hermes-wake/collector/coverage/checklist.tsv  | NUC2:C:/hermes/home/plugins/hermes-wake
-9959d88970f3732deb8c6aa73137fe983eff144b56f6ff028ee094308194eef9     1135  plugins/hermes-wake/collector/examples/config.sample.json  | NUC2:C:/hermes/home/plugins/hermes-wake
-cceffb3ea68a2ddbf02f3ebe28342a8b4189105f42cdb7725b90318eda251481      766  plugins/hermes-wake/collector/src/bin/gen_checklist.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
-9c3bd0223d6218cb55bc68bde4635d6c8b1dad2111a20edc00560b6ebbafd38a    67398  plugins/hermes-wake/collector/src/collect.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
-f415479735a30ad828784aa3c1d6c057341cc1829cad9f400598d31a093c26cf    10772  plugins/hermes-wake/collector/src/config.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
-d2f23fceea32d9e6fc91647f301fb83b7452da3f383d9354aa5a0074053ffcb5     2926  plugins/hermes-wake/collector/src/coverage.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
-2a90b4dd4a6309534dfb0b84342f7206f24a9736f9c0826996b6de16a32314d4    13296  plugins/hermes-wake/collector/src/json.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
-e28256dcdaafc7003e982592553b381de462a8cb15c1a906054580ea8ea5ac49       97  plugins/hermes-wake/collector/src/lib.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
-75b472d82547f1d93eea85a5cb5366caaa826adf5b5acedfa338f51b249f97a6     5552  plugins/hermes-wake/collector/src/main.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
-a69f4dda6339e3b162835cb71b767ed8bece656ef612edd21bf32e3f8e8bb0ab     3865  plugins/hermes-wake/collector/src/sha256.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
-c3201e89d7247427b2b121b5223b9eb0477f3b7aa5b831366bdad5f689912a32     7097  plugins/hermes-wake/collector/src/timept.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
-b5c5a6c7c9c5a77dfd78bae9c3c295db7ad3d75c8265c047bffe0f56e4d370f9     3369  plugins/hermes-wake/collector/tests/checklist.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
-714fdcd0dc61e68225895432233a3c3549ac364740e63eab8b3c021fc2fa0457      591  plugins/hermes-wake/collector/tests/fixtures/full/config.json  | NUC2:C:/hermes/home/plugins/hermes-wake
-880778b10aed554c48da0536ae835cda43c2413043c6b1038b64945a1a1a935b       56  plugins/hermes-wake/collector/tests/fixtures/full/hermes_home/GOALS.md  | NUC2:C:/hermes/home/plugins/hermes-wake
-1f64d6f74fc45be4eb94abba9003102a62210b2ba9ed455b55d3f38e9819c670       25  plugins/hermes-wake/collector/tests/fixtures/full/hermes_home/cache/opencode-limit.txt  | NUC2:C:/hermes/home/plugins/hermes-wake
-b30be16c3a9173ba2dec5abb51a392b8cd22b408edc9d22cc0e043288a434532      312  plugins/hermes-wake/collector/tests/fixtures/full/hermes_home/cron/jobs.json  | NUC2:C:/hermes/home/plugins/hermes-wake
-e688b87e5dabc4b2028839ff9fa146abda0a68f13a6f84563ae7e5bcf495d88c      531  plugins/hermes-wake/collector/tests/fixtures/full/hermes_home/memories/FLEET.md  | NUC2:C:/hermes/home/plugins/hermes-wake
-fd9f643b5c5cf6a5198316baa2edae96acab606bf2601387c5ce18e54fc7ed9a      117  plugins/hermes-wake/collector/tests/fixtures/full/orchestrator-home/RESULTS-FOR-HERMES.md  | NUC2:C:/hermes/home/plugins/hermes-wake
-61f309e40f779dace901ceae782b85e8a0ae92f9857f6a8ecf3362a8f317af69       14  plugins/hermes-wake/collector/tests/fixtures/full/orchestrator-home/inbox/handoff-1.json  | NUC2:C:/hermes/home/plugins/hermes-wake
-84d4de6f4b9b649e16f2bf654cf22db2fcc2ef7f605137f3e10b251b99523786      300  plugins/hermes-wake/collector/tests/fixtures/full/prs.json  | NUC2:C:/hermes/home/plugins/hermes-wake
-d5abcb27fcf2d4ed0b31555035d27b24be23e4962c2fd97d1da9d62092c2117e      311  plugins/hermes-wake/collector/tests/fixtures/full/router/device-router-status.json  | NUC2:C:/hermes/home/plugins/hermes-wake
-d11a24ddb02a90e1c7e0aae6d56d0486a294b6b098f5b275ecaf102e6727dad0      116  plugins/hermes-wake/collector/tests/fixtures/full/router/heartbeat.json  | NUC2:C:/hermes/home/plugins/hermes-wake
-0b85367c0708ca6b7890f5fadbeb85a314b37c571be13f82c70ba54c560d74cc       25  plugins/hermes-wake/collector/tests/fixtures/full/shared_jobs/20261225-job-a/result.md  | NUC2:C:/hermes/home/plugins/hermes-wake
-f07b7525b98456fb6f4f54787fe132ba98ba7b99e7a41d41877b417b3fa5951d       34  plugins/hermes-wake/collector/tests/fixtures/full/shared_jobs/20261225-job-b/result.md  | NUC2:C:/hermes/home/plugins/hermes-wake
-c11c95a49c3241c7701c06b04ad1ae981218647923a355f1d10fbdbcbe9ddbec       26  plugins/hermes-wake/collector/tests/fixtures/full/vault/00-INBOX/TO-HERMES.md  | NUC2:C:/hermes/home/plugins/hermes-wake
-8642b670a92bff7636d35d0b2dbd0fe162b75410e9e8d3386c9f8b854964e333      273  plugins/hermes-wake/collector/tests/fixtures/full/vault/03-NOTES/HERMES-WAKE-NOTE.md  | NUC2:C:/hermes/home/plugins/hermes-wake
-9c14389d3ab533d30d93e4542e464fcbbe9d7551fd1e2ba026c5c28b4eea6eff      553  plugins/hermes-wake/collector/tests/fixtures/full/vault/Hermes/JOBS.md  | NUC2:C:/hermes/home/plugins/hermes-wake
-79e8a370fb9fa4b73a5b43959f7cbd6e5019b1bb44c293c06b78ce0422018c35      214  plugins/hermes-wake/collector/tests/fixtures/full/vault/Hermes/Memory/live/claude-limit-nuc1.txt  | NUC2:C:/hermes/home/plugins/hermes-wake
-40708069b87ef6eb6a28dfd26b9e258372c7fb0ae99a1cc89cd5c32e2996ccfe    21993  plugins/hermes-wake/collector/tests/integration.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
-5c62f2963b99a37345d1a45b1fcb3cf665b50537b53f1c68601ed29f3da66b29      982  plugins/hermes-wake/plugin.yaml  | NUC2:C:/hermes/home/plugins/hermes-wake
-da6c402055bb463a8b1022df2fbb662dd043cd5d37750eb1c12e669352367f78     1362  plugins/hermes-wake/settings.yaml  | NUC2:C:/hermes/home/plugins/hermes-wake
-9869e46db6bd6ce5d9ca8b2a1ad9ca635ff0e7ce982a9439782dc3faba883006    30669  plugins/hermes-wake/tests/test_wake_core_seam.py  | NUC2:C:/hermes/home/plugins/hermes-wake
-f1548aba1830531ccaddc27b20ad7b5f05cb0a56c2e3e37596e8cac4948c1792    18680  plugins/hermes-wake/tests/test_wake_engine.py  | NUC2:C:/hermes/home/plugins/hermes-wake
-d5659d4e65267dbfb7f764bc0307d2d522bf7bf6b72620763f338d199dd2f759     8527  plugins/hermes-wake/tests/test_wake_integration.py  | PR #15 speed/wake-turn-path (NUC3 job 20261226-123612-o-a6a16f3cf57c-p1s2r1)
-1670c3c17b06023e3bbcdca0105e79f6a9aaac7a82969917d86042705b345856    24062  plugins/hermes-wake/tests/test_wake_note.py  | NUC2:C:/hermes/home/plugins/hermes-wake
-575789a6723f2536534ec038c08bf60cf717d3a902f9fc01ab828ba216428ff1    22020  plugins/hermes-wake/tests/test_wake_signals.py  | PR #1 squash (NUC2 job 20261226-014635-o-27f32d4a80ef-p1s1)
-6c27a98e480d45cf1dbf351f8fb36564a1c0e85cb3f385f035c3723be1f8dcb5    16357  plugins/hermes-wake/tests/test_wake_speed.py  | PR #15 speed/wake-turn-path (NUC3 job 20261226-123612-o-a6a16f3cf57c-p1s2r1)
-5969b60de1b56cdc4a514c955324e35b3605454df179898ca0a5c0a1690f8745    70042  plugins/hermes-wake/wake_engine.py  | PR #15 speed/wake-turn-path (NUC3 job 20261226-123612-o-a6a16f3cf57c-p1s2r1)
-c8f464a39d3db57cf7b2a14567dca39f2ba87eddb10fee5568e91144e95c88e8    42928  plugins/hermes-wake/wake_note.py  | NUC2:C:/hermes/home/plugins/hermes-wake
-0ef9c2fa66b00f69103bdbc38676c1cdeb3188f74cf5d59bf2dadc05be4663a8    15000  plugins/hermes-wake/wake_signals.py  | PR #1 squash (NUC2 job 20261226-014635-o-27f32d4a80ef-p1s1)
-7d7acf9d9d675a1b5a9dddf43b51aa29985f4d7e783550d4c99975359574d7cb     8326  plugins/refusal-router/README.md  | NUC2:C:\hermes\home\plugins\refusal-router
-00ad1ae898d759fa77a11e925edb19fa4d5e7ffcc709fac6709edf5e23f2aa3e   104939  plugins/refusal-router/__init__.py  | NUC2:C:\hermes\home\plugins\refusal-router
-43c88368b6c9bc5a4a5290da93aa45e2bc7fcf6fb5cea98d7e69f7deea467a8c      856  plugins/refusal-router/plugin.yaml  | NUC2:C:\hermes\home\plugins\refusal-router
-166a1ece6c3aede0bc7de5cf974440c5d3d77fbf636ad39ee80225fdafce72b2    12026  plugins/refusal-router/router.yaml  | NUC2:C:\hermes\home\plugins\refusal-router
-e4b9a6be4424e89188b1ca421f46c4e01b52db69250a31421eac4f806e00cafb     7148  plugins/refusal-router/test_openkodo.py  | NUC2:C:\hermes\home\plugins\refusal-router
-f902016e7417ca457420b9059f66ec8ce65e19f992f6518b60d652728424c5ac    76636  plugins/refusal-router/test_router.py  | NUC2:C:\hermes\home\plugins\refusal-router
-41977fda00fd99f4ddd9d8aaaeb58d26322a772fdf994aa7ee09e58a3f9a6ca9     6415  review-signature/README.md  | PR #4 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s4)
-833a4e551c90f8f69615a9fb46107f35707286bfda621696cffbb44d83da1d52     1401  review-signature/integration-notes.md  | PR #4 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s4)
-c5049fd502aa737be231c586deedd8deed134ad282fadc144e21b524096586bb    22253  review-signature/review_sig.py  | PR #4 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s4)
-cb92b0d040e1c6532ce0c120d2d432f90439715c3d2f79b007427a86e14fd37a    20355  review-signature/spec.md  | PR #4 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s4)
-7295e5832ad281640c3c65f0b26ee34cbcb820b379ad26e2516e2977f5113d2e    20934  review-signature/test_review_sig.py  | PR #4 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s4)
-a6d80e84846642e9c3eca54fbbbff15708ea0b960eaa73e81d41db73d77464fb     7143  rules/rules.md  | NUC3:Hermes/Memory/rules.md (Dec 26, reminder rule added)
-5675cacc31d4fdddadf731475858688323176543850760365a700bc5901b55ea      446  scripts/admin/admin-setup-hermes.ps1  | NUC3 live C:/AI/admin-setup-hermes.ps1 (Dec 25 admin fix)
-563c06f2e154b40fcdc1729fa984066bd1b34fbf7bcd59d97f7575724712150e      322  scripts/admin/startup-vbs/AI-device-router-worker.vbs  | NUC3 live Startup folder (Dec 25 elevated launcher)
-80e0a43a398d09151250f1be2089dde339dd76d3621ec98d169ee18c75f8b552      344  scripts/admin/startup-vbs/Hermes_web_autostart.vbs  | NUC3 live Startup folder (Dec 25 elevated launcher)
-1cce1b6c6bd08f3f1e7a34e8a19ad6fa1c87837ba09c64956c2dcda1b3d21ef8      349  scripts/admin/startup-vbs/Syncthing.vbs  | NUC3 live Startup folder (Dec 25 elevated launcher)
-bfda6e4482cc9aa729f1d4374887d8b7cec41e0ff9a30929bc6ae8bfe07de216    63607  tests/test_reviewer_slot_multi.py  | NUC3 job 20261226-095627-o-9806ffc1cdef-p1s1 (Opus reviewer route lock) (Opus ssh_host worker route) (Opus route review r2) (Opus route review r3)
-bc96e523f7f56227aebbac3ff9e7d45bcc2d28f4640eb74f57d1ecef2d0e9cff     9912  vault/JOBS.md  | NUC2:Hermes/JOBS.md
-Total files: 105
+d60f352d0db1404c70afb4bb8b2ca3fd1c610572aa40720e8a0b7baa7885418c        19  .gitattributes  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (written)
+a221ead76eba7f6e0383d364141498790e513e69833100d0d89427b3ebb21ff8       368  .github/CODEOWNERS  | origin/main dffcd6c (NUC2 job 20261226-014239-o-b52384cae200-p2s2)
+6b7ea74043ea3f9c03d1606baa23c6d375ddb3adf6fbf49c28161d7e6a17176a       676  .github/PULL_REQUEST_TEMPLATE.md  | origin/main dffcd6c (NUC2 job 20261226-014239-o-b52384cae200-p2s2)
+7f49d4bba47cd302d1fecd02a8af3b20281cb6b161b9e2729973afe67f0ac3f8      3467  .github/scripts/ci_lint.py  | origin/main 8100b44 (main moved; file unchanged by PR #24)
+52c1c05d365b26cb46018f8e7f889afe5e97e859ef0b93a62926d7f421cfe457     14581  .github/scripts/pr_review_loop_trigger.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+8881ed98237ba3dc4cbcb938780857d49d57612432aeb13d07fac56cb246b9f8     16026  .github/scripts/review_signature_gate.js  | origin/main 88c105c
+92fe02b9dfc2d4fdb1bae6f1afa6f03a229b0688d37ef81814052b552f5583f0     12692  .github/scripts/secret_scan.py  | origin/main 8100b44 (main moved; file unchanged by PR #24)
+a892f40f5de921603a3f658e98677e74929c4191e55121eef75c0b320bb4296a     21308  .github/tests/test_pr_review_loop_trigger.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+9aa9e5182f6cafbfbcbb19ba4a1134fa9aadbdfea2321f9e4f572217b98038c5      7207  .github/tests/test_workflows.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+8911c982b7b05f336865c7550fc0eba60b7e69b3c685d5dc4fd32ae8d86956f7      5864  .github/workflows/ci.yml  | origin/main 8100b44 (main moved; file unchanged by PR #24)
+6430bb7426aa36f83a5186db5852ad23d61929a6cb9cead0607e263497d942bf      5628  .github/workflows/pr-review-loop-auto.yml  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+b0322677525521e531003535af249388620ee756d5ca894f90a4ceec1eb44189      2004  .github/workflows/pr-review-loop.yml  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+896eac5becf9ee4ef5748a48558c6f9223e67bcfd51b965a7d52b61006bcfe97      2526  .github/workflows/review-signature.yml  | origin/main 88c105c
+a9eb36569efd4b5455cf5640cfb56078a3ad21a67069c924d0fc1cafafe90147       500  .gitignore  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (written)
+c5b567a7db64dc6fc04d52a8d6797a1724f870f50b92d0719138b13ebfe77713      3295  README.md  | NUC2 job 20261226-013007-o-b52384cae200-p1s1 (updated: scripts/admin, review-signature)
+439c7442d604f035c674e55f09dc0769a577c8f3631e89aa12c3fc0a52df0372      6982  device-router/BATCH-LAUNCH.md  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+c9a67940daaeb5930075523fd1789faaa8bbd0a86249c808e6b585a9baaca903      2682  device-router/NEVER-IDLE.md  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+6c1b1a75b5ac486b58f4bebae484b5652f23dc409884e274a50dff22bcedca23      2113  device-router/RAM-GATE-AND-GATEWAY-SPAWN.md  | origin/main c7f0996 (added by main merge)
+adb160d5f828e1ac5b1f20dacc8c83e076c5f7959c6a9e5d84bd812b0f0bd07a    110687  device-router/dispatcher.py  | origin/main 8100b44 (main moved; file unchanged by PR #24)
+e16220ee3136e3da2aa3a6e38d8edc9f6542ab834ecea60afcf6b52e819de4ce      3338  device-router/gateway_spawn.py  | origin/main c7f0996 (added by main merge)
+5b66976bf881aaeecf3e1044ccf193ec3e511c6f2b1e85409e968fd26d6e1833      4957  device-router/tests/repro_queue_fix.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+9a194ddf15e7c400cab5f40b708a0dc6242f71ee7a9967e39850ebc55768835d     21112  device-router/tests/test_fail_fast_needs_fix.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+e74cf385bd1d286a483e916cc5b2e845a7bc958c2cdff36f6c48c872c26a9cab      9679  device-router/tests/test_launch_safety.py  | PR #138 fix/reviewer-notes-round1 (NUC2 job 20261228-142514-o-8822cbeb401a-p1s1)
+debe29b7d052af115deba6147a2700f33dd75678a5965fa79da89b594d84fff8     12241  device-router/tests/test_orphan_adoption.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+9d8481bfb1f40aa76e57fe6fac8c68e3c29e843298baaa6e9219571797df6bb6     78985  device-router/tests/test_parallel_dispatch.py  | origin/main 78e7cff (main merged into this PR branch; unchanged here)
+2fa8a8f2ed59b2b48ad40fea12e44be5f1a71309555974a3053e51ec77f72036     10522  device-router/tests/test_queue_intake.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+d3d84b665f5c6bea5340dbb1adc1c89a3045466863e7fbec08468b97af71691e      9627  device-router/tests/test_ram_gate_and_gateway_spawn.py  | origin/main c7f0996 (added by main merge)
+5e1d25d4d37399c28a553eb5a6224e2d12ebc65a8562ecbb0b0fdb25414c5203     11717  device-router/tests/test_same_pass_launch.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+1431337cfd655753b0e1af25591327339061264809d6e7a8742c889ac9f6fd5f     15162  device-router/tests/test_same_pass_parallel_launch.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+50f885151cd1f8844ddb7e4ca8905e69517b2d9c5cedd60448a531527de707fc     10611  device-router/tests/test_same_pass_parallel_proof.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+6d37c7f1a2fdb4d5578b6f666986330c140193dc3e2675d34bc3461db16d00a8     17184  device-router/tests/test_two_worker_memory_model.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+d5995dc522f607bcfed8226fe3b5ec636b9bc5752c13e0b3b12df6a82d871ced      9618  docs/IMPROVEMENT-BACKLOG.md  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+4d1ed6cce416ffa747dc6368f64ce20dbcaf44a1db9802141772f9648b99a723      8824  docs/ORCH-LOOP.md  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+e84daee2bd64b2ce7e6765d43bd72632af61e4b1878203d40a8d4aa14dc78cf3      5139  docs/PR-FLOW.md  | origin/main dffcd6c (NUC2 job 20261226-014239-o-b52384cae200-p2s2)
+6e3f0981a16a8d91eb6794f8e2d154fbe945edb2ac43490cca0ddadbb641f65a     14065  docs/PR-REVIEW-LOOP.md  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+5dd7a35e542dad556e4cf23f42202361840a9d47c7fab11c6c475c96c5e7c287      8748  docs/REVIEWER-SLOT.md  | NUC3 job 20261226-095627-o-9806ffc1cdef-p1s1 (Opus reviewer route lock) (Opus ssh_host worker route) (Opus route review r2) (Opus route review r3)
+7b8c72d73030b8f12971b91407457c7f5a9bfd42ce9e072254ba20c516581015      3177  helpers/README.md  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+957cb6c273908c803985dd8359e3a3c9f3ff6837555dc9ff7dd08f8b304674c4     28451  helpers/job_report_gate.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+bc15b49ad0fbcc771939618d7322cd0117e367a153890f90ecc995ea502f885c     25877  helpers/tests/test_job_report_gate.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+9836339486a6c5f84936e1917594a58749980379b264711fbce14479e06deea0      8871  orchestrator/PARALLEL-DISPATCH.md  | origin/main ee04c75
+2a4914bba364837cfea092c3d7f001949a13cf3accdbda11d073e771ae790eec     14573  orchestrator/PLANNER-SPEED.md  | PR #24 doc fix round 3: accurate queued-send wording (NUC2 merge train 2026-12-28)
+b3212c298bf4b9c7ccb260794a286684af02076640cf2f086e175b1512afdff4      2249  orchestrator/RESULT-TEMPLATE.md  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+204ba7db34a7367c100617b750c2b2f1d747aa9bc4f904b0b57a628254362299      3542  orchestrator/fast_route.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+91fee905076a759df7e248abf24b6b50798e963046b48aa9509c059b0373a4fb      6873  orchestrator/handoff.py  | origin/main 8100b44 (main moved; file unchanged by PR #24)
+5dbaa6433eb6a99fcf109421ddcd86948ce48dbf066cbf7fe901f7612cda4213      8030  orchestrator/hyper_active.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+debaf3b17699f07558aaf3d849cf20f1f913d68fc99e99f8eacf1f76cf019ec6     10835  orchestrator/hyper_proactive.py  | origin/main 8100b44 (main moved; file unchanged by PR #24)
+6a07d96f245374e39560d3b1b5837e62a26d7a169c94b67350268f2e5f25e00a     11225  orchestrator/hyper_wire.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+0a90e4f44327cc36ae8e7897cef4f5fbf8e28c5c800e4893c9142977af1e3cde     25951  orchestrator/inbox_tick.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+219e768c2c6969824813de36d5c64d68aba5f64ec396d0ae27da2895046729ab     14665  orchestrator/orch_loop.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+2cc8abbfe87be3a9ca26b8f850df833c40744d85398868902a663bc44b020eb5      2066  orchestrator/orchestrator-rules.json  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+736033619ebdd5cf8fa1a103c2ba04d4b3997d68b36d569062f6f7419fdb3384    156060  orchestrator/orchestrator.py  | PR #24 seen_fp/seen_goal dedup removed (NUC2 2026-12-28)
+5523f1aabadcb6cd870464b886c30f9852092e8e4a08b5c26314673590edf755      8720  orchestrator/planner_speed.py  | origin/main 1c5edf7 (main merged into this PR branch; unchanged here)
+3ed423bab82da6ef72eec9528925aea4a665e92142f4a97cdf666ad1c000db51     30879  orchestrator/pr_review_loop.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+904eaec3c0c2472a0f2db4aff69daa37beecebfc946f12c54dfbe1c4a47971dd     15890  orchestrator/pr_review_loop_cli.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+147bf529cd4c3bc97edbaa0ac6b45a5fccc17af8287634277ae69dfbf383287f      3362  orchestrator/priority_merge_list.json  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+a1a1770fe66810f2ba484837626c80e5743230e3d51817aee8d095541ce92a6d       172  orchestrator/priority_review_roster.json  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+a40c023382fb5198d9ecdc09273bf970e8032ffc6c807902b0b5c1dea7d71920       779  orchestrator/priority_review_workflow.json  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+c86c47ef3b348670ec2f644ef6a23d1d41f82b60c53f3c4777995d9a015917f6     63623  orchestrator/review_loop.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+cada08325758a0783e9c6a6370770c59c9d5f4a28184e541e6a3445777886c73     32236  orchestrator/review_loop_hook.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+c6a3fffa7ff9a3a97ff26e95c5ae83f67cfa94aa8d1c9a6194cabf3183cba553     16795  orchestrator/review_runner.py  | NUC3 job 20261226-095627-o-9806ffc1cdef-p1s1 (Opus reviewer route lock) (Opus ssh_host worker route)
+4c5f12398308d873fc04980172b9844b98b30a4e13fbe65f7e0a0c5947f4611d       547  orchestrator/reviewer.json  | PR #2 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s2)
+a532e2e80ba8ee1e519cd8dcbe7a011a55f731934858c3c892f1b252b61ac41c      7243  orchestrator/reviewer_gate.py  | NUC3 job 20261226-095627-o-9806ffc1cdef-p1s1 (Opus reviewer route lock)
+f2f3c83a5472453b5857521174b57fe817ccedc2a10b7cf4c31134be0875aa53     29637  orchestrator/reviewer_slot.py  | NUC3 job 20261226-095627-o-9806ffc1cdef-p1s1 (Opus reviewer route lock) (Opus ssh_host worker route) (Opus route review r2)
+054f10060d43b462dcd3c9efb93942a221b0581dc30636843c6870de33ec20bd     17423  orchestrator/reviewer_slot_live.py  | NUC2:C:\AI\shared\omh7-review\reviewer_slot_live.py
+8eee3d77ac97edeb7996cad17692f569c983e4189cc74215b869dbfcf8b6ccd7     20363  orchestrator/reviewers.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+b81cb8d5ec15638b9d46c7b6441449bf6c3469a6898001a1a636d925b9891eb1      5519  orchestrator/tests/test_orchestrator_rules_dec26.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+6956ebd5969aa6b997a84befbce695a93dbba5e7f2792c04a4a84abfa00bdd70     17608  orchestrator/tests/test_parallel_dispatch.py  | origin/main 78e7cff (main merged into this PR branch; unchanged here)
+a073a44caf29637960c9951fdf19914c82c6c5cf9449b06f906c2e5662a05723     44709  orchestrator/tests/test_pr_review_loop.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+47637edc0c206807e9e8162cbcb1421a833860fde45644945b262244f5378e9d    108264  orchestrator/tests/test_review_loop.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+8fb29cfd9fa33731c31a0837d413c84d7b2f05cc8d7bd90df1503fb289cdc26d     58392  orchestrator/tests/test_review_loop_hook.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+2f73872bdf772e7c211ff0d773c5450049867860892ba76231cea2fe60a1ee7c     32754  orchestrator/tests/test_reviewers.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+ed35d734a83d2758b453c8cc84f44961c7427cd1ba987edc5cc82f3e6346f5d8     14082  orchestrator/tests/test_swarm_split.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+07de879d6f4ca8250408553cae54bf9725c4c81dd4dc25fef852e09db701f420     18972  orchestrator/workflow_auto.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+249c1be8f15d1ab095eaa823e8804f4663151e4d2d3ea96179e0e705473cfd61      4963  patches/hermes-agent/ssh-session0-gateway-guard/EVIDENCE-NUC2.md  | origin/main c7f0996 (added by main merge)
+a75650a29cbcbcbe6efba7606080f06b37bbe0a77a98389c2fd9570c75ed501b      4153  patches/hermes-agent/ssh-session0-gateway-guard/README.md  | origin/main c7f0996 (added by main merge)
+8c081bf7d20207905b637947158924a26fb54ba1a99f835b92dc26133e652fdf      2435  patches/hermes-agent/ssh-session0-gateway-guard/gateway_runtime_start.patch  | origin/main c7f0996 (added by main merge)
+9878d881dfb0735219f067c5b73a49d958d1b51d5277e8c3593bf1ac621074e0     18160  patches/hermes-agent/ssh-session0-gateway-guard/gateway_runtime_start.py  | origin/main c7f0996 (added by main merge)
+36ed4791c54d1b61f734be8213a85d10a6d82da1dd66e23d3f87ef8b1d1dd42e      7112  patches/hermes-agent/ssh-session0-gateway-guard/gateway_session_guard.py  | origin/main c7f0996 (added by main merge)
+b0254f56995ecc42a1bae85a6e3116bb612144bdd53fe0a8ee9c7b7bb53dabfb      1266  patches/hermes-agent/ssh-session0-gateway-guard/gateway_stop_guard.patch  | origin/main c7f0996 (added by main merge)
+10c3142879fdb49c1b97914f1be4f9b16584b3007f1dc0e7cb43b3083af95b5b      8630  patches/hermes-agent/ssh-session0-gateway-guard/test_gateway_session_guard.py  | origin/main c7f0996 (added by main merge)
+0d00b987469f3aa24f619202a509634f59af3fcab5a768a4e92d8033fdcd34fd      4299  playbooks/AUTO-SYNC.md  | NUC2:01-RULES/AUTO-SYNC.md
+df3eda9251e475861fd4132fc047ac2b6e59e804d2259c39db39496a47b26478     31200  playbooks/HUGE-TODO-PLAYBOOK.md  | NUC2:01-RULES/HUGE-TODO-PLAYBOOK.md
+7ea990b300878616e61c955682debb43d93352f7fada6760e262bdd1e66429de      2827  playbooks/LOW-RAM-PLAYBOOK.md  | NUC2:01-RULES/LOW-RAM-PLAYBOOK.md
+69cd44c49e77b9fe6de6462772b518b31f9c46729b4b3119afd81adcc243b824      7012  playbooks/NUC4-ONBOARDING.md  | NUC2:01-RULES/NUC4-ONBOARDING.md
+05f7d92132831539524ffeec7f9b974c5024610d2da3d216f66cc384c774adfa       895  playbooks/PR-HANDLING.md  | NUC2:01-RULES/PR-HANDLING.md
+0fb0d7cd5c976872331177972cb65cca315e1229bc09f569c469e08ffee61314    100601  playbooks/PROACTIVE-PLAYBOOK.md  | NUC2:01-RULES/PROACTIVE-PLAYBOOK.md
+9d9915a2925256740046858d45258091ad438056201d659612ab03c8da67c26d     13881  playbooks/WORKFLOW-MAP.md  | NUC2:01-RULES/WORKFLOW-MAP.md
+20d1ff9c880cbee21cb6e2375d1824954d64c61cc406a19a189dadb81aab7956       818  playbooks/_INDEX.md  | NUC2:01-RULES/_INDEX.md
+4e2b44eeee01183fc9f2a4e2f6f67c8e4c42448ea471ffa18ff6e53d101f87e1     66762  plugins/cost-footer/__init__.py  | NUC2:C:\hermes\home\plugins\cost-footer
+b86c8ad9a72841ba209d28dccc2e16b35e92522d6d46717658aebb2d1070a705        18  plugins/cost-footer/cost-footer.json  | NUC2:C:/hermes/home/cost-footer.json (settings, enabled flag only)
+94336876106575ca629d63a471730e8f3cc1ca73bb1c4404d89b52b5d53eea79       641  plugins/cost-footer/plugin.yaml  | NUC2:C:\hermes\home\plugins\cost-footer
+9febc155242a90a30910ec642c43c985ebb7637cf035ef8dbae3cf508aa0bdf4      3596  plugins/cost-footer/prices.yaml  | NUC2:C:\hermes\home\plugins\cost-footer
+da812cb74e763bd0851b2a7e18e0b8621bff0ef0192e24d33e3d024e00507ba6      2666  plugins/cost-footer/refresh-openkodo-usage.py  | NUC2:C:\hermes\home\plugins\cost-footer
+76fac7688854a1cb03ba857f5f685d7cbc9fa4ed63a921ba2743b7e85de6c4d0       284  plugins/cost-footer/refresh-openkodo-usage.vbs  | NUC2:C:\hermes\home\plugins\cost-footer
+547efd3ee6eece71c9164267c857befddc0ce865b91a761391aefe5ee79c1a72     11620  plugins/cost-footer/test_footer_limits.py  | NUC2:C:\hermes\home\plugins\cost-footer
+c6fb6fe5ccb3868bc49229c9a5884ea3fd253cbeb532c1aa8b29b3dc1f061190      5075  plugins/cost-footer/test_footer_peak.py  | NUC2:C:\hermes\home\plugins\cost-footer
+97db26fcc199cf7892108a8c0a0c3807dca97087c549e105862523953ee06ae8      4494  plugins/cost-footer/test_footer_plan.py  | NUC2:C:\hermes\home\plugins\cost-footer
+396625391f0a87cd18da6308db57afa9157b62c3619ba9b03c0adc62d098a016      3349  plugins/cost-footer/test_footer_tokens.py  | NUC2:C:\hermes\home\plugins\cost-footer
+eefed65f9e990e324bf23739841d9613cce6b3bce201df8cbc7c12de5d863d72      1962  plugins/hermes-wake/CHECKLIST-WATCHER.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+90844cab938e695f862cdb512f9f7104e3c31d511443e9654d880b4b8cc2a89e     11354  plugins/hermes-wake/README.md  | origin/main 8100b44 (main moved; file unchanged by PR #24)
+fc65fa453a55011d8323bf36ba359efaa73b7a07db31b7d24f3da4337d62140a      2852  plugins/hermes-wake/ROLLOUT-INSTALL.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+aecf639a777265486493b82dfee97d8bcddabdfd8c53a84a9d0b886d451d42b6      7886  plugins/hermes-wake/__init__.py  | origin/main 78e7cff (main merged into this PR branch; unchanged here)
+ab960fa56bcf3610ac53348069bef337543f985dad3c8aa3fd74266395bd3c4c     10117  plugins/hermes-wake/bench_turn_path.py  | PR #15 speed/wake-turn-path (NUC3 job 20261226-123612-o-a6a16f3cf57c-p1s2r1)
+dc279fa0dab57fd9d83baf9705d64a901acae4fe48abbf3347f2e045b9078995      5512  plugins/hermes-wake/collector/CHECKLIST.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+2f6c89d49ec42070c0d5459760693c07431653281179015116b5228cae57f1f3       158  plugins/hermes-wake/collector/Cargo.lock  | repo-master (sibling import, not present on this host)
+f084979e75738c64d54f341b566dd38e58d713b1de7b96bbf18d7700c4ec292b       396  plugins/hermes-wake/collector/Cargo.toml  | NUC2:C:/hermes/home/plugins/hermes-wake
+7a27794f00ecf877b194d1c5a98aad48e0d40198e3751624a6f772478056542c      8064  plugins/hermes-wake/collector/README.md  | origin/main 78e7cff (main merged into this PR branch; unchanged here)
+1b4d46bd029e1d5537a6317a0b086f74644fe272cbf1736ef93691c08f6d14f1      4455  plugins/hermes-wake/collector/coverage/checklist.tsv  | NUC2:C:/hermes/home/plugins/hermes-wake
+9959d88970f3732deb8c6aa73137fe983eff144b56f6ff028ee094308194eef9      1135  plugins/hermes-wake/collector/examples/config.sample.json  | NUC2:C:/hermes/home/plugins/hermes-wake
+cceffb3ea68a2ddbf02f3ebe28342a8b4189105f42cdb7725b90318eda251481       766  plugins/hermes-wake/collector/src/bin/gen_checklist.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
+25da215fd85e12cfde4fe794bfadea2c736476abd84d41b466aa0584809ad929     68135  plugins/hermes-wake/collector/src/collect.rs  | origin/main 78e7cff (main merged into this PR branch; unchanged here)
+f415479735a30ad828784aa3c1d6c057341cc1829cad9f400598d31a093c26cf     10772  plugins/hermes-wake/collector/src/config.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
+d2f23fceea32d9e6fc91647f301fb83b7452da3f383d9354aa5a0074053ffcb5      2926  plugins/hermes-wake/collector/src/coverage.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
+2a90b4dd4a6309534dfb0b84342f7206f24a9736f9c0826996b6de16a32314d4     13296  plugins/hermes-wake/collector/src/json.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
+60bfcec9e860f58d8a002b97f8aead65747f4713a75cb4cb07309311a730235e       119  plugins/hermes-wake/collector/src/lib.rs  | origin/main 78e7cff (main merged into this PR branch; unchanged here)
+a8a1c126ce1af47f611b72117441075b35aef6755b9f558c74dc7c7a98a3f70c      6552  plugins/hermes-wake/collector/src/main.rs  | origin/main 78e7cff (main merged into this PR branch; unchanged here)
+a69f4dda6339e3b162835cb71b767ed8bece656ef612edd21bf32e3f8e8bb0ab      3865  plugins/hermes-wake/collector/src/sha256.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
+9da52a938246cd5f8f3b2c1d6f9fa90e034e85174184a023ade46f83cd868d03     10797  plugins/hermes-wake/collector/src/status_cache.rs  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+c3201e89d7247427b2b121b5223b9eb0477f3b7aa5b831366bdad5f689912a32      7097  plugins/hermes-wake/collector/src/timept.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
+b5c5a6c7c9c5a77dfd78bae9c3c295db7ad3d75c8265c047bffe0f56e4d370f9      3369  plugins/hermes-wake/collector/tests/checklist.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
+714fdcd0dc61e68225895432233a3c3549ac364740e63eab8b3c021fc2fa0457       591  plugins/hermes-wake/collector/tests/fixtures/full/config.json  | NUC2:C:/hermes/home/plugins/hermes-wake
+880778b10aed554c48da0536ae835cda43c2413043c6b1038b64945a1a1a935b        56  plugins/hermes-wake/collector/tests/fixtures/full/hermes_home/GOALS.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+1f64d6f74fc45be4eb94abba9003102a62210b2ba9ed455b55d3f38e9819c670        25  plugins/hermes-wake/collector/tests/fixtures/full/hermes_home/cache/opencode-limit.txt  | NUC2:C:/hermes/home/plugins/hermes-wake
+b30be16c3a9173ba2dec5abb51a392b8cd22b408edc9d22cc0e043288a434532       312  plugins/hermes-wake/collector/tests/fixtures/full/hermes_home/cron/jobs.json  | NUC2:C:/hermes/home/plugins/hermes-wake
+e688b87e5dabc4b2028839ff9fa146abda0a68f13a6f84563ae7e5bcf495d88c       531  plugins/hermes-wake/collector/tests/fixtures/full/hermes_home/memories/FLEET.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+fd9f643b5c5cf6a5198316baa2edae96acab606bf2601387c5ce18e54fc7ed9a       117  plugins/hermes-wake/collector/tests/fixtures/full/orchestrator-home/RESULTS-FOR-HERMES.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+61f309e40f779dace901ceae782b85e8a0ae92f9857f6a8ecf3362a8f317af69        14  plugins/hermes-wake/collector/tests/fixtures/full/orchestrator-home/inbox/handoff-1.json  | NUC2:C:/hermes/home/plugins/hermes-wake
+84d4de6f4b9b649e16f2bf654cf22db2fcc2ef7f605137f3e10b251b99523786       300  plugins/hermes-wake/collector/tests/fixtures/full/prs.json  | NUC2:C:/hermes/home/plugins/hermes-wake
+d5abcb27fcf2d4ed0b31555035d27b24be23e4962c2fd97d1da9d62092c2117e       311  plugins/hermes-wake/collector/tests/fixtures/full/router/device-router-status.json  | NUC2:C:/hermes/home/plugins/hermes-wake
+d11a24ddb02a90e1c7e0aae6d56d0486a294b6b098f5b275ecaf102e6727dad0       116  plugins/hermes-wake/collector/tests/fixtures/full/router/heartbeat.json  | NUC2:C:/hermes/home/plugins/hermes-wake
+0b85367c0708ca6b7890f5fadbeb85a314b37c571be13f82c70ba54c560d74cc        25  plugins/hermes-wake/collector/tests/fixtures/full/shared_jobs/20261225-job-a/result.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+f07b7525b98456fb6f4f54787fe132ba98ba7b99e7a41d41877b417b3fa5951d        34  plugins/hermes-wake/collector/tests/fixtures/full/shared_jobs/20261225-job-b/result.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+c11c95a49c3241c7701c06b04ad1ae981218647923a355f1d10fbdbcbe9ddbec        26  plugins/hermes-wake/collector/tests/fixtures/full/vault/00-INBOX/TO-HERMES.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+8642b670a92bff7636d35d0b2dbd0fe162b75410e9e8d3386c9f8b854964e333       273  plugins/hermes-wake/collector/tests/fixtures/full/vault/03-NOTES/HERMES-WAKE-NOTE.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+9c14389d3ab533d30d93e4542e464fcbbe9d7551fd1e2ba026c5c28b4eea6eff       553  plugins/hermes-wake/collector/tests/fixtures/full/vault/Hermes/JOBS.md  | NUC2:C:/hermes/home/plugins/hermes-wake
+79e8a370fb9fa4b73a5b43959f7cbd6e5019b1bb44c293c06b78ce0422018c35       214  plugins/hermes-wake/collector/tests/fixtures/full/vault/Hermes/Memory/live/claude-limit-nuc1.txt  | NUC2:C:/hermes/home/plugins/hermes-wake
+40708069b87ef6eb6a28dfd26b9e258372c7fb0ae99a1cc89cd5c32e2996ccfe     21993  plugins/hermes-wake/collector/tests/integration.rs  | NUC2:C:/hermes/home/plugins/hermes-wake
+1533cbd6e9751cc1ef521fdcdddc3fc5b7f90a9a4aaaa1b824a080e50b6dcb5c     21397  plugins/hermes-wake/collector/tests/status_cache.rs  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+e004b13b85871c631309eeecbfe82e8a381d0c522b20769b4b67c555e860db5a      4426  plugins/hermes-wake/hyper_proactive.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+4b2dd197abe5c622748372cd7551f0da3f8a7fe03b4829570305704fec918809      1165  plugins/hermes-wake/plugin.yaml  | origin/main 78e7cff (main merged into this PR branch; unchanged here)
+7eebd224ae80ab3bb588f0cf87be78b174010db91fbe5a7fe429315d0eb28464      1445  plugins/hermes-wake/settings.yaml  | NUC2:C:/hermes/home/plugins/hermes-wake
+9869e46db6bd6ce5d9ca8b2a1ad9ca635ff0e7ce982a9439782dc3faba883006     30669  plugins/hermes-wake/tests/test_wake_core_seam.py  | NUC2:C:/hermes/home/plugins/hermes-wake
+f1548aba1830531ccaddc27b20ad7b5f05cb0a56c2e3e37596e8cac4948c1792     18680  plugins/hermes-wake/tests/test_wake_engine.py  | NUC2:C:/hermes/home/plugins/hermes-wake
+6fae9d567697efb1304cd005de20c49cda6cfaf5b606d7c23a0afbcd85269465     10402  plugins/hermes-wake/tests/test_wake_event_report.py  | origin/main c7f0996 (added by main merge)
+d359dc0a8d63cce7fe3cf705a137088113e1b94e5ca3ca9166d43a70c4403ffa      3906  plugins/hermes-wake/tests/test_wake_hyper.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+fa09f1a302fbe1b1f63249f84157380717ea8d08480c3d01879a1b52b2268df6      2920  plugins/hermes-wake/tests/test_wake_hyper_active.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+c3886b50c4d29b8ba6a64d0e6c17dc81fe611d91184c02edb3b7c20a7563001a     11318  plugins/hermes-wake/tests/test_wake_integration.py  | PR #15 speed/wake-turn-path (NUC3 job 20261226-123612-o-a6a16f3cf57c-p1s2r1)
+d3c952b124033f6e518c5f1c54df3b3172a1fb60bcda76ce073a1d6cd6267b38     27169  plugins/hermes-wake/tests/test_wake_note.py  | NUC2:C:/hermes/home/plugins/hermes-wake
+ae962c16c13068b01437fe4e70539e4a26c8f7e887cdc937141ed2afeff2974f     10532  plugins/hermes-wake/tests/test_wake_note_scan_action.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+a061310e9e57771532cdfbf462a09d9347b8c4f1be67138a35456e44fe0d376a      5813  plugins/hermes-wake/tests/test_wake_orch_report.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+adfbda1325828fcb654d1ca7b40f1ef6f69e29473cd41bd68f21ac8ae6f347b2     13756  plugins/hermes-wake/tests/test_wake_progress.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+575789a6723f2536534ec038c08bf60cf717d3a902f9fc01ab828ba216428ff1     22020  plugins/hermes-wake/tests/test_wake_signals.py  | PR #1 squash (NUC2 job 20261226-014635-o-27f32d4a80ef-p1s1)
+54a1e9ed4b9c06d68205c83f647b8a75f280f61d1f7c0d8be0f721d8e7bef3ba     17766  plugins/hermes-wake/tests/test_wake_speed.py  | PR #15 speed/wake-turn-path (NUC3 job 20261226-123612-o-a6a16f3cf57c-p1s2r1)
+03e61463962c26ba11f0ec949d9e4c77ce8d4cb7a312f7d8e9bbba129c6f51a5     70193  plugins/hermes-wake/wake_engine.py  | origin/main 8100b44 (main moved; file unchanged by PR #24)
+74a1a1e74693cbc7c83ffe24477125a959d316d516a8905ca2d83cf648cc7447     50464  plugins/hermes-wake/wake_note.py  | NUC2:C:/hermes/home/plugins/hermes-wake
+6fb98faf4d62c8500031d04804dd93ccd5068dfa4df24b09bb7216125e40e74b     16506  plugins/hermes-wake/wake_signals.py  | PR #1 squash (NUC2 job 20261226-014635-o-27f32d4a80ef-p1s1)
+7d7acf9d9d675a1b5a9dddf43b51aa29985f4d7e783550d4c99975359574d7cb      8326  plugins/refusal-router/README.md  | NUC2:C:\hermes\home\plugins\refusal-router
+00ad1ae898d759fa77a11e925edb19fa4d5e7ffcc709fac6709edf5e23f2aa3e    104939  plugins/refusal-router/__init__.py  | NUC2:C:\hermes\home\plugins\refusal-router
+43c88368b6c9bc5a4a5290da93aa45e2bc7fcf6fb5cea98d7e69f7deea467a8c       856  plugins/refusal-router/plugin.yaml  | NUC2:C:\hermes\home\plugins\refusal-router
+166a1ece6c3aede0bc7de5cf974440c5d3d77fbf636ad39ee80225fdafce72b2     12026  plugins/refusal-router/router.yaml  | NUC2:C:\hermes\home\plugins\refusal-router
+e4b9a6be4424e89188b1ca421f46c4e01b52db69250a31421eac4f806e00cafb      7148  plugins/refusal-router/test_openkodo.py  | NUC2:C:\hermes\home\plugins\refusal-router
+f902016e7417ca457420b9059f66ec8ce65e19f992f6518b60d652728424c5ac     76636  plugins/refusal-router/test_router.py  | NUC2:C:\hermes\home\plugins\refusal-router
+bfda1eb4f80bdf8b03884ede3cd03e413722484275ad480a8d6a380f55f2c072       247  plugins/wise-spend/Cargo.lock  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+a8e404ac14607d6a4ae049e31ecf6734121b0ad68738fdff7b6ccf46d14f99fd       630  plugins/wise-spend/Cargo.toml  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+f73ba2cdeae39ff23fa162c06e9953abffa5b2bef16cdb958fea97f646335f40      7803  plugins/wise-spend/README.md  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+498064ef7076056f7f7bc8f71584f991b74e79a290a6aa4c11acdbcae65af8d7      3113  plugins/wise-spend/scenarios/session.json  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+6fcace940785c772ad395d099d905f79f81857643c00b05a651e98d7eab23c0d      6168  plugins/wise-spend/src/batch.rs  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+99085ae794f9aea96d0b0a3d034b011e0d1fce6962985295c66001f8d133ce8f      8400  plugins/wise-spend/src/cache.rs  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+18ac62ca0515c47379693262104a25061121b06a6f1e193507c7ba77351791fe     14952  plugins/wise-spend/src/estimate.rs  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+d003290e613306a20b33f7793cac8e4c0d68c3577d449f1986c2e2581f8ab0cb     17192  plugins/wise-spend/src/lib.rs  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+753d4910aa2b0917ab5aad5ffbecf34e532710054d547562b463b5552e809e1f      7882  plugins/wise-spend/src/main.rs  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+f166bbf1513c5cb701001cd5118fc2f4e1185c9d1a268f33ac4948133497c70f     16760  plugins/wise-spend/tests/wise_spend.rs  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+41977fda00fd99f4ddd9d8aaaeb58d26322a772fdf994aa7ee09e58a3f9a6ca9      6415  review-signature/README.md  | PR #4 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s4)
+833a4e551c90f8f69615a9fb46107f35707286bfda621696cffbb44d83da1d52      1401  review-signature/integration-notes.md  | PR #4 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s4)
+c5049fd502aa737be231c586deedd8deed134ad282fadc144e21b524096586bb     22253  review-signature/review_sig.py  | PR #4 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s4)
+cb92b0d040e1c6532ce0c120d2d432f90439715c3d2f79b007427a86e14fd37a     20355  review-signature/spec.md  | PR #4 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s4)
+7295e5832ad281640c3c65f0b26ee34cbcb820b379ad26e2516e2977f5113d2e     20934  review-signature/test_review_sig.py  | PR #4 squash (NUC3 job 20261226-014635-o-27f32d4a80ef-p1s4)
+a6d80e84846642e9c3eca54fbbbff15708ea0b960eaa73e81d41db73d77464fb      7143  rules/rules.md  | NUC3:Hermes/Memory/rules.md (Dec 26, reminder rule added)
+5675cacc31d4fdddadf731475858688323176543850760365a700bc5901b55ea       446  scripts/admin/admin-setup-hermes.ps1  | NUC3 live C:/AI/admin-setup-hermes.ps1 (Dec 25 admin fix)
+368a4cfbc3dcac4c1848d6337c794f42b58e40ab14d277c69ecd23bbcdc91cd4     10766  scripts/admin/orchestrator-loop/install-orch-loop.ps1  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+563c06f2e154b40fcdc1729fa984066bd1b34fbf7bcd59d97f7575724712150e       322  scripts/admin/startup-vbs/AI-device-router-worker.vbs  | NUC3 live Startup folder (Dec 25 elevated launcher)
+80e0a43a398d09151250f1be2089dde339dd76d3621ec98d169ee18c75f8b552       344  scripts/admin/startup-vbs/Hermes_web_autostart.vbs  | NUC3 live Startup folder (Dec 25 elevated launcher)
+1cce1b6c6bd08f3f1e7a34e8a19ad6fa1c87837ba09c64956c2dcda1b3d21ef8       349  scripts/admin/startup-vbs/Syncthing.vbs  | NUC3 live Startup folder (Dec 25 elevated launcher)
+bd3e6e4fdb7f9eaf4347732992e08deb214b0b91c7730263486ceefa8e3d8a70     64849  tests/base_orchestrator.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+5a790e2be169fe26da4337693d4773056836e22f2ff11eacc8abfd138d2f8ac1      3184  tests/fake_manager.py  | PR #24 review fixes (NUC2 2026-12-26 round 3)
+409ced25c01725ef1915269eccc49b68ab3e044ba075e35a2b14e81885fb5f58       969  tests/planner_stubs/review_gate.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+0b2ea85490b5bdb520f461bd7e017b27ce6d5dadd666e59c8af5f80b6efeb595       427  tests/planner_stubs/review_runner.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+4fa1200a38ad96f2f19af37ff578139e979a23271d341537fb02c55106dfd444       961  tests/stubs/review_gate.py  | PR #24 review fixes (NUC2 2026-12-26 round 3)
+0b2ea85490b5bdb520f461bd7e017b27ce6d5dadd666e59c8af5f80b6efeb595       427  tests/stubs/review_runner.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+4e84a306a317a9ac1d3136f94a5573d132df8ac61a2d10f5d13c6dc0e7da43a4     11242  tests/test_content_check.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+b1137a55a5cd98f7b5881241db9176c715d6358e36bb43bae43d1278df309dd2      9508  tests/test_dispatch_audit_p1s1r2.py  | origin/main c7f0996 (added by main merge)
+59fc6882ebf2209f38b2fccead791a560e3300c8a245e1914f727231a97db3f7     10110  tests/test_dispatcher_never_idle.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+080fd467d79d93325e37dd3175ca7918b310c3be64e35db697cd1c1a6987bd35     20707  tests/test_hyper_proactive.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+0f6b392f5e3a1790bc61bc2364bfc6b1dfeb4da4563ac17c014b7f243f2f9744     13579  tests/test_hyper_wire.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+6ded8e675e5517d3ca77a0cb450692311a5c192d90299029a76f128742bb957a     45693  tests/test_inbox_tick.py  | PR #24 review fix (NUC2 2026-12-28)
+9658e13da94daf12cf2d4d859f3295cd8ba7210ca8fe1386c9d812465e05ebe8     10239  tests/test_integration_e2e.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+709ba892617ed653e4add136f98b051818697eb90fec8c12c30dcac2272ade01     30499  tests/test_manager_parallel_planning.py  | PR #24 seen_fp/seen_goal dedup removed (NUC2 2026-12-28)
+8d5e26bc682abdfd8d55dd238e997d120f4985f7d78e176610d2748b3ff7a115     17729  tests/test_orch_loop.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+c1c6c4651bce44982f3fcca460d2212da7ba4e2904ad27d21d9cb66302cac3fd      9154  tests/test_orchestrator_lock_release.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+111feda2ff2e909f7cf9e933104d9f0e9c03c6ab49f46920fc9a4e32899648f5      8145  tests/test_orchestrator_lock_wait.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+9723ba6ae1bcbc00d18913017aba028c4cd4aaf256e00de3fd3fdd55f0cb9fe2      6500  tests/test_orchestrator_report_vault.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+9ca9f73ed3188ea5db71278f90e4f40a20e97fb5120bf5fd602c5eb2f53e8530     22128  tests/test_piece_requeue.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+b9dd8e295f8dfee127c9681151b6d5b1cc80b47ad14ad60525d409418c0d582e     26039  tests/test_planner_speed.py  | PR #24 review fixes (NUC2 2026-12-26 round 3)
+bf408fcf1ab26c9431b8314cde0273a448f0298bd8c3ee12414812c0e779f333     15412  tests/test_pr20_hyper.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+58b267d849d2fb0589eb48c8c76d93fb149d2b791fdc5e01de7a9a6d388dd687     14250  tests/test_pr20_piece2.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+f39cd4f8255e1cfe418b537a7a9173b053a7148a99d2a6a9260f465cfcfe2585      7575  tests/test_pr20_piece3_fast_route.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+01ecbd5a2c8cab015f8f46159e558b01dd815ebe88f9229efa799f080648d992      8485  tests/test_pr20_wf_fixes.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+82cdd7bb9d94330355b151a3244edeb7ab9af4beea32a71592b43a3028d22a1a      4175  tests/test_pr20_wf_merge_fixes.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+0b4fcc5c9f6792b186918eb8bf9a7054f7af84ebf451fe356ff9d781bfcdb529     26840  tests/test_result_wording.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+3b2effff76dea3508e8423f0d10cad8bb13dffd12118ce4809a683b86e85607f     13228  tests/test_retry_backoff.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+a2797b59bd8f03acfadfb10a5bdb2f61d5a15abd08eabffb69a755872b31ae3c     17622  tests/test_review_loop_gate_audit.py  | origin/main c7f0996 (added by main merge)
+4244a770a17c522125b98b148fcf1a0ca15e99a33bf5f548d27dd7afabf46eea     16718  tests/test_review_signature_workflow.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+b65a9670a69dfb347e54126690f3a414403c742f8bf688e8c0795fea71637efe      3793  tests/test_reviewer_notes_round1.py  | PR #138 fix/reviewer-notes-round1 (NUC2 job 20261228-142514-o-8822cbeb401a-p1s1)
+e65d231c5bc820f01997ddf8f113a3e4535fd951847a8113f5d24c0516f2b722      2848  tests/test_reviewer_notes_round2.py  | PR #138 fix/reviewer-notes-round1 (NUC2 job 20261228-142514-o-8822cbeb401a-p1s1)
+bfda6e4482cc9aa729f1d4374887d8b7cec41e0ff9a30929bc6ae8bfe07de216     63607  tests/test_reviewer_slot_multi.py  | NUC3 job 20261226-095627-o-9806ffc1cdef-p1s1 (Opus reviewer route lock) (Opus ssh_host worker route) (Opus route review r2) (Opus route review r3)
+ad5cf9ef8bcdf209e5731ad7cb8bcdad7f8a566598d3446513252c66d55cca94     24142  tests/test_workflow_auto_review_e2e.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
+bc96e523f7f56227aebbac3ff9e7d45bcc2d28f4640eb74f57d1ecef2d0e9cff      9912  vault/JOBS.md  | NUC2:Hermes/JOBS.md

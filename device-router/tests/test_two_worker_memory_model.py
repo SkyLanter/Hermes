@@ -121,8 +121,8 @@ def mkjob(jid, diff="hard", queued_at=None):
             "game": jid, "history": [], "attempts": []}
 
 
-DEV2 = {"nuc2": {"local": True, "ram_gate_pct": 92, "max_jobs": None},
-        "nuc3": {"local": True, "ram_gate_pct": 92, "max_jobs": None}}
+DEV2 = {"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None},
+        "nuc3": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}}
 
 
 class Env:
@@ -308,8 +308,8 @@ class MemoryModelRoutingTests(unittest.TestCase):
         self.assertFalse(
             legacy_preestimate_allows(90.0, 12),
             "sanity: the old pre-estimate logic would block every launch at 90% with 12 pending")
-        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 80, "max_jobs": None, "ram_reserve_gb": 8},
-                        "nuc3": {"local": True, "ram_gate_pct": 80, "max_jobs": None, "ram_reserve_gb": 8}})
+        cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 80, "max_jobs": None, "ram_reserve_gb": 8},
+                        "nuc3": {"ssh": "simworker", "ram_gate_pct": 80, "max_jobs": None, "ram_reserve_gb": 8}})
         pending = {n: ["p%d" % i for i in range(12)] for n in ("nuc2", "nuc3")}
         model = TwoWorkerMemory({"nuc2": 90.0, "nuc3": 50.0}, 1.0, pending=pending)
         env, d = self.make(model, 10, cfg=cfg,
@@ -326,8 +326,8 @@ class MemoryModelRoutingTests(unittest.TestCase):
         self.assertFalse(legacy_preestimate_allows(model.reads_for("nuc2")[0], 12))
 
     def test_08_92_is_the_only_ram_limit_even_when_config_asks_for_more(self):
-        cfg = make_cfg({"nuc2": {"local": True, "ram_gate_pct": 99, "max_jobs": None},
-                        "nuc3": {"local": True, "ram_gate_pct": 99, "max_jobs": None}})
+        cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 99, "max_jobs": None},
+                        "nuc3": {"ssh": "simworker", "ram_gate_pct": 99, "max_jobs": None}})
         model = TwoWorkerMemory({"nuc2": 91.9, "nuc3": 91.9}, 0.1)
         env, d = self.make(model, 4, cfg=cfg)
         d.tick()

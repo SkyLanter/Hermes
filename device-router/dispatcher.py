@@ -65,21 +65,36 @@ POLL_IDLE_MIN_S = 0.25     # first backoff step when the queue is truly empty (r
 FORBIDDEN_DEVICES = {"scar", "acer"}  # never selected, even if a config enables them
 
 
+def norm_host(n):
+    """Bare host form of a device key, ssh alias or hostname: lowercase, user@ stripped,
+    :port (or [ipv6]:port) stripped, whitespace/underscore compacted to "-", trailing dot removed.
+    Shared by the Scar/Acer guard and the head guard so every spelling is matched the same way."""
+    s = str(n or "").strip().lower()
+    if not s:
+        return ""
+    if "@" in s:
+        s = s.rsplit("@", 1)[-1]  # ssh "user@host": match only the host part
+    if s.startswith("[") and "]" in s:
+        s = s[1:s.index("]")]  # [ipv6]:port
+    elif s.count(":") == 1:
+        h, _, port = s.partition(":")
+        if port.isdigit():
+            s = h
+    s = re.sub(r"[\s_]+", "-", s)
+    return s.rstrip(".")
+
+
 def is_forbidden(name, dev=None):
     """True for Scar or Acer (the only two forbidden devices), matched on the device key, its
-    ssh alias or its hostname, including FQDN/suffix forms like scar.lan, scar-pc or Acer. Never
-    selected, never contacted by the router, even if a config enables them under another key."""
+    ssh alias or its hostname, including FQDN/suffix forms like scar.lan, scar-pc or Acer, and
+    user@ or :port spellings like user@scar:22 or acer.lan:22. Never selected, never contacted
+    by the router, even if a config enables them under another key."""
     dev = dev or {}
 
     def hit(n):
-        n = str(n or "").strip().lower()
-        if not n:
+        compact = norm_host(n)
+        if not compact:
             return False
-        # Strip a user@ prefix (ssh "user@host", "admin@host.lan"): match only the host part.
-        n = n.rsplit("@", 1)[-1]
-        if not n:
-            return False
-        compact = re.sub(r"[\s_]+", "-", n)
         # scar, scar-1, scar.lan, scar2, my-scar; never scarlet
         return bool(re.search(r"(^|[^a-z])(scar|acer)([^a-z]|$)", compact))
 
@@ -838,15 +853,20 @@ class D:
         return n
 
     def supersede_older(self, c, new_j):
+        """Cancel only older queued/running jobs for the same game (earlier queued_at than the
+        retry). A newer sibling job (for example a packaging piece taken in after the retry)
+        is valid newer work and must never be killed by an older retry."""
         slug = new_j.get("game") or derive_game_slug(new_j.get("title", ""), new_j.get("id", ""))
         new_at = float(new_j.get("queued_at") or 0)
         for oid, o in list(self.jobs.items()):
             if oid == new_j["id"]:
                 continue
-            if float(o.get("queued_at") or 0) >= new_at:
-                continue  # never cancel a job that is newer than (or the same age as) this retry
-            if o.get("state") in ("queued", "running") and job_matches_slug(o, slug):
-                self.cancel_job(c, o, "superseded", f"superseded by retry {new_j['id']}", notify=True)
+            if o.get("state") not in ("queued", "running") or not job_matches_slug(o, slug):
+                continue
+            old_at = float(o.get("queued_at") or 0)
+            if old_at >= new_at:
+                continue  # newer (or same-time) sibling work is never superseded by an older retry
+            self.cancel_job(c, o, "superseded", f"superseded by retry {new_j['id']}", notify=True)
 
     def reconcile_retries(self, c):
         retries = [j for j in self.jobs.values() if j.get("state") in ("queued", "running") and is_retry_job(j)]
@@ -1039,20 +1059,16 @@ class D:
 
     # ---- device eligibility ----------------------------------------------------------------------------------
     def is_head(self, name, dev=None):
-        """True for the head NUC 1 device (or any device marked head): coordinates only, never takes a job."""
+        """True for the head NUC 1 device (or any device marked head or local on the head host):
+        coordinates only, never takes a job. Matches name, ssh alias and hostname in user@host and
+        host:port forms too, and a local:true device when the dispatcher runs on the head host (NUC 1)."""
         dev = dev or {}
 
         def alias(n):
-            n = str(n or "").strip().lower()
-            if not n:
+            compact = norm_host(n)
+            if not compact:
                 return False
-            n = n.rsplit("@", 1)[-1]  # "skyla@nuc1" -> "nuc1"
-            if not n:
-                return False
-            if n in HEAD_DEVICES:
-                return True
-            compact = re.sub(r"[\s_]+", "-", n)
-            if compact in HEAD_DEVICES:  # "nuc 1", "nuc_1" -> nuc-1
+            if compact in HEAD_DEVICES:  # also covers "nuc 1", "nuc_1" -> "nuc-1"
                 return True
             if compact == "nuc" or compact.startswith("nuc."):
                 return True  # nuc, nuc.lan, nuc.local
@@ -1214,33 +1230,39 @@ class D:
             self.jstatus(j)
             self.save()
 
-    def _reconcile_launching_job(self, c, j):
-        """Resolve a launch stuck in 'launching': confirm the brief on its device or requeue it."""
+    def _reconcile_launching_job(self, c, j, probe=True):
+        """Resolve a launch stuck in 'launching': confirm the brief on its device or requeue it.
+
+        probe=False is used right after push_brief returned False (a definite push failure): the
+        brief is not launchable, so the job goes straight back to the queue without a slow SSH probe.
+        """
         lz = j.get("launching") if isinstance(j.get("launching"), dict) else {}
         name = lz.get("device") or j.get("device")
         key = lz.get("key") or j.get("key")
         dev = (c.get("devices") or {}).get(name) or {}
-        present = brief_on_device(name, dev, key) if (name and key) else False
-        if present is None:
-            log(f"LAUNCH-UNKNOWN {j['id']} on {name} key={key}: probe failed, keeping launching state")
-            return False
-        if present is False:
-            # The cached report was read before the push, so ask the device for a fresh one now.
-            rep = None
-            try:
-                rep = report(name, dev)
-            except Exception:
-                rep = None
-            if not isinstance(rep, dict):
-                log(f"LAUNCH-UNKNOWN {j['id']} on {name} key={key}: report unavailable, keeping launching state")
+        present = False
+        if probe:
+            present = brief_on_device(name, dev, key) if (name and key) else False
+            if present is None:
+                log(f"LAUNCH-UNKNOWN {j['id']} on {name} key={key}: probe failed, keeping launching state")
                 return False
-            self.reports[name] = rep
-            try:
-                in_report = key in (rep.get("pending") or []) or key in (rep.get("jobs") or {})
-            except Exception:
-                in_report = False
-            if in_report:
-                present = True
+            if present is False:
+                # The cached report was read before the push, so ask the device for a fresh one now.
+                rep = None
+                try:
+                    rep = report(name, dev)
+                except Exception:
+                    rep = None
+                if not isinstance(rep, dict):
+                    log(f"LAUNCH-UNKNOWN {j['id']} on {name} key={key}: report unavailable, keeping launching state")
+                    return False
+                self.reports[name] = rep
+                try:
+                    in_report = key in (rep.get("pending") or []) or key in (rep.get("jobs") or {})
+                except Exception:
+                    in_report = False
+                if in_report:
+                    present = True
         if present:
             j.pop("launching", None)
             j["attempt"] = int(lz.get("attempt") or j.get("attempt") or 1)
@@ -1325,9 +1347,9 @@ class D:
             return False
         self._mark_launching(c, j, name, prep)
         if not push_brief(name, dev, prep["key"], SHARED / j["id"] / "brief.md"):
-            # Uncertain push: the brief may already be on that worker after an SSH drop. Confirm it
-            # there, or put the job back in the queue; never leave it launchable on another worker.
-            reconciled = self._reconcile_launching_job(c, j)
+            # push_brief returned False: the brief is not launchable, so put the job straight back in
+            # the queue (no slow SSH probe) and never leave it launchable on another worker.
+            reconciled = self._reconcile_launching_job(c, j, probe=False)
             self.reports.pop(name, None)
             if not hasattr(self, "dropped_reports"):
                 self.dropped_reports = set()
@@ -1421,7 +1443,7 @@ class D:
                 launched.append((j, name))
             else:
                 try:
-                    if self._reconcile_launching_job(c, j):
+                    if self._reconcile_launching_job(c, j, probe=False):
                         launched.append((j, name))
                         continue
                 except Exception as e:
@@ -1649,6 +1671,11 @@ class D:
                 pending.pop(j["id"], None)
                 self.mark_needs_fix(c, j, st, js.get("exit"))
             else:
+                # A live/ordinary failure clears the dead-dispatch grace timer so a later dead
+                # attempt on the same job id gets its own full grace window.
+                pending = getattr(self, "dead_pending", None)
+                if isinstance(pending, dict):
+                    pending.pop(j["id"], None)
                 self.mark_attempt(j, j["key"], "failed", {"exit": js.get("exit"), "ended": time.time()})
                 self.requeue(c, j, f"{st} exit={js.get('exit')}" + ("" if out else " (no output)"))
 
