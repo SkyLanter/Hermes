@@ -894,6 +894,23 @@ class InboxTickTests(unittest.TestCase):
         self.assertFalse((od / "processed" / "bad-locked.json.rejected").exists(),
                          "no rejected record is written while the move is locked")
 
+    def test_rejected_handoff_queues_report_line(self):
+        """A rejected handoff marked report_to_main queues a blocked report line."""
+        root = self.make_root()
+        od = root / "orchestrator"
+        mgr, _counter = self.make_manager(root)
+        note = root / "reports-note.md"
+        (od / "report-note.txt").write_text(str(note), encoding="utf-8")
+        bad = od / "inbox" / "bad.json"
+        bad.write_text(json.dumps({"id": "not-an-id!", "to": "orchestrator",
+                                   "goal": "x", "report_to_main": True, "label": "bad one"}),
+                       encoding="utf-8")
+        orchestrator.process_inbox(root, mgr, 20, noop)
+        self.assertTrue(note.exists(), "rejected handoff did not queue a report line")
+        text = note.read_text(encoding="utf-8")
+        self.assertIn("| blocked |", text)
+        self.assertIn("bad one", text)
+
 
 if __name__ == "__main__":
     unittest.main()

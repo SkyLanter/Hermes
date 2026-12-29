@@ -199,6 +199,7 @@ def plan_relaunches(plan: dict, states: dict, *, max_relaunches: int = MAX_RELAU
         b["relaunches"] = n + 1
         b["stem"] = f"{base}-r{n + 1}"
         b["queued"] = False
+        b["queued_at"] = 0
         b["not_before"] = (now + backoff_s) if backoff_s else 0
         b["relaunch_of"] = old
         note = f"\nPrevious attempt {old} ended {st}. Fix the cause and pass every check."

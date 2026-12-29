@@ -2647,6 +2647,7 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
                     {"from": stem, "to": new_stem, "retry": new_n, "reason": reason, "at": now_s()})
                 b["base_stem"], b["stem"] = base_stem, new_stem
                 b["queued"], b["retry_count"], b["retry_reason"] = False, new_n, reason
+                b["queued_at"] = 0
                 b["not_before"] = _now() + delay
                 rec = {"at": now_s(), "from": stem, "stem": new_stem, "retry": new_n, "action": "scheduled",
                        "reason": reason, "next_in_s": delay}
