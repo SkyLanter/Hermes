@@ -40,6 +40,13 @@ NON_SUMMARY_HEADING_RE = re.compile(
 )
 # "PASSED 38 FAILED 0", "FAILURES 0", "0 failed": a zero count is not a failed check.
 ZERO_FAIL_RE = re.compile(r"(?i)\b(?:failed|failure|failures|fails?)\s*[:=]?\s*0\b|\b0\s+(?:failed|failure|failures|fails?)\b")
+# "PASSED 38 FAILED 0" is a zero count; "3 FAILED 0 SKIPPED" is 3 failed and must stay visible.
+PASSED_ZERO_RE = re.compile(r"(?i)\b(PASSED\s+\d+)\s+FAILED\s+0\b")
+
+
+def strip_zero_fail(line: str) -> str:
+    s = ZERO_FAIL_RE.sub("", line)
+    return PASSED_ZERO_RE.sub(r"\1", s)
 # Placement wording (v4.1). Only EXPLICIT pins count: a machine name on its own is just a mention.
 # W2 / W1 / WALL name worker machines (NUC 2, NUC 3, NUC 4, nuc-2, nuc2, worker-3 ...).
 # pre-proactive v1 recognized only 2 and 3; now any worker number except 1 (registry decides who is eligible).
@@ -530,7 +537,17 @@ def validate(plan):
                 "write host-agnostic worker pieces that report their own actual hostname and local facts, "
                 "and let a merge step label results by the hostname in each result"
             )
-        out.append({"piece": piece, "done_means": done_means, "kind": kind, "phase": phase})
+        check_command = " ".join(str(s.get("check_command", "")).split()) if isinstance(s, dict) else ""
+        if check_command:
+            ok_cmd, why_cmd = handover_mode.check_command(check_command)
+            if not ok_cmd:
+                raise ValueError(f"check_command is not a plain read-only check: {why_cmd}")
+        keep_true = bool(s.get("keep_true")) if isinstance(s, dict) else False
+        if keep_true and not check_command:
+            raise ValueError("keep_true needs check_command (the command that must stay passing)")
+        checkout = str(s.get("checkout", "")).strip() if isinstance(s, dict) else ""
+        out.append({"piece": piece, "done_means": done_means, "kind": kind, "phase": phase,
+                    "check_command": check_command, "keep_true": keep_true, "checkout": checkout})
     if min(s["phase"] for s in out) != 1:
         raise ValueError("at least one piece must be phase 1")
     return {"already_done": False, "reason": str(plan.get("reason", "")), "subagents": out}
@@ -637,7 +654,7 @@ def check_result_content(folder: Path, device: str = ""):
         if not in_non_summary:
             if brief_has_contract and handover_mode.CONTRACT_LINE_RE.match(line):
                 continue  # contract lines are judged by the contract gate below
-            scan_line = ZERO_FAIL_RE.sub("", line)
+            scan_line = strip_zero_fail(line)
             if SUMMARY_FAIL_RE.search(scan_line) or re.search(r"\bFAILED\b", scan_line):
                 return False, f"result.md reports a failed check: {line[:140]}"
 
@@ -648,10 +665,30 @@ def check_result_content(folder: Path, device: str = ""):
         brief_requires_verdict = "Verdict: PASS" in btxt
     if brief_requires_verdict and not has_pass:
         return False, "result.md is missing required 'Verdict: PASS' line"
-    contract_ok, contract_why = handover_mode.enforce_contract(
-        text, btxt, runner=lambda cmd: handover_mode.run_check_command(cmd, folder))
+    # The gate never runs a worker-chosen command on the orchestrator host unless the brief
+    # names a project checkout (Checkout: line written from the plan's checkout field).
+    checkout = handover_mode.checkout_from_brief(btxt)
+    runner = None
+    if checkout and Path(checkout).is_dir():
+        runner = lambda cmd: handover_mode.run_check_command(cmd, Path(checkout))
+    cache_file = folder / ".contract_cache.json"
+    cache = read_json(cache_file, {}) or {}
+    cache_key = hashlib.sha256((text + "\n" + btxt).encode("utf-8", errors="replace")).hexdigest()
+    if runner is not None and cache.get("key") == cache_key and cache.get("ok") is True:
+        runner = None  # this exact result and brief already passed the re-run
+    contract_ok, contract_why = handover_mode.enforce_contract(text, btxt, runner=runner)
     if not contract_ok:
+        if cache_file.exists():
+            try:
+                cache_file.unlink()
+            except OSError:
+                pass
         return False, contract_why
+    if runner is not None:
+        try:
+            cache_file.write_text(json.dumps({"key": cache_key, "ok": True}), encoding="utf-8")
+        except OSError:
+            pass
 
     return True, "ok"
 
@@ -685,9 +722,25 @@ def inline_results(folders: list) -> list:
     return out
 
 
+CONTRACT_KINDS = ("coding", "game-build", "game-polish", "game-packaging")
+
+
 def brief_text(plan: dict, b: dict, earlier: list, root=None) -> str:
     one = lambda s: " ".join(str(s or "").split())
     prior = "".join(f"\n{p}" for p in earlier) or " none"
+    extra = ""
+    if b.get("check_command"):
+        extra += f"Check command: `{b['check_command']}`\n"
+    if b.get("keep_true"):
+        extra += "Keep: yes\n"
+    if b.get("checkout"):
+        extra += f"Checkout: {b['checkout']}\n"
+    if b.get("kind") in CONTRACT_KINDS:
+        contract_block = handover_mode.DONE_WHEN_BLOCK + "\n\n" + handover_mode.VERDICT_LINE + "\n"
+    else:
+        contract_block = ('VERDICT LINE: include a standalone line "Verdict: PASS" in result.md ONLY if every '
+                          'requirement in DONE MEANS passed. If any check or requirement failed, write '
+                          '"Verdict: FAIL: <short reason>" instead.\n')
     text = f"""title: {b['stem']}
 kind: {b['kind']}
 difficulty: hard
@@ -709,11 +762,8 @@ HOST IDENTITY & PLACEMENT RULE: Other subagents have other pieces and may run on
 WORKER RULES: model DeepSeek V4.1 Flash 1214. The device router places this job on NUC 2 or NUC 3. Never send work to the main NUC, the Scar or the Acer. Do not create swarm.json or start subagents of your own. Never merge or push master; branches and PRs only. Never print secrets.
 
 DONE MEANS: {b['done_means'] or one(plan.get('done_means')) or 'result.md shows the finished piece with proof.'}
-
-{handover_mode.DONE_WHEN_BLOCK}
-
-{handover_mode.VERDICT_LINE}
-
+{extra}
+{contract_block}
 REPORT: write result.md and done.json in your job folder.
 
 BOSS LINES: only when it really happens, add a line to result.md, on its own line, starting with one of:

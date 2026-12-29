@@ -111,7 +111,16 @@ def gate_in_hermes(fm_body):
         if not blank(fm_body[k]) and len(ind(fm_body[k])) <= len(hind):
             hend = k
             break
-    return any(re.match(rf"^\s+{KEY}\s*:", fm_body[k]) for k in range(hi + 1, hend) if not blank(fm_body[k]))
+    for k in range(hi + 1, hend):
+        if blank(fm_body[k]):
+            continue
+        m = re.match(rf"^\s+{KEY}\s*:\s*(.*?)\s*(?:#.*)?$", fm_body[k].rstrip("\r\n"))
+        if m:
+            val = m.group(1).strip()
+            if val.startswith("[") and val.endswith("]"):
+                return bool(val[1:-1].strip())  # an empty list gates nothing
+            return bool(val)
+    return False
 
 
 def ensure_gate(text):
@@ -282,11 +291,13 @@ def cmd_apply(a):
                     e["backup"] = str(bp)
                 man["entries"].append(e)
                 known[str(p).lower()] = e
+            if mp:
+                # save the entry BEFORE the rewrite so a crash between the two never leaves a
+                # rewritten skill with no manifest record on disk
+                write_manifest(mp, man)
             wr(p, new, bom)
             e["sha_after"] = sha(p.read_bytes())
             if mp:
-                # save after every changed file so a crash later in the loop never leaves
-                # rewritten skills with no manifest entry on disk
                 write_manifest(mp, man)
     if mp and not a["dry_run"]:
         write_manifest(mp, man)

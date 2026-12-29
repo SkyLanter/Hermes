@@ -68,6 +68,9 @@ Verdict: PASS
 try:
     hm = load_hm()
     orch = load_orch()
+    # A brief that carries the contract block AND names its own check command (the gate fails
+    # closed when a brief has the block but no command).
+    BRIEF = hm.DONE_WHEN_BLOCK + "\nDone when: `python check.py` fails today and passes after\n"
 
     # T0 files present and no placeholder
     check("T0a_files_present", all(p.exists() for p in (HM, HANDOFF, ORCH, PLAYBOOK, DESIGN, MANIFEST)),
@@ -103,6 +106,19 @@ try:
           "AND \"Check result: FAIL before, PASS after\" (or \"PASS before, kept PASS after\") stands in the same file"
           in brief)
 
+    review_brief = orch.brief_text({"work_id": "W-test", "goal": "do x", "done_means": "y", "priority": "normal",
+                                    "context": "", "boss_words": ""},
+                                   {"stem": "test_piece", "piece": "do x", "kind": "review", "done_means": "y"}, [])
+    coding_brief = orch.brief_text({"work_id": "W-test", "goal": "do x", "done_means": "y", "priority": "normal",
+                                    "context": "", "boss_words": ""},
+                                   {"stem": "test_piece", "piece": "do x", "kind": "coding", "done_means": "y",
+                                    "check_command": "python check.py", "keep_true": True,
+                                    "checkout": "C:/proj"}, [])
+    check("T2d_contract_block_only_for_check_kinds",
+          hm.CONTRACT_MARKER not in review_brief and "VERDICT LINE:" in review_brief
+          and hm.CONTRACT_MARKER in coding_brief and "Check command: `python check.py`" in coding_brief
+          and "Keep: yes" in coding_brief and "Checkout: C:/proj" in coding_brief)
+
     # T3 command check accepts real checks and refuses print-only, chains and inline scripts
     good = ["pytest tests/test_handover_mode.py", "python tests/test_handover_mode.py", "python check.py",
             "cargo test", "python -m unittest tests.test_x", "git diff --exit-code HEAD"]
@@ -120,62 +136,75 @@ try:
                 "python -m venv .v"]
     mbad = [(c, hm.check_command(c)) for c in more_bad if hm.check_command(c)[0]]
     check("T3c_command_refuses_empty_test_operand_and_python_m_bypass", not mbad, str(mbad))
+    bypass = ["powershell Remove-Item -Recurse x", "powershell -encod abc", "env -u FOO rm -rf x",
+              "bash -lc \"rm x\"", "python -Bc \"print(1)\"", "python3.12 -c \"print(1)\"",
+              "npm.cmd install x", "timeout 5 rm x", "git pull", "git add x", "git worktree remove x",
+              "python -m http.server 80", "test -e", "sh -c pytest", "cmd /c del x", "node --eval 1"]
+    bbad2 = [(c, hm.check_command(c)) for c in bypass if hm.check_command(c)[0]]
+    check("T3e_allowlist_refuses_wrappers_aliases_and_writes", not bbad2, str(bbad2))
     check("T3d_git_branch_is_denied_not_print_only",
           "branch" not in hm.GIT_PRINT and hm.check_command("git branch")[0] is False)
 
     # T4 enforce_contract positive and negative
-    check("T4a_good_contract_passes", hm.enforce_contract(GOOD_RESULT, "x\n" + hm.DONE_WHEN_BLOCK + "\ny") == (True, "ok"))
+    check("T4a_good_contract_passes", hm.enforce_contract(GOOD_RESULT, "x\n" + BRIEF + "\ny") == (True, "ok"))
     check("T4b_brief_without_marker_is_old_behavior",
           hm.enforce_contract("Verdict: PASS\n", "plain old brief") == (True, "no contract in brief"))
-    r = hm.enforce_contract(GOOD_RESULT.replace("Goal: handover mode works in the repo\n", ""), hm.DONE_WHEN_BLOCK)
+    r = hm.enforce_contract(GOOD_RESULT.replace("Goal: handover mode works in the repo\n", ""), BRIEF)
     check("T4c_missing_goal_refused", r[0] is False and "Goal:" in r[1], r)
-    r = hm.enforce_contract(GOOD_RESULT.replace("Check run: python check.py\n", ""), hm.DONE_WHEN_BLOCK)
+    r = hm.enforce_contract(GOOD_RESULT.replace("Check run: python check.py\n", ""), BRIEF)
     check("T4d_missing_check_run_refused", r[0] is False and "Check run:" in r[1], r)
-    r = hm.enforce_contract(GOOD_RESULT.replace("FAIL before, PASS after", "FAIL before, FAIL after"), hm.DONE_WHEN_BLOCK)
+    r = hm.enforce_contract(GOOD_RESULT.replace("FAIL before, PASS after", "FAIL before, FAIL after"), BRIEF)
     check("T4e_bad_check_result_refused", r[0] is False and "Check result" in r[1], r)
-    r = hm.enforce_contract(GOOD_RESULT.replace("`python check.py`", "`echo done`"), hm.DONE_WHEN_BLOCK)
+    r = hm.enforce_contract(GOOD_RESULT.replace("`python check.py`", "`echo done`"), BRIEF)
     check("T4f_print_only_done_when_refused", r[0] is False and "only prints" in r[1], r)
-    r = hm.enforce_contract(GOOD_RESULT.replace("`python check.py`", "no command here"), hm.DONE_WHEN_BLOCK)
+    r = hm.enforce_contract(GOOD_RESULT.replace("`python check.py`", "no command here"), BRIEF)
     check("T4g_done_when_without_code_marks_refused", r[0] is False and "code marks" in r[1], r)
     kept = GOOD_RESULT.replace("FAIL before, PASS after", "PASS before, kept PASS after")
     check("T4h_kept_pass_after_allowed_with_keep_yes",
-          hm.enforce_contract(kept, hm.DONE_WHEN_BLOCK + "\nKeep: yes\n") == (True, "ok"))
-    r = hm.enforce_contract(kept, hm.DONE_WHEN_BLOCK)
+          hm.enforce_contract(kept, BRIEF + "\nKeep: yes\n") == (True, "ok"))
+    r = hm.enforce_contract(kept, BRIEF)
     check("T4p_kept_pass_refused_without_keep_yes",
           r[0] is False and "keep-true" in r[1], r)
     r = hm.enforce_contract("Verdict: PASS\n", "YOUR PIECE: x\nDONE WHEN CONTRACT: put these 5 labelled lines\n")
     check("T4q_contract_marker_detected_regardless_of_wording",
           r[0] is False and "Goal:" in r[1], r)
     r = hm.enforce_contract(GOOD_RESULT.replace("Check run: python check.py", "Check run: python other.py"),
-                            hm.DONE_WHEN_BLOCK)
+                            BRIEF)
     check("T4i_check_run_must_be_the_done_when_command", r[0] is False and "Check run" in r[1], r)
     r = hm.enforce_contract(GOOD_RESULT, hm.DONE_WHEN_BLOCK + "\nDone when: `python tests/real_check.py` fails today")
     check("T4j_brief_command_must_match_when_brief_names_one",
           r[0] is False and "brief's contract" in r[1], r)
-    r = hm.enforce_contract(GOOD_RESULT, hm.DONE_WHEN_BLOCK + "\nDone when: see the template `pytest tests/test_name.py::test_it`")
+    r = hm.enforce_contract(GOOD_RESULT, BRIEF + "\nDone when: see the template `pytest tests/test_name.py::test_it`")
     check("T4k_brief_template_example_is_not_a_command", r == (True, "ok"), r)
-    r = hm.enforce_contract(GOOD_RESULT, hm.DONE_WHEN_BLOCK, runner=lambda cmd: (0, ""))
+    r = hm.enforce_contract(GOOD_RESULT, BRIEF, runner=lambda cmd: (0, ""))
     check("T4l_runner_pass_ok", r == (True, "ok"), r)
-    r = hm.enforce_contract(GOOD_RESULT, hm.DONE_WHEN_BLOCK, runner=lambda cmd: (1, ""))
+    r = hm.enforce_contract(GOOD_RESULT, BRIEF, runner=lambda cmd: (1, ""))
     check("T4m_runner_fail_refused", r[0] is False and "did not pass when run again" in r[1], r)
     r = hm.enforce_contract(GOOD_RESULT.replace("`python check.py`", "`rm -rf tmp`")
-                            .replace("Check run: python check.py", "Check run: rm -rf tmp"), hm.DONE_WHEN_BLOCK)
+                            .replace("Check run: python check.py", "Check run: rm -rf tmp"), BRIEF)
     check("T4n_destructive_command_refused", r[0] is False and "change or delete" in r[1], r)
     r = hm.enforce_contract(GOOD_RESULT.replace("`python check.py`", "`git push origin HEAD`")
-                            .replace("Check run: python check.py", "Check run: git push origin HEAD"), hm.DONE_WHEN_BLOCK)
+                            .replace("Check run: python check.py", "Check run: git push origin HEAD"), BRIEF)
     check("T4o_git_push_refused", r[0] is False and "writes with git" in r[1], r)
+
+    r = hm.enforce_contract(GOOD_RESULT, hm.DONE_WHEN_BLOCK)
+    check("T4r_contract_brief_without_command_fails_closed",
+          r[0] is False and "names no Done when command" in r[1], r)
+    r = hm.enforce_contract(GOOD_RESULT, hm.DONE_WHEN_BLOCK + "\nCheck command: `python check.py`\n")
+    check("T4s_check_command_line_counts_as_the_brief_command", r == (True, "ok"), r)
 
     # T5 check_result_content end to end on temp job folders
     def job(name, brief, result, check_exit=0):
         d = SCRATCH / name
         d.mkdir(parents=True, exist_ok=True)
-        (d / "brief.md").write_text(brief, encoding="utf-8")
+        (d / "brief.md").write_text(brief.replace("{dir}", str(d)), encoding="utf-8")
         (d / "result.md").write_text(result, encoding="utf-8")
         if check_exit is not None:
             (d / "check.py").write_text(f"import sys\nsys.exit({int(check_exit)})\n", encoding="utf-8")
         return d
 
-    contract_brief = "YOUR PIECE: do x\n" + hm.DONE_WHEN_BLOCK + "\nVERDICT LINE: Verdict: PASS\n"
+    contract_brief = "YOUR PIECE: do x\n" + BRIEF + "\nVERDICT LINE: Verdict: PASS\n"
+    checkout_brief = contract_brief + "\nCheckout: {dir}\n"
     old_brief = "YOUR PIECE: do x\nVERDICT LINE: Verdict: PASS\n"
     check("T5a_gate_accepts_full_contract", orch.check_result_content(job("j1", contract_brief, GOOD_RESULT)) == (True, "ok"),
           orch.check_result_content(job("j1", contract_brief, GOOD_RESULT)))
@@ -199,12 +228,21 @@ try:
     chain_brief_bad = GOOD_RESULT.replace("`python check.py`", "`python check.py && echo ok`")
     r = orch.check_result_content(job("j7", contract_brief, chain_brief_bad))
     check("T5g_gate_refuses_chain_in_done_when", r[0] is False and "one plain command" in r[1], r)
-    r = orch.check_result_content(job("j8", contract_brief, GOOD_RESULT, check_exit=1))
+    r = orch.check_result_content(job("j8", checkout_brief, GOOD_RESULT, check_exit=1))
     check("T5h_gate_re_runs_the_check_and_refuses_a_failing_one",
           r[0] is False and "did not pass when run again" in r[1], r)
-    r = orch.check_result_content(job("j9", contract_brief, GOOD_RESULT, check_exit=None))
+    r = orch.check_result_content(job("j9", checkout_brief, GOOD_RESULT, check_exit=None))
     check("T5i_gate_refuses_a_check_that_cannot_run",
           r[0] is False and ("could not run" in r[1] or "did not pass when run again" in r[1]), r)
+    # No Checkout line: the gate never runs a worker-chosen command on the orchestrator host.
+    r = orch.check_result_content(job("j9b", contract_brief, GOOD_RESULT, check_exit=1))
+    check("T5n_no_checkout_line_means_no_command_run_on_orchestrator_host", r == (True, "ok"), r)
+    # With a Checkout line the passing run is cached for the same result and brief.
+    d9c = job("j9c", checkout_brief, GOOD_RESULT, check_exit=0)
+    r1 = orch.check_result_content(d9c)
+    r2 = orch.check_result_content(d9c)
+    check("T5o_passing_checkout_run_is_cached", r1 == (True, "ok") and r2 == (True, "ok")
+          and (d9c / ".contract_cache.json").exists(), (r1, r2))
 
     # T5 review result content: zero-fail counts and marker mentions are not contract failures
     zero = GOOD_RESULT.replace("Verdict: PASS\n", "- `python tests/test_handover_mode.py` -> exit 0, \"TOTAL 38 PASSED 38 FAILED 0\"\n\nVerdict: PASS\n")

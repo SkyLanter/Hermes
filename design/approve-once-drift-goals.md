@@ -145,8 +145,10 @@ job result.md. Covered checks:
 - Queue row: goal text, metric and folder are flattened to one line (newlines, tabs and control
   characters become spaces), so a goal title cannot inject a second row.
 - One run at a time: `run` takes an exclusive lock file `<registry>.lock` next to the registry,
-  waits up to 30 s, takes over a lock older than 10 minutes (crashed run) and removes the lock
-  in a `finally`. A second run that cannot get the lock logs and returns 1.
+  waits up to 30 s, takes over a lock older than the stale window (crashed run) and removes the
+  lock in a `finally` only when it still holds its own token. The stale window is
+  `max(900 s, 2 x longest timeout_s + 60 s)` and `timeout_s` is capped at 1800 s. A second run
+  that cannot get the lock logs and returns 1.
 - The tzdata-free Pacific fallback (`PacificFallback`) compares DST boundaries in UTC (10:00 UTC
   second Sunday of March, 09:00 UTC first Sunday of November) and implements `fromutc`, so the
   switch hour is no longer compared in naive local time.
@@ -221,3 +223,17 @@ branch other than `todo/omh-big-steals` was touched. PR #3 is not merged.
 - [x] 34 repo tests pass on Windows without `tzdata`.
 - [x] Staged only, no live change; PR #3 open, draft, held, not merged; `SOUL.md` untouched.
 - [ ] P2 Windows path split and the queue newline guard before any live rollout.
+
+## Fix round 3 (DeepSeek 1214 review at cabcdde)
+
+- Metric guard: `check_metric_command` is allowlist based and matches `handover_mode.check_command`
+  (wrappers, aliases with an extension, inline flags, `python -m` deny list, `test` file operand,
+  writing git subcommands all refused). A refused metric sets `last_error` and never runs.
+- `timeout_s` is clamped to 1..1800 s (`MAX_TIMEOUT_S`); the lock stale window is computed from the
+  registry's longest timeout and the lock is refreshed before each metric.
+- Lock token: the lock file holds `<pid>:<uuid>`; `release_lock` removes it only for the owning
+  pid; takeover compares the token before and after the rename.
+- Registry merge: watcher-owned fields are written back only for entries whose approval and terms
+  did not change during the run; a goal added or re-approved mid-run is kept.
+- NaN or infinite target/budget is an error, not a drift.
+- Repo tests: 39 (`tests/test_outcome_watch.py`).

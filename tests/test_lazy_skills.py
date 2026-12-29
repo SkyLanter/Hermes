@@ -423,6 +423,24 @@ class LazySkillsTests(unittest.TestCase):
         self.assertEqual(rc, 2, out)
 
 
+    def test_26_gate_value_must_be_non_empty_and_nested(self):
+        write(self.root / "skill-index-hygiene/SKILL.md",
+              HYGIENE.replace("    tags: [hygiene]\n",
+                              "    tags: [hygiene]\n    fallback_for_tools: []\n"))
+        rc, out, _ = run("check", "--root", self.root)
+        self.assertEqual(json.loads(out)["gate_on_visible"], [], out)
+        write(self.root / "skill-index-hygiene/SKILL.md",
+              HYGIENE.replace("    tags: [hygiene]\n",
+                              "    tags: [hygiene]\n    fallback_for_tools: [skill_view]\n"))
+        rc, out, _ = run("check", "--root", self.root)
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(json.loads(out)["gate_on_visible"])
+        # a top-level fallback_for_tools key is not the Hermes metadata gate
+        write(self.root / "skill-index-hygiene/SKILL.md",
+              HYGIENE.replace("metadata:\n", "fallback_for_tools: [skill_view]\nmetadata:\n"))
+        rc, out, _ = run("check", "--root", self.root)
+        self.assertEqual(json.loads(out)["gate_on_visible"], [], out)
+
     def test_25_folded_description_and_manifest_saved_per_file(self):
         # folded (>) description is joined in the catalog, not shown as ">"
         write(self.root / "delta/folded/SKILL.md",

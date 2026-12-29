@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
+import uuid
 import re
 import shlex
 import subprocess
@@ -37,6 +39,8 @@ BOUND_KEYS = ("metric", "target", "most", "keep", "folder", "budget", "timeout_s
 NUMBER_RE = re.compile(r"[-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?%?")
 DEFAULT_HOME = r"C:\hermes\home"
 DEFAULT_VAULT = r"C:\Users\skyla\Documents\HermesVault"
+# A metric check never runs longer than this, so the lock stale window can always cover it.
+MAX_TIMEOUT_S = 1800
 
 
 class PacificFallback(tzinfo):
@@ -108,15 +112,19 @@ def _bound(goal: dict) -> dict:
     budget = goal.get("budget", 0)
     try:
         target = float(target)
+        if not math.isfinite(target):
+            target = goal.get("target")
     except (TypeError, ValueError):
         pass
     try:
         budget = float(budget)
+        if not math.isfinite(budget):
+            budget = goal.get("budget", 0)
     except (TypeError, ValueError):
         pass
     timeout = goal.get("timeout_s", 600)
     try:
-        timeout = int(timeout)
+        timeout = max(1, min(int(timeout), MAX_TIMEOUT_S))
     except (TypeError, ValueError):
         timeout = 600
     return {
@@ -165,27 +173,33 @@ METRIC_DENY = {
     "rm", "rmdir", "del", "erase", "unlink", "mv", "move", "ren", "rename", "chmod", "chown", "chgrp",
     "dd", "mkfs", "format", "shutdown", "reboot", "restart", "halt", "poweroff", "taskkill", "kill",
     "pkill", "killall", "curl", "wget", "invoke-webrequest", "iwr", "irm", "remove-item", "ri",
-    "copy", "cp", "xcopy", "robocopy", "scp", "rsync", "ssh", "pip", "pip3", "npm", "npx", "yarn",
+    "copy", "cp", "xcopy", "robocopy", "scp", "rsync", "ssh", "pip", "pip3", "npx", "yarn",
     "pnpm", "apt", "apt-get", "choco", "winget", "msiexec", "reg", "setx", "crontab", "schtasks", "at",
 }
 METRIC_PRINT_ONLY = {"echo", "printf", "cat", "true", "false", ":", "yes", "pwd", "ls", "dir"}
 METRIC_SHELL_META = ("&&", "||", ";", "|", ">", "<", "`", "$(", "\n", "\r")
-METRIC_INLINE = {
-    "python": ("-c",), "python3": ("-c",), "py": ("-c",),
-    "node": ("-e", "-p", "--eval", "--print"),
-    "bash": ("-c",), "sh": ("-c",), "zsh": ("-c",), "dash": ("-c",),
-    "powershell": ("-command", "-c", "-encodedcommand", "-enc", "-e", "-ec", "-encoded"),
-    "pwsh": ("-command", "-c", "-encodedcommand", "-enc", "-e", "-ec", "-encoded"),
-    "cmd": ("/c", "/k"),
+# Allowlist, same rules as handover_mode.check_command: wrappers (env, bash, powershell,
+# timeout, ...) and aliases with an extension (npm.cmd, python3.12) are refused outright.
+METRIC_ALLOW = {
+    "pytest", "py.test", "python", "python3", "py", "cargo", "node", "go", "npm", "git", "test", "[",
 }
+METRIC_PY_MODULES = {"unittest", "pytest", "py_compile", "doctest"}
+METRIC_PY_DENY_MODULES = {"pip", "ensurepip", "venv", "http.server", "webbrowser", "site", "runpy"}
+METRIC_SAFE_PY_FLAGS = {"-u", "-B", "-O", "-OO", "-W", "-X", "-q", "-v"}
+METRIC_CARGO = {"test", "check", "build", "clippy", "bench", "fmt"}
+METRIC_GO = {"test", "vet", "build"}
+METRIC_NODE_DENY = {"-e", "-p", "--eval", "--print"}
 METRIC_GIT_DENY = {
     "push", "reset", "clean", "rebase", "commit", "checkout", "switch", "restore", "merge", "tag",
     "cherry-pick", "am", "apply", "stash", "gc", "prune", "filter-branch", "update-ref", "branch", "rm", "mv",
+    "pull", "fetch", "add", "worktree", "clone", "init", "submodule", "notes", "replace", "bisect", "reflog",
 }
+METRIC_GIT_PRINT = {"log", "show", "diff", "status", "rev-parse", "ls-files", "grep", "describe", "remote", "config"}
+METRIC_FILE_TEST_FLAGS = {"-e", "-f", "-d", "-s", "-r", "-w", "-x", "-L", "-h", "-p", "-S", "-b", "-c", "-u", "-g", "-k"}
 
 
 def check_metric_command(metric):
-    """A watched metric must be one plain read-only command (same rules as handover_mode.check_command)."""
+    """A watched metric must be one plain read-only check command (same allowlist as handover_mode)."""
     text = str(metric or "").strip()
     if not text:
         return False, "no metric"
@@ -202,25 +216,53 @@ def check_metric_command(metric):
     if prog.endswith(".exe"):
         prog = prog[:-4]
     rest = argv[1:]
-    while prog in ("env", "command", "nohup", "time", "exec"):
-        k = 0
-        while k < len(rest) and (rest[k].startswith("-") or (prog == "env" and "=" in rest[k] and not rest[k].startswith("="))):
-            k += 1
-        if k >= len(rest):
-            return False, f"metric is a bare wrapper ({prog})"
-        prog = rest[k].replace("\\", "/").rsplit("/", 1)[-1].lower()
-        if prog.endswith(".exe"):
-            prog = prog[:-4]
-        rest = rest[k + 1:]
     if prog in METRIC_PRINT_ONLY:
         return False, f"metric only prints ({prog})"
     if prog in METRIC_DENY:
         return False, f"metric can change or delete data or reach the network ({prog})"
-    flags = METRIC_INLINE.get(prog, ())
-    for a in rest:
-        if a.lower() in flags:
-            return False, f"metric is an inline script ({prog} {a})"
-    if prog == "git":
+    if prog not in METRIC_ALLOW:
+        return False, f"metric is not on the read-only check allowlist ({prog})"
+    if prog in ("python", "python3", "py"):
+        i, used_m = 0, False
+        while i < len(rest) and rest[i].startswith("-"):
+            a = rest[i]
+            if a == "-m":
+                if i + 1 >= len(rest):
+                    return False, "metric runs python -m with no module"
+                mod = rest[i + 1].lower()
+                if mod in METRIC_PY_DENY_MODULES or mod.startswith("pip."):
+                    return False, f"metric runs a module that can change the machine (python -m {rest[i + 1]})"
+                if mod not in METRIC_PY_MODULES:
+                    return False, f"metric runs a module not on the check allowlist (python -m {rest[i + 1]})"
+                used_m = True
+                i += 2
+                break
+            if a in METRIC_SAFE_PY_FLAGS:
+                i += 1
+                continue
+            return False, f"metric uses an inline script or unsupported python flag ({a})"
+        if not used_m:
+            if i >= len(rest):
+                return False, "metric python command has no script"
+            if not rest[i].lower().endswith(".py"):
+                return False, "metric python command does not run a .py file"
+    elif prog == "cargo":
+        if not rest or rest[0].lower() not in METRIC_CARGO:
+            return False, "metric cargo command is not a read-only check"
+    elif prog == "go":
+        if not rest or rest[0].lower() not in METRIC_GO:
+            return False, "metric go command is not a read-only check"
+    elif prog == "node":
+        for a in rest:
+            if a.lower() in METRIC_NODE_DENY:
+                return False, f"metric is an inline script (node {a})"
+        files = [a for a in rest if not a.startswith("-")]
+        if not files or not files[0].lower().endswith((".js", ".mjs", ".cjs")):
+            return False, "metric node command does not run a .js file"
+    elif prog == "npm":
+        if not rest or rest[0].lower() != "test":
+            return False, "metric npm command is not npm test"
+    elif prog == "git":
         if rest and rest[0].startswith("-"):
             return False, f"metric uses a git global option (git {rest[0]})"
         sub = rest[0].lower() if rest else ""
@@ -228,6 +270,19 @@ def check_metric_command(metric):
             return False, "metric is a bare git call"
         if sub in METRIC_GIT_DENY:
             return False, f"metric writes with git (git {sub})"
+        if sub not in METRIC_GIT_PRINT:
+            return False, f"metric git command is not on the read-only allowlist (git {sub})"
+        if "--exit-code" not in rest and "--verify" not in rest:
+            return False, f"metric only prints git output (git {sub})"
+    elif prog in ("test", "["):
+        operand = False
+        for i, a in enumerate(rest):
+            if a in METRIC_FILE_TEST_FLAGS and i + 1 < len(rest):
+                nxt = rest[i + 1]
+                if nxt != "]" and not nxt.startswith("-"):
+                    operand = True
+        if not operand:
+            return False, "metric uses test without a file operand"
     return True, "ok"
 
 
@@ -249,7 +304,7 @@ def measure(goal: dict) -> float:
     if not argv:
         raise RuntimeError("no metric")
     try:
-        timeout = int(goal.get("timeout_s", 600))
+        timeout = max(1, min(int(goal.get("timeout_s", 600)), MAX_TIMEOUT_S))
     except (TypeError, ValueError):
         timeout = 600
     run = subprocess.run(
@@ -331,12 +386,13 @@ def acquire_lock(registry_path: Path, wait_s: float = 30.0, stale_s=None):
     if stale_s is None:
         stale_s = 900.0
     lock = registry_path.with_name(registry_path.name + ".lock")
+    token = f"{os.getpid()}:{uuid.uuid4().hex}"
     end = time.monotonic() + wait_s
     while True:
         try:
             fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             try:
-                os.write(fd, str(os.getpid()).encode("ascii"))
+                os.write(fd, token.encode("ascii"))
             finally:
                 os.close(fd)
             return lock
@@ -346,17 +402,22 @@ def acquire_lock(registry_path: Path, wait_s: float = 30.0, stale_s=None):
             except OSError:
                 continue
             if age > stale_s:
+                # Takeover: read the token, move the lock aside, then confirm the moved file is
+                # the same lock we judged stale. If a fresh lock replaced it in between, put it back.
+                try:
+                    before_token = lock.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
                 stale_name = lock.with_name(lock.name + f".stale.{os.getpid()}.{int(time.time() * 1000)}")
                 try:
                     os.replace(str(lock), str(stale_name))
                 except OSError:
                     continue
                 try:
-                    taken_age = time.time() - stale_name.stat().st_mtime
+                    after_token = stale_name.read_text(encoding="utf-8", errors="replace")
                 except OSError:
-                    taken_age = stale_s + 1.0
-                if taken_age <= stale_s:
-                    # another waiter had just created a fresh lock; put it back
+                    after_token = None
+                if after_token != before_token:
                     try:
                         if not lock.exists():
                             os.replace(str(stale_name), str(lock))
@@ -375,25 +436,49 @@ def acquire_lock(registry_path: Path, wait_s: float = 30.0, stale_s=None):
             return None
 
 
-def run(paths_: dict) -> int:
-    registry_path = paths_["registry"]
-    if not registry_path.exists():
-        log(paths_["log"], "registry missing, nothing to watch")
-        return 0
-    lock = acquire_lock(registry_path)
-    if lock is None:
-        log(paths_["log"], "another run holds the lock, skipped")
-        return 1
+def release_lock(lock: Path) -> None:
+    """Remove the lock only when this process still owns it (token starts with our pid)."""
     try:
-        return _run_locked(paths_)
-    finally:
+        token = lock.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    if token.startswith(f"{os.getpid()}:"):
         try:
             lock.unlink()
         except OSError:
             pass
 
 
-def _run_locked(paths_: dict) -> int:
+def run(paths_: dict) -> int:
+    registry_path = paths_["registry"]
+    if not registry_path.exists():
+        log(paths_["log"], "registry missing, nothing to watch")
+        return 0
+    stale_s = 900.0
+    try:
+        peek = json.loads(registry_path.read_text(encoding="utf-8"))
+        if isinstance(peek, list):
+            longest = 0
+            for g in peek:
+                if isinstance(g, dict):
+                    try:
+                        longest = max(longest, int(g.get("timeout_s", 600)))
+                    except (TypeError, ValueError):
+                        longest = max(longest, 600)
+            stale_s = max(900.0, min(longest, MAX_TIMEOUT_S) * 2.0 + 60.0)
+    except (OSError, ValueError):
+        pass
+    lock = acquire_lock(registry_path, stale_s=stale_s)
+    if lock is None:
+        log(paths_["log"], "another run holds the lock, skipped")
+        return 1
+    try:
+        return _run_locked(paths_, lock)
+    finally:
+        release_lock(lock)
+
+
+def _run_locked(paths_: dict, lock=None) -> int:
     registry_path = paths_["registry"]
     try:
         goals = json.loads(registry_path.read_text(encoding="utf-8"))
@@ -403,8 +488,14 @@ def _run_locked(paths_: dict) -> int:
     if not isinstance(goals, list):
         log(paths_["log"], "registry is not a list")
         return 1
+    start_goals = json.loads(json.dumps(goals))
     changed = False
     for goal in goals:
+        if lock is not None:
+            try:
+                os.utime(lock, None)  # keep the lock fresh while a long metric runs
+            except OSError:
+                pass
         if not isinstance(goal, dict):
             continue
         gid = str(goal.get("id") or "").strip()
@@ -421,7 +512,9 @@ def _run_locked(paths_: dict) -> int:
         goal["needs_approval"] = False
         try:
             try:
-                float(goal.get("target"))
+                tv = float(goal.get("target"))
+                if not math.isfinite(tv):
+                    raise ValueError("not finite")
             except (TypeError, ValueError):
                 raise RuntimeError("bad target")
             value = measure(goal)
@@ -457,6 +550,39 @@ def _run_locked(paths_: dict) -> int:
             log(paths_["log"], f"{gid}: drift value {value:g} streak {goal['drift_streak']}")
         changed = True
     if changed:
+        # Merge with the registry as it is now: keep any entry Boss added or re-approved while
+        # this run was measuring, and write back only the watcher-owned fields.
+        try:
+            fresh = json.loads(registry_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            fresh = None
+        if isinstance(fresh, list):
+            computed = {str(g.get("id") or "").strip(): g for g in goals if isinstance(g, dict)}
+            started = {str(g.get("id") or "").strip(): g for g in start_goals if isinstance(g, dict)}
+            merged = []
+            for fg in fresh:
+                if not isinstance(fg, dict):
+                    merged.append(fg)
+                    continue
+                gid = str(fg.get("id") or "").strip()
+                sg, cg = started.get(gid), computed.get(gid)
+                if sg is None or cg is None:
+                    merged.append(fg)
+                    continue
+                try:
+                    same_terms = fingerprint(fg) == fingerprint(sg)
+                except Exception:
+                    same_terms = False
+                if (fg.get("approved") != sg.get("approved") or fg.get("approval") != sg.get("approval")
+                        or not same_terms):
+                    merged.append(fg)  # Boss changed the approval while we ran: leave it alone
+                    continue
+                out = dict(fg)
+                for k in ("needs_approval", "last_value", "last_check", "last_error", "drift_streak", "fix_ref"):
+                    if k in cg:
+                        out[k] = cg[k]
+                merged.append(out)
+            goals = merged
         tmp = registry_path.with_name(registry_path.name + ".tmp")
         tmp.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(json.dumps(goals, indent=2) + "\n", encoding="utf-8", newline="\n")

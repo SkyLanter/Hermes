@@ -146,7 +146,9 @@ machine and no network.
 ## 9. Review fixes (P1 and content-check gap)
 
 - The gate is no longer text only. `enforce_contract(..., runner=...)` re-runs the Done-when
-  command in the job folder (180 s timeout) and refuses the result unless it exits 0.
+  command (180 s timeout) and refuses the result unless it exits 0. Since fix round 3 the runner
+  runs only in the project checkout named by a `Checkout:` line in the brief, never in the job
+  results folder on the orchestrator host (see section 11).
   `check_result_content` passes that runner, so a claimed `Check result: FAIL before, PASS after`
   with a command that does not pass now fails the gate. The CLI `contract` command does the same
   by default.
@@ -183,3 +185,44 @@ machine and no network.
   `fallback_for_tools` key is reported as `skipped_gate_outside_hermes` instead of `already`, and `check`
   no longer treats it as gated.
 - Repo tests on the branch: test_handover_mode 53/53, test_omh7_steals 21/21, test_lazy_skills 24, test_outcome_watch 32.
+
+## 11. Fix round 3 (DeepSeek 1214 review at cabcdde and Opus 5.6 review at b3a850a)
+
+- P1-1 / P1-B command guard: `check_command` is now allowlist based. Only plain read-only check
+  runners pass: `pytest`, `python`/`python3`/`py` running a `.py` file or an allowed `-m` module
+  (`unittest`, `pytest`, `py_compile`, `doctest`), `cargo test|check|build|clippy|bench|fmt`,
+  `go test|vet|build`, `node` running a `.js` file, `npm test`, read-only `git` with `--exit-code`
+  or `--verify`, and `test`/`[` with a file operand. Wrappers (`env`, `bash`, `powershell`, `sh`,
+  `cmd`, `timeout`, `nohup`, `time`, `exec`, `command`), aliases with an extension (`npm.cmd`,
+  `python3.12`), inline code flags (`-c`, `-Bc`, `--eval`), shell chains, print-only programs,
+  destructive or network programs and writing git subcommands (`push`, `pull`, `add`, `worktree`,
+  ...) are refused. T3e covers the bypass list from the review.
+- P1-2 / P1-A gate location: the gate runs the check only in the checkout named by the brief's
+  `Checkout:` line (`checkout_from_brief`), never in the job results folder on the orchestrator
+  host. No `Checkout:` line means the command is not run at all (text checks still apply). A
+  passing run is cached per job folder in `.contract_cache.json` keyed by command, brief hash and
+  result hash, so a re-check of the same result does not run the command twice. The CLI
+  `contract` takes `--checkout <dir>`.
+- P1-3 / P1-C brief command enforced: `brief_commands` reads each `Done when:` line, a
+  `Check command:` line, and backticked commands in the `DONE MEANS:` line that pass the allowlist
+  (the template example is skipped). A brief that carries the contract block but names no command
+  fails closed. The result's Done when command must be one the brief names (T4j, T4r, T4s).
+- P2-1 metric guard parity: `outcome_watch.check_metric_command` uses the same allowlist, wrapper
+  and alias refusals, `python -m` deny list and `test` operand rule as `check_command`.
+- P2-4 lock: `MAX_TIMEOUT_S = 1800` caps `timeout_s`; the stale window is `max(900, 2 x longest
+  timeout + 60)`; the lock holds a pid plus uuid token, is refreshed (`os.utime`) before each
+  metric, and is released only by the owner (`release_lock`). Takeover compares the token before
+  and after the rename and puts a fresh lock back if it changed.
+- P2-5 lazy_skills: an empty `fallback_for_tools: []` value gates nothing; the manifest entry is
+  saved before the skill rewrite and again after it.
+- Registry merge: a run writes back only watcher-owned fields (`needs_approval`, `last_value`,
+  `last_check`, `last_error`, `drift_streak`, `fix_ref`) for entries whose approval and terms did
+  not change during the run; a goal added or re-approved mid-run is kept as Boss left it.
+- NaN/inf target or budget is rejected as an error, never a drift.
+- `brief_text` emits the DONE WHEN CONTRACT block only for check kinds (coding, game-build,
+  game-polish, game-packaging, writing, research), plus `Check command:`, `Keep: yes` and
+  `Checkout:` lines when the piece sets them; review briefs get the VERDICT LINE only.
+- `strip_zero_fail` treats `PASSED 38 FAILED 0` as a zero count while `3 FAILED 0 SKIPPED` stays
+  visible to the content check.
+- Repo tests on the branch after this round: test_handover_mode 61/61, test_omh7_steals 21/21,
+  test_lazy_skills 26, test_outcome_watch 39.

@@ -588,6 +588,71 @@ class MetricGuardTests(unittest.TestCase):
         defaults = inspect.signature(ow.acquire_lock).parameters["stale_s"].default
         self.assertTrue(defaults is None or defaults > 600)
 
+    def test_metric_guard_refuses_wrappers_aliases_and_writes(self):
+        for bad in ("python -m http.server 80", "test -e", "python -Bc \"print(1)\"",
+                    "python3.12 -c \"print(1)\"", "npm.cmd install x", "timeout 5 rm x",
+                    "git pull", "git add x", "git worktree remove x", "powershell Remove-Item -Recurse x",
+                    "env -u FOO rm -rf x", "bash -lc \"rm x\"", "sh -c pytest", "cmd /c del x",
+                    "node --eval 1", "python -m pip install evil", "python -m venv .v"):
+            self.assertFalse(ow.check_metric_command(bad)[0], bad)
+        for good in ("python -m pytest -q tests/test_x.py", "python scripts/score.py", "pytest -q",
+                     "npm test", "git diff --exit-code HEAD", "python -m unittest tests.test_x"):
+            self.assertTrue(ow.check_metric_command(good)[0], good)
+
+
+class ReviewFix2Tests(WatcherCase):
+    def test_nan_target_is_an_error_not_a_drift(self):
+        self.write_goals([self.goal(target="nan")])
+        r = self.run_tool()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        g = self.read_goals()[0]
+        self.assertIn("bad target", g.get("last_error", ""))
+        self.assertEqual(g.get("drift_streak", 0), 0)
+
+    def test_lock_owned_by_another_pid_is_not_released(self):
+        lock = self.registry.with_name(self.registry.name + ".lock")
+        lock.write_text("99999:abc", encoding="utf-8")
+        ow.release_lock(lock)
+        self.assertTrue(lock.exists())
+        lock.write_text(f"{os.getpid()}:abc", encoding="utf-8")
+        ow.release_lock(lock)
+        self.assertFalse(lock.exists())
+
+    def test_goal_added_while_measuring_is_kept_and_watcher_fields_merge(self):
+        # The metric script adds a second goal to the registry while the first is being measured.
+        add = ("import json, pathlib\n"
+               "p = pathlib.Path(r'" + str(self.registry) + "')\n"
+               "goals = json.loads(p.read_text(encoding='utf-8'))\n"
+               "if len(goals) == 1:\n"
+               "    goals.append({'id': 'new-goal', 'goal': 'added mid run', 'metric': 'x', 'target': 1})\n"
+               "    p.write_text(json.dumps(goals, indent=2), encoding='utf-8')\n"
+               "print(0)\n")
+        self.write_goals([self.goal(metric=self.cmd_code(add))])
+        r = self.run_tool()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        goals = self.read_goals()
+        ids = [g.get("id") for g in goals]
+        self.assertIn("new-goal", ids)
+        first = [g for g in goals if g.get("id") == "tests-green"][0]
+        self.assertEqual(first.get("last_value"), 0.0)
+
+    def test_reapproved_goal_is_not_overwritten_by_the_run(self):
+        # Boss re-approves with a new target while the run is measuring: the run must not write
+        # its old computed state over Boss's entry.
+        change = ("import json, pathlib\n"
+                  "p = pathlib.Path(r'" + str(self.registry) + "')\n"
+                  "goals = json.loads(p.read_text(encoding='utf-8'))\n"
+                  "if goals[0].get('target') == 0:\n"
+                  "    goals[0]['target'] = 5\n"
+                  "    p.write_text(json.dumps(goals, indent=2), encoding='utf-8')\n"
+                  "print(0)\n")
+        self.write_goals([self.goal(metric=self.cmd_code(change))])
+        r = self.run_tool()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        g = self.read_goals()[0]
+        self.assertEqual(g.get("target"), 5)
+        self.assertNotIn("last_value", g)
+
 
 class MetricNumberTests(unittest.TestCase):
     def test_number_re_accepts_scientific_and_percent(self):
