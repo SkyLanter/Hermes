@@ -34,8 +34,11 @@ if "review_gate" not in sys.modules:
         _mod = importlib.util.module_from_spec(_spec)
         _spec.loader.exec_module(_mod)
         sys.modules["review_gate"] = _mod
-if str(ORCH_DIR) not in sys.path:
-    sys.path.insert(0, str(ORCH_DIR))
+# Put ORCH_DIR ahead of STUBS even when an earlier test module already added it to sys.path,
+# so the real review_runner is imported instead of the test stub.
+while str(ORCH_DIR) in sys.path:
+    sys.path.remove(str(ORCH_DIR))
+sys.path.insert(0, str(ORCH_DIR))
 import review_runner
 if not hasattr(review_runner, "busy"):
     review_runner.busy = lambda path: False
