@@ -112,6 +112,12 @@ def is_claude_model(model):
     return False
 
 
+# Bare alias ids mapped to the alias the Claude CLI accepts for --model.
+# Evidence: `claude --help` (Claude Code 2.1.358) says "Use an alias for the latest model
+# (e.g. 'fable', 'opus', or 'sonnet') or a model's full name", so opus, sonnet, haiku and
+# fable are all valid CLI aliases. Bare "claude" and "claude-latest" are not CLI aliases;
+# they resolve to "opus" because that is this repo's default claude-cli model
+# (DEFAULT["model"] and default_model("claude-cli") are both "opus").
 CLAUDE_CLI_ALIASES = {"claude": "opus", "claude-latest": "opus",
                       "opus-latest": "opus", "sonnet-latest": "sonnet",
                       "haiku-latest": "haiku", "fable-latest": "fable"}

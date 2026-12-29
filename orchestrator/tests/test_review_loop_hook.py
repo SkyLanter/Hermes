@@ -615,31 +615,33 @@ class CliTests(Base):
 class OrchestratorIntegrationTests(Base):
     def _load_orchestrator(self):
         import types
-        added = []
-        if "review_gate" not in sys.modules:
-            g = types.ModuleType("review_gate")
-            g.load_settings = lambda p: {"enabled": False, "reviewers": []}
-            g.collect = lambda *a, **k: None
-            g.sticky = lambda plan: False
-            g.reason = lambda plan: ""
-            g.tick = lambda plan, cfg, slot_busy=False, refuse=None, start_review=None: "done"
-            g.filter_reports = lambda plan, reports, cfg, name: reports
-            g.result_tag = lambda plan, cfg: "result"
-            g.status_line = lambda plan: ""
-            sys.modules["review_gate"] = g
-            added.append("review_gate")
-        if "review_runner" not in sys.modules:
-            r = types.ModuleType("review_runner")
-            r.busy = lambda d: False
-            r.unsupported = lambda rv: ""
-            r.launch = lambda od, pl, folders: None
-            sys.modules["review_runner"] = r
-            added.append("review_runner")
+        # Always swap in stubs for the import, then restore whatever was there before,
+        # so this test does not depend on (or leak) another test's sys.modules state.
+        g = types.ModuleType("review_gate")
+        g.load_settings = lambda p: {"enabled": False, "reviewers": []}
+        g.collect = lambda *a, **k: None
+        g.sticky = lambda plan: False
+        g.reason = lambda plan: ""
+        g.tick = lambda plan, cfg, slot_busy=False, refuse=None, start_review=None: "done"
+        g.filter_reports = lambda plan, reports, cfg, name: reports
+        g.result_tag = lambda plan, cfg: "result"
+        g.status_line = lambda plan: ""
+        r = types.ModuleType("review_runner")
+        r.busy = lambda d: False
+        r.unsupported = lambda rv: ""
+        r.launch = lambda od, pl, folders: None
+        saved = {name: sys.modules.get(name) for name in ("review_gate", "review_runner", "orchestrator")}
+        sys.modules["review_gate"] = g
+        sys.modules["review_runner"] = r
         sys.modules.pop("orchestrator", None)
-        import orchestrator
-        for name in added:
-            sys.modules.pop(name, None)
-        sys.modules.pop("orchestrator", None)
+        try:
+            import orchestrator
+        finally:
+            for name, mod in saved.items():
+                if mod is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = mod
         return orchestrator
 
     def _workload(self, pr_number):

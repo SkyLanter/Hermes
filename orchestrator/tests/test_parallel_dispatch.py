@@ -30,18 +30,33 @@ def _install_stubs():
     rr.busy = lambda p: False
     rr.unsupported = lambda *a, **k: False
     rr.launch = lambda *a, **k: None
-    sys.modules.setdefault("review_gate", rg)
-    sys.modules.setdefault("review_runner", rr)
+    added = []
+    if "review_gate" not in sys.modules:
+        sys.modules["review_gate"] = rg
+        added.append("review_gate")
+    if "review_runner" not in sys.modules:
+        sys.modules["review_runner"] = rr
+        added.append("review_runner")
+    return added
+
+
+def _remove_stubs(added):
+    # Leave sys.modules clean so later tests import the real review_runner/review_gate.
+    for name in added:
+        sys.modules.pop(name, None)
 
 
 def _load():
-    _install_stubs()
+    added = _install_stubs()
     # orchestrator.py imports its sibling module planner_speed, so its own folder must be importable.
     if str(SRC.parent) not in sys.path:
         sys.path.insert(0, str(SRC.parent))
     spec = importlib.util.spec_from_file_location("orchestrator_under_test", SRC)
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        _remove_stubs(added)
     return mod
 
 

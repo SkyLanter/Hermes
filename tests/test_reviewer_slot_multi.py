@@ -1163,14 +1163,32 @@ class OpusFromWorkerWithoutCli(Base):
 
     def test_bare_alias_ids_map_to_cli_alias_in_command(self):
         import review_runner, reviewer_slot
-        self.assertEqual(reviewer_slot.claude_cli_id("opus-latest"), "opus")
-        self.assertEqual(reviewer_slot.claude_cli_id("claude"), "opus")
         prompt = self.root / "p.md"
         prompt.write_text("Review this", encoding="utf-8")
-        for model, want in (("opus-latest", "opus"), ("claude", "opus")):
+        # Every entry in CLAUDE_CLI_ALIASES must reach the Claude CLI as a CLI-accepted alias.
+        for model, want in sorted(reviewer_slot.CLAUDE_CLI_ALIASES.items()):
+            self.assertEqual(reviewer_slot.claude_cli_id(model), want, model)
             argv, stdin = review_runner.command(dict(R1, model=model), prompt)
             self.assertEqual(argv[:4], [CLAUDE, "-p", "--model", want], model)
-            self.assertEqual(stdin, "Review this")
+            self.assertEqual(stdin, "Review this", model)
+
+    def test_prefixed_and_dotted_ids_map_to_canonical_cli_model_in_command(self):
+        import review_runner, reviewer_slot
+        prompt = self.root / "p.md"
+        prompt.write_text("Review this", encoding="utf-8")
+        cases = (
+            ("anthropic/claude-opus-5.6", "claude-opus-5-6"),
+            ("anthropic.claude-opus-5-6", "claude-opus-5-6"),
+            ("claude-opus-5.6:thinking", "claude-opus-5-6"),
+            # Segment-loop path: the whole id does not match, a split part does.
+            ("us.anthropic.claude-opus-5-6", "claude-opus-5-6"),
+            ("us.anthropic.opus-latest", "opus"),
+        )
+        for model, want in cases:
+            self.assertEqual(reviewer_slot.claude_cli_id(model), want, model)
+            argv, stdin = review_runner.command(dict(R1, model=model), prompt)
+            self.assertEqual(argv[:4], [CLAUDE, "-p", "--model", want], model)
+            self.assertEqual(stdin, "Review this", model)
 
     def test_claude_lock_case_insensitive_and_every_provider(self):
         import reviewer_slot
