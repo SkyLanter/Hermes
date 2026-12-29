@@ -262,26 +262,8 @@ def run(plan_file, settings_file, out_file, runner=subprocess.run, check_cli=Non
     return body
 
 
-def start(root: Path, plan: dict, settings: dict, out_path: Path):
-    """Default starter used by reviewer_gate: detached, returns at once."""
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    lock = out_path.with_name(out_path.name + ".lock")
-    lock.write_text(str(os.getpid()), encoding="utf-8")
-    cfg = out_path.with_suffix(".settings")
-    cfg.write_text(json.dumps(settings), encoding="utf-8")
-    snap = out_path.with_suffix(".plan")
-    snap.write_text(json.dumps(plan), encoding="utf-8")
-    flags = (subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0
-    try:
-        subprocess.Popen([sys.executable, str(Path(__file__)), str(snap), str(cfg), str(out_path)],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         creationflags=flags, close_fds=True)
-    except Exception:
-        try:
-            lock.unlink()
-        except OSError:
-            pass
-        raise
+
+REVIEW_BUSY_TIMEOUT_S = 35 * 60
 
 
 # ---- API the orchestrator advance() loop calls through review_gate -------------------------------
@@ -305,6 +287,15 @@ def busy(reviews_dir):
                 continue
             if p.name.endswith(".tmp") or p.name.endswith(".running"):
                 return True
+            if p.name.endswith(".plan"):
+                # a launch() snapshot without its .json result is still in flight
+                if not p.with_suffix(".json").exists():
+                    try:
+                        if time.time() - p.stat().st_mtime < REVIEW_BUSY_TIMEOUT_S:
+                            return True
+                    except OSError:
+                        pass
+                continue
             if p.name.endswith(".lock"):
                 try:
                     if time.time() - p.stat().st_mtime > LOCK_STALE_S:
@@ -340,6 +331,28 @@ def unsupported(cfg, reviewer=None):
         if why:
             return why
     return None
+
+
+def start(root: Path, plan: dict, settings: dict, out_path: Path):
+    """Default starter used by reviewer_gate: detached, returns at once."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    lock = out_path.with_name(out_path.name + ".lock")
+    lock.write_text(str(os.getpid()), encoding="utf-8")
+    cfg = out_path.with_suffix(".settings")
+    cfg.write_text(json.dumps(settings), encoding="utf-8")
+    snap = out_path.with_suffix(".plan")
+    snap.write_text(json.dumps(plan), encoding="utf-8")
+    flags = (subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0
+    try:
+        subprocess.Popen([sys.executable, str(Path(__file__)), str(snap), str(cfg), str(out_path)],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=flags, close_fds=True)
+    except Exception:
+        try:
+            lock.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _default_settings():
