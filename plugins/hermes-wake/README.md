@@ -137,7 +137,9 @@ The phrases are: "something went wrong" for a problem or failed step, "I am fixi
 fix started, "it is fixed", "a pull request was reviewed", "a pull request went through" (only
 the word merged), "a pull request is blocked". Only finished outcomes count, so "needs",
 "pending", "requested" and "will be" lines stay empty. Job handoff and result nudges produce no
-Boss event line and the prompt then allows an [SILENT] reply. The repeat marker also hashes the
+Boss event line and the prompt then allows an [SILENT] reply only when no actionable items
+exist; when actionable items exist the prompt forbids [SILENT] and asks for the action first.
+The repeat marker also hashes the
 normalized snapshot, so two different states that share the same change text both fire. When
 more than three phrases apply, failures and fixes are kept first. Tests:
 `tests/test_wake_event_report.py`
@@ -164,3 +166,21 @@ Every fired wake still must tell Boss something, even when he did not ask:
 The RESULTS headings cache in `FileNudgeSource` keys on `(mtime_ns, size)`. A same-length
 rewrite that lands inside one filesystem timestamp tick could be missed; the inbox scan is
 deliberately not cached so a new handoff always fires on the next poll.
+
+## Actionable wake decision (2-min wake no longer always SILENT)
+
+Two causes made the 2-minute wake fire on noise and still reply `[SILENT]`:
+
+1. `_claude_limit` returned the raw limit file text when no line contained `5h`. The live
+   `claude-limit-nuc1.txt` is `key=value` (`five_hour_used=...`) with a `read_at_pt` stamp, so
+   every poll looked changed (`limits.claude.text`) and woke the chat on nothing.
+   Now semantic `key=value` fields are parsed and `read_at_*`/timestamp lines are dropped.
+2. `_build_prompt` never asked for an action, so the turn read the diff and answered `[SILENT]`.
+   `actionable_items(changes, snapshot, note, today)` classifies blocked/failed/stuck work,
+   offline devices, queued router work, inbox handoffs, new results and due todos.
+   When that list is non-empty the prompt shows `ACTIONABLE ITEMS` and requires a real action
+   first (then one plain line to Boss, and `Do NOT reply [SILENT]`). `meta["actionable"]` and
+   the result dict carry the same list. An unchanged tick (including a limit timestamp-only
+   rewrite) still returns `suppressed: no_change` with zero prompts.
+
+Tests: `tests/test_wake_actionable_silent.py` (6 cases; 5 fail on main before the fix).

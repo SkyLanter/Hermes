@@ -611,12 +611,32 @@ def _latest_results(results_dir, limit=5):
     return out
 
 
+_LIMIT_VOLATILE_RE = re.compile(r"^(?:read_at_pt|checked_at|updated_at|fetched_at|timestamp|ts|collected_at\w*)\s*=", re.I)
+_LIMIT_TIME_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:?\d{2}|Z)?\b|\b\d{1,2}:\d{2}(?::\d{2})?\b")
+
+
 def _claude_limit(path):
+    """Stable limit summary: semantic values only, never the poll timestamp.
+
+    The live claude-limit file carries read_at_pt, which changes on every poll. Returning the
+    raw text made every 2-minute wake look changed ("limits.claude.text") and reply SILENT.
+    """
     text = _read_text(path)
+    values = {}
+    for line in text.splitlines():
+        if "=" not in line or _LIMIT_VOLATILE_RE.match(line.strip()):
+            continue
+        key, _sep, value = line.partition("=")
+        key = key.strip().lower()
+        if key:
+            values[key] = value.strip()[:120]
+    if values:
+        return {"values": {k: values[k] for k in sorted(values)}}
     for line in text.splitlines():
         if "5h" in line.lower() or "5 hour" in line.lower():
             return {"text": line.strip()[:120]}
-    return {"text": text.strip()[:120]} if text.strip() else {"text": ""}
+    flat = re.sub(r"\s+", " ", _LIMIT_TIME_RE.sub("<t>", text)).strip()
+    return {"text": flat[:120]} if flat else {"text": ""}
 
 
 def builtin_snapshot(cfg):
@@ -1060,6 +1080,92 @@ def quiet_exemptions(note, snapshot, nudge_detail="", today=None):
 
 
 # --------------------------------------------------------------------------- #
+# actionable item decision
+# --------------------------------------------------------------------------- #
+
+# Words that mean a change needs a real action, not just a mention.
+_ACTIONABLE_RE = re.compile(
+    r"\b(?:blocked|block|blocking|failed|fail|error|stuck|offline|off|down|broken|"
+    r"queued|queue|pending|waiting|overdue|due|stale|check_due)\b", re.I)
+_ACTIONABLE_STATES = frozenset({
+    "blocked", "failed", "fail", "error", "stuck", "offline", "off", "down", "broken",
+    "queued", "pending", "waiting", "overdue", "stale",
+})
+
+
+def actionable_items(changes, snapshot=None, note=None, today=None):
+    """Real items this wake must act on (blocked or failed work, queued items, due todos,
+    broken devices, inbox handoffs). Empty list means the wake is informational only."""
+    items = []
+
+    def add(label):
+        label = " ".join(str(label or "").split())
+        if label and label not in items:
+            items.append(label[:160])
+
+    for raw in changes or []:
+        c = str(raw or "").strip()
+        if not c:
+            continue
+        low = c.lower()
+        if low.startswith("quiet_exemption:"):
+            if low.endswith("due_item"):
+                add("a todo is due")
+            elif low.endswith("broken"):
+                add(c.split(":", 1)[-1] + " was flagged broken")
+            continue
+        if low.startswith("nudge:handoff:") or (low.startswith("nudge:") and "handoff" in low):
+            add("new work waiting in the inbox: " + c.split("nudge:", 1)[-1])
+            continue
+        if low.startswith("nudge:") and "boss_message" not in low and low not in ("nudge:direct", "nudge:timer"):
+            add("new wake item: " + c.split("nudge:", 1)[-1])
+            continue
+        if low.startswith(("result:", "jobdir_state:", "result_state:")):
+            add(c)
+            continue
+        if low.startswith("hyper"):
+            add(c)
+            continue
+        if "->" in c:
+            new = c.rsplit("->", 1)[1].strip().lower()
+            if _change_broken(c) or _ACTIONABLE_RE.search(new):
+                add(c)
+        elif _ACTIONABLE_RE.search(low):
+            add(c)
+
+    snap = snapshot if isinstance(snapshot, dict) else {}
+    router = snap.get("router") if isinstance(snap.get("router"), dict) else {}
+    try:
+        queued = int(router.get("queued") or 0)
+    except (TypeError, ValueError):
+        queued = 0
+    if queued > 0:
+        add("queued work waiting for a worker (%d)" % queued)
+    devices = snap.get("devices") if isinstance(snap.get("devices"), dict) else {}
+    for name, state in sorted((devices.get("devices") or {}).items()):
+        if str(state).strip().lower() in ("off", "offline", "down"):
+            add("device down: %s" % name)
+    rw = snap.get("resultwatch") if isinstance(snap.get("resultwatch"), dict) else {}
+    for key, value in sorted(rw.items()):
+        if key.startswith("jobdir:") and key.endswith((":state", ":state_md")):
+            if str(value).strip().lower() in _ACTIONABLE_STATES:
+                add("job %s state %s" % (key[7:].rsplit(":", 1)[0], value))
+    if note is not None:
+        today = today or date.today()
+        for todo in getattr(note, "todos", []) or []:
+            status = str(getattr(todo, "status", "open"))
+            due = str(getattr(todo, "due", "none") or "none")
+            if status == "done" or due in ("", "none"):
+                continue
+            try:
+                if date.fromisoformat(due) <= today:
+                    add("todo due: %s %s" % (getattr(todo, "id", ""), getattr(todo, "title", "")))
+            except ValueError:
+                pass
+    return items
+
+
+# --------------------------------------------------------------------------- #
 # engine
 # --------------------------------------------------------------------------- #
 
@@ -1486,6 +1592,7 @@ class WakeEngine:
                 if "quiet_exemption:broken" not in changes:
                     changes.append("quiet_exemption:broken")
         results = _read_text(self.cfg.get("results"), int(self.cfg["max_results_chars"]))
+        actionable = actionable_items(changes, snapshot, note, today=pt_now(now).date())
         progress = boss_progress_line(changes)
         boss_line = boss_event_line(changes)
         state_key = stable_hash(normalize(snapshot)) if snapshot else ""
@@ -1501,8 +1608,10 @@ class WakeEngine:
             self.history.append(dict(res))
             self._save_state()
             return res
-        prompt = self._build_prompt(reason, now, note, note_status, snapshot, changes, results)
+        prompt = self._build_prompt(reason, now, note, note_status, snapshot, changes, results,
+                                    actionable=actionable)
         meta = {"hidden": True, "reason": reason, "changes": list(changes),
+                "actionable": list(actionable),
                 "progress_line": progress, "boss_line": boss_line,
                 "at": datetime.fromtimestamp(now, self.tz).isoformat(timespec="seconds")}
         ok = False
@@ -1559,9 +1668,10 @@ class WakeEngine:
         self.last_note_hash = self.notes.note_hash(note)
         self.last_report_marker = marker
         res = {"fired": True, "reason": reason, "suppressed": None, "changes": changes,
-               "at": fmt_pt(now), "note_status": note_status, "injected": ok,
-               "hidden": True, "note_written": note_write, "progress_line": progress,
-               "boss_line": boss_line, "sink_calls": self.sink_calls}
+               "actionable": list(actionable), "at": fmt_pt(now), "note_status": note_status,
+               "injected": ok, "hidden": True, "note_written": note_write,
+               "progress_line": progress, "boss_line": boss_line,
+               "sink_calls": self.sink_calls}
         self.history.append(dict(res))
         self._save_state()
         return res
@@ -1577,15 +1687,66 @@ class WakeEngine:
         limit = int(self.cfg["max_note_chars"])
         return body[-limit:] if len(body) > limit else body
 
-    def _build_prompt(self, reason, now, note, note_status, snapshot, changes, results):
+    def _build_prompt(self, reason, now, note, note_status, snapshot, changes, results, actionable=None):
         progress = boss_progress_line(changes)
         boss_line = boss_event_line(changes)
         change_text = "\n".join("- " + str(c) for c in changes) if changes else "NO CHANGE since the last wake."
-        hype = next((str(c) for c in changes if str(c).startswith("Hyper: ")), "")
+        if actionable is None:
+            actionable = actionable_items(changes, snapshot, note, today=pt_now(now).date())
+        actionable = list(actionable or [])
+        hype = next((str(c) for c in changes if str(c).startswith("Hyper: ") or str(c).startswith("Hyper change: ")), "")
         if hype:
-            change_text += f"\nHYPER REPORT LINE (post this one short line to Boss after acting): {hype}"
+            change_text += f"\nHYPER REPORT LINE (act first, then post this one short line): {hype}"
         note_text = self._note_text(note, note_status)
         snap_text = json.dumps(snapshot, sort_keys=True)[:6000]
+        if actionable:
+            act_text = "\n".join("- " + a for a in actionable)
+            decision = (
+                f"5) ACTIONABLE ITEMS (real work that needs action now):\n{act_text}\n\n"
+                "Do now:\n"
+                "a) Act on the actionable items above FIRST, with your tools. Take at least one real "
+                "action now: hand the queued work to the orchestrator, relaunch or fix the blocked or "
+                "failed job, fix the broken device or gateway, or start the due todo. Reading, "
+                "checking or only updating the wake note does not count as an action.\n"
+                "b) Then write one short plain line to Boss in your own words saying what you did "
+                "(no dashes, no file paths, no costs).\n"
+                "c) Keep the Priority Todos, Task Details, Background Info and Last Session Notes "
+                "sections of the wake note up to date (keep Boss's priorities and all task details).\n"
+                f"Do NOT reply {SILENT} when actionable items are listed.\n"
+            )
+        else:
+            decision = (
+                "Do now: scan the above (read files only if you need more), then keep the Priority Todos, "
+                "Task Details, Background Info and Last Session Notes sections of the wake note up to date "
+                "(keep Boss's priorities and all task details).\n"
+            )
+        tell_no = "6" if actionable else "5"
+        if boss_line:
+            tell = (
+                f"{tell_no}) TELL BOSS NOW (required, do not wait to be asked):\n"
+                f"- This wake fired because: {progress}.\n"
+                "- Open your reply with ONE short plain line to Boss about what changed or what you did "
+                "(a merge, a verdict, a block, queue movement), in your own words. Plain words only: no ids, "
+                "no file paths, no costs, no lists. When a required plain line is given below, use it exactly.\n"
+                f"- Never reply {SILENT}, never end with {SILENT}, and never stay silent on this wake.\n"
+                "- Required plain line (no ids, no paths, no costs, no token counts, no raw report text): "
+                f"{boss_line}\n"
+            )
+        elif actionable:
+            # Actionable work must never be silenced by the no-event-line wording.
+            tell = (
+                f"{tell_no}) TELL BOSS NOW:\n"
+                f"- This wake fired because: {progress}.\n"
+                "- No Boss event line this wake: no required event line. Do the actionable work above "
+                f"first, then reply with one short plain line saying what you did. Do NOT reply {SILENT}.\n"
+            )
+        else:
+            tell = (
+                f"{tell_no}) TELL BOSS NOW:\n"
+                f"- This wake fired because: {progress}.\n"
+                f"- No Boss event line this wake: send Boss no line; reply exactly {SILENT}. "
+                "Any required work can still be done before that reply.\n"
+            )
         return (
             f"{WAKE_PREFIX}hidden {reason} {fmt_pt(now)}]\n"
             "You are waking inside your main chat session. This wake is hidden: no user or system "
@@ -1596,26 +1757,15 @@ class WakeEngine:
             "3) WHAT CHANGED:\n"
             f"{change_text}\n\n"
             f"4) LATEST JOB RESULTS ({self.cfg.get('results') or 'not configured'}):\n{results or '(none)'}\n\n"
-            "Do now: scan the above (read files only if you need more), then keep the Priority Todos, "
-            "Task Details, Background Info and Last Session Notes sections of the wake note up to date "
-            "(keep Boss's priorities and all task details).\n"
-            "5) TELL BOSS NOW (required, do not wait to be asked):\n"
-            f"- This wake fired because: {progress}.\n"
-            + (f"- Open your reply with ONE short plain line to Boss about what changed or what you did "
-               "(a merge, a verdict, a block, queue movement), in your own words. Plain words only: no ids, "
-               "no file paths, no costs, no lists. When a required plain line is given below, use it exactly.\n"
-               f"- Never reply {SILENT}, never end with {SILENT}, and never stay silent on this wake.\n"
-               f"- Required plain line (no ids, no paths, no costs, no token counts, no raw report text): "
-               f"{boss_line}\n" if boss_line else
-               f"- No Boss event line this wake: send Boss no line; reply exactly {SILENT}. "
-               f"Any required work can still be done before that reply.\n")
-
+            + decision
+            + tell
         )
 
 
 __all__ = [
     "DEFAULTS", "WATCHER_FIELDS", "VOLATILE_KEYS", "PLUGIN_ID", "WAKE_PREFIX", "SILENT",
     "SmartFilter", "WakeGuard", "WakeNoteAdapter", "FileNudgeSource", "WakeEngine",
-    "in_quiet_hours", "quiet_exemptions", "normalize", "stable_hash", "diff_snapshots",
+    "in_quiet_hours", "quiet_exemptions", "actionable_items", "normalize", "stable_hash", "diff_snapshots",
     "builtin_snapshot", "collector_snapshot", "boss_progress_line", "boss_event_line",
-    "report_marker", "_read_tail",]
+    "report_marker", "_read_tail",
+]
