@@ -501,7 +501,7 @@ def required_worker(text: str):
 PROMPT = """You are the single orchestrator: a MANAGER, never a worker. No tools or work yourself. Max reasoning, no looping: output only the single JSON plan.
 Decide how many subagents and what each does. At most {max} pieces; the router fills both workers to 92% RAM, no job cap. Pieces are different, non-overlapping: no two pieces write or edit the same file. SWARM SPLIT: put every useful independent piece in phase 1 at once; split by deliverables, never filler or duplicate work. Never collapse a job into one giant piece. One work piece needs "atomic": true and the reason in "reason".
 INDEPENDENT CHECK PIECE: every work job includes a separate check piece ("check": true, kind review or coding, phase 2, "needs" the pieces it checks, own output path like "qa/check/") that verifies with real commands and writes Verdict: PASS or Verdict: FAIL.
-FILE OWNERSHIP: work pieces list files/folders in "owns" (relative); disjoint unless one piece depends on the other; a check owns only its report. Rejected: overlapping owns, check missing a work piece, no check, phase-1 check, one piece without atomic, atomic over one file.
+FILE OWNERSHIP: work pieces list files/folders in "owns" (relative); disjoint unless one piece depends on the other; a check owns only its report. Rejected: overlapping owns, check missing a work piece, no check, phase-1 check, one piece without atomic, atomic over one file with an extension.
 Ready pieces start as soon as THEIR inputs exist. "needs": [1-based positions in this list, only pieces in an earlier phase] makes a piece wait only for those (checker of piece 3: phase 2, needs [3]); "needs": [] waits for nothing; no "needs" means phase 2/3 waits for every earlier phase.
 MULTI-MACHINE RULE: subagents split across DIFFERENT workers (NUC 2 and NUC 3) by load and round-robin, each with its own disk. The router IGNORES any machine name in a brief.
 NEVER pin a piece to a machine: no placement wording (e.g. "On NUC 2 only", "on nuc2", "ssh nuc3", "must run on NUC 2"); the plan check rejects pins. Mentioning NUC 2/NUC 3 or "not on NUC 1" is fine. Never send work to NUC 1, Scar, or Acer.
@@ -1087,14 +1087,19 @@ def split_check(plan: dict) -> dict:
     if len(work) == 1 and plan.get("atomic") is True:
         w = work[0]
         raws = w.get("owns_raw") or w.get("owns") or []
+        raw = str(raws[0]).strip().replace("\\", "/") if raws else ""
+        base = raw.rsplit("/", 1)[-1]
+        has_ext = "." in base and not base.startswith(".") and not base.endswith(".")
         one_file = (len(w.get("owns") or []) == 1 and len(raws) == 1
                     and not any(ch in w["owns"][0] for ch in "*?{")
                     and not any(ch in str(raws[0]) for ch in "*?{")
-                    and not str(raws[0]).strip().replace("\\", "/").endswith("/"))
+                    and not raw.endswith("/")
+                    and has_ext)
         if not one_file:
             raise ValueError(
                 "atomic is only allowed for a single work piece that edits exactly one concrete file "
-                "(set owns to that one file, for example README.md); anything larger must be split")
+                "with an extension (set owns to that one file, for example README.md); folders, globs "
+                "and anything larger must be split")
     return plan
 
 

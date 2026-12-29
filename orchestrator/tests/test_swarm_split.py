@@ -249,7 +249,7 @@ class SplitGateTests(unittest.TestCase):
         self.assertIn("cover every work piece", str(cm.exception))
 
     def test_atomic_limited_to_one_concrete_file(self):
-        for owns in (["src/"], ["src/", "docs/", "tests/"], ["src/*.py"], ["src/*/a.py"], ["src/{a,b}.py"], ["src/**"]):
+        for owns in (["src/"], ["src"], ["src", "docs"], ["src/", "docs/", "tests/"], ["src/*.py"], ["src/*/a.py"], ["src/{a,b}.py"], ["src/**"]):
             with self.subTest(owns=owns):
                 with self.assertRaises(ValueError) as cm:
                     self.run_ok(plan([work("giant atomic", owns), check()], atomic=True))

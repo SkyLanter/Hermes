@@ -110,8 +110,12 @@ jobs:
           python-version: "3.12"
       - name: Run orchestrator self-loop test
         run: python -m unittest tests.test_orch_loop -v
+      # Both steps run from the repo root (no working-directory override), so the dotted
+      # module paths below resolve against the root checkout.
       - name: Run orchestrator swarm split tests
         run: python -m unittest orchestrator.tests.test_swarm_split -v
+      - name: Run review_runner API tests
+        run: python -m unittest tests.test_review_runner_api -v
   review-signature-gate-tests:
     name: review signature gate tests (workflow + merge gate)
     runs-on: ubuntu-latest

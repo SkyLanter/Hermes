@@ -826,6 +826,23 @@ class TestDispatcherParallel(unittest.TestCase):
         self.assertEqual(j1["state"], "running", "prep failure on j0 must not stop j1 launching this tick")
         self.assertEqual(len(env.running("nuc2")), 1)
 
+    def test_65e_skewed_load_wave_still_uses_both_workers(self):
+        # nuc2 has 0 running, nuc3 has 5 running, both under 92%: the wave must still give one piece
+        # to each worker instead of picking nuc2 twice and skipping the second job.
+        cfg = make_cfg(DEV2, dispatch_wait_s=0, dispatch_wait_max_s=0)
+        busy = []
+        for i in range(5):
+            b = mkjob("busy%d" % i, queued_at=900 + i)
+            b.update({"state": "running", "device": "nuc3", "key": b["id"] + "__a1",
+                      "started": time.time(), "last_progress": time.time()})
+            busy.append(b)
+        jobs = busy + [mkjob("j0", queued_at=1000), mkjob("j1", queued_at=1001)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
+        d.tick()
+        self.assertEqual(len(env.running("nuc2")), 1, "nuc2 takes one piece")
+        self.assertEqual(len(env.running("nuc3")), 6, "nuc3 takes the second piece in the same wave")
+        self.assertEqual(len(env.queued()), 0)
+
     def test_66_failed_supersede_kill_is_retried_history_recorded_once(self):
         cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}})
         j = mkjob("j1")

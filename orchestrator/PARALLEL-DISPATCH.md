@@ -115,7 +115,7 @@ forbidden Scar/Acer.
   no independent check piece, a check piece in phase 1 or with `needs: []` or with no work piece in `needs`,
   a check piece that does not cover every work piece (every work piece must be in some check's `needs` or in
   an earlier phase the check waits for), one work piece without `"atomic": true` and a reason, and
-  `"atomic": true` on anything larger than one concrete file (no folder, glob or brace).
+  `"atomic": true` on anything larger than one concrete file with an extension (no folder, glob or brace).
   A rejection is fed back to the manager as "Your previous answer was rejected: ..." so it retries.
 - `brief_text()` writes a `FILES YOU OWN: ...` line into every worker brief so the worker sees
   exactly which paths it owns (and that a check piece owns only its report path).

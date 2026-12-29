@@ -1014,14 +1014,21 @@ class D:
                 best = (key, name)
         return best[1] if best else None
 
-    def _pick_in_batch(self, c, j, extra):
-        """Same choice as pick(), counting pieces already assigned in the batch (`extra` per worker)."""
+    def _pick_in_batch(self, c, j, extra, exclude=None):
+        """Same choice as pick(), counting pieces already assigned in the batch (`extra` per worker).
+
+        `exclude` names workers already assigned in this wave, so the next job can still pick the
+        other eligible worker instead of being skipped.
+        """
+        exclude = set(exclude or ())
         order = []
         for n in [c.get("primary")] + list(c.get("balance_devices") or []) + list(c.get("difficulty_map", {}).get(j["difficulty"], [])):
             if n and n not in order:
                 order.append(n)
         best = None
         for pos, name in enumerate(order):
+            if name in exclude:
+                continue
             ok, why = self.can_take(c, name)
             if not ok:
                 continue
@@ -1735,7 +1742,7 @@ class D:
                 for j in queued:
                     if j["id"] in skipped:
                         continue
-                    name = self._pick_in_batch(c, j, extra)
+                    name = self._pick_in_batch(c, j, extra, exclude=used)
                     if not name or name in used:
                         continue
                     wave.append((j, name))

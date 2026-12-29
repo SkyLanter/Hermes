@@ -42,7 +42,8 @@ default and the 92% real-RAM gate is the only limit.
 - test_65: `DEFAULT_CFG` has no `batch_launch` key (old config value ignored); parallel waves are the default
   with a fresh reading after every launch. test_65b: old `batch_launch: false` config still runs parallel waves.
   test_65c: direct `launch_batch` flushes its START notice. test_65d: a prepare failure on one job does not
-  abort the remaining queued jobs in the same tick.
+  abort the remaining queued jobs in the same tick. test_65e: skewed load (nuc2 0 running, nuc3 5 running)
+  still gives one piece to each worker in the same wave.
 - test_89: failed pushes are tried once per job per tick, no tight retry loop.
 
 Run:
