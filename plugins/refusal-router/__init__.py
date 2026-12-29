@@ -63,6 +63,8 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
+from uuid import uuid4
 from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import urlparse
@@ -2160,7 +2162,6 @@ def llm_execution_middleware(request=None, next_call=None, session_id="", turn_i
         return through(f"active model {model}@{_host(base_url)} is not the router fallback or a trigger model", log=False)
 
     wait_s = max(1.0, _num(cfg, "all_limited_wait_s", 120) or 120)
-    last_names: list = []
 
     def to_fallback(why: str = ""):
         """Hand the call to the uncensored fallback: Hermes's own path when it already IS the active model,
@@ -2184,9 +2185,8 @@ def llm_execution_middleware(request=None, next_call=None, session_id="", turn_i
         return through("no chat messages in request")
 
     fbl = _clean(fb.get("label") or "OpenUncensored", 40)
-    attempts = 0
+    limited_passes = 0
     while True:
-        attempts += 1
         try:
             cfg = _settings()  # live-reloaded between waits (limits reset, config edits)
             fb = cfg.get("fallback") if isinstance(cfg.get("fallback"), dict) else {}
@@ -2290,19 +2290,31 @@ def llm_execution_middleware(request=None, next_call=None, session_id="", turn_i
             for n in limited_now + [h[0] for h in limit_hits]:
                 if n not in names:
                     names.append(n)
-            last_names = names
-            _log(f"{tag} WAIT pass={attempts} all providers unavailable/limited ({', '.join(names) or 'none usable'}) "
+            limited_passes += 1
+            max_passes = int(_num(cfg, "all_limited_max_passes", 3) or 0)
+            unavailable = ", ".join(names) or "none usable"
+            if max_passes > 0 and limited_passes >= max_passes:
+                _log(f"{tag} FAIL-FAST after {limited_passes} all-limited passes ({unavailable})")
+                # Hermes skips native middleware that raises before next_call.
+                # Return a terminal chat completion so the active model never runs.
+                content = (
+                    f"refusal-router: no provider available after {limited_passes} "
+                    f"{'pass' if limited_passes == 1 else 'passes'}. "
+                    f"Providers limited/unavailable: {unavailable}. "
+                    "Retry later or add a provider to the router.yaml chain."
+                )
+                message = SimpleNamespace(role="assistant", content=content, tool_calls=None,
+                                          function_call=None, refusal=None)
+                choice = SimpleNamespace(index=0, message=message, finish_reason="stop", logprobs=None)
+                return SimpleNamespace(id=f"chatcmpl-{uuid4().hex}", object="chat.completion",
+                                       created=int(time.time()), model="refusal-router",
+                                       choices=[choice], usage=None)
+            _log(f"{tag} WAIT pass={limited_passes} all providers unavailable/limited ({unavailable}) "
                  f"-> retry in {wait_s:.0f}s (no fallback to {model})")
             raise _RetryProviders("all-limited")
         except _RetryProviders as e:
-            _max_passes = int(_num(_settings(), "all_limited_max_passes", 3) or 0)
-            if _max_passes > 0 and attempts >= _max_passes:
-                _log(f"{tag} FAIL-FAST after {attempts} all-limited passes ({e}) -> clear error to caller (all_limited_max_passes={_max_passes})")
-                raise RuntimeError(
-                    f"refusal-router: no provider available after {attempts} passes ({e}); "
-                    f"providers limited/unavailable: {', '.join(last_names) or 'none usable'}. "
-                    f"Retry later or add a provider to router.yaml chain."
-                )
+            if str(e) != "all-limited":
+                limited_passes = 0
             if not _nap(wait_s):
                 _log(f"{tag} INTERRUPTED while waiting for providers ({e}) -> handed to Hermes's interruptible path")
                 return next_call(request)

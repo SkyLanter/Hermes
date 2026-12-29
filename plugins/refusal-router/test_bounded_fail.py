@@ -7,6 +7,7 @@ import os
 import pathlib
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -44,10 +45,10 @@ class BoundedFailTests(unittest.TestCase):
         )
         self.m._settings = lambda: self.cfg
 
-    def call(self):
-        return self.m.llm_execution_middleware(
+    def call(self, runner=None, terminal=None):
+        return (runner or self.m.llm_execution_middleware)(
             request={"messages": [{"role": "user", "content": "hi"}], "model": "fb"},
-            next_call=lambda req=None: "native",
+            next_call=terminal or (lambda req=None: "native"),
             model=self.cfg["fallback"]["model"],
             base_url="https://api.openuncensored.com/v1",
             api_mode="chat_completions",
@@ -59,35 +60,58 @@ class BoundedFailTests(unittest.TestCase):
         self.assertEqual(self.m.DEFAULTS["all_limited_max_passes"], 3)
 
     def test_all_limited_fails_fast_with_clear_error(self):
-        with self.assertRaises(RuntimeError) as ctx:
-            self.call()
-        msg = str(ctx.exception)
+        response = self.call()
+        msg = response.choices[0].message.content
         self.assertIn("refusal-router", msg)
         self.assertIn("3 passes", msg)
-        self.assertIn("p", msg)
+        self.assertIn("limited/unavailable: p.", msg)
         self.assertEqual(len(self.attempts), 3)
         self.assertEqual(len(self.naps), 2)
         self.assertTrue(all(n == 5 for n in self.naps))
-        log = open(self.m.LOG_FILE, encoding="utf-8").read()
+        log = self.m.LOG_FILE.read_text(encoding="utf-8")
         self.assertIn("FAIL-FAST after 3 all-limited passes", log)
 
     def test_max_passes_one_never_waits(self):
         self.cfg["all_limited_max_passes"] = 1
-        with self.assertRaises(RuntimeError):
-            self.call()
+        self.assertIn("after 1 pass.", self.call().choices[0].message.content)
         self.assertEqual(len(self.attempts), 1)
         self.assertEqual(len(self.naps), 0)
 
     def test_zero_means_unlimited_and_interrupt_hands_to_next_call(self):
         self.cfg["all_limited_max_passes"] = 0
-        self.m._nap = lambda s: False
+        self.m._nap = Mock(side_effect=[True, True, True, True, False])
         out = self.call()
         self.assertEqual(out, "native")
-        self.assertEqual(len(self.attempts), 1)
+        self.assertEqual(len(self.attempts), 5)
+
+    def test_missing_chain_resets_consecutive_passes(self):
+        self.cfg["all_limited_max_passes"] = 2
+        chain = self.m._resolve_chain(self.cfg, "s1")
+        self.m._resolve_chain = Mock(side_effect=[chain, [], chain, chain])
+        self.assertIn("2 passes", self.call().choices[0].message.content)
+        self.assertEqual(self.naps, [5, 5, 5])
+        self.assertEqual(len(self.attempts), 3)
+
+    @unittest.skipUnless(importlib.util.find_spec("hermes_cli"), "requires Hermes agent on PYTHONPATH")
+    def test_real_execution_runner_stops_before_active_model(self):
+        from hermes_cli.middleware import run_llm_execution_middleware
+
+        terminal = Mock()
+        with patch("hermes_cli.plugins._delivery_manager") as delivery:
+            manager = delivery.return_value
+            manager._middleware = {"llm_execution": [self.m.llm_execution_middleware]}
+            response = self.call(run_llm_execution_middleware, terminal)
+            terminal.assert_not_called()
+            manager._report_hook_failure.assert_not_called()
+        self.assertEqual(response.object, "chat.completion")
+        choice, = response.choices
+        self.assertEqual(choice.finish_reason, "stop")
+        self.assertEqual(choice.message.role, "assistant")
+        self.assertIn("no provider available after 3 passes", choice.message.content)
 
     def test_router_yaml_is_bounded(self):
         import re
-        text = open(os.path.join(HERE, "router.yaml"), encoding="utf-8").read()
+        text = (pathlib.Path(HERE) / "router.yaml").read_text(encoding="utf-8")
         wait = re.search(r"^all_limited_wait_s:\s*(\d+)", text, re.M)
         passes = re.search(r"^all_limited_max_passes:\s*(\d+)", text, re.M)
         self.assertIsNotNone(wait)
