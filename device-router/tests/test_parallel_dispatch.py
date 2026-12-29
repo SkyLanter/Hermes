@@ -1398,6 +1398,75 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         self.assertEqual(len(env.running()), 0, "a late reply is discarded, not used to launch")
         self.assertEqual(len(env.queued()), 1)
 
+    def test_97_batch_launch_wait_loop_stops_when_stop_file_appears_mid_wait(self):
+        cfg = make_cfg(DEV2, batch_launch=True, dispatch_wait_s=0.01, dispatch_wait_max_s=2.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 95})
+        calls = {"n": 0}
+
+        def report_and_stop(name, dev):
+            calls["n"] += 1
+            if calls["n"] >= 3:
+                (env.tmp / "base" / "STOP").write_text("stop", encoding="utf-8")
+            return {"worker_alive": True, "ram": 95 if calls["n"] <= 2 else 50,
+                    "at": time.time(), "pending": []}
+
+        env.patch("report", report_and_stop)
+        t0 = time.time()
+        d.tick()
+        self.assertEqual(len(env.running()), 0, "batch path must not launch after STOP appears during the wait")
+        self.assertEqual(len(env.queued()), 1)
+        self.assertLess(time.time() - t0, 1.0, "STOP ends the batch wait loop at once")
+
+    def test_98_batch_launch_honors_enabled_false_mid_wait(self):
+        cfg = make_cfg(DEV2, batch_launch=True, dispatch_wait_s=0.01, dispatch_wait_max_s=2.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 95})
+        calls = {"rep": 0, "off": False}
+
+        def cfg_live():
+            c2 = copy.deepcopy(cfg)
+            if calls["off"]:
+                c2["enabled"] = False
+            return c2
+
+        def report_and_flip(name, dev):
+            calls["rep"] += 1
+            if calls["rep"] >= 3:
+                calls["off"] = True
+                return {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}
+            return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": []}
+
+        env.patch("cfg", cfg_live)
+        env.patch("report", report_and_flip)
+        t0 = time.time()
+        d.tick()
+        self.assertEqual(len(env.running()), 0, "batch path must honor enabled:false mid-wait")
+        self.assertEqual(len(env.queued()), 1)
+        self.assertLess(time.time() - t0, 1.0, "kill switch ends the batch wait at once")
+
+    def test_99_bounded_midwait_timeout_marks_worker_down_and_does_not_pile_threads(self):
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=0.3)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 95})
+        calls = {"nuc2": 0, "nuc3": 0}
+
+        def report_slow(name, dev):
+            calls[name] += 1
+            if name == "nuc2" and calls[name] >= 2:
+                time.sleep(0.8)
+                return {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}
+            return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": []}
+
+        env.patch("report", report_slow)
+        t0 = time.time()
+        d.tick()
+        self.assertLess(time.time() - t0, 0.9, "slow mid-wait reply must not stall the tick")
+        self.assertIn("nuc2", d.down_since, "a timed-out mid-wait worker is marked down")
+        self.assertEqual(calls["nuc2"], 2, "the timed-out worker is not re-submitted while its thread is still running")
+        self.assertEqual(len(env.running()), 0)
+        self.assertEqual(len(env.queued()), 1)
+
 
 if __name__ == "__main__":
     print("dispatcher copy:", STAGED)

@@ -1593,6 +1593,11 @@ class D:
         if wait_candidates:
             names = [n for n in names
                      if str(n).lower() not in FORBIDDEN_DEVICES and not self.is_head(n, c["devices"].get(n, {}))]
+        inflight = getattr(self, "_report_inflight", None)
+        if inflight is None:
+            inflight = set()
+            self._report_inflight = inflight
+        names = [n for n in names if n not in inflight]  # never re-submit a still-running slow read
         for n, d in c["devices"].items():
             if d.get("disabled"):
                 self.reports.pop(n, None)  # never keep a stale reading for a disabled device
@@ -1607,10 +1612,26 @@ class D:
         elif timeout_s is not None:
             # Bounded read: do not wait past timeout_s; unfinished replies are ignored, not applied.
             ex = ThreadPoolExecutor(max_workers=len(names))
+            futs = {}
             try:
-                futs = [ex.submit(_one, n) for n in names]
-                done, _pending = wait_futures(futs, timeout=max(0.0, float(timeout_s)))
-                got = [f.result() for f in futs if f in done]
+                for n in names:
+                    futs[ex.submit(_one, n)] = n
+                done, pending = wait_futures(list(futs), timeout=max(0.0, float(timeout_s)))
+                got = []
+                for f in done:
+                    try:
+                        got.append(f.result())
+                    except Exception:
+                        got.append((futs[f], None))
+                for f in pending:
+                    n = futs[f]
+                    # Timed-out worker: mark it down so later wait passes skip it, and keep it in the
+                    # in-flight set until its thread actually returns so threads never pile up.
+                    self.down_since.setdefault(n, time.time())
+                    self.reports.pop(n, None)
+                    getattr(self, "dropped_reports", set()).discard(n)
+                    inflight.add(n)
+                    f.add_done_callback(lambda _f, _n=n: inflight.discard(_n))
             finally:
                 ex.shutdown(wait=False, cancel_futures=True)
         elif len(names) > 1:
@@ -1753,7 +1774,23 @@ class D:
         deadline = time.monotonic() + wait_max
         launches = 0
         failed_ids = set()
+        base_cfg = c
+
+        def live_cfg():
+            # Same live config re-read as the one-at-a-time path: a device removed, disabled or given a
+            # lower gate during the wait takes effect at once; STOP/PAUSED/enabled:false stops launches.
+            if not live_cfg_from_file:
+                return base_cfg
+            try:
+                live = cfg()
+            except Exception:
+                return base_cfg
+            return live if isinstance(live, dict) else base_cfg
+
         while True:
+            c = live_cfg()
+            if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
+                return launches
             queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
                             key=lambda x: x.get("queued_at", 0))
             if not queued:
@@ -1765,6 +1802,9 @@ class D:
             for j in queued:
                 if j["id"] in failed_ids:
                     continue  # a push that already failed this tick waits for the next tick, no tight retry
+                c = live_cfg()
+                if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
+                    return launches
                 name = self._pick_in_batch(c, j, extra)
                 if not name:
                     continue
