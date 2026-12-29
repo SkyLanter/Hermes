@@ -345,7 +345,7 @@ class CapsAndErrors(unittest.TestCase):
         self.assertEqual(res.rounds, 3)
         self.assertEqual(h.merges, [(33, SHA2)])
         self.assertIn(("review", DEEPSEEK, SHA2, 2), h.events)
-        self.assertTrue(any(e[:3] == ("review", OPUS, SHA2) for e in h.events))
+        self.assertTrue(any(e[:3] == ("review", SONNET, SHA2) for e in h.events))
         self.assertGreaterEqual(
             [e for e in h.events if e[0] == "resolve"].count(("resolve", 33)), 2)
 
@@ -2149,6 +2149,7 @@ class HardeningTests(unittest.TestCase):
                 max_fix_rounds=2,
                 write_report=lambda line: None,
                 state_file=state_file,
+                run_predone=lambda *a: review_loop.PredoneOutcome(True, "ready"),
             )
             res = loop.run()
             self.assertEqual(res.status, "failed")
@@ -2181,6 +2182,7 @@ class HardeningTests(unittest.TestCase):
             merge=lambda pr, sha: SHA1,
             max_fix_rounds=2,
             write_report=lambda line: None,
+            run_predone=lambda *a: review_loop.PredoneOutcome(True, "ready"),
         )
         res = loop.run()
         self.assertEqual(res.status, "failed")
