@@ -419,9 +419,6 @@ class AtomicWriteTests(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in home.iterdir()), ["gateway_state.json"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 class WriteFailureAndOwnerTests(unittest.TestCase):
     def _snapshot(self, home, pid=4242):
         return {"pid": pid, "gateway_state": "running", "hermes_home": str(home),
@@ -434,11 +431,14 @@ class WriteFailureAndOwnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             snap = self._snapshot(home)
+            calls = []
             def boom(path, record):
+                calls.append(path)
                 raise OSError("locked")
             got = m.served_profiles_for_identify(
                 home, snapshot=snap, live_pid_check=lambda s: s["pid"], write_fn=boom)
             self.assertEqual(got, ["default", "work"])
+            self.assertEqual(len(calls), 1, "write_fn must be attempted before falling back")
 
     def test_backfill_refuses_when_disk_pid_differs_from_snapshot(self):
         import tempfile
@@ -455,3 +455,7 @@ class WriteFailureAndOwnerTests(unittest.TestCase):
                 home, snapshot=snap, live_pid_check=lambda s: s["pid"])
             self.assertIsNone(got)
             self.assertNotIn("served_profiles", json.loads(path.read_text(encoding="utf-8")))
+
+
+if __name__ == "__main__":
+    unittest.main()
