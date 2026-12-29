@@ -801,7 +801,7 @@ class TestDispatcherParallel(unittest.TestCase):
             self.assertNotIn("BATCH-PASS", logf.read_text(encoding="utf-8"),
                              "default one-at-a-time mode must not run the batch path")
 
-    def test_66_failed_supersede_kill_is_retried_history_recorded_once(self):
+    def test_66_failed_supersede_kill_blocks_launch_until_kill_succeeds(self):
         cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}})
         j = mkjob("j1")
         j["key"] = "j1__a0"
@@ -821,21 +821,49 @@ class TestDispatcherParallel(unittest.TestCase):
 
         def push(name, dev, key, src):
             pushes["n"] += 1
-            if pushes["n"] == 1:
-                return False
             env.pushes.append((name, key))
             return True
 
         env.patch("kill_pid", fake_kill)
         env.patch("push_brief", push)
         d.tick()
-        self.assertEqual(len(env.running()), 0, "first push failed, job stays queued")
+        self.assertEqual(len(env.running()), 0, "kill failed, launch is blocked")
+        self.assertEqual(pushes["n"], 0, "no brief pushed while the old attempt may still run")
         d.tick()
-        self.assertEqual(len(env.running()), 1, "job launches on the next tick")
-        self.assertEqual(kills["n"], 2, "a failed kill is retried on the next launch attempt")
+        self.assertEqual(len(env.running()), 1, "job launches once the kill succeeds")
+        self.assertEqual(kills["n"], 2, "the failed kill is retried on the next pass")
+        self.assertEqual(pushes["n"], 1)
         sup = [h for h in d.jobs["j1"]["history"] if h.get("event") == "superseded"]
         self.assertEqual(len(sup), 1, "superseded history recorded once")
         self.assertEqual(d.jobs["j1"].get("superseded_key"), "j1__a0")
+
+    def test_67_falsy_kill_return_blocks_launch_even_when_push_would_succeed(self):
+        cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}})
+        j = mkjob("j2")
+        j["key"] = "j2__a0"
+        env = DispEnv()
+        self.addCleanup(env.restore)
+        rep = FakeReports({"nuc2": 50})
+        d = env.install(cfg, [j], rep)
+        d.live_pid = lambda job: 4242
+        kills = {"n": 0}
+        pushes = {"n": 0}
+
+        def fake_kill(dev, pid):
+            kills["n"] += 1
+            return False  # falsy return is treated as a failed kill
+
+        def push(name, dev, key, src):
+            pushes["n"] += 1
+            env.pushes.append((name, key))
+            return True
+
+        env.patch("kill_pid", fake_kill)
+        env.patch("push_brief", push)
+        d.tick()
+        self.assertEqual(len(env.running()), 0, "falsy kill blocks the launch")
+        self.assertEqual(pushes["n"], 0, "push is never attempted while the old attempt is alive")
+        self.assertEqual(kills["n"], 1)
 
 
 

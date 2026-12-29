@@ -22,6 +22,7 @@ def _install_stubs():
     rr.busy = lambda p: False
     rr.unsupported = lambda *a, **k: False
     rr.launch = lambda *a, **k: None
+    rr.command = lambda *a, **k: (["echo"], "")
     sys.modules.setdefault("review_gate", rg)
     sys.modules.setdefault("review_runner", rr)
 
@@ -99,10 +100,43 @@ class Dec26OrchestratorRulesTests(unittest.TestCase):
 
     def test_prompt_lists_one_line_per_enabled_rule(self):
         orch = load_orch()
-        text = "\n".join("- " + str(r["prompt"]) for r in orch.ORCH_RULES.values()
-                          if r.get("enabled", True) and r.get("prompt"))
+        text = orch.ORCH_RULES_PROMPT
         self.assertIn("real test proves it", text)
         self.assertEqual(len(text.splitlines()), len(EXPECTED_KEYS))
+
+    def test_rule_prompt_with_braces_does_not_break_format(self):
+        orch = load_orch()
+        rules = {"r": {"enabled": True, "prompt": "use {x} and } braces"}}
+        block = orch.build_rules_prompt(rules)
+        rendered = ("RULES:\n" + block).format(max=1, kinds="k", instruction="i", recent="r", error="")
+        self.assertIn("use {x} and } braces", rendered)
+
+    def test_disabled_rule_is_excluded_from_prompt(self):
+        orch = load_orch()
+        rules = {"on": {"enabled": True, "prompt": "keep me"},
+                 "off": {"enabled": False, "prompt": "drop me"}}
+        block = orch.build_rules_prompt(rules)
+        self.assertIn("keep me", block)
+        self.assertNotIn("drop me", block)
+
+    def test_malformed_rules_json_warns_and_falls_back(self):
+        orch = load_orch()
+        import tempfile, io, contextlib
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "orchestrator-rules.json"
+            f.write_text("{not valid json", encoding="utf-8")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rules = orch.load_orch_rules(f)
+        self.assertIn("ORCH-RULES-WARN", err.getvalue())
+        self.assertEqual(list(rules.keys()), EXPECTED_KEYS)
+
+    def test_orch_rules_prompt_is_built_from_config(self):
+        orch = load_orch()
+        rules = json.loads(RULES_PATH.read_text(encoding="utf-8"))["rules"]
+        for key in EXPECTED_KEYS:
+            self.assertIn(rules[key]["prompt"], orch.ORCH_RULES_PROMPT, key)
+        self.assertIn("device router owns the 92% RAM gate", orch.PROMPT)
 
     def test_source_section_lists_seven_rules(self):
         # The config must stay one to one with the Obsidian section it encodes.

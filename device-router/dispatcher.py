@@ -134,6 +134,16 @@ def log(m):
         pass
 
 
+_MAX_LOOPS_WARNED = False
+
+
+def _warn_max_loops_once():
+    global _MAX_LOOPS_WARNED
+    if not _MAX_LOOPS_WARNED:
+        _MAX_LOOPS_WARNED = True
+        log("REVIEW-CONFIG max_loops is not used: fail-fast needs-fix has no fix loop")
+
+
 def lj(p, d):
     try:
         return json.loads(Path(p).read_text(encoding="utf-8"))
@@ -1067,15 +1077,19 @@ class D:
         need_kill = bool(old_key and j.get("state") != "running" and old_key != new_key)
         need_record = need_kill and j.get("superseded_key") != old_key
         if need_kill:
-            # Retry replaces: kill any still-live previous attempt. The kill is retried on every launch
-            # while the old key is being replaced, even if a previous kill failed.
+            # Retry replaces: kill any still-live previous attempt. A failed kill blocks the launch
+            # (returns None) so the old and new attempts can never run at once; the kill is retried
+            # on the next pass while the old key is still being replaced.
             try:
                 old_j = dict(j); old_j["key"] = old_key
                 pid = self.live_pid(old_j)
                 if pid:
-                    kill_pid(c.get("devices", {}).get(j.get("device"), {}), pid)
+                    if not kill_pid(c.get("devices", {}).get(j.get("device"), {}), pid):
+                        log(f"SUPERSEDE-KILL-FAIL {j['id']}: old pid {pid} not killed; launch blocked")
+                        return None
             except Exception as e:
                 log(f"SUPERSEDE-KILL-ERR {j['id']}: {e!r}")
+                return None
         if need_record:
             # Mark it superseded in status.json and history once per old key.
             j["superseded_key"] = old_key
@@ -1389,6 +1403,9 @@ class D:
                 j["history"].append({"t": time.time(), "event": "done", "device": name})
                 self.mark_attempt(j, j["key"], "done", {"ended": time.time()})
                 j["state"] = "needs-review" if j["review"] else "done"
+                pending = getattr(self, "dead_pending", None)
+                if isinstance(pending, dict):
+                    pending.pop(j.get("key") or j["id"], None)
                 log(f"DONE {j['id']} on {name} in {int(j['ended'] - j['started'])}s -> {j['state']}")
                 slack(c, f"[device-router] DONE {j['title']} on {name.upper()} in {int((j['ended'] - j['started']) / 60)} min"
                          + (" - waiting for Hermes self-review" if j["review"] else "") + f"\nResult: C:\\AI\\shared\\jobs\\{j['id']}", j)
@@ -1396,24 +1413,25 @@ class D:
             elif is_dead_dispatch(st, js.get("exit"), out):
                 # Fail fast: the gateway-down signature gets state needs-fix on the first dead attempt,
                 # but only after a short grace so a lagging or failed result pull is not treated as final.
+                pkey = j.get("key") or j["id"]
                 pending = getattr(self, "dead_pending", None)
                 if not isinstance(pending, dict):
                     pending = {}
                     self.dead_pending = pending
-                first = pending.setdefault(j["id"], time.time())
+                first = pending.setdefault(pkey, time.time())
                 grace = float(c.get("dead_confirm_s", NEEDS_FIX_CONFIRM_S))
                 if time.time() - first < grace:
                     log(f"DEAD-CONFIRM-WAIT {j['id']} on {name}: exit {js.get('exit')} no output yet; "
                         f"re-pulling results for {int(grace)}s before needs-fix")
                     continue
-                pending.pop(j["id"], None)
+                pending.pop(pkey, None)
                 self.mark_needs_fix(c, j, st, js.get("exit"))
             else:
                 # A live/ordinary failure clears the dead-dispatch grace timer so a later dead
-                # attempt on the same job id gets its own full grace window.
+                # attempt on the same job gets its own full grace window.
                 pending = getattr(self, "dead_pending", None)
                 if isinstance(pending, dict):
-                    pending.pop(j["id"], None)
+                    pending.pop(j.get("key") or j["id"], None)
                 self.mark_attempt(j, j["key"], "failed", {"exit": js.get("exit"), "ended": time.time()})
                 self.requeue(c, j, f"{st} exit={js.get('exit')}" + ("" if out else " (no output)"))
 
@@ -1475,7 +1493,7 @@ class D:
 
     def apply_review(self, c, rc_cfg, j, d, reviewer, out):
         if int((rc_cfg or {}).get("max_loops", 0) or 0) > 0:
-            log("REVIEW-CONFIG max_loops is not used: fail-fast needs-fix has no fix loop")
+            _warn_max_loops_once()
         score = int(re.findall(r"SCORE:\s*(\d+)", out)[-1])
         (d / "review.md").write_text(f"Reviewer: {reviewer}\n\n{out}", encoding="utf-8")
         j["history"].append({"t": time.time(), "event": "review", "reviewer": reviewer, "score": score})
@@ -1545,7 +1563,7 @@ class D:
         if not rc_cfg.get("enabled"):
             return
         if int(rc_cfg.get("max_loops", 0) or 0) > 0:
-            log("REVIEW-CONFIG max_loops is not used: fail-fast needs-fix has no fix loop")
+            _warn_max_loops_once()
         pass_score = float(rc_cfg.get("pass_score", 9))
         min_loops = int(rc_cfg.get("min_loops", 5))
         for j in [x for x in self.jobs.values() if x["state"] == "needs-review"]:

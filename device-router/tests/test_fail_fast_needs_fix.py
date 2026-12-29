@@ -206,7 +206,7 @@ class TestFailFast(unittest.TestCase):
         d.collect(cfg)
         self.assertEqual(j["state"], "running", "first sight of the dead signature waits for the pull grace")
         self.assertEqual(j["retries"], 0, "no requeue during the grace either")
-        d.dead_pending[j["id"]] = time.time() - 60
+        d.dead_pending[j["key"]] = time.time() - 60
         d.collect(cfg)
         self.assertEqual(j["state"], "needs-fix")
 
@@ -223,7 +223,7 @@ class TestFailFast(unittest.TestCase):
         d.collect(cfg)
         self.assertEqual(j["state"], "queued", "output showed up inside the grace, so it is a normal failure requeue")
         self.assertNotIn("needs_fix", j)
-        self.assertNotIn(j["id"], d.dead_pending, "the grace timer is cleared when the job recovers")
+        self.assertNotIn(j["key"], d.dead_pending, "the grace timer is cleared when the job recovers")
         # a later dead sighting on the same id gets a fresh grace window
         j["state"] = "running"
         d.reports["nuc2"]["jobs"][j["key"]] = {"state": "failed", "exit": 1}
@@ -237,11 +237,33 @@ class TestFailFast(unittest.TestCase):
         env, d = self.make([j])
         cfg = make_cfg()
         cfg["dead_confirm_s"] = 0
-        d.dead_pending[j["id"]] = time.time() - 60
+        d.dead_pending[j["key"]] = time.time() - 60
         d.collect(cfg)
         self.assertEqual(j["state"], "needs-fix")
         self.assertFalse(hasattr(d, "mark_avoid"), "no avoid mark path: routing uses the live RAM reading only")
         self.assertFalse(hasattr(d, "avoided"))
+
+    def test_dead_dispatch_grace_is_per_attempt_key(self):
+        j = running_job("j-attempt")
+        env, d = self.make([j])
+        cfg = make_cfg()
+        cfg["dead_confirm_s"] = 30
+        d.collect(cfg)
+        self.assertIn(j["key"], d.dead_pending, "first dead sighting records the attempt key")
+        out = env.tmp / "shared" / "j-attempt" / "output.txt"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text("done work\n", encoding="utf-8")
+        d.reports["nuc2"]["jobs"][j["key"]] = {"state": "done", "exit": 0}
+        d.collect(cfg)
+        self.assertNotIn(j["key"], d.dead_pending, "done clears the grace timer for that attempt")
+        j["state"] = "running"
+        j["key"] = "j-attempt__a2"
+        if out.exists():
+            out.unlink()
+        d.reports["nuc2"]["jobs"][j["key"]] = {"state": "failed", "exit": 1}
+        d.collect(cfg)
+        self.assertEqual(j["state"], "running", "a new attempt gets its own grace window")
+        self.assertIn(j["key"], d.dead_pending)
 
     def test_second_collect_does_not_burn_another_attempt(self):
         j = running_job("j-dead2")
