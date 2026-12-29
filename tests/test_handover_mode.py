@@ -131,6 +131,29 @@ try:
     gbad = [(c, hm.check_command(c)) for c in good if not hm.check_command(c)[0]]
     bbad = [(c, hm.check_command(c)) for c in bad if hm.check_command(c)[0]]
     check("T3a_command_accepts_real_checks", not gbad, str(gbad))
+    more_good = ["cargo fmt --check", "python -X utf8 check.py", "python -W ignore check.py", "npm test"]
+    mg = [(c, hm.check_command(c)) for c in more_good if not hm.check_command(c)[0]]
+    more_bad2 = ["python -X a.py -c \"print(1)\"", "python -W ignore -c \"print(1)\"", "node --eval=1 x.js",
+                 "node -e=1 x.js", "git diff --exit-code --output=out.txt", "cargo fmt", "cargo fmt --"]
+    mb2 = [(c, hm.check_command(c)) for c in more_bad2 if hm.check_command(c)[0]]
+    check("T3e_guard_closes_value_flags_eval_equals_output_and_cargo_fmt", not mg and not mb2, str(mg + mb2))
+    check("T2e_manager_prompt_documents_check_fields",
+          all(x in orch.PROMPT for x in ("check_command", "checkout", "keep_true")))
+    good_plan = {"subagents": [{"piece": "do x", "done_means": "`python check.py` passes", "kind": "coding",
+                                "phase": 1, "check_command": "python check.py", "checkout": "C:/proj"}]}
+    vp = orch.validate(good_plan)
+    check("T2f_validate_accepts_coding_piece_with_command_and_checkout",
+          vp["subagents"][0]["check_command"] == "python check.py" and vp["subagents"][0]["checkout"] == "C:/proj", vp)
+    for label, bad_plan in (("no_command", {"subagents": [{"piece": "do x", "done_means": "proof", "kind": "coding",
+                                                            "phase": 1, "checkout": "C:/proj"}]}),
+                            ("no_checkout", {"subagents": [{"piece": "do x", "done_means": "`python check.py` passes",
+                                                             "kind": "coding", "phase": 1,
+                                                             "check_command": "python check.py"}]})):
+        try:
+            orch.validate(bad_plan)
+            check("T2g_validate_refuses_coding_piece_" + label, False, "accepted")
+        except ValueError as exc:
+            check("T2g_validate_refuses_coding_piece_" + label, "needs" in str(exc), str(exc))
     check("T3b_command_refuses_print_only_chains_inline", not bbad, str(bbad))
     more_bad = ["test -f", "[ -f ]", "python -m pip install requests", "py -m pip --version",
                 "python -m venv .v"]
@@ -203,8 +226,8 @@ try:
             (d / "check.py").write_text(f"import sys\nsys.exit({int(check_exit)})\n", encoding="utf-8")
         return d
 
-    contract_brief = "YOUR PIECE: do x\n" + BRIEF + "\nVERDICT LINE: Verdict: PASS\n"
-    checkout_brief = contract_brief + "\nCheckout: {dir}\n"
+    contract_brief = "YOUR PIECE: do x\n" + BRIEF + "\nCheckout: {dir}\nVERDICT LINE: Verdict: PASS\n"
+    checkout_brief = contract_brief
     old_brief = "YOUR PIECE: do x\nVERDICT LINE: Verdict: PASS\n"
     check("T5a_gate_accepts_full_contract", orch.check_result_content(job("j1", contract_brief, GOOD_RESULT)) == (True, "ok"),
           orch.check_result_content(job("j1", contract_brief, GOOD_RESULT)))
@@ -234,15 +257,24 @@ try:
     r = orch.check_result_content(job("j9", checkout_brief, GOOD_RESULT, check_exit=None))
     check("T5i_gate_refuses_a_check_that_cannot_run",
           r[0] is False and ("could not run" in r[1] or "did not pass when run again" in r[1]), r)
-    # No Checkout line: the gate never runs a worker-chosen command on the orchestrator host.
-    r = orch.check_result_content(job("j9b", contract_brief, GOOD_RESULT, check_exit=1))
-    check("T5n_no_checkout_line_means_no_command_run_on_orchestrator_host", r == (True, "ok"), r)
-    # With a Checkout line the passing run is cached for the same result and brief.
+    # No Checkout line: the gate fails closed, it never runs a worker-chosen command on the orchestrator host.
+    r = orch.check_result_content(job("j9b", contract_brief.replace("Checkout: {dir}\n", ""), GOOD_RESULT, check_exit=1))
+    check("T5n_no_checkout_line_fails_closed", r[0] is False and "Checkout" in r[1], r)
+    # A Checkout line naming a folder that does not exist also fails closed.
+    r = orch.check_result_content(job("j9d", contract_brief.replace("{dir}", str(SCRATCH / "no_such_dir")), GOOD_RESULT, check_exit=0))
+    check("T5p_missing_checkout_folder_fails_closed", r[0] is False and "Checkout" in r[1], r)
+    # No cache file is written in the job folder, so a forged cache cannot skip the re-run.
     d9c = job("j9c", checkout_brief, GOOD_RESULT, check_exit=0)
     r1 = orch.check_result_content(d9c)
     r2 = orch.check_result_content(d9c)
-    check("T5o_passing_checkout_run_is_cached", r1 == (True, "ok") and r2 == (True, "ok")
-          and (d9c / ".contract_cache.json").exists(), (r1, r2))
+    check("T5o_no_cache_file_and_rerun_each_time", r1 == (True, "ok") and r2 == (True, "ok")
+          and not (d9c / ".contract_cache.json").exists(), (r1, r2))
+    # The contract comes from the saved plan, not from a brief.md file in the job folder.
+    d9e = job("j9e", "YOUR PIECE: do x\nVERDICT LINE: Verdict: PASS\n", GOOD_RESULT, check_exit=0)
+    plan_b = {"stem": "j9e", "piece": "do x", "kind": "coding", "done_means": "`python check.py` passes",
+              "check_command": "python check.py", "keep_true": False, "checkout": str(d9e)}
+    r = orch.check_result_content(d9e, brief_text=orch.plan_brief_text(plan_b))
+    check("T5q_contract_rebuilt_from_plan_not_from_brief_file", r == (True, "ok"), r)
 
     # T5 review result content: zero-fail counts and marker mentions are not contract failures
     zero = GOOD_RESULT.replace("Verdict: PASS\n", "- `python tests/test_handover_mode.py` -> exit 0, \"TOTAL 38 PASSED 38 FAILED 0\"\n\nVerdict: PASS\n")

@@ -95,7 +95,7 @@ Constraints: what must stay as it is, and what you decided
 Done when: one plain command in code marks that fails in the project as it is today and passes once the work is right (a test by its name, such as `pytest tests/test_name.py::test_it`, or a committed script; never echo, printf, cat, shell chains or inline scripts)
 Evidence: how each point is shown
 Known facts: the request's own words, plus what you found and in which file
-Before you change anything, run the Done when command as the project stands. If it already passes, change nothing: write "Verdict: FAIL: Done when already passes before work, no failing check" unless the goal is to keep something true, then add the brief line `Keep: yes` and say what is already true.
+Before you change anything, run the Done when command as the project stands. If it already passes, change nothing: write "Verdict: FAIL: Done when already passes before work, no failing check" unless the goal is to keep something true, then the brief carries the line `Keep: yes` (the manager sets it, not the worker) and say what is already true.
 After the work, run the same command again and write these two lines: "Check run: <the command>" and "Check result: FAIL before, PASS after". Write "Check result: PASS before, kept PASS after" only for a goal that has to stay true."""
 
 VERDICT_LINE = ('VERDICT LINE: include a standalone line "Verdict: PASS" in result.md ONLY if every requirement in DONE MEANS '
@@ -186,6 +186,11 @@ def check_command(cmd):
                 used_m = True
                 i += 2
                 break
+            if a in ("-X", "-W"):
+                if i + 1 >= len(rest):
+                    return False, f"Done when command uses {a} with no value"
+                i += 2
+                continue
             if a in SAFE_PY_FLAGS:
                 i += 1
                 continue
@@ -198,12 +203,14 @@ def check_command(cmd):
     elif prog == "cargo":
         if not rest or rest[0].lower() not in CARGO_ALLOWED:
             return False, "Done when cargo command is not a read-only check (cargo test, check, build, clippy, bench or fmt)"
+        if rest[0].lower() == "fmt" and "--check" not in rest:
+            return False, "Done when cargo fmt rewrites files (use cargo fmt --check)"
     elif prog == "go":
         if not rest or rest[0].lower() not in GO_ALLOWED:
             return False, "Done when go command is not a read-only check (go test, vet or build)"
     elif prog == "node":
         for a in rest:
-            if a.lower() in NODE_FLAGS_DENY:
+            if a.lower().split("=")[0] in NODE_FLAGS_DENY:
                 return False, f"Done when command is an inline script (node {a})"
         files = [a for a in rest if not a.startswith("-")]
         if not files or not files[0].lower().endswith((".js", ".mjs", ".cjs")):
@@ -221,6 +228,8 @@ def check_command(cmd):
             return False, f"Done when command writes with git (git {sub})"
         if sub not in GIT_PRINT:
             return False, f"Done when git command is not on the read-only allowlist (git {sub})"
+        if any(a.lower().startswith("--output") for a in rest):
+            return False, "Done when git command writes a file (--output)"
         if "--exit-code" not in rest and "--verify" not in rest:
             return False, f"Done when command only prints git output (git {sub})"
     elif prog == "test" or prog == "[":
@@ -400,8 +409,10 @@ def _cli(argv):
             runner = None
         else:
             co = a.checkout or checkout_from_brief(btxt)
-            run_dir = Path(co) if co and Path(co).is_dir() else d
-            runner = lambda cmd: run_check_command(cmd, run_dir)
+            if not co or not Path(co).is_dir():
+                print(_json.dumps({"ok": False, "reason": "no existing Checkout folder; pass --checkout or add a Checkout: line (or use --no-run)"}))
+                return 1
+            runner = lambda cmd: run_check_command(cmd, Path(co))
         ok, why = enforce_contract(rtxt, btxt, runner=runner)
         print(_json.dumps({"ok": ok, "reason": why}))
         return 0 if ok else 1

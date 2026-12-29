@@ -120,7 +120,7 @@ One source per number; every copy in a doc, test or PR body must match the sourc
 | Reviewer SHA length | full 40 chars | `skills/code-review-loop/SKILL.md` |
 | Severity levels | 4 (P0 to P3), only P0/P1 blocking | `skills/code-review-loop/SKILL.md` |
 | Fix-and-re-run bound | 2 rounds per finding | `skills/code-review-loop/SKILL.md` |
-| Repo test total | 135 (25 + 55 + 21 + 34) | test files in section 8 |
+| Repo test total | 154 (26 + 68 + 21 + 39) | test files in section 8 |
 
 ## 7. Risks and rollback
 

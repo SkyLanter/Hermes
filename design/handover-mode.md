@@ -111,7 +111,7 @@ machine and no network.
 | Print-only programs refused | 10 (`echo`, `printf`, `cat`, `true`, `false`, `:`, `yes`, `pwd`, `ls`, `dir`) | `PRINT_ONLY` |
 | Accepted Check result prefixes | 2 (`FAIL before, PASS after`; `PASS before, kept PASS after`) | `CHECK_RESULT_OK_RE` |
 | Exit code of the CLI | 0 ok, 1 gate refused, 2 usage | `_cli` |
-| Repo checks in this suite | 55 | `tests/test_handover_mode.py` |
+| Repo checks in this suite | 68 | `tests/test_handover_mode.py` |
 
 ## 7. Review response (PR #3 body review at f0c4d11)
 
@@ -135,7 +135,7 @@ machine and no network.
 
 ## 8. Acceptance criteria
 
-- [x] Contract lines, marker, refusal rules and the gate are implemented as specced and covered by 55
+- [x] Contract lines, marker, refusal rules and the gate are implemented as specced and covered by 68
       repo checks.
 - [x] A brief without the marker keeps old behavior.
 - [x] One fixed acknowledgement line on new handoffs only.
@@ -199,10 +199,11 @@ machine and no network.
   ...) are refused. T3e covers the bypass list from the review.
 - P1-2 / P1-A gate location: the gate runs the check only in the checkout named by the brief's
   `Checkout:` line (`checkout_from_brief`), never in the job results folder on the orchestrator
-  host. No `Checkout:` line means the command is not run at all (text checks still apply). A
-  passing run is cached per job folder in `.contract_cache.json` keyed by command, brief hash and
-  result hash, so a re-check of the same result does not run the command twice. The CLI
-  `contract` takes `--checkout <dir>`.
+  host. Fix round 4: no `Checkout:` line, or a `Checkout:` folder that does not exist, fails the
+  gate closed. The check is re-run on every gate call; there is no cache file in the job folder.
+  The contract lines come from the saved plan (`plan_brief_text`), not from a `brief.md` file in
+  the job folder. The CLI `contract` takes `--checkout <dir>` and refuses to run without one
+  unless `--no-run` is given.
 - P1-3 / P1-C brief command enforced: `brief_commands` reads each `Done when:` line, a
   `Check command:` line, and backticked commands in the `DONE MEANS:` line that pass the allowlist
   (the template example is skipped). A brief that carries the contract block but names no command
@@ -212,7 +213,8 @@ machine and no network.
 - P2-4 lock: `MAX_TIMEOUT_S = 1800` caps `timeout_s`; the stale window is `max(900, 2 x longest
   timeout + 60)`; the lock holds a pid plus uuid token, is refreshed (`os.utime`) before each
   metric, and is released only by the owner (`release_lock`). Takeover compares the token before
-  and after the rename and puts a fresh lock back if it changed.
+  and after the rename, and the moved lock's inode and mtime with the stat taken before the
+  rename, and puts a fresh lock back if either changed.
 - P2-5 lazy_skills: an empty `fallback_for_tools: []` value gates nothing; the manifest entry is
   saved before the skill rewrite and again after it.
 - Registry merge: a run writes back only watcher-owned fields (`needs_approval`, `last_value`,
@@ -224,5 +226,25 @@ machine and no network.
   `Checkout:` lines when the piece sets them; review briefs get the VERDICT LINE only.
 - `strip_zero_fail` treats `PASSED 38 FAILED 0` as a zero count while `3 FAILED 0 SKIPPED` stays
   visible to the content check.
-- Repo tests on the branch after this round: test_handover_mode 61/61, test_omh7_steals 21/21,
+- Repo tests on the branch after round 3: test_handover_mode 61/61, test_omh7_steals 21/21,
   test_lazy_skills 26, test_outcome_watch 39.
+
+## 12. Fix round 4 (Opus 5.6 review 6538750892 at 07ecbf5)
+
+- P1-1 manager prompt and validate: the manager prompt now documents `check_command`, `checkout`
+  and `keep_true` with an example, and `validate` rejects a coding, game-build, game-polish or
+  game-packaging piece that names no `check_command` or no `checkout` (T2e, T2f, T2g).
+- P1-2 re-run proof: the gate fails closed when a contract brief names a command but no existing
+  `Checkout:` folder (T5n, T5p), re-runs on every call with no cache file (T5o), and rebuilds the
+  contract lines from the saved plan instead of a `brief.md` file in the job folder (T5q).
+- P2-1 guard bypasses closed in both guards: `python -X` and `-W` take a value and are skipped as
+  a pair, `node --eval=` and `-e=` are refused, `git ... --output` is refused, `cargo fmt` is
+  allowed only with `--check` (T3e).
+- P2-3 lock takeover race: the moved lock's inode and mtime must match the stat taken before the
+  rename, else the lock is put back.
+- P2-4 CLI `contract` refuses to run without an existing checkout unless `--no-run` is given.
+- P3: `timeout_s` overflow is caught, a non-finite `budget` is an error like a non-finite target,
+  the lazy_skills rollback restores a file whose manifest entry has no `sha_after` yet, and the
+  `Keep: yes` wording says the manager sets the line.
+- Repo tests after round 4: test_handover_mode 68/68, test_omh7_steals 21/21, test_lazy_skills 26,
+  test_outcome_watch 39.

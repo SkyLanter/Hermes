@@ -125,7 +125,7 @@ def _bound(goal: dict) -> dict:
     timeout = goal.get("timeout_s", 600)
     try:
         timeout = max(1, min(int(timeout), MAX_TIMEOUT_S))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         timeout = 600
     return {
         "metric": str(goal.get("metric") or ""),
@@ -237,6 +237,16 @@ def check_metric_command(metric):
                 used_m = True
                 i += 2
                 break
+            if a in ("-X", "-W"):
+                if i + 1 >= len(rest):
+                    return False, f"metric uses {a} with no value"
+                i += 2
+                continue
+            if a in ("-X", "-W"):
+                if i + 1 >= len(rest):
+                    return False, f"metric uses {a} with no value"
+                i += 2
+                continue
             if a in METRIC_SAFE_PY_FLAGS:
                 i += 1
                 continue
@@ -249,12 +259,14 @@ def check_metric_command(metric):
     elif prog == "cargo":
         if not rest or rest[0].lower() not in METRIC_CARGO:
             return False, "metric cargo command is not a read-only check"
+        if rest[0].lower() == "fmt" and "--check" not in rest:
+            return False, "metric cargo fmt rewrites files (use cargo fmt --check)"
     elif prog == "go":
         if not rest or rest[0].lower() not in METRIC_GO:
             return False, "metric go command is not a read-only check"
     elif prog == "node":
         for a in rest:
-            if a.lower() in METRIC_NODE_DENY:
+            if a.lower().split("=")[0] in METRIC_NODE_DENY:
                 return False, f"metric is an inline script (node {a})"
         files = [a for a in rest if not a.startswith("-")]
         if not files or not files[0].lower().endswith((".js", ".mjs", ".cjs")):
@@ -272,6 +284,8 @@ def check_metric_command(metric):
             return False, f"metric writes with git (git {sub})"
         if sub not in METRIC_GIT_PRINT:
             return False, f"metric git command is not on the read-only allowlist (git {sub})"
+        if any(a.lower().startswith("--output") for a in rest):
+            return False, "metric git command writes a file (--output)"
         if "--exit-code" not in rest and "--verify" not in rest:
             return False, f"metric only prints git output (git {sub})"
     elif prog in ("test", "["):
@@ -405,6 +419,7 @@ def acquire_lock(registry_path: Path, wait_s: float = 30.0, stale_s=None):
                 # Takeover: read the token, move the lock aside, then confirm the moved file is
                 # the same lock we judged stale. If a fresh lock replaced it in between, put it back.
                 try:
+                    st_before = lock.stat()
                     before_token = lock.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     continue
@@ -414,10 +429,13 @@ def acquire_lock(registry_path: Path, wait_s: float = 30.0, stale_s=None):
                 except OSError:
                     continue
                 try:
+                    st_after = stale_name.stat()
                     after_token = stale_name.read_text(encoding="utf-8", errors="replace")
                 except OSError:
-                    after_token = None
-                if after_token != before_token:
+                    st_after, after_token = None, None
+                same_file = (st_after is not None and st_after.st_ino == st_before.st_ino
+                             and st_after.st_mtime_ns == st_before.st_mtime_ns)
+                if after_token != before_token or not same_file:
                     try:
                         if not lock.exists():
                             os.replace(str(stale_name), str(lock))
@@ -517,6 +535,12 @@ def _run_locked(paths_: dict, lock=None) -> int:
                     raise ValueError("not finite")
             except (TypeError, ValueError):
                 raise RuntimeError("bad target")
+            try:
+                bv = float(goal.get("budget", 0) or 0)
+                if not math.isfinite(bv):
+                    raise ValueError("not finite")
+            except (TypeError, ValueError):
+                raise RuntimeError("bad budget")
             value = measure(goal)
         except Exception as error:
             goal["last_error"] = str(error)

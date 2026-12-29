@@ -148,7 +148,9 @@ job result.md. Covered checks:
   waits up to 30 s, takes over a lock older than the stale window (crashed run) and removes the
   lock in a `finally` only when it still holds its own token. The stale window is
   `max(900 s, 2 x longest timeout_s + 60 s)` and `timeout_s` is capped at 1800 s. A second run
-  that cannot get the lock logs and returns 1.
+  that cannot get the lock logs and returns 1. Takeover also compares the moved lock's inode and
+  mtime with the stat taken before the rename and puts a fresh lock back if another run replaced
+  it (fix round 4).
 - The tzdata-free Pacific fallback (`PacificFallback`) compares DST boundaries in UTC (10:00 UTC
   second Sunday of March, 09:00 UTC first Sunday of November) and implements `fromutc`, so the
   switch hour is no longer compared in naive local time.

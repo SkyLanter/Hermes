@@ -342,7 +342,7 @@ def cmd_rollback(a):
         cur = sha(p.read_bytes())
         if cur == e.get("sha_before"):
             continue
-        if cur != e.get("sha_after"):
+        if e.get("sha_after") is not None and cur != e.get("sha_after"):
             bad.append([str(p), "changed_since_apply"])
             continue
         if not Path(e.get("backup", "")).exists():
