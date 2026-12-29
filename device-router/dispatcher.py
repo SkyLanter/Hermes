@@ -38,7 +38,7 @@ or the file C:\AI\device-router\STOP (running jobs finish, nothing new starts).
 Model choice is NOT made here: every machine runs the same refusal-router plugin (synced), OpenKodo first.
 """
 import ctypes, json, math, os, re, shutil, sqlite3, subprocess, sys, threading, time
-from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
+from concurrent.futures import ThreadPoolExecutor, wait as wait_futures, FIRST_COMPLETED
 from pathlib import Path
 
 # Env overrides exist so tests can point every path at a temp folder; production leaves them unset.
@@ -1570,6 +1570,39 @@ class D:
                                              "pass_score": pass_score, "min_loops": min_loops})
 
     # ---- main loop ----------------------------------------------------------------------------------------
+    def _apply_reports(self, got):
+        for name, rep in got:
+            if rep is None:
+                self.down_since.setdefault(name, time.time())
+                self.reports.pop(name, None)
+                getattr(self, "dropped_reports", set()).discard(name)
+            else:
+                self.down_since.pop(name, None)
+                getattr(self, "dropped_reports", set()).discard(name)
+                self.reports[name] = rep
+
+    def _collect_report_futures(self):
+        """Apply finished in-flight bounded report futures; keep unfinished ones in flight."""
+        futs = getattr(self, "_report_futures", None)
+        if not futs:
+            return []
+        inflight = getattr(self, "_report_inflight", None)
+        got = []
+        for f in list(futs):
+            if not f.done():
+                continue
+            name = futs.pop(f)
+            if inflight is not None:
+                inflight.discard(name)
+            if f.cancelled():
+                continue
+            try:
+                got.append(f.result())
+            except Exception:
+                got.append((name, None))
+        self._apply_reports(got)
+        return got
+
     def refresh_reports(self, c, names=None, only_alive=False, wait_candidates=False, timeout_s=None):
         """Read live worker reports in parallel (one thread per device, never sequential SSH).
 
@@ -1577,9 +1610,12 @@ class D:
         down_since) and re-read an unknown worker (for example one whose report was dropped by a failed push)
         at most once: a None answer lands in down_since, so later wait passes skip it. wait_candidates=True
         also skips the head and forbidden devices that can never take a job. timeout_s bounds how long a
-        mid-wait read may wait for replies so a slow worker cannot stall the tick past the wait deadline;
-        replies that arrive after it are discarded.
+        mid-wait read may wait for replies: it returns as soon as the first reply lands (or the timeout
+        passes), applies the finished replies at once, and keeps unfinished reads in flight so they are
+        collected on a later pass without spawning another thread for the same worker. A local timeout
+        never marks a worker down; only a real None answer from report() does.
         """
+        self._collect_report_futures()
         if names is None:
             names = [n for n, d in c["devices"].items() if not d.get("disabled")]
         else:
@@ -1597,6 +1633,10 @@ class D:
         if inflight is None:
             inflight = set()
             self._report_inflight = inflight
+        futs_map = getattr(self, "_report_futures", None)
+        if futs_map is None:
+            futs_map = {}
+            self._report_futures = futs_map
         names = [n for n in names if n not in inflight]  # never re-submit a still-running slow read
         for n, d in c["devices"].items():
             if d.get("disabled"):
@@ -1610,28 +1650,29 @@ class D:
         elif len(names) == 1 and timeout_s is None:
             got = [_one(names[0])]
         elif timeout_s is not None:
-            # Bounded read: do not wait past timeout_s; unfinished replies are ignored, not applied.
+            # Bounded read: return as soon as the first reply lands (or timeout_s passes). Unfinished
+            # reads stay in flight and are collected on a later pass; no second thread for the same worker.
             ex = ThreadPoolExecutor(max_workers=len(names))
-            futs = {}
+            submitted = {}
             try:
                 for n in names:
-                    futs[ex.submit(_one, n)] = n
-                done, pending = wait_futures(list(futs), timeout=max(0.0, float(timeout_s)))
+                    f = ex.submit(_one, n)
+                    submitted[f] = n
+                    inflight.add(n)
+                done, pending = wait_futures(list(submitted), timeout=max(0.0, float(timeout_s)),
+                                             return_when=FIRST_COMPLETED)
                 got = []
                 for f in done:
+                    n = submitted[f]
+                    inflight.discard(n)
+                    if f.cancelled():
+                        continue
                     try:
                         got.append(f.result())
                     except Exception:
-                        got.append((futs[f], None))
+                        got.append((n, None))
                 for f in pending:
-                    n = futs[f]
-                    # Timed-out worker: mark it down so later wait passes skip it, and keep it in the
-                    # in-flight set until its thread actually returns so threads never pile up.
-                    self.down_since.setdefault(n, time.time())
-                    self.reports.pop(n, None)
-                    getattr(self, "dropped_reports", set()).discard(n)
-                    inflight.add(n)
-                    f.add_done_callback(lambda _f, _n=n: inflight.discard(_n))
+                    futs_map[f] = submitted[f]  # still in flight; collected when it finishes
             finally:
                 ex.shutdown(wait=False, cancel_futures=True)
         elif len(names) > 1:
@@ -1639,15 +1680,7 @@ class D:
                 got = list(ex.map(_one, names))
         else:
             got = []
-        for name, rep in got:
-            if rep is None:
-                self.down_since.setdefault(name, time.time())
-                self.reports.pop(name, None)
-                getattr(self, "dropped_reports", set()).discard(name)
-            else:
-                self.down_since.pop(name, None)
-                getattr(self, "dropped_reports", set()).discard(name)
-                self.reports[name] = rep
+        self._apply_reports(got)
         return got
 
     def has_live_worker(self, c, include_dropped=False):
@@ -1704,12 +1737,12 @@ class D:
             try:
                 live = cfg()
             except Exception:
-                return base_cfg
-            return live if isinstance(live, dict) else base_cfg
+                return None  # unreadable config: skip launching this pass, never fall back to stale enabled:true
+            return live if isinstance(live, dict) else None
 
         while True:
             c = live_cfg()
-            if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
+            if c is None or PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
                 return launches
             queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
                             key=lambda x: x.get("queued_at", 0))
@@ -1722,7 +1755,7 @@ class D:
                 # Recheck the kill switch before every launch attempt: several slow failed launches in one
                 # pass must not let a later job launch after STOP/PAUSED or enabled:false appears.
                 c = live_cfg()
-                if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
+                if c is None or PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
                     return launches
                 name = self.pick(c, j)
                 if not name:
@@ -1784,12 +1817,12 @@ class D:
             try:
                 live = cfg()
             except Exception:
-                return base_cfg
-            return live if isinstance(live, dict) else base_cfg
+                return None  # unreadable config: skip launching this pass, never fall back to stale enabled:true
+            return live if isinstance(live, dict) else None
 
         while True:
             c = live_cfg()
-            if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
+            if c is None or PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
                 return launches
             queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
                             key=lambda x: x.get("queued_at", 0))
@@ -1803,7 +1836,7 @@ class D:
                 if j["id"] in failed_ids:
                     continue  # a push that already failed this tick waits for the next tick, no tight retry
                 c = live_cfg()
-                if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
+                if c is None or PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
                     return launches
                 name = self._pick_in_batch(c, j, extra)
                 if not name:

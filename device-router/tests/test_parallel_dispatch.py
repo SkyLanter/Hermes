@@ -1106,9 +1106,16 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=0)
         jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(6)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 60})
+
+        def report_with_pending(name, dev):
+            r = rep(name, dev)
+            r["pending"] = ["p1", "p2", "p3", "p4", "p5", "p6"]
+            return r
+
+        env.patch("report", report_with_pending)
         d.tick()
-        self.assertGreaterEqual(len(env.running("nuc2")), 1, "only the live reading gates, never a pending projection")
-        self.assertGreaterEqual(len(env.running("nuc3")), 1)
+        self.assertEqual(len(env.running()), 6, "all six pieces run on the live reading; pending work never blocks")
+        self.assertEqual(len(env.queued()), 0)
 
     def test_81_wait_loop_dispatches_the_moment_memory_frees_in_same_tick(self):
         cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=2.0)
@@ -1445,16 +1452,17 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         self.assertEqual(len(env.queued()), 1)
         self.assertLess(time.time() - t0, 1.0, "kill switch ends the batch wait at once")
 
-    def test_99_bounded_midwait_timeout_marks_worker_down_and_does_not_pile_threads(self):
+    def test_99_bounded_midwait_timeout_does_not_pile_threads_and_applies_late_reply(self):
         cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=0.3)
         jobs = [mkjob("j1", queued_at=1000)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 95})
         calls = {"nuc2": 0, "nuc3": 0}
+        release = threading.Event()
 
         def report_slow(name, dev):
             calls[name] += 1
             if name == "nuc2" and calls[name] >= 2:
-                time.sleep(0.8)
+                release.wait(2.0)
                 return {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}
             return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": []}
 
@@ -1462,9 +1470,58 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         t0 = time.time()
         d.tick()
         self.assertLess(time.time() - t0, 0.9, "slow mid-wait reply must not stall the tick")
-        self.assertIn("nuc2", d.down_since, "a timed-out mid-wait worker is marked down")
-        self.assertEqual(calls["nuc2"], 2, "the timed-out worker is not re-submitted while its thread is still running")
-        self.assertEqual(len(env.running()), 0)
+        self.assertNotIn("nuc2", d.down_since, "a local deadline timeout must not mark a healthy worker down")
+        self.assertEqual(calls["nuc2"], 2, "one mid-wait read for nuc2")
+        # A second tick while the slow thread is still running must not submit another read for nuc2.
+        d.tick()
+        self.assertEqual(calls["nuc2"], 2, "the in-flight worker is not re-submitted while its thread is still running")
+        release.set()
+        time.sleep(0.05)
+        # Once the slow reply lands, the next refresh applies it and the worker can take work again.
+        d.tick()
+        self.assertGreaterEqual(calls["nuc2"], 3, "the worker is read again once its thread has returned")
+        self.assertEqual(len(env.running()), 1, "the late 50% reply is applied and the piece launches")
+
+    def test_100_slow_worker_does_not_block_dispatch_to_worker_with_room(self):
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=3.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 95})
+        calls = {"nuc2": 0, "nuc3": 0}
+        release = threading.Event()
+
+        def report_slow(name, dev):
+            calls[name] += 1
+            if name == "nuc2" and calls[name] >= 2:
+                release.wait(3.0)
+                return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": []}
+            if name == "nuc3" and calls[name] >= 2:
+                return {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}
+            return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": []}
+
+        env.patch("report", report_slow)
+        t0 = time.time()
+        d.tick()
+        elapsed = time.time() - t0
+        release.set()
+        self.assertEqual(len(env.running("nuc3")), 1, "nuc3 with room takes the piece while nuc2 is slow")
+        self.assertEqual(len(env.queued()), 0)
+        self.assertLess(elapsed, 1.0, "dispatch does not wait for the slow worker's reply")
+
+    def test_101_cfg_read_error_skips_launch_instead_of_using_stale_config(self):
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=0.3)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
+        calls = {"n": 0}
+
+        def cfg_flaky():
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                raise OSError("config.json mid-write")
+            return copy.deepcopy(cfg)
+
+        env.patch("cfg", cfg_flaky)
+        d.tick()
+        self.assertEqual(len(env.running()), 0, "an unreadable config must skip launching, never reuse stale enabled:true")
         self.assertEqual(len(env.queued()), 1)
 
 
