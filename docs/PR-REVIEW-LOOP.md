@@ -66,11 +66,11 @@ SHA, DeepSeek SHA equals Opus SHA equals the current head SHA, checks green, Bos
 that SHA (when policy is `boss_ok`), and merge attempts remain. A conflicting PR waits at
 the merge gate (`merge conflict`) and an unknown mergeability waits (`mergeability unknown`);
 neither is ever merged. The live PR producer for `workflow_auto` (the orchestrator's `prs.json`)
-should include `mergeable` and `mergeStateStatus` on each PR. The gate fails closed when a
-record carries mergeability fields but `mergeable` is null or UNKNOWN; a record with none of
-those fields at all (an older producer that never fetched them) stays permissive so existing
-live PRs are not halted. A merge is confirmed by re-reading the PR; an unconfirmed merge
-counts as a failed attempt.
+must include `mergeable` and `mergeStateStatus` on each PR. The gate fails closed when
+`mergeable` is null or UNKNOWN, and also when a record carries none of the mergeability
+fields at all (an older producer that never fetched them): missing data is treated as
+unknown and the PR waits, never merges. A merge is confirmed by re-reading the PR; an
+unconfirmed merge counts as a failed attempt.
 
 ## State file and resumability
 

@@ -62,15 +62,12 @@ def mergeability_unknown(pr):
 
     Fail closed: a null or "UNKNOWN" mergeable with an empty or
     "UNKNOWN" merge state means the gate must wait, never attempt a merge.
-    A record that carries none of the mergeability keys at all comes from an
-    older producer that never fetched the field (e.g. the live prs.json), so
-    there is no unknown answer to wait on: stay permissive and let the other
-    gates decide.
+    A record that carries none of the mergeability keys at all (e.g. an older
+    producer that never fetched the field) is also unknown: missing data is
+    never treated as mergeable, so the gate waits.
     """
     if not isinstance(pr, dict):
         return True
-    if not any(k in pr for k in ("mergeable", "mergeStateStatus", "mergeable_state", "mergeableStatus")):
-        return False
     mergeable = pr.get("mergeable")
     if isinstance(mergeable, bool):
         return False  # True = mergeable, False = conflict (already handled)
