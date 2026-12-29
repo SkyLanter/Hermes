@@ -430,7 +430,7 @@ class OpusTests(unittest.TestCase):
         argv = seen["argv"]
         self.assertEqual(argv[0], "C:/bin/claude.exe")
         self.assertIn("-p", argv)
-        self.assertEqual(argv[argv.index("--model") + 1], "claude-opus-5-6")
+        self.assertEqual(argv[argv.index("--model") + 1], "claude-sonnet-5-6")
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "plan")
         self.assertEqual(argv[argv.index("--tools") + 1], "")
         self.assertIn("--strict-mcp-config", argv)
@@ -443,7 +443,7 @@ class OpusTests(unittest.TestCase):
         self.assertTrue(res["valid"])
         self.assertEqual(res["reviewed_sha"], SHA)
         self.assertIn("Missing test", res["findings"])
-        self.assertEqual(res["reviewer"], "opus-5.6")
+        self.assertEqual(res["reviewer"], "sonnet-5.6")
 
     def test_pass_parse(self):
         runner = FakeRunner(stdout=pass_text().encode())
@@ -564,11 +564,11 @@ class OpusTests(unittest.TestCase):
         self.assertEqual(res["verdict"], "ERROR")
         self.assertIn("Claude CLI not found", res["error"])
 
-    def test_non_opus_model_rejected(self):
-        res = reviewers.run_opus_review("C:/repo", SHA, DIFF, model="sonnet",
+    def test_non_claude_model_rejected(self):
+        res = reviewers.run_opus_review("C:/repo", SHA, DIFF, model="gpt-4",
                                         cli="claude", exists=lambda p: True)
         self.assertEqual(res["verdict"], "ERROR")
-        self.assertIn("not an Opus model", res["error"])
+        self.assertIn("not a Claude reviewer model", res["error"])
 
     def test_nonzero_exit_is_error(self):
         runner = FakeRunner(stdout=b"", stderr=b"invalid model name", returncode=1)

@@ -19,6 +19,8 @@ if str(ORCH) not in sys.path:
 
 import report_review_order as rro  # noqa: E402
 import pr_review_loop as loop  # noqa: E402
+import reviewers  # noqa: E402
+import review_loop  # noqa: E402
 
 
 def _slot_key(entry):
@@ -69,6 +71,39 @@ class RealReviewerConfigTests(unittest.TestCase):
     def test_second_slot_key_maps_to_sonnet(self):
         self.assertEqual(loop.GATE_REVIEWERS["opus"], rro.SONNET)
         self.assertEqual(loop.GATE_REVIEWERS["deepseek"], rro.DEEPSEEK)
+
+    def test_reviewers_module_default_model_is_sonnet_5_6(self):
+        model = str(reviewers.OPUS_MODEL).strip().lower()
+        self.assertEqual(model, "claude-sonnet-5-6")
+        self.assertEqual(model, rro.MODELS[rro.SONNET])
+
+    def test_reviewers_default_invocation_uses_sonnet_5_6(self):
+        seen = {}
+
+        def runner(argv, **kw):
+            seen["argv"] = argv
+            return type("R", (), {"returncode": 0, "stdout": (
+                f"REVIEWED-SHA: {'a' * 40}\nVERDICT: PASS\nFINDINGS: none\n").encode(),
+                "stderr": b""})()
+
+        res = reviewers.run_opus_review("C:/repo", "a" * 40, "+x\n", runner=runner,
+                                        cli="claude", which=lambda n: "C:/bin/claude.exe",
+                                        exists=lambda p: True)
+        self.assertEqual(res["verdict"], "PASS")
+        argv = seen["argv"]
+        self.assertEqual(argv[argv.index("--model") + 1], "claude-sonnet-5-6")
+        self.assertEqual(res["reviewer"], "sonnet-5.6")
+
+    def test_review_loop_default_second_cmd_uses_sonnet_5_6(self):
+        cmd = review_loop.DEFAULT_REVIEWER_CMD_2
+        self.assertIn("--model claude-sonnet-5-6", cmd)
+        self.assertNotIn("opus", cmd.lower())
+
+    def test_reviewer_slot_doc_names_sonnet_5_6(self):
+        doc = (ORCH.parent / "docs" / "REVIEWER-SLOT.md").read_text(encoding="utf-8")
+        self.assertIn("Sonnet 5.6", doc)
+        self.assertIn("claude-sonnet-5-6", doc)
+        self.assertNotIn("Opus 5.6", doc)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ exact diff `git diff origin/main...<sha>`:
   * run_deepseek_review: DeepSeek V4.1 Flash 1214 through `hermes chat`
     (provider custom:openkodo), only the harmless todo toolset (`-t todo`,
     `--ignore-rules`), prompt from a --query-file, run in an empty temp cwd.
-  * run_opus_review: Opus 5.6 through the Claude Code CLI in read-only plan mode
+  * run_opus_review: Sonnet 5.6 (default model claude-sonnet-5-6) through the Claude Code CLI in read-only plan mode
     (`claude -p --permission-mode plan --tools "" --strict-mcp-config
     --setting-sources user --no-session-persistence`), prompt on stdin, run in an
     empty temp cwd so no project files or settings from the repo are loaded.
@@ -60,9 +60,9 @@ DEEPSEEK_PROVIDER = "custom:openkodo"
 DEEPSEEK_MODEL = "deepseek-v4.1-flash-1214"
 DEEPSEEK_NAME = "deepseek-1214"
 OPUS_NAME = "opus-5.6"
-# Pinned Opus 5.6 model id (accepted by the local Claude Code CLI 2.1.358).
+# Pinned second-slot model id: Sonnet 5.6 (accepted by the local Claude Code CLI 2.1.358).
 # Pass --model to override; the reviewer name is derived from the model used.
-OPUS_MODEL = "claude-opus-5-6"
+OPUS_MODEL = "claude-sonnet-5-6"
 CLAUDE_EXE = r"C:\Users\skyla\.local\bin\claude.exe"
 DEFAULT_TIMEOUT_S = 900
 DIFF_CAP = 60_000
@@ -355,7 +355,7 @@ def run_deepseek_review(repo, sha, diff: str | None = None, *, timeout=DEFAULT_T
 
 
 def _opus_name(model) -> str:
-    """Reviewer name from the model actually used: claude-opus-5-6 -> opus-5.6."""
+    """Reviewer name from the model actually used: claude-sonnet-5-6 -> sonnet-5.6."""
     m = re.sub(r"^claude-", "", str(model or "").strip().lower())
     m = re.sub(r"(\d)-(\d)", r"\1.\2", m)
     return m or OPUS_NAME
@@ -364,24 +364,24 @@ def _opus_name(model) -> str:
 def run_opus_review(repo, sha, diff: str | None = None, *, model=OPUS_MODEL,
                     timeout=DEFAULT_TIMEOUT_S, runner=subprocess.run, cli=None,
                     which=shutil.which, exists=os.path.isfile) -> dict:
-    """Run Opus 5.6 through the Claude Code CLI in read-only plan mode on origin/main...<sha>."""
+    """Run Sonnet 5.6 through the Claude Code CLI in read-only plan mode on origin/main...<sha>."""
     sha = _check_sha(sha)
     name = _opus_name(model)
-    if "opus" not in str(model or "").lower():
+    if not any(fam in str(model or "").lower() for fam in ("sonnet", "opus")):
         return _result(name, model, sha, None, None, None, [],
-                       error=f"model {model!r} is not an Opus model; this reviewer only runs Opus")
+                       error=f"model {model!r} is not a Claude reviewer model; this reviewer only runs Sonnet 5.6")
     if cli is not None:
         resolved = _resolve_cli(cli, which, exists)
         if not resolved:
             return _result(name, model, sha, None, None, None, [],
-                           error=f"Claude CLI not found (cli={cli!r}); Opus 5.6 reviewer cannot run")
+                           error=f"Claude CLI not found (cli={cli!r}); Sonnet 5.6 reviewer cannot run")
         cli = resolved
     else:
         cli = CLAUDE_EXE if exists(CLAUDE_EXE) else _resolve_cli("claude", which, exists)
         if not cli:
             return _result(name, model, sha, None, None, None, [],
                            error=f"Claude CLI not found (cli={CLAUDE_EXE!r} and not on PATH); "
-                                 "Opus 5.6 reviewer cannot run")
+                                 "Sonnet 5.6 reviewer cannot run")
     if diff is None:
         try:
             diff = build_diff(repo, sha, runner=runner)
