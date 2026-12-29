@@ -112,16 +112,27 @@ def is_claude_model(model):
     return False
 
 
+CLAUDE_CLI_ALIASES = {"claude": "opus", "claude-latest": "opus",
+                      "opus-latest": "opus", "sonnet-latest": "sonnet",
+                      "haiku-latest": "haiku", "fable-latest": "fable"}
+
+
 def claude_cli_id(model):
-    """Canonical Claude CLI model id for a name, including provider/dot prefixed and :suffixed ids."""
+    """Canonical Claude CLI model id for a name, including provider/dot prefixed and :suffixed ids.
+    Bare alias ids (opus-latest, claude) map explicitly to the CLI-accepted alias instead of
+    falling through the segment loop into claude_alias."""
     raw = str(model or "").strip().lower()
     m = raw.rsplit("/", 1)[-1]
     m = m.split(":", 1)[0]
     if m.startswith("anthropic."):
         m = m.split(".", 1)[1]
+    if m in CLAUDE_CLI_ALIASES:
+        return CLAUDE_CLI_ALIASES[m]
     if CLAUDE_RE.match(m):
         return m.replace(".", "-") if m.startswith("claude-") else claude_alias(m)
     for part in re.split(r"[/:.]+", raw):
+        if part in CLAUDE_CLI_ALIASES:
+            return CLAUDE_CLI_ALIASES[part]
         if part and (CLAUDE_RE.match(part) or re.match(r"^(?:opus|sonnet|haiku|fable|claude)(?![a-z])", part)):
             return part.replace(".", "-") if part.startswith("claude-") else claude_alias(part)
     return claude_alias(m)

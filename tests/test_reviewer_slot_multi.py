@@ -1161,6 +1161,17 @@ class OpusFromWorkerWithoutCli(Base):
         argv, _ = review_runner.command(dict(R1, model="Opus-5.6"), prompt)
         self.assertEqual(argv[1:4], ["-p", "--model", "claude-opus-5-6"])
 
+    def test_bare_alias_ids_map_to_cli_alias_in_command(self):
+        import review_runner, reviewer_slot
+        self.assertEqual(reviewer_slot.claude_cli_id("opus-latest"), "opus")
+        self.assertEqual(reviewer_slot.claude_cli_id("claude"), "opus")
+        prompt = self.root / "p.md"
+        prompt.write_text("Review this", encoding="utf-8")
+        for model, want in (("opus-latest", "opus"), ("claude", "opus")):
+            argv, stdin = review_runner.command(dict(R1, model=model), prompt)
+            self.assertEqual(argv[:4], [CLAUDE, "-p", "--model", want], model)
+            self.assertEqual(stdin, "Review this")
+
     def test_claude_lock_case_insensitive_and_every_provider(self):
         import reviewer_slot
         for model in ("Opus-5.6", "OPUS", "CLAUDE-OPUS-5-6", "Sonnet", "claude-sonnet-4-5-20250929"):
