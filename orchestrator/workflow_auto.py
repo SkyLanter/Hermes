@@ -60,6 +60,23 @@ def code_hosts_ok(obj):  # at least one identity field, every one of them permit
     return bool(ids) and all(host_allowed(x) for x in ids)
 
 
+def nested_identity_values(obj, _depth=0):
+    """Every identity-field value spoken anywhere in obj, including nested briefs/parts."""
+    out = []
+    if _depth > 20:
+        return out
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in IDENTITY_FIELDS and v not in (None, ""):
+                out.append(v)
+            elif isinstance(v, (dict, list)):
+                out.extend(nested_identity_values(v, _depth + 1))
+    elif isinstance(obj, list):
+        for v in obj:
+            out.extend(nested_identity_values(v, _depth + 1))
+    return out
+
+
 def _num(value, default=0.0):
     try:
         return float(value)
@@ -76,10 +93,12 @@ def _int(value, default=0):
 PLACEHOLDERS = ("<", "tbd", "todo", "n/a", "yyyy-mm-dd")
 STICKY = re.compile(
     r"(?i)exhausted|dropped|cancel|soul\.md|merge conflict|"
-    r"review (failed|error|still failing|could not run|said no|rejected)|"
-    r"build (failed|error)|tests? (failed|error)|syntax error|compil(e|ation) (failed|error)")
+    r"review (?:is |are )?(failed|error|still failing|could not run|said no|rejected)|"
+    r"build (?:is |are )?(failed|error)|tests? (?:is |are )?(failed|error)|"
+    r"syntax (?:is |are )?(?:error|failed)|compil(e|ation) (?:is |are )?(failed|error)")
 TRANSIENT = re.compile(
-    r"(?i)timed? ?out|worker (failed|lost|unreachable|disconnect\w*)|no result|"
+    r"(?i)timed? ?out|worker (failed|lost|unreachable|disconnect\w*)|"
+    r"(?:worker|piece|subagent|job|task)\b[^.;\n]*?\b(?:is|are) failed\b|no result|"
     r"empty result|unreachable|connection (reset|refused)|network error")
 FIELDS = (
     ("reviewer", "reviewer"),
@@ -175,13 +194,17 @@ def auto_review(prs, st, go, now=None, done=None, active=None, sigs=None):
         sig = (sigs or {}).get(str(number))
         if sig is None:
             sig = (sigs or {}).get(number)  # callers key signatures by PR number or its string
-        if verdict_at_head(sig or {}, sha):
-            continue
+        sig_verdict = verdict_at_head(sig or {}, sha)
         rec = reviews.get(str(number)) or {}
         if not isinstance(rec, dict):
             rec = {}
         same = rec.get("sha") == sha
         attempts = _int(rec.get("attempts"), 0) if same else 0
+        if sig_verdict:
+            # Record the completed review so the state reflects it (not only running/error).
+            done_status = {"PASS": "pass", "FAIL": "fix", "FIX": "fix"}.get(sig_verdict, "done")
+            reviews[str(number)] = {"sha": sha, "status": done_status, "at": now, "attempts": attempts}
+            continue
         try:
             if done and done(number, sha):
                 reviews[str(number)] = {"sha": sha, "status": "done", "at": now, "attempts": attempts}
@@ -365,7 +388,8 @@ def relaunch_block_reason(plan, rec, now=None):
         return "review"
     # Placement is the device-router's job, so a plan with no identity field is allowed;
     # any identity field present must be a permitted worker (NUC 2 / NUC 3).
-    if identity_values(plan) and not code_hosts_ok(plan):
+    all_ids = nested_identity_values(plan)
+    if all_ids and not all(host_allowed(x) for x in all_ids):
         return "host not permitted"
     note = str(plan.get("note") or plan.get("blocked_reason") or "")
     if STICKY.search(note) or not TRANSIENT.search(note):
