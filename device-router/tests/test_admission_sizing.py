@@ -322,8 +322,14 @@ class ReviewFixTests(unittest.TestCase):
         good = {"ram": 50.0, "ram_total_gb": 16.0, "worker_alive": True, "at": time.time() + 50}
         d._set_report("nuc2", good)
         d.reserved_gb["nuc2"] = 1.05
-        # refresh_reports worker read failure: cached report dropped, reservation kept.
+        # refresh_reports worker read failure: one failed poll holds the report (PR 74 hysteresis),
+        # and after offline_after_failed_polls failures in a row the report is dropped; reservation kept.
         env.patch("report", lambda name, dev: None)
+        d.refresh_reports(cfg, ["nuc2"])
+        self.assertIn("nuc2", d.reports)
+        self.assertTrue(d.reports["nuc2"].get("held"))
+        self.assertAlmostEqual(d.reserved_gb.get("nuc2", 0.0), 1.05, places=6)
+        d.refresh_reports(cfg, ["nuc2"])
         d.refresh_reports(cfg, ["nuc2"])
         self.assertNotIn("nuc2", d.reports)
         self.assertAlmostEqual(d.reserved_gb.get("nuc2", 0.0), 1.05, places=6)
