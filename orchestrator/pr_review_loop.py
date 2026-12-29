@@ -254,10 +254,20 @@ def load_state(path):
     p = Path(path)
     if not p.exists():
         return empty_state()
+    raw = None
+    for attempt in range(6):
+        try:
+            raw = p.read_text(encoding="utf-8")
+            break
+        except PermissionError as exc:  # Windows: a concurrent os.replace holds the file briefly
+            if attempt == 5:
+                raise StateError(f"state file {p} is unreadable: {exc}") from exc
+            time.sleep(0.02)
+        except (OSError, ValueError) as exc:
+            raise StateError(f"state file {p} is unreadable: {exc}") from exc
     try:
-        raw = p.read_text(encoding="utf-8")
         data = json.loads(raw) if raw.strip() else None
-    except (OSError, ValueError) as exc:
+    except ValueError as exc:
         raise StateError(f"state file {p} is unreadable: {exc}") from exc
     if not isinstance(data, dict) or data.get("schema") != STATE_SCHEMA or not isinstance(data.get("prs"), dict):
         raise StateError(f"state file {p} does not match schema {STATE_SCHEMA}")
@@ -269,9 +279,16 @@ def save_state(path, state, now=None):
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     state["updated_at"] = _iso(now if now is not None else time.time())
-    tmp = p.with_name(p.name + ".tmp")
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(state, indent=2, sort_keys=False), encoding="utf-8")
-    os.replace(tmp, p)
+    for attempt in range(6):
+        try:
+            os.replace(tmp, p)
+            break
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(0.02)  # Windows: a reader holds the target briefly
 
 
 def merge_gate_reason(rec, pr, sha, cfg):
@@ -321,7 +338,8 @@ class PrReviewLoop:
         self._lock = None
         self._merge_save = False
         self._active_key = None
-        self.state = load_state(self.state_path)
+        with _STATE_WRITE_LOCK:
+            self.state = load_state(self.state_path)
 
     # -- clock / helpers -------------------------------------------------
     def _t(self):

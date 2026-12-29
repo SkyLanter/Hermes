@@ -219,6 +219,30 @@ class ParallelSlotsTests(ParallelBase):
             self.assertEqual(state["prs"][key]["stage"], "opus_review")
             self.assertEqual(state["prs"][key]["deepseek"]["verdict"], "pass")
 
+    def test_two_pools_same_state_keep_every_record(self):
+        fake = ThreadSafeFakeAdapters({n: _pr(SHA_A, n) for n in (12, 13, 14, 15)}, review_delay=0.15)
+        for _ in range(4):
+            fake.pass_at("deepseek")
+        errors = []
+
+        def run_pool(nums):
+            try:
+                eng.ParallelReviewPool(self.state_path, fake, {}, slots=2).run(nums)
+            except Exception as exc:  # pragma: no cover - failure path
+                errors.append(exc)
+
+        threads = [threading.Thread(target=run_pool, args=([12, 13],)),
+                   threading.Thread(target=run_pool, args=([14, 15],))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(sorted(state["prs"].keys()), ["12", "13", "14", "15"])
+        for key in ("12", "13", "14", "15"):
+            self.assertEqual(state["prs"][key]["stage"], "opus_review")
+
     def test_both_reviews_same_head_sha_then_merge(self):
         fake = ThreadSafeFakeAdapters({12: _pr(SHA_A, 12)})
         fake.pass_at("deepseek")
