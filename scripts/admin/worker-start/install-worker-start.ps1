@@ -53,6 +53,7 @@ foreach ($name in $legacyTasks) {
 
 if (-not $BossApprovedRemoveTasks) {
     if ($foundTasks.Count -gt 0) {
+        Write-Output ("WARNING: legacy scheduled tasks still registered (" + ($foundTasks -join ', ') + "). If they are enabled, the next logon can start a second, task-based worker alongside the Startup launcher, and the two workers can compete for jobs. Boss removes these tasks himself, or rerun with -BossApprovedRemoveTasks -ApprovalRow '<Hermes\APPROVALS.md row>' after Boss approves.")
         Write-Output ("LEFT IN PLACE (default): " + ($foundTasks -join ', '))
         Write-Output "Nothing was unregistered. Boss removes these tasks himself, or rerun with -BossApprovedRemoveTasks -ApprovalRow '<Hermes\APPROVALS.md row>' after Boss approves."
     } else {

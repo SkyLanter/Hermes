@@ -309,12 +309,15 @@ class StartPathFiles(unittest.TestCase):
         self.assertLess(switch_guard, unreg)
         self.assertLess(row_guard, unreg)
         self.assertIn("LEFT IN PLACE (default)", text)
+        self.assertIn("WARNING: legacy scheduled tasks still registered", text)
         # The installer must verify the launcher paths exist and warn when they do not.
         self.assertIn("Test-Path", text)
         self.assertIn("WARNING: launcher path missing", text)
 
     def _run_installer(self, *script_args, env_extra=None, script_path=None):
         """Run the installer with mocked scheduled-task cmdlets in PowerShell."""
+        if not WIN:
+            self.skipTest("installer execution tests need Windows PowerShell and Startup folder")
         ps = shutil.which("powershell") or shutil.which("pwsh")
         if not ps:
             self.skipTest("PowerShell not available on this host")
@@ -349,6 +352,8 @@ class StartPathFiles(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("found legacy scheduled task HermesWorkerLimited", out)
         self.assertIn("found legacy scheduled task HermesWorkerDesk", out)
+        self.assertIn("WARNING: legacy scheduled tasks still registered (HermesWorkerLimited, HermesWorkerDesk)", out)
+        self.assertIn("can start a second, task-based worker alongside the Startup launcher", out)
         self.assertIn("LEFT IN PLACE (default): HermesWorkerLimited, HermesWorkerDesk", out)
         self.assertNotIn("MOCK-UNREGISTER", out)
 

@@ -47,7 +47,11 @@ the same spawn without the flag succeeds.
   stop or start a running worker. Before copying, it reads the `pythonw.exe` and
   `worker.py` paths from the launcher and prints a `WARNING: launcher path missing ...`
   line for each path that does not exist, so a missing interpreter or worker is visible
-  instead of silently disabling startup.
+  instead of silently disabling startup. When a legacy task is found it prints a
+  `WARNING: legacy scheduled tasks still registered ...` line: if those tasks are enabled,
+  the next logon can start a second, task-based worker alongside the Startup launcher and
+  the two workers can compete for jobs. Boss removes those tasks himself, or approves
+  removal with `-BossApprovedRemoveTasks` plus an `-ApprovalRow`.
 
 ## Not wired into worker.py yet
 
@@ -76,6 +80,9 @@ that it fires once (append-only launch record), and that nothing launches when `
 is missing. The installer tests cover the default list-only path, the missing-task branch,
 the missing-path warning, and the switch plus approval-row guard. On non-Windows
 hosts the job-object and `cscript` cases skip; flag logic and launcher file checks still run.
+CI runs this file on `ubuntu-latest` (static and flag checks) and on a `windows-latest` job
+(`worker start breakaway tests (windows)`) so the job-object, `cscript` and installer tests
+run on Windows too.
 
 ## Language note
 
