@@ -52,7 +52,7 @@ Field rules:
 - Ordinary PR activity starts no job: opening a PR or removing a label does not trigger the workflow at all, and label, edit, push and review events on PRs without `ready-to-merge` are skipped by the job-level `if` before any step runs. Noise events cannot produce a failed run or a failure email.
 - Draft PRs are skipped until they are marked ready for review.
 - Every started run is enforced: it fails the run if a required signature field is missing, left as a placeholder, or the verdict is not `PASS`, and passes when a valid `PASS` signature names the head commit.
-- The orchestrator merge gate (`orchestrator/workflow_auto.py`) also requires a valid signature for the head commit before it will merge.
+- The orchestrator merge gates (`orchestrator/workflow_auto.py`, `orchestrator/review_loop.py`, `orchestrator/pr_review_loop.py`) also require a valid signature (reviewer, model+version, time PT, sha, verdict) for the head commit and a non-conflicting PR before any merge.
 - Re-run it by adding the `ready-to-merge` label, editing the PR body or pushing while the label is on, leaving a review with the signature, or running the workflow manually.
 
 ## 6. Branches on GitHub plan limits
@@ -61,8 +61,12 @@ Field rules:
 - Until the plan changes, the review-signature workflow is the enforced check and the branch + PR + review signature steps above are the team rule.
 - When a paid plan is available, set a rule on `main`: require a pull request before publishing, at least one approving review, block direct pushes, and require the review-signature check. Read it back with the API to confirm it is on.
 
-## 7. Boss OK is required to go live
+## 7. Automatic review chain and merge gate (Boss OK required)
 
-- The PR staying green is not permission to go live. Only Boss gives the OK to publish or put a change live.
-- main is updated only after Boss's OK. State the PR URL, the check result and the review signature when asking for it.
+- Automatic review chain: a piece that reaches ready-for-qa is routed automatically by the orchestrator (`orchestrator/review_chain.py`, `orchestrator/review_loop.py`, `orchestrator/pr_review_loop.py`).
+- Chain: DeepSeek V4.1 Flash 1214 reviews the head SHA, then Sonnet 5.6 reviews the same head SHA. A FAIL or FIX sends the PR back for a fix; the new head SHA restarts at DeepSeek 1214.
+- Both PASS reviews must carry a valid review signature (reviewer, model+version, time PT, sha, verdict, signed-off) for the exact head SHA. A bare PASS without the signed block never counts.
+- Boss OK is required before any merge to main: the merge gate stays on `merge_policy: boss_ok` and needs Boss's explicit OK naming the exact head SHA. Two passing reviews are never enough on their own; without Boss OK the merge waits. Any other merge policy blocks instead of merging.
+- A conflicting PR is never merged: GitHub must report mergeable MERGEABLE (mergeStateStatus not DIRTY or CONFLICTING), otherwise it goes back or waits.
+- The merge command pins the reviewed head SHA (`--match-head-commit`).
 - Never force push `main`, never rewrite history on `main`, and never delete a branch that has an open PR.

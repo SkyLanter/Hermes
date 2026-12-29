@@ -72,6 +72,33 @@ def pr_obj(sha=SHA_A, **extra):
 
 SIG_PASS_DICT = wa.parse_signature(SIG)
 
+SIG_SONNET = "\n".join([
+    "Reviewer: Sonnet 5.6",
+    "Model: claude-sonnet-5-6",
+    "Commit reviewed: " + SHA_A,
+    "Date (PT): 2026-12-27 12:05 PT",
+    "Verdict: PASS",
+    "Signed-off: Sonnet 5.6",
+])
+SIG_SONNET_DICT = wa.parse_signature(SIG_SONNET)
+BOTH_SIGS = [SIG_PASS_DICT, SIG_SONNET_DICT]
+
+
+def signed(reviewer, sha, verdict="pass", **extra):
+    """Reviewer result with the full signature block the gate requires on PASS."""
+    out = {"verdict": verdict, "sha": sha}
+    out.update(extra)
+    if verdict == "pass":
+        out["signature"] = {
+            "reviewer": reviewer,
+            "model": eng.review_chain.REVIEWER_MODELS[reviewer],
+            "commit": sha,
+            "date": "2026-12-27 12:00 PT",
+            "verdict": "PASS",
+            "signed_off": reviewer,
+        }
+    return out
+
 
 class WorkflowAutoConflictTests(unittest.TestCase):
     def checks(self):
@@ -94,7 +121,7 @@ class WorkflowAutoConflictTests(unittest.TestCase):
 
     def test_mergeable_true_still_passes(self):
         self.assertIsNone(
-            wa.merge_block_reason(pr_obj(mergeable=True, mergeStateStatus="CLEAN"), {}, SIG_PASS_DICT,
+            wa.merge_block_reason(pr_obj(mergeable=True, mergeStateStatus="CLEAN"), {}, BOTH_SIGS,
                                   self.checks(), now=1000))
 
     def test_mergeable_conflicting_string_blocks_merge(self):
@@ -199,7 +226,7 @@ class _FakeAdapters:
         self.reviews = []
         self.fixes = []
         self.merges = []
-        self.review_q = {"deepseek": [], "opus": []}
+        self.review_q = {"deepseek-1214": [], "sonnet-5.6": []}
 
     def get_pr(self, number):
         return copy.deepcopy(self.pr)
@@ -208,7 +235,10 @@ class _FakeAdapters:
         self.reviews.append((reviewer, sha))
         if not self.review_q[reviewer]:
             return {"verdict": "error", "sha": sha, "why": "no script"}
-        return copy.deepcopy(self.review_q[reviewer].pop(0))
+        item = copy.deepcopy(self.review_q[reviewer].pop(0))
+        if item.get("verdict") == "pass" and not item.get("signature"):
+            item = signed(reviewer, str(item.get("sha") or sha), "pass", **{k: v for k, v in item.items() if k not in ("verdict", "sha")})
+        return item
 
     def fix(self, reviewer, number, sha, notes, pr):
         self.fixes.append((reviewer, sha))
@@ -236,49 +266,48 @@ class ReviewLoopGateTests(unittest.TestCase):
 
     def test_deepseek_first_then_claude_same_sha(self):
         loop, ad, _ = self.make()
-        ad.review_q["deepseek"].append({"verdict": "pass", "sha": SHA_A})
-        ad.review_q["opus"].append({"verdict": "pass", "sha": SHA_A})
+        ad.review_q["deepseek-1214"].append(signed("deepseek-1214", SHA_A))
+        ad.review_q["sonnet-5.6"].append(signed("sonnet-5.6", SHA_A))
         for _ in range(6):
             loop.tick([20])
-        self.assertEqual([r[0] for r in ad.reviews], ["deepseek", "opus"])
+        self.assertEqual([r[0] for r in ad.reviews], ["deepseek-1214", "sonnet-5.6"])
         self.assertTrue(all(r[1] == SHA_A for r in ad.reviews))
         self.assertEqual(ad.merges, [(20, SHA_A)])
 
     def test_opus_pass_on_other_sha_is_rejected(self):
         loop, ad, _ = self.make()
-        ad.review_q["deepseek"].append({"verdict": "pass", "sha": SHA_A})
-        ad.review_q["opus"].append({"verdict": "pass", "sha": SHA_B})
+        ad.review_q["deepseek-1214"].append(signed("deepseek-1214", SHA_A))
+        ad.review_q["sonnet-5.6"].append(signed("sonnet-5.6", SHA_B))
         res = loop.tick([20])
-        self.assertEqual(res["prs"][0]["stage"], "opus_review")
+        self.assertEqual(res["prs"][0]["stage"], "sonnet-5.6_review")
         for _ in range(3):
             res = loop.tick([20])
-        self.assertIn("opus", [r[0] for r in ad.reviews])
+        self.assertIn("sonnet-5.6", [r[0] for r in ad.reviews])
         self.assertEqual(ad.merges, [])
         self.assertNotEqual(res["prs"][0]["status"], "done")
 
     def test_fail_sends_back_to_fix_and_restarts_on_new_sha(self):
         loop, ad, _ = self.make()
-        ad.review_q["deepseek"].append({"verdict": "fail", "sha": SHA_A, "detail": "bug"})
+        ad.review_q["deepseek-1214"].append({"verdict": "fail", "sha": SHA_A, "detail": "bug"})
         res = loop.tick([20])
-        self.assertEqual(res["prs"][0]["stage"], "deepseek_fix")
+        self.assertEqual(res["prs"][0]["stage"], "deepseek-1214_fix")
         res = loop.tick([20])
-        self.assertEqual(ad.fixes, [("deepseek", SHA_A)])
-        self.assertEqual(res["prs"][0]["stage"], "deepseek_review")
+        self.assertEqual(ad.fixes, [("deepseek-1214", SHA_A)])
+        self.assertEqual(res["prs"][0]["stage"], "deepseek-1214_review")
         self.assertEqual(res["prs"][0]["head_sha"], SHA_B)
-        self.assertEqual([r for r in ad.reviews if r[0] == "opus"], [])
+        self.assertEqual([r for r in ad.reviews if r[0] == "sonnet-5.6"], [])
 
     def test_conflict_blocks_merge_engine(self):
         loop, ad, _ = self.make()
         ad.pr["mergeable"] = False
         ad.pr["mergeStateStatus"] = "DIRTY"
-        ad.review_q["deepseek"].append({"verdict": "pass", "sha": SHA_A})
-        ad.review_q["opus"].append({"verdict": "pass", "sha": SHA_A})
+        ad.review_q["deepseek-1214"].append(signed("deepseek-1214", SHA_A))
+        ad.review_q["sonnet-5.6"].append(signed("sonnet-5.6", SHA_A))
         loop.tick([20])
         loop.tick([20])
         res = loop.tick([20])
         self.assertEqual(ad.merges, [])
-        self.assertEqual(res["prs"][0]["status"], "waiting")
-        hist = loop.status()  # no history in status view; read saved state for the gate reason
+        self.assertEqual(res["prs"][0]["stage"], "deepseek-1214_review")
         saved = json.loads((loop.state_path).read_text(encoding="utf-8"))
         self.assertIn("merge conflict", json.dumps(saved["prs"]["20"]["history"]))
 
@@ -291,13 +320,13 @@ class ReviewLoopGateTests(unittest.TestCase):
         loop, ad, _ = self.make()
         ad.pr["mergeable"] = "CONFLICTING"
         ad.pr["mergeStateStatus"] = "CLEAN"
-        ad.review_q["deepseek"].append({"verdict": "pass", "sha": SHA_A})
-        ad.review_q["opus"].append({"verdict": "pass", "sha": SHA_A})
+        ad.review_q["deepseek-1214"].append(signed("deepseek-1214", SHA_A))
+        ad.review_q["sonnet-5.6"].append(signed("sonnet-5.6", SHA_A))
         loop.tick([20])
         loop.tick([20])
         res = loop.tick([20])
         self.assertEqual(ad.merges, [])
-        self.assertEqual(res["prs"][0]["status"], "waiting")
+        self.assertEqual(res["prs"][0]["stage"], "deepseek-1214_review")
         saved = json.loads((loop.state_path).read_text(encoding="utf-8"))
         self.assertIn("merge conflict", json.dumps(saved["prs"]["20"]["history"]))
 
@@ -306,8 +335,8 @@ class ReviewLoopGateTests(unittest.TestCase):
             loop, ad, _ = self.make()
             ad.pr["mergeable"] = mergeable
             ad.pr["mergeStateStatus"] = state
-            ad.review_q["deepseek"].append({"verdict": "pass", "sha": SHA_A})
-            ad.review_q["opus"].append({"verdict": "pass", "sha": SHA_A})
+            ad.review_q["deepseek-1214"].append(signed("deepseek-1214", SHA_A))
+            ad.review_q["sonnet-5.6"].append(signed("sonnet-5.6", SHA_A))
             loop.tick([20])
             loop.tick([20])
             res = loop.tick([20])
@@ -364,9 +393,9 @@ class CliConfigTests(unittest.TestCase):
             ],
         }), encoding="utf-8")
         cfg = cli.default_config(str(d))
-        self.assertEqual(cfg["reviewers"]["deepseek"]["model"], "deepseek-v4.1-flash-1214")
-        self.assertIn("opus", cfg["reviewers"], cfg["reviewers"])
-        self.assertEqual(cfg["reviewers"]["opus"]["model"], "sonnet-5.6")
+        self.assertEqual(cfg["reviewers"]["deepseek-1214"]["model"], "deepseek-v4.1-flash-1214")
+        self.assertIn("sonnet-5.6", cfg["reviewers"], cfg["reviewers"])
+        self.assertEqual(cfg["reviewers"]["sonnet-5.6"]["model"], "sonnet-5.6")
 
     def test_live_get_pr_requests_mergeable(self):
         ad = cli.LiveAdapters("SkyLanter/Hermes", {"boss_login": "SkyLanter"})

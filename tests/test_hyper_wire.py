@@ -228,10 +228,16 @@ class HostWireTest(unittest.TestCase):
             (job / "done.json").write_text("{}", encoding="utf-8")
             self.assertTrue(ops.review_done(20, sha))
             self.assertFalse(ops.review_active(20, sha))
-            # A PASS signature for this sha also marks the review done.
-            sig = {"reviewer": "r", "model": "opus", "date": "2026-12-26 10:00",
-                   "verdict": "PASS", "signed_off": "r", "commit": sha}
-            (od / "review-signatures.json").write_text(json.dumps({"21": sig}), encoding="utf-8")
+            # Both required PASS signatures for this sha mark the review done; one alone does not.
+            ds = {"reviewer": "deepseek-1214", "model": "deepseek-v4.1-flash-1214",
+                  "date": "2026-12-26 10:00 PT", "verdict": "PASS",
+                  "signed_off": "deepseek-1214", "commit": sha}
+            sn = {"reviewer": "sonnet-5.6", "model": "claude-sonnet-5-6",
+                  "date": "2026-12-26 10:05 PT", "verdict": "PASS",
+                  "signed_off": "sonnet-5.6", "commit": sha}
+            (od / "review-signatures.json").write_text(json.dumps({"21": [ds]}), encoding="utf-8")
+            self.assertFalse(ops.review_done(21, sha))
+            (od / "review-signatures.json").write_text(json.dumps({"21": [ds, sn]}), encoding="utf-8")
             self.assertTrue(ops.review_done(21, sha))
             self.assertFalse(ops.review_done(21, "b" * 40))
 

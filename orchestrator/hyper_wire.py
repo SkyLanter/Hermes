@@ -80,6 +80,8 @@ class HostOps:
         sigs = _read_json(self.od / "review-signatures.json", {}) or {}
         try:
             import workflow_auto as wf
+            # The review is done only when BOTH required reviewers (DeepSeek 1214 and
+            # Sonnet 5.6) have valid PASS signatures on this exact head sha.
             if wf.review_passed(sigs.get(str(number)) or {}, sha):
                 return True
         except Exception:
@@ -110,7 +112,7 @@ class HostOps:
             self.queue.mkdir(parents=True, exist_ok=True)
             f.write_text(
                 f"title: PR #{number} review gate\ndifficulty: hard\nreview: yes\n\n"
-                f"Run the DeepSeek 1214 review then the Opus 5.6 review through the Claude Code CLI "
+                f"Run the DeepSeek 1214 review then the Sonnet 5.6 review through the Claude Code CLI "
                 f"on the full PR #{number} diff at commit {sha}, fix blockers on the branch, re-run "
                 f"tests and re-review. Write result.md and done.json.\n", encoding="utf-8")
         self.log(f"HYPER REVIEW requested PR #{number} {str(sha)[:8]}")
@@ -121,6 +123,17 @@ class HostOps:
             rows = json.loads(out).get("statusCheckRollup") or []
             return [{"conclusion": str(r.get("conclusion") or r.get("state") or "")}
                     for r in rows if isinstance(r, dict)]
+        except Exception:
+            return None
+
+    def mergeable_for(self, number, sha=None):
+        """Live conflict state right before merge, so a conflicting PR is never merged."""
+        try:
+            out = self._gh("pr", "view", str(number), "--json", "mergeable,mergeStateStatus")
+            data = json.loads(out)
+            if not isinstance(data, dict):
+                return None
+            return {"mergeable": data.get("mergeable"), "mergeStateStatus": data.get("mergeStateStatus")}
         except Exception:
             return None
 
