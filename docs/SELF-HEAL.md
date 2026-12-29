@@ -69,7 +69,7 @@ never age-cleared.
 
 ## Tests
 
-`python -m unittest tests.test_self_heal -v` (28 tests). Simulated failures prove
+`python -m unittest tests.test_self_heal -v` (29 tests). Simulated failures prove
 detection and repair with logs for: queue stall, stuck retry marker, stale lock with live
 holder kept and lock reacquired between scan and repair, configured `age_locks` string
 matching, pid parsing (dependency lockfiles and timestamps never cleared), stale gateway
@@ -78,7 +78,7 @@ re-checked right before resume), missing review trigger, failed review dir with 
 signature relaunched after cooldown, review brief text (Sonnet 5.6 shared template), review
 launch cooldown, dispatcher log error and cooldown, no-callback resume reported failed,
 goals checks including default missing GOALS.md, malformed config never raising, bad input,
-resume route shared slot cap and budget guard, resume route fresh health vs stale snapshot,
+resume route shared slot cap and budget guard (`ResumeRouteGuardTest.test_resume_respects_shared_slot_cap_and_budget`), resume route fresh health vs stale snapshot (`ResumeRouteGuardTest.test_resume_uses_fresh_health_not_stale_snapshot`), resume route persists queued flags (`ResumeRouteGuardTest.test_resume_persists_queued_flag_so_next_advance_does_not_redispatch`),
 and real `orchestrator.advance()` runs that repair a queue stall and a stale lock and prove
 the resume callback fires.
 
