@@ -539,6 +539,32 @@ class ResumeRouteGuardTest(Base):
         self.assertEqual(ctx["budget"], 5)
         self.assertFalse(any(b.get("queued") for b in plan["briefs"]))
 
+    def test_resume_persists_queued_flag_so_next_advance_does_not_redispatch(self):
+        M = _load_orchestrator()
+        plan = self._plan()
+        plan["briefs"] = [plan["briefs"][0]]
+        plans_dir = self.od / "plans"
+        plans_dir.mkdir(parents=True, exist_ok=True)
+        plan_file = plans_dir / f"{plan['work_id']}.json"
+        plan_file.write_text(json.dumps(plan), encoding="utf-8")
+        logs = []
+        ok = M.resume_route(
+            self.root, self.q,
+            [(plan, {}, self._writer(), {"ok": True, "workers": ["nuc2"]}, plan_file)],
+            logs.append, "persist test", ctx={"budget": 5})
+        self.assertTrue(ok)
+        brief = self.q / "o-rrrr-p1s1.md"
+        self.assertTrue(brief.exists(), logs)
+        saved = json.loads(plan_file.read_text(encoding="utf-8"))
+        self.assertTrue(saved["briefs"][0].get("queued"), saved)
+        mtime_before = brief.stat().st_mtime
+        logs2 = []
+        M.advance(self.root, self.q, self.res, logs2.append, None)
+        self.assertFalse(any("QUEUED o-rrrr-p1s1" in ln for ln in logs2), logs2)
+        self.assertEqual(brief.stat().st_mtime, mtime_before)
+        saved2 = json.loads(plan_file.read_text(encoding="utf-8"))
+        self.assertTrue(saved2["briefs"][0].get("queued"), saved2)
+
 
 class ReviewDoneSignatureTest(Base):
     def test_done_json_without_passing_signature_is_relaunched(self):

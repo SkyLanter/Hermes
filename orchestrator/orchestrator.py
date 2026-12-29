@@ -625,8 +625,9 @@ def read_json(p: Path, default=None, cache=None):
         return default
 
 
-def save_plan(root: Path, plan: dict, old=None, cache=None):
-    path = root / "orchestrator" / "plans" / f"{plan['work_id']}.json"
+def save_plan(root: Path, plan: dict, old=None, cache=None, path=None):
+    path = Path(path) if path is not None else root / "orchestrator" / "plans" / f"{plan['work_id']}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
     if old is None:
         old = read_json(path, {}, cache=cache) or {}
     seen = max(int(old.get("occurrence") or 0), int(plan.get("occurrence") or 0))
@@ -2153,6 +2154,7 @@ def resume_route(root: Path, queue: Path, snapshots, log, reason: str = "", ctx=
     status_path = Path(queue).parent / "device-router-status.json"
     for snap in snapshots or []:
         plan, passed, write_brief = snap[0], snap[1], snap[2]
+        plan_path = snap[4] if len(snap) > 4 else None
         if plan.get("state") != "running" or plan.get("hold"):
             continue
         try:
@@ -2162,6 +2164,10 @@ def resume_route(root: Path, queue: Path, snapshots, log, reason: str = "", ctx=
             n = len(hyper_proactive.dispatch_ready(
                 plan, passed, queue, write_brief, slots=slots, health=health, now=_now(),
                 ready=lambda b, p=plan, ps=passed: piece_ready(p, b, ps), log=log))
+            if n:
+                # dispatch_ready marked the dispatched briefs queued=True in memory; persist the
+                # plan now so the next tick does not re-read queued=False and re-dispatch them.
+                save_plan(root, plan, path=plan_path)
             queued += n
             if ctx and ctx.get("budget") is not None:
                 ctx["budget"] = max(0, ctx["budget"] - n)
@@ -2319,7 +2325,7 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
             n = len(hyper_proactive.dispatch_ready(
                 plan, passed, queue, _write_brief, slots=slots, health=health, now=_now(),
                 ready=lambda b: piece_ready(plan, b, passed), log=log))
-            dispatch_snapshots.append((plan, dict(passed), _write_brief, health))
+            dispatch_snapshots.append((plan, dict(passed), _write_brief, health, p))
             queued_total += n
             if ctx and ctx.get("budget") is not None:
                 ctx["budget"] = max(0, ctx["budget"] - n)
