@@ -565,20 +565,32 @@ def load_orch_rules(path: Path = None) -> dict:
             for key, val in loaded.items():
                 if isinstance(val, dict):
                     rules[key] = {**rules.get(key, {}), **val}
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"ORCH-RULES-WARN could not load {path or ORCH_RULES_PATH}: {type(e).__name__}: {e}",
+              file=sys.stderr)
     return rules
 
 
+def _escape_prompt_text(s) -> str:
+    """Double braces so rule text survives PROMPT.format()."""
+    return str(s).replace("{", "{{").replace("}", "}}")
+
+
+def build_rules_prompt(rules: dict) -> str:
+    return "\n".join(
+        "- " + _escape_prompt_text(rule["prompt"]) for rule in rules.values()
+        if isinstance(rule, dict) and rule.get("enabled", True) and rule.get("prompt")
+    )
+
+
 ORCH_RULES = load_orch_rules()
-ORCH_RULES_PROMPT = "\n".join(
-    "- " + str(rule["prompt"]) for rule in ORCH_RULES.values()
-    if isinstance(rule, dict) and rule.get("enabled", True) and rule.get("prompt")
-)
+ORCH_RULES_PROMPT = build_rules_prompt(ORCH_RULES)
 # Rules stay inside the single JSON plan the manager already answers with, so the full prompt
 # gains only a short rule block (no new output fields, no extra model call).
 PROMPT += ("\nORCHESTRATOR RULES (Boss, Dec 26, 2026): they override older planning habits.\n"
-           + ORCH_RULES_PROMPT + "\n")
+           + ORCH_RULES_PROMPT + "\n"
+           + "Runtime enforcement: the device router owns the 92% RAM gate, gateway preflight and dispatch; "
+           + "the orchestrator owns the retry loop and wake. These lines guide planning only; never plan a gateway-restart piece.\n")
 
 
 def now_s():
@@ -2285,7 +2297,10 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None, plan_c
                         try:
                             return ask_manager(root, e["ins"], recent_snap, cmd, timeout, prompt_path=pf)
                         finally:
-                            pf.unlink(missing_ok=True)  # no growth in orchestrator/prompts
+                            try:
+                                pf.unlink(missing_ok=True)  # no growth in orchestrator/prompts
+                            except OSError:
+                                pass  # a locked prompt file must never discard a good plan
 
                     with pool:
                         futs = {pool.submit(_one, e): e for e in jobs}
@@ -2403,7 +2418,10 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None, plan_c
                     log(f"MOVE-ERR {f.name}: {type(ex).__name__}: {ex}")
     finally:
         for claim in claimed:
-            claim.unlink(missing_ok=True)
+            try:
+                claim.unlink(missing_ok=True)
+            except OSError:
+                pass  # a locked claim file must not strand the remaining claims
 
 
 def inbox_actionable(od: Path, cache=None) -> bool:
