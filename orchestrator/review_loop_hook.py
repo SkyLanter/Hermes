@@ -63,7 +63,7 @@ CONFIG_SCHEMA = "hermes-priority-review-workflow/1"
 FINAL_RC = (0, 2)      # engine CLI: 0 progressing/ok, 2 blocked; both final for this head
 DEFERRED_RC = 3        # engine CLI: 3 deferred; retried on a later tick
 MAX_LAUNCH_ATTEMPTS = 3
-DEFAULT_RETRY_BACKOFF_S = 60
+DEFAULT_RETRY_BACKOFF_S = 5
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 LOOKUP_TIMEOUT_S = 30
 

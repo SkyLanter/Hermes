@@ -151,3 +151,14 @@ Exact invocations:
 - `auto_review_scope` `"code-pr-tuning"` skips small research or writing plans with no PR and no
   tuning words; `"all"` reviews every plan. `when_limit_hit` is validated and stored by the loader;
   the gate always queues until the limit resets, and a fallback model is not acted on in this PR.
+
+## Parallel PR reviews
+
+The orchestrator starts each eligible ready-for-qa review on the tick that detects
+readiness, while `pool_busy()` is false. Several plans can start on the same tick.
+The pool defaults to four concurrent reviews (`DEFAULT_SLOTS = 4`). Set
+`HERMES_REVIEW_SLOTS` to override the limit (minimum 1).
+
+Each review holds `reviews/slots/slot-N.lock`, numbered from zero. A result file
+or a 35-minute timeout makes the slot available again. The review loop checks
+failed or stale launches on later ticks with exponential backoff starting at 5 seconds.

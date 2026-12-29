@@ -2670,8 +2670,8 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
         elif problems:
             new_state = "blocked"
         elif all(passed.values()):
-            busy = any(((other or {}).get("reviewer") or {}).get("status") == "running"
-                       for qp, other in loaded if qp != p) or review_runner.busy(od / "reviews")
+            pool_busy = getattr(review_runner, "pool_busy", None) or getattr(review_runner, "busy", None)
+            busy = pool_busy(od / "reviews") if pool_busy else False
             new_state = review_gate.tick(plan, review_cfg, slot_busy=busy, refuse=review_runner.unsupported,
                                          start_review=lambda pl: review_runner.launch(od, pl, folders))
             if review_gate.sticky(plan):

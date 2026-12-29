@@ -631,6 +631,7 @@ class OrchestratorIntegrationTests(Base):
         if "review_runner" not in sys.modules:
             r = types.ModuleType("review_runner")
             r.busy = lambda d: False
+            r.pool_busy = lambda d: False
             r.unsupported = lambda rv: ""
             r.launch = lambda od, pl, folders: None
             sys.modules["review_runner"] = r

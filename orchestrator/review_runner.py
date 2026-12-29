@@ -13,6 +13,7 @@ with the prompt on stdin, so a worker that has no claude.exe locally can still r
 reviewer on the machine with the signed-in Claude Code subscription.
 """
 import json, os, re, shutil, subprocess, sys, time
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 import reviewer_slot
@@ -190,6 +191,13 @@ def compact_material(plan: dict, cap=COMPACT_CAP, blocks=None) -> str:
 def run(plan_file, settings_file, out_file, runner=subprocess.run, check_cli=None,
         exists=os.path.isfile, which=shutil.which):
     out_file = Path(out_file)
+    try:
+        return _run(plan_file, settings_file, out_file, runner, check_cli, exists, which)
+    finally:
+        _finish_slot(out_file)
+
+
+def _run(plan_file, settings_file, out_file, runner, check_cli, exists, which):
     verdicts, require_all = {}, True
     if check_cli is None:
         check_cli = runner is subprocess.run  # the real reviewer always proves the Claude CLI is present
@@ -262,8 +270,125 @@ def run(plan_file, settings_file, out_file, runner=subprocess.run, check_cli=Non
 REVIEW_BUSY_TIMEOUT_S = 35 * 60
 
 
-def busy(reviews_dir):
-    """True while a review started by launch() is still in flight (a .plan without its .json result)."""
+DEFAULT_SLOTS = 4
+
+
+def slot_limit(max_slots=None):
+    if max_slots is None:
+        max_slots = os.environ.get("HERMES_REVIEW_SLOTS", DEFAULT_SLOTS)
+    try:
+        return max(1, int(max_slots))
+    except (ValueError, TypeError):
+        return DEFAULT_SLOTS
+
+
+def slots_dir(reviews_dir):
+    return Path(reviews_dir) / "slots"
+
+
+def slot_lock_path(reviews_dir, slot):
+    return slots_dir(reviews_dir) / f"slot-{slot}.lock"
+
+
+@contextmanager
+def _guard(path):
+    """Serialize stale replacement and release on a stable file across processes."""
+    with path.with_suffix(".guard").open("a+b") as guard:
+        guard.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(guard.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(guard, fcntl.LOCK_EX)
+        yield  # close releases the OS lock, including on process exit
+
+
+def _held(path, slot, now):
+    try:
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            at = float(record["at"])
+        except (ValueError, TypeError, KeyError):
+            # A writer may still be filling an exclusively created file.
+            at = path.stat().st_mtime
+            record = {"slot": slot, "at": at}
+    except FileNotFoundError:
+        return None
+    if now - at >= REVIEW_BUSY_TIMEOUT_S or (record.get("out") and Path(record["out"]).exists()):
+        return None
+    return record
+
+
+def active_slots(reviews_dir, max_slots=None):
+    now = time.time()
+    return [record for n in range(slot_limit(max_slots))
+            if (record := _held(slot_lock_path(reviews_dir, n), n, now))]
+
+
+def free_slots(reviews_dir, max_slots=None):
+    limit = slot_limit(max_slots)
+    return limit - len(active_slots(reviews_dir, limit))
+
+
+def pool_busy(reviews_dir, max_slots=None):
+    return free_slots(reviews_dir, max_slots) == 0
+
+
+def acquire_slot(reviews_dir, work_id, out=None, max_slots=None, now=None):
+    slots_dir(reviews_dir).mkdir(parents=True, exist_ok=True)
+    now = time.time() if now is None else now
+    for n in range(slot_limit(max_slots)):
+        path = slot_lock_path(reviews_dir, n)
+        with _guard(path):
+            if _held(path, n, now):
+                continue
+            path.unlink(missing_ok=True)
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                continue
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as lock:
+                    json.dump({"slot": n, "work_id": work_id, "out": str(out) if out else None,
+                               "pid": os.getpid(), "at": now}, lock)
+            except Exception:
+                path.unlink(missing_ok=True)
+                raise
+            return n
+    return None
+
+
+def release_slot(reviews_dir, slot, *, expected_out=None, expected_at=None):
+    with suppress(Exception):
+        path = slot_lock_path(reviews_dir, int(slot))
+        with _guard(path):
+            if expected_out is not None:
+                record = json.loads(path.read_text(encoding="utf-8"))
+                if record["out"] != str(expected_out) or (expected_at is not None and record["at"] != expected_at):
+                    return
+            path.unlink(missing_ok=True)
+
+
+def _finish_slot(out):
+    marker = out.with_suffix(".slot")
+    with suppress(Exception):
+        slot = os.environ.get("HERMES_REVIEW_SLOT")
+        directory = os.environ.get("HERMES_REVIEW_SLOTS_DIR")
+        if slot is None or not directory:
+            slot = json.loads(marker.read_text(encoding="utf-8"))["slot"]
+            directory = slots_dir(out.parent)
+        at = os.environ.get("HERMES_REVIEW_SLOT_AT")
+        release_slot(Path(directory).parent, slot, expected_out=out,
+                     expected_at=float(at) if at else None)
+    with suppress(OSError):
+        marker.unlink(missing_ok=True)
+
+
+def busy(reviews_dir, max_slots=None):
+    """Legacy unfinished-plan check unless an explicit pool size is supplied."""
+    if max_slots is not None:
+        return pool_busy(reviews_dir, max_slots)
     d = Path(reviews_dir)
     if not d.is_dir():
         return False
@@ -312,15 +437,29 @@ def launch(od, plan, folders=None, settings=None):
 
 def start(root: Path, plan: dict, settings: dict, out_path: Path):
     """Default starter used by reviewer_gate: detached, returns at once."""
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    cfg = out_path.with_suffix(".settings")
-    cfg.write_text(json.dumps(settings), encoding="utf-8")
-    snap = out_path.with_suffix(".plan")
-    snap.write_text(json.dumps(plan), encoding="utf-8")
-    flags = (subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0
-    subprocess.Popen([sys.executable, str(Path(__file__)), str(snap), str(cfg), str(out_path)],
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     creationflags=flags, close_fds=True)
+    limit = slot_limit()
+    at = time.time()
+    slot = acquire_slot(out_path.parent, plan["work_id"], out_path, limit, now=at)
+    if slot is None:
+        raise RuntimeError(f"review slot pool full: all {limit} slots busy")
+    marker = out_path.with_suffix(".slot")
+    try:
+        marker.write_text(json.dumps({"slot": slot}), encoding="utf-8")
+        env = dict(os.environ, HERMES_REVIEW_SLOT=str(slot), HERMES_REVIEW_SLOT_AT=str(at),
+                   HERMES_REVIEW_SLOTS_DIR=str(slots_dir(out_path.parent)))
+        cfg = out_path.with_suffix(".settings")
+        cfg.write_text(json.dumps(settings), encoding="utf-8")
+        snap = out_path.with_suffix(".plan")
+        snap.write_text(json.dumps(plan), encoding="utf-8")
+        flags = (subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0
+        subprocess.Popen([sys.executable, str(Path(__file__)), str(snap), str(cfg), str(out_path)],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=flags, close_fds=True, env=env)
+    except Exception:
+        release_slot(out_path.parent, slot, expected_out=out_path, expected_at=at)
+        with suppress(OSError):
+            marker.unlink(missing_ok=True)
+        raise
 
 
 if __name__ == "__main__":
