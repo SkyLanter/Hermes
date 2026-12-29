@@ -59,10 +59,15 @@ fix or `reset`).
 | `fix_commands` | `{}` | Per reviewer argv template for the fixer. Without one, a FAIL blocks with "fixer unavailable". |
 | `report_file` | `<state>.reports.jsonl` | Where `report` appends one JSON line per merged or blocked PR. |
 
-Merge is called only when all of these hold: PR open and not draft, DeepSeek PASS on
-the head SHA, Opus PASS on the same head SHA, DeepSeek SHA equals Opus SHA equals the
-current head SHA, checks green, Boss OK on that SHA (when policy is `boss_ok`), and
-merge attempts remain. A merge is confirmed by re-reading the PR; an unconfirmed merge
+Merge is called only when all of these hold: PR open and not draft, no merge conflict
+(mergeable is not false and mergeStateStatus is not DIRTY/CONFLICTING), known mergeability
+(mergeable is true or MERGEABLE), DeepSeek PASS on the head SHA, Opus PASS on the same head
+SHA, DeepSeek SHA equals Opus SHA equals the current head SHA, checks green, Boss OK on
+that SHA (when policy is `boss_ok`), and merge attempts remain. A conflicting PR waits at
+the merge gate (`merge conflict`) and an unknown mergeability waits (`mergeability unknown`);
+neither is ever merged. The live PR producer for `workflow_auto` (the orchestrator's `prs.json`)
+must include `mergeable` and `mergeStateStatus` on each PR, because the gate fails closed when
+`mergeable` is missing or UNKNOWN. A merge is confirmed by re-reading the PR; an unconfirmed merge
 counts as a failed attempt.
 
 ## State file and resumability
@@ -225,3 +230,24 @@ transient get_pr errors), report retry after failure, fixer unavailable, state p
 and resume, corrupt state, lease busy/expiry, closed and already-merged PRs (merge commit
 oid), report-once, manual reset, multiple PRs, CLI contract helpers, and tick exit codes
 (0 progressing, 2 blocked, 1 usage error).
+
+## Scope clarification: the review-loop component paths
+
+The review-loop component is these three paths, all under `orchestrator/`:
+
+- `orchestrator/workflow_auto.py` (the merge gate: `merge_block_reason`, `merge_conflict`, signature checks)
+- `orchestrator/pr_review_loop.py` (the durable per-PR review state machine)
+- `orchestrator/pr_review_loop_cli.py` (the CLI and live adapters)
+
+They are not orchestrator dispatch/routing. Dispatch, brief planning and handoff live in
+`orchestrator.py`, `hyper_proactive.py` and `handoff.py`. A review-loop piece may edit the
+three review-loop paths; a dispatch piece should not.
+
+## Known pre-existing error outside the merge gate
+
+In a full `python -m unittest discover -s orchestrator/tests -p "test_*.py"` run (374 tests),
+`test_pr_review_loop.LiveAdapterTests.test_review_cleans_prompt_dir_when_command_fails` errors with
+`AttributeError: module 'review_runner' has no attribute 'command'`. It reproduces identically on
+baseline 53f5acc and on main 892e8f2, so it is a pre-existing review-loop failure, not caused by
+dispatch or merge-gate changes. The in-scope suites pass clean on main: `tests/` 447 OK,
+`ci_lint.py` ok, `secret_scan.py` 0 hits.
