@@ -114,6 +114,7 @@ DEFAULTS = {
     "error_cooldown_s": 120,
     "all_limited_wait_s": 120,  # v1.9: every chain provider limited/full/paused -> wait this long and retry (never fall back)
     "all_limited_max_passes": 3,  # v2.1: after this many consecutive all-limited passes, fail fast with a clear error instead of looping forever (0 = unlimited)
+    "all_limited_soon_s": 30,  # v2.1: if the soonest limited provider resets (or a paused one's cooldown ends) within this many seconds, wait for it once instead of failing fast on a brief outage
     "rotation_mode": "off",  # v2.0: 'round_robin' spreads calls across every usable chain provider (shared counter file)
     "limit_cooldown_minutes": 60,
     "rate_limit_cooldown_minutes": 5,
@@ -2186,6 +2187,7 @@ def llm_execution_middleware(request=None, next_call=None, session_id="", turn_i
 
     fbl = _clean(fb.get("label") or "OpenUncensored", 40)
     limited_passes = 0
+    soon_waits = 0
     while True:
         try:
             cfg = _settings()  # live-reloaded between waits (limits reset, config edits)
@@ -2290,6 +2292,29 @@ def llm_execution_middleware(request=None, next_call=None, session_id="", turn_i
             for n in limited_now + [h[0] for h in limit_hits]:
                 if n not in names:
                     names.append(n)
+            # v2.1: a brief outage (soonest reset or cooldown end within all_limited_soon_s)
+            # gets one wait instead of an immediate fail-fast; longer outages fail fast.
+            soon_s = _num(cfg, "all_limited_soon_s", 30)
+            if soon_s > 0 and soon_waits < 1:
+                soonest = None
+                now_ep, now_mono = time.time(), time.monotonic()
+                with _LOCK:
+                    for name, p, key in chain:
+                        st = _limit_load(name)
+                        if st.get("until") and st["until"] > now_ep:
+                            rem = st["until"] - now_ep
+                            soonest = rem if soonest is None else min(soonest, rem)
+                        cd = _CD(name)
+                        if cd["until"] > now_mono:
+                            rem = cd["until"] - now_mono
+                            soonest = rem if soonest is None else min(soonest, rem)
+                if soonest is not None and soonest <= soon_s:
+                    soon_waits += 1
+                    _log(f"{tag} WAIT soonest provider usable in {soonest:.0f}s (<= {soon_s:.0f}s) -> wait for it instead of failing fast")
+                    if not _nap(max(1.0, soonest)):
+                        _log(f"{tag} INTERRUPTED while waiting for soonest provider -> handed to Hermes's interruptible path")
+                        return next_call(request)
+                    continue
             limited_passes += 1
             max_passes = int(_num(cfg, "all_limited_max_passes", 3) or 0)
             unavailable = ", ".join(names) or "none usable"

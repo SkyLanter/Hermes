@@ -37,10 +37,10 @@ class BoundedFailTests(unittest.TestCase):
         )
         self.cfg = dict(self.m.DEFAULTS)
         self.cfg.update(
-            providers={"p": {"base_url": "https://primary.example/v1", "model": "pm", "api_key_env": "RR_TEST_KEY", "timeout_s": 2}},
-            primary="p",
+            providers={"provx": {"base_url": "https://primary.example/v1", "model": "pm", "api_key_env": "RR_TEST_KEY", "timeout_s": 2}},
+            primary="provx",
             enabled=True,
-            all_limited_wait_s=5,
+            all_limited_wait_s=10,
             all_limited_max_passes=3,
         )
         self.m._settings = lambda: self.cfg
@@ -64,10 +64,10 @@ class BoundedFailTests(unittest.TestCase):
         msg = response.choices[0].message.content
         self.assertIn("refusal-router", msg)
         self.assertIn("3 passes", msg)
-        self.assertIn("limited/unavailable: p.", msg)
+        self.assertIn("limited/unavailable: provx.", msg)
         self.assertEqual(len(self.attempts), 3)
         self.assertEqual(len(self.naps), 2)
-        self.assertTrue(all(n == 5 for n in self.naps))
+        self.assertTrue(all(n == 10 for n in self.naps))
         log = self.m.LOG_FILE.read_text(encoding="utf-8")
         self.assertIn("FAIL-FAST after 3 all-limited passes", log)
 
@@ -89,15 +89,36 @@ class BoundedFailTests(unittest.TestCase):
         chain = self.m._resolve_chain(self.cfg, "s1")
         self.m._resolve_chain = Mock(side_effect=[chain, [], chain, chain])
         self.assertIn("2 passes", self.call().choices[0].message.content)
-        self.assertEqual(self.naps, [5, 5, 5])
+        self.assertEqual(self.naps, [10, 10, 10])
         self.assertEqual(len(self.attempts), 3)
+
+    def test_soon_reset_waits_once_then_fails_fast(self):
+        import time as _t
+        st = self.m._L("provx")
+        st.update(loaded=True, mtime=None, primary="provx", until=_t.time() + 20)
+        msg = self.call().choices[0].message.content
+        self.assertIn("3 passes", msg)
+        self.assertGreaterEqual(self.naps[0], 15)
+        self.assertLessEqual(self.naps[0], 20)
+        self.assertEqual(self.naps[1:], [10, 10])
+        self.assertEqual(len(self.attempts), 0)
+
+    def test_far_reset_fails_fast_without_waiting_for_it(self):
+        import time as _t
+        st = self.m._L("provx")
+        st.update(loaded=True, mtime=None, primary="provx", until=_t.time() + 600)
+        msg = self.call().choices[0].message.content
+        self.assertIn("3 passes", msg)
+        self.assertEqual(self.naps, [10, 10])
+        self.assertEqual(len(self.attempts), 0)
 
     @unittest.skipUnless(importlib.util.find_spec("hermes_cli"), "requires Hermes agent on PYTHONPATH")
     def test_real_execution_runner_stops_before_active_model(self):
         from hermes_cli.middleware import run_llm_execution_middleware
+        import hermes_cli.plugins as _hp
 
         terminal = Mock()
-        with patch("hermes_cli.plugins._delivery_manager") as delivery:
+        with patch.object(_hp, "_delivery_manager") as delivery:
             manager = delivery.return_value
             manager._middleware = {"llm_execution": [self.m.llm_execution_middleware]}
             response = self.call(run_llm_execution_middleware, terminal)

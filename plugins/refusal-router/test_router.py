@@ -917,7 +917,9 @@ check("v1.4 8 PM PT: back to OpenCode Go first", hit == [O])
 import yaml as _y5
 _live = _y5.safe_load(open(os.path.join(HERE, "router.yaml"), encoding="utf-8"))
 check("live router.yaml: configured chain excludes Nebius", _live.get("chain") == ["vercel", "openkodo", "commandcode", "opencode_go"])
-check("live router.yaml: all_limited_wait_s is 5", _live.get("all_limited_wait_s") == 5)
+check("live router.yaml: all_limited_wait_s is 10", _live.get("all_limited_wait_s") == 10)
+check("live router.yaml: all_limited_max_passes is 3", _live.get("all_limited_max_passes") == 3)
+check("live router.yaml: all_limited_soon_s is 30", _live.get("all_limited_soon_s") == 30)
 check("live router.yaml: no peak_chain (no peak swap)", not _live.get("peak_chain"))
 check("live router.yaml: router enabled", _live.get("enabled") is True)
 _sv = C3.pop("peak_chain")
@@ -1008,7 +1010,7 @@ for lbl, e in [("weekly", LimErr(429, body={"type": "GoUsageLimitError", "messag
     check("v1.5 " + lbl + " quota: no retry, falls back at once", NAPS == [] and hit == [O, G] and len(NOTES) == 1)
 # 9. only listed providers are retried (GOAT's own 429 is not)
 out, hit = v15({O: raise_(rate429(300)), G: raise_(rate429(5))})
-check("v1.5 GOAT short 429 is not retried (not in short_429_retry_providers)", NAPS == [C3["all_limited_wait_s"]] * (C3["all_limited_max_passes"] - 1) and hit == [O, G] and out.model == "refusal-router")
+check("v1.5 GOAT short 429 is not retried (not in short_429_retry_providers)", NAPS[1:] == [C3["all_limited_wait_s"]] * (C3["all_limited_max_passes"] - 1) and 0 < NAPS[0] <= C3["all_limited_soon_s"] and hit == [O, G] and out.model == "refusal-router")
 # 10. interrupted while waiting -> handed to Hermes's interrupt path at once, no GOAT
 m._nap = lambda s: False
 out, hit = v15({O: seq(rate429(5), go_ok), G: lambda: ok_resp("goat", "gm")})
