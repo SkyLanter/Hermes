@@ -183,12 +183,21 @@ class NudgeTest(EngineBase):
         calls = []
         state = {"wake": False}
         real_scan = WS.scan
+        real_save = WS.save_scan_state
+        saved = []
         def fake_scan(cfg, now=None, save=True):
             calls.append(save)
             if state["wake"]:
-                return {"wake": True, "summary": "job_state: W-9 failed", "exempt": "broken"}
-            return {"wake": False, "summary": ""}
+                return {"wake": True, "summary": "job_state: W-9 failed", "exempt": "broken",
+                        "signals": [{"type": "job_state", "milestone": True,
+                                     "text": "job_state: W-9 failed"}],
+                        "_state": {"results": "W-9 failed"}}
+            return {"wake": False, "summary": "", "signals": [], "_state": {}}
+        def fake_save(cfg, dec):
+            saved.append(dec)
+            return True
         WS.scan = fake_scan
+        WS.save_scan_state = fake_save
         try:
             e = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
                              snapshot_provider=lambda c: dict(self.snap), state_path=str(self.dir / "s.json"))
@@ -200,7 +209,8 @@ class NudgeTest(EngineBase):
             self.assertTrue(out["fired"])
             self.assertIn("job_state: W-9 failed", out["changes"])
             self.assertIn("job_state: W-9 failed", self.sink.calls[-1][0])
-            self.assertEqual(calls[-1], True, "scan state saved after delivery")
+            self.assertEqual(calls[-1], False, "delivery must persist the scanned snapshot, not re-scan")
+            self.assertEqual(len(saved), 1, "scan state saved after delivery")
             # failed delivery must not consume the scan milestone
             state["wake"] = True
             self.sink.ok = False
@@ -208,9 +218,10 @@ class NudgeTest(EngineBase):
             now[0] += 1
             fail = e.poll()
             self.assertFalse(fail["fired"])
-            self.assertEqual(calls[-1], False, "failed delivery must not save scan state")
+            self.assertEqual(len(saved), 1, "failed delivery must not save scan state")
         finally:
             WS.scan = real_scan
+            WS.save_scan_state = real_save
             self.sink.ok = True
 
     def test_result_nudge_fires(self):
