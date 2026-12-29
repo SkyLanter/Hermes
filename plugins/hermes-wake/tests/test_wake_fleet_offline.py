@@ -51,6 +51,30 @@ class OfflineBossEventTests(unittest.TestCase):
     def test_normal_fleet_line_stays_silent(self):
         self.assertEqual(E.boss_event_line(["fleet: line added nuc2: ok 2 jobs"]), "")
 
+    def test_recovery_direction_reads_as_fixed(self):
+        for raw in ("devices.nuc3: offline -> ok",
+                    "devices.nuc3: offline->ok",
+                    "devices.nuc3: down -> ok",
+                    "devices.nuc3: unreachable -> ok",
+                    "fleet: nuc3: offline -> nuc3: ok",
+                    "fleet: nuc3: offline->nuc3: ok"):
+            self.assertEqual(E.boss_event_line([raw]), "it is fixed", raw)
+
+    def test_recovery_does_not_mask_a_new_failure(self):
+        self.assertEqual(E.boss_event_line(["devices.nuc3: ok -> offline"]), "something went wrong")
+        self.assertEqual(E.boss_event_line(["devices.nuc3: offline -> down"]), "something went wrong")
+        self.assertEqual(E.boss_event_line(["devices.nuc3: offline -> not ok"]), "")
+
+    def test_change_broken_fleet_removed_and_changed(self):
+        self.assertTrue(E._change_broken("fleet: line removed nuc3: ok"))
+        self.assertTrue(E._change_broken("fleet: line changed nuc3: ok"))
+        self.assertFalse(E._change_broken("fleet: line added nuc2: ok 2 jobs"))
+
+    def test_down_to_is_not_a_failure(self):
+        self.assertEqual(E.boss_event_line(["jobs down to 2"]), "")
+        self.assertFalse(E._change_broken("jobs down to 2"))
+        self.assertEqual(E.boss_event_line(["devices.nuc3: down"]), "something went wrong")
+
 
 if __name__ == "__main__":
     unittest.main()

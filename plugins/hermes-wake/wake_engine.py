@@ -148,6 +148,11 @@ def _event_phrase(raw):
     pr_field = key in ("pr", "prs") or key.startswith("pr.") or key.startswith("prs.")
     if _is_negative_value(vlow):
         return ""
+    # Recovery direction across a spaced arrow ("offline -> ok", "fleet: nuc3: offline -> nuc3: ok"):
+    # the old value was broken and the new value is clean, so this reads as fixed.
+    if _recovery_direction(c) and not re.search(
+            r"\b(?:needs?|need|pending|requested|ready for|awaiting|will be|to be|going to)\b", vlow):
+        return "it is fixed"
     # Judge each clause on its own, so a finished failure or block in one clause is still
     # reported even when another clause is still tentative ("failed, needs a rerun").
     found = []
@@ -168,6 +173,24 @@ def _event_phrase(raw):
     return phrase
 
 
+_FAILURE_WORD_RE = re.compile(
+    r"\bproblem\b|\bfail(?:s|ed|ure|ing)?\b|\bbroken\b|\berror\b|\bemergency\b"
+    r"|\boffline\b|\bunreachable\b|\bdown\b(?!\s+to\b)")
+
+
+def _recovery_direction(text):
+    """True when an 'old -> new' change goes from a failure word to a clean value."""
+    t = str(text or "").lower()
+    if "->" not in t:
+        return False
+    before, after = t.rsplit("->", 1)
+    if not _FAILURE_WORD_RE.search(before):
+        return False
+    if _FAILURE_WORD_RE.search(after) or _is_negative_value(after):
+        return False
+    return True
+
+
 def _clause_event(vlow, pr_field):
     """Event phrase for one clause of a change value, or empty string."""
     if not vlow or _is_negative_value(vlow):
@@ -175,14 +198,17 @@ def _clause_event(vlow, pr_field):
     # Only finished outcomes count: skip "needs", "pending", "requested", "will be".
     if re.search(r"\b(?:needs?|need|pending|requested|ready for|awaiting|will be|to be|going to)\b", vlow):
         return ""
+    # Recovery direction: a failure word before '->' and a clean value after reads as fixed.
+    if _recovery_direction(vlow):
+        return "it is fixed"
     # A finished resolution of a problem, error or conflict reads as fixed, not as a new failure.
     if re.search(r"\b(?:fixed|resolved|cleared)\b", vlow) and \
-            re.search(r"\bproblem\b|\berror\b|\bissue\b|\bfail|\bbroken\b|\bconflict|\boffline\b|\bdown\b|\bunreachable\b", vlow):
+            re.search(r"\bproblem\b|\berror\b|\bissue\b|\bfail|\bbroken\b|\bconflict|\boffline\b|\bdown\b(?!\s+to\b)|\bunreachable\b", vlow):
         rest = re.sub(r"\b(?:fixed|resolved|cleared|problem|error|issue|broken|conflict(?:s|ed)?|offline|down|unreachable)\b", " ", vlow)
-        if not re.search(r"\bfail(?:s|ed|ure|ing)?\b|\berror\b|\bbroken\b|\bproblem\b|\bemergency\b|\boffline\b|\bdown\b|\bunreachable\b", rest):
+        if not re.search(r"\bfail(?:s|ed|ure|ing)?\b|\berror\b|\bbroken\b|\bproblem\b|\bemergency\b|\boffline\b|\bdown\b(?!\s+to\b)|\bunreachable\b", rest):
             return "it is fixed"
     # Report failures first so "fixing failed" is never read as "I am fixing it".
-    if re.search(r"\bproblem\b|\bfail(?:s|ed|ure|ing)?\b|\bbroken\b|\berror\b|\bemergency\b|\boffline\b|\bdown\b|\bunreachable\b", vlow):
+    if re.search(r"\bproblem\b|\bfail(?:s|ed|ure|ing)?\b|\bbroken\b|\berror\b|\bemergency\b|\boffline\b|\bdown\b(?!\s+to\b)|\bunreachable\b", vlow):
         return "something went wrong"
     if pr_field and re.search(r"\bblocked\b|\bconflict(?:s|ed|ing)?\b", vlow):
         return "a pull request is blocked"
@@ -976,12 +1002,16 @@ class FileNudgeSource:
 # quiet hour exemptions
 # --------------------------------------------------------------------------- #
 
-_BROKEN_RE = re.compile(r"\b(?:failed|fail|blocked|block|stuck|offline|off|down|broken|error)\b", re.I)
+_BROKEN_RE = re.compile(r"\b(?:failed|fail|blocked|block|stuck|offline|off|down(?!\s+to\b)|broken|error)\b", re.I)
 
 
 def _change_broken(change):
     """True when a change line's new value looks broken (failed job, offline device)."""
     text = str(change or "")
+    low = text.lower()
+    # A removed or changed fleet line is broken even when the tail still says "ok".
+    if "fleet: line removed" in low or "fleet: line changed" in low:
+        return True
     if "->" in text:
         new = text.rsplit("->", 1)[1]
     elif ":" in text:
