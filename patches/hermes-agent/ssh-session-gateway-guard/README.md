@@ -31,8 +31,20 @@ carries the worker job breakaway fallback) with one guard added in
   before any daemon command is resolved or spawned.
 - `start_detached_replacement()` (`gateway restart --detach`) runs after the caller already
   stopped the old gateway, so there is always a stop-to-start window. On a Windows SSH login
-  (where the refusal applies) it hands the replacement to the registered `Hermes_Gateway`
-  scheduled task (`schtasks /Run`), which starts the gateway in the logged-in desktop session.
+  (where the refusal applies) it hands the replacement to the scheduled task that owns the
+  requested profile (`schtasks /Run`), which starts the gateway in the logged-in desktop
+  session. The task name is resolved per profile the same way `gateway_windows.get_task_name`
+  does: `Hermes_Gateway` for the default home, `Hermes_Gateway_<profile>` for a named profile
+  under `<root>/profiles`, and `Hermes_Gateway_<hash8>` for a custom home. Before the task is
+  run, `_verify_gateway_task()` queries that task's XML and its launcher script and proves the
+  launcher lives under the requested profile's `gateway-service` directory, pins `HERMES_HOME`
+  to the requested profile home, selects the requested profile (`--profile <name>`, and none
+  for the default profile), and carries `--force` when the restart was forced. A task that is
+  not registered for the requested profile, targets another profile, or lacks `--force` when
+  it was requested is refused with return code 1 and no task is started, so a named-profile
+  restart never launches another profile's gateway and `--force` is never dropped.
+  `verify_ssh_task_handoff(profile_home, force=...)` exposes the same check as a preflight for
+  callers that want to verify before stopping the old gateway; it never starts the task.
   This handoff works only when the task is registered, enabled, and an interactive session
   for the task's user exists. On an SSH-only host with no interactive logon (for example after
   a reboot) the task cannot start, and `schtasks /Run` can still exit 0, so a successful
@@ -88,8 +100,13 @@ routing or restart any process.
   POSIX remedy text, proves the restart path over SSH hands off to the `Hermes_Gateway` task
   and fails loudly when the task cannot start while a non-SSH restart still spawns, proves an
   accepted `schtasks /Run` that never starts the gateway returns failure (and that the bounded
-  readiness poll times out without a gateway and succeeds when one appears), and spawns a real
-  detached child on Windows that must still be alive after its launcher process exits.
+  readiness poll times out without a gateway and succeeds when one appears), proves a task
+  whose launcher pins another profile home or selects another profile is refused without
+  running any task, proves a named profile runs its own `Hermes_Gateway_<profile>` task and
+  refuses when only another profile's task is registered, proves a forced restart is refused
+  when the task launcher lacks `--force` and runs when it carries `--force`, proves the
+  `verify_ssh_task_handoff` preflight, and spawns a real detached child on Windows that must
+  still be alive after its launcher process exits.
 
 ## Run the tests
 

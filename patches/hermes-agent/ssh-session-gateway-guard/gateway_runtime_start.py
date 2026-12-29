@@ -1,9 +1,11 @@
 """One detached-process primitive; callers must first prove owner/service absence."""
 from __future__ import annotations
 
+import hashlib
 import importlib
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -402,12 +404,178 @@ def _wait_for_gateway_task_ready(gw_windows, profile_home: Path | None, *,
         time.sleep(interval_s)
 
 
-def _start_via_gateway_task(profile_home: Path | None = None, *,
+_TASK_LAUNCHER_RE = re.compile(r'"([^"]+\.(?:vbs|cmd))"', re.IGNORECASE)
+_HERMES_HOME_VBS_RE = re.compile(r'env\.Item\(\s*"HERMES_HOME"\s*\)\s*=\s*"([^"]*)"', re.IGNORECASE)
+_HERMES_HOME_CMD_RE = re.compile(r'set\s+"?HERMES_HOME=([^"\r\n]+)"?', re.IGNORECASE)
+_PROFILE_ARG_RE = re.compile(r"--profile\s+([A-Za-z0-9][A-Za-z0-9._-]*)")
+_FORCE_ARG_RE = re.compile(r'(?:^|[\s"])--force(?:[\s"]|$)')
+
+
+def _norm_task_path(value: str | Path) -> str:
+    text = str(value).strip().strip('"').replace("/", "\\")
+    while len(text) > 3 and text.endswith("\\"):
+        text = text[:-1]
+    return text.casefold()
+
+
+def _task_name_for_home(profile_home: Path, gw_windows) -> str:
+    """Scheduled task name that owns *profile_home* (mirrors gateway_windows.get_task_name)."""
+    from hermes_cli import gateway as gw
+    from hermes_constants import get_default_hermes_root
+
+    home = Path(profile_home).resolve()
+    base = getattr(gw_windows, "_TASK_NAME_DEFAULT", None) or "Hermes_Gateway"
+    if gw._home_owns_bare_service_name(home):
+        return base
+    name = gw._profile_name_from_home(home, get_default_hermes_root().resolve())
+    if name:
+        return f"{base}_{name}"
+    return f"{base}_{hashlib.sha256(str(home).encode()).hexdigest()[:8]}"
+
+
+def _read_launcher_text(path: Path) -> str | None:
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            return None
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", errors="replace")
+
+
+def _task_xml_leaves(xml: str, gw_windows) -> dict[str, str]:
+    helper = getattr(gw_windows, "_task_xml_leaf_values", None)
+    if callable(helper):
+        try:
+            leaves = helper(xml)
+        except Exception:
+            leaves = None
+        if isinstance(leaves, dict):
+            return leaves
+    try:
+        import xml.etree.ElementTree as ET
+
+        root = ET.fromstring(xml)
+    except Exception:
+        return {}
+    values: dict[str, str] = {}
+
+    def visit(element, path: tuple[str, ...]) -> None:
+        current = (*path, element.tag.rsplit("}", 1)[-1])
+        children = list(element)
+        if not children:
+            values["/".join(current)] = " ".join((element.text or "").split())
+        for child in children:
+            visit(child, current)
+
+    visit(root, ())
+    return values
+
+
+def _verify_gateway_task(profile_home: Path, gw_windows, *, force: bool = False) -> tuple[bool, str]:
+    """Prove the scheduled task for *profile_home* exists and targets that profile.
+
+    Returns (ok, task name or failure detail). Checks the task XML's launcher script, the
+    launcher's HERMES_HOME, its --profile selector and (when *force*) its --force flag, so a
+    named-profile restart never starts another profile's gateway and --force is never dropped.
+    """
+    name = _task_name_for_home(profile_home, gw_windows)
+    home = Path(profile_home).resolve()
+    runner = getattr(gw_windows, "_exec_schtasks", None)
+    if not callable(runner):
+        return (False, "gateway_windows schtasks helper unavailable")
+    try:
+        code, out, err = runner(["/Query", "/TN", name])
+    except Exception as exc:  # pragma: no cover - helper already catches timeouts
+        return (False, f"scheduled task probe failed: {exc}")
+    if code != 0:
+        detail = (err or out or f"schtasks exit {code}").strip()
+        return (False, f"the {name} scheduled task is not registered for profile home {home} ({detail})")
+    xml = None
+    query_xml = getattr(gw_windows, "_query_scheduled_task_xml", None)
+    if callable(query_xml):
+        try:
+            xml = query_xml(name)
+        except Exception:
+            xml = None
+    if not xml:
+        try:
+            xcode, xout, _xerr = runner(["/Query", "/TN", name, "/XML"])
+        except Exception as exc:  # pragma: no cover
+            return (False, f"scheduled task XML probe failed: {exc}")
+        xml = xout if xcode == 0 else None
+    if not xml:
+        return (False, f"could not read the {name} scheduled task XML")
+    leaves = _task_xml_leaves(xml, gw_windows)
+    arguments = leaves.get("Task/Actions/Exec/Arguments", "")
+    match = _TASK_LAUNCHER_RE.search(arguments)
+    if not match:
+        return (False, f"the {name} scheduled task does not run a gateway launcher script")
+    launcher = Path(match.group(1))
+    expected_dir = _norm_task_path(home / "gateway-service")
+    if _norm_task_path(launcher.parent) != expected_dir:
+        return (False, f"the {name} scheduled task runs {launcher}, not the requested profile home {home}")
+    text = _read_launcher_text(launcher)
+    if text is None:
+        return (False, f"the {name} scheduled task launcher {launcher} is unreadable")
+    vbs_home = _HERMES_HOME_VBS_RE.search(text)
+    cmd_home = _HERMES_HOME_CMD_RE.search(text)
+    found = vbs_home or cmd_home
+    launcher_home = found.group(1) if found else None
+    if launcher_home is None or _norm_task_path(launcher_home) != _norm_task_path(home):
+        return (False, f"the {name} scheduled task launcher pins HERMES_HOME={launcher_home!r}, "
+                       f"not the requested profile home {home}")
+    from hermes_cli import gateway as gw
+    from hermes_constants import get_default_hermes_root
+
+    expected_profile = gw._profile_name_from_home(home, get_default_hermes_root().resolve())
+    profiles = _PROFILE_ARG_RE.findall(text)
+    if expected_profile:
+        if expected_profile not in profiles:
+            return (False, f"the {name} scheduled task launcher does not select profile "
+                           f"{expected_profile} (found {profiles or 'no --profile'})")
+    elif profiles:
+        return (False, f"the {name} scheduled task launcher selects profile {profiles[0]}, "
+                       f"but {home} is the default profile")
+    if force and not _FORCE_ARG_RE.search(text):
+        return (False, f"the {name} scheduled task launcher does not carry --force, "
+                       f"so a forced restart cannot be handed to it")
+    return (True, name)
+
+
+def verify_ssh_task_handoff(profile_home: Path, *, force: bool = False) -> tuple[bool, str]:
+    """Preflight for the Windows SSH restart handoff: (ok, task name or reason).
+
+    Callers that want to verify before stopping the old gateway can call this first; it never
+    starts the task. Outside a Windows SSH session (where no handoff happens) it returns
+    (True, "no task handoff").
+    """
+    session_env = dict(os.environ)
+    if not (sys.platform == "win32" and ssh_session_guard_enabled(session_env) and in_ssh_session(session_env)):
+        return (True, "no task handoff")
+    try:
+        from hermes_cli import gateway_windows as gw_windows
+    except Exception as exc:  # pragma: no cover
+        return (False, f"gateway_windows unavailable: {exc}")
+    return _verify_gateway_task(profile_home, gw_windows, force=force)
+
+
+def _start_via_gateway_task(profile_home: Path | None = None, *, force: bool = False,
                             timeout_s: float = GATEWAY_TASK_READY_TIMEOUT_S) -> tuple[bool, str]:
-    """Start the registered ``Hermes_Gateway`` task in the desktop session (Windows only).
+    """Start the scheduled task that owns *profile_home* in the desktop session (Windows only).
 
     Returns (started, task name or failure detail). Reuses the gateway_windows schtasks helper so
-    the task launches the gateway outside this SSH session, the way it starts at logon. A
+    the task launches the gateway outside this SSH session, the way it starts at logon. Before
+    running the task it verifies the task targets *profile_home* and carries *force* when
+    requested, so the wrong profile's gateway is never started and --force is never dropped. A
     successful ``schtasks /Run`` only means the request was accepted: the task can be accepted
     while no interactive logon exists to run it, so the result is confirmed by polling for a
     live gateway for up to *timeout_s* seconds and reporting failure when none appears."""
@@ -417,17 +585,22 @@ def _start_via_gateway_task(profile_home: Path | None = None, *,
         from hermes_cli import gateway_windows as gw_windows
     except Exception as exc:  # pragma: no cover - import failure is reported, never raised
         return (False, f"gateway_windows unavailable: {exc}")
-    registered = getattr(gw_windows, "is_task_registered", None)
-    task_name = getattr(gw_windows, "get_task_name", None) or getattr(gw_windows, "_TASK_NAME_DEFAULT", None)
     runner = getattr(gw_windows, "_exec_schtasks", None)
-    if not callable(runner) or not task_name:
+    if not callable(runner):
         return (False, "gateway_windows schtasks helper unavailable")
-    try:
-        name = task_name() if callable(task_name) else str(task_name)
-        if callable(registered) and not registered():
-            return (False, f"the {name} scheduled task is not registered")
-    except Exception as exc:  # pragma: no cover - a probe error is a loud failed start
-        return (False, f"scheduled task probe failed: {exc}")
+    if profile_home is not None:
+        ok, info = _verify_gateway_task(profile_home, gw_windows, force=force)
+        if not ok:
+            return (False, info)
+        name = info
+    else:
+        task_name = getattr(gw_windows, "get_task_name", None) or getattr(gw_windows, "_TASK_NAME_DEFAULT", None)
+        if not task_name:
+            return (False, "gateway_windows schtasks helper unavailable")
+        try:
+            name = task_name() if callable(task_name) else str(task_name)
+        except Exception as exc:  # pragma: no cover
+            return (False, f"scheduled task probe failed: {exc}")
     try:
         code, out, err = runner(["Run", "/TN", name])
     except Exception as exc:  # pragma: no cover - helper already catches timeouts
@@ -447,19 +620,17 @@ def start_detached_replacement(profile_home: Path, *, force: bool = False) -> in
     bounded, piped call) would itself become the long-lived gateway it only meant to restart.
 
     The caller has already stopped the old owner. Inside an SSH login on Windows an in-session
-    daemon would only die with that login, so the replacement is handed to the registered
-    ``Hermes_Gateway`` scheduled task (it runs in the logged-in desktop session) instead of being
-    refused, which would leave the worker with no gateway. The scheduled task starts the gateway
-    it was installed for; ``force`` is not carried over to the task start (a warning says so).
+    daemon would only die with that login, so the replacement is handed to the scheduled task
+    that owns *profile_home* (it runs in the logged-in desktop session) instead of being refused,
+    which would leave the worker with no gateway. Before the task is run, the handoff proves the
+    task targets the requested profile and carries ``--force`` when requested, so a named-profile
+    restart never launches another profile's gateway and a forced restart never drops ``--force``.
     A task start is only reported as success once a gateway is actually up within a bounded
     timeout, because ``schtasks /Run`` can exit 0 while the task never runs."""
     import time
     session_env = dict(os.environ)
     if sys.platform == "win32" and ssh_session_guard_enabled(session_env) and in_ssh_session(session_env):
-        if force:
-            print("⚠ --force is not passed to the Hermes_Gateway scheduled task; using its installed arguments",
-                  file=sys.stderr)
-        started, info = _start_via_gateway_task(profile_home)
+        started, info = _start_via_gateway_task(profile_home, force=force)
         if started:
             print(f"✓ Started the gateway in the background from the {info} scheduled task")
             return 0
