@@ -22,6 +22,7 @@ def _install_stubs():
     rr.busy = lambda p: False
     rr.unsupported = lambda *a, **k: False
     rr.launch = lambda *a, **k: None
+    rr.command = lambda *a, **k: (["echo"], "")
     sys.modules.setdefault("review_gate", rg)
     sys.modules.setdefault("review_runner", rr)
 
