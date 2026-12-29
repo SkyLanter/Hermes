@@ -476,8 +476,14 @@ class TestLiveHostReadiness(unittest.TestCase):
         self.assertEqual(r.returncode, 0, data)
         self.assertTrue(data["gateway"]["ok"], data["gateway"])
         self.assertTrue(data["worker"]["ok"], data["worker"])
-        self.assertIs(data["gateway"]["elevated"], False, "live gateway must be non-elevated")
-        self.assertIs(data["worker"]["elevated"], False, "live worker must be non-elevated")
+        # A live service running in session 0 (Services) cannot have its token read from a
+        # non-elevated user shell: Get-ProcessElevated returns None (unknown), and the script
+        # treats only True as elevated. Accept False or None here, never True.
+        for role in ("gateway", "worker"):
+            elev = data[role]["elevated"]
+            self.assertIn(elev, (False, None), "%s elevated must be False or None (unreadable token), got %r" % (role, elev))
+            self.assertFalse(any(str(x).startswith(role + "_elevated") for x in data[role].get("reasons", [])),
+                             data[role])
 
 
 if __name__ == "__main__":
