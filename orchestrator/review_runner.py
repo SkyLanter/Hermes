@@ -258,6 +258,58 @@ def run(plan_file, settings_file, out_file, runner=subprocess.run, check_cli=Non
     return body
 
 
+
+REVIEW_BUSY_TIMEOUT_S = 35 * 60
+
+
+def busy(reviews_dir):
+    """True while a review started by launch() is still in flight (a .plan without its .json result)."""
+    d = Path(reviews_dir)
+    if not d.is_dir():
+        return False
+    now = time.time()
+    for plan_file in d.glob("*.plan"):
+        if plan_file.with_suffix(".json").exists():
+            continue
+        try:
+            age = now - plan_file.stat().st_mtime
+        except OSError:
+            continue
+        if age < REVIEW_BUSY_TIMEOUT_S:
+            return True
+    return False
+
+
+def unsupported(cfg, reviewer=None):
+    """Why a reviewer cannot run (reviewer_slot rules), or None.
+
+    Accepts one reviewer dict, or a full settings dict with a reviewers list.
+    """
+    rv = reviewer if reviewer is not None else cfg
+    try:
+        if isinstance(rv, dict) and rv.get("reviewers") is not None:
+            cfgs = reviewer_slot.reviewers_of(rv)
+        else:
+            cfgs = [rv]
+    except Exception as e:
+        return f"bad reviewer settings: {e}"
+    for one in cfgs:
+        why = reviewer_slot.unsupported(one)
+        if why:
+            return why
+    return None
+
+
+def launch(od, plan, folders=None, settings=None):
+    """Start a detached review for plan under orchestrator folder od; returns the result path."""
+    od = Path(od)
+    if not isinstance(settings, dict):
+        settings = reviewer_slot.load(od / "reviewer.json")
+    r = plan.get("reviewer") or {}
+    out = od / "reviews" / f"{plan['work_id']}-r{r.get('round', 1)}-a{r.get('errors', 0)}.json"
+    start(od, plan, settings, out)
+    return out
+
 def start(root: Path, plan: dict, settings: dict, out_path: Path):
     """Default starter used by reviewer_gate: detached, returns at once."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
