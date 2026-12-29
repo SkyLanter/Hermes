@@ -1083,11 +1083,11 @@ class TestSelectionAudit(unittest.TestCase):
         self.assertNotIn("machineA", rep.calls,
                          "explicitly passed forbidden name must never reach report()")
         self.assertEqual(rep.calls, ["machineB"])
-        self.assertEqual([n for n, _ in got], ["machineB"])
+        self.assertEqual([n for n, _, _ in got], ["machineB"])
         got2 = d.refresh_reports(cfg, ["machineC", "machineB"])
         self.assertNotIn("machineC", rep.calls)
         self.assertEqual(rep.calls, ["machineB", "machineB"])
-        self.assertEqual([n for n, _ in got2], ["machineB"])
+        self.assertEqual([n for n, _, _ in got2], ["machineB"])
 
 
 class TestPR23OneAtATimeHardening(unittest.TestCase):
@@ -1477,10 +1477,53 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         self.assertEqual(calls["nuc2"], 2, "the in-flight worker is not re-submitted while its thread is still running")
         release.set()
         time.sleep(0.05)
+        # The late reply is applied when its future finishes, without starting a new read for nuc2.
+        d._collect_report_futures()
+        self.assertEqual(calls["nuc2"], 2, "collecting the late reply does not start a new read")
+        self.assertEqual((d.reports.get("nuc2") or {}).get("ram"), 50, "the late reply is applied")
         # Once the slow reply lands, the next refresh applies it and the worker can take work again.
         d.tick()
         self.assertGreaterEqual(calls["nuc2"], 3, "the worker is read again once its thread has returned")
         self.assertEqual(len(env.running()), 1, "the late 50% reply is applied and the piece launches")
+
+    def test_102_older_inflight_read_wakes_wait_when_new_reads_hang(self):
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=3.0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 95})
+        calls = {"nuc2": 0, "nuc3": 0}
+
+        def report_slow(name, dev):
+            calls[name] += 1
+            if name == "nuc2":
+                if calls[name] == 2:
+                    time.sleep(0.3)
+                return {"worker_alive": True, "ram": 50 if calls[name] >= 2 else 95, "at": time.time(), "pending": []}
+            if calls[name] >= 3:
+                time.sleep(1.5)
+            return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": []}
+
+        env.patch("report", report_slow)
+        t0 = time.time()
+        d.tick()
+        elapsed = time.time() - t0
+        self.assertEqual(len(env.running("nuc2")), 1, "the late nuc2 reply wakes the wait and the piece launches")
+        self.assertEqual(len(env.queued()), 0)
+        self.assertLess(elapsed, 1.0, "the wait wakes on the older in-flight reply, not the hanging new read")
+
+    def test_103_older_read_never_overwrites_newer_or_post_launch_reading(self):
+        cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=0)
+        jobs = [mkjob("j1", queued_at=1000)]
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
+        t_old = time.monotonic() - 5.0
+        t_new = time.monotonic()
+        d._apply_reports([("nuc2", {"worker_alive": True, "ram": 94, "at": time.time(), "pending": []}, t_new)])
+        d._apply_reports([("nuc2", {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}, t_old)])
+        self.assertEqual(d.reports["nuc2"]["ram"], 94, "an older read must not overwrite a newer reading")
+        # A read that started before the worker's last launch is discarded too.
+        d._last_launch = {"nuc2": time.monotonic()}
+        t_pre = time.monotonic() - 1.0
+        d._apply_reports([("nuc2", {"worker_alive": True, "ram": 50, "at": time.time(), "pending": []}, t_pre)])
+        self.assertEqual(d.reports["nuc2"]["ram"], 94, "a pre-launch read must not overwrite the post-launch reading")
 
     def test_100_slow_worker_does_not_block_dispatch_to_worker_with_room(self):
         cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=3.0)

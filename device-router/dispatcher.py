@@ -1571,7 +1571,16 @@ class D:
 
     # ---- main loop ----------------------------------------------------------------------------------------
     def _apply_reports(self, got):
-        for name, rep in got:
+        seq = getattr(self, "_report_seq", None)
+        if seq is None:
+            seq = {}
+            self._report_seq = seq
+        last_launch = getattr(self, "_last_launch", None) or {}
+        for name, rep, t0 in got:
+            # Never let an older read overwrite a newer applied reading or a post-launch reading.
+            if t0 < seq.get(name, 0.0) or t0 < last_launch.get(name, 0.0):
+                continue
+            seq[name] = t0
             if rep is None:
                 self.down_since.setdefault(name, time.time())
                 self.reports.pop(name, None)
@@ -1591,7 +1600,7 @@ class D:
         for f in list(futs):
             if not f.done():
                 continue
-            name = futs.pop(f)
+            name, t0 = futs.pop(f)
             if inflight is not None:
                 inflight.discard(name)
             if f.cancelled():
@@ -1599,7 +1608,7 @@ class D:
             try:
                 got.append(f.result())
             except Exception:
-                got.append((name, None))
+                got.append((name, None, t0))
         self._apply_reports(got)
         return got
 
@@ -1643,7 +1652,8 @@ class D:
                 self.reports.pop(n, None)  # never keep a stale reading for a disabled device
 
         def _one(name):
-            return name, report(name, c["devices"].get(name, {}))
+            t0 = time.monotonic()
+            return name, report(name, c["devices"].get(name, {})), t0
 
         if not names:
             got = []
@@ -1657,22 +1667,39 @@ class D:
             try:
                 for n in names:
                     f = ex.submit(_one, n)
-                    submitted[f] = n
+                    submitted[f] = (n, time.monotonic())
                     inflight.add(n)
-                done, pending = wait_futures(list(submitted), timeout=max(0.0, float(timeout_s)),
+                # Watch older in-flight reads too: a worker that answers late must wake this wait even
+                # when the reads submitted on this pass are all still hanging.
+                watch = list(submitted) + list(futs_map)
+                done, pending = wait_futures(watch, timeout=max(0.0, float(timeout_s)),
                                              return_when=FIRST_COMPLETED)
                 got = []
                 for f in done:
-                    n = submitted[f]
-                    inflight.discard(n)
-                    if f.cancelled():
-                        continue
-                    try:
-                        got.append(f.result())
-                    except Exception:
-                        got.append((n, None))
+                    if f in submitted:
+                        n, t0 = submitted[f]
+                        inflight.discard(n)
+                        if f.cancelled():
+                            continue
+                        try:
+                            got.append(f.result())
+                        except Exception:
+                            got.append((n, None, t0))
+                    else:
+                        item = futs_map.pop(f, None)
+                        if item is None:
+                            continue
+                        n, t0 = item
+                        inflight.discard(n)
+                        if f.cancelled():
+                            continue
+                        try:
+                            got.append(f.result())
+                        except Exception:
+                            got.append((n, None, t0))
                 for f in pending:
-                    futs_map[f] = submitted[f]  # still in flight; collected when it finishes
+                    if f in submitted:
+                        futs_map[f] = submitted[f]  # still in flight; collected when it finishes
             finally:
                 ex.shutdown(wait=False, cancel_futures=True)
         elif len(names) > 1:
@@ -1763,11 +1790,14 @@ class D:
                 if self.launch(c, j, name):
                     launches += 1
                     placed = True
+                    last_launch = getattr(self, "_last_launch", None)
+                    if last_launch is None:
+                        last_launch = {}
+                        self._last_launch = last_launch
+                    last_launch[name] = time.monotonic()
+                    t0 = time.monotonic()
                     rep = report(name, c["devices"].get(name, {}))  # fresh reading right after the launch
-                    if rep:
-                        self.reports[name] = rep
-                    else:
-                        self.reports.pop(name, None)
+                    self._apply_reports([(name, rep, t0)])
                     break  # one piece at a time; next pass re-checks memory before sending another
                 failed.add(j["id"])
             if placed:
@@ -1854,6 +1884,13 @@ class D:
                     failed_devs = set(getattr(self, "_batch_failed_devices", []) or [])
                     names = sorted({name for _j, name in assignments if name not in failed_devs})
                     if names:
+                        last_launch = getattr(self, "_last_launch", None)
+                        if last_launch is None:
+                            last_launch = {}
+                            self._last_launch = last_launch
+                        now = time.monotonic()
+                        for nm in names:
+                            last_launch[nm] = now
                         self.refresh_reports(c, names)
                     continue
                 if getattr(self, "_batch_failed", None):
