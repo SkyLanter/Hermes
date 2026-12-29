@@ -104,7 +104,7 @@ def worker_preflight(status_path: Path, now: float = None, max_age_s: float = HE
     return {"ok": True, "age": round(age, 1), "workers": ready, "why": "ok"}
 
 
-# ---- 3. dispatch as room opens: never pile pieces into the queue ----
+# ---- 3. dispatch every ready piece; the device router applies the real 92% RAM gate ----
 def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=None, health=None,
                    now: float = None, log=None, ready=None) -> list:
     """Queue every ready brief when no budget is set; the device router applies the 92% RAM gate.
@@ -131,10 +131,10 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
     briefs = plan.get("briefs") or []
     if slots is not None:
         room_limit = int(slots)  # remaining NEW-brief budget for this tick (in-flight already spent it)
-    elif workers:
-        room_limit = len(briefs) + 1  # no budget: queue every ready piece, let the router apply 92% RAM
     else:
-        room_limit = len(briefs) + 1  # no router slot info (no status file): budget-limited only
+        # No budget (with or without router slot info): queue every ready piece; the router's
+        # real-RAM 92% gate decides how many run.
+        room_limit = len(briefs) + 1
     if room_limit <= 0:
         return []
     now = time.time() if now is None else now

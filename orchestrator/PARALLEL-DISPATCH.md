@@ -29,7 +29,9 @@ Boss's goal: pick everything and start everything in parallel instead of queued.
 The same finished job result (W-20261226-013209-2bad3b, shared job
 20261226-013444-o-2f2f7538fa2d-p1s1) also changed device-router/dispatcher.py
 so every ready queued job launches in the same tick, choosing the least-loaded
-eligible worker, with a 92% RAM ceiling and a hard cap of 14 jobs per worker.
+eligible worker, with a 92% RAM ceiling. (The old 14-job cap was later removed:
+Boss's rule is that the real 92% RAM reading is the only limit; see the
+parallel wave section below.)
 That change is now in this PR as `device-router/dispatcher.py`, rebased onto
 the current live dispatcher snapshot (52582 bytes, sha256 85a9e676...) instead
 of the stale Dec 16 14:12 snapshot (48759 bytes) the staged patch used.
@@ -135,7 +137,7 @@ forbidden Scar/Acer.
   parallel with a 92% real-RAM gate.
 - D4: the 14-job cap is removed (config `max_jobs` optional, default none); only the 92% live RAM gate limits.
 - D5: STOP, PAUSED, enabled:false and live config are checked before every wave.
-- D6: checks must cover every work piece; atomic is limited to one concrete file.
+- D6: checks must cover every work piece; atomic is limited to one concrete file with an extension.
 - D7: braces are globs, square brackets are literal, filenames are matched by glob, dependent phase-2 edits are
   allowed, check pieces never share a work file.
 - D8: START Slack notices are flushed after all launches, never between launches or before a RAM read.

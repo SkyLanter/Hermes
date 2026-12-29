@@ -55,10 +55,12 @@ STATEF = BASE / "dispatcher-state.json"
 LOG = BASE / "dispatcher.log"
 PY_REMOTE = r"C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe"
 WORKER = r"C:\AI\device-router\worker.py"
-# Hard safety ceilings. Config may make these stricter, never looser.
+# Safety constants. Boss's rule (Dec 26): the ONLY limit on concurrent jobs is the real live RAM
+# reading against the 92% gate; there is no job-count cap. A per-device config max_jobs is optional
+# and honoured only when set. Config may make the RAM gate stricter, never looser.
 RAM_GATE_MAX = 92.0        # the ONLY RAM gate/reserve constant: no job is launched at or above this live RAM percent
 DISPATCH_WAIT_S = 0.25     # short wait between live RAM re-checks when all workers are full
-MAX_PUSH_PER_DEVICE = 6    # concurrent brief pushes per worker: below OpenSSH MaxStartups default 10
+MAX_PUSH_PER_DEVICE = 6    # transport ceiling on concurrent brief pushes per worker (below OpenSSH MaxStartups 10)
 DISPATCH_WAIT_MAX_S = 5.0  # cap on the wait loop per tick
 POLL_QUEUED_S = 0.05       # tiny yield between ticks while queued work exists (never a poll sleep)
 POLL_IDLE_MIN_S = 0.25     # first backoff step when the queue is truly empty (ramps up to poll_s)
@@ -1718,6 +1720,7 @@ class D:
         launches = 0
         skipped = set()  # job ids that failed to push or prepare this tick; never retried in a tight loop
         base_cfg = c
+        c = base_cfg
         self._pending_start_notices = []
 
         def live_cfg():
@@ -1763,12 +1766,9 @@ class D:
                         self.reports.pop(name, None)
                     if n:
                         continue  # next wave at once while the fresh readings are under 92%
-                    if res["prep_failed"] and any(j["id"] not in skipped for j in queued):
-                        continue  # skip refused prepares and try the remaining queued jobs now
-                    if res["failed_ids"] and wait_s > 0:
-                        pass  # fall through to the short wait/re-read below
-                    else:
-                        return launches
+                    if any(j["id"] not in skipped for j in queued):
+                        continue  # skip failed/prep-failed jobs and try the remaining queued jobs now
+                    return launches
                 if all(j["id"] in skipped for j in queued):
                     return launches
                 remaining = deadline - time.monotonic()

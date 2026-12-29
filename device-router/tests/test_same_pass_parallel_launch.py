@@ -243,7 +243,7 @@ class TestSamePassParallelLaunch(unittest.TestCase):
                                 "both workers launch at once (parallel), max in flight was %d"
                                 % env.launcher.max_in_flight)
 
-    def test_02_full_worker_does_not_block_other_worker_and_ram_read_once_per_pass(self):
+    def test_02_full_worker_does_not_block_other_worker_and_ram_read_after_every_launch(self):
         cfg = make_cfg(DEV2)
         jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(4)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": 95, "nuc3": 40}, delay_s=0.10)
