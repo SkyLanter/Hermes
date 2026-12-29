@@ -56,7 +56,7 @@ threshold. Removed from `device-router/dispatcher.py`:
   never projects RAM and never affects routing (can_take/pick), while a pending
   name for a still-running attempt still blocks requeue so a live piece is not
   dispatched twice;
-- there is no pre-estimate and no RAM reserve: a worker is eligible on its
+- there is no pre-estimate and no config RAM reserve; the hard reserve is 1.2 GB of real free memory when the report carries it: a worker is eligible on its
   fresh live reading under 92% and nothing softer.
 
 - There is no avoid cooldown after a dead dispatch. Residual risk, accepted for

@@ -10,7 +10,7 @@ T = pathlib.Path(tempfile.mkdtemp())
 m.LOG_FILE = T / "rr.log"; m.ROUTE_NOTES_FILE = T / "notes.json"; m.LIMIT_FILE = T / "limit-state.json"
 m.LIMIT_ALERTS_FILE = T / "alerts.json"; m.USAGE_FILE = T / "usage-state.json"; m.DIR = T
 m._notify_dispatch = lambda s: None
-m._nap = lambda s: False  # v1.9: all-limited waits 120 s; tests interrupt the wait at once
+m._nap = lambda s: False  # v1.9: all-limited waits; tests interrupt the wait at once
 m._usage_poll_maybe = lambda *a, **k: None
 m._report_wasted = lambda *a, **k: None
 NS = types.SimpleNamespace
@@ -19,7 +19,11 @@ def check(name, cond):
     global bad
     bad += not cond
     print(("ok   " if cond else "FAIL ") + name)
-cfg = m._settings()
+# Exercise the three-provider OpenKodo scenario independently of live routing.
+cfg = dict(m._settings(), chain=["openkodo", "opencode_go", "commandcode"],
+           split_ratio_goat=0.7, trigger_models=["deepseek-v4.1-flash-1214"])
+m._settings = lambda: cfg
+m._client = lambda *a, **kw: object()  # fake_call never uses a network client
 check("router.yaml parses, enabled", cfg.get("enabled") is True)
 check("chain = openkodo, opencode_go, commandcode (no Nebius)", m._chain_names(cfg) == ["openkodo", "opencode_go", "commandcode"])
 ch = m._resolve_chain(cfg)
@@ -107,7 +111,7 @@ with m._LOCK:
     m._CD("openkodo").update(until=0.0, why="")
 reset_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 7200))
 m._http_get_json = lambda url, key, ua, timeout=8.0: {"window_5h_used_pct": 100, "window_7d_used_pct": 40, "plan_used_pct": 10,
-                                                     "resets_5h_at": reset_at, "resets_7d_at": "2026-12-22T16:45:33Z"}
+                                                     "resets_5h_at": reset_at, "resets_7d_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 172800))}
 BEHAV[OK_M] = E(429, "five_hour_credit_limit", "5-hour credit limit reached")
 r = run()
 st = json.loads(m._limit_file("openkodo").read_text())
@@ -126,5 +130,8 @@ m.limit_clear("openkodo", "test"); BEHAV.clear()
 r = run()
 check("after clear: openkodo serves again", getattr(r, "model", None) == OK_M)
 print("FAILURES", bad)
-sys.exit(1 if bad else 0)
+if __name__ == "__main__":
+    sys.exit(1 if bad else 0)
+if bad:
+    raise AssertionError(f"{bad} checks failed")
 
