@@ -668,8 +668,9 @@ def extract_marker_token(prompt):
 
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
-# Real captured `claude -p --output-format json` sample plus one auxiliary haiku
-# modelUsage entry (claude output can list auxiliary models next to the main model).
+# SYNTHETIC `claude -p --output-format json` shaped fixtures (see tests/fixtures/README.md):
+# a single-object sample plus one auxiliary haiku modelUsage entry. No real claude
+# success capture exists; live Claude verification is not done (rate limited).
 CLAUDE_AUX_FIXTURE = FIXTURES / "claude_output_format_json_aux_model.json"
 CLAUDE_REAL_FIXTURE = FIXTURES / "claude_output_format_json_sample.json"
 
@@ -683,14 +684,18 @@ def wrap_runner_output(reviewer, reply, metadata_model=None):
     """
     model = metadata_model if metadata_model is not None else workflow_auto.REVIEWER_META[reviewer]["model"]
     if reviewer == "sonnet":
-        return json.dumps({
-            "type": "result", "subtype": "success", "is_error": False, "result": reply,
-            "session_id": "s1",
-            "modelUsage": {
-                model: {"inputTokens": 18200, "outputTokens": 1650},
-                "claude-haiku-4-5-20251001": {"inputTokens": 3334, "outputTokens": 172},
-            },
-        })
+        lines = [
+            json.dumps({"type": "system", "subtype": "init", "model": model, "session_id": "s1"}),
+            json.dumps({"type": "assistant", "message": {
+                "model": model, "content": [{"type": "text", "text": reply}]}}),
+            json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                        "result": reply, "session_id": "s1",
+                        "modelUsage": {
+                            model: {"inputTokens": 18200, "outputTokens": 1650},
+                            "claude-haiku-4-5-20251001": {"inputTokens": 3334, "outputTokens": 172},
+                        }}),
+        ]
+        return "\n".join(lines)
     lines = [json.dumps({"type": "system", "subtype": "init", "model": model, "session_id": "s1"}),
              json.dumps({"type": "text", "text": reply}),
              json.dumps({"type": "result", "text": reply, "session_id": "s1", "exit_code": 0})]
@@ -1401,6 +1406,99 @@ class ApprovalActionAndExpiryGuards(DrainTestBase):
                                                "https://api.example.invalid/v1", ""))
         self.assertEqual(res["verdict"], "error")
         self.assertIn("endpoint", res["why"])
+
+
+    def test_53_claude_reply_model_must_be_the_model_that_wrote_the_reply(self):
+        import ready_for_qa_drain_cli as cli
+
+        def sonnet_reply(p):
+            return ("Diff looks fine.\nREVIEW: PASS\n"
+                    + signature_block("sonnet", "PASS", SHA_A, extract_nonce(p)))
+
+        def stream(reply_model, usage=None):
+            def wrap(reply):
+                lines = [
+                    json.dumps({"type": "system", "subtype": "init",
+                                "model": "claude-sonnet-5-6", "session_id": "s1"}),
+                    json.dumps({"type": "assistant", "message": {
+                        "model": reply_model,
+                        "content": [{"type": "text", "text": reply}]}}),
+                    json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                                "result": reply, "session_id": "s1",
+                                "modelUsage": usage if usage is not None else {
+                                    "claude-sonnet-5-6": {"inputTokens": 18200, "outputTokens": 1650},
+                                    "claude-haiku-4-5-20251001": {"inputTokens": 3334,
+                                                                  "outputTokens": 172}}}),
+                ]
+                return "\n".join(lines)
+            return wrap
+
+        # Sonnet is in modelUsage, but another model wrote the reply: fails closed.
+        res, _, _ = self._run_adapter_review("sonnet", sonnet_reply,
+                                             wrap_fn=stream("claude-opus-5-6"))
+        self.assertEqual(res["verdict"], "error")
+        self.assertEqual(res["signature"], "")
+        self.assertIn("claude-opus-5-6", res["why"])
+        # The reply-producing assistant message is Sonnet: passes.
+        res, _, _ = self._run_adapter_review("sonnet", sonnet_reply,
+                                             wrap_fn=stream("claude-sonnet-5-6"))
+        self.assertEqual(res["verdict"], "PASS", res)
+        self.assertEqual(res["model_ran"], "claude-sonnet-5-6")
+        self.assertEqual(res["model_source"], "claude-reply-model")
+        # A synthetic rate-limit message is not a model reply: fails closed.
+        res, _, _ = self._run_adapter_review("sonnet", sonnet_reply,
+                                             wrap_fn=stream("<synthetic>", {}))
+        self.assertEqual(res["verdict"], "error")
+        self.assertIn("synthetic", res["why"])
+        # json fallback: Sonnet present but another non-auxiliary model also in modelUsage.
+        base = json.loads(CLAUDE_AUX_FIXTURE.read_text(encoding="utf-8"))
+        mixed = {**base, "modelUsage": {
+            "claude-sonnet-5-6": {"inputTokens": 10, "outputTokens": 5},
+            "claude-opus-5-6": {"inputTokens": 18200, "outputTokens": 1650},
+            "claude-haiku-4-5-20251001": base["modelUsage"]["claude-haiku-4-5-20251001"],
+        }}
+        res, _, _ = self._run_adapter_review(
+            "sonnet", sonnet_reply, wrap_fn=lambda reply: json.dumps({**mixed, "result": reply}))
+        self.assertEqual(res["verdict"], "error")
+        self.assertEqual(res["signature"], "")
+        self.assertIn("non-auxiliary", res["why"])
+        self.assertIn("claude-opus-5-6", res["why"])
+        # json fallback with only the named auxiliary haiku model beside Sonnet still passes.
+        res, _, _ = self._run_adapter_review(
+            "sonnet", sonnet_reply, wrap_fn=lambda reply: json.dumps({**base, "result": reply}))
+        self.assertEqual(res["verdict"], "PASS", res)
+        # The claude argv asks for stream-json (with --verbose) so the reply model is reported.
+        argv, kind = cli.structured_runner_argv(["claude", "-p", "--model", "sonnet"], "claude-cli")
+        self.assertEqual(kind, "claude-cli")
+        self.assertEqual(argv[-3:], ["--output-format", "stream-json", "--verbose"])
+        ssh_argv, _ = cli.structured_runner_argv(
+            ["ssh", "host", "claude -p --model sonnet"], "claude-cli")
+        self.assertTrue(ssh_argv[-1].endswith("--output-format stream-json --verbose"))
+
+    def test_54_real_claude_rate_limit_stream_json_capture_fails_closed(self):
+        import ready_for_qa_drain_cli as cli
+        fixture = FIXTURES / "claude_stream_json_rate_limit.jsonl"
+        raw = fixture.read_text(encoding="utf-8")
+        events = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        self.assertEqual(events[0]["type"], "system")
+        self.assertEqual(events[0]["claude_code_version"], "2.1.358")
+        assistant = [e for e in events if e.get("type") == "assistant"]
+        self.assertEqual(assistant[-1]["message"]["model"], "<synthetic>")
+        reply, model, why = cli.parse_runner_metadata(
+            raw, "claude-cli", expected_model="claude-sonnet-5-6")
+        self.assertEqual(model, "")
+        self.assertIn("synthetic", why)
+        self.assertIn("5-hour limit", reply)
+
+    def test_55_claude_json_fixtures_are_labeled_synthetic_and_live_claude_is_unverified(self):
+        readme = (FIXTURES / "README.md").read_text(encoding="utf-8")
+        for name in ("claude_output_format_json_sample.json",
+                     "claude_output_format_json_aux_model.json"):
+            self.assertIn(name, readme)
+        self.assertIn("SYNTHETIC", readme)
+        self.assertIn("live Claude verification not done", readme)
+        self.assertIn("claude_stream_json_rate_limit.jsonl", readme)
+        self.assertIn("NUC2", readme)
 
 
 if __name__ == "__main__":

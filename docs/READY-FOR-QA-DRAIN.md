@@ -36,12 +36,16 @@ in `orchestrator/ready_for_qa_drain_cli.py`.
   never from the prompt: for hermes the session record in the profile's state.db
   (`session_model_usage` / `sessions`, with its billing provider and base URL) for
   the session id in the stream-json result event, and for claude/codex the
-  runner's own `--output-format json` / `--json` metadata. Real claude JSON
-  output has no top-level `model` field, only a `modelUsage` map that can also
-  list auxiliary models (for example a haiku helper); the expected reviewer
-  model must be present in `modelUsage`, auxiliary entries are ignored, and a
-  map without the expected model fails closed. The configured model, the
-  command-line model and the stream init model are checked too; a missing or
+  runner's own structured metadata. For claude the CLI asks for
+  `--output-format stream-json --verbose` and reads `message.model` from the
+  last assistant message that carried text: that is the model that wrote the
+  reply, and it must match the expected reviewer model. A `<synthetic>` error
+  message (rate limit) fails closed. Fallback single `--output-format json`
+  object (no per-message model): the `modelUsage` map must contain the expected
+  model and only named auxiliary models (`CLAUDE_AUXILIARY_MODELS`, haiku
+  helpers) beside it; any other model in the map fails closed, because presence
+  of Sonnet alone does not prove Sonnet wrote the reply. The configured model,
+  the command-line model and the stream init model are checked too; a missing or
   different session record, a record whose endpoint does not match a
   `custom:<name>` provider, or missing runner metadata fails closed. A stale-SHA
   verdict,
@@ -123,7 +127,7 @@ Reviewer settings come from `orchestrator/reviewer.json` when present
 
 ## Tests
 
-`python -m unittest tests.test_ready_for_qa_drain -v` (52 tests, stubbed
+`python -m unittest tests.test_ready_for_qa_drain -v` (55 tests, stubbed
 reviewers and fixer, real signature parser, metadata parser and gate): pass
 path, DeepSeek FAIL loop, Sonnet FAIL loop, conflict before and at merge,
 conflict cap, stale SHA verdict, head moved after DeepSeek pass forces
@@ -140,11 +144,14 @@ merging, held PRs #12/#15 blocked, conflict reconfirm row required after a
 conflict fix, approvals_file config path, exact `yes N` Status form with
 rejected negative/request phrases, conflict Status tied to the new head SHA
 and kept through reset, runner metadata model check and fail-closed on missing
-or wrong metadata, realistic claude `--output-format json` fixtures: a real
-captured sample (`tests/fixtures/claude_output_format_json_sample.json`) and
-the same sample plus an auxiliary haiku `modelUsage` entry
-(`tests/fixtures/claude_output_format_json_aux_model.json`), where the expected
-Sonnet model present passes, and the expected model absent fails closed;
+or wrong metadata, claude stream-json reply-model check (the model of the
+last assistant message that wrote the reply must be Sonnet; another model in
+modelUsage fails closed; a `<synthetic>` rate-limit message fails closed),
+synthetic claude `--output-format json` fixtures
+(`tests/fixtures/claude_output_format_json_sample.json` and the auxiliary haiku
+variant, labeled SYNTHETIC in `tests/fixtures/README.md`; live Claude
+verification not done because the account was rate limited), a real claude
+rate-limit stream-json capture (`tests/fixtures/claude_stream_json_rate_limit.jsonl`),
 random per-run UNTRUSTED markers with forged delimiter and title injection
 neutralized, merge call pinned with `--match-head-commit`, a real captured
 `hermes chat --format stream-json` sample

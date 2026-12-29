@@ -57,6 +57,15 @@ NONCE_LINE_RE = re.compile(
     r"(?i)^\s*(?:\*\*)?review nonce(?:\*\*)?\s*:\s*([A-Za-z0-9_-]{8,})\s*$")
 UNTRUSTED_QUOTE_PREFIX = "[quoted untrusted text] "
 SIG_KEYS = ("reviewer", "model", "date", "verdict", "signed_off", "commit")
+# Named list of auxiliary Claude models that may appear in a claude modelUsage map next to
+# the reviewer model (for example a haiku helper). Any other model in the map fails closed.
+CLAUDE_AUXILIARY_MODELS = (
+    "claude-haiku-4-5-20251001",
+    "claude-haiku-4-5",
+    "claude-haiku-4-5-latest",
+    "claude-3-5-haiku-20241022",
+    "claude-3-5-haiku-latest",
+)
 
 
 def make_markers(token=None):
@@ -159,32 +168,51 @@ def _json_objects(raw):
     return objs
 
 
-def _usage_model_from_map(usage, expected_model=None):
-    """Pick the reviewer model out of a runner's modelUsage map.
+def is_claude_auxiliary(name):
+    """True only for the named auxiliary Claude models (haiku helpers) in modelUsage."""
+    n = str(name or "").strip().lower()
+    if not n:
+        return False
+    for base in CLAUDE_AUXILIARY_MODELS:
+        if n == base or re.fullmatch(re.escape(base) + r"-\d{4,8}", n):
+            return True
+    return False
 
-    Real `claude -p --output-format json` output has no top-level model field, only a
-    modelUsage map keyed by full model ids; that map can also carry auxiliary entries
-    (for example a haiku model used for small helper calls). With expected_model given,
-    the expected reviewer model must be present in the map and is the only entry that
-    counts; auxiliary entries are ignored. Without expected_model a single entry is
-    accepted and several entries fail closed.
+
+def _claude_usage_check(usage, expected_model=None):
+    """(model, why) for a claude modelUsage map.
+
+    The expected reviewer model must be present and it must be the ONLY non-auxiliary
+    entry: every other key has to be in the named CLAUDE_AUXILIARY_MODELS list. A map
+    that also lists another main model (for example an opus model that wrote the reply)
+    fails closed, because presence of Sonnet alone does not prove Sonnet wrote the reply.
+    Without expected_model a single entry is accepted and several entries fail closed.
     """
     if not isinstance(usage, dict) or not usage:
-        return ""
-    keys = []
-    for name in usage:
-        if isinstance(name, str) and name.strip():
-            keys.append(name.strip())
+        return "", "runner metadata modelUsage is missing or empty"
+    keys = [k.strip() for k in usage if isinstance(k, str) and k.strip()]
     if not keys:
-        return ""
-    if expected_model:
-        hits = [k for k in keys if model_matches(k, expected_model)]
-        if len(hits) == 1:
-            return hits[0]
-        return ""
-    if len(keys) == 1:
-        return keys[0]
-    return ""
+        return "", "runner metadata modelUsage is missing or empty"
+    if not expected_model:
+        if len(keys) == 1:
+            return keys[0], ""
+        return "", f"runner metadata lists several models in modelUsage: {keys}"
+    hits = [k for k in keys if model_matches(k, expected_model)]
+    if len(hits) != 1:
+        return "", (f"runner metadata modelUsage {keys} does not include "
+                    f"expected model {expected_model}")
+    others = [k for k in keys if k != hits[0]]
+    bad = [k for k in others if not is_claude_auxiliary(k)]
+    if bad:
+        return "", (f"runner metadata modelUsage lists non-auxiliary model(s) {bad} next to "
+                    f"{hits[0]}; cannot prove {expected_model} wrote the reply")
+    return hits[0], ""
+
+
+def _usage_model_from_map(usage, expected_model=None):
+    """Pick the reviewer model out of a claude modelUsage map (strict, see _claude_usage_check)."""
+    model, _why = _claude_usage_check(usage, expected_model)
+    return model
 
 
 def _pick_model(obj, expected_model=None):
@@ -192,9 +220,8 @@ def _pick_model(obj, expected_model=None):
 
     Checks top-level model fields first (hermes stream-json init event, codex events,
     and JSON objects that do carry a model). Falls back to the modelUsage map, which is
-    where real `claude -p --output-format json` output reports the model it ran. When
-    expected_model is given, that model must appear in modelUsage; auxiliary entries
-    (such as a haiku helper) never cause a several-models failure.
+    where claude `--output-format json` output reports the model it ran; that map is
+    checked strictly (expected model present and only named auxiliary models beside it).
     """
     if not isinstance(obj, dict):
         return ""
@@ -205,16 +232,78 @@ def _pick_model(obj, expected_model=None):
     return _usage_model_from_map(obj.get("modelUsage"), expected_model)
 
 
+def _claude_text_of(msg):
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(c.get("text", "") for c in content
+                       if isinstance(c, dict) and c.get("type") == "text"
+                       and isinstance(c.get("text"), str))
+    return ""
+
+
+def _parse_claude_metadata(objs, expected_model=None):
+    """(reply, model, why) from claude stream-json events or a single json result object.
+
+    Primary path: `claude -p --output-format stream-json --verbose` emits assistant
+    message events whose `message.model` is the model that actually produced that reply.
+    The model of the LAST assistant message that carried text is the model that wrote the
+    review; it must match the expected reviewer model. A synthetic error message (rate
+    limit, api error) reports model "<synthetic>" and fails closed.
+    Fallback path (older single `--output-format json` object with no per-message model):
+    the modelUsage map must contain the expected model and only named auxiliary models
+    beside it (see _claude_usage_check).
+    """
+    reply = ""
+    reply_model = ""
+    usage_maps = []
+    for obj in objs:
+        if obj.get("type") == "assistant":
+            msg = obj.get("message")
+            if isinstance(msg, dict):
+                text = _claude_text_of(msg)
+                if text.strip():
+                    reply = text
+                    reply_model = str(msg.get("model") or "").strip()
+        if isinstance(obj.get("result"), str) and obj.get("result"):
+            reply = obj["result"]
+        elif isinstance(obj.get("final_response"), str) and obj.get("final_response"):
+            reply = obj["final_response"]
+        elif obj.get("type") == "result" and isinstance(obj.get("text"), str) and obj.get("text"):
+            reply = obj["text"]
+        if isinstance(obj.get("modelUsage"), dict) and obj.get("modelUsage"):
+            usage_maps.append(obj["modelUsage"])
+    if reply_model:
+        if reply_model.startswith("<") or reply_model.lower() == "synthetic":
+            return reply, "", (f"claude reported model {reply_model!r} (synthetic error or "
+                               f"rate-limit message), not a model reply")
+        for usage in usage_maps:
+            _um, why = _claude_usage_check(usage, expected_model)
+            if why:
+                return reply, "", why
+        return reply, reply_model, ""
+    if usage_maps:
+        model = ""
+        for usage in usage_maps:
+            model, why = _claude_usage_check(usage, expected_model)
+            if why:
+                return reply, "", why
+        return reply, model, ""
+    return reply, "", "runner metadata has no model field"
+
+
 def parse_runner_metadata(stdout, kind, expected_model=None):
     """(reply_text, reported_model, why) from a reviewer runner's own structured output.
 
     The model is read from the runner's output metadata, never echoed from the prompt:
       * hermes --format stream-json: system/init event "model", result event "text"
-      * claude -p --output-format json: one result object with "result". Real output has
-        no top-level "model", only a "modelUsage" map that may include auxiliary models
-        (for example a haiku helper next to the main model). The expected reviewer model
-        must be one of the modelUsage entries; auxiliary entries are ignored. A JSON
-        object with a top-level "model" (older/stream-json init shape) is still accepted.
+      * claude -p --output-format stream-json --verbose: assistant message events carry
+        message.model; the model of the last assistant message with text is the model that
+        wrote the reply and must match the expected reviewer model. A "<synthetic>" error
+        message (rate limit) fails closed. Fallback single json result object (no
+        per-message model): the modelUsage map must contain the expected model and only
+        named auxiliary models (CLAUDE_AUXILIARY_MODELS) beside it.
       * codex exec --json: JSONL events with "text"/"result" and a model field
     Missing or unparseable metadata returns a non-empty why and the model check fails closed.
     """
@@ -224,6 +313,8 @@ def parse_runner_metadata(stdout, kind, expected_model=None):
     objs = _json_objects(raw)
     if not objs:
         return "", "", "runner output is not structured JSON metadata"
+    if kind == "claude-cli":
+        return _parse_claude_metadata(objs, expected_model)
     model = ""
     reply = ""
     for obj in objs:
@@ -332,10 +423,12 @@ def structured_runner_argv(argv, provider):
     argv = [str(a) for a in argv]
     if provider == "claude-cli":
         if "--output-format" not in argv:
+            # stream-json carries the per-message model of the reply-producing assistant
+            # message; claude -p needs --verbose with stream-json.
             if argv and argv[0] == "ssh" and len(argv) > 1:
-                argv[-1] = argv[-1] + " --output-format json"
+                argv[-1] = argv[-1] + " --output-format stream-json --verbose"
             else:
-                argv += ["--output-format", "json"]
+                argv += ["--output-format", "stream-json", "--verbose"]
         return argv, "claude-cli"
     if argv and str(argv[0]).lower().endswith("codex"):
         return argv + ["--json"], "codex-cli"
@@ -699,7 +792,7 @@ class LiveAdapters:
             return {"verdict": "error", "sha": sha, "signature": "",
                     "why": f"runner metadata reports model {reported_model!r}, "
                            f"expected {expected_model!r}"}
-        model_source = "runner-metadata"
+        model_source = "claude-reply-model" if runner_kind == "claude-cli" else "runner-metadata"
         session_provider = ""
         session_base_url = ""
         if runner_kind == "hermes":
