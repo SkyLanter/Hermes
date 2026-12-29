@@ -272,6 +272,17 @@ def is_retry_job(j):
     return bool(re.search(r"(?:^|[-_ ])retry(?:\b|$)|\(retry\)", s))
 
 
+def is_strictly_older(old_job, new_job):
+    """True only when old_job was queued strictly before new_job.
+
+    Equal queued_at values are kept: a sibling job queued in the same second must never be
+    superseded by a retry. A missing queued_at counts as 0.
+    """
+    old_at = float(old_job.get("queued_at") or 0)
+    new_at = float(new_job.get("queued_at") or 0)
+    return old_at < new_at
+
+
 def thread_target(j):
     """Game's Slack thread: slack:C0CQTK01328:<ts> from brief.md, job thread field, or a sibling job for the same game."""
     try:
@@ -758,18 +769,16 @@ class D:
         return n
 
     def supersede_older(self, c, new_j):
-        """Cancel only older queued/running jobs for the same game (earlier queued_at than the
-        retry). A newer sibling job (for example a packaging piece taken in after the retry)
-        is valid newer work and must never be killed by an older retry."""
+        """Cancel only older queued/running jobs for the same game (strictly earlier queued_at
+        than the retry). A newer or same-age sibling job (for example a packaging piece taken
+        in after the retry) is valid work and must never be killed by an older retry."""
         slug = new_j.get("game") or derive_game_slug(new_j.get("title", ""), new_j.get("id", ""))
-        new_at = float(new_j.get("queued_at") or 0)
         for oid, o in list(self.jobs.items()):
             if oid == new_j["id"]:
                 continue
             if o.get("state") not in ("queued", "running") or not job_matches_slug(o, slug):
                 continue
-            old_at = float(o.get("queued_at") or 0)
-            if old_at >= new_at:
+            if not is_strictly_older(o, new_j):
                 continue  # newer (or same-time) sibling work is never superseded by an older retry
             self.cancel_job(c, o, "superseded", f"superseded by retry {new_j['id']}", notify=True)
 

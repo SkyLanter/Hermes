@@ -64,6 +64,19 @@ class TestSupersedeAge(unittest.TestCase):
         d.supersede_older({}, new_retry)
         self.assertEqual(d.cancelled, [(older["id"], "superseded")])
 
+    def test_is_strictly_older_helper(self):
+        self.assertTrue(disp.is_strictly_older({"queued_at": 100}, {"queued_at": 200}))
+        self.assertFalse(disp.is_strictly_older({"queued_at": 200}, {"queued_at": 100}))
+        self.assertFalse(disp.is_strictly_older({"queued_at": 100}, {"queued_at": 100}))
+        self.assertFalse(disp.is_strictly_older({}, {}))
+
+    def test_missing_queued_at_is_not_superseded(self):
+        a = job("20261226-000001-lava-gems", "lava gems", "queued", 0)
+        b = job("20261226-000001b-lava-gems-retry", "lava gems (retry)", "queued", 0)
+        d = FakeD({a["id"]: a, b["id"]: b})
+        d.supersede_older({}, b)
+        self.assertEqual(d.cancelled, [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
