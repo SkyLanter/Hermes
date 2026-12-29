@@ -147,6 +147,36 @@ def _labels(pr) -> list:
     return [x for x in out if x]
 
 
+def is_ready_for_qa_pr(pr) -> bool:
+    """True when the PR belongs to a piece that reached ready-for-qa.
+
+    Accepts the ready-for-qa label, a ready_for_qa flag or a piece_state/state
+    field on the PR record (state OPEN/CLOSED still describes the PR itself, so
+    only the explicit piece fields count there).
+    """
+    if not isinstance(pr, dict):
+        return False
+    if pr.get("ready_for_qa") is True:
+        return True
+    if "ready-for-qa" in _labels(pr):
+        return True
+    for key in ("piece_state", "job_state"):
+        if str(pr.get(key) or "").strip().lower() == "ready-for-qa":
+            return True
+    return False
+
+
+def _merge_conflict(pr) -> bool:
+    try:
+        import ready_for_qa_pipeline as rq
+        return rq.merge_conflict(pr)
+    except Exception:
+        return bool(pr.get("has_conflicts") or pr.get("hasConflicts") or pr.get("conflict")
+                    or pr.get("mergeable") is False
+                    or str(pr.get("mergeable") or "").upper() == "CONFLICTING"
+                    or str(pr.get("mergeStateStatus") or "").upper() in ("DIRTY", "CONFLICTING"))
+
+
 def pr_number(pr):
     try:
         return int(pr.get("number") if pr.get("number") is not None else pr.get("num"))
@@ -194,6 +224,8 @@ def is_priority_pr(pr, roster=None) -> bool:
     for name in r.get("named_streams") or []:
         if branch == name or branch.startswith(name + "/") or name in labels:
             return True
+    if is_ready_for_qa_pr(pr):
+        return True
     return False
 
 
@@ -226,8 +258,11 @@ def _parse_json_text(text, default=None):
 
 def lookup_pr_info_checked(repo: str, number: int):
     """{sha, branch, labels} for a PR via gh; None when the lookup failed or output was malformed."""
-    out = _gh_pr_view(repo, number, "headRefOid,headRefName,labels",
-                      "{sha: .headRefOid, branch: .headRefName, labels: [.labels[].name]}")
+    out = _gh_pr_view(repo, number,
+                      "headRefOid,headRefName,labels,state,isDraft,mergeable,mergeStateStatus,baseRefName",
+                      "{sha: .headRefOid, branch: .headRefName, labels: [.labels[].name], "
+                      "state: .state, draft: .isDraft, mergeable: .mergeable, "
+                      "merge_state: .mergeStateStatus, base: .baseRefName}")
     if out is None:
         return None
     doc = _parse_json_text(out)
@@ -235,9 +270,22 @@ def lookup_pr_info_checked(repo: str, number: int):
         return None
     sha = str(doc.get("sha") or "").strip().lower()
     labels = doc.get("labels") if isinstance(doc.get("labels"), list) else []
-    return {"sha": sha if SHA_RE.fullmatch(sha) else "",
+    info = {"sha": sha if SHA_RE.fullmatch(sha) else "",
             "branch": str(doc.get("branch") or "").strip(),
             "labels": [str(x) for x in labels]}
+    # Extra PR facts are added only when gh returned them, so a sha/branch/labels
+    # lookup stays the exact shape older callers and fixtures expect.
+    if doc.get("state"):
+        info["state"] = str(doc["state"]).strip().upper()
+    if doc.get("draft") is not None:
+        info["isDraft"] = bool(doc["draft"])
+    if doc.get("mergeable") is not None:
+        info["mergeable"] = doc["mergeable"]
+    if doc.get("merge_state"):
+        info["mergeStateStatus"] = str(doc["merge_state"]).strip().upper()
+    if doc.get("base"):
+        info["baseRefName"] = str(doc["base"]).strip()
+    return info
 
 
 def lookup_pr_info(repo: str, number: int) -> dict:
@@ -332,6 +380,8 @@ def _load_state(path: Path):
         return None, "wrong state schema"
     if not isinstance(doc.get("pending"), dict):
         doc["pending"] = {}
+    if not isinstance(doc.get("holds"), dict):
+        doc["holds"] = {}
     return doc, None
 
 
@@ -499,6 +549,10 @@ def trigger_review_loop(pr, *, repo_dir=None, state_root=None, roster=None, conf
                 pr_view["headRefName"] = info["branch"]
             if info.get("labels"):
                 pr_view["labels"] = info["labels"]
+            if info.get("mergeable") is not None:
+                pr_view["mergeable"] = info["mergeable"]
+            if info.get("mergeStateStatus"):
+                pr_view["mergeStateStatus"] = info["mergeStateStatus"]
             priority = is_priority_pr(pr_view, roster)
     if lookup_failed and number is not None:
         at = time.time() if now is None else now
@@ -521,6 +575,20 @@ def trigger_review_loop(pr, *, repo_dir=None, state_root=None, roster=None, conf
                 _save_state(spath, state)
         base["reason"] = "not priority"
         return base
+    if _merge_conflict(pr_view):
+        # A merge conflict routes the piece back to fix and re-review (no human step):
+        # record the conflict in state and launch the auto chain, whose fixer resolves it.
+        at = time.time() if now is None else now
+        spath = _state_path(state_root, config)
+        state, err = _load_state(spath)
+        if state is not None and number is not None:
+            state.setdefault("holds", {})[pending_key(repo, number)] = {
+                "pr": number, "repo": repo, "event": event, "reason": "merge conflict; fix and re-review",
+                "at": at, "mergeable": pr_view.get("mergeable"),
+                "mergeStateStatus": pr_view.get("mergeStateStatus")}
+            _save_state(spath, state)
+        if log:
+            log(f"REVIEW-HOOK pr #{number} {event}: merge conflict; launching fix and re-review")
     at = time.time() if now is None else now
     spath = _state_path(state_root, config)
     sha = pr_sha(pr_view) or ((info or {}).get("sha") or "") or (sha_lookup or lookup_head_sha)(repo, number)
@@ -591,7 +659,7 @@ def trigger_review_loop(pr, *, repo_dir=None, state_root=None, roster=None, conf
     _save_state(spath, state)
     try:
         res = (launcher or _launch_detached)(argv, cwd=str(repo_dir), log_path=log_path,
-                                             timeout_s=int(config.get("timeout_s") or 1800))
+                                             timeout_s=int(config.get("timeout_s") or 1800)) or {}
         pid = int(res.get("pid")) if res.get("pid") else None
         rc = res.get("rc")
         rec.update(status="started", pid=pid, rc=rc, log=res.get("log") or log_path, started_at=at)
@@ -675,6 +743,18 @@ def tick(root, *, repo_dir=None, roster=None, config=None, launcher=None, info_l
 def on_pr_opened(root, pr, *, repo_dir=None, **kw) -> dict:
     """PR-opened path: trigger the loop for a priority PR once per head."""
     return trigger_review_loop(pr, state_root=root, repo_dir=repo_dir, event="pr_opened", **kw)
+
+
+def on_ready_for_qa(root, pr, *, repo_dir=None, **kw) -> dict:
+    """Ready-for-qa path: any piece PR from the roster repo enters the review chain.
+
+    Marks the PR record as ready-for-qa so the stale priority roster cannot skip
+    it, then triggers the loop once per head. A conflicting PR is held and
+    reported by trigger_review_loop instead of being launched.
+    """
+    marked = dict(pr) if isinstance(pr, dict) else {}
+    marked["piece_state"] = "ready-for-qa"
+    return trigger_review_loop(marked, state_root=root, repo_dir=repo_dir, event="pr_opened", **kw)
 
 
 def on_job_done(root, plan, *, repo_dir=None, **kw) -> list:

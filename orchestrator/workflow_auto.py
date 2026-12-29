@@ -212,6 +212,17 @@ def auto_review(prs, st, go, now=None, done=None, active=None, sigs=None):
     return queued
 
 
+def _has_conflict(pr):
+    try:
+        import ready_for_qa_pipeline as rq
+        return rq.merge_conflict(pr)
+    except Exception:
+        return bool(pr.get("has_conflicts") or pr.get("hasConflicts") or pr.get("conflict")
+                    or pr.get("mergeable") is False
+                    or str(pr.get("mergeable") or "").upper() == "CONFLICTING"
+                    or str(pr.get("mergeStateStatus") or "").upper() in ("DIRTY", "CONFLICTING"))
+
+
 def merge_block_reason(pr, rec, sig, checks=None, now=None):
     """Why this PR must not be auto-merged right now, or None when it is safe to merge."""
     now = _nw(now)
@@ -222,6 +233,8 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
         return "not ready"
     if pr.get("baseRefName") != "main":
         return "not main"
+    if _has_conflict(pr):
+        return "merge conflict"
     files = pr.get("files")
     if not isinstance(files, list) or not files:
         return "no files"

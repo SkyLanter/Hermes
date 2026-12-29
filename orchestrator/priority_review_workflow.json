@@ -1,6 +1,7 @@
 {
   "schema": "hermes-priority-review-workflow/1",
   "enabled": true,
+  "auto_chain": true,
   "roster": "priority_review_roster.json",
   "events": ["pr_opened", "job_done"],
   "state_file": "orchestrator/review_loop_hook_state.json",
@@ -8,7 +9,7 @@
     {
       "engine": "review_loop",
       "script": "orchestrator/review_loop.py",
-      "command": ["{python}", "orchestrator/review_loop.py", "--pr", "{pr}", "--gh-repo", "{repo}"]
+      "command": ["{python}", "orchestrator/review_loop.py", "--pr", "{pr}", "--gh-repo", "{repo}", "--auto-chain"]
     },
     {
       "engine": "pr_review_loop_cli",
