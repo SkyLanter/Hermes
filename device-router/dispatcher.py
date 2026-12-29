@@ -41,6 +41,10 @@ Model choice is NOT made here: every machine runs the same refusal-router plugin
 import ctypes, json, math, os, re, shutil, sqlite3, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 from pathlib import Path
+from runpy import run_path
+
+# Tests and operators also load dispatcher by filename, outside the router directory.
+_hang_guard = run_path(str(Path(__file__).with_name("worker_hang_guard.py")))
 
 # Env overrides exist so tests can point every path at a temp folder; production leaves them unset.
 BASE = Path(os.environ.get("DEVICE_ROUTER_BASE") or r"C:\AI\device-router")
@@ -1126,6 +1130,7 @@ class D:
         else:
             j["counted_attempts"] = prep["old_counted"] + 1
         j.update({"state": "running", "device": name, "key": key, "started": time.time(), "last_progress": time.time()})
+        j.pop("model_replied", None)
         j.pop("stalled", None)
         j.pop("stall_flagged", None)
         j.pop("stall_flag_act", None)
@@ -1366,8 +1371,24 @@ class D:
                 else:
                     flag_s = float(c.get("stall_flag_min", 45)) * 60
                     kill_s = float(c.get("stall_kill_min", 90)) * 60
-                # 45 min: flag only, keep running. 90 min: kill + requeue, unless a child is writing files.
-                if idle > flag_s:
+                # Latch replies per attempt, but retain hold cycles across launches.
+                reply = js.get("model_reply") or js.get("output") or ""
+                if _hang_guard["has_model_reply"](reply):
+                    j["model_replied"] = True
+                cycles = int(j.get("hold_cycles", 0))
+                remaining = int(c.get("max_attempts", 2)) - int(j.get("counted_attempts", 0))
+                limit = min(int(c.get("max_retries", 2)), cycles + remaining)
+                cpu = js.get("cpu_percent")
+                # Older worker.py reports only activity. Preserve their time-based stalls.
+                if cpu is None and "alive" not in js and not j.get("model_replied") and not writer_recent:
+                    action = _hang_guard["stall_action"](idle, flag_s, kill_s, cycles, limit)
+                else:
+                    action = _hang_guard["decide"](
+                        now=now, last_activity=act, flag_s=flag_s, kill_s=kill_s,
+                        alive=js.get("alive", bool(js.get("pid"))), cpu_percent=cpu,
+                        reply=reply, replied=j.get("model_replied"), child_writing=writer_recent,
+                        hold_cycles=cycles, max_retries=limit)
+                if action != "continue" and idle > flag_s:
                     if not j.get("stall_flagged") or j.get("stall_flag_act") != act:
                         j["stall_flagged"] = True
                         j["stall_flag_act"] = act
@@ -1381,10 +1402,8 @@ class D:
                 elif j.get("stall_flagged"):
                     j.pop("stall_flagged", None)
                     j.pop("stall_flag_act", None)
-                if idle > kill_s:
-                    if writer_recent:
-                        log(f"STALL-KILL-SKIP {j['id']} on {name} key={j['key']} pid={js.get('pid')}: live child process writing files")
-                        continue
+                if action in ("kill_and_requeue", "park"):
+                    j["hold_cycles"] = cycles + 1
                     pid = js.get("pid")
                     kill_pid(dev, pid)
                     j["state"] = "stalled"
@@ -1393,6 +1412,15 @@ class D:
                     j["stalled_at"] = now
                     j["history"].append({"t": now, "event": "stalled", "device": name, "key": j["key"], "pid": pid,
                                          "why": f"no activity in job/jobs-local/out/session for {int(idle)}s (kill threshold {int(kill_s)}s)"})
+                    if action == "park":
+                        reason = f"STALL-PARK after {cycles + 1} stalled attempts"
+                        j.update(state="parked", ended=now, reason=reason)
+                        j["history"].append({"t": now, "event": "stall-park", "key": j["key"]})
+                        self.mark_attempt(j, j["key"], "parked", {"reason": reason, "ended": now})
+                        self.jstatus(j)
+                        log(f"{reason}: {j['id']} on {name}")
+                        notify_thread(c, f"[device-router] {reason}: {j['title']} on {name.upper()}", j)
+                        continue
                     self.mark_attempt(j, j["key"], "stalled", {"reason": f"no activity for {int(idle)}s",
                                                                "ended": now})
                     log(f"STALLED {j['id']} on {name} pid={pid} key={j['key']} idle={int(idle)}s > {int(kill_s)}s - killing and requeuing")
@@ -1401,7 +1429,7 @@ class D:
                     self.jstatus(j)
                     self.requeue(c, j, f"stalled (no activity for {max(1, int(round(idle / 60)))} min)")
                     continue
-                if now - j["started"] > c["job_timeout_min"] * 60:
+                if not writer_recent and now - j["started"] > c["job_timeout_min"] * 60:
                     kill_pid(dev, js.get("pid"))
                     self.requeue(c, j, "timeout")
                 elif now - j.get("last_progress", 0) > c["slack"].get("progress_min", 10) * 60:
