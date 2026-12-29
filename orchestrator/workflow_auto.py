@@ -93,11 +93,12 @@ def _int(value, default=0):
 PLACEHOLDERS = ("<", "tbd", "todo", "n/a", "yyyy-mm-dd")
 STICKY = re.compile(
     r"(?i)exhausted|dropped|cancel|soul\.md|merge conflict|"
-    r"review (failed|error|still failing|could not run|said no|rejected)|"
-    r"build (failed|error)|tests? (failed|error)|syntax error|compil(e|ation) (failed|error)")
+    r"review (?:is |are )?(failed|error|still failing|could not run|said no|rejected)|"
+    r"build (?:is |are )?(failed|error)|tests? (?:is |are )?(failed|error)|"
+    r"syntax (?:is |are )?(?:error|failed)|compil(e|ation) (?:is |are )?(failed|error)")
 TRANSIENT = re.compile(
     r"(?i)timed? ?out|worker (failed|lost|unreachable|disconnect\w*)|"
-    r"(?:worker|piece|subagent)\b[^.;\n]*?\b(?:is|are) failed\b|no result|"
+    r"(?:worker|piece|subagent|job|task)\b[^.;\n]*?\b(?:is|are) failed\b|no result|"
     r"empty result|unreachable|connection (reset|refused)|network error")
 FIELDS = (
     ("reviewer", "reviewer"),

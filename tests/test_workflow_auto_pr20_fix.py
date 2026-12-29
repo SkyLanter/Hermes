@@ -29,16 +29,22 @@ class TestPR20Remaining(unittest.TestCase):
         self.assertIsNone(W.relaunch_block_reason(plan, {}, now=1000))
 
     def test_permanent_is_failed_notes_do_not_relaunch(self):
-        # Permanent failures must not match TRANSIENT and trigger auto relaunch.
+        # Permanent failures must match STICKY and must not match TRANSIENT.
         for note in ("build is failed", "review is failed", "tests are failed",
-                     "compile is failed", "syntax is failed", "build is failed on NUC2"):
+                     "compile is failed", "syntax is failed", "build is failed on NUC2",
+                     "review is failed on PR 134"):
+            self.assertTrue(W.STICKY.search(note), "STICKY must match: " + note)
+            self.assertIsNone(W.TRANSIENT.search(note), "TRANSIENT must not match: " + note)
             plan = {"work_id": "W-P", "state": "blocked", "note": note}
             self.assertEqual(W.relaunch_block_reason(plan, {}, now=1000), "not transient", note)
 
     def test_worker_and_piece_is_failed_notes_still_relaunch(self):
-        # Recognized worker/piece failure notes remain transient.
+        # Recognized worker/piece/job/task failure notes remain transient.
         for note in ("worker is failed", "piece p1s1 is failed on NUC2",
-                     "piece p2s1 are failed", "subagent is failed"):
+                     "piece p2s1 are failed", "subagent is failed",
+                     "job is failed", "task is failed"):
+            self.assertIsNone(W.STICKY.search(note), "STICKY must not match: " + note)
+            self.assertTrue(W.TRANSIENT.search(note), "TRANSIENT must match: " + note)
             plan = {"work_id": "W-T", "state": "blocked", "note": note}
             self.assertIsNone(W.relaunch_block_reason(plan, {}, now=1000), note)
 
