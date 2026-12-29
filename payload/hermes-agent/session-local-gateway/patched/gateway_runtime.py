@@ -21,9 +21,6 @@ if TYPE_CHECKING:
 # of a parallel e2e shard into `starting: deadline`. A minute is still a verdict, not a hang.
 DEFAULT_ENSURE_TIMEOUT = 60.0
 
-# Set while ensuring a per-session mirror home: spawn a session-local daemon, never the machine service.
-MIRROR_SPAWN_ENV = "HERMES_SESSION_GATEWAY_MIRROR"
-
 
 @dataclass(frozen=True)
 class GatewayEndpoint:
@@ -518,17 +515,33 @@ def _spawn_mode(sessions_only: bool) -> dict:
 
 def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None = None,
                            idle_exit: bool = False, sessions_only: bool = False,
-                           replace_existing: bool = True) -> GatewayDiscovery:
+                           replace_existing: bool = True,
+                           unmanaged_spawn: bool = False) -> GatewayDiscovery:
     """``_ensure_gateway_runtime`` under the request's ``lock_decision`` for *profile_home*: the
     discoveries it runs for the resolved owner home reuse that decision. Update rollback sets
-    ``replace_existing=False``: it may restore an absent gateway, never stop a new owner."""
+    ``replace_existing=False``: it may restore an absent gateway, never stop a new owner.
+    ``unmanaged_spawn`` (per call, never process-wide): a session mirror must start its own
+    unmanaged daemon instead of the machine's registered gateway service, which pins the
+    original home."""
     with lock_decision(profile_home) as repair:
         return _ensure_gateway_runtime(profile_home, timeout=timeout, idle_exit=idle_exit,
-                                       sessions_only=sessions_only, repair=repair, replace_existing=replace_existing)
+                                       sessions_only=sessions_only, repair=repair,
+                                       replace_existing=replace_existing,
+                                       unmanaged_spawn=unmanaged_spawn)
+
+
+def _discover_service(target: Path, deadline: float, unmanaged_spawn: bool, discover=None):
+    """The registered gateway service for *target*, or None when this call must spawn unmanaged."""
+    if unmanaged_spawn:
+        return None
+    if discover is None:
+        from hermes_cli.gateway_runtime_service import discover_existing_gateway_service as discover
+    return discover(target, deadline=deadline)
 
 
 def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, idle_exit: bool,
-                            sessions_only: bool, repair: bool, replace_existing: bool) -> GatewayDiscovery:
+                            sessions_only: bool, repair: bool, replace_existing: bool,
+                            unmanaged_spawn: bool = False) -> GatewayDiscovery:
     """Ensure once; pending remains pending at deadline.
 
     ``timeout`` None: :data:`DEFAULT_ENSURE_TIMEOUT`, extended while the pending start's owner keeps
@@ -551,6 +564,8 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, 
     cron ticker (the dashboard's session relay). Any running owner is attached to unchanged, except
     that a full-gateway caller (``idle_exit`` and ``sessions_only`` both False: Desktop, ``hermes webapp``)
     replaces a ready sessions-only owner once, then starts the full gateway like an absent one.
+    ``unmanaged_spawn``: this call skips the registered gateway service and spawns an unmanaged
+    daemon (a session mirror must not start the service that pins the original home).
     """
     import time
     from hermes_cli.gateway_runtime_service import (
@@ -634,14 +649,16 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, 
                 from hermes_cli.gateway_runtime_multiplex import implied_host_root, multiplexer_serves_home
                 target = multiplexer_serves_home(home) or home
                 # A session mirror (gateway_other_session fallback) must start its own daemon:
-                # the machine's registered gateway service pins the original home.
-                mirror_spawn = os.environ.get(MIRROR_SPAWN_ENV) == "1"
-                service = None if mirror_spawn else discover_existing_gateway_service(target, deadline=deadline)
+                # the machine's registered gateway service pins the original home. The option is
+                # per call, so overlapping ensures never change each other's spawn mode.
+                service = _discover_service(target, deadline, unmanaged_spawn,
+                                            discover_existing_gateway_service)
                 if service is None and target == home and (host := implied_host_root(home)) is not None:
                     # Main's guard refuses a named profile a gateway of its own unless it is standalone
                     # or already installed; with no multiplexer evidence yet, the host is still its owner.
                     target = host
-                    service = None if mirror_spawn else discover_existing_gateway_service(target, deadline=deadline)
+                    service = _discover_service(target, deadline, unmanaged_spawn,
+                                                discover_existing_gateway_service)
                 # Runtime locks settle races remaining after this second probe.
                 observed = discover_gateway_endpoint(home, timeout=remaining(deadline))
                 if observed.state != "absent":

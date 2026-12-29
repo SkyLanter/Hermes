@@ -110,16 +110,22 @@ def attach_gateway(home: str | Path, *, start: bool, recover: bool = False, time
         home = gateway_profile_home(home)
         if start:
             # A gateway in another logon session refuses this client (gateway_other_session):
-            # fall back to a per-session mirror so the gateway runs in THIS session.
+            # fall back to a per-session mirror so the gateway runs in THIS session. A mirror
+            # start is always sessions-only and unmanaged: no second full gateway with shared
+            # messaging/cron config, and never the machine service that pins the original home.
             receipt, home = ensure_with_session_fallback(
                 home, lambda h: ensure_gateway_runtime(h, timeout=timeout, idle_exit=True),
-                attachable=attachable)
+                attachable=attachable,
+                mirror_ensure=lambda h: ensure_gateway_runtime(
+                    h, timeout=timeout, idle_exit=True, sessions_only=True, unmanaged_spawn=True))
         else:
             receipt = discover_gateway_endpoint(home, timeout=min(timeout, DISCOVER_TIMEOUT))
             if recover and not attachable(receipt):
                 receipt, home = ensure_with_session_fallback(
                     home, lambda h: ensure_gateway_runtime(h, timeout=timeout, idle_exit=True),
-                    attachable=attachable)
+                    attachable=attachable,
+                    mirror_ensure=lambda h: ensure_gateway_runtime(
+                        h, timeout=timeout, idle_exit=True, sessions_only=True, unmanaged_spawn=True))
     if not attachable(receipt):
         return GatewayAttach(receipt)
     return GatewayAttach(receipt, mint_ticket(home, receipt.endpoint))

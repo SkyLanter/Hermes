@@ -423,10 +423,14 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_F
             result, home = refused, home
         else:
             # A gateway in another logon session refuses this client (gateway_other_session):
-            # fall back to a per-session mirror so the gateway runs in THIS session.
+            # fall back to a per-session mirror so the gateway runs in THIS session. A mirror
+            # start is always sessions-only and unmanaged: no second full gateway with shared
+            # messaging/cron config, and never the machine service that pins the original home.
             result, home = await asyncio.to_thread(
                 ensure_with_session_fallback, home,
-                lambda h: ensure_gateway_runtime(h, idle_exit=True, sessions_only=sessions_only))
+                lambda h: ensure_gateway_runtime(h, idle_exit=True, sessions_only=sessions_only),
+                mirror_ensure=lambda h: ensure_gateway_runtime(
+                    h, idle_exit=True, sessions_only=True, unmanaged_spawn=True))
         if not attachable(result) or (_REFUSE_RESTART_WAIT.get() and result.state != "ready"):
             detail = getattr(result, "detail", None)
             if result.reason_code == "runtime_exited" and detail:
