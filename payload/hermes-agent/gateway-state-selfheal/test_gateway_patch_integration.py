@@ -462,8 +462,10 @@ class FixtureTreeTests(unittest.TestCase):
         self.assertEqual(dry_run.returncode, 0, dry_run.stdout + dry_run.stderr)
         git = shutil.which("git")
         if git:
+            env = dict(os.environ)
+            env["GIT_CEILING_DIRECTORIES"] = str(tree.resolve().parent)
             git_check = subprocess.run([git, "apply", "-p1", "--check", str(PATCH)],
-                                       cwd=tree, capture_output=True, text=True)
+                                       cwd=tree, capture_output=True, text=True, env=env)
             self.assertEqual(git_check.returncode, 0, git_check.stdout + git_check.stderr)
 
     def test_fixture_liveness_probe_does_not_kill_own_pid(self):

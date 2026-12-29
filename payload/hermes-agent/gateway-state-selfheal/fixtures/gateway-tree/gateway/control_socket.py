@@ -25,7 +25,8 @@ def _get_code_identity_fields():
 
 def build_identify_payload():
     supervisor = None
-    payload = {"supervisor": supervisor, "launch_supervisor": supervisor, **_get_code_identity_fields()}
+    payload = {
+        "supervisor": supervisor, "launch_supervisor": supervisor, **_get_code_identity_fields()}
     from gateway.run_sessions_only import identity_fields
     payload.update(identity_fields())  # ``sessions_only: true`` only on such a gateway
     with contextlib.suppress(Exception):
@@ -34,3 +35,5 @@ def build_identify_payload():
         if isinstance(served, list) and served:
             payload["served_profiles"] = served
     return payload
+
+
