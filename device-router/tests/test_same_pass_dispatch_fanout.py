@@ -65,11 +65,13 @@ class FakeReports:
     def __init__(self, rams):
         self.rams = dict(rams)
         self.calls = []
+        self.calls_ts = []
         self._lock = threading.Lock()
 
     def __call__(self, name, dev):
         with self._lock:
             self.calls.append(name)
+            self.calls_ts.append((name, time.time()))
         return {"at": time.time() + 10.0, "ram": self.rams.get(name, 50), "ram_total_gb": 16.0,
                 "worker_alive": True, "jobs": {}, "pending": [], "hostname": name}
 
@@ -271,6 +273,64 @@ class TestSamePassDispatchFanout(unittest.TestCase):
         self.assertTrue(all(r["pass_no"] == 1 and r["device"] == "nuc3" for r in env.launcher.launches))
         self.assertEqual(rep.calls.count("nuc2"), 1)
         self.assertEqual(rep.calls.count("nuc3"), 2)
+
+    def test_05_three_workers_nine_pieces_same_pass_ram_read_once(self):
+        """Integration case: 3 workers, 9 queued pieces, 3 per worker in ONE pass.
+
+        Proves the same parallel pass scales past two workers: every fitting piece leaves in
+        the same pass, all three workers are used, launches overlap, and each worker's RAM is
+        read once at the start plus once after its batch (never once per piece).
+        """
+        devices = {
+            "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None},
+            "nuc3": {"ssh": "nuc3", "ram_gate_pct": 92, "max_jobs": None},
+            "nuc4": {"ssh": "nuc4", "ram_gate_pct": 92, "max_jobs": None},
+        }
+        cfg = make_cfg(devices)
+        jobs = [mkjob("k%d" % i, queued_at=2000 + i) for i in range(9)]
+        r0 = {"nuc2": 50, "nuc3": 45, "nuc4": 60}
+        env, d, rep = self.make(cfg, jobs, r0, delay_s=0.15)
+
+        env.one_pass()
+
+        self.assertEqual(env.foreign_cmds, [], "no real ssh/scp call may run during the pass")
+        self.assertEqual(len(env.launcher.launches), 9, "all 9 fitting pieces must leave in one pass")
+        self.assertTrue(all(r["pass_no"] == 1 for r in env.launcher.launches),
+                        "every launch must happen in the SAME pass")
+        self.assertEqual({r["device"] for r in env.launcher.launches}, {"nuc2", "nuc3", "nuc4"},
+                         "all three workers must take pieces in the pass")
+        per_worker = {}
+        for r in env.launcher.launches:
+            per_worker[r["device"]] = per_worker.get(r["device"], 0) + 1
+        self.assertEqual(per_worker, {"nuc2": 3, "nuc3": 3, "nuc4": 3},
+                         "9 pieces across 3 workers must split 3 per worker, got %r" % (per_worker,))
+        self.assertEqual(len(env.running()), 9)
+        self.assertEqual(len(env.queued()), 0)
+        self.assertGreaterEqual(env.launcher.max_in_flight, 3,
+                                "3 or more launches must overlap, max in flight was %d"
+                                % env.launcher.max_in_flight)
+        # Overlap must happen across different devices, not just within one worker.
+        cross = False
+        for a in env.launcher.launches:
+            for b in env.launcher.launches:
+                if a["device"] != b["device"] and a["t0"] < b["t1"] and b["t0"] < a["t1"]:
+                    cross = True
+                    break
+            if cross:
+                break
+        self.assertTrue(cross, "launches on different workers must overlap in time")
+        for name in ("nuc2", "nuc3", "nuc4"):
+            self.assertEqual(rep.calls.count(name), 2,
+                             "%s RAM read at start + once after its batch, got %d"
+                             % (name, rep.calls.count(name)))
+            ts = [t for n, t in rep.calls_ts if n == name]
+            mine = [r for r in env.launcher.launches if r["device"] == name]
+            first_t0 = min(r["t0"] for r in mine)
+            last_t1 = max(r["t1"] for r in mine)
+            self.assertLessEqual(ts[0], first_t0,
+                                 "%s first RAM read must happen before its first launch" % name)
+            self.assertGreaterEqual(ts[1], last_t1,
+                                    "%s second RAM read must happen after its last launch" % name)
 
 
 if __name__ == "__main__":

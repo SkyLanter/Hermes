@@ -106,6 +106,28 @@ def is_forbidden(name, dev=None):
         return bool(re.match(r"^(scar|acer)($|[.\-_])", compact))
 
     return any(hit(n) for n in (name, dev.get("ssh"), dev.get("hostname")))
+
+
+def ram_free_gb(rep):
+    """Real free memory in GB from a live worker report, or None when the report has no
+    mem_free_gb and no ram_total_gb to derive it from (older worker reports carry only ram%).
+    Prefers the worker's own mem_free_gb; otherwise derives it from ram_total_gb and the live ram
+    percent. Raises ValueError for a present but non-finite/invalid field so the gate fails closed."""
+    rep = rep or {}
+    if rep.get("mem_free_gb") is not None:
+        v = float(rep["mem_free_gb"])
+        if not math.isfinite(v):
+            raise ValueError("mem_free_gb")
+        return v
+    if rep.get("ram_total_gb") is not None:
+        total = float(rep["ram_total_gb"])
+        if not math.isfinite(total) or total <= 0:
+            raise ValueError("ram_total_gb")
+        ram = float(rep.get("ram"))
+        if not math.isfinite(ram):
+            raise ValueError("ram")
+        return total * (100.0 - ram) / 100.0
+    return None
 # The head NUC 1 device coordinates only and never takes a dispatched job.
 HEAD_DEVICES = {"nuc", "nuc1", "nuc-1", "nuc_1", "head"}
 for _d in (QUEUE, BASE / "inbox", DROPPED):
@@ -1829,6 +1851,11 @@ class D:
                 pending.pop(j["id"], None)
                 self.mark_needs_fix(c, j, st, js.get("exit"))
             else:
+                # A live/ordinary failure clears the dead-dispatch grace timer so a later dead
+                # attempt on the same job id gets its own full grace window.
+                pending = getattr(self, "dead_pending", None)
+                if isinstance(pending, dict):
+                    pending.pop(j["id"], None)
                 self.mark_attempt(j, j["key"], "failed", {"exit": js.get("exit"), "ended": time.time()})
                 self.requeue(c, j, f"{st} exit={js.get('exit')}" + ("" if out else " (no output)"))
 
