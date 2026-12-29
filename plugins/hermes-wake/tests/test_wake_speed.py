@@ -229,8 +229,8 @@ class RestartPrimeTest(SpeedFixture):
         sink2 = base.Sink()
         e2 = E.WakeEngine(sink2, cfg=self.cfg, clock=lambda: t2, note_module=base.WN,
                           snapshot_provider=snap, state_path=state)
-        self.assertTrue(e2.had_baseline_done, "persisted baseline_done should be loaded")
-        self.assertFalse(e2.baseline_done, "a new process must re-prime before baseline_done is set")
+        self.assertTrue(e2.had_baseline_done, "persisted baseline_done should be loaded as had_baseline_done")
+        self.assertFalse(e2.baseline_done, "a new process must re-prime, so baseline_done starts false")
         p2 = e2.poll()
         self.assertEqual(p2["reason"], "prime", "first poll after restart must re-prime")
         self.assertTrue(p2.get("restarted"), "restart must be detected on the first poll")
