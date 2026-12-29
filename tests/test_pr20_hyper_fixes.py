@@ -322,12 +322,19 @@ class HyperFixTests(unittest.TestCase):
                 raise ValueError("bad state")
         msgs = []
         r = h.hyper_tick({"jobs": 1}, BadState(), 10, [], [{"host": "nuc2"}], lambda x: 1, lambda h_, i: None,
-                         [], {}, None, lambda: None, msgs.append, prs=[None], plans=[None], sigs={},
+                         [], {}, None, None, msgs.append, prs=[None], plans=[None], sigs={},
                          wf_ops=Ops(), wf_state={})
         self.assertEqual((r["wake"], r["wake_error"], r["workflow"]),
                          ([], "ValueError", {"reviewed": [], "merged": [], "relaunched": []}))
         self.assertIn("WAKE ERROR ValueError", msgs)
 
+
+    def test_callable_workflow_none_does_not_fall_through(self):
+        # A callable workflow always wins, even when it returns None: no auto review/merge behind it.
+        r = h.hyper_tick({}, {}, 10, [], [{"host": "nuc2"}], lambda x: 1, lambda h_, i: None,
+                         [], {}, None, lambda: None, lambda m: None, prs=[None], plans=[None], sigs={},
+                         wf_ops=Ops(), wf_state={})
+        self.assertIsNone(r["workflow"])
 
     def test_route_status_validation_and_fallback(self):
         # A ConnectionError subclass carrying status_code=0 must still fail over via its class.

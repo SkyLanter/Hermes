@@ -296,10 +296,15 @@ def hyper_tick(snap, wake_st, now, queue, workers, room, start, provs, route_st,
         _say(report, "ROUTE ERROR " + route_error)
     workflow_error = None
     try:
-        result = workflow() if callable(workflow) else workflow
-        if result is None and prs is not None and wf_ops is not None:
-            state = wf_state if wf_state is not None else wake_st.setdefault("workflow", {})
-            result = wf.run_tick(prs, plans or [], sigs or {}, state, wf_ops, checks_for, now, report=report)
+        if callable(workflow):
+            # An explicit host hook always wins, even when it returns None: never fall through to
+            # workflow automation (auto review, safe merge, blocked relaunch) behind its back.
+            result = workflow()
+        else:
+            result = workflow
+            if result is None and prs is not None and wf_ops is not None:
+                state = wf_state if wf_state is not None else wake_st.setdefault("workflow", {})
+                result = wf.run_tick(prs, plans or [], sigs or {}, state, wf_ops, checks_for, now, report=report)
     except Exception as exc:
         workflow_error = type(exc).__name__
         result = {"error": workflow_error}
