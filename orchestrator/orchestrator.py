@@ -20,6 +20,7 @@ import review_loop_hook  # Auto-start the review loop for priority PRs (workflow
 import planner_speed  # Batch planner reads, short inbox backoff, tick timing (beside this file)
 import hyper_proactive  # hyper proactive round 2 (orchestrator side)
 import hyper_wire  # hyper active host loop wiring (PR #20): wake, routing order, workflow tick
+import model_route  # Named-model routing (Claude Code CLI / Codex CLI), beside this file
 DEFAULT_MANAGER = ["hermes", "chat", "-Q", "--provider", "custom:vercel", "-m", MODEL, "--reasoning", "max", "--reasoning", "max",
                    "--query-file", "{prompt_file}"]
 MAX_SUBAGENTS = 28  # 14 jobs per worker x 2 workers (NUC 2 + NUC 3); excess briefs wait in the queue until a worker has room
@@ -1159,6 +1160,41 @@ def _old_result_content_problem(text: str, brief_requires_verdict: bool):
     return True, "ok"
 
 
+def _model_route_problem(folder: Path, btxt: str, result_text: str, cache=None):
+    """When the brief names a model route, prove the named CLI actually ran.
+
+    Evidence comes from status.json 'model_route_evidence' (written by the
+    device router) or a 'MODEL ROUTE EVIDENCE:' line in result.md. A missing
+    or mismatched record is a loud failure: no silent DeepSeek fallback.
+    """
+    route = model_route.parse_route_header(btxt)
+    if not route:
+        return None
+    if route.get("error"):
+        return "brief model_route: " + str(route["error"])
+    sp = folder / "status.json"
+    if sp.exists():
+        try:
+            raw = cache.text(sp) if cache is not None else sp.read_text(encoding="utf-8", errors="replace")
+            st = json.loads(raw)
+            ev = st.get("model_route_evidence") if isinstance(st, dict) else None
+            if isinstance(ev, dict):
+                model_route.verify_evidence(route, ev)
+                return None
+        except model_route.ModelRouteError as exc:
+            return f"named model did not run: {exc}"
+        except Exception:
+            pass
+    for line in result_text.splitlines():
+        if line.strip().upper().startswith("MODEL ROUTE EVIDENCE:"):
+            low = line.lower()
+            if f"ran={route['provider']}" in low and "exit=0" in low and "cli=" in low:
+                return None
+            return f"named model did not run: {line.strip()[:140]}"
+    return (f"named model {route['provider']} did not run: no model-route evidence in "
+            "status.json or result.md")
+
+
 def check_result_content(folder: Path, device: str = "", cache=None):
     """Verify result.md content passed and no host-pinning placement mismatch occurred.
 
@@ -1182,6 +1218,9 @@ def check_result_content(folder: Path, device: str = "", cache=None):
     if bf.exists():
         btxt = cache.text(bf) if cache is not None else bf.read_text(encoding="utf-8", errors="replace")
     brief_requires_verdict = "Verdict: PASS" in btxt
+    route_problem = _model_route_problem(folder, btxt, text, cache=cache)
+    if route_problem:
+        return False, route_problem
     if NEW_VERDICT_BRIEF_MARK not in btxt:
         return _old_result_content_problem(text, brief_requires_verdict)
 
@@ -1239,12 +1278,24 @@ def brief_text(plan: dict, b: dict, earlier: list, root=None) -> str:
     if b.get("retry_count"):
         retry_note = (f"\nRETRY: this piece is being retried (attempt {int(b['retry_count']) + 1}). "
                       f"Previous attempt ended: {one(b.get('retry_reason') or 'did not finish')}. Fix that cause and finish the piece.")
+    route = plan.get("model_route")
+    route_ok = isinstance(route, dict) and route.get("provider") in model_route.PROVIDERS
+    route_header = ("\n".join(model_route.route_header_lines(route)) + "\n") if route_ok else ""
+    if route_ok:
+        worker_rules = (f"WORKER RULES: this piece is routed to {route['provider']} ({route.get('model')}) by the "
+                        f"device router and runs through the {route['provider']} CLI, never on a DeepSeek worker. "
+                        "Do not create swarm.json or start subagents of your own. Never merge or push master; "
+                        "branches and PRs only. Never print secrets.")
+    else:
+        worker_rules = ("WORKER RULES: model DeepSeek V4.1 Flash 1214. The device router places this job on NUC 2 or "
+                        "NUC 3. Never send work to the main NUC, the Scar or the Acer. Do not create swarm.json or "
+                        "start subagents of your own. Never merge or push master; branches and PRs only. Never print secrets.")
     text = f"""title: {b['stem']}
 kind: {b['kind']}
 difficulty: hard
 priority: {plan.get('priority') or 'normal'}
 orchestrator_work_id: {plan['work_id']}
-
+{route_header}
 # {plan['work_id']}: {b['stem']}
 
 GOAL (overall): {one(plan['goal'])}
@@ -1259,7 +1310,7 @@ Earlier results:{prior}
 
 HOST IDENTITY & PLACEMENT RULE: Other subagents have other pieces and may run on different worker computers (NUC 2 or NUC 3). The device router places jobs by load and ignores machine names in briefs. Always check and report your own actual hostname (e.g. hostname / $env:COMPUTERNAME) and local facts from THIS worker only. Never read sibling job folders on shared storage to substitute another machine's data. If your piece truly requires a specific other machine that you cannot safely reach from here, do not pretend or substitute: stop and make the FIRST line of result.md exactly "Verdict: FAIL: wrong worker (needed <target>, ran on <actual_hostname>)". If you are merging or checking earlier results, label each part by the actual worker hostname reported in that result (and the "ran on <device>" header), and if a required distinct worker was not covered make the FIRST line of result.md "Verdict: FAIL: missing worker coverage".
 
-WORKER RULES: model DeepSeek V4.1 Flash 1214. The device router places this job on NUC 2 or NUC 3. Never send work to the main NUC, the Scar or the Acer. Do not create swarm.json or start subagents of your own. Never merge or push master; branches and PRs only. Never print secrets.
+WORKER RULES: {worker_rules}
 
 DONE MEANS: {b['done_means'] or one(plan.get('done_means')) or 'result.md shows the finished piece with proof.'}
 
@@ -2111,11 +2162,24 @@ PLAN_CONCURRENCY = 4  # bounded parallel planning of independent inbox jobs (1 =
 
 
 def _plan_dict(ins: dict, wid: str, dec: dict) -> dict:
+    route = ins.get("model_route")
+    if not (isinstance(route, dict) and route.get("provider") in model_route.PROVIDERS):
+        try:
+            route = model_route.detect_model_route(
+                ins.get("goal"), ins.get("context"), ins.get("boss_words"),
+                ins.get("done_means"), " ".join(ins.get("parts") or []))
+        except model_route.ModelRouteError as exc:
+            route = {"error": str(exc)}
+    route_error = route.get("error") if isinstance(route, dict) else None
+    if route and not route_error and route.get("provider") not in model_route.PROVIDERS:
+        route, route_error = None, None
     return {"work_id": wid, "goal": ins.get("goal"), "context": ins.get("context"),
             "boss_words": ins.get("boss_words"), "done_means": ins.get("done_means"),
             "fingerprint": ins.get("fingerprint"), "idem_key": ins.get("idem_key") or "",
             "priority": ins.get("priority"),
             "decided_at": now_s(), "model": MODEL,
+            "model_route": route if route and not route_error else None,
+            "model_route_error": route_error,
             "label": ins.get("label"), "report_to_main": ins.get("report_to_main"),
             "milestone_kind": ins.get("milestone_kind"),
             "milestone_note": ins.get("milestone_note"),
@@ -2665,7 +2729,9 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
         problems = [f"{s} is {states[s]}" for s in router_bad] + [f"{s} failed content check: {why}" for s, why in content_bad.items()]
         note = "; ".join(problems)
         new_state = "running"
-        if review_gate.sticky(plan):  # GUARD: never flips back to done, nothing more is queued
+        if plan.get("model_route_error"):
+            new_state, note = "blocked", "model route: " + str(plan["model_route_error"])
+        elif review_gate.sticky(plan):  # GUARD: never flips back to done, nothing more is queued
             new_state, note = "blocked", review_gate.reason(plan)
         elif problems:
             new_state = "blocked"

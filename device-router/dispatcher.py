@@ -42,6 +42,23 @@ import ctypes, json, math, os, re, shutil, sqlite3, subprocess, sys, threading, 
 from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 from pathlib import Path
 
+
+def _load_model_route():
+    """Load orchestrator/model_route.py (beside this repo or deployed at C:/AI/orchestrator)."""
+    import importlib.util
+    here = Path(__file__).resolve().parent
+    cands = [here.parent / "orchestrator" / "model_route.py", here / "model_route.py",
+             Path(r"C:\AI\orchestrator\model_route.py")]
+    for p in cands:
+        if p.is_file():
+            if str(p.parent) not in sys.path:
+                sys.path.insert(0, str(p.parent))
+            spec = importlib.util.spec_from_file_location("model_route", p)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    return None
+
 # Env overrides exist so tests can point every path at a temp folder; production leaves them unset.
 BASE = Path(os.environ.get("DEVICE_ROUTER_BASE") or r"C:\AI\device-router")
 SHARED = Path(os.environ.get("DEVICE_ROUTER_SHARED") or r"C:\AI\shared\jobs")
@@ -1081,6 +1098,14 @@ class D:
         if self.is_head(name, dev):
             log(f"LAUNCH-REFUSED head device {name} for {j.get('id')}")
             return None
+        bf = SHARED / j["id"] / "brief.md"
+        if bf.is_file():
+            try:
+                if re.search(r"(?im)^\s*model_route\s*:", bf.read_text(encoding="utf-8", errors="replace")):
+                    self.fail_job(c, j, "model route: routed job must run through its named CLI, not a DeepSeek worker")
+                    return None
+            except OSError:
+                pass
         if j.get("state") == "dropped" or (SHARED / j["id"] / "DROPPED.md").exists():
             j["state"] = "dropped"
             self.jstatus(j)
@@ -1863,6 +1888,78 @@ class D:
                 return launches
             self.refresh_reports(c, only_alive=True, wait_candidates=True, timeout_s=left)
 
+    def run_routed_jobs(self, c):
+        """Run queued jobs whose brief names a model through that CLI on this host.
+
+        A brief with a model_route header never goes to a DeepSeek worker. The
+        named CLI runs here, its evidence is written to status.json and
+        model-route-evidence.json, and a missing or failed CLI fails the job
+        loudly instead of falling back.
+        """
+        mr = _load_model_route()
+        ran = 0
+        for j in list(self.jobs.values()):
+            if j.get("state") != "queued":
+                continue
+            d = SHARED / j["id"]
+            bf = d / "brief.md"
+            if not bf.is_file():
+                continue
+            try:
+                btxt = bf.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if not re.search(r"(?im)^\s*model_route\s*:", btxt):
+                continue
+            if mr is None:
+                self.fail_job(c, j, "model route: model_route module not found; refusing to fall back to a DeepSeek worker")
+                ran += 1
+                continue
+            route = mr.parse_route_header(btxt)
+            if route is None:
+                continue  # model_route: none
+            if route.get("error"):
+                self.fail_job(c, j, "model route: " + str(route["error"]))
+                ran += 1
+                continue
+            j["state"] = "running"
+            j["device"] = route["provider"]
+            j["started"] = time.time()
+            j["history"].append({"t": time.time(), "event": "start", "device": route["provider"], "key": j.get("key")})
+            self.jstatus(j)
+            log(f"ROUTED-START {j['id']} via {route['provider']} ({route.get('model')})")
+            timeout = int(float(c.get("job_timeout_min", 180) or 180) * 60)
+            ev = mr.run_routed_job(route, btxt, workdir=str(d), timeout=timeout)
+            try:
+                mr.verify_evidence(route, ev)
+                ok, why = True, ""
+            except mr.ModelRouteError as exc:
+                ok, why = False, str(exc)
+            (d / "output.txt").write_text((ev.get("stdout") or "") + (("\n" + ev["stderr"]) if ev.get("stderr") else ""), encoding="utf-8")
+            (d / "model-route-evidence.json").write_text(json.dumps(ev, indent=2), encoding="utf-8")
+            j["model_route_evidence"] = ev
+            j["model_route_summary"] = mr.evidence_summary(ev)
+            if ok:
+                rf = d / "result.md"
+                if not rf.exists():
+                    rf.write_text("Verdict: PASS\n\nMODEL ROUTE EVIDENCE: " + mr.evidence_summary(ev) + "\n", encoding="utf-8")
+                j["state"] = "needs-review" if j.get("review") else "done"
+                j["ended"] = time.time()
+                j["history"].append({"t": time.time(), "event": "done", "device": route["provider"]})
+                log(f"ROUTED-DONE {j['id']} via {route['provider']} exit={ev.get('exit_code')}")
+                slack(c, f"[device-router] DONE {j['title']} via {route['provider']} ({route.get('model')})", j)
+            else:
+                j["state"] = "failed"
+                j["reason"] = "model route: " + why
+                j["ended"] = time.time()
+                j["history"].append({"t": time.time(), "event": "failed", "device": route["provider"], "why": why})
+                log(f"ROUTED-FAIL {j['id']} via {route['provider']}: {why}")
+                notify_thread(c, f"[device-router] FAILED {j['title']}: named model {route['provider']} did not run ({why})", j)
+            self.jstatus(j)
+            self.save()
+            ran += 1
+        return ran
+
     def tick(self):
         c = cfg()
         self.refresh_reports(c)
@@ -1877,6 +1974,7 @@ class D:
         active = c.get("enabled", True) and not (BASE / "STOP").exists() and not paused
         if active:
             self.enforce_attempt_cap(c)
+            self.run_routed_jobs(c)
             self.dispatch_ready(c, live_cfg_from_file=True)
         paused = paused or PAUSED.exists()  # PAUSED may appear during the dispatch wait; do not review then
         if not paused:

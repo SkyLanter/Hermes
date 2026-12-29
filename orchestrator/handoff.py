@@ -8,6 +8,8 @@ its watchdog fallback (orch_loop.py --watchdog) covers the loop being down.
 import argparse, datetime, hashlib, json, os, re, subprocess, sys
 from pathlib import Path
 
+import model_route  # Named-model routing (Claude Code CLI / Codex CLI), beside this file
+
 LIVE_SHARED = Path(r"C:\AI\shared\jobs").resolve()
 
 RETRY_STATES = {"failed", "cancelled", "dropped", "parked", "review-failed", "needs-retard", "superseded", "blocked", "rejected"}
@@ -142,10 +144,17 @@ def main():
         while any(list((od / d).glob(wid + ".json*")) for d in ("inbox", "plans", "processed")):
             n += 1
             wid = f"{base}-{n}"
+        try:
+            route = model_route.detect_model_route(a.goal, " ".join(parts), a.context, a.from_msg)
+        except model_route.ModelRouteError as exc:
+            print(json.dumps({"ok": False, "error": f"model route: {exc}"}))
+            return 2
         ins = {"schema": "hermes-work-instruction/1", "id": wid, "from": "hermes-main-chat", "to": "orchestrator",
                "created": now.isoformat(timespec="seconds"), "fingerprint": fp, "idem_key": key,
                "boss_words": a.from_msg,
                "goal": a.goal, "parts": parts, "context": a.context, "done_means": a.done_means, "priority": a.priority}
+        if route:
+            ins["model_route"] = route
         atomic_write(od / "inbox" / f"{wid}.json", json.dumps(ins, indent=2))
     finally:
         lock.close()
@@ -156,7 +165,10 @@ def main():
             kicked = True
         except OSError:
             pass  # the scheduled tick picks it up
-    print(json.dumps({"ok": True, "id": wid, "kicked": kicked, "say_to_boss": "On it."}))
+    out = {"ok": True, "id": wid, "kicked": kicked, "say_to_boss": "On it."}
+    if route:
+        out["model_route"] = route
+    print(json.dumps(out))
     return 0
 
 
