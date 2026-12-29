@@ -6,8 +6,11 @@
   refuses a worker with a missing reading ("RAM reading missing or invalid"), an unusable one such as NaN,
   a bool, a string or an out-of-range number ("RAM reading invalid (...)"), or one at/above
   `RAM_GATE_MAX` (92.0).
-  Estimates, reserves and per-device gate settings are not consulted. The status dashboard shows `?`
-  for a missing reading instead of crashing.
+  When the worker report carries real free memory (`mem_free_gb`, or `ram_total_gb` to derive it from the
+  live `ram` percent), `can_take()` also requires at least `RAM_RESERVE_MIN_GB` (1.2 GB) free, so the
+  worker keeps a 1.2 GB cushion. A garbled free/total field fails closed; an older report with only
+  `ram` keeps the 92% gate. Estimates, config reserves and per-device gate settings are not consulted.
+  The status dashboard shows `?` for a missing reading instead of crashing.
 - `gateway_spawn.py` (new): starts the Hermes gateway, with a fallback for job objects that forbid
   breakaway.
 

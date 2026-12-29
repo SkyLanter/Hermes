@@ -63,6 +63,8 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
+from uuid import uuid4
 from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import urlparse
@@ -111,6 +113,7 @@ DEFAULTS = {
     "log_snippets": False,
     "error_cooldown_s": 120,
     "all_limited_wait_s": 120,  # v1.9: every chain provider limited/full/paused -> wait this long and retry (never fall back)
+    "all_limited_max_passes": 3,  # v2.1: after this many consecutive all-limited passes, fail fast with a clear error instead of looping forever (0 = unlimited)
     "rotation_mode": "off",  # v2.0: 'round_robin' spreads calls across every usable chain provider (shared counter file)
     "limit_cooldown_minutes": 60,
     "rate_limit_cooldown_minutes": 5,
@@ -2182,9 +2185,8 @@ def llm_execution_middleware(request=None, next_call=None, session_id="", turn_i
         return through("no chat messages in request")
 
     fbl = _clean(fb.get("label") or "OpenUncensored", 40)
-    attempts = 0
+    limited_passes = 0
     while True:
-        attempts += 1
         try:
             cfg = _settings()  # live-reloaded between waits (limits reset, config edits)
             fb = cfg.get("fallback") if isinstance(cfg.get("fallback"), dict) else {}
@@ -2288,10 +2290,31 @@ def llm_execution_middleware(request=None, next_call=None, session_id="", turn_i
             for n in limited_now + [h[0] for h in limit_hits]:
                 if n not in names:
                     names.append(n)
-            _log(f"{tag} WAIT pass={attempts} all providers unavailable/limited ({', '.join(names) or 'none usable'}) "
+            limited_passes += 1
+            max_passes = int(_num(cfg, "all_limited_max_passes", 3) or 0)
+            unavailable = ", ".join(names) or "none usable"
+            if max_passes > 0 and limited_passes >= max_passes:
+                _log(f"{tag} FAIL-FAST after {limited_passes} all-limited passes ({unavailable})")
+                # Hermes skips native middleware that raises before next_call.
+                # Return a terminal chat completion so the active model never runs.
+                content = (
+                    f"refusal-router: no provider available after {limited_passes} "
+                    f"{'pass' if limited_passes == 1 else 'passes'}. "
+                    f"Providers limited/unavailable: {unavailable}. "
+                    "Retry later or add a provider to the router.yaml chain."
+                )
+                message = SimpleNamespace(role="assistant", content=content, tool_calls=None,
+                                          function_call=None, refusal=None)
+                choice = SimpleNamespace(index=0, message=message, finish_reason="stop", logprobs=None)
+                return SimpleNamespace(id=f"chatcmpl-{uuid4().hex}", object="chat.completion",
+                                       created=int(time.time()), model="refusal-router",
+                                       choices=[choice], usage=None)
+            _log(f"{tag} WAIT pass={limited_passes} all providers unavailable/limited ({unavailable}) "
                  f"-> retry in {wait_s:.0f}s (no fallback to {model})")
             raise _RetryProviders("all-limited")
         except _RetryProviders as e:
+            if str(e) != "all-limited":
+                limited_passes = 0
             if not _nap(wait_s):
                 _log(f"{tag} INTERRUPTED while waiting for providers ({e}) -> handed to Hermes's interruptible path")
                 return next_call(request)
