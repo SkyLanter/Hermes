@@ -117,7 +117,10 @@ NOTES.write_text("{bad")
 check("a corrupt notes file never breaks the footer", turn("n4") is not None)
 d_ = json.dumps({"s1|n5": {"t": 1, "text": "x\ny<b>\u0000 (bad)"}}); NOTES.write_text(d_)
 r5 = turn("n5")
-check("note text is sanitised to one line", r5 is not None and len(r5.split("\n")) == 4 and "<" not in r5)
+_r5_footer = r5.split("\n\n---\n\n")[0] if r5 else ""
+check("note text is sanitised to one line",
+      r5 is not None and r5.endswith("\n\n---\n\nAnswer") and len(_r5_footer.split("\n")) == 2
+      and "<" not in _r5_footer and "xyb (bad)" in _r5_footer)
 cfg.unlink(missing_ok=True)
 # limit alert line
 ALERTS = RR / "limit-alerts.json"

@@ -417,6 +417,7 @@ Done means live and synced on all devices. Not staged. Not merged in your head. 
 - The reviewer tries to break it, not to agree with it.
 - A review with no verdict line is not a pass.
 - If the reviewer and builder disagree, fix and review again. Don't pick the answer you like.
+- When a review comes back, its result names who wrote and who reviewed and whether it was independent, in one line: `Written by <writer>, reviewed by <reviewer> · independent` or `Written by <writer>, reviewed by <reviewer> · not independent`. Independent means the reviewer did not write the change, was asked to review it, read only, completed with a verdict, and came from another model or maker than the writer. Same maker is `not independent`.
 
 ### 6.5 No restarts
 Never restart, reboot, stop or kill a bot, gateway, service, scheduled task or PC, and never offer, plan or promise to. Older notes may say a restart was allowed for someone else's approved go live; that isn't Hermes's call. Only when Boss himself asks.
@@ -725,6 +726,8 @@ Workers stop where the finish line says. Write a real one:
 - Shared changes: once approved and live, synced with read back checked.
 - Report: short plain summary, a standalone verdict line, PR lines in the exact format.
 - No work on the Scar.
+- Every Done means names one executable Done-when command that fails on the project as it is now and passes once the work is right. Write the command itself in backticks, such as `pytest tests/test_name.py::test_it` or a committed `python check.py`. A command that only prints (echo, printf, cat) is no check. If it already passes today, the work is either done already or the check is wrong: the worker reports that, it does not edit.
+- The worker's result.md carries the five contract lines (Goal, Constraints, Done when, Evidence, Known facts) plus `Check run: <command>` and `Check result: FAIL before, PASS after` (or `PASS before, kept PASS after` only for a goal that has to stay true). The orchestrator rejects a PASS without them. A recurring goal or a number to move also names the command that prints the number alone, and the target (at most N, at least N, or keep N), so the next run can tell whether it moved.
 
 Sample, bug fix:
 > All parts finished and verified on a copy. Reproduce the bug first, fix the cause, add a test that fails before and passes after, run the full build and tests, check for the same bug elsewhere, independent second review by a piece that did not write the fix. Feature branch and PR, never merge, never force push, live untouched. Retry failures; report real blockers with what was tried. Verdict line and one PR line: #<number> <title>: <details>.

@@ -17,7 +17,8 @@ cf.post_api_request(session_id="s", turn_id="a", usage={"input_tokens": 16600, "
 cf.post_api_request(session_id="s", turn_id="a", usage={"input_tokens": 16600, "output_tokens": 300, "cache_read_tokens": 14600},
                     context_length=1000000, **OC)
 out = cf.transform_llm_output(response_text="Hi", session_id="s", turn_id="a")
-footer = out[: out.rindex("\n\nHi")]
+check("a horizontal rule separates the footer from the reply", out.endswith("\n\n---\n\nHi"))
+footer = out.split("\n\n---\n\n")[0]
 lines = footer.split("\n")
 print("   " + footer.replace("\n", " | "))
 check("five footer lines then reply", out.endswith("\n\nHi") and len(lines) == 5)
@@ -34,7 +35,7 @@ check("middleware strips new footer", new is not None and new["messages"][0]["co
 
 cf.post_api_request(session_id="s", turn_id="b", usage={"input_tokens": 22800, "output_tokens": 17}, context_length=1000000, **OC)
 out2 = cf.transform_llm_output(response_text="Hi", session_id="s", turn_id="b")
-footer2 = out2[: out2.rindex("\n\nHi")]
+footer2 = out2.split("\n\n---\n\n")[0]
 lines2 = footer2.split("\n")
 print("   " + footer2.replace("\n", " | "))
 check("cached shown even when 0", lines2[1] == "In: 22.8k (0k cached) \u00b7 Out: <0.1k")

@@ -70,7 +70,7 @@ cf.post_api_request(session_id="s", turn_id="t", usage={"prompt_tokens": 2000, "
                     model="deepseek-v4.1-flash-1214", provider="custom", base_url="https://api.openkodo.ai/v1",
                     context_length=1000000)
 out = cf.transform_llm_output(response_text="Hi", session_id="s", turn_id="t")
-fl = out[:out.rindex("\n\nHi")].split("\n")
+fl = out.split("\n\n---\n\n")[0].split("\n")
 check("OpenKodo end to end plan line", len(fl) == 6 and fl[2].startswith("Today: $")
       and fl[3].startswith("OpenKodo · 5h 1% of $37.50")
       and "Week 0% of $75" in fl[4] and "Month 6% of $250" in fl[4] and "Plan" not in out)

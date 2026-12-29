@@ -21,6 +21,14 @@ def check(name, cond):
     print(("ok   " if cond else "FAIL ") + name)
 cfg = m._settings()
 check("router.yaml parses, enabled", cfg.get("enabled") is True)
+_live_chain = m._chain_names(cfg)
+check("live router.yaml chain has openkodo and no Nebius", "openkodo" in _live_chain and "nebius" not in _live_chain)
+check("router.yaml lists no Nebius provider", "nebius" not in (cfg.get("providers") or {}))
+# The routing behaviour below is tested on a fixed chain so a live chain edit (Vercel added first,
+# Dec 18) does not break this OpenKodo-focused suite.
+cfg = dict(cfg)
+cfg["chain"] = ["openkodo", "opencode_go", "commandcode"]
+cfg["chain_subagents"] = ["openkodo", "opencode_go", "commandcode"]
 check("chain = openkodo, opencode_go, commandcode (no Nebius)", m._chain_names(cfg) == ["openkodo", "opencode_go", "commandcode"])
 ch = m._resolve_chain(cfg)
 check("all 3 providers resolve (keys present)", [c[0] for c in ch] == ["openkodo", "opencode_go", "commandcode"])
@@ -35,7 +43,7 @@ for i in range(400):
     if set(o[1:]) != {"opencode_go", "commandcode"}:
         check("split order shape", False); break
 check("split: openkodo always first", firsts == {"openkodo"})
-check(f"split: GOAT/OpenCode ~30/70 ({seconds})", 220 < seconds["commandcode"] < 340)
+check(f"split: GOAT/OpenCode ~50/50 ({seconds})", 150 < seconds["commandcode"] < 250)
 # slots
 p = cfg["providers"]["openkodo"]
 got = [m._slot_acquire("openkodo", p) for _ in range(m._max_concurrent(p))]
@@ -72,13 +80,24 @@ def fake_call(client, kw, deadline_s, bill=None):
         return "error", b
     return b
 m._call_primary = fake_call
+
+
+class _FakeClient:
+    class chat:
+        class completions:
+            @staticmethod
+            def create(**kw):
+                raise RuntimeError("fake client create must not be called: _call_primary is mocked")
+
+
+m._client = lambda *a, **k: _FakeClient()
 OK_M, OC_M, GT_M = "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash"
 def run(sid="local-" + "a" * 64):
     CALLS.clear()
     return m.llm_execution_middleware(request={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 20},
                                       next_call=lambda r: "native", session_id=sid, turn_id="t" + str(time.time()),
                                       model="deepseek-v4.1-flash-1214",
-                                      base_url="https://api.openkodo.ai/v1", api_mode="chat_completions")
+                                      base_url="https://ai-gateway.vercel.sh/v1", api_mode="chat_completions")
 r = run()
 check("normal: served by openkodo", getattr(r, "model", None) == OK_M and CALLS == [OK_M])
 BEHAV[OK_M] = E(429, "concurrency_limit", "This plan's in-flight request limit is reached.", {"retry-after": "1"})
@@ -107,7 +126,7 @@ with m._LOCK:
     m._CD("openkodo").update(until=0.0, why="")
 reset_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 7200))
 m._http_get_json = lambda url, key, ua, timeout=8.0: {"window_5h_used_pct": 100, "window_7d_used_pct": 40, "plan_used_pct": 10,
-                                                     "resets_5h_at": reset_at, "resets_7d_at": "2026-12-22T16:45:33Z"}
+                                                     "resets_5h_at": reset_at, "resets_7d_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3 * 86400))}
 BEHAV[OK_M] = E(429, "five_hour_credit_limit", "5-hour credit limit reached")
 r = run()
 st = json.loads(m._limit_file("openkodo").read_text())

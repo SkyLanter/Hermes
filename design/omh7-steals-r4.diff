@@ -1,0 +1,180 @@
+--- a/AI/orchestrator/handoff.py
++++ b/AI/orchestrator/handoff.py
+@@ -10,2 +10,5 @@
+ LIVE_SHARED = Path(r"C:\AI\shared\jobs").resolve()
++
++RETRY_STATES = {"failed", "cancelled", "dropped", "parked", "review-failed", "needs-retard", "superseded", "blocked", "rejected"}
++PLAN_GRACE_S = 900  # planless processed item retries after this
+ 
+@@ -25,11 +28,57 @@
+ 
+-def open_duplicate(od: Path, fp: str):
+-    for f in (od / "inbox").glob("*.json"):
+-        if read_json(f).get("fingerprint") == fp:
+-            return f.stem
+-    for f in (od / "plans").glob("*.json"):
+-        d = read_json(f)
+-        if d.get("fingerprint") == fp and d.get("state") == "running":
+-            return d.get("work_id")
+-    return None
++def _rows(od):
++    rows = {}
++    for sub, pat in (("inbox", "*.json"), ("processed", "*.json*"), ("plans", "*.json")):
++        for f in (od / sub).glob(pat):
++            d = read_json(f)
++            if isinstance(d, dict) and d:
++                wid = str(d.get("id") or d.get("work_id") or f.name.split(".")[0])
++                old = rows.get(wid, {})
++                st = (d.get("state") or "") if sub == "plans" else ("queued" if sub == "inbox" else
++                     "rejected" if f.name.endswith(".rejected") else "unknown")
++                rows[wid] = {"id": wid, "fp": d.get("fingerprint") or old.get("fp") or "",
++                             "state": st or old.get("state") or "unknown", "ts": f.stat().st_mtime if sub == "processed" else old.get("ts", 0),
++                             "keys": {k for k in [d.get("idem_key"), *(d.get("idem_keys") or [])] if k} | old.get("keys", set())}
++    al = read_json(od / "aliases.json")
++    for wid, keys in (al if isinstance(al, dict) else {}).items():
++        if wid in rows and isinstance(keys, list):
++            rows[wid]["keys"] |= {k for k in keys if k}
++    return rows
++
++
++def find_match(od, fp, key):
++    rows, now = list(_rows(od).values()), datetime.datetime.now().timestamp()
++    hit = [r for r in rows if key and key in r["keys"]]
++    bad = [r for r in hit if r["fp"] and r["fp"] != fp]
++    if bad:
++        return {"conflict": bad[0]}
++    hit = [r for r in hit if r["state"] not in RETRY_STATES
++           and not (r["state"] == "unknown" and now - r["ts"] > PLAN_GRACE_S)]
++    if hit:
++        return {"dup": hit[0]}
++    for r in rows:
++        if fp and r["fp"] == fp and (r["state"] in ("queued", "running") or
++           (r["state"] == "unknown" and now - r["ts"] <= PLAN_GRACE_S)):
++            return {"dup": r}
++    return {}
++
++
++def save_alias(od, wid, key):
++    # handoff-only alias file
++    a = read_json(od / "aliases.json")
++    a = a if isinstance(a, dict) else {}
++    a[wid] = sorted(set(a.get(wid) or []) | {key})
++    atomic_write(od / "aliases.json", json.dumps(a, indent=2))
++
++
++def handoff_lock(od):
++    fh = open(od / "handoff.lock", "a+")
++    try:
++        import msvcrt
++        fh.seek(0)
++        msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
++    except OSError:
++        fh.close()
++        return None
++    return fh
+ 
+@@ -57,2 +106,3 @@
+     ap.add_argument("--from-msg", default="")
++    ap.add_argument("--idem-key", default="", help="stable idem key")
+     ap.add_argument("--no-kick", action="store_true")
+@@ -69,12 +119,33 @@
+     fp = hashlib.sha1(norm.encode()).hexdigest()
+-    dup = open_duplicate(od, fp)
+-    if dup:
+-        print(json.dumps({"ok": True, "id": dup, "duplicate": True, "say_to_boss": "That is already being worked on."}))
+-        return 0
+-    now = datetime.datetime.now()
+-    wid = f"W-{now:%Y%m%d-%H%M%S}-{fp[:6]}"
+-    ins = {"schema": "hermes-work-instruction/1", "id": wid, "from": "hermes-main-chat", "to": "orchestrator",
+-           "created": now.isoformat(timespec="seconds"), "fingerprint": fp, "boss_words": a.from_msg,
+-           "goal": a.goal, "parts": parts, "context": a.context, "done_means": a.done_means, "priority": a.priority}
+-    atomic_write(od / "inbox" / f"{wid}.json", json.dumps(ins, indent=2))
++    key = (a.idem_key or "").strip()
++    lock = handoff_lock(od)
++    if lock is None:
++        print(json.dumps({"ok": False, "error": "handoff is busy; try again"}))
++        return 1
++    try:
++        m = find_match(od, fp, key)
++        if m.get("conflict"):
++            r = m["conflict"]
++            print(json.dumps({"ok": False, "conflict": True, "id": r["id"], "idem_key": key,
++                              "error": f"idem_key {key} belongs to {r['id']} with a different goal or parts"}))
++            return 2
++        if m.get("dup"):
++            r = m["dup"]
++            if key and key not in r["keys"]: save_alias(od, r["id"], key)
++            print(json.dumps({"ok": True, "id": r["id"], "duplicate": True, "state": r["state"],
++                              "say_to_boss": "That is already done." if r["state"] in ("done", "already-done") else "That is already being worked on." if r["state"] in ("queued", "running") else "That is already on file."}))
++            return 0
++        now = datetime.datetime.now()
++        wid = base = f"W-{now:%Y%m%d-%H%M%S}-{fp[:6]}"
++        n = 1
++        while any(list((od / d).glob(wid + ".json*")) for d in ("inbox", "plans", "processed")):
++            n += 1
++            wid = f"{base}-{n}"
++        ins = {"schema": "hermes-work-instruction/1", "id": wid, "from": "hermes-main-chat", "to": "orchestrator",
++               "created": now.isoformat(timespec="seconds"), "fingerprint": fp, "idem_key": key,
++               "boss_words": a.from_msg,
++               "goal": a.goal, "parts": parts, "context": a.context, "done_means": a.done_means, "priority": a.priority}
++        atomic_write(od / "inbox" / f"{wid}.json", json.dumps(ins, indent=2))
++    finally:
++        lock.close()
+     kicked = False
+--- a/AI/orchestrator/orchestrator.py
++++ b/AI/orchestrator/orchestrator.py
+@@ -142,3 +142,3 @@
+ 
+-PROMPT = """You are the single orchestrator: a MANAGER, never a worker. Do not use tools. Do not do the work. Use max reasoning with no looping: decide cleanly once, do not loop or re-litigate verified decisions, and output the single JSON plan. Use max reasoning with no looping: decide cleanly once, do not loop or re-litigate verified decisions, and output the single JSON plan.
++PROMPT = """You are the single orchestrator: a MANAGER, never a worker. Do not use tools. Do not do the work. Use max reasoning with no looping: decide cleanly once, do not loop or re-litigate verified decisions, and output the single JSON plan.
+ Decide how many subagents this instruction needs and what each one does. No minimum, no quota.
+@@ -1063,2 +1063,3 @@
+                 save_plan(root, {"work_id": wid, "goal": ins.get("goal"), "fingerprint": ins.get("fingerprint"),
++                                 "idem_key": ins.get("idem_key") or "",
+                                  "decided_at": now_s(), "label": ins.get("label"), "report_to_main": ins.get("report_to_main"),
+@@ -1070,3 +1071,5 @@
+                     "boss_words": ins.get("boss_words"), "done_means": ins.get("done_means"),
+-                    "fingerprint": ins.get("fingerprint"), "priority": ins.get("priority"), "decided_at": now_s(), "model": MODEL,
++                    "fingerprint": ins.get("fingerprint"), "idem_key": ins.get("idem_key") or "",
++                    "priority": ins.get("priority"),
++                    "decided_at": now_s(), "model": MODEL,
+                     "label": ins.get("label"), "report_to_main": ins.get("report_to_main"),
+@@ -1082,2 +1085,3 @@
+         os.replace(f, od / "processed" / f.name)
++        os.utime(od / "processed" / f.name)  # processed_at
+ 
+--- a/hermes/home/skills/code-review-loop/SKILL.md
++++ b/hermes/home/skills/code-review-loop/SKILL.md
+@@ -16,12 +16,26 @@
+    evidence.md (writer summary of 10 lines or fewer, plus a test summary of 20 lines or fewer).
+-4. Review: both reviewers get the SAME packet for the SAME tip, read-only. Prompt:
+-   "Review diff.patch for tip <SHA>. First line: VERDICT: OK or FAIL. Then numbered issues with file:line + fix."
++4. Review: both reviewers get the SAME packet for the SAME tip, read-only, each in its own fresh
++   context. Read packet files by path, never pasted bodies. Send goal and finish line, not only the diff.
++   Prompt: "Review diff.patch for tip <full 40-char SHA>. Lenses: requirement, quality, safety, real_surface.
++   First line: VERDICT: OK <full sha> or VERDICT: FAIL <full sha>. Next line: RISK: auth|secrets|migration|payment|normal.
++   Then findings P0 to P3, each with confidence, path:line_range, evidence (command, test or code trace) and status confirmed|rejected|unresolved.
++   Severity: P0 broken or unsafe to ship, P1 must fix before merge, P2 should fix, P3 nit. Only P0/P1 block (the "Important" level); P2/P3 never block.
++   Only confirmed P0/P1 items go back to the writer. At most 5 nits, summarize the rest as '+N similar'.
++   Close with one line: Not checked: <gaps, or none>. An empty, unparseable, short-SHA or wrong-SHA verdict is not_observed, never OK.
++   Ask: if this behavior broke tomorrow, would anything go red?"
+    One agy job at a time.
+-5. Both OK on the same tip: go to 7. Any FAIL or disagreement: go to 6, and fix Neon's points first.
+-6. Fix: send DeepSeek the deduplicated issue list. It commits a new tip. Back to 3 with the new tip.
++5. Both OK on the same tip: go to 7. FAIL with at least one confirmed P0/P1: go to 6, and fix Neon's points first.
++   FAIL with no confirmed P0/P1 (only P2/P3, rejected or unresolved) is not a blocker: nothing goes to the writer; report those items to Boss and stop. Unresolved security or data-loss risks always go to Boss.
++   not_observed: re-run that reviewer once on the same tip; if still not_observed, stop and report to Boss as not reviewed.
++6. Fix: send DeepSeek the deduplicated confirmed P0/P1 blockers only.
++   It commits a new tip. Back to 3 with the new tip.
+    Max 3 rounds. After that, stop and report the open issues to Boss.
+-7. Checks on the approved tip: repo tests/lint (`scripts/hard_recheck.sh --base origin/main` if present), plus CI if there's a PR.
++   Re-review ratchet from round 2: scope findings to what changed since the last reviewed SHA and whether earlier findings are resolved. Raise only P0/P1 (Important) findings; suppress new nits. A new P0/P1 finding needs one sentence on why it was not visible before. Carryover blockers stay blocking. State the round number and reviewed SHA.
++7. Checks on the approved tip: re-read `git rev-parse HEAD` and confirm it still equals the SHA in both verdicts (a verdict is void once the tip moves), then repo tests/lint (`scripts/hard_recheck.sh --base origin/main` if present), plus CI if there's a PR.
+ 8. Report once: tip, both verdicts, rounds used, checks. End with "Ready for Boss/Retard to merge".
+    Hermes never merges or pushes to main. Price, Meta, deletion and visual changes need Boss.
+-Thrift: send diffs plus short evidence, never whole repos. Batch small changes. Background long runs and don't tight-poll.
++Thrift: send file paths (packet files plus review notes), never pasted bodies or whole repos. Batch small changes. Background long runs and don't tight-poll.
++Review notes: only confirmed P0/P1 items go back to the writer, with rejected items named. Sensitive paths (auth, secrets, migration, payment) take the thorough pass; docs or copy the fast pass.
++Loop bound: a failed finding gets at most two fix-and-rerun rounds, then is reported open with evidence; never redefine it to pass. Before any mutating repro, list what it changes and restore or name it after.
++Not proof: a skipped, mocked, filtered-to-zero or timed-out check; and a regression test that only ever passed on the new code (use the witness script when present).
+ No secrets, keys or customer PII in prompts or packets.
