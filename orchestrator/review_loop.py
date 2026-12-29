@@ -1,16 +1,25 @@
 #!/usr/bin/env python3
 """Automatic PR review-fix loop runner (self-contained module).
 
-Loop for one PR:
+Loop for one PR (strict order, same head SHA):
+  0. Predone step: the report for the exact head SHA is prepared and checked
+     ready. No reviewer runs until predone is ready for that SHA.
   1. Resolve the PR head SHA.
   2. Reviewer 1 (deepseek-1214, DeepSeek V4.1 Flash 1214) reviews that exact SHA.
-  3. On FAIL: apply or dispatch a fix, push, resolve the new head SHA, re-review.
-  4. On PASS: Reviewer 2 (opus-5.6, Opus 5.6) reviews the same head SHA.
+  3. On FAIL: apply or dispatch a fix, push, resolve the new head SHA, and start
+     again from the predone step.
+  4. On PASS: Reviewer 2 (sonnet-5.6, Sonnet 5.6 through the Claude Code CLI,
+     claude-sonnet-5-6) reviews the same head SHA.
   5. On FAIL: apply or dispatch a fix, push, resolve the new head SHA, and start
-     again from Reviewer 1 so both reviewers pass on the same head SHA.
+     again from the predone step so predone, DeepSeek and Sonnet all run on the
+     new SHA in that order.
   6. Both PASS on the same SHA, and Boss has named that SHA (--boss-ok-sha or
      REVIEW_LOOP_BOSS_OK_SHA): merge the PR live and write one report line with
      the PR number, review rounds, findings fixed and the final merged SHA.
+
+The order is enforced: the reviewer tuple must be exactly ("deepseek-1214",
+"sonnet-5.6") and a predone callable is required. A wrong order or a missing
+predone step raises ValueError before any review or merge can happen.
 
 CLI:
     python orchestrator/review_loop.py --pr <N> [--repo <path>] [--gh-repo <owner/name>]
@@ -61,7 +70,8 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 PASS = "PASS"
 FAIL = "FAIL"
-REVIEWERS = ("deepseek-1214", "opus-5.6")
+REVIEWERS = ("deepseek-1214", "sonnet-5.6")
+ORDER_ERROR = "review order must be predone then deepseek-1214 then sonnet-5.6"
 DIFF_CAP = 120_000
 PROMPT_HEAD = (
     "You are the Reviewer. No tools. Check the pull request diff for bugs, missed "
@@ -84,7 +94,7 @@ DEFAULT_REVIEWER_CMD_1 = (
     "--query-file {prompt_file}"
 )
 DEFAULT_REVIEWER_CMD_2 = (
-    'claude -p --model claude-opus-5-6 --tools "" --strict-mcp-config --no-session-persistence'
+    'claude -p --model claude-sonnet-5-6 --tools "" --strict-mcp-config --no-session-persistence'
 )
 DEFAULT_FIX_CMD = (
     "hermes chat -Q --provider custom:openkodo -m deepseek-v4.1-flash-1214 "
@@ -103,6 +113,31 @@ class LoopError(RuntimeError):
 class ReviewOutcome:
     verdict: str
     findings: tuple = ()
+
+
+@dataclasses.dataclass
+class PredoneOutcome:
+    ready: bool
+    detail: str = ""
+
+
+def _as_predone(value: Any) -> PredoneOutcome:
+    """Only an explicit ready result counts; a missing or unclear result is never ready."""
+    if isinstance(value, PredoneOutcome):
+        return value
+    if isinstance(value, bool):
+        return PredoneOutcome(value, "" if value else "predone step reported not ready")
+    if isinstance(value, Mapping):
+        ready = value.get("ready") is True or value.get("ok") is True or value.get("done") is True
+        detail = str(value.get("detail") or value.get("reason") or value.get("message") or "")
+        return PredoneOutcome(ready, detail if detail else ("" if ready else "predone step reported not ready"))
+    if isinstance(value, str):
+        text = value.strip().lower()
+        ready = text in ("ready", "pass", "ok", "done", "true")
+        return PredoneOutcome(ready, "" if ready else value.strip()[:300])
+    if value is None:
+        return PredoneOutcome(False, "predone step returned no result")
+    return PredoneOutcome(False, "predone step returned an unsupported result: %r" % (value,))
 
 
 @dataclasses.dataclass
@@ -275,16 +310,21 @@ class ReviewLoop:
         reviewers: Sequence[str] = REVIEWERS,
         write_report: Optional[Callable[[str], None]] = None,
         state_file: Optional[str] = None,
+        run_predone: Optional[Callable[[int, str, int], Any]] = None,
     ) -> None:
         self.pr = int(pr)
         self.resolve_head = resolve_head
         self.run_reviewer = run_reviewer
         self.apply_fix = apply_fix
         self.merge = merge
+        if run_predone is None or not callable(run_predone):
+            raise ValueError("predone step is required before any review")
+        self.run_predone = run_predone
         self.max_fix_rounds = max(0, int(max_fix_rounds))
         self.reviewers = tuple(reviewers)
-        if len(self.reviewers) < 2:
-            raise ValueError("both reviewers are required; a single reviewer never merges")
+        if self.reviewers != REVIEWERS:
+            # Order is enforced: sonnet-first, a missing reviewer or a renamed reviewer is refused.
+            raise ValueError(ORDER_ERROR)
         self.write_report = write_report
         self.state_file = state_file
 
@@ -320,6 +360,30 @@ class ReviewLoop:
 
         index = 0
         while True:
+            if index == 0:
+                # Predone step: runs first for each head SHA, before DeepSeek and Sonnet.
+                try:
+                    pd = _as_predone(self.run_predone(self.pr, sha, rounds + 1))
+                except Exception as exc:
+                    return self._failed(sha, rounds, fixes,
+                                        "PR #%d blocked: predone step failed on %s: %s"
+                                        % (self.pr, sha[:12], exc), history)
+                history.append("round %d: predone %s -> %s"
+                               % (rounds + 1, sha[:12], "ready" if pd.ready else "not ready"))
+                if not pd.ready:
+                    return self._failed(sha, rounds, fixes,
+                                        "PR #%d blocked: predone step not ready on %s: %s"
+                                        % (self.pr, sha[:12], pd.detail or "no detail"), history)
+                try:
+                    pd_head = (self.resolve_head(self.pr) or "").strip()
+                except Exception as exc:
+                    return self._failed(sha, rounds, fixes,
+                                        "PR #%d blocked: could not re-check head after predone: %s"
+                                        % (self.pr, exc), history)
+                if pd_head != sha:
+                    return self._failed(sha, rounds, fixes,
+                                        "PR #%d blocked: head moved from %s to %s after predone"
+                                        % (self.pr, sha[:12], (pd_head or "unknown")[:12]), history)
             name = self.reviewers[index]
             rounds += 1
             remember()
@@ -640,6 +704,7 @@ class LiveAdapters:
     def __init__(self, repo_dir: str, gh_repo: str = "",
                  reviewer_cmds: Optional[Mapping[str, str]] = None,
                  fix_cmd: Optional[str] = None, merge_cmd: Optional[str] = None,
+                 predone_cmd: Optional[str] = None,
                  review_timeout: int = 1500, fix_timeout: int = 1800,
                  boss_ok_sha: str = "") -> None:
         self.boss_ok_sha = str(boss_ok_sha or "").strip().lower()
@@ -647,10 +712,11 @@ class LiveAdapters:
         self.gh_repo = gh_repo or ""
         self.reviewer_cmds = dict(reviewer_cmds or {
             "deepseek-1214": DEFAULT_REVIEWER_CMD_1,
-            "opus-5.6": DEFAULT_REVIEWER_CMD_2,
+            "sonnet-5.6": DEFAULT_REVIEWER_CMD_2,
         })
         self.fix_cmd = fix_cmd or DEFAULT_FIX_CMD
         self.merge_cmd = merge_cmd or DEFAULT_MERGE_CMD
+        self.predone_cmd = str(predone_cmd or "").strip() or None
         self.review_timeout = review_timeout
         self.fix_timeout = fix_timeout
 
@@ -719,6 +785,46 @@ class LiveAdapters:
             else:
                 digests.append((rel, "absent"))
         return head.stdout.strip(), text, tuple(digests)
+
+    def run_predone(self, pr: int, sha: str, round_no: int) -> PredoneOutcome:
+        """Predone step: confirm the report for this exact head SHA is ready before any review.
+
+        With predone_cmd set, the template runs (placeholders {pr}, {sha}, {round}, {prompt_file});
+        exit 0 means ready. Without predone_cmd the step fails closed (never ready): the built-in
+        path has no way to verify that a report for this exact head SHA is ready, so callers must
+        pass an explicit predone command. This step never modifies the working tree.
+        """
+        live = (self.resolve_head(pr) or "").strip()
+        if live != sha:
+            return PredoneOutcome(False, "head moved from %s to %s before predone"
+                                  % (sha[:12], (live or "unknown")[:12]))
+        if not self.predone_cmd:
+            return PredoneOutcome(
+                False,
+                "predone command is required for a readiness check: pass --predone-cmd or set "
+                "REVIEW_LOOP_PREDONE_CMD (fail closed; no built-in ready fallback)")
+        prompt = self._prompt(pr, sha, "PREDONE STEP: confirm the report for this head SHA is "
+                              "complete and ready for review.\n")
+        prompt_file = self._write_prompt(prompt)
+        try:
+            argv = _fill(self.predone_cmd, {"pr": pr, "sha": sha, "reviewer": "predone",
+                                            "round": round_no, "prompt_file": prompt_file})
+            stdin_text = None if "{prompt_file}" in self.predone_cmd else prompt
+            proc = _run(argv, self.repo_dir, timeout=self.review_timeout, stdin_text=stdin_text)
+        finally:
+            try:
+                os.unlink(prompt_file)
+            except OSError:
+                pass
+        if proc.returncode != 0:
+            return PredoneOutcome(False, "predone command exited %d: %s"
+                                  % (proc.returncode,
+                                     proc.stderr.strip()[:300] or "no stderr"))
+        live_after = (self.resolve_head(pr) or "").strip()
+        if live_after != sha:
+            return PredoneOutcome(False, "head moved from %s to %s during predone"
+                                  % (sha[:12], (live_after or "unknown")[:12]))
+        return PredoneOutcome(True, "report ready")
 
     def run_reviewer(self, reviewer: str, pr: int, sha: str, round_no: int) -> ReviewOutcome:
         template = self.reviewer_cmds.get(reviewer)
@@ -1303,8 +1409,9 @@ class LiveAdapters:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="review_loop.py",
-        description="Automatic review-fix-merge loop for one PR: DeepSeek 1214 review, "
-                    "fix on FAIL, Opus 5.6 on the same head SHA, fix on FAIL, merge when both PASS.")
+        description="Automatic review-fix-merge loop for one PR: predone report step, "
+                    "DeepSeek 1214 review, fix on FAIL, Sonnet 5.6 on the same head SHA, "
+                    "fix on FAIL, merge when both PASS.")
     parser.add_argument("--pr", type=int, required=True, help="pull request number")
     parser.add_argument("--repo", default=".", help="path to the git checkout (default: .)")
     parser.add_argument("--gh-repo", default="", help="optional owner/name for gh --repo")
@@ -1313,7 +1420,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--reviewer-cmd-1", default=os.environ.get("REVIEW_LOOP_CMD_1", DEFAULT_REVIEWER_CMD_1),
                         help="argv template for reviewer 1 (deepseek-1214)")
     parser.add_argument("--reviewer-cmd-2", default=os.environ.get("REVIEW_LOOP_CMD_2", DEFAULT_REVIEWER_CMD_2),
-                        help="argv template for reviewer 2 (opus-5.6)")
+                        help="argv template for reviewer 2 (sonnet-5.6, claude-sonnet-5-6)")
+    parser.add_argument("--predone-cmd", default=os.environ.get("REVIEW_LOOP_PREDONE_CMD", ""),
+                        help="argv template for the predone step; required for readiness "
+                             "(when unset the predone step fails closed and blocks the PR)")
     parser.add_argument("--fix-cmd", default=os.environ.get("REVIEW_LOOP_FIX_CMD", DEFAULT_FIX_CMD),
                         help="argv template for the fixer")
     parser.add_argument("--merge-cmd", default=os.environ.get("REVIEW_LOOP_MERGE_CMD", DEFAULT_MERGE_CMD),
@@ -1346,6 +1456,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         reviewer_cmds={REVIEWERS[0]: args.reviewer_cmd_1, REVIEWERS[1]: args.reviewer_cmd_2},
         fix_cmd=args.fix_cmd,
         merge_cmd=args.merge_cmd,
+        predone_cmd=args.predone_cmd or None,
         boss_ok_sha=args.boss_ok_sha,
     )
     state_file = args.state_file or default_state_file(args.repo)
@@ -1355,6 +1466,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         run_reviewer=adapters.run_reviewer,
         apply_fix=adapters.apply_fix,
         merge=adapters.merge,
+        run_predone=adapters.run_predone,
         max_fix_rounds=args.max_fix_rounds,
         write_report=report_appender(args.report_file),
         state_file=state_file,
