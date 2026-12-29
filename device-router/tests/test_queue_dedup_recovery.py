@@ -118,6 +118,22 @@ class TestQueueDedup(unittest.TestCase):
         self.assertTrue(disp.syncthing_tmp_recoverable(p))
         self.assertEqual(disp.finalize_syncthing_tmp(p), self.q / "fresh-brief.md")
 
+    def test_brief_already_dispatched_raises_on_lookup_error(self):
+        p = self.drop_tmp("~syncthing~fresh-brief.md.tmp")
+        with mock.patch.object(Path, "iterdir", side_effect=PermissionError("sharing violation")):
+            with self.assertRaises(disp._DispatchHistoryUnavailable):
+                disp._brief_already_dispatched(p, BRIEF)
+
+    def test_dispatch_path_queued_brief_files_defers_on_lookup_error(self):
+        p = self.drop_tmp("~syncthing~fresh-brief.md.tmp")
+        with mock.patch.object(Path, "iterdir", side_effect=PermissionError("sharing violation")):
+            self.assertEqual(disp.queued_brief_files(), [],
+                             "the dispatch path must not raise or recover while SHARED is unreadable")
+            self.assertTrue(p.exists(), "the temp brief must stay untouched while verification fails")
+        self.assertEqual(disp.queued_brief_files(), [self.q / "fresh-brief.md"],
+                         "once dispatch history is readable again the dispatch path recovers the brief")
+        self.assertFalse(p.exists())
+
     def test_unrelated_job_still_recovers(self):
         self.job_dir("20261226-120000-other-job", brief="title: other\n")
         p = self.drop_tmp("~syncthing~fresh-brief.md.tmp")
