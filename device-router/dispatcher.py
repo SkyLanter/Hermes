@@ -2309,7 +2309,24 @@ class D:
         deadline = time.monotonic() + wait_max
         launches = 0
         failed_ids = set()
+        base_cfg = c
+
+        def live_cfg():
+            # Production tick() passes live_cfg_from_file=True so every pass re-reads config.json: a device
+            # removed, disabled or given a lower gate during the wait takes effect at once. A direct caller
+            # (a one-off dispatch_ready(cfg) in tests) keeps the config it passed.
+            if not live_cfg_from_file:
+                return base_cfg
+            try:
+                live = cfg()
+            except Exception:
+                return base_cfg
+            return live if isinstance(live, dict) else base_cfg
+
         while True:
+            c = live_cfg()
+            if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
+                return launches
             queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
                             key=lambda x: x.get("queued_at", 0))
             if not queued:
@@ -2327,6 +2344,11 @@ class D:
                 assignments.append((j, name))
                 extra[name] = extra.get(name, 0) + 1
             if assignments:
+                # Recheck the kill switch and config right before the launch: a STOP/PAUSED or enabled:false
+                # that appeared while picking must stop the batch, and a changed device list must apply.
+                c = live_cfg()
+                if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
+                    return launches
                 n = self.launch_batch(c, assignments)
                 launches += n
                 failed_ids.update(getattr(self, "_batch_failed", []) or [])
