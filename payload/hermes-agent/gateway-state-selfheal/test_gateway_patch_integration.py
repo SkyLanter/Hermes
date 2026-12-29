@@ -578,16 +578,19 @@ class InstallerApplyTests(unittest.TestCase):
             for name in FILES:
                 shutil.copy2(self.tree / "gateway" / name, target / "gateway" / name)
             subprocess.run([git, "init", "-q"], cwd=outer, check=True, capture_output=True)
-            # PATH with git and python but no GNU patch.
-            dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep)
-                    if d and not (Path(d) / "patch.exe").exists() and not (Path(d) / "patch").exists()]
-            env = dict(os.environ)
-            env["PATH"] = os.pathsep.join(dirs)
-            self.assertIsNone(shutil.which("patch", path=env["PATH"]))
-            proc = subprocess.run(
-                [sys.executable, str(HERE / "install_gateway_state_selfheal.py"),
-                 "--hermes-agent", str(target), "--i-have-boss-ok"],
-                capture_output=True, text=True, timeout=120, env=env)
+            # Run the installer in a child process with shutil.which("patch") hidden, so it
+            # takes the git apply fallback without touching PATH (which also holds git).
+            installer = HERE / "install_gateway_state_selfheal.py"
+            code = (
+                "import importlib.util, shutil, sys\n"
+                f"spec = importlib.util.spec_from_file_location('inst', r'{installer}')\n"
+                "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+                "_which = shutil.which\n"
+                "shutil.which = lambda name, *a, **k: None if name == 'patch' else _which(name, *a, **k)\n"
+                f"sys.exit(m.main(['--hermes-agent', r'{target}', '--i-have-boss-ok']))\n"
+            )
+            proc = subprocess.run([sys.executable, "-c", code],
+                                  capture_output=True, text=True, timeout=120)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("in_memory_runtime_status", (target / "gateway" / "status.py").read_text(encoding="utf-8"))
             self.assertIn("served_profiles_for_identify", (target / "gateway" / "control_socket.py").read_text(encoding="utf-8"))
