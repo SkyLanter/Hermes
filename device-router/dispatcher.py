@@ -533,14 +533,16 @@ def syncthing_tmp_recoverable(p, now=None):
 
 
 def brief_already_dispatched(inner, text):
-    """True when a job folder with this brief stem or identical brief text already exists.
+    """True when a job folder already holds a brief with the same normalized text.
 
     Intake removes a dispatched brief from the queue, so a leftover Syncthing temp with full
-    text for an already dispatched brief must not be renamed and run a second time.
+    text for an already dispatched brief must not be renamed and run a second time. A stem
+    match alone is not enough: a new brief that reuses an old filename (for example "fix.md")
+    must still be recovered and dispatched.
     """
-    stem = inner[:-3] if inner.lower().endswith(".md") else inner
-    san = re.sub(r"[^A-Za-z0-9_-]", "-", stem)[:40]
     norm = " ".join(str(text or "").split())
+    if not norm:
+        return False
     roots = [SHARED]
     arch = SHARED / "archive"
     if arch.is_dir():
@@ -553,8 +555,6 @@ def brief_already_dispatched(inner, text):
         for d in dirs:
             if d.name in ("queue", "dropped", "stage1", "wake-actions"):
                 continue
-            if d.name == stem or d.name.endswith("-" + san):
-                return True
             bf = d / "brief.md"
             if not bf.is_file():
                 continue

@@ -18,8 +18,9 @@ Stdlib unittest only, no network. Proves:
   8. has_queued_work counts only recoverable temp briefs, never placeholders
   9. a text prefix with a NUL tail (preallocated partial sync) is never recovered
   10. a temp brief whose rename fails does not keep has_queued_work True
-  11. a temp brief whose stem already has a job folder is not recovered or dispatched again
+  11. a temp brief whose stem matches an existing job folder and whose text is identical is not recovered or dispatched again
   12. a temp brief with identical text to an existing job brief is not recovered or dispatched again
+  13. a temp brief that reuses an existing job stem but carries new brief text is recovered and dispatched
 """
 import copy
 import importlib.util
@@ -244,16 +245,32 @@ class TestQueueIntake(unittest.TestCase):
         self.assertEqual(env.pushes, [])
         self.assertEqual(env.queue(), ["~syncthing~partial.md.tmp"], "the partial file stays untouched")
 
-    def test_11_tmp_brief_with_existing_job_stem_is_not_dispatched_again(self):
+    def test_11_tmp_brief_with_existing_job_stem_and_same_text_is_not_dispatched_again(self):
+        env, d = self.make()
+        job = env.tmp / "shared" / "20261228-000000-stuck-brief"
+        job.mkdir(parents=True)
+        (job / "brief.md").write_text(BRIEF, encoding="utf-8")
+        tmp = env.drop("~syncthing~stuck-brief.md.tmp", data=BRIEF)
+        d.tick()
+        self.assertEqual(len(d.jobs), 0, "a brief whose stem and text already ran must not run again")
+        self.assertTrue(tmp.exists(), "the skipped temp file is left in place, never deleted")
+        self.assertFalse((env.tmp / "queue" / "stuck-brief.md").exists())
+
+    def test_13_tmp_brief_with_existing_job_stem_and_new_text_is_recovered_and_dispatched(self):
         env, d = self.make()
         job = env.tmp / "shared" / "20261228-000000-stuck-brief"
         job.mkdir(parents=True)
         (job / "brief.md").write_text("older different text", encoding="utf-8")
-        tmp = env.drop("~syncthing~stuck-brief.md.tmp")
+        new_text = BRIEF.replace("stuck queue brief", "new brief reusing an old filename")
+        tmp = env.drop("~syncthing~stuck-brief.md.tmp", data=new_text)
         d.tick()
-        self.assertEqual(len(d.jobs), 0, "a brief whose stem already has a job folder must not run again")
-        self.assertTrue(tmp.exists(), "the skipped temp file is left in place, never deleted")
-        self.assertFalse((env.tmp / "queue" / "stuck-brief.md").exists())
+        self.assertEqual(len(d.jobs), 1, "a new brief that reuses an old stem must be recovered and dispatched")
+        self.assertEqual(len(env.pushes), 1)
+        self.assertFalse(tmp.exists(), "the recovered temp file is renamed away")
+        self.assertEqual(env.queue(), [], "the recovered brief is taken from the queue on intake")
+        j = list(d.jobs.values())[0]
+        self.assertEqual(j["state"], "running")
+        self.assertIn("new brief reusing an old filename", (env.tmp / "shared" / j["id"] / "brief.md").read_text(encoding="utf-8"))
 
     def test_12_tmp_brief_with_identical_job_text_is_not_dispatched_again(self):
         env, d = self.make()
