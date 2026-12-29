@@ -1,9 +1,9 @@
-"""A refused timer wake delivery must not consume the hyper proactive or hyper active state.
+"""A refused timer wake delivery must not re-run hyper actions or consume the hyper line.
 
 The hyper tick runs before sink delivery: HyperProactive marks the candidate handled and
 hyper_active advances its snapshot signatures. When the sink refuses the delivery, the
-engine retries after the backoff; the hyper state must be restored so the retry still
-carries the hyper line instead of being suppressed as no_change.
+execution and dedupe state stays advanced and the undelivered hyper line is saved as
+pending, so the retry re-sends that text without running the action again.
 """
 from __future__ import annotations
 
@@ -85,6 +85,72 @@ class HyperDeliveryRetryTest(unittest.TestCase):
             self.assertTrue(second.get("fired"), second)
             self.assertTrue(any("Hyper change:" in str(c) and "queue" in str(c)
                                 for c in second.get("changes", [])), second.get("changes"))
+
+    def test_refused_delivery_runs_action_once_and_resends_pending_line(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            snap = {"prs": {"count": 1, "items": []},
+                    "devices": {"devices": {"nuc": "on", "nuc2": "down"}},
+                    "wake_note": {"present": True}}
+            sink = Sink(ok=False)
+            acted = []
+
+            def actor(kind, target):
+                acted.append((kind, target))
+                return True
+
+            eng = self.make_engine(d, sink, snap, hyper_proactive=True, hyper_act=actor)
+            t0 = T.pt_ts(20, 0)
+            eng.prime(t0)
+            first = eng.poll(t0 + 300)
+            self.assertEqual(first.get("suppressed"), "delivery_failed", first)
+            expected = [("fix", "nuc2"), ("start_next_todo", "t-001")]
+            self.assertEqual(acted, expected)
+            line = next(str(c) for c in first.get("changes", []) if "Hyper:" in str(c))
+            self.assertIn("fixed nuc2", line)
+            self.assertIn("started next todo t-001", line)
+            # A poll during the delivery backoff must not reach the tick, re-run the action,
+            # or consume the pending hyper line.
+            self.assertIsNone(eng.poll(t0 + 300 + 30))
+            self.assertEqual(acted, expected)
+            sink.ok = True
+            second = eng.poll(t0 + 300 + 61)
+            self.assertTrue(second.get("fired"), second)
+            self.assertIn(line, [str(c) for c in second.get("changes", [])])
+            self.assertEqual(acted, expected)
+            self.assertEqual(len(sink.calls), 2)
+            # The pending line is cleared once delivered: a later tick neither re-sends nor re-acts.
+            third = eng.poll(t0 + 600 + 61)
+            self.assertFalse(third.get("fired"), third)
+            self.assertEqual(acted, expected)
+            self.assertEqual(len(sink.calls), 2)
+
+    def test_suppressed_tick_keeps_hyper_line_pending(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            snap = {"prs": {"count": 1, "items": []},
+                    "devices": {"devices": {"nuc": "on", "nuc2": "down"}},
+                    "wake_note": {"present": True}}
+            sink = Sink(ok=True)
+            acted = []
+
+            def actor(kind, target):
+                acted.append((kind, target))
+                return True
+
+            eng = self.make_engine(d, sink, snap, hyper_proactive=True, hyper_act=actor)
+            t0 = T.pt_ts(20, 0)
+            eng.prime(t0)
+            full = eng._ensure_fields(dict(snap))
+            hres = eng._hyper_tick(full, None, t0 + 300)
+            line = hres["report"]
+            self.assertIn("fixed nuc2", line)
+            # A tick that returns without delivering (e.g. suppressed) must keep the line pending.
+            eng._after_timer_delivery({"fired": False, "suppressed": "quiet_hours"}, line)
+            self.assertEqual(eng.hyper_pending_line, line)
+            hres2 = eng._hyper_tick(full, None, t0 + 360)
+            self.assertEqual(hres2["report"], line)
+            self.assertEqual(acted, [("fix", "nuc2")])
 
     def test_delivered_wake_keeps_hyper_state_advanced(self):
         with tempfile.TemporaryDirectory() as td:
