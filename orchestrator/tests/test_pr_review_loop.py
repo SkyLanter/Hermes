@@ -691,6 +691,15 @@ class LiveAdapterTests(unittest.TestCase):
         self.assertEqual(res["verdict"], "fail")
         self.assertEqual(res["hint"], "")
 
+    def test_extract_hint_falls_back_to_first_finding(self):
+        text = ("1. **Bug: add subtracts** (`scratch_hint_e2e.py:3`). Returns a - b.\n"
+                "   **To satisfy:** change the line to `return a + b`.\n\nREVIEW: FIX")
+        self.assertEqual(self.cli.extract_hint(text),
+                         "scratch_hint_e2e.py:3 - change the line to `return a + b`.")
+        self.assertEqual(self.cli.extract_hint("HINT: a.py:f() - do X\nREVIEW: FIX"),
+                         "a.py:f() - do X")
+        self.assertEqual(self.cli.extract_hint("no findings here\nREVIEW: FIX"), "")
+
     def test_fix_removes_notes_dir(self):
         seen = {}
         ad = self.cli.LiveAdapters("SkyLanter/Hermes", {

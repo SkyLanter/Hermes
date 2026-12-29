@@ -78,7 +78,9 @@ concrete hint. The reviewer prompt asks for a `HINT:` line on every FIX verdict 
 exact file and function and the exact change (for example
 `HINT: orchestrator/foo.py:bar() - change X to Y`), and the prompt includes the failing
 checks so the hint can cover red CI. `LiveAdapters.review` returns that line as `hint` on
-the fail result. When `fix_rounds` is at the cap and `hint` is non-empty and
+the fail result; when the reviewer omits the line, `extract_hint` builds the hint from the
+first finding (its `file:line` plus the `To satisfy:` line) so a FIX verdict still carries
+what to change and where. When `fix_rounds` is at the cap and `hint` is non-empty and
 `hint_rounds < max_hint_rounds`, the engine opens another fix round: it stores the hint on
 the reviewer record, increments `hint_rounds`, and passes the hint to the fixer inside the
 notes text under `REVIEWER HINT (what to change and where):`. The fix push moves the head
@@ -235,7 +237,7 @@ CLI.
 python -m unittest discover -s orchestrator/tests -p "test_pr_review_loop.py" -v
 ```
 
-67 tests cover: full PASS path on both reviewers and same SHA, DeepSeek FAIL then
+68 tests cover: full PASS path on both reviewers and same SHA, DeepSeek FAIL then
 fix push then re-review, Opus FAIL then fix push returning to DeepSeek on the new
 SHA, stale/wrong-SHA verdict rejection, head change between reviews and after a review
 error, every merge gate
