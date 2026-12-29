@@ -292,7 +292,8 @@ class WakeActor:
         acted = False
         if action is not None:
             kind, target, why = action["kind"], action["target"], action["why"]
-            instruction = "ACT NOW: %s %s (%s)" % (kind, target, why)
+            if not action["executed"]:
+                instruction = "ACT NOW: %s %s (%s)" % (kind, target, why)
             if action["executed"]:
                 if action["ok"]:
                     acted = True

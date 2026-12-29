@@ -292,6 +292,9 @@ class WakeActEngineTest(unittest.TestCase):
             out = e.poll()
             self.assertTrue(out["fired"])
             self.assertIn("retry:job-3", e.wake_actor.handled)
+            # instruction consumed after delivery so a later nudge cannot reuse a stale ACT NOW
+            self.assertEqual(e.last_act.get("instruction"), "")
+            self.assertFalse(e.last_act.get("act_needed"))
             now[0] += 120
             out = e.poll()
             self.assertFalse(out["fired"])

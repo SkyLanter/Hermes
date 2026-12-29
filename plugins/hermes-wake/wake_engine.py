@@ -1546,6 +1546,10 @@ class WakeEngine:
             pk = self.last_act.get("pending_key") if isinstance(self.last_act, dict) else ""
             if pk and hasattr(self, "wake_actor"):
                 self.wake_actor.confirm_delivered(pk)
+                # Consume the instruction so a later nudge wake cannot reuse a stale ACT NOW.
+                self.last_act["instruction"] = ""
+                self.last_act["act_needed"] = False
+                self.last_act["pending_key"] = ""
         except Exception:
             pass
         # merge-safe wake log write
