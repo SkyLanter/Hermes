@@ -1099,6 +1099,8 @@ class WakeEngine:
         self.delivery_failures = 0
         self._deferred_logged = set()
         self.hyper_state = {}
+        self.hyper_pending_line = ""
+        self._hyper_handled_loaded = []
         self.last_report_marker = ""
         self._load_state()
 
@@ -1139,6 +1141,9 @@ class WakeEngine:
             self.last_timer_check = st["last_timer_check"]
         if isinstance(st.get("hyper_active"), dict):
             self.hyper_state = st["hyper_active"]
+        self.hyper_pending_line = str(st.get("hyper_pending_line") or "")
+        if isinstance(st.get("hyper_handled"), list):
+            self._hyper_handled_loaded = [str(k) for k in st["hyper_handled"]]
         self.last_report_marker = str(st.get("last_report_marker") or "")
 
     def _save_state(self):
@@ -1164,6 +1169,8 @@ class WakeEngine:
                 "sink_calls": self.sink_calls,
                 "restart_pending": self.restart_pending,
                 "hyper_active": self.hyper_state,
+                "hyper_pending_line": self.hyper_pending_line,
+                "hyper_handled": sorted(getattr(getattr(self, "hyper", None), "handled", set()) or []),
                 "last_report_marker": self.last_report_marker,
             }
             self.state_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
@@ -1375,12 +1382,14 @@ class WakeEngine:
             if hyper_line and "quiet_exemption:hyper_action" not in tags:
                 tags.append("quiet_exemption:hyper_action")
             if not tags:
-                return self._suppressed("quiet_hours", now, snap, note_status, note)
+                return self._after_timer_delivery(
+                    self._suppressed("quiet_hours", now, snap, note_status, note), hyper_line)
             changes = other + ([scan_summary] if scan_wake and scan_summary else []) + ([hyper_line] if hyper_line else []) + tags
             if note_changed:
                 changes.append("wake_note")
-            return self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
-                              note=note, note_status=note_status, nudge_detail=",".join(tags))
+            res = self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
+                             note=note, note_status=note_status, nudge_detail=",".join(tags))
+            return self._after_timer_delivery(res, hyper_line)
 
         changed, changes, _h = self.filter.diff(snap)
         if dec is not None:
@@ -1397,10 +1406,12 @@ class WakeEngine:
             changes.append(hyper_line)
             changed = True
         if not changed:
-            return self._suppressed("no_change", now, snap, note_status, note)
+            return self._after_timer_delivery(
+                self._suppressed("no_change", now, snap, note_status, note), hyper_line)
 
-        return self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
-                          note=note, note_status=note_status)
+        res = self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
+                         note=note, note_status=note_status)
+        return self._after_timer_delivery(res, hyper_line)
 
     def _suppressed(self, why, now, snap, note_status, note=None):
         self.filter.commit(snap)
@@ -1417,6 +1428,23 @@ class WakeEngine:
     def _checked(self, snap):
         return sum(k in (snap or {}) for k in WATCHER_FIELDS) or len(snap or {})
 
+    def _after_timer_delivery(self, res, hyper_line):
+        """Keep hyper execution state advanced; carry an undelivered hyper line to the retry.
+
+        The action already ran and its dedupe key stays handled, so the retry re-sends the
+        saved hyper_line text without running the action again. Any timer path that ran the
+        hyper tick and returned without delivering keeps the line pending the same way.
+        """
+        delivered = isinstance(res, dict) and bool(res.get("fired"))
+        if delivered:
+            if self.hyper_pending_line:
+                self.hyper_pending_line = ""
+                self._save_state()
+        elif hyper_line and self.hyper_pending_line != hyper_line:
+            self.hyper_pending_line = hyper_line
+            self._save_state()
+        return res
+
     def _hyper_tick(self, snap, note, now):
         res = None
         try:
@@ -1424,6 +1452,8 @@ class WakeEngine:
             if not hasattr(self, "hyper"):
                 self.hyper = HP.HyperProactive(self.cfg.get("hyper_act"), self.cfg.get("hyper_report"), clock=self.clock,
                                                tz_offset=self.cfg.get("note_tz_offset", -8)) if self.cfg.get("hyper_proactive") else None
+                if self.hyper is not None and self._hyper_handled_loaded:
+                    self.hyper.handled |= set(self._hyper_handled_loaded)
             res = self.hyper.tick(snap, note, now=now) if self.hyper else None
         except Exception:
             res = None
@@ -1443,6 +1473,12 @@ class WakeEngine:
                 res["report"] = (prev + "; " + line) if prev else line
         except Exception:
             pass
+        # Re-send any hyper line left undelivered by an earlier tick, without re-running actions.
+        carry = self.hyper_pending_line
+        if carry:
+            res = dict(res) if isinstance(res, dict) else {}
+            cur = str(res.get("report") or "")
+            res["report"] = (carry + "; " + cur) if cur and cur != carry else carry
         return res
 
     # ---- one wake ---- #
