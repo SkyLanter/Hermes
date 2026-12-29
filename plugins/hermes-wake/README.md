@@ -185,8 +185,15 @@ Every 2-minute timer tick runs `wake_act.WakeActor.tick(snapshot, note, now)` (e
 
 Silence rule: no candidate, a handled candidate whose condition still holds, or a failed
 executor call leaves the tick suppressed (`no_change`, zero sink calls) and sends Boss no
-message. A handled candidate is forgotten once its condition clears. Tests:
-`tests/test_wake_act_every_wake.py` (8 cases: playbook read, results/board/queue checks,
+message. A handled candidate is forgotten once its condition clears. A failing executor is
+retried with backoff and, after 3 tries, reported once and skipped so lower-priority work
+still runs. A no-executor action is marked handled only after the wake is delivered. Board
+rows that need Boss are never acted on, and statuses match on whole words. The playbook
+falls back to the default vault playbooks when the configured file is missing. Tests:
+`tests/test_wake_act_every_wake.py` (9 cases: playbook read, results/board/queue checks,
 each action kind, action-on-wake then silence when unchanged, instruction without executor,
-failed executor stays silent, no double report with HyperProactive, plugin defaults are 120 s
-with act-every-wake on).
+delivery retry then handled, failed executor stays silent, no double report with
+HyperProactive, plugin defaults are 120 s with act-every-wake on) and
+`tests/test_wake_act_handled.py` (13 cases: handled retention, playbook fallback,
+router-queue dispatch, Needs Boss and whole-word board match, busy from board/results,
+executor backoff and report-once, confirm-delivered).

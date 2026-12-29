@@ -263,6 +263,40 @@ class WakeActEngineTest(unittest.TestCase):
             self.assertFalse(out["fired"])
             self.assertEqual(e.sink_calls, 1)
 
+    def test_no_executor_action_retried_until_delivered_then_handled(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            playbook, results, board, inbox = base_files(d)
+            cfg = make_cfg(d, playbook, results, board, inbox, act=None)
+            state = {"ok": False, "calls": []}
+
+            def sink(prompt, meta):
+                state["calls"].append(prompt)
+                return state["ok"]
+
+            holder = {"snap": clean_snap()}
+            now = [PT1400]
+            e = E.WakeEngine(sink, cfg=cfg, clock=lambda: now[0], note_module=WN,
+                             snapshot_provider=lambda c: dict(holder["snap"]),
+                             state_path=str(d / "state" / "wake.json"))
+            e.guard.clock = e.clock
+            e.poll()
+            holder["snap"]["resultwatch"] = {"jobdir:job-3:state": "failed"}
+            now[0] += 120
+            out = e.poll()  # sink refuses: not delivered, key must stay unhandled
+            self.assertFalse(out["fired"])
+            self.assertTrue(out.get("delivery_failed"))
+            self.assertNotIn("retry:job-3", e.wake_actor.handled)
+            state["ok"] = True
+            now[0] += 120  # past the 60 s delivery backoff
+            out = e.poll()
+            self.assertTrue(out["fired"])
+            self.assertIn("retry:job-3", e.wake_actor.handled)
+            now[0] += 120
+            out = e.poll()
+            self.assertFalse(out["fired"])
+            self.assertEqual(len(state["calls"]), 2)
+
     def test_failed_action_executor_stays_silent(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)

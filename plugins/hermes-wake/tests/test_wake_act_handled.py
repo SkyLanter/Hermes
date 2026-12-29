@@ -112,6 +112,116 @@ class WakeActorHandledTest(unittest.TestCase):
         self.assertFalse(out["acted"])
         self.assertEqual(calls, [("start_next_todo", "t-1"), ("start_next_todo", "t-2")])
 
+    def test_playbook_fallback_when_configured_file_missing(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            fallback = d / "PROACTIVE-PLAYBOOK.md"
+            fallback.write_text("# fallback playbook\n", encoding="utf-8")
+            actor = A.WakeActor(playbook_paths=[str(d / "missing.md"), str(fallback)])
+            got = actor.read_playbook()
+            self.assertTrue(got["ok"])
+            self.assertEqual(got["path"], str(fallback))
+            self.assertIn("fallback playbook", got["excerpt"])
+            # a single configured path still keeps the default vault candidates behind it
+            actor2 = A.WakeActor(playbook_paths=str(d / "missing.md"))
+            self.assertEqual(actor2.playbook_paths[0], str(d / "missing.md"))
+            self.assertIn(A.PLAYBOOK_CANDIDATES[1], actor2.playbook_paths)
+
+    def test_router_queued_dispatch(self):
+        calls = []
+        actor = self.actor(calls)
+        out = actor.tick(snap(router={"queued": 2}), None, now=PT1400)
+        self.assertTrue(out["acted"])
+        self.assertEqual(out["action"]["kind"], "dispatch")
+        self.assertEqual(out["action"]["target"], "router-queue")
+        self.assertEqual(calls, [("dispatch", "router-queue")])
+
+    def test_board_needs_boss_row_not_acted_and_unblocked_not_blocked(self):
+        with tempfile.TemporaryDirectory() as d:
+            board = Path(d) / "JOBS.md"
+            board.write_text(
+                "| ID | Goal | Owner | Status | Updated | Due | Next check | Needs Boss? | Next step | Proof |\n"
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n"
+                "| BQ-1 | g | o | blocked | t | d | c | yes | ask Boss | p |\n"
+                "| BQ-2 | g | o | blocked | t | d | c | no | fix it | p |\n"
+                "| BQ-3 | g | o | unblocked | t | d | c | no | none | p |\n",
+                encoding="utf-8")
+            calls = []
+            actor = A.WakeActor(act=lambda k, t: calls.append((k, t)) or True,
+                                playbook_text="# playbook\n", board_path=str(board))
+            out = actor.tick(snap(), None, now=PT1400)
+            self.assertEqual(out["action"]["target"], "BQ-2")
+            self.assertEqual(calls, [("fix", "BQ-2")])
+            out = actor.tick(snap(), None, now=PT1400 + 120)
+            self.assertFalse(out["acted"])
+            self.assertEqual(len(calls), 1)
+
+    def test_busy_includes_board_and_results(self):
+        with tempfile.TemporaryDirectory() as d:
+            board = Path(d) / "JOBS.md"
+            board.write_text(
+                "| ID | Goal | Owner | Status | Updated | Due | Next check | Needs Boss? | Next step | Proof |\n"
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n"
+                "| BQ-1 | g | o | running | t | d | c | no | wait | p |\n",
+                encoding="utf-8")
+            results = Path(d) / "RESULTS.md"
+            results.write_text("## J-9 running\nstate: running\n", encoding="utf-8")
+            todos = [type("Todo", (), {"id": "t-1", "status": "open"})()]
+            note = type("Note", (), {"todos": todos})()
+            a1 = A.WakeActor(act=lambda k, t: True, playbook_text="# playbook\n", board_path=str(board))
+            self.assertIsNone(a1.tick(snap(), note, now=PT1400)["action"])
+            a2 = A.WakeActor(act=lambda k, t: True, playbook_text="# playbook\n", results_path=str(results))
+            self.assertIsNone(a2.tick(snap(), note, now=PT1400)["action"])
+
+    def test_failing_executor_backs_off_then_reports_once_and_skips(self):
+        calls = []
+        actor = A.WakeActor(act=lambda k, t: calls.append((k, t)) or False, playbook_text="# playbook\n")
+        s = snap({"jobdir:job-1:state": "blocked"})
+        out = actor.tick(s, None, now=PT1400)
+        self.assertFalse(out["acted"])
+        self.assertEqual(out["report"], "")
+        out = actor.tick(s, None, now=PT1400 + 60)  # inside backoff: no retry
+        self.assertIsNone(out["action"])
+        self.assertEqual(len(calls), 1)
+        out = actor.tick(s, None, now=PT1400 + 120)  # attempt 2
+        self.assertEqual(out["report"], "")
+        self.assertEqual(len(calls), 2)
+        out = actor.tick(s, None, now=PT1400 + 360)  # attempt 3: report once and skip
+        self.assertIn("failed after 3 tries", out["report"])
+        self.assertIn("relaunch:job-1", actor.handled)
+        self.assertEqual(len(calls), 3)
+        out = actor.tick(s, None, now=PT1400 + 480)
+        self.assertIsNone(out["action"])
+        self.assertEqual(out["report"], "")
+        self.assertEqual(len(calls), 3)
+
+    def test_failing_executor_backoff_lets_lower_priority_act(self):
+        calls = []
+        actor = A.WakeActor(act=lambda k, t: calls.append((k, t)) or (k == "retry"), playbook_text="# playbook\n")
+        s = snap({"jobdir:job-1:state": "blocked", "jobdir:job-2:state": "failed"})
+        out = actor.tick(s, None, now=PT1400)
+        self.assertEqual(out["action"]["target"], "job-1")
+        self.assertFalse(out["acted"])
+        out = actor.tick(s, None, now=PT1400 + 60)  # job-1 in backoff -> job-2 retried
+        self.assertTrue(out["acted"])
+        self.assertEqual(out["action"]["target"], "job-2")
+        self.assertEqual(calls, [("relaunch", "job-1"), ("retry", "job-2")])
+
+    def test_no_executor_action_handled_only_after_confirm_delivered(self):
+        actor = A.WakeActor(act=None, playbook_text="# playbook\n")
+        s = snap({"jobdir:job-1:state": "blocked"})
+        out = actor.tick(s, None, now=PT1400)
+        self.assertFalse(out["acted"])
+        self.assertEqual(out["pending_key"], "relaunch:job-1")
+        self.assertNotIn("relaunch:job-1", actor.handled)
+        self.assertIn("Wake act needed", out["report"])
+        out = actor.tick(s, None, now=PT1400 + 120)  # not delivered yet: same action again
+        self.assertEqual(out["pending_key"], "relaunch:job-1")
+        actor.confirm_delivered(out["pending_key"])
+        out = actor.tick(s, None, now=PT1400 + 240)
+        self.assertIsNone(out["action"])
+        self.assertEqual(out["report"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

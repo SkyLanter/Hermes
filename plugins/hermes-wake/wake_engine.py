@@ -1541,6 +1541,13 @@ class WakeEngine:
             self._save_state()
             return res
         self.delivery_failures = 0
+        # A no-executor wake act is handled only now that its wake was actually delivered.
+        try:
+            pk = self.last_act.get("pending_key") if isinstance(self.last_act, dict) else ""
+            if pk and hasattr(self, "wake_actor"):
+                self.wake_actor.confirm_delivered(pk)
+        except Exception:
+            pass
         # merge-safe wake log write
         note_write, write_reason = self.notes.record_wake(
             note, now, reason, changes, checked=self._checked(snapshot), spoke=ok)

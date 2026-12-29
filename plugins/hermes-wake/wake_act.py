@@ -13,13 +13,19 @@ Every timer tick calls WakeActor.tick(snapshot, note, now):
 Silence rule: no candidate, or a candidate already handled in this session, gives acted False
 and an empty report, so the wake stays suppressed and Boss gets no message. A candidate that
 was handled is forgotten once its condition clears, so the next real problem acts again.
+A failing executor is retried with backoff and, after MAX_ACT_ATTEMPTS tries, reported once
+and skipped so lower-priority work still runs. A no-executor action is marked handled only
+after the wake is delivered (confirm_delivered). Board rows that need Boss are never acted on.
 """
 from __future__ import annotations
 
+import logging
 import re
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 PLAYBOOK_CANDIDATES = (
     "C:/Users/skyla/Documents/HermesVault/03-NOTES/HERMES-WAKE-PLAYBOOK.md",
@@ -30,6 +36,12 @@ BROKEN_WORDS = ("off", "down", "fail", "block", "stuck", "error", "broken", "dea
 BLOCKED_WORDS = ("block", "stuck", "dead")
 FAILED_WORDS = ("fail", "error")
 ACTIVE_WORDS = ("run", "work", "activ", "busy", "queue", "pend", "start")
+BLOCKED_RE = re.compile(r"\b(?:block|blocked|blocking|stuck|dead)\b", re.I)
+FAILED_RE = re.compile(r"\b(?:fail|failed|failing|failure|error|errored)\b", re.I)
+ACTIVE_RE = re.compile(r"\b(?:run|running|work|working|active|busy|queue|queued|pending|start|started)\b", re.I)
+MAX_ACT_ATTEMPTS = 3
+ACT_RETRY_BASE = 120.0
+ACT_RETRY_CAP = 900.0
 VERB = {"fix": "fixed", "relaunch": "relaunched", "retry": "retried", "dispatch": "dispatched",
         "start_next_todo": "started next todo"}
 
@@ -41,6 +53,11 @@ def txt(v):
 def _bad(value):
     low = txt(value).lower()
     return low in ("off", "false", "no") or any(w in low for w in BROKEN_WORDS)
+
+
+def _needs_boss(value):
+    v = txt(value).lower()
+    return v not in ("", "no", "n", "none", "-", "false", "0", "n/a", "na")
 
 
 def _read_text(path, limit=None):
@@ -80,19 +97,36 @@ def job_states(text):
 
 
 def board_rows(text):
-    """JOBS.md table rows: [{id, status, next_step}] (header and separator rows skipped)."""
+    """JOBS.md table rows: [{id, status, needs_boss, next_step}] (header and separator rows skipped)."""
     rows = []
+    idx = {"id": 0, "status": 3, "needs_boss": 7, "next_step": 8}
     for ln in str(text or "").splitlines():
         if not ln.strip().startswith("|"):
             continue
         cells = [c.strip() for c in ln.strip().strip("|").split("|")]
-        if len(cells) < 4 or set("".join(cells)) <= set("-: "):
+        if len(cells) < 2 or set("".join(cells)) <= set("-: "):
             continue
-        rid = cells[0]
+        low = [c.lower() for c in cells]
+        if "id" in low and any("status" in c for c in low):
+            for i, c in enumerate(low):
+                if c == "id":
+                    idx["id"] = i
+                elif c == "status":
+                    idx["status"] = i
+                elif "needs boss" in c:
+                    idx["needs_boss"] = i
+                elif "next step" in c:
+                    idx["next_step"] = i
+            continue
+        rid = cells[idx["id"]] if idx["id"] < len(cells) else ""
         if not rid or rid.lower() == "id":
             continue
-        rows.append({"id": rid[:80], "status": cells[3].lower() if len(cells) > 3 else "",
-                     "next_step": cells[8] if len(cells) > 8 else ""})
+        rows.append({
+            "id": rid[:80],
+            "status": cells[idx["status"]].lower() if idx["status"] < len(cells) else "",
+            "needs_boss": cells[idx["needs_boss"]].lower() if idx["needs_boss"] < len(cells) else "",
+            "next_step": cells[idx["next_step"]] if idx["next_step"] < len(cells) else "",
+        })
     return rows
 
 
@@ -102,14 +136,16 @@ class WakeActor:
     def __init__(self, act=None, playbook_paths=None, playbook_text="", results_path="",
                  board_path="", inbox_dir="", clock=None, tz_offset=-8):
         self.act = act
-        if isinstance(playbook_paths, (list, tuple)) and playbook_paths:
-            cands = list(playbook_paths)
+        if isinstance(playbook_paths, (list, tuple)):
+            cands = [str(p) for p in playbook_paths if str(p)]
         elif playbook_paths:
-            # A single configured path still falls back to the default vault playbooks when missing.
-            cands = [playbook_paths] + [p for p in PLAYBOOK_CANDIDATES if p != str(playbook_paths)]
+            cands = [str(playbook_paths)]
         else:
-            cands = list(PLAYBOOK_CANDIDATES)
-        self.playbook_paths = [str(p) for p in cands if str(p)]
+            cands = []
+        for p in PLAYBOOK_CANDIDATES:
+            if p not in cands:
+                cands.append(p)
+        self.playbook_paths = cands or list(PLAYBOOK_CANDIDATES)
         self.playbook_text = str(playbook_text or "")
         self.results_path = str(results_path or "")
         self.board_path = str(board_path or "")
@@ -117,6 +153,7 @@ class WakeActor:
         self.clock = clock
         self.tz = timezone(timedelta(hours=float(tz_offset or -8)))
         self.handled = set()
+        self.failures = {}
         self.reads = 0
 
     # ---- 1. read the wake playbook ---- #
@@ -166,24 +203,26 @@ class WakeActor:
         jobs = info.get("jobs") or {}
         for jid in sorted(jobs):
             st = jobs[jid]
-            if any(w in st for w in BLOCKED_WORDS):
+            if BLOCKED_RE.search(st):
                 out.append(("relaunch", jid, "job %s is %s" % (jid, st)))
         for jid in sorted(jobs):
             st = jobs[jid]
-            if any(w in st for w in FAILED_WORDS):
+            if FAILED_RE.search(st):
                 out.append(("retry", jid, "job %s is %s" % (jid, st)))
         results = info.get("results") or {}
         for jid in sorted(results):
             st = str(results[jid].get("state") or "")
-            if any(w in st for w in BLOCKED_WORDS):
+            if BLOCKED_RE.search(st):
                 out.append(("relaunch", jid, "results job %s is %s" % (jid, st)))
         for jid in sorted(results):
             st = str(results[jid].get("state") or "")
-            if any(w in st for w in FAILED_WORDS):
+            if FAILED_RE.search(st):
                 out.append(("retry", jid, "results job %s is %s" % (jid, st)))
         for row in info.get("board") or []:
+            if _needs_boss(row.get("needs_boss")):
+                continue
             st = row.get("status", "")
-            if "block" in st or "stuck" in st or "fail" in st or "error" in st:
+            if BLOCKED_RE.search(st) or FAILED_RE.search(st):
                 out.append(("fix", row["id"], "board row %s is %s" % (row["id"], st[:40])))
         for jid in sorted(jobs):
             st = jobs[jid]
@@ -200,21 +239,25 @@ class WakeActor:
             queued = 0
         if queued > 0:
             out.append(("dispatch", "router-queue", "%d queued for dispatch" % queued))
-        busy = queued > 0 or bool(inbox) or any(
-            any(w in st for w in ACTIVE_WORDS) for st in jobs.values()) or any(
-            any(w in str(row.get("status") or "") for w in ACTIVE_WORDS)
-            for row in info.get("board") or [])
+        busy = (queued > 0 or bool(inbox)
+                or any(ACTIVE_RE.search(str(st)) for st in jobs.values())
+                or any(ACTIVE_RE.search(str(r.get("status") or "")) for r in (info.get("board") or []))
+                or any(ACTIVE_RE.search(str(v.get("state") or "")) for v in (info.get("results") or {}).values()
+                       if isinstance(v, dict)))
         todos = info.get("todos") or []
         if todos and not busy:
             for t in todos:
                 out.append(("start_next_todo", str(getattr(t, "id", "todo")), "open todo, nothing is busy"))
         return out
 
-    def pick(self, snapshot, info):
-        """First candidate whose condition is not already handled in this session."""
+    def pick(self, snapshot, info, now=None):
+        """First candidate whose condition is not already handled and not in failure backoff."""
         for candidate in self.candidates(snapshot, info):
             key = candidate[0] + ":" + candidate[1]
             if key in self.handled:
+                continue
+            f = self.failures.get(key)
+            if f and now is not None and now < float(f.get("next") or 0):
                 continue
             return candidate
         return None
@@ -225,9 +268,11 @@ class WakeActor:
         playbook = self.read_playbook()
         self.reads += 1
         info = self.check(snapshot, note)
-        # forget handled keys whose condition cleared; keep every handled condition still present
-        self.handled &= {c[0] + ":" + c[1] for c in self.candidates(snapshot, info)}
-        todo = self.pick(snapshot, info)
+        active = {c[0] + ":" + c[1] for c in self.candidates(snapshot, info)}
+        # forget handled keys and failure counts whose condition cleared; keep every condition still present
+        self.handled &= active
+        self.failures = {k: v for k, v in self.failures.items() if k in active}
+        todo = self.pick(snapshot, info, now=now)
         action, key = None, ""
         if todo:
             kind, target, why = todo
@@ -239,10 +284,11 @@ class WakeActor:
                     try:
                         ok = bool(self.act(kind, target))
                     except Exception:
+                        log.exception("wake act executor failed for %s %s", kind, target)
                         ok = False
                 action = {"kind": kind, "target": target, "why": why, "ok": ok, "executed": executed}
         clock = datetime.fromtimestamp(now, self.tz).strftime("%H:%M:%S PT")
-        report, instruction = "", ""
+        report, instruction, pending_key = "", "", ""
         acted = False
         if action is not None:
             kind, target, why = action["kind"], action["target"], action["why"]
@@ -251,12 +297,32 @@ class WakeActor:
                 if action["ok"]:
                     acted = True
                     self.handled.add(key)
+                    self.failures.pop(key, None)
                     report = "Wake act: %s %s (%s) [%s]" % (VERB.get(kind, kind), target, why, clock)
-                # executor said no: nothing real changed, stay silent
+                else:
+                    # executor said no: back off, and after MAX_ACT_ATTEMPTS report once and skip it
+                    f = self.failures.get(key) or {"count": 0, "next": 0.0, "reported": False}
+                    f["count"] += 1
+                    f["next"] = now + min(ACT_RETRY_BASE * (2 ** min(f["count"] - 1, 6)), ACT_RETRY_CAP)
+                    self.failures[key] = f
+                    log.warning("wake act executor failed for %s %s (%s), attempt %d/%d",
+                                kind, target, why, f["count"], MAX_ACT_ATTEMPTS)
+                    if f["count"] >= MAX_ACT_ATTEMPTS and not f["reported"]:
+                        f["reported"] = True
+                        self.handled.add(key)
+                        action["failed"] = True
+                        report = "Wake act failed after %d tries: %s %s (%s) [%s]" % (
+                            f["count"], kind, target, why, clock)
             else:
-                # no executor wired: the hidden wake turn performs it; never claim it was done
-                self.handled.add(key)
+                # no executor wired: the hidden wake turn performs it; never claim it was done.
+                # Mark handled only after the wake is delivered (confirm_delivered).
+                pending_key = key
                 report = "Wake act needed: %s %s (%s) [%s]" % (kind, target, why, clock)
         return {"acted": acted, "action": action, "act_needed": bool(action and not action["executed"]),
                 "report": report, "instruction": instruction, "playbook": playbook,
-                "checked": info["checked"], "at": clock}
+                "pending_key": pending_key, "checked": info["checked"], "at": clock}
+
+    def confirm_delivered(self, key):
+        """Mark a no-executor action handled once its wake was actually delivered."""
+        if key:
+            self.handled.add(str(key))
