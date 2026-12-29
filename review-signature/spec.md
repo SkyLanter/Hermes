@@ -143,7 +143,7 @@ A record matches a change when `record.repo == change.repo` and `record.sha12 ==
 ### 6.3 Sort rules (highest priority first)
 
 1. Tier 0, UNREVIEWED: no matching record at all, or only STALE records (reviewed an older sha, current sha never reviewed). Sorted inside the tier by `committed_at` ascending (oldest unreviewed change first); missing `committed_at` sorts last inside the tier; tiebreak `sha12` ascending then `repo` ascending.
-2. Tier 1, FAIL: any matching record at the current sha has `verdict == FAIL` (both reviewers must say OK for a change to be OK). Sorted by the latest FAIL record's `reviewed_at` ascending (oldest failure first); tiebreak `sha12` ascending then `repo`.
+2. Tier 1, FAIL: any reviewer's current verdict at the current sha is `verdict == FAIL` (the latest row per `(sha12, reviewer_name, reviewer_model)`; both reviewers must say OK for a change to be OK). Sorted by the latest FAIL record's `reviewed_at` ascending (oldest failure first); tiebreak `sha12` ascending then `repo`.
 3. Tier 2, OK: matching records exist and none is FAIL. Sorted by the latest matching record's `reviewed_at` ascending (oldest signed off first, so Boss re-reviews the oldest signature first); tiebreak `sha12` ascending then `repo`. On equal `reviewed_at` values the last ledger line wins. A change with no `repo` never matches a record.
 
 Each output row carries: `rank` (1-based), `tier` (`UNREVIEWED` | `FAIL` | `OK`), `repo`, `pr_number`, `sha12`, `title`, `status`, `reviewer_name`, `reviewer_model`, `verdict` (null for unreviewed), `reviewed_at` (null for unreviewed), `age_days` (whole days from `reviewed_at` to now, null when unreviewed), `stale` (bool).
@@ -212,7 +212,7 @@ Module `review_sig` (Python), constant `LEDGER_PATH = "C:/AI/shared/review-ledge
 6. `rereview_order()` places UNREVIEWED first (including stale-sha changes), then FAIL oldest `reviewed_at` first, then OK oldest `reviewed_at` first; ties break deterministically.
 7. `render_queue()` output matches the column layout and the summary counts equal the row counts.
 8. `publish_review(dry_run=True)` writes no files and makes no git or gh calls (asserted with a fake runner that records zero calls); returns the three payloads and `"applied": false`. `dry_run=False` covers the comment, marker-commit trailer and JOBS.md writers with a fake runner, including duplicate suppression, the failed comment pre-check and the master refusal.
-9. Ledger append repairs a missing final newline; equal timestamps pick the last line; any FAIL at the current sha keeps the change in the FAIL tier; `append_trailer` rejects a line with a trailing newline; notes mentions in the PR comment are neutralized; the CLI `add` without `--ledger` exits.
+9. Ledger append repairs a missing final newline; equal timestamps pick the last line; any reviewer's current verdict of FAIL at the current sha keeps the change in the FAIL tier (a later OK from the same reviewer replaces their own FAIL); `append_trailer` rejects a line with a trailing newline; notes mentions in the PR comment are neutralized; the CLI `add` without `--ledger` exits.
 
 ## 10. Out of scope and safety
 
