@@ -40,7 +40,6 @@ def _pr(sha, number=12):
         "headRefOid": sha, "merged": False, "checks": [{"name": "ci", "conclusion": "SUCCESS"}],
         "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
         "boss_ok": True, "boss_ok_sha": sha, "body": "",
-        "mergeable": True, "mergeStateStatus": "CLEAN",
     }
 
 
@@ -258,8 +257,10 @@ class SameShaTests(LoopTestBase):
         rec = eng.new_record("SkyLanter/Hermes", 12)
         rec["head_sha"] = SHA_A
         rec["stage"] = "merge"
-        rec["deepseek-1214"].update(sha=SHA_A, verdict="pass")
-        rec["sonnet-5.6"].update(sha=SHA_B, verdict="pass")
+        rec["deepseek-1214"].update(sha=SHA_A, verdict="pass",
+                                    signature=_valid_signature("deepseek-1214", SHA_A))
+        rec["sonnet-5.6"].update(sha=SHA_B, verdict="pass",
+                                 signature=_valid_signature("sonnet-5.6", SHA_B))
         loop.state["prs"]["12"] = rec
         self.fake.pass_at("deepseek-1214")
         res = self.step(loop)
@@ -272,8 +273,10 @@ class SameShaTests(LoopTestBase):
         rec = eng.new_record("SkyLanter/Hermes", 12)
         rec["head_sha"] = SHA_A
         rec["stage"] = "merge"
-        rec["deepseek-1214"].update(sha=SHA_B, verdict="pass")
-        rec["sonnet-5.6"].update(sha=SHA_A, verdict="pass")
+        rec["deepseek-1214"].update(sha=SHA_B, verdict="pass",
+                                    signature=_valid_signature("deepseek-1214", SHA_B))
+        rec["sonnet-5.6"].update(sha=SHA_A, verdict="pass",
+                                 signature=_valid_signature("sonnet-5.6", SHA_A))
         loop.state["prs"]["12"] = rec
         self.fake.pass_at("deepseek-1214")
         res = self.step(loop)
@@ -368,6 +371,13 @@ class MergeGatingTests(LoopTestBase):
         self.assertEqual(res["status"], "waiting")
         self.assertEqual(res["step"]["detail"], "no boss ok on head sha")
         self.assertEqual(self.merges(), [])
+        # Boss OK for a different SHA never authorizes the merge either.
+        self.fake.prs[12]["boss_ok"] = True
+        self.fake.prs[12]["boss_ok_sha"] = SHA_B
+        res = self.step(loop)
+        self.assertEqual(res["status"], "waiting")
+        self.assertEqual(res["step"]["detail"], "no boss ok on head sha")
+        self.assertEqual(self.merges(), [])
 
     def test_conflicting_pr_is_sent_back_not_merged(self):
         loop = self.make_loop()
@@ -376,7 +386,7 @@ class MergeGatingTests(LoopTestBase):
         self.fake.prs[12]["mergeStateStatus"] = "DIRTY"
         res = self.step(loop)
         self.assertEqual(self.merges(), [])
-        self.assertEqual(res["stage"], "deepseek-1214_review")
+        self.assertEqual(res["status"], "waiting")
         hist = loop.state["prs"]["12"].get("history") or []
         self.assertTrue(any(h.get("detail") == "merge conflict" for h in hist), hist)
 
@@ -661,7 +671,7 @@ class LiveAdapterTests(unittest.TestCase):
     def test_review_cleans_prompt_dir_when_command_fails(self):
         import tempfile as tf
         ad = self.cli.LiveAdapters("SkyLanter/Hermes", {"reviewers": {
-            "sonnet-5.6": {"provider": "custom:openkodo", "model": "opus-5.6", "cli": "claude"}}})
+            "sonnet-5.6": {"provider": "custom:openkodo", "model": "claude-sonnet-5-6", "cli": "claude"}}})
         before = set(Path(tf.gettempdir()).glob("prloop-*"))
         from unittest import mock
         with mock.patch.object(self.cli, "_gh", lambda args, timeout=90: "diff"):
@@ -1153,12 +1163,13 @@ class ChainOrderAndGateTests(LoopTestBase):
         self.state_path.write_text(json.dumps(old), encoding="utf-8")
         loop = self.make_loop()
         rec = loop.state["prs"]["12"]
-        self.assertEqual(rec["stage"], "sonnet-5.6_review")
+        self.assertEqual(rec["stage"], "deepseek-1214_review")
         self.assertIn("deepseek-1214", rec)
         self.assertIn("sonnet-5.6", rec)
         self.assertNotIn("opus", rec)
         self.assertNotIn("deepseek", rec)
         self.assertIsNone(rec["deepseek-1214"]["signature"])
+        self.assertIsNone(rec["deepseek-1214"]["verdict"])
 
 
 if __name__ == "__main__":

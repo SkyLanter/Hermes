@@ -78,7 +78,7 @@ SIG_SONNET = "\n".join([
     "Commit reviewed: " + SHA_A,
     "Date (PT): 2026-12-27 12:05 PT",
     "Verdict: PASS",
-    "Signed-off: Sonnet 5.6",
+    "Signed-off: sonnet-5.6",
 ])
 SIG_SONNET_DICT = wa.parse_signature(SIG_SONNET)
 BOTH_SIGS = [SIG_PASS_DICT, SIG_SONNET_DICT]
@@ -307,7 +307,7 @@ class ReviewLoopGateTests(unittest.TestCase):
         loop.tick([20])
         res = loop.tick([20])
         self.assertEqual(ad.merges, [])
-        self.assertEqual(res["prs"][0]["stage"], "deepseek-1214_review")
+        self.assertEqual(res["prs"][0]["status"], "waiting")
         saved = json.loads((loop.state_path).read_text(encoding="utf-8"))
         self.assertIn("merge conflict", json.dumps(saved["prs"]["20"]["history"]))
 
@@ -326,7 +326,7 @@ class ReviewLoopGateTests(unittest.TestCase):
         loop.tick([20])
         res = loop.tick([20])
         self.assertEqual(ad.merges, [])
-        self.assertEqual(res["prs"][0]["stage"], "deepseek-1214_review")
+        self.assertEqual(res["prs"][0]["status"], "waiting")
         saved = json.loads((loop.state_path).read_text(encoding="utf-8"))
         self.assertIn("merge conflict", json.dumps(saved["prs"]["20"]["history"]))
 

@@ -35,8 +35,8 @@ REVIEWER_MODELS = {
 }
 # Normalized model tokens (lowercase alnum) accepted as naming each model+version.
 MODEL_ALIASES = {
-    "deepseek-1214": frozenset({"deepseekv41flash1214", "deepseekv41flash", "deepseek1214",
-                                "deepseekv41", "deepseekv4.1flash1214"}),
+    "deepseek-1214": frozenset({"deepseekv41flash1214", "deepseek1214",
+                                "deepseekv4.1flash1214"}),
     "sonnet-5.6": frozenset({"claudesonnet56", "sonnet56", "claudesonnet5-6", "claudesonnet5.6"}),
 }
 FIELD_KEYS = ("reviewer", "model", "commit", "date", "verdict", "signed_off")
@@ -141,9 +141,9 @@ def _date_ok(value) -> bool:
 def _commit_matches(commit, sha) -> bool:
     c = str(commit or "").strip().lower()
     h = str(sha or "").strip().lower()
-    if len(c) < 7 or not h:
+    if len(c) < 7 or len(c) > 40 or not h:
         return False
-    return h.startswith(c) or c.startswith(h)
+    return h.startswith(c)
 
 
 def signature_problems(sig, sha, reviewer=None, model=None, require_pass=True) -> list:
@@ -167,7 +167,7 @@ def signature_problems(sig, sha, reviewer=None, model=None, require_pass=True) -
     if not _commit_matches(sig.get("commit"), sha):
         problems.append("commit reviewed is not this head sha")
     verdict = str(sig.get("verdict") or "").strip().upper()
-    if require_pass and not re.match(r"^PASS\b", verdict):
+    if require_pass and not (verdict == "PASS" or re.match(r"^PASS\s*[:(]", verdict)):
         problems.append("verdict is not PASS")
     if reviewer is not None:
         if _norm(sig.get("reviewer")) != _norm(reviewer) and not model_matches(sig.get("reviewer"), reviewer):
@@ -316,14 +316,16 @@ def next_step(pr, sigs, checks=None, now=None) -> dict:
         if verdict is None:
             return {"action": "review", "reviewer": reviewer, "sha": sha, "pr": number,
                     "reason": "; ".join(why) or "no pass signature at head sha"}
-    if not checks_green(checks):
+    if checks is None:
+        checks = pr.get("checks")
+    if checks is None or not checks_green(checks):
         return {"action": "wait", "reason": "checks not green", "sha": sha, "pr": number}
     # Boss's approval gate: two passing review signatures never authorize a merge to main.
     # The merge needs an explicit boss_ok that names this exact head sha.
     if pr.get("boss_ok") is not True or str(pr.get("boss_ok_sha") or "").strip().lower() != sha:
         return {"action": "wait", "reason": "no boss_ok", "sha": sha, "pr": number}
-    policy = pr.get("merge_policy")
-    if policy not in (None, "boss_ok"):
+    policy = pr.get("merge_policy", "boss_ok")
+    if policy != "boss_ok":
         return {"action": "wait", "reason": "unknown merge policy %s" % policy, "sha": sha, "pr": number}
     return {"action": "merge", "sha": sha, "pr": number,
             "reviewers": list(REVIEWERS)}
@@ -358,6 +360,22 @@ def route_piece(pr, sigs, st, ops, checks=None, now=None, repo=None) -> dict:
         return dict(step, done=False, reason="already " + rec["status"])
     if (step["action"] == "review" and rec.get("status") == "reviewing"
             and rec.get("reviewer") == step.get("reviewer")):
+        # A signature from this reviewer at this head sha that failed validation means the
+        # review finished without a valid PASS: send it back instead of waiting forever.
+        if find_signature(sigs, step.get("reviewer"), sha) is not None:
+            rec["attempts"] = int(rec.get("attempts") or 0) + 1
+            rec["at"] = now
+            rec["action"] = "send_back"
+            try:
+                ops.send_back(number, sha, "invalid_signature")
+            except Exception as exc:
+                rec["status"] = "error"
+                rec["reason"] = f"{type(exc).__name__}: {exc}"
+                return dict(step, done=False, reason=rec["reason"])
+            rec["status"] = "sent_back"
+            rec["reason"] = "invalid_signature"
+            rec["history"].append({"at": now, "action": "send_back", "status": "sent_back"})
+            return dict(step, action="send_back", reason="invalid_signature", done=True)
         # Review already dispatched for this reviewer on this head sha: in flight.
         return dict(step, done=False, reason="review in flight")
     rec["attempts"] = int(rec.get("attempts") or 0) + 1

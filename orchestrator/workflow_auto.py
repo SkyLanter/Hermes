@@ -556,7 +556,7 @@ def run_tick(prs, plans, sigs, st, ops, checks_for=None, now=None, report=None):
         payload = (sigs or {}).get(str(number))
         if payload is None:
             payload = (sigs or {}).get(number)
-        return any(single_review_passed(s, sha) for s in _sig_list(payload))
+        return review_passed(payload, sha)
 
     def safe(fn, name):
         try:

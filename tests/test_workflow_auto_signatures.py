@@ -34,8 +34,8 @@ SN = "sonnet-5.6"
 GO = [{"conclusion": "SUCCESS"}]
 
 
-def sig(name, sha=SHA, verdict="PASS", model=None, reviewer=None, **over):
-    text = rc.make_signature(name, sha, verdict, now=0, model=model)
+def sig(name, sha=SHA, verdict="PASS", model=None, reviewer=None, now=0, **over):
+    text = rc.make_signature(name, sha, verdict, now=now, model=model)
     parsed = w.parse_signature(text)
     if reviewer is not None:
         parsed["reviewer"] = reviewer
@@ -115,7 +115,7 @@ class ReviewPassedTests(unittest.TestCase):
         self.assertFalse(w.review_passed([sig(DS, date="TBD"), sig(SN)], SHA))
         self.assertFalse(w.review_passed([sig(DS), sig(SN, signed_off="")], SHA))
         # A newer FAIL from the same reviewer at the same sha overrides the earlier PASS.
-        self.assertFalse(w.review_passed([sig(DS), sig(SN), sig(SN, verdict="FAIL")], SHA))
+        self.assertFalse(w.review_passed([sig(DS), sig(SN, now=0), sig(SN, verdict="FAIL", now=1)], SHA))
 
 
 class MergeGateTests(unittest.TestCase):

@@ -48,7 +48,7 @@ LEGACY_STAGES = {
     "opus_fix": "sonnet-5.6_fix",
 }
 MERGE_WAIT_REASONS = frozenset({"draft", "checks not green", "no boss ok on head sha",
-                                "mergeability unknown", "mergeable unknown"})
+                                "merge conflict", "mergeability unknown", "mergeable unknown"})
 
 def merge_conflict(pr):
     """True when the PR says the branch conflicts; a conflict is never merged.
@@ -270,14 +270,25 @@ def _migrate_state(data):
     for rec in prs.values():
         if not isinstance(rec, dict):
             continue
+        legacy = False
         for old, new in LEGACY_REVIEWER_KEYS.items():
             if old in rec and new not in rec:
                 rec[new] = rec.pop(old)
+                legacy = True
         for rv in REVIEWERS:
             if isinstance(rec.get(rv), dict):
                 rec[rv].setdefault("signature", None)
         if rec.get("stage") in LEGACY_STAGES:
             rec["stage"] = LEGACY_STAGES[rec["stage"]]
+            legacy = True
+        if legacy:
+            # Legacy passes were never signed: drop them so the chain re-reviews from the start.
+            for rv in REVIEWERS:
+                if isinstance(rec.get(rv), dict) and rec[rv].get("verdict") and not rec[rv].get("signature"):
+                    rec[rv]["verdict"] = None
+                    rec[rv]["sha"] = None
+            if rec.get("stage") in ("sonnet-5.6_review", "sonnet-5.6_fix", "merge"):
+                rec["stage"] = REVIEW_STAGES[0]
         lease = rec.get("lease")
         if isinstance(lease, dict) and lease.get("stage") in LEGACY_STAGES:
             lease["stage"] = LEGACY_STAGES[lease["stage"]]

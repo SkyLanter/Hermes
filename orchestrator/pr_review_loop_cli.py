@@ -150,8 +150,6 @@ class LiveAdapters:
             "mergeStateStatus": pr.get("mergeStateStatus") or "",
             "body": str(pr.get("body") or "")[:4000],
             "checks": checks,
-            "mergeable": pr.get("mergeable"),
-            "mergeStateStatus": pr.get("mergeStateStatus"),
             "boss_ok": bool(boss_sha),
             "boss_ok_sha": boss_sha,
         }
@@ -170,6 +168,11 @@ class LiveAdapters:
 
     def review(self, reviewer, number, sha, pr):
         rv = self._reviewer_settings(reviewer)
+        model = str(rv.get("model") or "")
+        if model and not review_chain.model_matches(model, reviewer):
+            return {"verdict": "error", "sha": sha,
+                    "why": f"reviewer {reviewer} is configured with model {model!r}, "
+                           f"not the required {review_chain.REVIEWER_MODELS.get(reviewer, reviewer)}"}
         diff = _gh(["pr", "diff", str(number), "--repo", self.repo], timeout=120)
         if len(diff) > DIFF_CAP:
             # Never let a reviewer approve a diff it could not see in full.
