@@ -1181,7 +1181,11 @@ class ReadyForQaDrain:
             res = {"merged": False, "error": "merge not confirmed on the PR"}
         err = str(res.get("error") or "merge failed")
         low = err.lower()
-        if res.get("conflict") or "conflict" in low or "not mergeable" in low or "base branch was modified" in low:
+        # Only a real merge conflict routes to the conflict fixer and sets the
+        # permanent conflict_confirm flag. A generic "not mergeable" (branch
+        # policy, checks, permissions) or "base branch was modified" is an
+        # ordinary merge error: retry on the next tick, then hit the merge cap.
+        if res.get("conflict") or "conflict" in low:
             rec["conflict_detail"] = err[:300]
             return self._route_conflict(rec, number, pr, sha, err)
         self._history(rec, "merge_error", err[:300])
@@ -1193,6 +1197,10 @@ class ReadyForQaDrain:
     def _advance(self, rec, number):
         if rec["stage"] in ("done", "blocked"):
             return {"event": rec["stage"], "detail": rec.get("blocked_reason") or rec.get("merged_sha")}
+        if int(number) in HELD_PRS:
+            # Held PRs are a Boss call only: block before any review or fixer run,
+            # so the fixer can never push commits to them.
+            return self._block(rec, f"held PR #{int(number)}: Boss call only", number)
         try:
             pr = self.adapters.get_pr(number)
         except Exception as exc:

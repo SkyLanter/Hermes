@@ -6,7 +6,8 @@ DeepSeek 1214 review -> Sonnet 5.6 review on the SAME head SHA -> ready_to_merge
 The drain NEVER merges on its own: a merge needs a Boss approval row in
 APPROVALS.md naming this PR and exact head SHA (approvals_file below). A FAIL
 or a merge conflict loops back to the fixer and re-review; after a conflict fix
-the approval row must also confirm the conflict. Held PRs #9-#15 never merge.
+the approval row must also confirm the conflict. Held PRs #9-#15 are blocked
+before any review or fixer run and never merge.
 
   python orchestrator/ready_for_qa_drain_cli.py tick   --repo SkyLanter/Hermes --state <state.json> [--config <cfg.json>] [--prs 12,13] [--max-steps N]
   python orchestrator/ready_for_qa_drain_cli.py status --state <state.json>
@@ -86,22 +87,58 @@ def _redact_token(text, token):
     return re.sub(re.escape(str(token)), "[redacted-token]", str(text or ""), flags=re.IGNORECASE)
 
 
-def sanitize_untrusted(text, cap, token=None):
+def sanitize_untrusted(text, cap, token=None, is_diff=False):
     """Neutralize signature-like, REVIEW, marker and nonce lines inside untrusted PR text.
 
     The PR body and diff can never carry this call's random marker token (it is redacted)
     and any line that looks like an UNTRUSTED delimiter is quoted, so forged end markers
-    cannot break out of the untrusted block. A reviewer can still be persuaded by prose;
-    Boss approval stays the backstop.
+    cannot break out of the untrusted block. In the PR body every signature-field line is
+    quoted. In a diff, ordinary code lines such as `model:` or `date:` are left alone; a
+    signature-field line is quoted only when it is part of a signature-like block (3 or
+    more consecutive signature fields including a strong marker such as Reviewer,
+    Signed-off-by, Commit reviewed or Review nonce), so a forged signature block is still
+    neutralized without confusing the reviewer with quoted code. A reviewer can still be
+    persuaded by prose; Boss approval stays the backstop.
     """
     raw = _redact_token(str(text or "")[:cap], token)
-    out = []
-    for line in raw.splitlines():
+    lines = raw.splitlines()
+    probes = []
+    sig_flags = []
+    strong_flags = []
+    for line in lines:
         stripped = line.strip()
         probe = stripped[1:].lstrip() if stripped[:1] in ("+", "-") else stripped
-        if (SIG_FIELD_RE.match(probe)
-                or re.match(r"(?i)^REVIEW\s*:", probe)
-                or re.search(r"(?i)<<<\s*/?\s*(?:END\s+)?UNTRUSTED", stripped)):
+        probes.append((stripped, probe))
+        sig_flags.append(bool(SIG_FIELD_RE.match(probe)))
+        strong_flags.append(bool(re.match(
+            r"(?i)^\s*(?:\*\*)?(reviewer|signed[- ]off(?:[- ]by)?|commit reviewed|review nonce)"
+            r"\s*(?:\*\*)?\s*:", probe)))
+    # In a diff, a signature-field line is quoted only when it sits in a run of 3 or more
+    # consecutive signature fields that includes a strong signature marker (Reviewer,
+    # Signed-off-by, Commit reviewed, Review nonce). Plain code lines such as model: or
+    # date: are left alone.
+    diff_quote = [False] * len(lines)
+    if is_diff:
+        i = 0
+        while i < len(lines):
+            if not sig_flags[i]:
+                i += 1
+                continue
+            j = i
+            while j + 1 < len(lines) and sig_flags[j + 1]:
+                j += 1
+            if (j - i + 1) >= 3 and any(strong_flags[i:j + 1]):
+                for k in range(i, j + 1):
+                    diff_quote[k] = True
+            i = j + 1
+    out = []
+    for i, line in enumerate(lines):
+        stripped, probe = probes[i]
+        quote = bool(re.match(r"(?i)^REVIEW\s*:", probe)
+                     or re.search(r"(?i)<<<\s*/?\s*(?:END\s+)?UNTRUSTED", stripped))
+        if not quote and sig_flags[i]:
+            quote = diff_quote[i] if is_diff else True
+        if quote:
             line = UNTRUSTED_QUOTE_PREFIX + line
         out.append(line)
     return "\n".join(out)
@@ -141,7 +178,7 @@ def build_review_prompt(repo, number, title, sha, body, diff, reviewer, nonce, e
         + sanitize_untrusted(body, BODY_CAP, tok)
         + "\n" + mk["body_end"] + "\n"
         + mk["diff_start"] + "\n"
-        + sanitize_untrusted(diff, DIFF_CAP, tok)
+        + sanitize_untrusted(diff, DIFF_CAP, tok, is_diff=True)
         + "\n" + mk["diff_end"] + "\n"
     )
 
@@ -592,6 +629,38 @@ def ready_prs_from_jobs(jobs_dir, repo=None):
     return found
 
 
+def claimed_prs_from_running_jobs(jobs_dir, repo=None):
+    """PR numbers named by jobs that are running or queued right now.
+
+    Scans `*/status.json` under jobs_dir for state running/queued and reads the job's
+    brief.md / prompt.txt for PR URLs whose repo matches `repo` (owner/name,
+    case-insensitive). Fail closed (empty set) when no repo or jobs_dir is given.
+    """
+    found = set()
+    base = Path(jobs_dir) if jobs_dir else None
+    want = _repo_key(*repo.split("/", 1)) if repo and "/" in str(repo) else ""
+    if not base or not base.is_dir() or not want:
+        return found
+    for status_file in base.glob("*/status.json"):
+        try:
+            st = json.loads(status_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(st, dict):
+            continue
+        if str(st.get("state") or "").strip().lower() not in ("running", "queued"):
+            continue
+        for name in ("brief.md", "prompt.txt"):
+            try:
+                text = (status_file.parent / name).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for m in PR_URL_RE.finditer(text):
+                if _repo_key(m.group(1), m.group(2)) == want:
+                    found.add(int(m.group(3)))
+    return found
+
+
 class AdapterError(RuntimeError):
     pass
 
@@ -672,6 +741,8 @@ class LiveAdapters:
         self.cfg = cfg
         self.report_file = cfg.get("report_file") or ""
         self.claimed_set = set(int(n) for n in (cfg.get("claimed_prs") or []))
+        self._live_claimed_cache = None
+        self._live_claimed_at = 0.0
 
     def _labels(self, row):
         out = []
@@ -727,8 +798,26 @@ class LiveAdapters:
             "checks": checks,
         }
 
+    def _live_claimed(self):
+        """PRs named by running/queued jobs, cached briefly so one tick scans once."""
+        now = time.monotonic()
+        if self._live_claimed_cache is not None and now - self._live_claimed_at < 30.0:
+            return self._live_claimed_cache
+        jobs_dir = self.cfg.get("jobs_dir")
+        if jobs_dir is None:
+            jobs_dir = r"C:\AI\shared\jobs"
+        try:
+            live = claimed_prs_from_running_jobs(jobs_dir, self.repo)
+        except Exception:
+            live = set()
+        self._live_claimed_cache = live
+        self._live_claimed_at = now
+        return live
+
     def claimed(self, number):
-        return int(number) in self.claimed_set
+        if int(number) in self.claimed_set:
+            return True
+        return int(number) in self._live_claimed()
 
     def review(self, reviewer, number, sha, pr):
         settings = (self.cfg.get("reviewers") or {}).get(reviewer)
@@ -859,7 +948,7 @@ class LiveAdapters:
         if p.returncode != 0:
             err = (p.stderr or p.stdout or "").strip()
             return {"merged": False, "error": f"gh pr merge exit {p.returncode}: {err[:300]}",
-                    "conflict": "conflict" in err.lower() or "not mergeable" in err.lower()}
+                    "conflict": "conflict" in err.lower()}
         after = self.get_pr(number)
         if not after.get("merged"):
             return {"merged": False, "error": "merge not confirmed on the PR"}

@@ -21,13 +21,21 @@ in `orchestrator/ready_for_qa_drain_cli.py`.
   signatures and every per-SHA counter, so the PR re-enters at DeepSeek.
 - A merge conflict (label/mergeable state `CONFLICTING`, or a conflict error
   from the merge call) sends the PR to the merge fixer (rebase/push). The new
-  SHA again re-enters at DeepSeek.
+  SHA again re-enters at DeepSeek. A generic merge error such as `not
+  mergeable` (branch policy, checks, permissions) or `base branch was
+  modified` is not a conflict: it is recorded as a merge error, retried on the
+  next tick, and hits the merge attempts cap, so it never forces the permanent
+  conflict confirmation form.
 - A PASS counts only when the reviewer itself emits a signature block after
   its final `REVIEW:` line. The CLI never builds a signature from the last
   line: it wraps the untrusted PR body and diff in UNTRUSTED markers carrying a
   random per-call token, redacts that token from the PR text, quotes any line
-  that looks like an UNTRUSTED delimiter, signature field or `REVIEW:` line
-  (including diff-prefixed lines), flattens the PR title to one line, and
+  that looks like an UNTRUSTED delimiter or `REVIEW:` line (including
+  diff-prefixed lines), quotes signature-field lines in the PR body, and in the
+  diff quotes signature-field lines only when they form a signature-like block
+  (3 or more consecutive signature fields including Reviewer, Signed-off-by,
+  Commit reviewed or Review nonce), so ordinary code lines such as `model:` or
+  `date:` in a diff are left readable, flattens the PR title to one line, and
   gives the reviewer a random per-call nonce that only the live reply can echo
   back. The reviewer's signature must carry that nonce, the expected reviewer
   model and the exact head SHA; `workflow_auto.parse_signature` and
@@ -79,8 +87,9 @@ in `orchestrator/ready_for_qa_drain_cli.py`.
   `awaiting Boss OK` and `reply yes 12 to approve` never count. A new head SHA
   needs a fresh row.
 - Held PRs #9-#15 are a Boss call only: the drain blocks them with
-  `held PR #N: Boss call only` and never calls the merge adapter, even with
-  the ready-for-qa label and an approval row.
+  `held PR #N: Boss call only` before any review or fixer run, so neither
+  reviewer is called, the fixer can never push commits to them, and the merge
+  adapter is never called, even with the ready-for-qa label and an approval row.
 - HARD RULE after a merge conflict: once a conflict is routed to the fixer the
   record keeps `conflict_confirm`, and `reset` keeps it too (only a confirmed
   merge clears it). After the fix and fresh reviews the Status cell must be
@@ -100,8 +109,10 @@ whose dispatcher job state is `ready-for-qa` (`C:\AI\shared\jobs\<job>\status.js
 with the PR URL in `result.md`), via the CLI's live adapters. Only PR URLs
 whose repo matches the configured `--repo` (owner/name, case-insensitive) count;
 a same-numbered PR in another repo is ignored. PRs claimed by
-another running job (`claimed_prs`, or the adapter's `claimed(number)`) are
-skipped. `--prs 12,13` overrides selection for a specific list.
+another running job (`claimed_prs`, or the adapter's `claimed(number)`, which
+also scans `C:\AI\shared\jobs\*\status.json` for jobs in state `running` or
+`queued` whose brief.md or prompt.txt names this repo's PR URL) are skipped.
+`--prs 12,13` overrides selection for a specific list.
 
 ## State
 
@@ -127,7 +138,7 @@ Reviewer settings come from `orchestrator/reviewer.json` when present
 
 ## Tests
 
-`python -m unittest tests.test_ready_for_qa_drain -v` (55 tests, stubbed
+`python -m unittest tests.test_ready_for_qa_drain -v` (60 tests, stubbed
 reviewers and fixer, real signature parser, metadata parser and gate): pass
 path, DeepSeek FAIL loop, Sonnet FAIL loop, conflict before and at merge,
 conflict cap, stale SHA verdict, head moved after DeepSeek pass forces
@@ -157,4 +168,8 @@ neutralized, merge call pinned with `--match-head-commit`, a real captured
 `hermes chat --format stream-json` sample
 (`tests/fixtures/hermes_stream_json_review_pass.jsonl`) parsed for model and
 review text, and the hermes session-record model gate (matching record passes,
-missing record, wrong model or wrong endpoint fails closed).
+missing record, wrong model or wrong endpoint fails closed), live claimed
+detection from running/queued job briefs, non-conflict merge errors not
+requiring conflict confirmation, diff sanitizing that leaves code lines such as
+`model:` readable while quoting a forged signature block, and held PRs blocked
+before any reviewer or fixer call.
