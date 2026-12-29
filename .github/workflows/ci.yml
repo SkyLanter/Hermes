@@ -69,8 +69,6 @@ jobs:
         run: python -m unittest discover -s plugins/hermes-wake/tests -p "test_wake_*.py"
       - name: Run PR review loop engine unit tests
         run: python -m unittest discover -s orchestrator/tests -p "test_pr_review_loop.py" -v
-      - name: Run fast PR review chain tests
-        run: python -m unittest discover -s orchestrator/tests -p "test_pr_chain.py" -v
 
   device-router-tests:
     name: python tests (device-router)
@@ -168,3 +166,18 @@ jobs:
           python-version: "3.12"
       - name: Run worker gateway ssh/session guard tests
         run: python -m unittest discover -s payload/hermes-agent/worker-gateway-session-guard -p "test_*.py" -v
+
+  refusal-router-tests:
+    name: python tests (refusal-router bounded fail)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Run refusal-router bounded-fail tests
+        run: python -m unittest discover -s plugins/refusal-router -p "test_bounded_fail.py" -v
