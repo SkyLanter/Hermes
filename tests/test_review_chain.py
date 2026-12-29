@@ -151,12 +151,23 @@ class ReviewChainTests(unittest.TestCase):
         self.assertEqual(len(self.fixer.calls), 1)
 
     def test_no_new_head(self):
+        self.chain.max_fix_rounds = 2
         self.fixer.heads = [A, None]
-        self.reviewers.script[S] = [("FAIL", A)] * 2
-        self.chain.drive(PR, max_steps=5)
-        self.assertEqual(self.rec["stage"], "sonnet_review")
+        self.reviewers.script[S] = [("FAIL", A)]
+        self.assert_blocked("sonnet fix rounds cap")
         self.assertEqual(self.events().count("sonnet_fix_error"), 2)
-        self.assertEqual(self.rec["review_attempts"][S], 2)
+        self.assertEqual(self.reviewers.calls, [(D, PR, A), (S, PR, A)])
+
+    def test_exact_commit_required_even_when_helper_accepts_prefix(self):
+        for reviewer, commit in [(D, A[:7]), (S, A + "b")]:
+            with self.subTest(reviewer=reviewer):
+                rec = self.chain.on_ready_for_qa(PR)
+                self.to_merge()
+                signature = review_chain.make_signature(reviewer, "PASS", commit)
+                self.assertTrue(workflow_auto.review_passed(workflow_auto.parse_signature(signature), A))
+                rec["sigs"][reviewer] = signature
+                self.assertEqual(self.chain.step(PR), "deepseek_review")
+                self.assertFalse(self.gh.calls)
 
     def test_signature_gate(self):
         wrong = review_chain.make_signature(S, "PASS", A, model="other")
@@ -164,6 +175,8 @@ class ReviewChainTests(unittest.TestCase):
         for reviewer, signature in [
             (S, wrong), (D, None), (S, review_chain.make_signature(S, "PASS", A, signed_off="")),
             (D, review_chain.make_signature(D, "PASS", B)),
+            (S, review_chain.make_signature(S, "FAIL", A)),
+            (D, review_chain.make_signature(D, "PASS", A, model="claude-sonnet-5-6")),
         ]:
             with self.subTest(signature=signature):
                 rec = self.chain.on_ready_for_qa(PR)
@@ -186,7 +199,13 @@ class ReviewChainTests(unittest.TestCase):
     def test_external_head_change(self):
         self.to_merge()
         self.gh.get_pr(PR)["headRefOid"] = B
-        self.assert_blocked("head sha mismatch")
+        self.assertEqual(self.chain.step(PR), "deepseek_review")
+        self.assertFalse(self.gh.calls)
+        self.assertEqual(self.rec["sigs"], {})
+        self.assertEqual(self.rec["signed"], {})
+        self.assertEqual(self.chain.drive(PR)["stage"], "merged")
+        self.assertEqual(self.reviewers.calls[-2:], [(D, PR, B), (S, PR, B)])
+        self.assertEqual(self.gh.calls, [(PR, B)])
 
     def test_unavailable_pr(self):
         for change in [dict(state="CLOSED"), dict(merged=True), dict(isDraft=True)]:
@@ -209,6 +228,13 @@ class ReviewChainTests(unittest.TestCase):
         self.assertEqual(self.chain.step(PR), "merge")
         self.assertEqual(self.events()[-1], "merge_error")
         self.assertEqual(self.chain.step(PR), "merged")
+
+    def test_merge_errors_stop_at_cap(self):
+        self.gh.errors = ["temporary error"] * 3
+        self.assertEqual(self.chain.drive(PR)["blocked_reason"], "merge attempts cap")
+        self.assertEqual(self.chain.step(PR), "blocked")
+        self.assertEqual(self.gh.calls, [(PR, A)] * 3)
+        self.assertFalse(self.gh.get_pr(PR)["merged"])
 
     def test_unknown_stage(self):
         self.rec["stage"] = "unknown"

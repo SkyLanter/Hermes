@@ -33,12 +33,14 @@ def make_signature(reviewer, verdict, sha, date_pt="2026-12-27 16:30",
 
 
 class ReviewChain:
-    def __init__(self, gh, reviewers, fixer, max_fix_rounds=3, max_review_attempts=3):
+    def __init__(self, gh, reviewers, fixer, max_fix_rounds=3, max_review_attempts=3,
+                 max_merge_attempts=3):
         self.gh = gh
         self.reviewers = reviewers
         self.fixer = fixer
         self.max_fix_rounds = max_fix_rounds
         self.max_review_attempts = max_review_attempts
+        self.max_merge_attempts = max_merge_attempts
         self.recs = {}
         self.events = []
 
@@ -51,7 +53,7 @@ class ReviewChain:
             head_sha = self.gh.get_pr(number)["headRefOid"]
         rec = self.recs[number] = {
             "number": number, "title": title, "head_sha": head_sha,
-            "stage": "deepseek_review", "status": "running",
+            "stage": "deepseek_review", "status": "running", "merge_attempts": 0,
             "sigs": {}, "signed": {}, "blocked_reason": None, "merged_sha": None,
             "fix_rounds": dict.fromkeys(REVIEWED_MODELS, 0),
             "review_attempts": dict.fromkeys(REVIEWED_MODELS, 0),
@@ -67,6 +69,7 @@ class ReviewChain:
     def _sig_ok(self, reviewer, number, sha):
         parsed = workflow_auto.parse_signature(self.recs[number]["sigs"].get(reviewer, ""))
         return (workflow_auto.review_passed(parsed, sha)
+                and parsed.get("commit") == sha
                 and parsed.get("model") == REVIEWED_MODELS[reviewer])
 
     def _schedule_fix(self, rec, reviewer, notes):
@@ -116,12 +119,15 @@ class ReviewChain:
         new_sha = result.get("new_sha")
         if result.get("pushed") and new_sha and new_sha != sha:
             self._emit(number, f"{reviewer}_fix_pushed", new_sha)
-            rec.update(head_sha=new_sha, sigs={}, signed={}, stage="deepseek_review",
-                       review_attempts=dict.fromkeys(REVIEWED_MODELS, 0))
-            self._emit(number, "reenter_deepseek", new_sha)
+            self._restart_reviews(rec, new_sha)
         else:
             self._emit(number, f"{reviewer}_fix_error", result.get("error", ""))
-            rec["stage"] = f"{reviewer}_review"
+            self._schedule_fix(rec, reviewer, rec["notes"][reviewer])
+
+    def _restart_reviews(self, rec, sha):
+        rec.update(head_sha=sha, sigs={}, signed={}, stage="deepseek_review",
+                   review_attempts=dict.fromkeys(REVIEWED_MODELS, 0), merge_attempts=0)
+        self._emit(rec["number"], "reenter_deepseek", sha)
 
     def _merge_gate(self, number, rec, pr):
         if pr["state"] != "OPEN" or pr["merged"] or pr["isDraft"]:
@@ -138,8 +144,13 @@ class ReviewChain:
 
     def _merge(self, rec):
         number = rec["number"]
-        reason = self._merge_gate(number, rec, self.gh.get_pr(number))
+        pr = self.gh.get_pr(number)
+        reason = self._merge_gate(number, rec, pr)
         if reason is None:
+            if rec["merge_attempts"] >= self.max_merge_attempts:
+                self._block(rec, "merge attempts cap")
+                return
+            rec["merge_attempts"] += 1
             result = self.gh.merge(number, rec["head_sha"])
             if result["merged"]:
                 rec.update(stage="merged", status="merged", merged_sha=result["merge_sha"])
@@ -148,12 +159,16 @@ class ReviewChain:
             error = result.get("error") or ""
             if "conflict" not in error.lower():
                 self._emit(number, "merge_error", error)
+                if rec["merge_attempts"] >= self.max_merge_attempts:
+                    self._block(rec, "merge attempts cap")
                 return
             reason = "merge conflict"
 
         self._emit(number, "merge_sent_back", reason)
         if reason == "merge conflict":
             self._schedule_fix(rec, DEEPSEEK, reason)
+        elif reason == "head sha mismatch" and pr["headRefOid"]:
+            self._restart_reviews(rec, pr["headRefOid"])
         elif reason.startswith("no "):
             rec.update(sigs={}, signed={}, stage="deepseek_review")
         else:
