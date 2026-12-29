@@ -119,14 +119,17 @@ def parse_signature(text):
     return out
 
 
-_PLACEHOLDER_VERDICT_RE = re.compile(r"^(?:pass|fail)\s*(?:or|/)\s*(?:pass|fail)\b", re.IGNORECASE)
+_PLACEHOLDER_VERDICT_RE = re.compile(
+    r"^(?:pass|fail|fix)\s*(?:or|/)\s*(?:pass|fail|fix)\b", re.IGNORECASE
+)
 
 
 def _verdict_tag(value):
     """PASS, FAIL or FIX when the value starts with that verdict word; None otherwise.
 
-    An unfilled template value ("PASS or FAIL") is a placeholder, never a completed
-    verdict, the same rule as the GitHub review-signature gate.
+    An unfilled template value ("PASS or FAIL", "PASS or FIX", "PASS/FIX") is a
+    placeholder, never a completed verdict, the same rule as the GitHub
+    review-signature gate.
     """
     v = str(value or "").strip()
     if _PLACEHOLDER_VERDICT_RE.match(v):
@@ -155,7 +158,8 @@ def review_passed(sig, sha):
     """True only when every signature field is filled, the verdict is PASS and it names this head sha.
 
     Uses the same verdict tag rule as verdict_at_head and the GitHub gate: detail after PASS
-    ("PASS: reason", "PASS - note") still counts, the "PASS or FAIL" placeholder never does.
+    ("PASS: reason", "PASS - note") still counts, the "PASS or FAIL" and
+    "PASS or FIX"/"PASS/FIX" placeholders never do.
     """
     if not isinstance(sig, dict) or not sha:
         return False

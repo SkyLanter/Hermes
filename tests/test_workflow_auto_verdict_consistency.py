@@ -24,6 +24,36 @@ class VerdictConsistency(unittest.TestCase):
             self.assertIsNone(w.verdict_at_head(s, SHA), v)
             self.assertFalse(w.review_passed(s, SHA), v)
 
+    def test_fix_placeholder_verdict_never_approves_a_pr(self):
+        # "PASS or FIX" and "PASS/FIX" are unfilled template values, not PASS verdicts.
+        for v in ("PASS or FIX", "pass or fix", "PASS/FIX", "pass/fix",
+                  "FIX or PASS", "FIX/PASS", "FAIL or FIX", "FAIL/FIX"):
+            s = sig(v)
+            self.assertIsNone(w.verdict_at_head(s, SHA), v)
+            self.assertFalse(w.review_passed(s, SHA), v)
+
+    def test_fix_placeholder_signature_does_not_skip_auto_review(self):
+        pr = {"number": 12, "state": "OPEN", "isDraft": False, "headRefOid": SHA}
+        for v in ("PASS or FIX", "PASS/FIX"):
+            queued = []
+            st = {}
+            w.auto_review([pr], st, lambda n, sh: queued.append((n, sh)), now=100,
+                          sigs={"12": sig(v)})
+            self.assertEqual(queued, [(12, SHA)], v)
+            self.assertEqual(st["reviews"]["12"]["status"], "running", v)
+
+    def test_real_pass_still_approves_a_pr(self):
+        for v in ("PASS", "pass", "PASS: looks good", "PASS - lgtm"):
+            s = sig(v)
+            self.assertEqual(w.verdict_at_head(s, SHA), "PASS", v)
+            self.assertTrue(w.review_passed(s, SHA), v)
+
+    def test_fix_verdict_is_a_completed_verdict_but_never_approves(self):
+        for v in ("FIX", "FIX: address review", "FIX - see comments"):
+            s = sig(v)
+            self.assertEqual(w.verdict_at_head(s, SHA), "FIX", v)
+            self.assertFalse(w.review_passed(s, SHA), v)
+
     def test_placeholder_signature_does_not_skip_auto_review(self):
         pr = {"number": 12, "state": "OPEN", "isDraft": False, "headRefOid": SHA}
         queued = []
