@@ -2368,18 +2368,23 @@ class D:
         launches = 0
         failed_ids = set()
         base_cfg = c
+        last_good = [c]
 
         def live_cfg():
             # Production tick() passes live_cfg_from_file=True so every pass re-reads config.json: a device
             # removed, disabled or given a lower gate during the wait takes effect at once. A direct caller
-            # (a one-off dispatch_ready(cfg) in tests) keeps the config it passed.
+            # (a one-off dispatch_ready(cfg) in tests) keeps the config it passed. A failed read keeps the
+            # last good live config, not the stale start config.
             if not live_cfg_from_file:
                 return base_cfg
             try:
                 live = cfg()
             except Exception:
-                return base_cfg
-            return live if isinstance(live, dict) else base_cfg
+                return last_good[0]
+            if isinstance(live, dict):
+                last_good[0] = live
+                return live
+            return last_good[0]
 
         while True:
             c = live_cfg()
