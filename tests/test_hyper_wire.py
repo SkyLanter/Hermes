@@ -176,7 +176,9 @@ class HostWireTest(unittest.TestCase):
         h.dispatch_open(q, [{"host": "nuc2"}], lambda w: 1,
                         lambda host, i: (_ for _ in ()).throw(RuntimeError("spawn")), log=logs.append)
         self.assertEqual(logs, ["DISPATCH ERROR nuc2 RuntimeError"])
-        self.assertEqual(q, [{"id": "A"}])
+        self.assertEqual([i["id"] for i in q], ["A"])
+        self.assertEqual(q[0]["retries"], 1)
+        self.assertIn("nuc2", q[0]["retry_hosts"])
 
     def test_manager_route_fastest_then_429_failover(self):
         with tempfile.TemporaryDirectory() as d:

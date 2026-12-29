@@ -33,13 +33,13 @@ Routing (config.json, all values editable live):
 Results: C:\AI\shared\jobs\<id>\ (brief.md, status.json, result.md, output.txt, usage.json, review.md).
 Failures / lost / offline devices: re-queued up to max_retries (2). A dead dispatch (worker ended failed,
 exit 1, no output: gateway down signature) fails fast to state "needs-fix" on the first attempt, never
-retried. A failed review or failed check (self-review below the pass score, too few loops, or no self-score
-found in the finished result) also fails fast to state "needs-fix" in one step: no fix loop, no requeue,
+retried. A failed review or failed check (self-review below the pass score or outside 0..10, too few
+loops, max_loops below min_loops, or no self-score found in the finished result) also fails fast to state "needs-fix" in one step: no fix loop, no requeue,
 and the job is never left waiting open in needs-review. Kill switch: config.json "enabled": false
 or the file C:\AI\device-router\STOP (running jobs finish, nothing new starts).
 Model choice is NOT made here: every machine runs the same refusal-router plugin (synced), OpenKodo first.
 """
-import ctypes, json, math, os, re, shutil, sqlite3, subprocess, sys, threading, time
+import base64, ctypes, ipaddress, json, math, os, re, shutil, socket, sqlite3, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 from pathlib import Path
 
@@ -67,6 +67,7 @@ JOB_CAL_MARGIN = 1.15      # safety margin over measured per-job RAM (never abov
 DEFAULT_RAM_TOTAL_GB = 8.0  # conservative fallback total when neither report nor config gives RAM size
 DISPATCH_WAIT_S = 0.25     # short wait between live RAM re-checks when all workers are full
 MAX_PUSH_PER_DEVICE = 6    # concurrent brief pushes per worker: below OpenSSH MaxStartups default 10
+MAX_JOBS_PER_DEVICE = 14   # ceiling for an explicit config max_jobs; None/absent means RAM-sized only
 DISPATCH_WAIT_MAX_S = 5.0  # cap on the wait loop per tick
 POLL_QUEUED_S = 0.05       # tiny yield between ticks while queued work exists (never a poll sleep)
 POLL_IDLE_MIN_S = 0.25     # first backoff step when the queue is truly empty (ramps up to poll_s)
@@ -140,11 +141,11 @@ DEFAULT_CFG = {
     "poll_queued_s": POLL_QUEUED_S, "poll_idle_min_s": POLL_IDLE_MIN_S,
     "batch_launch": False,  # default off: the real_ram_only rule (dispatch_one_at_a_time) is the default
     "devices": {
-        "nuc": {"local": True, "ram_gate_pct": 92, "max_jobs": None, "head": True},
-        "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None},
-        "nuc3": {"ssh": "nuc3", "ram_gate_pct": 92, "max_jobs": None},
-        "scar": {"ssh": "scar", "ram_gate_pct": 92, "max_jobs": None},
-        "acer": {"ssh": "acer", "ram_gate_pct": 92, "max_jobs": None},
+        "nuc": {"local": True, "ram_gate_pct": 92, "head": True},
+        "nuc2": {"ssh": "nuc2", "ram_gate_pct": 92},
+        "nuc3": {"ssh": "nuc3", "ram_gate_pct": 92},
+        "scar": {"ssh": "scar", "ram_gate_pct": 92},
+        "acer": {"ssh": "acer", "ram_gate_pct": 92},
     },
     "primary": "nuc2",
     "balance_devices": ["nuc2", "nuc3"],
@@ -153,8 +154,258 @@ DEFAULT_CFG = {
                       "script", "refactor", "test", "website", "heavy"],
     "max_retries": 2, "max_attempts": 2, "stall_flag_min": 45, "stall_kill_min": 90, "heartbeat_s": 60, "offline_requeue_s": 90, "offline_after_failed_polls": 3, "job_timeout_min": 240,
     "slack": {"enabled": True, "target": "slack:C0CQTK01328", "progress_min": 10, "status_min": 30},
-    "review": {"enabled": True, "mode": "hermes-self", "pass_score": 9, "min_loops": 5, "max_loops": 2},
+    "review": {"enabled": True, "mode": "hermes-self", "pass_score": 9, "min_loops": 5, "max_loops": 5},
 }
+
+
+def norm_dev_token(s):
+    """Lowercase device token with spaces/underscores folded to dashes ('NUC 1' -> 'nuc-1')."""
+    return re.sub(r"[\s_]+", "-", str(s or "").strip().lower())
+
+
+LOCAL_HOSTS = {"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback", "127.0.0.1", "::1",
+               "0:0:0:0:0:0:0:1", "::ffff:127.0.0.1"}
+
+def has_remote_ssh(dev):
+    """True when a device has a usable ssh target string (remote workers only): non-empty, no
+    leading dash (would be parsed as an ssh option), no whitespace or control characters."""
+    ssh = dev.get("ssh") if isinstance(dev, dict) else None
+    if not isinstance(ssh, str):
+        return False
+    s = ssh.strip()
+    if not s or s != ssh or s.startswith("-") or "/" in s or "\\" in s:
+        return False
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in s):
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9._@:\[\]-]+", s):
+        return False  # shell metacharacters (; & | $ ` < > quotes) never belong in an ssh target
+    # Exact ssh/scp target grammar: [user@]host with at most one '@', no ':port' anywhere
+    # (ports would need -p flags; scp would read text before the first colon as the host, which
+    # could turn 'scar:22:33' or '127.0.0.1:22@nuc2' into a forbidden/head target).
+    if s.count("@") > 1:
+        return False
+    user, _, host = s.rpartition("@")
+    if "@" in s and (not user or ":" in user):
+        return False
+    if not host or host.startswith("-"):
+        return False
+    if host.startswith("["):
+        if not host.endswith("]"):
+            return False
+        try:
+            ipaddress.IPv6Address(host[1:-1])
+        except ValueError:
+            return False
+        return True
+    if "@" not in s and len(host) == 1 and host.isalpha():
+        return False  # a bare single letter like "C" turns an scp target into a local drive path
+    return ":" not in host
+
+
+KEY_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+RESERVED_WIN_NAMES = {"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5",
+                      "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5",
+                      "LPT6", "LPT7", "LPT8", "LPT9"}
+
+
+def valid_job_key(key):
+    """True for a job id/key safe as one path segment and in a single-quoted PowerShell command:
+    only letters, digits, dot, underscore, dash; never '.', '..', a trailing dot, or a
+    Windows-reserved device stem (CON, NUL, COM1.. with or without an extension)."""
+    if not isinstance(key, str) or not KEY_RE.fullmatch(key) or ".." in key:
+        return False
+    if key == "." or key.endswith("."):
+        return False
+    return key.split(".", 1)[0].upper() not in RESERVED_WIN_NAMES
+
+
+def ssh_host(tok):
+    """Host part of a name/ssh/hostname token: strips user@, :port, [brackets], trailing dot, case.
+    Handles IPv6 forms such as [::1]:22."""
+    t = str(tok or "").strip().lower()
+    if not t:
+        return ""
+    if t.startswith("ssh://"):
+        t = t[6:]
+    if "@" in t:
+        t = t.rsplit("@", 1)[1]
+    if t.startswith("["):
+        t = t[1:].split("]", 1)[0]
+    elif t.count(":") == 1:
+        t = t.split(":", 1)[0]
+    t = t.rstrip(".")
+    return t if t in LOCAL_HOSTS else norm_dev_token(t)
+
+
+def is_forbidden_alias(*names):
+    """True when any name/ssh/hostname token names Scar or Acer (exact, FQDN or suffix, any case,
+    including user@host, host:port, [host], host. forms)."""
+    for n in names:
+        t = ssh_host(n)
+        if not t:
+            continue
+        for base in FORBIDDEN_DEVICES:
+            if t == base or t.startswith(base + "-") or t.startswith(base + "."):
+                return True
+    return False
+
+
+def is_local_address(tok):
+    """True for loopback/unspecified/localhost hosts in any textual form (127.0.0.2, 127.1,
+    127.000.000.001, 2130706433, 0x7f000001, ::0001, 0::1, 0.0.0.0, ::ffff:127.0.0.1, localhost,
+    anything.localhost, ip6-loopback, ...). Non-canonical IPv4 forms are parsed with socket.inet_aton."""
+    t = ssh_host(tok)
+    if not t:
+        return False
+    if t in LOCAL_HOSTS or t.endswith(".localhost"):
+        return True
+
+    def _local(ip):
+        v4 = getattr(ip, "ipv4_mapped", None)
+        return bool(ip.is_loopback or ip.is_unspecified or
+                    (v4 is not None and (v4.is_loopback or v4.is_unspecified)))
+
+    try:
+        return _local(ipaddress.ip_address(t))
+    except ValueError:
+        pass
+    try:
+        return _local(ipaddress.IPv4Address(socket.inet_aton(t)))
+    except (OSError, ValueError):
+        return False
+
+
+def is_head_device(name, dev=None):
+    """True for the head NUC 1 device (or any device marked head): coordinates only, never takes a job."""
+    dev = dev if isinstance(dev, dict) else {}
+
+    def alias(n):
+        t = ssh_host(n)
+        if not t:
+            return False
+        if t in HEAD_DEVICES or t in LOCAL_HOSTS or is_local_address(n):
+            return True  # loopback / localhost is the router machine, the head NUC 1
+        # nuc1, nuc-1, nuc1.lan, nuc-1-pc; nuc.lan, nuc.local, head.lan, nuc-pc; never nuc2,
+        # nuc-2, nuc10, nuc-10 or head2 (workers / not a known head alias)
+        return bool(re.match(r"^nuc-?1($|[.-])", t)
+                    or re.match(r"^(?:head|nuc)($|\.)", t)
+                    or re.match(r"^(?:head|nuc)-(?!\d)", t))
+
+    if any(alias(n) for n in (name, dev.get("ssh"), dev.get("hostname"))):
+        return True
+    head_flag = dev.get("head")
+    if head_flag is True or str(head_flag).strip().lower() in ("true", "yes", "1", "head"):
+        return True
+    local_flag = dev.get("local")
+    if local_flag is True or str(local_flag).strip().lower() in ("true", "yes", "1"):
+        return True  # a local:true device runs on the head NUC 1, so it is never a worker
+    role = str(dev.get("role") or "").strip().lower()
+    return role == "head" or role.startswith("head ")
+
+
+def _pos_overflow(v):
+    """True when a value is a positive numeric overflow (+inf or a float() overflow such as '1e400')."""
+    if isinstance(v, bool) or v is None or isinstance(v, int):
+        return False
+    try:
+        return float(v) == float("inf")
+    except OverflowError:
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def _neg_overflow(v):
+    """True when a value is a negative numeric overflow (-inf or '-1e400')."""
+    if isinstance(v, bool) or v is None or isinstance(v, int):
+        return False
+    try:
+        return float(v) == float("-inf")
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _strict_num(v):
+    """Finite number or None (rejects NaN, infinities, booleans and non-numbers). Arbitrary-size
+    integers are returned as int so huge config limits clamp to their ceiling or fail closed,
+    never turning into a reset to the shipped defaults."""
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, int):
+        return v
+    try:
+        f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if f != f or f in (float("inf"), float("-inf")):
+        return None
+    return f
+
+
+def sanitize_cfg(c):
+    """Make config values safe: review settings can only be tightened, never loosened. Invalid
+    values fail closed (explicit or invalid max_jobs 0; an absent max_jobs stays unlimited, capped at
+    14 by _job_cap; non-dict review config reset to the shipped on/5/5/9 settings). review.mode is
+    forced to hermes-self because that is the only reviewer implemented, so any other configured mode
+    is intentionally normalized and tested. Device ram_gate_pct and max_jobs clamp to their hard ceilings (RAM_GATE_MAX,
+    MAX_JOBS_PER_DEVICE); can_take() always gates launches on the single fixed RAM_GATE_MAX (92)
+    live reading and never on the per-device ram_gate_pct value, so a sanitized 0 there does not
+    block launches. max_loops below min_loops is kept and review() then refuses to pass."""
+    devs = c.get("devices")
+    if not isinstance(devs, dict):
+        c["devices"] = {}
+        devs = c["devices"]
+    for dev in devs.values():
+        if not isinstance(dev, dict):
+            continue
+        rg = _strict_num(dev.get("ram_gate_pct", RAM_GATE_MAX))
+        dev["ram_gate_pct"] = 0.0 if rg is None else max(0.0, min(RAM_GATE_MAX, rg))
+        if "max_jobs" in dev:
+            m = _strict_num(dev.get("max_jobs"))
+            # Never raise a ceiling: absent means unlimited (capped at 14 by _job_cap), while an
+            # explicit null or any invalid value fails closed to 0 (no jobs).
+            dev["max_jobs"] = 0 if m is None else int(max(0, min(MAX_JOBS_PER_DEVICE, math.floor(m))))
+    rv = c.get("review")
+    if not isinstance(rv, dict):
+        rv = {"enabled": True, "mode": "hermes-self", "pass_score": 9, "min_loops": 5, "max_loops": 5}
+        c["review"] = rv
+    # The review gate can only be tightened: always on, always hermes-self, never below 9 score
+    # and 5 loops. pass_score and min_loops have NO upper clamp (raising them above 10 keeps the gate
+    # unpassable, failing closed instead of loosening it); only max_loops is capped at 10. Non-integral
+    # limits round to the stricter side (ceil for score/min_loops, floor for max_loops); an inconsistent
+    # window (max_loops < min_loops) stays inconsistent so the gate fails closed.
+    rv["enabled"] = True
+    rv["mode"] = "hermes-self"
+    # A positive numeric overflow (1e400, Infinity, "1e400") is an intentionally unpassable limit,
+    # so it fails closed to 11/11 with max_loops at its 10 ceiling; non-numeric junk resets to the
+    # shipped 9/5/5 defaults.
+    ps = _strict_num(rv.get("pass_score", 9))
+    if ps is None:
+        rv["pass_score"] = 11 if _pos_overflow(rv.get("pass_score", 9)) else 9
+    else:
+        rv["pass_score"] = int(max(9, math.ceil(ps)))
+    mn, mx = _strict_num(rv.get("min_loops", 5)), _strict_num(rv.get("max_loops", 5))
+    if mn is None:
+        rv["min_loops"] = 11 if _pos_overflow(rv.get("min_loops", 5)) else 5
+    else:
+        rv["min_loops"] = int(max(5, math.ceil(mn)))
+    if mx is None:
+        if _pos_overflow(rv.get("max_loops", 5)):
+            rv["max_loops"] = 10
+        elif _neg_overflow(rv.get("max_loops", 5)):
+            rv["max_loops"] = 0
+        else:
+            rv["max_loops"] = 5
+    else:
+        rv["max_loops"] = int(max(0, min(10, math.floor(mx))))
+    if rv["max_loops"] < rv["min_loops"]:
+        # Deploy migration is required: the window is kept as configured (never raised silently)
+        # and review() fails closed, so log loudly that every self-review will end in needs-fix.
+        log(f"CFG-REVIEW-WINDOW max_loops {rv['max_loops']} < min_loops {rv['min_loops']}: "
+            f"every self-review will fail closed until max_loops is raised to at least min_loops")
+    return c
 
 
 def log(m):
@@ -191,7 +442,7 @@ def cfg():
                     c[k][k2] = v2
         else:
             c[k] = v
-    return c
+    return sanitize_cfg(c)
 
 
 def _real_number(v):
@@ -397,11 +648,40 @@ REPORT_QUICK_RETRY_S = 10      # retry once only when the failed attempt returne
 REPORT_KEYS = ("ram", "worker_alive")  # a real worker report has both; a JSON log line has neither
 
 
+def ps_encoded(script):
+    """PowerShell invocation that is safe under any remote ssh default shell (cmd.exe or
+    PowerShell): -EncodedCommand takes UTF-16LE base64 with no shell-level quoting or variable
+    expansion, so $vars and exit codes reach the inner PowerShell untouched."""
+    blob = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    return f"powershell -NoProfile -EncodedCommand {blob}"
+
+
+def remote_report_args(dev):
+    """Command for a remote worker report. The ssh default shell on Windows workers may be
+    cmd.exe or PowerShell, so the script goes through powershell -NoProfile -EncodedCommand.
+    Refuses forbidden (Scar/Acer), head, local and malformed devices exactly like report(), so a
+    direct caller can never build an ssh command for a device that must never be contacted."""
+    dev = dev if isinstance(dev, dict) else {}
+    if is_forbidden_alias(dev.get("ssh"), dev.get("hostname")):
+        raise ValueError("forbidden device")
+    if dev.get("local") or is_head_device("", dev):
+        raise ValueError("head or local device is never contacted")
+    if not has_remote_ssh(dev):
+        raise ValueError("device has no ssh target")
+    # -Command returns 0 even when the native python process fails or PowerShell writes a
+    # non-terminating error, so force Stop on errors and exit with the real process status.
+    ps = (f"$ErrorActionPreference='Stop'; & '{PY_REMOTE}' '{WORKER}' --report; "
+          f"$c=$LASTEXITCODE; if ($null -eq $c) {{ $c=0 }}; exit $c")
+    return SSH + [dev["ssh"], ps_encoded(ps)]
+
+
 def _report_once(name, dev, timeout):
-    if dev.get("local"):
-        rc, out, err = run([sys.executable, WORKER, "--report"], min(timeout, REPORT_TIMEOUT_LOCAL_S))
-    else:
-        rc, out, err = run(SSH + [dev["ssh"], f"& '{PY_REMOTE}' {WORKER} --report"], timeout)
+    dev = dev if isinstance(dev, dict) else {}
+    if is_forbidden_alias(name, dev.get("ssh"), dev.get("hostname")) or is_head_device(name, dev) or dev.get("local"):
+        return None  # never probe Scar, Acer, the head NUC 1 or a local device
+    if not has_remote_ssh(dev):
+        return None  # malformed device entry without an ssh target
+    rc, out, err = run(remote_report_args(dev), timeout)
     if rc != 0:
         return None
     # The report JSON is the last JSON-object line on stdout; ignore any noise lines (profiles, banners)
@@ -434,30 +714,47 @@ def report(name, dev):
 
 
 def push_brief(name, dev, key, src):
-    if dev.get("local"):
-        shutil.copyfile(src, BASE / "inbox" / (key + ".tmp"))
-        os.replace(BASE / "inbox" / (key + ".tmp"), BASE / "inbox" / (key + ".md"))
-        return True
+    dev = dev if isinstance(dev, dict) else {}
+    if is_forbidden_alias(name, dev.get("ssh"), dev.get("hostname")) or is_head_device(name, dev) or dev.get("local"):
+        log(f"PUSH-REFUSED {key} -> {name}")
+        return False
+    if not has_remote_ssh(dev):
+        log(f"PUSH-REFUSED malformed device {name} (no ssh target) for {key}")
+        return False
+    if not valid_job_key(key):
+        log(f"PUSH-REFUSED invalid job key {key!r} -> {name}")
+        return False
     tgt = f"{dev['ssh']}:C:/AI/device-router/inbox/{key}.tmp"
     rc, _, err = run(["scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", str(src), tgt], 60)
     if rc != 0:
         log(f"PUSH-FAIL {key} -> {name}: {err.strip()[:200]}")
         return False
-    rc, _, err = run(SSH + [dev["ssh"], f"Move-Item -Force C:\\AI\\device-router\\inbox\\{key}.tmp C:\\AI\\device-router\\inbox\\{key}.md"], 30)
+    k = key.replace("'", "''")
+    ps = (f"$ErrorActionPreference='Stop'; try {{ Move-Item -Force "
+          f"'C:/AI/device-router/inbox/{k}.tmp' 'C:/AI/device-router/inbox/{k}.md' -ErrorAction Stop; "
+          f"exit 0 }} catch {{ exit 1 }}")
+    rc, _, err = run(SSH + [dev["ssh"], ps_encoded(ps)], 30)
     return rc == 0
 
 
 def pull_results(name, dev, key, dest):
+    """Copy a job's result files off a remote worker. Refuses forbidden, head, local, malformed and
+    ssh-less devices and unsafe job keys, exactly like report()/push_brief(). Returns True only when
+    every scp copy succeeded; a failed scp is logged and returns False."""
+    dev = dev if isinstance(dev, dict) else {}
+    if is_forbidden_alias(name, dev.get("ssh"), dev.get("hostname")) or is_head_device(name, dev) or dev.get("local"):
+        return False
+    if not has_remote_ssh(dev) or not valid_job_key(key):
+        return False
     dest.mkdir(parents=True, exist_ok=True)
     files = ["output.txt", "result.md", "usage.json", "err.log"]
-    if dev.get("local"):
-        for f in files:
-            s = Path(r"C:\AI\jobs-local") / key / f
-            if s.exists():
-                shutil.copyfile(s, dest / f)
-        return
+    ok = True
     for f in files:
-        run(["scp", "-q", "-o", "BatchMode=yes", f"{dev['ssh']}:C:/AI/jobs-local/{key}/{f}", str(dest / f)], 60)
+        rc, _, err = run(["scp", "-q", "-o", "BatchMode=yes", f"{dev['ssh']}:C:/AI/jobs-local/{key}/{f}", str(dest / f)], 60)
+        if rc != 0:
+            ok = False
+            log(f"PULL-FAIL {key}/{f} <- {name}: rc={rc} {(err or '').strip()[:160]}")
+    return ok
 
 
 def slack(c, text, job=None):
@@ -469,18 +766,24 @@ def slack(c, text, job=None):
         log(f"SLACK-FAIL rc={rc} {err.strip()[:200]}")
 
 
-def kill_pid(dev, pid):
-    """Best-effort kill of a job process tree (local taskkill or over SSH). Returns True if asked to kill."""
+def kill_pid(name, dev, pid):
+    """Best-effort kill of a job process tree over SSH. Applies the same refusal guards as
+    report/push/pull: never Scar, Acer, the head NUC 1, a local device or a malformed/ssh-less
+    entry. Returns True only when a kill command was actually sent."""
+    dev = dev if isinstance(dev, dict) else {}
+    if is_forbidden_alias(name, dev.get("ssh"), dev.get("hostname")) or is_head_device(name, dev) or dev.get("local"):
+        log(f"KILL-REFUSED forbidden/head/local device {name} pid={pid}")
+        return False
+    if not has_remote_ssh(dev):
+        log(f"KILL-REFUSED malformed device {name} (no ssh target) pid={pid}")
+        return False
     try:
         pid = int(pid or 0)
     except Exception:
         return False
     if pid <= 0:
         return False
-    if dev.get("local"):
-        rc, _, err = run(["taskkill", "/T", "/F", "/PID", str(pid)], 30)
-    else:
-        rc, _, err = run(SSH + [dev.get("ssh", ""), f"taskkill /T /F /PID {pid}"], 30)
+    rc, _, err = run(SSH + [dev["ssh"], f"taskkill /T /F /PID {pid}"], 30)
     if rc != 0 and "not found" not in (err or "").lower():
         log(f"KILL-FAIL pid={pid} dev={dev.get('ssh', 'nuc')} rc={rc} {err.strip()[:120]}")
     return True
@@ -1090,7 +1393,7 @@ class D:
             try:
                 pid = self.live_pid(j)
                 if pid:
-                    kill_pid(c.get("devices", {}).get(j.get("device"), {}), pid)
+                    kill_pid(j.get("device"), c.get("devices", {}).get(j.get("device"), {}), pid)
             except Exception as e:
                 log(f"KILL-ERR {j['id']}: {e!r}")
             self.mark_attempt(j, key, new_state, {"reason": reason, "ended": time.time()})
@@ -1284,6 +1587,18 @@ class D:
             m = re.search(r"slack:C0CQTK01328:(\d+\.\d+)", text)
             if m:
                 j["thread"] = "slack:C0CQTK01328:" + m.group(1)
+            if not valid_job_key(jid) or not self._safe_contained_id(jid):
+                if not self._safe_contained_id(jid):
+                    # Folder resolves outside SHARED (junction/symlink) or is not a safe Windows
+                    # name: fail closed and write nothing into the job folder.
+                    log(f"ADOPT-SKIP {jid!r}: job dir is not a contained folder under SHARED")
+                    continue
+                # Folder name is not a safe job id: fail it once on disk (the folder exists, so
+                # status.json/notify are safe) and never adopt it again.
+                j["history"].append({"t": time.time(), "event": "adopted-orphan",
+                                     "why": "queued dir missing from dispatcher-state.json jobs map"})
+                self.fail_job(c, j, "invalid job id")
+                continue
             j["history"].append({"t": time.time(), "event": "adopted-orphan",
                                  "why": "queued dir missing from dispatcher-state.json jobs map"})
             self.jobs[jid] = j
@@ -1296,30 +1611,8 @@ class D:
 
     # ---- device eligibility ----------------------------------------------------------------------------------
     def is_head(self, name, dev=None):
-        """True for the head NUC 1 device (or any device marked head or local): coordinates only,
-        never takes a job. Matches name, ssh alias and hostname in user@host and host:port forms
-        too, and any device with local:true, because the dispatcher host is NUC 1."""
-        dev = dev or {}
-
-        def alias(n):
-            compact = norm_host(n)
-            if not compact:
-                return False
-            if compact in HEAD_DEVICES:  # also covers "nuc 1", "nuc_1" -> "nuc-1"
-                return True
-            # nuc1, nuc-1, nuc1.lan, nuc-1-pc, user@nuc1:22; never nuc10 or nuc-10 (workers)
-            return bool(re.match(r"^nuc-?1($|[.-])", compact))
-
-        if any(alias(n) for n in (name, dev.get("ssh"), dev.get("hostname"))):
-            return True
-        head_flag = dev.get("head")
-        if head_flag is True or str(head_flag).strip().lower() in ("true", "yes", "1", "head"):
-            return True
-        local_flag = dev.get("local")
-        if local_flag is True or str(local_flag).strip().lower() in ("true", "yes", "1"):
-            return True
-        role = str(dev.get("role") or "").strip().lower()
-        return role == "head" or role.startswith("head ")
+        """True for the head NUC 1 device (or any device marked head): coordinates only, never takes a job."""
+        return is_head_device(name, dev)
 
     def _effective_job_ram_gb(self, c, name):
         """Admitted RAM per job for sizing and reservations.
@@ -1353,11 +1646,17 @@ class D:
 
     def can_take(self, c, name, extra_reserved_gb=0.0):
         dev = c["devices"].get(name)
-        if is_forbidden(name, dev):
+        if dev is not None and not isinstance(dev, dict):
+            return False, "malformed device"
+        if is_forbidden_alias(name, (dev or {}).get("ssh"), (dev or {}).get("hostname")):
             return False, "forbidden device"
+        if dev and dev.get("local"):
+            return False, "local device (runs on the head NUC 1)"
         if self.is_head(name, dev):
             return False, "head device (NUC 1 never takes jobs)"
-        if not dev or dev.get("disabled"):
+        if not dev or not has_remote_ssh(dev):
+            return False, "malformed device (no ssh target)"
+        if dev.get("disabled"):
             return False, "disabled"
         rep = self.reports.get(name)
         if not rep:
@@ -1448,18 +1747,94 @@ class D:
             return 0
         return mj if mj > 0 else 0
 
+    def _job_cap(self, c, name):
+        """Compatibility view of the explicit config max_jobs ceiling: absent means the
+        MAX_JOBS_PER_DEVICE safety ceiling, explicit null or invalid fails closed to 0.
+        Admission itself is RAM-sized via _config_job_cap/admission_sizing."""
+        cap = self._config_job_cap(c, name)
+        return MAX_JOBS_PER_DEVICE if cap is None else cap
+
+    def _safe_contained_id(self, jid):
+        """True when jid is one contained folder name under SHARED (no separators, drive, dot or
+        parent segments) that Windows resolves to the same folder, so writing
+        SHARED/<jid>/status.json can never escape the shared folder and can never collide with a
+        sibling folder (a trailing dot or a reserved device name is refused)."""
+        if not isinstance(jid, str) or not jid or jid in (".", "..") or jid != jid.strip():
+            return False
+        if len(jid) > 255:
+            return False  # NTFS component limit: longer names are not a safe folder under SHARED
+        if any(ch in jid for ch in ("/", "\\", ":", "\x00", "?", "*", "<", ">", "|", "\"")):
+            return False  # separators, drive colon, NUL and every Windows-invalid path character
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in jid):
+            return False  # control characters are not a valid Windows folder name
+        if jid.endswith("."):
+            return False  # Windows strips a trailing period: "job." would alias "job"
+        if jid.split(".", 1)[0].upper() in RESERVED_WIN_NAMES:
+            return False  # CON, NUL, COM1 ... map to devices, not a folder under SHARED
+        try:
+            root = SHARED.resolve()
+            (root / jid).resolve().relative_to(root)
+        except (OSError, ValueError):
+            return False
+        return True
+
+    def _fail_invalid_job(self, c, j):
+        """Fail a launch whose job id is not a safe key/path segment. For a contained folder id it
+        fails through fail_job() so status.json and the notice are written; for ids that could
+        escape SHARED it writes no job-dir files but still saves state and sends the notice."""
+        why = "invalid job id"
+        jid = j.get("id")
+        if self._safe_contained_id(jid):
+            self.fail_job(c, j, why)
+            return
+        j["state"] = "failed"
+        j["reason"] = why
+        j["ended"] = time.time()
+        if not isinstance(j.get("history"), list):
+            j["history"] = []
+        j["history"].append({"t": time.time(), "event": "failed", "why": why})
+        log(f"LAUNCH-REFUSED invalid job id {jid!r}")
+        notify_thread(c, f"[device-router] FAILED {j.get('title')}: {why}", j)
+        self.save()
+
     def _prepare_launch(self, c, j, name):
         """Validate and prepare one launch (checks, retry supersede, key). No push, no state=running yet."""
         dev = c["devices"].get(name)
-        if is_forbidden(name, dev):
+        if not isinstance(dev, dict):
+            log(f"LAUNCH-REFUSED unknown or malformed device {name} for {j.get('id')}")
+            return None
+        if is_forbidden_alias(name, dev.get("ssh"), dev.get("hostname")):
             log(f"LAUNCH-REFUSED forbidden device {name} for {j.get('id')}")
+            return None
+        if dev.get("local"):
+            log(f"LAUNCH-REFUSED local device {name} for {j.get('id')} (runs on the head NUC 1)")
             return None
         if self.is_head(name, dev):
             log(f"LAUNCH-REFUSED head device {name} for {j.get('id')}")
             return None
-        if j.get("state") == "dropped" or (SHARED / j["id"] / "DROPPED.md").exists():
+        if not has_remote_ssh(dev):
+            log(f"LAUNCH-REFUSED malformed device {name} (no ssh target) for {j.get('id')}")
+            return None
+        jid = j.get("id")
+        contained = self._safe_contained_id(jid)
+        if j.get("state") == "dropped":
+            j["state"] = "dropped"
+            if contained:
+                self.jstatus(j)
+            else:
+                # An escaping id never touches the job folder; still persist the state.
+                self.save()
+            return None
+        if contained and (SHARED / jid / "DROPPED.md").exists():
+            # Honor a DROPPED.md marker before the invalid-id failure for any contained folder.
             j["state"] = "dropped"
             self.jstatus(j)
+            return None
+        if not valid_job_key(jid) or not contained:
+            # Fail closed before any launch or job-dir write: an id that is not a safe contained
+            # folder (including a SHARED/<id> symlink or junction resolved outside SHARED) never
+            # launches and never gets status.json written.
+            self._fail_invalid_job(c, j)
             return None
         review_launch = bool(j.get("review_loop_pending"))
         cap = int(c.get("max_attempts", 2))
@@ -1480,7 +1855,7 @@ class D:
                 old_j = dict(j); old_j["key"] = old_key
                 pid = self.live_pid(old_j)
                 if pid:
-                    kill_pid(c.get("devices", {}).get(j.get("device"), {}), pid)
+                    kill_pid(j.get("device"), c.get("devices", {}).get(j.get("device"), {}), pid)
             except Exception as e:
                 log(f"SUPERSEDE-KILL-ERR {j['id']}: {e!r}")
         if need_record:
@@ -1792,6 +2167,8 @@ class D:
             if j["state"] != "running":
                 continue
             name = j["device"]; dev = c["devices"].get(name, {})
+            if not isinstance(dev, dict):
+                dev = {}
             rep = self.reports.get(name)
             if rep is not None and rep.get("held"):
                 # Held snapshot: an old reading kept only for presence hysteresis. It may predate the
@@ -1800,7 +2177,7 @@ class D:
             if rep is None:
                 if PAUSED.exists():
                     continue
-                since = self.down_since.get(name, time.time())
+                since = self.down_since.setdefault(name, time.time())
                 if time.time() - since > c["offline_requeue_s"]:
                     self.requeue(c, j, f"{name} offline")
                 continue
@@ -1821,11 +2198,8 @@ class D:
                     continue  # paused: let the job reach its checkpoint; no stall/timeout kill
                 now = time.time()
                 act = float(js.get("last_activity") or 0)
-                if dev.get("local"):
-                    try:
-                        act = max(act, job_liveness(j["key"], j["id"], HERMES_HOME))
-                    except Exception:
-                        pass
+                # Local devices are refused policy-wide, so a running job is always remote and its
+                # liveness comes from the worker report (no local job_liveness fallback path).
                 last_cw = float(js.get("last_child_write") or 0)
                 if last_cw > 0:
                     act = max(act, last_cw)
@@ -1861,7 +2235,7 @@ class D:
                         log(f"STALL-KILL-SKIP {j['id']} on {name} key={j['key']} pid={js.get('pid')}: live child process writing files")
                         continue
                     pid = js.get("pid")
-                    kill_pid(dev, pid)
+                    kill_pid(name, dev, pid)
                     j["state"] = "stalled"
                     j["stalled"] = True
                     j["stall_count"] = int(j.get("stall_count", 0)) + 1
@@ -1877,7 +2251,7 @@ class D:
                     self.requeue(c, j, f"stalled (no activity for {max(1, int(round(idle / 60)))} min)")
                     continue
                 if now - j["started"] > c["job_timeout_min"] * 60:
-                    kill_pid(dev, js.get("pid"))
+                    kill_pid(name, dev, js.get("pid"))
                     self.requeue(c, j, "timeout")
                 elif now - j.get("last_progress", 0) > c["slack"].get("progress_min", 10) * 60:
                     j["last_progress"] = now
@@ -1885,7 +2259,8 @@ class D:
                     slack(c, f"[device-router] still running {j['title']} on {name.upper()} ({mins} min)", j)
                 continue
             dest = SHARED / j["id"]
-            pull_results(name, dev, j["key"], dest)
+            if not pull_results(name, dev, j["key"], dest):
+                log(f"COLLECT-PULL-INCOMPLETE {j['id']} from {name} key={j['key']} (some result files missing)")
             out = (dest / "output.txt").read_text(encoding="utf-8", errors="replace").strip() if (dest / "output.txt").exists() else ""
             if PAUSED.exists():
                 self.pause_job(c, j, f"hustle paused; worker state={st} exit={js.get('exit')}")
@@ -1982,8 +2357,6 @@ class D:
         self.save()
 
     def apply_review(self, c, rc_cfg, j, d, reviewer, out):
-        if int((rc_cfg or {}).get("max_loops", 0) or 0) > 0:
-            log("REVIEW-CONFIG max_loops is not used: fail-fast needs-fix has no fix loop")
         score = int(re.findall(r"SCORE:\s*(\d+)", out)[-1])
         (d / "review.md").write_text(f"Reviewer: {reviewer}\n\n{out}", encoding="utf-8")
         j["history"].append({"t": time.time(), "event": "review", "reviewer": reviewer, "score": score})
@@ -2052,10 +2425,33 @@ class D:
         rc_cfg = c.get("review") or {}
         if not rc_cfg.get("enabled"):
             return
-        if int(rc_cfg.get("max_loops", 0) or 0) > 0:
-            log("REVIEW-CONFIG max_loops is not used: fail-fast needs-fix has no fix loop")
-        pass_score = float(rc_cfg.get("pass_score", 9))
-        min_loops = int(rc_cfg.get("min_loops", 5))
+        # Same normalization as sanitize_cfg(): pass_score >= 9 and min_loops >= 5 (ceil),
+        # non-numeric resets to the shipped 9/5, positive overflow fails closed at 11.
+        ps = _strict_num(rc_cfg.get("pass_score", 9))
+        if ps is None:
+            pass_score = 11 if _pos_overflow(rc_cfg.get("pass_score", 9)) else 9
+        else:
+            pass_score = int(max(9, math.ceil(ps)))
+        mn = _strict_num(rc_cfg.get("min_loops", 5))
+        if mn is None:
+            min_loops = 11 if _pos_overflow(rc_cfg.get("min_loops", 5)) else 5
+        else:
+            min_loops = int(max(5, math.ceil(mn)))
+        # Same normalization as sanitize_cfg() for max_loops: non-numeric or null resets to the
+        # shipped 5, positive overflow clamps to the 10 ceiling, negative overflow clamps to 0.
+        mx = _strict_num(rc_cfg.get("max_loops", 5))
+        if mx is None:
+            if _pos_overflow(rc_cfg.get("max_loops", 5)):
+                max_loops = 10
+            elif _neg_overflow(rc_cfg.get("max_loops", 5)):
+                max_loops = 0
+            else:
+                max_loops = 5
+        else:
+            max_loops = int(max(0, min(10, math.floor(mx))))
+        window_ok = max_loops >= min_loops
+        if not window_ok:
+            log(f"REVIEW-CONFIG window max_loops {max_loops} < min_loops {min_loops}: gate fails closed")
         for j in [x for x in self.jobs.values() if x["state"] == "needs-review"]:
             d = SHARED / j["id"]
             score, loops, note = self.self_review(d)
@@ -2082,10 +2478,11 @@ class D:
             if isinstance(getattr(self, "selfreview_wait", None), dict):
                 self.selfreview_wait.pop(j["id"], None)
             loops_ok = loops is None or loops >= min_loops
-            ok = score >= pass_score and loops_ok
+            score_ok = 0 <= score <= 10 and score >= pass_score
+            ok = score_ok and loops_ok and window_ok
             (d / "review.md").write_text(
                 f"Reviewer: hermes-self (DeepSeek self-score)\n\nSelf-score: {score:g}/10\nLoops: {loops if loops is not None else 'not stated'}\n"
-                f"Pass rule: self-score >= {pass_score:g} and at least {min_loops} loops.\n"
+                f"Pass rule: self-score >= {pass_score}, at least {min_loops} loops and min_loops <= max_loops ({min_loops}/{max_loops}).\n"
                 f"Verdict: {'PASS' if ok else 'FAIL'}\n", encoding="utf-8")
             j["history"].append({"t": time.time(), "event": "review", "reviewer": "hermes-self", "score": score, "loops": loops})
             j["review_score"] = score
@@ -2097,10 +2494,15 @@ class D:
                 self.jstatus(j)
                 continue
             parts = []
-            if score < pass_score:
-                parts.append(f"self-score {score:g}/10 below {pass_score:g}/10")
+            if not score_ok:
+                if 0 <= score <= 10:
+                    parts.append(f"self-score {score:g}/10 below {pass_score}/10")
+                else:
+                    parts.append(f"self-score {score:g}/10 out of range (need 0..10)")
             if not loops_ok:
                 parts.append(f"only {loops} loops (<{min_loops})")
+            if not window_ok:
+                parts.append(f"review window max_loops {max_loops} < min_loops {min_loops}")
             why = ", ".join(parts) or "self-review failed"
             # Fail fast: one step to needs-fix. No fix-loop requeue, no parked drop that waits on a person.
             self.mark_needs_fix_review(c, j, why, kind="review",
@@ -2256,19 +2658,37 @@ class D:
     def refresh_reports(self, c, names=None, only_alive=False, wait_candidates=False, timeout_s=None):
         """Read live worker reports in parallel (one thread per device, never sequential SSH).
 
+        Refused devices (forbidden/head/local/malformed/ssh-less) are never probed; a disabled
+        device is only probed while it still owns a running job, so its result is collected.
         Mid-wait reads (only_alive=True) skip devices already known not alive (stored not-alive report or in
-        down_since) and re-read an unknown worker (for example one whose report was dropped by a failed push)
-        at most once: a None answer lands in down_since, so later wait passes skip it. wait_candidates=True
-        also skips the head and forbidden devices that can never take a job. timeout_s bounds how long a
-        mid-wait read may wait for replies so a slow worker cannot stall the tick past the wait deadline;
-        replies that arrive after it are discarded.
+        down_since) and re-read an unknown worker at most once: a None answer lands in down_since, so later
+        wait passes skip it. wait_candidates is kept for callers; the refused filter above already skips the
+        head and forbidden devices that can never take a job. timeout_s bounds how long a mid-wait read may
+        wait for replies so a slow worker cannot stall the tick past the wait deadline; replies that arrive
+        after it are discarded.
         """
+        for gone in set(self.reports) - set(c["devices"]):
+            # Device removed from config: drop its stale report and start the offline clock.
+            self.reports.pop(gone, None)
+            self.down_since.setdefault(gone, time.time())
+        # Device-level cleanup runs for every configured device, independent of the names/only_alive
+        # probe filter: refused devices never keep a stale report, and an idle disabled device never
+        # keeps a stale reading.
+        for name, dev in c["devices"].items():
+            refused = (not isinstance(dev, dict)
+                       or is_forbidden_alias(name, dev.get("ssh"), dev.get("hostname"))
+                       or self.is_head(name, dev) or bool(dev.get("local"))
+                       or not has_remote_ssh(dev))
+            if refused:
+                self.reports.pop(name, None)
+                self.down_since.setdefault(name, time.time())
+            elif dev.get("disabled") and not any(j.get("state") == "running" and j.get("device") == name
+                                                 for j in self.jobs.values()):
+                self.reports.pop(name, None)
         if names is None:
-            names = [n for n, d in c["devices"].items() if not d.get("disabled")]
+            names = list(c["devices"])  # disabled devices are filtered in the probe loop below
         else:
             names = list(names)
-        # Filter BOTH branches: an explicitly passed name can never reach report() either.
-        names = [n for n in names if not is_forbidden(n, c["devices"].get(n))]
         if only_alive:
             dead = getattr(self, "dead_polls", None)
             if dead is None:
@@ -2278,32 +2698,42 @@ class D:
             names = [n for n in names
                      if n not in self.down_since and n not in dead
                      and not (n in self.reports and not (self.reports.get(n) or {}).get("worker_alive"))]
-        if wait_candidates:
-            names = [n for n in names
-                     if str(n).lower() not in FORBIDDEN_DEVICES and not self.is_head(n, c["devices"].get(n, {}))]
-        for n, d in c["devices"].items():
-            if d.get("disabled"):
-                self.reports.pop(n, None)  # never keep a stale reading for a disabled device
+        probe = []
+        for name in names:
+            dev = c["devices"].get(name)
+            refused = (not isinstance(dev, dict)
+                       or is_forbidden_alias(name, dev.get("ssh"), dev.get("hostname"))
+                       or self.is_head(name, dev) or bool(dev.get("local"))
+                       or not has_remote_ssh(dev))
+            if refused:
+                # Never probe these devices (their stale report was dropped in the cleanup above).
+                continue
+            if dev.get("disabled") and not any(j.get("state") == "running" and j.get("device") == name
+                                               for j in self.jobs.values()):
+                # Idle disabled device: no probe (could block a tick on a dead worker); a disabled
+                # device that still owns a running job is probed so that job is collected normally.
+                continue
+            probe.append(name)
 
         def _one(name):
             return name, report(name, c["devices"].get(name, {}))
 
-        if not names:
+        if not probe:
             got = []
-        elif len(names) == 1 and timeout_s is None:
-            got = [_one(names[0])]
+        elif len(probe) == 1 and timeout_s is None:
+            got = [_one(probe[0])]
         elif timeout_s is not None:
             # Bounded read: do not wait past timeout_s; unfinished replies are ignored, not applied.
-            ex = ThreadPoolExecutor(max_workers=len(names))
+            ex = ThreadPoolExecutor(max_workers=len(probe))
             try:
-                futs = [ex.submit(_one, n) for n in names]
+                futs = [ex.submit(_one, n) for n in probe]
                 done, _pending = wait_futures(futs, timeout=max(0.0, float(timeout_s)))
                 got = [f.result() for f in futs if f in done]
             finally:
                 ex.shutdown(wait=False, cancel_futures=True)
-        elif len(names) > 1:
-            with ThreadPoolExecutor(max_workers=len(names)) as ex:
-                got = list(ex.map(_one, names))
+        elif len(probe) > 1:
+            with ThreadPoolExecutor(max_workers=len(probe)) as ex:
+                got = list(ex.map(_one, probe))
         else:
             got = []
         # A single slow or failed SSH poll must not flip a busy but healthy worker to offline: keep the
@@ -2537,7 +2967,24 @@ class D:
         deadline = time.monotonic() + wait_max
         launches = 0
         failed_ids = set()
+        base_cfg = c
+
+        def live_cfg():
+            # Production tick() passes live_cfg_from_file=True so every pass re-reads config.json: a device
+            # removed, disabled or given a lower gate during the wait takes effect at once. A direct caller
+            # (a one-off dispatch_ready(cfg) in tests) keeps the config it passed.
+            if not live_cfg_from_file:
+                return base_cfg
+            try:
+                live = cfg()
+            except Exception:
+                return base_cfg
+            return live if isinstance(live, dict) else base_cfg
+
         while True:
+            c = live_cfg()
+            if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
+                return launches
             queued = sorted([x for x in self.jobs.values() if x["state"] == "queued"],
                             key=lambda x: x.get("queued_at", 0))
             if not queued:
@@ -2555,6 +3002,11 @@ class D:
                 assignments.append((j, name))
                 extra[name] = extra.get(name, 0) + 1
             if assignments:
+                # Recheck the kill switch and config right before the launch: a STOP/PAUSED or enabled:false
+                # that appeared while picking must stop the batch, and a changed device list must apply.
+                c = live_cfg()
+                if PAUSED.exists() or (BASE / "STOP").exists() or not c.get("enabled", True):
+                    return launches
                 n = self.launch_batch(c, assignments)
                 launches += n
                 failed_ids.update(getattr(self, "_batch_failed", []) or [])
