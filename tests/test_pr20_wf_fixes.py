@@ -15,8 +15,9 @@ SN_SIG = ("Reviewer: sonnet-5.6\nModel: claude-sonnet-5-6\nCommit reviewed: {sha
 
 def pr(n=12, sha=SHA, **k):
     d = {"number": n, "state": "OPEN", "isDraft": False, "headRefOid": sha,
-         "baseRefName": "main", "files": ["orchestrator/x.py"], "mergeable": "MERGEABLE",
-         "mergeStateStatus": "CLEAN"}
+         "baseRefName": "main", "files": ["orchestrator/x.py"],
+         "boss_ok": True, "boss_ok_sha": sha,
+         "mergeable": True, "mergeStateStatus": "CLEAN"}
     d.update(k)
     d.setdefault("boss_ok", True)
     d.setdefault("boss_ok_sha", d["headRefOid"])

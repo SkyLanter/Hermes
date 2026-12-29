@@ -17,8 +17,8 @@ SN_SIG = ("Reviewer: sonnet-5.6\nModel: claude-sonnet-5-6\nCommit reviewed: {sha
 
 def pr(n=12, sha=SHA, **k):
     d = {"number": n, "state": "OPEN", "isDraft": False, "headRefOid": sha,
-         "baseRefName": "main", "files": ["orchestrator/x.py"], "mergeable": "MERGEABLE",
-         "mergeStateStatus": "CLEAN"}
+         "baseRefName": "main", "files": ["orchestrator/x.py"], "boss_ok": True, "boss_ok_sha": sha,
+         "mergeable": True, "mergeStateStatus": "CLEAN"}
     d.update(k)
     d.setdefault("boss_ok", True)
     d.setdefault("boss_ok_sha", d["headRefOid"])
@@ -146,6 +146,10 @@ class WFTests(unittest.TestCase):
         o5 = Ops()
         A(AM([pr(12, boss_ok=False, boss_ok_sha="")], {"12": sig()}, {}, o5, GO, now=100), [])
         A(o5.calls, [])
+        # boss_ok naming another sha never authorizes a merge of this head.
+        o5c = Ops()
+        A(AM([pr(12, boss_ok=True, boss_ok_sha="b" * 40)], {"12": sig()}, {}, o5c, GO, now=100), [])
+        A(o5c.calls, [])
         o5b = Ops()
         A(AM([pr(12, boss_ok=True, boss_ok_sha=SHA)], {"12": sig()}, {}, o5b, GO, now=100), [12])
         A(o5b.calls, [("merge", 12, SHA)])

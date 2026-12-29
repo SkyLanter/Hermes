@@ -27,17 +27,23 @@ def _install_stubs():
     rr.busy = lambda p: False
     rr.unsupported = lambda *a, **k: False
     rr.launch = lambda *a, **k: None
-    sys.modules.setdefault("review_gate", rg)
-    sys.modules.setdefault("review_runner", rr)
+    added = []
+    for name, mod in (("review_gate", rg), ("review_runner", rr)):
+        if name not in sys.modules:
+            sys.modules[name] = mod
+            added.append(name)
+    return added
 
 
 def _load():
-    _install_stubs()
+    added = _install_stubs()
     if str(SRC.parent) not in sys.path:
         sys.path.insert(0, str(SRC.parent))
     spec = importlib.util.spec_from_file_location("orchestrator_split_under_test", SRC)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    for _name in added:
+        sys.modules.pop(_name, None)  # do not leak stubs into other test modules
     return mod
 
 

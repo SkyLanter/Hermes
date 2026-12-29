@@ -18,8 +18,8 @@ SIGMAP = lambda: {"12": [
 
 def pr(**k):
     d = {"number": 12, "state": "OPEN", "isDraft": False, "headRefOid": SHA, "baseRefName": "main",
-         "mergeable": "MERGEABLE",
-         "files": ["orchestrator/x.py"], "boss_ok": True, "boss_ok_sha": SHA}
+         "files": ["orchestrator/x.py"], "boss_ok": True, "boss_ok_sha": SHA,
+         "mergeable": True, "mergeStateStatus": "CLEAN"}
     d.update(k)
     return d
 

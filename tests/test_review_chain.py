@@ -6,7 +6,7 @@ Run from the repo root:
 
 Pinned behavior:
 - A ready piece goes DeepSeek 1214 review, then Sonnet 5.6 review on the same
-  head SHA, then merge. No human step (no boss_ok).
+  head SHA, then merge, and only with an explicit boss_ok naming the exact head SHA.
 - The review signature gate requires reviewer, model+version, time PT, sha and
   verdict, and both reviewers must pass on the same head SHA before any merge.
 - A conflicting PR is sent back and never merged; unknown mergeable state waits.
@@ -50,6 +50,7 @@ def sn_sig(sha=SHA, verdict="PASS", **over):
 def piece(**over):
     p = {"number": 77, "state": "OPEN", "isDraft": False, "baseRefName": "main",
          "headRefOid": SHA, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+         "boss_ok": True, "boss_ok_sha": SHA,
          "files": ["orchestrator/x.py"], "checks": [{"conclusion": "SUCCESS"}]}
     p.update(over)
     return p
@@ -83,7 +84,7 @@ class SignatureGateTests(unittest.TestCase):
 
     def test_sha_must_match_head_and_verdict_must_be_pass(self):
         self.assertFalse(rc.signature_ok(ds_sig(commit=OTHER), SHA, DS))
-        self.assertFalse(rc.signature_ok(ds_sig(commit=SHA[:12]), SHA, DS) is False)
+        self.assertTrue(rc.signature_ok(ds_sig(commit=SHA[:12]), SHA, DS))
         self.assertFalse(rc.signature_ok(ds_sig(verdict="FAIL"), SHA, DS))
         self.assertFalse(rc.signature_ok(sn_sig(verdict="FAIL: bug"), SHA, SN))
 
@@ -107,6 +108,14 @@ class RoutingTests(unittest.TestCase):
         step = rc.next_step(piece(), [ds_sig(), sn_sig()])
         self.assertEqual(step["action"], "merge")
         self.assertEqual(step["sha"], SHA)
+
+    def test_merge_requires_boss_ok_on_head_sha(self):
+        step = rc.next_step(piece(boss_ok=False, boss_ok_sha=""), [ds_sig(), sn_sig()])
+        self.assertEqual((step["action"], step["reason"]), ("wait", "no boss_ok"))
+        step = rc.next_step(piece(boss_ok=True, boss_ok_sha=OTHER), [ds_sig(), sn_sig()])
+        self.assertEqual((step["action"], step["reason"]), ("wait", "no boss_ok"))
+        step = rc.next_step(piece(boss_ok=True, boss_ok_sha=SHA), [ds_sig(), sn_sig()])
+        self.assertEqual(step["action"], "merge")
 
     def test_head_move_restarts_at_deepseek(self):
         moved = piece(headRefOid=OTHER)
@@ -307,15 +316,15 @@ class WorkflowAutoGateTests(unittest.TestCase):
         checks = [{"conclusion": "SUCCESS"}]
         self.assertIsNone(wa.merge_block_reason(pr, {}, pair, checks, now=100))
         # Two valid signatures alone never merge to main without boss_ok for this head sha.
-        self.assertEqual(wa.merge_block_reason(piece(number=12), {}, pair, checks, now=100), "no boss_ok")
+        self.assertEqual(wa.merge_block_reason(piece(number=12, boss_ok=False, boss_ok_sha=""), {}, pair, checks, now=100), "no boss_ok")
         self.assertEqual(wa.merge_block_reason(dict(pr, boss_ok_sha=OTHER), {}, pair, checks, now=100),
                          "no boss_ok")
         self.assertEqual(wa.merge_block_reason(dict(pr, mergeable="CONFLICTING"), {}, pair, checks, now=100),
-                         "conflict")
+                         "merge conflict")
         self.assertEqual(wa.merge_block_reason(dict(pr, mergeStateStatus="DIRTY"), {}, pair, checks, now=100),
-                         "conflict")
+                         "merge conflict")
         self.assertEqual(wa.merge_block_reason(dict(pr, mergeable=None), {}, pair, checks, now=100),
-                         "mergeable unknown")
+                         "mergeability unknown")
 
 
 if __name__ == "__main__":

@@ -22,17 +22,23 @@ def _install_stubs():
     rr.busy = lambda p: False
     rr.unsupported = lambda *a, **k: False
     rr.launch = lambda *a, **k: None
-    sys.modules.setdefault("review_gate", rg)
-    sys.modules.setdefault("review_runner", rr)
+    added = []
+    for name, mod in (("review_gate", rg), ("review_runner", rr)):
+        if name not in sys.modules:
+            sys.modules[name] = mod
+            added.append(name)
+    return added
 
 
 def load_orch():
-    _install_stubs()
+    added = _install_stubs()
     if str(ORCH_DIR) not in sys.path:
         sys.path.insert(0, str(ORCH_DIR))
     spec = importlib.util.spec_from_file_location("orch_rules_mod", ORCH_DIR / "orchestrator.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    for _name in added:
+        sys.modules.pop(_name, None)  # do not leak stubs into other test modules
     return mod
 
 

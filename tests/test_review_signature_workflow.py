@@ -239,6 +239,8 @@ class MergeGateTests(unittest.TestCase):
             "mergeStateStatus": "CLEAN",
             "boss_ok": True,
             "boss_ok_sha": HEAD,
+            "mergeable": True,
+            "mergeStateStatus": "CLEAN",
         }
 
     def sig(self, reviewer="deepseek-1214", model="deepseek-v4.1-flash-1214"):
@@ -302,12 +304,12 @@ class MergeGateTests(unittest.TestCase):
         self.assertEqual(
             self.wa.merge_block_reason(dict(pr_obj, mergeable="CONFLICTING"), {}, self.pair(),
                                        [{"conclusion": "SUCCESS"}], now=1000),
-            "conflict",
+            "merge conflict",
         )
         self.assertEqual(
             self.wa.merge_block_reason(dict(pr_obj, mergeable=None), {}, self.pair(),
                                        [{"conclusion": "SUCCESS"}], now=1000),
-            "mergeable unknown",
+            "mergeability unknown",
         )
         # Red checks still block.
         self.assertEqual(

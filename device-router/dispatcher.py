@@ -65,21 +65,36 @@ POLL_IDLE_MIN_S = 0.25     # first backoff step when the queue is truly empty (r
 FORBIDDEN_DEVICES = {"scar", "acer"}  # never selected, even if a config enables them
 
 
+def norm_host(n):
+    """Bare host form of a device key, ssh alias or hostname: lowercase, user@ stripped,
+    :port (or [ipv6]:port) stripped, whitespace/underscore compacted to "-", trailing dot removed.
+    Shared by the Scar/Acer guard and the head guard so every spelling is matched the same way."""
+    s = str(n or "").strip().lower()
+    if not s:
+        return ""
+    if "@" in s:
+        s = s.rsplit("@", 1)[-1]  # ssh "user@host": match only the host part
+    if s.startswith("[") and "]" in s:
+        s = s[1:s.index("]")]  # [ipv6]:port
+    elif s.count(":") == 1:
+        h, _, port = s.partition(":")
+        if port.isdigit():
+            s = h
+    s = re.sub(r"[\s_]+", "-", s)
+    return s.rstrip(".")
+
+
 def is_forbidden(name, dev=None):
     """True for Scar or Acer (the only two forbidden devices), matched on the device key, its
-    ssh alias or its hostname, including FQDN/suffix forms like scar.lan, scar-pc or Acer. Never
-    selected, never contacted by the router, even if a config enables them under another key."""
+    ssh alias or its hostname, including FQDN/suffix forms like scar.lan, scar-pc or Acer, and
+    user@ or :port spellings like user@scar:22 or acer.lan:22. Never selected, never contacted
+    by the router, even if a config enables them under another key."""
     dev = dev or {}
 
     def hit(n):
-        n = str(n or "").strip().lower()
-        if not n:
+        compact = norm_host(n)
+        if not compact:
             return False
-        # Strip a user@ prefix (ssh "user@host", "admin@host.lan"): match only the host part.
-        n = n.rsplit("@", 1)[-1]
-        if not n:
-            return False
-        compact = re.sub(r"[\s_]+", "-", n)
         return bool(re.match(r"^(scar|acer)($|[.\-_])", compact))
 
     return any(hit(n) for n in (name, dev.get("ssh"), dev.get("hostname")))
@@ -567,6 +582,20 @@ def queued_brief_files(now=None):
     return sorted(files, key=lambda x: files[x])
 
 
+def measured_ram_pct(rep):
+    """The real measured RAM percent from a worker report, or None when there is no real reading.
+
+    Only rep["ram"] counts, and only as a number from 0 to 100. There is deliberately no fallback to
+    estimate, projection, reserve or pending fields.
+    """
+    v = (rep or {}).get("ram")
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    if not 0 <= v <= 100:  # also rejects NaN and infinity
+        return None
+    return float(v)
+
+
 class D:
     def __init__(self):
         st = lj(STATEF, {})
@@ -729,12 +758,20 @@ class D:
         return n
 
     def supersede_older(self, c, new_j):
+        """Cancel only older queued/running jobs for the same game (earlier queued_at than the
+        retry). A newer sibling job (for example a packaging piece taken in after the retry)
+        is valid newer work and must never be killed by an older retry."""
         slug = new_j.get("game") or derive_game_slug(new_j.get("title", ""), new_j.get("id", ""))
+        new_at = float(new_j.get("queued_at") or 0)
         for oid, o in list(self.jobs.items()):
             if oid == new_j["id"]:
                 continue
-            if o.get("state") in ("queued", "running") and job_matches_slug(o, slug):
-                self.cancel_job(c, o, "superseded", f"superseded by retry {new_j['id']}", notify=True)
+            if o.get("state") not in ("queued", "running") or not job_matches_slug(o, slug):
+                continue
+            old_at = float(o.get("queued_at") or 0)
+            if old_at >= new_at:
+                continue  # newer (or same-time) sibling work is never superseded by an older retry
+            self.cancel_job(c, o, "superseded", f"superseded by retry {new_j['id']}", notify=True)
 
     def reconcile_retries(self, c):
         retries = [j for j in self.jobs.values() if j.get("state") in ("queued", "running") and is_retry_job(j)]
@@ -900,25 +937,27 @@ class D:
 
     # ---- device eligibility ----------------------------------------------------------------------------------
     def is_head(self, name, dev=None):
-        """True for the head NUC 1 device (or any device marked head): coordinates only, never takes a job."""
+        """True for the head NUC 1 device (or any device marked head or local): coordinates only,
+        never takes a job. Matches name, ssh alias and hostname in user@host and host:port forms
+        too, and any device with local:true, because the dispatcher host is NUC 1."""
         dev = dev or {}
 
         def alias(n):
-            n = str(n or "").strip().lower()
-            if not n:
+            compact = norm_host(n)
+            if not compact:
                 return False
-            if n in HEAD_DEVICES:
+            if compact in HEAD_DEVICES:  # also covers "nuc 1", "nuc_1" -> "nuc-1"
                 return True
-            compact = re.sub(r"[\s_]+", "-", n)
-            if compact in HEAD_DEVICES:  # "nuc 1", "nuc_1" -> nuc-1
-                return True
-            # nuc1, nuc-1, nuc1.lan, nuc-1-pc; never nuc10 or nuc-10 (workers)
+            # nuc1, nuc-1, nuc1.lan, nuc-1-pc, user@nuc1:22; never nuc10 or nuc-10 (workers)
             return bool(re.match(r"^nuc-?1($|[.-])", compact))
 
         if any(alias(n) for n in (name, dev.get("ssh"), dev.get("hostname"))):
             return True
         head_flag = dev.get("head")
         if head_flag is True or str(head_flag).strip().lower() in ("true", "yes", "1", "head"):
+            return True
+        local_flag = dev.get("local")
+        if local_flag is True or str(local_flag).strip().lower() in ("true", "yes", "1"):
             return True
         role = str(dev.get("role") or "").strip().lower()
         return role == "head" or role.startswith("head ")
@@ -941,15 +980,14 @@ class D:
             return None, "settling"  # need a RAM reading taken AFTER the last launch on this device
         # The single 92% gate from the real live RAM reading only. Per-device config gates and any
         # reserve/projection math are ignored so no worker is idled by a stale safety margin.
-        gate = RAM_GATE_MAX
-        try:
-            ram = float(rep.get("ram"))
-        except (TypeError, ValueError):
-            return False, "RAM reading missing or invalid"  # never crash the tick or guess room
-        if not math.isfinite(ram):
-            return False, f"RAM reading invalid ({rep.get('ram')!r})"  # NaN must not pass the gate
-        if ram >= gate:
-            return False, f"RAM {ram}% >= {gate}%"
+        ram = measured_ram_pct(rep)
+        if ram is None:  # never crash the tick or guess room; NaN must not pass the gate
+            raw = rep.get("ram")
+            if raw is None:
+                return False, "RAM reading missing or invalid"
+            return False, f"RAM reading invalid ({raw!r})"
+        if ram >= RAM_GATE_MAX:
+            return False, f"RAM {ram}% >= {RAM_GATE_MAX}%"
         mj = self._job_cap(c, name)
         running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
         if running >= mj:
@@ -1371,6 +1409,11 @@ class D:
                 pending.pop(j["id"], None)
                 self.mark_needs_fix(c, j, st, js.get("exit"))
             else:
+                # A live/ordinary failure clears the dead-dispatch grace timer so a later dead
+                # attempt on the same job id gets its own full grace window.
+                pending = getattr(self, "dead_pending", None)
+                if isinstance(pending, dict):
+                    pending.pop(j["id"], None)
                 self.mark_attempt(j, j["key"], "failed", {"exit": js.get("exit"), "ended": time.time()})
                 self.requeue(c, j, f"{st} exit={js.get('exit')}" + ("" if out else " (no output)"))
 

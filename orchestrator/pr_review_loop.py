@@ -47,7 +47,46 @@ LEGACY_STAGES = {
     "opus_review": "sonnet-5.6_review",
     "opus_fix": "sonnet-5.6_fix",
 }
-MERGE_WAIT_REASONS = frozenset({"draft", "checks not green", "no boss ok on head sha", "mergeable unknown"})
+MERGE_WAIT_REASONS = frozenset({"draft", "checks not green", "no boss ok on head sha",
+                                "mergeability unknown", "mergeable unknown"})
+
+def merge_conflict(pr):
+    """True when the PR says the branch conflicts; a conflict is never merged.
+
+    GitHub's `gh pr view --json mergeable` returns the string enum "MERGEABLE",
+    "CONFLICTING" or "UNKNOWN". Older callers pass the boolean False, so both
+    shapes are treated as a conflict.
+    """
+    if not isinstance(pr, dict):
+        return False
+    mergeable = pr.get("mergeable")
+    if mergeable is False:
+        return True
+    if str(mergeable).strip().upper() == "CONFLICTING":
+        return True
+    for key in ("mergeStateStatus", "mergeable_state", "mergeableStatus"):
+        state = str(pr.get(key) or "").strip().upper()
+        if state in ("DIRTY", "CONFLICTING", "CONFLICT"):
+            return True
+    return bool(pr.get("has_conflict") or pr.get("conflict"))
+
+
+def mergeability_unknown(pr):
+    """True when GitHub has not reported a usable mergeability answer yet.
+
+    Fail closed: a missing, null or "UNKNOWN" mergeable with an empty or
+    "UNKNOWN" merge state means the gate must wait, never attempt a merge.
+    """
+    if not isinstance(pr, dict):
+        return True
+    mergeable = pr.get("mergeable")
+    if isinstance(mergeable, bool):
+        return False  # True = mergeable, False = conflict (already handled)
+    if str(mergeable).strip().upper() in ("MERGEABLE", "CONFLICTING"):
+        return False
+    # Any other mergeable value (missing, null, "", "UNKNOWN") is not a usable
+    # answer: wait even when mergeStateStatus reports CLEAN or BLOCKED.
+    return True
 
 DEFAULT_CONFIG = {
     "max_fix_rounds": 3,
@@ -272,6 +311,10 @@ def merge_gate_reason(rec, pr, sha, cfg):
         return "draft"
     if not sha or str(pr.get("headRefOid") or "") != sha:
         return "head sha mismatch"
+    if merge_conflict(pr):
+        return "merge conflict"
+    if mergeability_unknown(pr):
+        return "mergeability unknown"
     first, second = REVIEWERS
     for rv in REVIEWERS:
         r = rec[rv]
@@ -287,9 +330,6 @@ def merge_gate_reason(rec, pr, sha, cfg):
         if not checks or not all(str(c.get("conclusion") or "").upper() in ("SUCCESS", "SKIPPED", "NEUTRAL")
                                  for c in checks):
             return "checks not green"
-    conflict = review_chain.conflict_reason(pr)
-    if conflict:
-        return conflict  # conflicting PRs are sent back, never merged; unknown mergeable waits
     policy = str(cfg.get("merge_policy") or "boss_ok")
     if policy != "boss_ok":
         return f"unknown merge policy {policy}"

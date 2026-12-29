@@ -40,6 +40,7 @@ def _pr(sha, number=12):
         "headRefOid": sha, "merged": False, "checks": [{"name": "ci", "conclusion": "SUCCESS"}],
         "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
         "boss_ok": True, "boss_ok_sha": sha, "body": "",
+        "mergeable": True, "mergeStateStatus": "CLEAN",
     }
 
 
@@ -377,7 +378,7 @@ class MergeGatingTests(LoopTestBase):
         self.assertEqual(self.merges(), [])
         self.assertEqual(res["stage"], "deepseek-1214_review")
         hist = loop.state["prs"]["12"].get("history") or []
-        self.assertTrue(any(h.get("detail") == "conflict" for h in hist), hist)
+        self.assertTrue(any(h.get("detail") == "merge conflict" for h in hist), hist)
 
     def test_unknown_policy_blocks_on_first_tick_without_any_calls(self):
         loop = self.make_loop(merge_policy="weird")
@@ -620,6 +621,7 @@ class LiveAdapterTests(unittest.TestCase):
     def _pr_json(self, body="", author="SkyLanter", comments=None):
         return json.dumps({"number": 42, "title": "T", "state": "OPEN", "isDraft": False,
                            "headRefOid": SHA_A, "mergedAt": None, "body": body,
+                           "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
                            "author": {"login": author}, "comments": comments or [],
                            "statusCheckRollup": []})
 
@@ -993,10 +995,10 @@ class CliContractTests(LoopTestBase):
                          "unknown merge policy weird")
         conflict_pr = dict(pr, mergeable="CONFLICTING")
         self.assertEqual(eng.merge_gate_reason(rec, conflict_pr, SHA_A, {"require_checks": True, "merge_policy": "auto"}),
-                         "conflict")
+                         "merge conflict")
         unknown_pr = dict(pr, mergeable=None)
         self.assertEqual(eng.merge_gate_reason(rec, unknown_pr, SHA_A, {"require_checks": True, "merge_policy": "auto"}),
-                         "mergeable unknown")
+                         "mergeability unknown")
 
 
 class CliTickTests(unittest.TestCase):
@@ -1062,10 +1064,6 @@ class CliTickTests(unittest.TestCase):
             self.cli.default_config = old
         self.assertEqual(code, 1)
         self.assertIn("repo is required", json.loads(self.out.getvalue())["error"])
-
-
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
 
 
 class ChainOrderAndGateTests(LoopTestBase):
@@ -1161,3 +1159,7 @@ class ChainOrderAndGateTests(LoopTestBase):
         self.assertNotIn("opus", rec)
         self.assertNotIn("deepseek", rec)
         self.assertIsNone(rec["deepseek-1214"]["signature"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

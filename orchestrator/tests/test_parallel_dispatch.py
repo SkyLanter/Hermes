@@ -30,8 +30,12 @@ def _install_stubs():
     rr.busy = lambda p: False
     rr.unsupported = lambda *a, **k: False
     rr.launch = lambda *a, **k: None
-    sys.modules.setdefault("review_gate", rg)
-    sys.modules.setdefault("review_runner", rr)
+    added = []
+    for name, mod in (("review_gate", rg), ("review_runner", rr)):
+        if name not in sys.modules:
+            sys.modules[name] = mod
+            added.append(name)
+    return added
 
 
 def _load():
@@ -45,7 +49,11 @@ def _load():
     return mod
 
 
+_ADDED_STUBS = _install_stubs()
 orch = _load()
+for _name in _ADDED_STUBS:
+    # Do not leave the stubs in sys.modules: other test modules import the real modules.
+    sys.modules.pop(_name, None)
 
 
 class ValidateNeedsTests(unittest.TestCase):

@@ -116,7 +116,7 @@ def main():
     od = root / "orchestrator"
     (od / "inbox").mkdir(parents=True, exist_ok=True)
     parts = [p.strip() for p in a.parts.split("|") if p.strip()]
-    norm = json.dumps([" ".join(a.goal.lower().split()), [p.lower() for p in parts]])
+    norm = json.dumps([" ".join(a.goal.lower().split()), [" ".join(p.lower().split()) for p in parts]])
     fp = hashlib.sha1(norm.encode()).hexdigest()
     key = (a.idem_key or "").strip()
     lock = handoff_lock(od)

@@ -233,6 +233,7 @@ def verdict_at_head(sig, sha):
     if not sha:
         return None
     head = str(sha).strip().lower()
+    found = None
     for item in _sig_list(sig):
         if not isinstance(item, dict) or not all(_ok(item.get(k)) for k, _ in FIELDS):
             continue
@@ -243,8 +244,8 @@ def verdict_at_head(sig, sha):
         m = re.match(r"[A-Z]+", v)
         tag = m.group(0) if m else ""
         if tag in ("PASS", "FAIL", "FIX"):
-            return tag
-    return None
+            found = tag  # newest (last) verdict for this head wins
+    return found
 
 
 def review_passed(sigs, sha):
@@ -361,7 +362,11 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
             return "protected file"
     if rec.get("status") == "merged" and rec.get("sha") and rec.get("sha") == pr.get("headRefOid"):
         return "already merged"
-    if not review_passed(sig, pr.get("headRefOid")):
+    if merge_conflict(pr):
+        return "merge conflict"
+    if mergeability_unknown(pr):
+        return "mergeability unknown"
+    if not review_passed(sig or {}, pr.get("headRefOid")):
         return "no review"
     # Boss's approval gate: merges to main need an explicit boss_ok that names this exact
     # head sha. Two passing review signatures alone never authorize a merge to main.
@@ -369,10 +374,6 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
         return "no boss_ok"
     if str(pr.get("boss_ok_sha") or "").strip().lower() != str(pr.get("headRefOid") or "").strip().lower():
         return "no boss_ok"
-    # Never merge a conflicting PR; unknown mergeable state also blocks (fail closed).
-    conflict = review_chain.conflict_reason(pr)
-    if conflict:
-        return conflict
     if rec.get("sha") == pr.get("headRefOid") and rec.get("status") == "error":
         if _int(rec.get("attempts"), 0) >= MERGE_MAX_ATTEMPTS:
             return "merge limit"
@@ -383,6 +384,45 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
             for c in checks):
         return "checks red"
     return None
+
+
+def merge_conflict(pr):
+    """True when the PR data says the branch cannot merge cleanly (never merge a conflict).
+
+    GitHub's `gh pr view --json mergeable` returns the string enum "MERGEABLE",
+    "CONFLICTING" or "UNKNOWN". Older callers pass the boolean False, so both
+    shapes are treated as a conflict.
+    """
+    if not isinstance(pr, dict):
+        return False
+    mergeable = pr.get("mergeable")
+    if mergeable is False:
+        return True
+    if str(mergeable).strip().upper() == "CONFLICTING":
+        return True
+    for key in ("mergeStateStatus", "mergeable_state", "mergeableStatus"):
+        state = str(pr.get(key) or "").strip().upper()
+        if state in ("DIRTY", "CONFLICTING", "CONFLICT"):
+            return True
+    return bool(pr.get("has_conflict") or pr.get("conflict"))
+
+
+def mergeability_unknown(pr):
+    """True when GitHub has not reported a usable mergeability answer yet.
+
+    Fail closed: a missing, null or "UNKNOWN" mergeable with an empty or
+    "UNKNOWN" merge state means the gate must wait, never attempt a merge.
+    """
+    if not isinstance(pr, dict):
+        return True
+    mergeable = pr.get("mergeable")
+    if isinstance(mergeable, bool):
+        return False  # True = mergeable, False = conflict (already handled)
+    if str(mergeable).strip().upper() in ("MERGEABLE", "CONFLICTING"):
+        return False
+    # Any other mergeable value (missing, null, "", "UNKNOWN") is not a usable
+    # answer: wait even when mergeStateStatus reports CLEAN or BLOCKED.
+    return True
 
 
 def _gate_reason(pr, rec, sig, now, skip_conflict=False):

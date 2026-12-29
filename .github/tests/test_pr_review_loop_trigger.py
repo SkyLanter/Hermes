@@ -374,6 +374,7 @@ class RealEngineIntegrationTests(unittest.TestCase):
                     "checks": [{"name": "ci", "conclusion": "SUCCESS"}],
                     "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
                     "boss_ok": True, "boss_ok_sha": self.head,
+                    "mergeable": True, "mergeStateStatus": "CLEAN",
                 }
 
             def _sig(self, reviewer, sha):

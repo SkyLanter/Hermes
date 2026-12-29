@@ -85,8 +85,9 @@ def default_config(script_dir):
             data = {}
         for rv in data.get("reviewers") or []:
             name = str(rv.get("name") or "").lower()
-            key = ("deepseek-1214" if "deepseek" in name
-                   else "sonnet-5.6" if ("sonnet" in name or "opus" in name or "claude" in name) else None)
+            model = str(rv.get("model") or "").lower()
+            key = ("deepseek-1214" if ("deepseek" in name or "deepseek" in model)
+                   else "sonnet-5.6" if any(w in name or w in model for w in ("sonnet", "opus", "claude")) else None)
             if key and key not in cfg.get("reviewers", {}):
                 cfg.setdefault("reviewers", {})[key] = dict(rv)
     return cfg
@@ -145,6 +146,8 @@ class LiveAdapters:
             "merged": bool(pr.get("mergedAt")),
             "mergedAt": pr.get("mergedAt"),
             "merge_commit": merge_sha,
+            "mergeable": pr.get("mergeable"),
+            "mergeStateStatus": pr.get("mergeStateStatus") or "",
             "body": str(pr.get("body") or "")[:4000],
             "checks": checks,
             "mergeable": pr.get("mergeable"),

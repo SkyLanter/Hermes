@@ -117,10 +117,7 @@ def model_matches(model, reviewer) -> bool:
     if not token:
         return False
     aliases = MODEL_ALIASES.get(reviewer) or frozenset({_norm(REVIEWER_MODELS.get(reviewer, ""))})
-    if token in aliases:
-        return True
-    canonical = _norm(REVIEWER_MODELS.get(reviewer, ""))
-    return bool(canonical) and (token in canonical or canonical in token)
+    return token in aliases
 
 
 def _has_version(model) -> bool:
@@ -284,7 +281,8 @@ def next_step(pr, sigs, checks=None, now=None) -> dict:
       wait      - merge state unknown or checks not green; try again next tick
       review    - dispatch this reviewer on this head sha
       send_back - fix conflict or failed review, never merge
-      merge     - both reviewers passed on this head sha with valid signatures
+      merge     - both reviewers passed on this head sha with valid signatures and
+                  boss_ok names this exact head sha
     """
     if not isinstance(pr, dict):
         return {"action": "skip", "reason": "bad piece"}
@@ -320,6 +318,10 @@ def next_step(pr, sigs, checks=None, now=None) -> dict:
                     "reason": "; ".join(why) or "no pass signature at head sha"}
     if not checks_green(checks):
         return {"action": "wait", "reason": "checks not green", "sha": sha, "pr": number}
+    # Boss's approval gate: two passing review signatures never authorize a merge to main.
+    # The merge needs an explicit boss_ok that names this exact head sha.
+    if pr.get("boss_ok") is not True or str(pr.get("boss_ok_sha") or "").strip().lower() != sha:
+        return {"action": "wait", "reason": "no boss_ok", "sha": sha, "pr": number}
     return {"action": "merge", "sha": sha, "pr": number,
             "reviewers": list(REVIEWERS)}
 

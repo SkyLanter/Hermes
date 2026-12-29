@@ -78,9 +78,9 @@ class HostOps:
         sigs = _read_json(self.od / "review-signatures.json", {}) or {}
         try:
             import workflow_auto as wf
-            # A completed PASS signature at this head finishes the review; the merge gate
-            # (workflow_auto.review_passed) still requires both reviewers plus boss_ok.
-            if wf.verdict_at_head(sigs.get(str(number)) or {}, sha) == "PASS":
+            # The review is done only when BOTH required reviewers (DeepSeek 1214 and
+            # Sonnet 5.6) have valid PASS signatures on this exact head sha.
+            if wf.review_passed(sigs.get(str(number)) or {}, sha):
                 return True
         except Exception:
             pass

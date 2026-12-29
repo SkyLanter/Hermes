@@ -168,7 +168,7 @@ class MergeGateTests(unittest.TestCase):
 
     def test_conflict_and_red_checks_still_block_even_with_boss_ok(self):
         self.assertEqual(
-            w.merge_block_reason(pr(mergeable="CONFLICTING"), {}, pair(), GO, now=100), "conflict")
+            w.merge_block_reason(pr(mergeable="CONFLICTING"), {}, pair(), GO, now=100), "merge conflict")
         self.assertEqual(
             w.merge_block_reason(pr(), {}, pair(), [{"conclusion": "FAILURE"}], now=100),
             "checks red")
