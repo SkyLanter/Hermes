@@ -56,7 +56,7 @@ threshold. Removed from `device-router/dispatcher.py`:
   never projects RAM and never affects routing (can_take/pick), while a pending
   name for a still-running attempt still blocks requeue so a live piece is not
   dispatched twice;
-- there is no pre-estimate and no RAM reserve: a worker is eligible on its
+- there is no pre-estimate and no config RAM reserve; the hard reserve is 1.2 GB of real free memory when the report carries it: a worker is eligible on its
   fresh live reading under 92% and nothing softer.
 
 - There is no avoid cooldown after a dead dispatch. Residual risk, accepted for
@@ -73,15 +73,138 @@ the removed paths are gone, failures never lock a worker out, an `avoid_device`
 header never diverts a job, and a post-launch 93% reading stops further launches
 in the same tick.
 
+## Review fixes (DeepSeek review round 1)
+
+- Forbidden/head detection now normalizes aliases (case, spaces, underscores, FQDN and prefix
+  suffixes like `scar.lan`, `acer-pc`, `Scar.LAN` in name, ssh or hostname) in `can_take`,
+  `launch` and `pick`.
+- A selectable `local: true` device is refused by `can_take` and `launch` (a local device would
+  run the job on the head NUC 1 machine), and `tick()` never probes Scar, Acer, the head or
+  local devices before dispatch.
+- `cfg()` runs `sanitize_cfg()`: `ram_gate_pct` is clamped to `RAM_GATE_MAX` (92) and `max_jobs`
+  to `MAX_JOBS_PER_DEVICE` (14); an explicit `max_jobs: null` or any invalid `max_jobs` fails closed
+  to 0 (no jobs on that device), while an absent `max_jobs` stays unlimited and is capped at 14 by
+  `_job_cap()`. `DEFAULT_CFG` therefore omits `max_jobs` on its devices. `can_take()` always gates
+  launches on the single fixed 92% `RAM_GATE_MAX` live reading and never on the per-device
+  `ram_gate_pct` value, so a sanitized 0 there does not block launches. `DEFAULT_CFG` now ships
+  `min_loops: 5, max_loops: 5`; `max_loops` is capped at 10 and a window with
+  max_loops below min_loops makes `review()` refuse to pass (fail closed).
+- Remote worker report and inbox rename through ssh send PowerShell as
+  `powershell -NoProfile -EncodedCommand <base64 UTF-16LE>`, which is safe whether the remote ssh
+  shell is cmd.exe or PowerShell (no outer shell quote or $variable expansion), and exit with the
+  real command status.
+- Round 2: `ssh_host()` strips user@, :port, [brackets], trailing dot and case before the
+  forbidden/head checks, so `user@scar:22`, `[scar]` and `user@acer.example.com:22` are refused.
+  An ssh target itself is only `[user@]host` or `[user@][IPv6]`: `has_remote_ssh()` refuses
+  whitespace, control characters, a leading dash, `/`, any `:port` and multiple `@` (set ports
+  in `~/.ssh/config`). `report()`, `push_brief()`, `pull_results()` and `kill_pid()` refuse
+  forbidden, head, local and malformed (non-dict or no-ssh) devices, and `push_brief()` /
+  `pull_results()` also refuse unsafe job keys (`[A-Za-z0-9._-]+`, no `..`). `launch()` refuses
+  an unknown or malformed device entry instead of crashing, and `can_take()` refuses a non-dict
+  device entry as "malformed device". `sanitize_cfg()` maps out-of-range review numbers to
+  safe values: finite pass_score/min_loops above 10 are kept (rounded up); +Inf or float
+  overflow such as 1e400 becomes 11, max_loops +Inf becomes 10, negative or negative-overflow max_loops becomes 0, negative
+  pass_score/min_loops clamp to 9/5, and non-numeric values reset to 9/5/5; max_loops below
+  min_loops is kept and `review()` then refuses to pass. An existing `config.json` with the
+  old `max_loops: 2` must be raised to at least 5 before deploy, or every self-review fails to
+  needs-fix. `review()` treats a pass_score that cannot be converted to float (huge int) as
+  +Inf, so it fails closed without crashing, and only accepts a self-score in 0..10 that is at
+  least pass_score (a reported 11/10 never passes).
+- Round 3: the review gate config can only be tightened (enabled always true, mode hermes-self,
+  pass_score >= 9, min_loops >= 5; non-numeric pass_score/min_loops reset to 9/5 and non-numeric
+  max_loops resets to 5; max_loops is capped at 10). Review mode is always forced to hermes-self
+  (the only reviewer implemented), so another configured mode is intentionally normalized to
+  hermes-self and that is covered by tests.
+  `ssh_host()` and `is_head_device()` treat localhost, 127.0.0.1 and IPv6 loopback (::1,
+  [::1]:22) as the head NUC 1, so loopback devices are refused in can_take, launch, pick,
+  report and push_brief.
+- Round 4: non-dict review config (false, null, list) is replaced with the shipped on/5/5/9
+  review settings; non-dict devices becomes empty (no eligible workers). Numeric limits round to
+  the stricter side and never raise an operator ceiling (max_jobs 0 or invalid stays 0; max_loops
+  below min_loops is kept so the gate fails closed). Loopback detection uses ipaddress for any
+  loopback/unspecified IPv4/IPv6 form and IPv4-mapped IPv6 (127.0.0.2, 0::1, ::0001, ::ffff:127.0.0.1).
+
+## Language (Rust rule)
+
+The dispatcher (`device-router/dispatcher.py`) is an existing live Python program copied into
+the repo as a snapshot; this PR rebases the parallel-dispatch and head-guard hunks onto that
+snapshot and adds Python tests. The orchestrator and its tests are also existing Python. A Rust
+rewrite of the live dispatcher would change the worker protocol and deployment on every NUC and
+is a separate project, so the changes stay in the repo's existing Python with the same stdlib
+only convention.
+
+Deploy note: the router now refuses local devices, including `nuc` (the head), so drain or
+finish any job still recorded on `nuc` before deploying this dispatcher snapshot; it will be
+requeued after `offline_requeue_s` and its old process will not be killed. Check the live
+`config.json` before deploying: any existing `max_loops: 2` must be raised to at least 5 or every
+self-review ends in `needs-fix`, and any explicit `max_jobs: null` now fails closed to 0 (remove
+the key to use the 14 cap, or set a positive number), so a device with `max_jobs: null` would take
+no jobs at all. This migration is enforced at startup: `sanitize_cfg()` logs a loud
+`CFG-REVIEW-WINDOW max_loops X < min_loops Y` line on every config load while the window is
+inconsistent, and `review()` fails closed to `needs-fix` for every job until it is fixed.
+Also note: `has_remote_ssh()` now refuses any ssh target containing `:port` (for example
+`user@nuc2:22`); set ports in `~/.ssh/config` instead, and update any device entry that used
+`host:port`.
+
+Round 5 (DeepSeek 1214 FAIL fixes at head 7d9f3e3):
+- Local-device policy is settled: local devices are refused everywhere (report, push_brief,
+  pull_results, kill_pid, remote_report_args, can_take, launch, refresh_reports). Dead local copy
+  branches in report/push_brief/pull_results and the dead timeout ternary in report are removed.
+- `kill_pid(name, dev, pid)` callers (cancel_job, supersede in launch, collect stall/timeout) all
+  pass the device name.
+- `pull_results()` returns True only when every scp copy succeeds; failures are logged and False
+  is returned (the collect caller logs an incomplete pull and keeps its state logic).
+- `refresh_reports()` probes a disabled remote worker only while it still owns a running job;
+  idle disabled devices are not probed (a test covers the no-probe case).
+- `launch()` / `_prepare_launch()` checks dropped state first, then validates the job id before
+  any `SHARED / id` path use. A contained folder id (no separators, drive, dot or parent
+  segments) fails through `fail_job()` so status.json and the FAILED notice are written; an id
+  that could escape SHARED writes no job-dir files but still saves state and sends the notice.
+- New tests cover malformed device entries, local refusal, missing ssh target, forbidden aliases,
+  refresh_reports skipping refused devices and down_since initialization, the `max_loops <
+  min_loops` fail-closed review window (needs-fix reason and review.md pass rule), explicit
+  `max_jobs: null` fail-closed behavior, and the forced review mode note.
+
+Round 6 (DeepSeek 1214 FAIL fixes at head 8111c27):
+- Containment is enforced for syntactically valid job ids too: `_prepare_launch()` fails closed
+  whenever `_safe_contained_id()` is false, before any launch or job-dir write, so a
+  `SHARED/<id>` symlink or junction pointing outside SHARED can never receive status.json.
+- `_safe_contained_id()` refuses every Windows-invalid path character (`? * < > | "`), control
+  characters and folder names longer than 255 characters, alongside separators, drive colon,
+  trailing dot and reserved device names. Unsafe ids take the no-job-dir failure path (state and
+  notice only).
+- `remote_report_args()` applies the same forbidden/head/local/malformed device guards as
+  `report()`, so a direct caller cannot build an ssh command for Scar, Acer, NUC 1, a local device
+  or a loopback host.
+- The review-window migration is an enforced deploy step: the window is never raised silently,
+  `sanitize_cfg()` logs `CFG-REVIEW-WINDOW max_loops X < min_loops Y` on every load, `review()`
+  fails closed, and the deploy note above requires raising any existing `max_loops: 2`.
+  Breaking config change: an explicit `max_loops: 0` (or a negative number) clamps to 0 and
+  every self-review ends in needs-fix until the deployed config raises it to at least
+  `min_loops`. An explicit `max_loops: null` or non-numeric value resets to the shipped default
+  5 (and a huge positive overflow clamps to the 10 ceiling), so it only passes when
+  `min_loops <= 5`; an absent `max_loops` also defaults to 5 through `sanitize_cfg()`. The
+  shipped `DEFAULT_CFG` and example config use `min_loops: 5, max_loops: 5`. `review()` uses
+  the same normalization for a direct caller (pass_score >= 9, min_loops >= 5, ceil) and never
+  crashes on malformed values.
+- New tests 91-94 cover the junction/symlink escape, Windows-invalid and over-long ids with no job
+  folder written, `remote_report_args()` refusals, and the migration log line.
+
 ## Tests
 
     python -B -m unittest discover -s orchestrator/tests -p "test_*.py" -v
     python device-router/tests/test_parallel_dispatch.py
 
-The orchestrator suite has 20 tests; the dispatcher suite has 24 parallel
-tests plus 11 head-guard and forbidden-device tests for NUC 1 rejection,
-Scar/Acer refusal (can_take, pick and direct launch), default config worker
-targets and worker acceptance (35 total), stdlib only.
+Observed on the branch after merging latest main: the orchestrator suite runs 374 tests with one
+error in test_pr_review_loop (`test_review_cleans_prompt_dir_when_command_fails`, review_runner.command
+AttributeError under full discovery); the same command on latest main (5ad1c78) gives the identical
+374 tests, 1 error, so it is pre-existing and unrelated to this PR. The dispatcher suite
+(`device-router/tests/test_parallel_dispatch.py`) runs 132 tests, OK on the branch after the last
+code change, covering parallel dispatch,
+head-guard, forbidden-alias, local-device refusal, loopback, config-sanitize, remote-command,
+review-window and pull-failure paths, stdlib only. The CI workflow commands (dispatcher never-idle,
+same-pass parallel launch, RAM gate and gateway spawn, orchestrator self-loop, review signature,
+lint, secret scan) all exit 0 on this head.
 
 `DEFAULT_CFG` marks `nuc` as `head` and routes `balance_devices` and
 `difficulty_map` to workers `nuc2` and `nuc3`, so a missing or partial
@@ -114,4 +237,4 @@ forbidden Scar/Acer.
 - Tests: `orchestrator/tests/test_swarm_split.py` (33 tests: overlap variants, root/absolute/empty
   owns rejection, glob/folder/bracket overlaps, missing check, phase-1 check, phase-1 review work
   pieces, collapsed plan, atomic single + check, prompt wording, brief ownership line, manager
-  retry and 3-try failure). Full orchestrator suite: 61 tests pass.
+  retry and 3-try failure). Run the full orchestrator suite with the command above.

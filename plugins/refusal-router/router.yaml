@@ -26,8 +26,13 @@ chain_subagents: [openkodo, opencode_go, commandcode, vercel]
 rotation_mode: 'off'  # Dec 16 2026: OpenKodo ALWAYS first; only when OpenKodo is limited/429/down do OpenCode Go and GOAT split (30/70 until Sun Dec 20 4 PM PT, then 50/50, session_hash). Never Nebius.
 
 # all_limited_wait_s: when every chain provider is limited/full/paused, sleep this long and retry the chain.
-# It never falls back to Hermes's active model.
-all_limited_wait_s: 120
+# After 3 consecutive exhausted chains (two 5 s waits), end the turn with an
+# error message, including unattended runs. Never use Hermes's active model.
+# This can end a turn before error_cooldown_s expires, even for a brief outage.
+# Set all_limited_max_passes to 0 to wait indefinitely. Missing configuration
+# and direct fallback retries reset the consecutive pass count.
+all_limited_wait_s: 5
+all_limited_max_passes: 3
 
 # Order: OpenKodo, then the OpenCode Go / GOAT split.
 # Peak swap (peak_chain) stays off: OpenCode Go and GOAT still bill 2x in the same peak windows.

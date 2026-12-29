@@ -30,18 +30,26 @@ def _install_stubs():
     rr.busy = lambda p: False
     rr.unsupported = lambda *a, **k: False
     rr.launch = lambda *a, **k: None
-    sys.modules.setdefault("review_gate", rg)
-    sys.modules.setdefault("review_runner", rr)
+    added = []
+    for name, mod in (("review_gate", rg), ("review_runner", rr)):
+        if name not in sys.modules:
+            sys.modules[name] = mod
+            added.append(name)
+    return added
 
 
 def _load():
-    _install_stubs()
+    added = _install_stubs()
     # orchestrator.py imports its sibling module planner_speed, so its own folder must be importable.
     if str(SRC.parent) not in sys.path:
         sys.path.insert(0, str(SRC.parent))
     spec = importlib.util.spec_from_file_location("orchestrator_under_test", SRC)
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        for name in added:
+            sys.modules.pop(name, None)
     return mod
 
 
