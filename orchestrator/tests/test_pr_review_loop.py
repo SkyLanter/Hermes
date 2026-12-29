@@ -635,6 +635,62 @@ class LiveAdapterTests(unittest.TestCase):
         after = set(Path(tf.gettempdir()).glob("prloop-*"))
         self.assertEqual(after - before, set())
 
+    def test_review_prompt_asks_for_hint_and_parses_it(self):
+        from unittest import mock
+        ad = self.cli.LiveAdapters("SkyLanter/Hermes", {"reviewers": {
+            "deepseek": {"provider": "custom:openkodo", "model": "deepseek-v4.1-flash-1214", "cli": "hermes"}},
+            "review_timeout_s": 30, "report_file": ""})
+        seen = {}
+
+        class P:
+            returncode = 0
+            stdout = "1. bug\nHINT: orchestrator/foo.py:bar() - change X to Y\nREVIEW: FIX"
+            stderr = ""
+
+        def fake_run(argv, timeout, cwd=None, stdin_text=None, env=None):
+            for a in argv:
+                if str(a).endswith(".prompt.md"):
+                    seen["prompt"] = Path(a).read_text(encoding="utf-8")
+            return P()
+
+        def fake_gh(args, timeout=90):
+            if args[:2] == ["pr", "diff"]:
+                return "diff --git a/x b/x"
+            return self._pr_json()
+
+        with mock.patch.object(self.cli, "_gh", fake_gh), \
+                mock.patch.object(self.cli, "_run", fake_run), \
+                mock.patch("review_runner.command", lambda settings, pf: (["hermes", str(pf)], None)):
+            res = ad.review("deepseek", 42, SHA_A, {"title": "T", "body": "",
+                             "checks": [{"name": "ci", "conclusion": "FAILURE"}]})
+        self.assertEqual(res["verdict"], "fail")
+        self.assertEqual(res["hint"], "orchestrator/foo.py:bar() - change X to Y")
+        self.assertIn("HINT:", seen["prompt"])
+        self.assertIn("ci: FAILURE", seen["prompt"])
+
+    def test_review_without_hint_line_returns_empty_hint(self):
+        from unittest import mock
+        ad = self.cli.LiveAdapters("SkyLanter/Hermes", {"reviewers": {
+            "deepseek": {"provider": "custom:openkodo", "model": "deepseek-v4.1-flash-1214", "cli": "hermes"}},
+            "review_timeout_s": 30, "report_file": ""})
+
+        class P:
+            returncode = 0
+            stdout = "1. bug\nREVIEW: FIX"
+            stderr = ""
+
+        def fake_gh(args, timeout=90):
+            if args[:2] == ["pr", "diff"]:
+                return "diff"
+            return self._pr_json()
+
+        with mock.patch.object(self.cli, "_gh", fake_gh), \
+                mock.patch.object(self.cli, "_run", lambda *a, **k: P()), \
+                mock.patch("review_runner.command", lambda settings, pf: (["hermes", str(pf)], None)):
+            res = ad.review("deepseek", 42, SHA_A, {"title": "T", "body": "", "checks": []})
+        self.assertEqual(res["verdict"], "fail")
+        self.assertEqual(res["hint"], "")
+
     def test_fix_removes_notes_dir(self):
         seen = {}
         ad = self.cli.LiveAdapters("SkyLanter/Hermes", {
@@ -715,6 +771,55 @@ class RetryCapTests(LoopTestBase):
         res = self.run_until(loop)
         self.assertEqual(res["stage"], "done")
         self.assertEqual(len(self.reviews("deepseek")), 3)
+
+    def test_hint_after_fix_rounds_cap_gets_another_fix_round(self):
+        loop = self.make_loop(max_fix_rounds=1, max_hint_rounds=2)
+        hint = "orchestrator/foo.py:bar() - change X to Y"
+        self.fake.review_q["deepseek"] = [
+            {"verdict": "fail", "detail": "still bad"},
+            {"verdict": "fail", "detail": "still bad", "hint": hint},
+            {"verdict": "pass"},
+        ]
+        self.fake.fix_q["deepseek"] = [self.fake.push_to(SHA_B), self.fake.push_to(SHA_C)]
+        self.fake.pass_at("opus")
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "done")
+        fixes = [c for c in self.fake.calls if c[0] == "fix"]
+        self.assertEqual(len(fixes), 2)
+        self.assertIn("REVIEWER HINT", fixes[1][4])
+        self.assertIn(hint, fixes[1][4])
+        self.assertEqual(res["deepseek"]["fix_rounds"], 1)
+        self.assertEqual(res["deepseek"]["hint_rounds"], 1)
+
+    def test_hint_rounds_cap_blocks_with_last_hint(self):
+        loop = self.make_loop(max_fix_rounds=1, max_hint_rounds=1)
+        hint = "orchestrator/foo.py:bar() - change X to Y"
+        self.fake.review_q["deepseek"] = [
+            {"verdict": "fail", "detail": "bad"},
+            {"verdict": "fail", "detail": "bad", "hint": hint},
+            {"verdict": "fail", "detail": "bad", "hint": hint},
+        ]
+        self.fake.fix_q["deepseek"] = [self.fake.push_to(SHA_B), self.fake.push_to(SHA_C)]
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "blocked")
+        self.assertIn("hint rounds cap (1)", res["blocked_reason"])
+        self.assertIn(hint, res["blocked_reason"])
+
+    def test_opus_hint_after_fix_rounds_cap_gets_another_fix_round(self):
+        loop = self.make_loop(max_fix_rounds=1, max_hint_rounds=1)
+        hint = "orchestrator/bar.py:baz() - fix Z"
+        self.fake.review_q["deepseek"] = [{"verdict": "pass"}] * 3
+        self.fake.review_q["opus"] = [
+            {"verdict": "fail", "detail": "bad"},
+            {"verdict": "fail", "detail": "bad", "hint": hint},
+            {"verdict": "pass"},
+        ]
+        self.fake.fix_q["opus"] = [self.fake.push_to(SHA_B), self.fake.push_to(SHA_C)]
+        res = self.run_until(loop)
+        self.assertEqual(res["stage"], "done")
+        fixes = [c for c in self.fake.calls if c[0] == "fix" and c[1] == "opus"]
+        self.assertEqual(len(fixes), 2)
+        self.assertIn(hint, fixes[1][4])
 
     def test_opus_fix_rounds_cap_blocks(self):
         loop = self.make_loop(max_fix_rounds=1)

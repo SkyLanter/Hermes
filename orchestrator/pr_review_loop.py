@@ -76,6 +76,7 @@ def mergeability_unknown(pr):
 
 DEFAULT_CONFIG = {
     "max_fix_rounds": 3,
+    "max_hint_rounds": 3,  # extra fix rounds after max_fix_rounds, each driven by a reviewer hint
     "max_review_attempts": 3,
     "max_fix_attempts": 2,
     "max_merge_attempts": 3,
@@ -218,8 +219,10 @@ def _new_reviewer():
         "verdict": None,
         "attempts": 0,
         "fix_rounds": 0,
+        "hint_rounds": 0,
         "fix_attempts": 0,
         "notes": "",
+        "hint": "",
         "last_error": None,
     }
 
@@ -367,8 +370,8 @@ class PrReviewLoop:
         """A new head SHA invalidates every per-SHA review result and its counters."""
         for rv in REVIEWERS:
             r = rec[rv]
-            r.update(sha=None, verdict=None, attempts=0, fix_attempts=0, notes="", last_error=None)
-            # fix_rounds stays: it bounds total fix pushes over the PR's life.
+            r.update(sha=None, verdict=None, attempts=0, fix_attempts=0, notes="", hint="", last_error=None)
+            # fix_rounds and hint_rounds stay: they bound total fix pushes over the PR's life.
         rec["merge"] = {"attempts": 0, "last_error": None, "merged_sha": rec["merge"].get("merged_sha")}
         rec["lease"] = None
 
@@ -584,9 +587,27 @@ class PrReviewLoop:
                 self._history(rec, f"{rv}_pass", sha)
                 return {"event": f"{rv}_pass", "detail": sha}
             r["notes"] = str(res.get("detail") or res.get("notes") or "")[:8000]
+            hint = str(res.get("hint") or "").strip()[:2000]
             if r["fix_rounds"] >= int(cfg["max_fix_rounds"]):
-                return self._block(rec, f"{rv} fix rounds cap ({cfg['max_fix_rounds']})")
+                # Boss: a PR that ran out of fix rounds does not stop at NEEDS HUMAN when the
+                # reviewer gave a concrete hint (what to change and where). The worker gets
+                # another fix round carrying that hint, bounded by max_hint_rounds.
+                max_hints = int(cfg.get("max_hint_rounds", 3))
+                if not hint:
+                    return self._block(rec, f"{rv} fix rounds cap ({cfg['max_fix_rounds']})")
+                if int(r.get("hint_rounds") or 0) >= max_hints:
+                    return self._block(rec, f"{rv} fix rounds cap ({cfg['max_fix_rounds']}) + hint rounds cap "
+                                            f"({max_hints}); last hint: {hint}")
+                r["hint_rounds"] = int(r.get("hint_rounds") or 0) + 1
+                r["hint"] = hint
+                r["fix_attempts"] = 0
+                rec["stage"] = "deepseek_fix" if rv == "deepseek" else "opus_fix"
+                rec["status"] = "pending"
+                self._history(rec, f"{rv}_hint_fix_requested",
+                              f"hint round {r['hint_rounds']} sha {sha}: {hint[:200]}")
+                return {"event": f"{rv}_hint_fix", "detail": hint[:200]}
             r["fix_rounds"] += 1
+            r["hint"] = ""
             r["fix_attempts"] = 0
             rec["stage"] = "deepseek_fix" if rv == "deepseek" else "opus_fix"
             rec["status"] = "pending"
@@ -609,8 +630,13 @@ class PrReviewLoop:
         rec["status"] = "running"
         self._save()
         self._heartbeat(rec)
+        notes = r.get("notes") or ""
+        hint = str(r.get("hint") or "").strip()
+        if hint:
+            # Carry the reviewer hint (file, function, exact change) into the fixer's notes.
+            notes = (notes + "\n\n" if notes else "") + "REVIEWER HINT (what to change and where):\n" + hint
         try:
-            res = self._call("fix", rv, number, sha, r.get("notes") or "", pr) or {}
+            res = self._call("fix", rv, number, sha, notes, pr) or {}
         except FixerUnavailable as exc:
             rec["lease"] = None
             return self._block(rec, f"{rv} fixer unavailable: {exc}")
@@ -693,8 +719,8 @@ class PrReviewLoop:
             "status": rec["status"],
             "head_sha": rec.get("head_sha"),
             "blocked_reason": rec.get("blocked_reason"),
-            "deepseek": {k: rec["deepseek"][k] for k in ("sha", "verdict", "attempts", "fix_rounds")},
-            "opus": {k: rec["opus"][k] for k in ("sha", "verdict", "attempts", "fix_rounds")},
+            "deepseek": {k: rec["deepseek"][k] for k in ("sha", "verdict", "attempts", "fix_rounds", "hint_rounds")},
+            "opus": {k: rec["opus"][k] for k in ("sha", "verdict", "attempts", "fix_rounds", "hint_rounds")},
             "merge": {"attempts": rec["merge"]["attempts"], "merged_sha": rec["merge"]["merged_sha"]},
             "step": step,
         }
