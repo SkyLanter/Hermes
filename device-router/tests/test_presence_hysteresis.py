@@ -13,6 +13,10 @@ Fixed behaviour tested here:
   4. The dashboard status line written by tick() shows RAM, not "offline", through a single blip.
   5. report() finds the JSON object even with noise lines on stdout and retries a fast failed attempt.
   6. A held snapshot keeps its real "at" and is never used to reconcile, requeue or relaunch jobs.
+  7. The last good presence snapshot is persisted and restored as held across a restart, so the
+     dashboard does not publish "offline" before offline_after_failed_polls failures in a row.
+  8. A failed post-launch probe shares the refresh_reports failure handling: it counts toward the
+     threshold and marks the device dead for mid-wait reads.
 
 Run from repo root:
     python device-router/tests/test_presence_hysteresis.py
@@ -306,27 +310,85 @@ class PresenceTest(unittest.TestCase):
         # Review note 2 follow-up: prove the RUNNING dispatcher persists report_fails after a failed
         # poll with nothing else changed. tick() ends with self.save() unconditionally, so each failed
         # tick must be visible to a fresh D() built from STATEF (simulated restart between ticks).
+        # Review note 1 follow-up: the last good presence snapshot is persisted and restored as held,
+        # so a restart does not lose it and the dashboard does not publish "offline" before the
+        # three-poll threshold is reached.
+        import json
         self.sequence([good_rep(45), None, None, None])
         d, c = self.make_d()
         d.tick()                      # good poll, saved
+        good_at = d.reports["nuc2"]["at"]
         self.assertEqual(disp.D().report_fails.get("nuc2", 0), 0)
         d.tick()                      # failed poll 1: only report_fails changed in this tick
         fresh1 = disp.D()             # real __init__ from STATEF, no manual save()
         self.assertEqual(fresh1.report_fails.get("nuc2"), 1,
                          "tick() must persist report_fails=1 after one failed poll")
+        self.assertIn("nuc2", fresh1.reports,
+                      "restart must restore the last good presence snapshot instead of losing it")
+        self.assertTrue(fresh1.reports["nuc2"].get("held"),
+                        "restored presence snapshot must be marked held (unconfirmed)")
+        self.assertEqual(fresh1.reports["nuc2"]["at"], good_at,
+                         "restored snapshot must keep the real reading time")
         fresh1.review = lambda c: None
         fresh1.tick()                 # failed poll 2 on the rebuilt dispatcher
+        st1 = json.loads((self.tmp / "shared" / "device-router-status.json").read_text(encoding="utf-8"))
+        self.assertNotIn("offline", st1["devices"]["nuc2"],
+                         "second failed poll after restart must not publish offline past the threshold")
+        self.assertIn("45", st1["devices"]["nuc2"],
+                      "dashboard must still show the restored held RAM reading after restart")
         fresh2 = disp.D()
         self.assertEqual(fresh2.report_fails.get("nuc2"), 2,
                          "tick() must persist report_fails=2 after the second failed poll")
+        self.assertIn("nuc2", fresh2.reports,
+                      "second restart must still restore the held snapshot before the threshold")
         self.assertNotIn("nuc2", fresh2.down_since, "two failed polls must not mark the worker down yet")
         fresh2.review = lambda c: None
         fresh2.tick()                 # failed poll 3 on a second rebuild reaches max_fails
+        st2 = json.loads((self.tmp / "shared" / "device-router-status.json").read_text(encoding="utf-8"))
+        self.assertIn("offline", st2["devices"]["nuc2"],
+                      "third failed poll in a row must publish offline")
         fresh3 = disp.D()
         self.assertEqual(fresh3.report_fails.get("nuc2"), 3)
         self.assertIn("nuc2", fresh2.down_since,
                       "counter restored across two restarts must hit max_fails on the third failed tick")
         self.assertNotIn("nuc2", fresh2.reports, "third failed tick marks the worker offline")
+        self.assertNotIn("nuc2", fresh3.reports,
+                         "offline worker must not be restored from STATEF as a held snapshot")
+
+    def test_13_post_launch_probe_failures_use_shared_threshold(self):
+        # Review note 2: a failed post-launch probe must count toward offline_after_failed_polls and
+        # mark the device dead for mid-wait reads, exactly like a failed refresh_reports poll. Three
+        # consecutive failures starting with the post-launch probe mark the worker offline.
+        d, c = self.make_d()
+        old_at = time.time() - 10
+        d.reports = {"nuc2": {"at": old_at, "reading_at": old_at, "ram": 40.0, "worker_alive": True,
+                              "jobs": {}, "pending": []}}
+        d.jobs = {"j0": {"id": "j0", "state": "queued", "queued_at": 1, "difficulty": "easy", "title": "t"}}
+
+        def fake_launch(cfg, j, name):
+            d.jobs["j0"]["state"] = "running"
+            d.jobs["j0"]["device"] = name
+            d.last_launch[name] = time.time()
+            return True
+
+        d.launch = fake_launch
+        self.sequence([None, None, None])
+        d._dispatch_one_at_a_time(c)          # post-launch probe fails: failure 1
+        self.assertEqual(d.report_fails.get("nuc2"), 1,
+                         "failed post-launch probe must increment report_fails")
+        self.assertIn("nuc2", d.dead_polls,
+                      "failed post-launch probe must mark the device dead for mid-wait reads")
+        self.assertIn("nuc2", d.reports, "failure 1 of 3 must hold the snapshot, not go offline")
+        self.assertTrue(d.reports["nuc2"].get("held"))
+        self.assertNotIn("nuc2", d.down_since)
+        d.refresh_reports(c)                  # failure 2
+        self.assertEqual(d.report_fails.get("nuc2"), 2)
+        self.assertIn("nuc2", d.reports, "failure 2 of 3 must still hold the snapshot")
+        d.refresh_reports(c)                  # failure 3 reaches max_fails
+        self.assertEqual(d.report_fails.get("nuc2"), 3)
+        self.assertNotIn("nuc2", d.reports,
+                         "third consecutive failure starting with a post-launch probe marks offline")
+        self.assertIn("nuc2", d.down_since)
 
 
 if __name__ == "__main__":

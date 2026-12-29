@@ -616,6 +616,19 @@ class D:
         self.jobs = st.get("jobs", {})          # id -> job dict
         self.last_launch = st.get("last_launch", {})
         self.reports = {}
+        # Last good presence snapshot per device, persisted by save() and restored here as held so a
+        # restart between ticks does not lose it: the next failed poll holds this snapshot instead of
+        # publishing "offline" before offline_after_failed_polls failures in a row.
+        raw_reports = st.get("reports") or {}
+        if isinstance(raw_reports, dict):
+            for k, v in raw_reports.items():
+                if not isinstance(v, dict):
+                    continue
+                snap = dict(v)
+                if "reading_at" not in snap:
+                    snap["reading_at"] = snap.get("at", 0)
+                snap["held"] = True
+                self.reports[str(k)] = snap
         self.down_since = {}
         self.dead_polls = set()   # devices that failed a poll since start; mid-wait reads skip them
         # Consecutive failed presence polls per device; persisted in STATEF so a restart or rebuild
@@ -667,8 +680,21 @@ class D:
                 pass
 
     def save(self):
+        # Persist the last good presence snapshot per device, marked held: after a restart it is an
+        # unconfirmed reading until a fresh probe succeeds, so can_take keeps settling and a failed
+        # poll holds it instead of dropping the worker straight to offline.
+        reports = {}
+        for k, v in (getattr(self, "reports", None) or {}).items():
+            if not isinstance(v, dict):
+                continue
+            snap = dict(v)
+            if "reading_at" not in snap:
+                snap["reading_at"] = snap.get("at", 0)
+            snap["held"] = True
+            reports[str(k)] = snap
         sj(STATEF, {"jobs": self.jobs, "last_launch": self.last_launch,
-                    "report_fails": getattr(self, "report_fails", {})})
+                    "report_fails": getattr(self, "report_fails", {}),
+                    "reports": reports})
 
     def jstatus(self, j):
         sj(SHARED / j["id"] / "status.json", {k: v for k, v in j.items() if k != "brief_path"})
@@ -1623,6 +1649,58 @@ class D:
                                              "pass_score": pass_score, "min_loops": min_loops})
 
     # ---- main loop ----------------------------------------------------------------------------------------
+    def _max_report_fails(self, c):
+        """Configured consecutive failed presence polls before a worker is marked offline."""
+        return max(1, int(c.get("offline_after_failed_polls", 3) or 3))
+
+    def _note_report_failure(self, name, max_fails):
+        """One failed presence probe, shared by refresh_reports and the post-launch probe.
+
+        Counts the failure, marks the device dead for mid-wait reads, and either marks it offline
+        (down_since + drop the report) once max_fails is reached or keeps the last good snapshot as
+        held so a busy healthy worker is not shown offline. Returns True when marked offline.
+        """
+        fails_all = getattr(self, "report_fails", None)
+        if fails_all is None:
+            fails_all = {}; self.report_fails = fails_all
+        fails_all[name] = fails_all.get(name, 0) + 1
+        dead = getattr(self, "dead_polls", None)
+        if dead is None:
+            dead = set(); self.dead_polls = dead
+        dead.add(name)
+        if fails_all[name] >= max_fails:
+            # Same branch as the reports.pop: down_since (read by the offline requeue and any
+            # down gate) starts only when the worker is actually marked offline, never on poll 1.
+            self.down_since.setdefault(name, time.time())
+            self.reports.pop(name, None)
+            getattr(self, "dropped_reports", set()).discard(name)
+            return True
+        # Hysteresis hold: keep the last good reading so the worker stays shown online through a
+        # slow poll. Never rewrite "at": it stays the real reading time, and the snapshot is marked
+        # held so can_take and job reconciliation treat it as unconfirmed.
+        held = self.reports.get(name)
+        if isinstance(held, dict):
+            if "reading_at" not in held:
+                held["reading_at"] = held.get("at", 0)
+            held["held"] = True
+        return False
+
+    def _note_report_success(self, name, rep):
+        """One good presence probe: reset the failure counter and store the fresh reading."""
+        fails_all = getattr(self, "report_fails", None)
+        if fails_all is None:
+            fails_all = {}; self.report_fails = fails_all
+        fails_all.pop(name, None)
+        self.down_since.pop(name, None)
+        dead = getattr(self, "dead_polls", None)
+        if dead is not None:
+            dead.discard(name)
+        rep.setdefault("reading_at", rep.get("at", time.time()))
+        rep.pop("held", None)
+        getattr(self, "dropped_reports", set()).discard(name)
+        self.reports[name] = rep
+        return rep
+
     def refresh_reports(self, c, names=None, only_alive=False, wait_candidates=False, timeout_s=None):
         """Read live worker reports in parallel (one thread per device, never sequential SSH).
 
@@ -1678,40 +1756,12 @@ class D:
             got = []
         # A single slow or failed SSH poll must not flip a busy but healthy worker to offline: keep the
         # last good report and only mark the device offline after offline_after_failed_polls failures in a row.
-        fails_all = getattr(self, "report_fails", None)
-        if fails_all is None:
-            fails_all = {}; self.report_fails = fails_all
-        max_fails = max(1, int(c.get("offline_after_failed_polls", 3) or 3))
+        max_fails = self._max_report_fails(c)
         for name, rep in got:
             if rep is None:
-                fails_all[name] = fails_all.get(name, 0) + 1
-                dead = getattr(self, "dead_polls", None)
-                if dead is None:
-                    dead = set(); self.dead_polls = dead
-                dead.add(name)
-                if fails_all[name] >= max_fails:
-                    # Same branch as the reports.pop: down_since (read by the offline requeue and any
-                    # down gate) starts only when the worker is actually marked offline, never on poll 1.
-                    self.down_since.setdefault(name, time.time())
-                    self.reports.pop(name, None)
-                    getattr(self, "dropped_reports", set()).discard(name)
-                else:
-                    # Hysteresis hold: keep the last good reading so the worker stays shown online
-                    # through a slow poll. Never rewrite "at": it stays the real reading time, and the
-                    # snapshot is marked held so can_take and job reconciliation treat it as unconfirmed.
-                    held = self.reports.get(name)
-                    if isinstance(held, dict):
-                        if "reading_at" not in held:
-                            held["reading_at"] = held.get("at", 0)
-                        held["held"] = True
+                self._note_report_failure(name, max_fails)
             else:
-                fails_all.pop(name, None)
-                self.down_since.pop(name, None)
-                getattr(self, "dead_polls", set()).discard(name)
-                rep.setdefault("reading_at", rep.get("at", time.time()))
-                rep.pop("held", None)
-                getattr(self, "dropped_reports", set()).discard(name)
-                self.reports[name] = rep
+                self._note_report_success(name, rep)
         return got
 
     def has_live_worker(self, c, include_dropped=False):
@@ -1796,19 +1846,15 @@ class D:
                     placed = True
                     rep = report(name, c["devices"].get(name, {}))  # fresh reading right after the launch
                     if rep:
-                        rep.setdefault("reading_at", rep.get("at", time.time()))
-                        rep.pop("held", None)
-                        self.reports[name] = rep
+                        self._note_report_success(name, rep)
                     else:
-                        # One failed post-launch probe is the same hysteresis hold as refresh_reports:
-                        # keep the old report as-is, never rewrite "at", and mark it held. Its reading_at
-                        # stays before last_launch and held=True, so can_take keeps returning "settling"
-                        # and collect skips the stale jobs snapshot until a fresh probe succeeds.
-                        held = self.reports.get(name)
-                        if isinstance(held, dict):
-                            if "reading_at" not in held:
-                                held["reading_at"] = held.get("at", 0)
-                            held["held"] = True
+                        # A failed post-launch probe goes through the same failure handling as
+                        # refresh_reports: it counts toward offline_after_failed_polls, marks the
+                        # device dead for mid-wait reads, and holds the old snapshot (never rewriting
+                        # "at") until the threshold is reached. Its reading_at stays before
+                        # last_launch and held=True, so can_take keeps returning "settling" and
+                        # collect skips the stale jobs snapshot until a fresh probe succeeds.
+                        self._note_report_failure(name, self._max_report_fails(c))
                     break  # one piece per launch when batching is off; next pass re-checks live RAM
                 failed.add(j["id"])
             if placed:
