@@ -651,7 +651,6 @@ LOCK_STALE_S = float(os.environ.get("ORCH_LOCK_STALE_S", "90"))  # heartbeat sil
 LOCK_HEARTBEAT_MIN_S = 0.05  # smallest heartbeat interval; 0 or a tiny value must never spin _beat
 LOCK_HEARTBEAT_S = max(float(os.environ.get("ORCH_LOCK_HEARTBEAT_S", "5")), LOCK_HEARTBEAT_MIN_S)
 LOCK_CLAIM_TIMEOUT_S = 5.0  # how long a tick waits for a live claim holder before giving up
-LOCK_CLAIM_STALE_S = max(float(os.environ.get("ORCH_LOCK_CLAIM_STALE_S", "30")), 0.2)  # claim older than this is abandoned
 
 
 def _lock_pid_alive(pid) -> bool:
@@ -812,149 +811,72 @@ def _lease_stale(path: Path, info, now: float):
 
 
 class _LeaseClaim:
-    """Short exclusive claim on a sidecar directory beside the lease.
+    """Short exclusive OS lock on a sidecar file beside the lease.
 
     Every mutation of the lease file (create, stale recovery, heartbeat, release) runs
-    inside this claim, so a stale check and the replace that follows it cannot interleave
-    with another waiter or with the holder's own heartbeat. The claim is an atomically
-    created directory holding an owner record (pid, host, time). It is not an OS byte
-    lock, so an inherited or hung file handle can never hold it; a claim whose owner is
-    gone (dead pid on this host) or older than LOCK_CLAIM_STALE_S is cleared and taken
-    over. The directory name is new (".claim.d") so a leftover ".claim" byte-lock file
-    from older versions is ignored rather than inherited.
+    inside this lock. The lock is an OS byte lock (msvcrt.locking on Windows, fcntl.flock
+    on POSIX) on a sidecar file opened non-inheritable, so:
+      - a live holder's claim can never be taken over by another process, however long the
+        holder pauses between its token check and its unlink or replace;
+      - the OS releases the lock when the holder closes it or its process dies, so a
+        crashed holder never blocks later ticks and there is no stale-claim takeover path.
+    The sidecar name is new (".claim.lock") so a leftover ".claim" byte-lock file or
+    ".claim.d" directory from older versions is ignored rather than inherited.
     """
 
     def __init__(self, path: Path, timeout: float = None):
-        self.claim_dir = Path(path).with_name(Path(path).name + ".claim.d")
+        self.claim_path = Path(path).with_name(Path(path).name + ".claim.lock")
         self.timeout = LOCK_CLAIM_TIMEOUT_S if timeout is None else timeout
         self._token = f"{os.getpid()}-{uuid.uuid4().hex}"
+        self._fd = None
         self._held = False
 
     def still_owned(self) -> bool:
-        """True only when the claim directory still carries this holder's token."""
-        try:
-            cur = json.loads((self.claim_dir / "owner.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return False
-        return isinstance(cur, dict) and cur.get("token") == self._token
+        """True only while this object holds the OS claim lock."""
+        return self._held and self._fd is not None
 
-    def _claim_stale(self, now: float):
-        """(stale, reason, observed_token) for the current claim directory.
-
-        observed_token identifies the exact claim that was judged stale, so the
-        reclamation can refuse to remove a newer live claim that replaced it.
-        """
-        try:
-            st = os.stat(self.claim_dir)
-        except FileNotFoundError:
-            return True, "claim vanished", None
-        except OSError:
-            return False, "", None
-        owner = None
-        try:
-            raw = (self.claim_dir / "owner.json").read_text(encoding="utf-8")
-            owner = json.loads(raw)
-        except (OSError, ValueError):
-            owner = None
-        token = owner.get("token") if isinstance(owner, dict) else None
-        if isinstance(owner, dict):
-            pid = owner.get("pid")
-            host = str(owner.get("host") or "")
-            if not host or host.lower() == socket.gethostname().lower():
-                if not _lock_pid_alive(pid):
-                    return True, f"claim owner pid {pid} is not running", token
-            try:
-                age = now - float(owner.get("time") or 0)
-            except (TypeError, ValueError):
-                age = now - st.st_mtime
+    @staticmethod
+    def _try_lock(fd: int):
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
         else:
-            age = now - st.st_mtime  # half-written or owner-less claim: judge by age only
-        if age > LOCK_CLAIM_STALE_S:
-            return True, f"claim is {age:.0f}s old", token
-        return False, "", token
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-    def _clear_stale(self, expected_token=None) -> bool:
-        """Remove the stale claim only if it is still the exact claim that was observed.
-
-        The directory is renamed to a private name first, then its owner token is checked
-        against the observed token. If a newer live claim replaced the stale one in between
-        (the TOCTOU window), the live claim is renamed back and left untouched.
-        """
-        # Re-check that the claim still holds the exact observed token immediately before
-        # renaming it away, so a live claim that appeared after the stale check is left alone.
-        try:
-            pre = json.loads((self.claim_dir / "owner.json").read_text(encoding="utf-8"))
-            pre_token = pre.get("token") if isinstance(pre, dict) else None
-        except (OSError, ValueError):
-            pre_token = None
-        if pre_token != expected_token:
-            return False
-        moved = self.claim_dir.with_name(
-            f".{self.claim_dir.name}.{os.getpid()}.{uuid.uuid4().hex}.stale")
-        try:
-            os.rename(self.claim_dir, moved)
-        except OSError:
-            return False
-        try:
-            owner = json.loads((moved / "owner.json").read_text(encoding="utf-8"))
-            token = owner.get("token") if isinstance(owner, dict) else None
-        except (OSError, ValueError):
-            token = None
-        if token != expected_token or (token is None and (time.time() - moved.stat().st_mtime) <= LOCK_CLAIM_STALE_S):
-            # A different (newer) claim was moved: put it back and never delete it. The slot
-            # is free right after our rename unless another waiter grabbed it, so retry briefly.
-            deadline = time.monotonic() + 1.0
-            while True:
-                try:
-                    os.rename(moved, self.claim_dir)
-                    return False
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        return False
-                    time.sleep(0.005)
-        shutil.rmtree(moved, ignore_errors=True)
-        return True
-
-    def _write_owner(self, d: Path):
-        """Write owner.json complete before it appears at its final name."""
-        text = json.dumps({"pid": os.getpid(), "host": socket.gethostname(),
-                           "token": self._token, "time": time.time()})
-        tmp = d / f".owner.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-        try:
-            tmp.write_text(text, encoding="utf-8")
-            os.replace(str(tmp), str(d / "owner.json"))
-        except OSError:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            raise
+    @staticmethod
+    def _unlock(fd: int):
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
 
     def __enter__(self):
-        self.claim_dir.parent.mkdir(parents=True, exist_ok=True)
+        self.claim_path.parent.mkdir(parents=True, exist_ok=True)
         deadline = time.monotonic() + self.timeout
+        flags = os.O_CREAT | os.O_RDWR
+        if hasattr(os, "O_NOINHERIT"):
+            flags |= os.O_NOINHERIT  # never inherited by a child process
         while True:
+            fd = os.open(str(self.claim_path), flags, 0o600)
             try:
-                os.mkdir(self.claim_dir)
-            except FileExistsError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"lease claim busy: {self.claim_dir}")
-                stale, _reason, seen_token = self._claim_stale(time.time())
-                if stale:
-                    self._clear_stale(seen_token)
-                time.sleep(0.01)
-                continue
-            try:
-                self._write_owner(self.claim_dir)
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"\0")  # msvcrt.locking needs a byte to lock
+                self._try_lock(fd)
             except OSError:
-                # We created this directory ourselves and a fresh owner-less claim is never
-                # taken over (it is younger than LOCK_CLAIM_STALE_S), so it is safe to remove
-                # it now instead of leaving a claim without an owner behind.
-                shutil.rmtree(self.claim_dir, ignore_errors=True)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(f"lease claim busy: {self.claim_dir}")
+                    raise TimeoutError(f"lease claim busy: {self.claim_path}")
                 time.sleep(0.01)
                 continue
+            self._fd = fd
             self._held = True
             return self
 
@@ -962,42 +884,16 @@ class _LeaseClaim:
         if not self._held:
             return False
         self._held = False
-        try:
-            cur = json.loads((self.claim_dir / "owner.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            cur = None
-        if not (isinstance(cur, dict) and cur.get("token") == self._token):
-            return False  # taken over as stale by a successor: leave its claim alone
-        moved = self.claim_dir.with_name(
-            f".{self.claim_dir.name}.{os.getpid()}.{uuid.uuid4().hex}.released")
-        # On Windows a directory rename fails while another process has owner.json open for a
-        # snapshot read, so retry briefly instead of leaking a claim that blocks the next beat.
-        deadline = time.monotonic() + 2.0
-        while True:
+        fd, self._fd = self._fd, None
+        if fd is not None:
             try:
-                os.rename(self.claim_dir, moved)
-                break
-            except FileNotFoundError:
-                return False
+                self._unlock(fd)
             except OSError:
-                if time.monotonic() >= deadline:
-                    # A reader still holds owner.json open (Windows): never leave a fresh-looking
-                    # claim owned by this live pid. Mark it stale immediately so the next claim
-                    # can reclaim it instead of waiting LOCK_CLAIM_STALE_S, then try to remove it.
-                    try:
-                        stale_owner = {"pid": -1, "host": socket.gethostname(),
-                                       "token": self._token, "time": 0}
-                        (self.claim_dir / "owner.json").write_text(json.dumps(stale_owner), encoding="utf-8")
-                    except OSError:
-                        pass
-                    try:
-                        os.utime(self.claim_dir, (0, 0))
-                    except OSError:
-                        pass
-                    shutil.rmtree(self.claim_dir, ignore_errors=True)
-                    return False
-                time.sleep(0.005)
-        shutil.rmtree(moved, ignore_errors=True)
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         return False
 
 

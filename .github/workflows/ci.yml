@@ -95,8 +95,9 @@ jobs:
   orchestrator-tests:
     name: python tests (orchestrator loop)
     # ubuntu-latest, not a Windows runner. The lock-recovery tests are OS-independent:
-    # lease records use socket.gethostname(), the claim lock is an atomic mkdir directory,
-    # and pid liveness falls back to os.kill on POSIX, so these run the same on Windows and Linux.
+    # lease records use socket.gethostname(), the claim lock is an OS byte lock on a sidecar
+    # file (msvcrt on Windows, fcntl.flock on POSIX), and pid liveness falls back to os.kill on
+    # POSIX, so these run the same on Windows and Linux.
     runs-on: ubuntu-latest
     steps:
       - name: Check out
