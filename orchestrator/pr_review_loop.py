@@ -26,7 +26,9 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 STATE_SCHEMA = "hermes-pr-review-loop/1"
@@ -34,6 +36,18 @@ REVIEWERS = ("deepseek", "opus")
 STAGES = ("deepseek_review", "deepseek_fix", "opus_review", "opus_fix", "merge", "done", "blocked")
 MERGE_WAIT_REASONS = frozenset({"draft", "checks not green", "no boss ok on head sha", "merge conflict",
                                 "mergeability unknown"})
+DEFAULT_SLOTS = 4
+MAX_SLOTS = 32
+_STATE_WRITE_LOCK = threading.RLock()
+
+
+def clamp_slots(value):
+    """Reviewer slot count: 1..MAX_SLOTS, default DEFAULT_SLOTS."""
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        n = DEFAULT_SLOTS
+    return max(1, min(MAX_SLOTS, n))
 
 
 def merge_conflict(pr):
@@ -86,6 +100,8 @@ DEFAULT_CONFIG = {
     "require_checks": True,
     "priority_prs": [12, 13, 15, 20, 24, 25, 26, 27, 28],
     "repo": "",
+    "review_slots": DEFAULT_SLOTS,  # independent reviewer slots that run reviews at the same time
+    "limit_cooldown_s": 18000,      # reviewer usage/rate limit: wait for the reset (5 h) instead of burning attempts
 }
 
 
@@ -238,10 +254,20 @@ def load_state(path):
     p = Path(path)
     if not p.exists():
         return empty_state()
+    raw = None
+    for attempt in range(6):
+        try:
+            raw = p.read_text(encoding="utf-8")
+            break
+        except PermissionError as exc:  # Windows: a concurrent os.replace holds the file briefly
+            if attempt == 5:
+                raise StateError(f"state file {p} is unreadable: {exc}") from exc
+            time.sleep(0.02)
+        except (OSError, ValueError) as exc:
+            raise StateError(f"state file {p} is unreadable: {exc}") from exc
     try:
-        raw = p.read_text(encoding="utf-8")
         data = json.loads(raw) if raw.strip() else None
-    except (OSError, ValueError) as exc:
+    except ValueError as exc:
         raise StateError(f"state file {p} is unreadable: {exc}") from exc
     if not isinstance(data, dict) or data.get("schema") != STATE_SCHEMA or not isinstance(data.get("prs"), dict):
         raise StateError(f"state file {p} does not match schema {STATE_SCHEMA}")
@@ -253,9 +279,16 @@ def save_state(path, state, now=None):
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     state["updated_at"] = _iso(now if now is not None else time.time())
-    tmp = p.with_name(p.name + ".tmp")
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(state, indent=2, sort_keys=False), encoding="utf-8")
-    os.replace(tmp, p)
+    for attempt in range(6):
+        try:
+            os.replace(tmp, p)
+            break
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(0.02)  # Windows: a reader holds the target briefly
 
 
 def merge_gate_reason(rec, pr, sha, cfg):
@@ -303,7 +336,10 @@ class PrReviewLoop:
         self.cfg = cfg
         self._clock = now
         self._lock = None
-        self.state = load_state(self.state_path)
+        self._merge_save = False
+        self._active_key = None
+        with _STATE_WRITE_LOCK:
+            self.state = load_state(self.state_path)
 
     # -- clock / helpers -------------------------------------------------
     def _t(self):
@@ -314,6 +350,18 @@ class PrReviewLoop:
         return fn(*args)
 
     def _save(self):
+        if self._merge_save and self._active_key is not None:
+            # Parallel slot mode: only this PR's record is written, merged into the latest
+            # state on disk, so concurrent slots never clobber each other's records.
+            with _STATE_WRITE_LOCK:
+                try:
+                    disk = load_state(self.state_path) if self.state_path.exists() else empty_state()
+                except StateError:
+                    disk = self.state
+                disk["prs"][self._active_key] = self.state["prs"][self._active_key]
+                save_state(self.state_path, disk, now=self._t())
+                self.state = disk
+            return
         save_state(self.state_path, self.state, now=self._t())
 
     def _heartbeat(self, rec=None):
@@ -418,6 +466,53 @@ class PrReviewLoop:
         finally:
             self._lock = None
 
+    def step_one(self, number):
+        """Advance one PR under its own per-PR lock, merge-saving only its record.
+
+        Used by ParallelReviewPool so several PRs advance at the same time without racing
+        each other or a sequential tick (the per-PR lock is separate from the whole-state
+        lock; the state write itself is serialized by _STATE_WRITE_LOCK).
+        """
+        number = int(number)
+        key = str(number)
+        lock_path = str(self.state_path) + f".pr-{number}"
+        try:
+            with StateLock(lock_path, float(self.cfg.get("lock_stale_s") or 7200), self._t) as lock:
+                self._lock = lock
+                self._merge_save = True
+                self._active_key = key
+                try:
+                    with _STATE_WRITE_LOCK:
+                        self.state = load_state(self.state_path) if self.state_path.exists() else empty_state()
+                    rec = self.state["prs"].get(key)
+                    if rec is None:
+                        rec = new_record(self.cfg.get("repo") or "", number)
+                        rec["created_at"] = _iso(self._t())
+                        self.state["prs"][key] = rec
+                    try:
+                        step = self._advance(rec, number)
+                    except Exception as exc:  # keep other PRs moving; this PR records the failure
+                        step = self._block(rec, f"engine error: {type(exc).__name__}: {exc}")
+                    self._save()
+                    return self._summary(rec, step)
+                finally:
+                    self._merge_save = False
+                    self._active_key = None
+                    self._lock = None
+        except LockBusy as exc:
+            step = {"event": "busy", "detail": str(exc)}
+            rec = self.state["prs"].get(key)
+            if rec is None:
+                return {"number": number, "repo": self.cfg.get("repo") or "", "stage": None,
+                        "status": "busy", "head_sha": None, "blocked_reason": None,
+                        "deepseek": None, "opus": None, "merge": None, "step": step}
+            return self._summary(rec, step)
+
+    def tick_parallel(self, numbers, slots=None):
+        """Advance every listed PR at the same time on a pool of reviewer slots."""
+        pool = ParallelReviewPool(self.state_path, self.adapters, self.cfg, slots=slots, now=self._clock)
+        return pool.run(numbers)
+
     def status(self):
         return {"ok": True, "updated_at": self.state.get("updated_at"),
                 "prs": [self._summary(rec, None) for _, rec in sorted(self.state["prs"].items())]}
@@ -502,6 +597,15 @@ class PrReviewLoop:
             rec["lease"] = None
             self._history(rec, "closed", state)
             return {"event": "closed", "detail": state}
+        if rec.get("status") == "waiting_limit":
+            until = float(rec.get("limit_until_ts") or 0)
+            if now < until:
+                return {"event": "limit_wait", "detail": rec.get("limit_until")}
+            rec["status"] = "pending"
+            rec.pop("limit_until_ts", None)
+            rec.pop("limit_until", None)
+            rec.pop("limit_reviewer", None)
+            self._history(rec, "limit_cooldown_over", sha)
         if rec.get("lease") and rec["lease"].get("stage") == rec["stage"] and rec["lease"].get("sha") == sha:
             age = now - float(rec["lease"].get("at") or 0)
             if age < float(self.cfg["stale_lease_s"]):
@@ -566,6 +670,8 @@ class PrReviewLoop:
             res = {"verdict": "error", "why": "review adapter returned no dict"}
         verdict = str(res.get("verdict") or "error").strip().lower()
         got_sha = str(res.get("sha") or "").strip()
+        if verdict == "limit":
+            return self._handle_limit(rec, rv, r, sha, res)
         r["attempts"] += 1
         if verdict in ("pass", "fail"):
             if got_sha.lower() != sha.lower():
@@ -598,6 +704,20 @@ class PrReviewLoop:
             return self._block(rec, f"{rv} review attempts cap ({cfg['max_review_attempts']})")
         rec["status"] = "pending"
         return {"event": f"{rv}_review_error", "detail": r["last_error"]}
+
+    def _handle_limit(self, rec, rv, r, sha, res):
+        """Reviewer usage/rate limit (Sonnet 5.6): wait for the reset, never burn attempts."""
+        cfg = self.cfg
+        now = self._t()
+        r["last_error"] = str(res.get("why") or res.get("detail") or "reviewer limit hit")[:300]
+        cooldown = float(cfg.get("limit_cooldown_s") or 18000)
+        rec["status"] = "waiting_limit"
+        rec["limit_until_ts"] = now + cooldown
+        rec["limit_until"] = _iso(now + cooldown)
+        rec["limit_reviewer"] = rv
+        rec["lease"] = None
+        self._history(rec, f"{rv}_limit", f"waiting until {rec['limit_until']}")
+        return {"event": f"{rv}_limit", "detail": rec["limit_until"]}
 
     def _do_fix(self, rec, number, pr, sha):
         rv = "deepseek" if rec["stage"] == "deepseek_fix" else "opus"
@@ -698,3 +818,188 @@ class PrReviewLoop:
             "merge": {"attempts": rec["merge"]["attempts"], "merged_sha": rec["merge"]["merged_sha"]},
             "step": step,
         }
+
+
+class ParallelReviewPool:
+    """Run PR review steps on a pool of independent reviewer slots at the same time.
+
+    Each slot is a worker thread that advances one PR at a time. Several PRs (and both
+    reviewers of a PR once its turn comes) run concurrently instead of one at a time.
+    Every PR step takes its own per-PR lock file and merge-saves only its own record, so
+    slots never clobber each other's state and the same-SHA, 3-round fix, conflict and
+    limit-wait rules stay exactly as in the sequential tick.
+    """
+
+    def __init__(self, state_path, adapters, config=None, slots=None, now=None):
+        self.state_path = Path(state_path)
+        self.adapters = adapters
+        cfg = dict(DEFAULT_CONFIG)
+        if config:
+            cfg.update(config)
+        self.cfg = cfg
+        self.slots = clamp_slots(slots if slots is not None else cfg.get("review_slots", DEFAULT_SLOTS))
+        self._clock = now
+        self._mu = threading.Lock()
+        self._active = 0
+        self._peak = 0
+        self._free_slots = list(range(self.slots))
+        self.slot_log = []  # (number, slot_id, started_at, ended_at)
+
+    def _t(self):
+        return float(self._clock() if callable(self._clock) else (self._clock if self._clock is not None else time.time()))
+
+    def _run_one(self, number):
+        with self._mu:
+            slot = self._free_slots.pop(0) if self._free_slots else -1
+            self._active += 1
+            self._peak = max(self._peak, self._active)
+            started = self._t()
+        try:
+            loop = PrReviewLoop(self.state_path, self.adapters, self.cfg, now=self._clock)
+            return loop.step_one(number)
+        finally:
+            with self._mu:
+                self._active -= 1
+                if slot >= 0:
+                    self._free_slots.append(slot)
+                self.slot_log.append((int(number), slot, started, self._t()))
+
+    def run(self, numbers):
+        numbers = [int(n) for n in numbers]
+        if not numbers:
+            return {"ok": True, "updated_at": _iso(self._t()), "slots": self.slots,
+                    "peak_active": 0, "prs": []}
+        results = [None] * len(numbers)
+        with ThreadPoolExecutor(max_workers=self.slots) as ex:
+            futs = [(ex.submit(self._run_one, n), i) for i, n in enumerate(numbers)]
+            for fut, i in futs:
+                results[i] = fut.result()
+        return {"ok": True, "updated_at": _iso(self._t()), "slots": self.slots,
+                "peak_active": self._peak, "prs": results}
+
+
+def ready_for_review(pr, rec=None):
+    """True when a PR is ready for a review step to start right now.
+
+    Ready means: open, not a draft, no merge conflict, has a head SHA, and its record is
+    not finished, blocked or waiting out a reviewer limit.
+    """
+    if not isinstance(pr, dict):
+        return False
+    state = str(pr.get("state") or "OPEN").upper()
+    if state != "OPEN" or pr.get("merged") or pr.get("mergedAt"):
+        return False
+    if pr.get("isDraft"):
+        return False
+    if merge_conflict(pr):
+        return False
+    if not str(pr.get("headRefOid") or "").strip():
+        return False
+    if rec:
+        if rec.get("stage") in ("done", "blocked"):
+            return False
+        if rec.get("status") == "waiting_limit":
+            return False
+    return True
+
+
+class ReviewWatcher:
+    """Poll for ready PRs and start each review the moment it becomes ready.
+
+    A scheduled tick runs one pass every few minutes, so a PR that reaches ready-for-qa
+    waits for the next tick. The watcher checks the PR list every poll_seconds and hands
+    each ready PR to a free reviewer slot immediately, so the review starts within one
+    poll interval of the PR becoming ready instead of at the next scheduled tick.
+    """
+
+    def __init__(self, state_path, adapters, config=None, numbers=None, poll_seconds=2.0,
+                 slots=None, now=None):
+        self.state_path = Path(state_path)
+        self.adapters = adapters
+        cfg = dict(DEFAULT_CONFIG)
+        if config:
+            cfg.update(config)
+        self.cfg = cfg
+        self.numbers = [int(n) for n in (numbers if numbers is not None else cfg.get("priority_prs") or [])]
+        self.poll_seconds = max(0.01, float(poll_seconds))
+        self.slots = clamp_slots(slots if slots is not None else cfg.get("review_slots", DEFAULT_SLOTS))
+        self._clock = now
+        self._ex = ThreadPoolExecutor(max_workers=self.slots)
+        self._inflight = {}
+        self._mu = threading.Lock()
+        self.started = []  # (number, started_at)
+
+    def _t(self):
+        return float(self._clock() if callable(self._clock) else (self._clock if self._clock is not None else time.time()))
+
+    def _load_recs(self):
+        with _STATE_WRITE_LOCK:
+            try:
+                state = load_state(self.state_path) if self.state_path.exists() else empty_state()
+            except StateError:
+                state = empty_state()
+        return state.get("prs") or {}
+
+    def _reap(self):
+        with self._mu:
+            done = [n for n, f in self._inflight.items() if f.done()]
+            for n in done:
+                fut = self._inflight.pop(n)
+                try:
+                    fut.result()
+                except Exception:
+                    pass
+
+    def poll_once(self):
+        """One poll: start every ready PR that fits in a free slot. Returns started numbers."""
+        self._reap()
+        recs = self._load_recs()
+        started = []
+        for number in self.numbers:
+            with self._mu:
+                if number in self._inflight or len(self._inflight) >= self.slots:
+                    continue
+            try:
+                pr = self.adapters.get_pr(number)
+            except Exception:
+                continue
+            if not ready_for_review(pr, recs.get(str(number))):
+                continue
+            with self._mu:
+                if number in self._inflight or len(self._inflight) >= self.slots:
+                    continue
+                loop = PrReviewLoop(self.state_path, self.adapters, self.cfg, now=self._clock)
+                fut = self._ex.submit(loop.step_one, number)
+                self._inflight[number] = fut
+                self.started.append((number, self._t()))
+                started.append(number)
+        return started
+
+    def run(self, max_seconds=None, stop_event=None):
+        """Watch until every PR is done/blocked, max_seconds passes, or stop_event is set."""
+        deadline = None if max_seconds is None else self._t() + float(max_seconds)
+        started_all = []
+        try:
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                if deadline is not None and self._t() >= deadline:
+                    break
+                started = self.poll_once()
+                started_all.extend(started)
+                with self._mu:
+                    busy = len(self._inflight)
+                if busy == 0 and not started:
+                    recs = self._load_recs()
+                    if all(recs.get(str(n), {}).get("stage") in ("done", "blocked") for n in self.numbers):
+                        break
+                if stop_event is not None:
+                    stop_event.wait(self.poll_seconds)
+                else:
+                    time.sleep(self.poll_seconds)
+        finally:
+            self.close()
+        return started_all
+
+    def close(self):
+        self._ex.shutdown(wait=True)

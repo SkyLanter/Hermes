@@ -120,6 +120,44 @@ One JSON file, schema `hermes-pr-review-loop/1`:
 - A transient `get_pr` error leaves the PR pending (`get_pr_error`) and is retried on later
   ticks until `max_transient_errors` consecutive failures, which blocks the PR.
 
+## Parallel reviewer slots and immediate start
+
+Reviews used to run one at a time through a single slot (about 3 minutes per PR), and a PR
+that reached ready-for-qa waited for the next scheduled tick. Both are fixed:
+
+- **Parallel slots.** `ParallelReviewPool` runs one worker thread per reviewer slot
+  (`review_slots` in config, default 4, max 32; `--slots N` on the CLI). Each slot advances
+  one PR at a time, so several PRs are reviewed at the same time. Every PR step takes its own
+  per-PR lock file `<state>.pr-<number>.lock` and merge-saves only its own record into the
+  state file under a process-wide write lock, so slots never clobber each other. The
+  sequential `tick()` (whole-state lock `<state>.lock`) is unchanged and still works.
+- **Immediate start.** `ReviewWatcher` polls the PR list every `poll_seconds` (default 2 s)
+  and hands each ready PR (open, not draft, no merge conflict, has a head SHA, record not
+  done/blocked/waiting_limit) to a free slot at once, so a review starts within one poll
+  interval of the PR reaching ready-for-qa instead of at the next tick. `watch` runs the
+  watcher until every PR is done/blocked, `--max-seconds` passes, or Ctrl+C.
+- **Rules kept.** Same head SHA (a head move reroutes to DeepSeek on the new SHA), the
+  3-round fix rule, the conflict rule (a conflicting PR waits, never merges), and the
+  Sonnet 5.6 rate-limit fallback: a reviewer `verdict: "limit"` puts the PR in
+  `waiting_limit` for `limit_cooldown_s` (default 18000 s = 5 h) without burning attempts,
+  and `limit_fallback_reviewer` (a key in `reviewers`) can be used when the primary
+  reviewer hits its limit.
+
+```python
+from pr_review_loop import PrReviewLoop, ParallelReviewPool, ReviewWatcher
+loop = PrReviewLoop(state_path, adapters, config)
+loop.tick_parallel([12, 13, 14, 15], slots=4)   # 4 PRs reviewed at the same time
+watcher = ReviewWatcher(state_path, adapters, config, numbers=[12, 13], poll_seconds=2.0, slots=4)
+watcher.run(max_seconds=600)                    # starts each review the moment its PR is ready
+```
+
+CLI:
+
+```
+python orchestrator/pr_review_loop_cli.py tick  --repo SkyLanter/Hermes --state <state.json> --prs 12,13 --slots 4
+python orchestrator/pr_review_loop_cli.py watch --repo SkyLanter/Hermes --state <state.json> --prs 12,13 --slots 4 --poll-seconds 2
+```
+
 ## Invocation contract
 
 Run from the repo root (Python 3.10+, `gh` authenticated on the orchestrator host):
@@ -136,11 +174,16 @@ python orchestrator/pr_review_loop_cli.py status --state <state.json>
 python orchestrator/pr_review_loop_cli.py reset  --state <state.json> --pr 12
 ```
 
-- `tick`: one step per listed PR. Run it on a loop (cron or orchestrator tick, every
-  1 to 5 minutes) until every PR is `done` or `blocked`. stdout is one JSON object
-  with `prs: [{number, stage, status, head_sha, blocked_reason, deepseek, opus, merge, step}]`
-  and `blocked: [numbers]`. Exit code 0 = no PR blocked, 2 = at least one PR blocked,
-  1 = usage, config, state or gh error (JSON `{"ok": false, "error": "..."}`).
+- `tick`: one step per listed PR, in parallel across `--slots N` reviewer slots (default
+  `review_slots` = 4; `--slots 1` keeps the old sequential pass). Run it on a loop (cron or
+  orchestrator tick, every 1 to 5 minutes) until every PR is `done` or `blocked`. stdout is
+  one JSON object with `prs: [{number, stage, status, head_sha, blocked_reason, deepseek,
+  opus, merge, step}]`, `blocked: [numbers]`, `slots` and `peak_active`. Exit code 0 = no PR
+  blocked, 2 = at least one PR blocked, 1 = usage, config, state or gh error
+  (JSON `{"ok": false, "error": "..."}`).
+- `watch`: poll for ready PRs every `--poll-seconds` (default 2) and start each review the
+  moment its PR is ready, on `--slots N` slots. Runs until every PR is done/blocked or
+  `--max-seconds` passes. Same JSON shape plus `started: [numbers]`.
 - `plan`: read-only. Lists which of the requested priority PRs are open and their
   head SHAs; the repo workflow `.github/workflows/pr-review-loop.yml` calls this on
   PR events and workflow_dispatch.
@@ -153,6 +196,7 @@ The same loop is callable as a library (unit tests use this):
 from pr_review_loop import PrReviewLoop
 loop = PrReviewLoop(state_path, adapters, config, now=time.time)
 loop.tick([12, 13])          # returns {"ok": True, "prs": [...]}
+loop.tick_parallel([12, 13], slots=4)   # same, on 4 reviewer slots at once
 loop.status()                # read-only view
 loop.reset(12)               # manual unblock
 ```
@@ -162,7 +206,7 @@ Adapter object contract (methods the engine calls):
 | Method | Returns |
 | --- | --- |
 | `get_pr(number)` | `{number, title, state, isDraft, headRefOid, merged, checks: [{name, conclusion}], boss_ok, boss_ok_sha}` |
-| `review(reviewer, number, sha, pr)` | `{verdict: "pass"\|"fail"\|"error", sha: <reviewed sha>, detail, why}` |
+| `review(reviewer, number, sha, pr)` | `{verdict: "pass"\|"fail"\|"error"\|"limit", sha: <reviewed sha>, detail, why}` |
 | `fix(reviewer, number, sha, notes, pr)` | `{pushed: bool, new_sha, error}` (raise `FixerUnavailable` if no fixer) |
 | `merge(number, sha, pr)` | `{merged: bool, merge_sha, error}` |
 | `report(payload)` | appended once per `merged` or `blocked` event |
