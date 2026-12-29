@@ -506,6 +506,25 @@ class TickTests(Base):
         self.assertEqual(self.state()["pending"], {})
         self.assertEqual(len(launch.calls), 1)
 
+    def test_tick_abort_stops_before_next_launch(self):
+        launch = Launcher()
+        for n in (26, 24):
+            hook.on_pr_opened(self.state_root, self.entry(n), repo_dir=self.root, roster=self.roster,
+                              config=self.config, launcher=launch, sha_lookup=lambda repo, n: "",
+                              info_lookup=self.no_info, now=2000)
+        calls = {"n": 0}
+
+        def abort():
+            calls["n"] += 1
+            if calls["n"] > 1:
+                raise RuntimeError("lease lost")
+
+        with self.assertRaises(RuntimeError):
+            hook.tick(self.state_root, repo_dir=self.root, roster=self.roster, config=self.config,
+                      launcher=launch, now=2100, retry_backoff_s=10,
+                      sha_lookup=lambda repo, n: SHA, info_lookup=self.no_info, abort=abort)
+        self.assertEqual(len(launch.calls), 1, "abort must stop the second launch")
+
     def test_tick_skips_alive_process_and_final_rc(self):
         launch = Launcher()
         hook.on_pr_opened(self.state_root, self.pr(12), repo_dir=self.root, roster=self.roster,
@@ -1048,7 +1067,7 @@ class WiringTests(unittest.TestCase):
         self.assertIn("import review_loop_hook", src)
         self.assertIn("review_loop_hook.on_pr_opened(root, new_pr, log=log)", src)
         self.assertIn("review_loop_hook.on_job_done(root, plan, log=log)", src)
-        self.assertIn("review_loop_hook.tick(root, log=log)", src)
+        self.assertIn("review_loop_hook.tick(root, log=log, abort=abort_check)", src)
 
     def test_hook_module_imports_and_exports(self):
         for name in ("on_pr_opened", "on_job_done", "tick", "trigger_review_loop", "is_priority_pr",

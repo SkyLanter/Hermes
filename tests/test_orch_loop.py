@@ -324,7 +324,9 @@ class EndToEndTests(LoopCase):
         brief = self.root / "test-queue" / (stem + ".md")
         self.assertTrue(brief.exists())
         self.assertIn("FILES YOU OWN: thing.txt", brief.read_text(encoding="utf-8"))
-        self.assertTrue(self.wait_for(lambda: "LOOP wake tick" in self.log_text(), 3.0), self.log_text())
+        # The wake tick line is logged after the tick finishes, so allow the full 15 s budget
+        # instead of 3 s: on a busy host one tick can take several seconds.
+        self.assertTrue(self.wait_for(lambda: "LOOP wake tick" in self.log_text(), 15.0), self.log_text())
         hb2 = orch_loop.read_json(self.od / "orch-loop-heartbeat.json")
         self.assertGreaterEqual(hb2["ticks"], 1)
         self.assertEqual(hb2["last_tick_rc"], 0)

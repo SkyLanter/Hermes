@@ -127,6 +127,8 @@ def dispatch_open(queue, workers, room, start, log=None, now=None):
             try:
                 start(host, item)
             except Exception as exc:
+                if any(c.__name__ == "_LeaseLost" for c in type(exc).__mro__):
+                    raise  # the tick no longer owns the orchestrator lease: stop dispatching
                 if log:
                     try:
                         log(f"DISPATCH ERROR {host} {type(exc).__name__}")
@@ -306,6 +308,8 @@ def hyper_tick(snap, wake_st, now, queue, workers, room, start, provs, route_st,
                 state = wf_state if wf_state is not None else wake_st.setdefault("workflow", {})
                 result = wf.run_tick(prs, plans or [], sigs or {}, state, wf_ops, checks_for, now, report=report)
     except Exception as exc:
+        if getattr(exc, "_lease_lost", False):
+            raise  # a lease-lost abort must stop the tick, never be swallowed
         workflow_error = type(exc).__name__
         result = {"error": workflow_error}
         _say(report, "WORKFLOW ERROR " + workflow_error)

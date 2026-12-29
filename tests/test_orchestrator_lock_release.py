@@ -37,37 +37,38 @@ DECISION = {"reason": "one atomic single-file change", "atomic": True,
                            "kind": "review", "phase": 2, "needs": [1], "check": True,
                            "owns": ["qa/check/"]}]}
 
-# Owns its lock with plain OS calls, writes a ready file, sleeps until told to exit.
+# Owns the lock by writing the lease record (pid, host, token, time) and keeps it until exit.
+# The orchestrator lock is a JSON lease, not an OS byte lock: a foreign holder just writes the
+# lease file with its own live pid; a dead pid or an old heartbeat lets the next tick recover.
 HOLDER_SLEEP = """
-import os, sys, time
+import json, os, socket, sys, time
 lock, ready, hold_s = sys.argv[1], sys.argv[2], float(sys.argv[3])
-fh = open(lock, "a+")
-fh.seek(0)
-if os.name == "nt":
-    import msvcrt
-    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-else:
-    import fcntl
-    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+info = {"pid": os.getpid(), "host": socket.gethostname(), "token": "external-holder",
+        "started": time.time(), "heartbeat": time.time()}
+tmp = lock + ".holder.tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps(info))
+os.replace(tmp, lock)
 open(ready, "w").close()
 end = time.monotonic() + hold_s
 while time.monotonic() < end:
     time.sleep(0.02)
-fh.close()
+try:
+    os.unlink(lock)
+except OSError:
+    pass
 """
 
-# Same, but waits on stdin EOF and is then hard-killed by the test (crash leftover).
+# Same, but waits until hard-killed by the test (crash leftover: lease file left with a dead pid).
 HOLDER_UNTIL_KILLED = """
-import os, sys, time
+import json, os, socket, sys, time
 lock, ready = sys.argv[1], sys.argv[2]
-fh = open(lock, "a+")
-fh.seek(0)
-if os.name == "nt":
-    import msvcrt
-    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-else:
-    import fcntl
-    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+info = {"pid": os.getpid(), "host": socket.gethostname(), "token": "external-holder",
+        "started": time.time(), "heartbeat": time.time()}
+tmp = lock + ".holder.tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps(info))
+os.replace(tmp, lock)
 open(ready, "w").close()
 while True:
     time.sleep(0.1)
@@ -113,6 +114,7 @@ class LockReleaseCase(unittest.TestCase):
         code = ("import json; print(json.dumps(" + repr(DECISION) + "))")
         env = dict(os.environ)
         env["PYTHONPATH"] = str(STUBS)
+        env["ORCH_LOCK_STALE_S"] = "3600"  # live holder must be respected regardless of the default window
         p = subprocess.Popen([sys.executable, str(ORCH), "--root", str(self.root), "--manager-cmd",
                               json.dumps([sys.executable, "-c", code]), "--manager-timeout", "30"],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)

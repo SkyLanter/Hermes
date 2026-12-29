@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 r"""The ONE orchestrator (manager, not a worker). v4 TEST COPY (host-agnostic placement + mismatch detection).
 
-One run: take the OS lock, read the inbox, ask a DeepSeek V4.1 Flash 1214 manager how many subagents
+One run: take the lease lock (stale-holder recovery), read the inbox, ask a DeepSeek V4.1 Flash 1214 manager how many subagents
 each instruction needs, save the plan, write the briefs, collect states + verify result.md content, then exit.
 Placement on NUC 2 / NUC 3 belongs to the device router; the orchestrator never picks a device.
 
 Live mode needs BOTH --live-queue and <root>/ALLOW-LIVE-QUEUE. Without it everything stays under <root>.
 """
-import argparse, datetime, fnmatch, hashlib, importlib.util, json, os, random, re, subprocess, sys, time
+import argparse, datetime, fnmatch, hashlib, importlib.util, json, os, random, re, shutil, socket, subprocess, sys, threading, time, uuid
 from pathlib import Path
 
 LIVE_QUEUE = Path(r"C:\AI\shared\jobs\queue")
@@ -640,21 +640,618 @@ def add_event(root: Path, wid: str, state: str, note: str = ""):
         f.write(json.dumps({"at": now_s(), "work_id": wid, "state": state, "note": note[:300]}) + "\n")
 
 
-def acquire_lock(path: Path):
-    """OS byte lock: released by Windows when the process dies, so there is no stale-lock guessing."""
-    fh = open(path, "a+")
+# ---- orchestrator lease lock with stale-holder recovery ----
+# An OS byte lock on Windows stays held while any process still has the lock file open
+# (for example a child that inherited the handle), so a dead or hung owner can block every
+# later tick forever. The lock is therefore a small JSON lease: the holder refreshes a
+# heartbeat while it runs, and a waiter takes the lease over when the recorded owner pid is
+# gone or its heartbeat is older than LOCK_STALE_S. A live, fresh holder is still respected,
+# so there is still only ONE orchestrator tick at a time.
+LOCK_STALE_S = float(os.environ.get("ORCH_LOCK_STALE_S", "90"))  # heartbeat silence that marks a lease stale
+LOCK_HEARTBEAT_MIN_S = 0.05  # smallest heartbeat interval; 0 or a tiny value must never spin _beat
+LOCK_HEARTBEAT_S = max(float(os.environ.get("ORCH_LOCK_HEARTBEAT_S", "5")), LOCK_HEARTBEAT_MIN_S)
+LOCK_CLAIM_TIMEOUT_S = 5.0  # how long a tick waits for a live claim holder before giving up
+
+
+def _lock_pid_alive(pid) -> bool:
+    """True when pid is a running process. Unknown or unreadable ownership counts as alive."""
     try:
-        fh.seek(0)
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                # 87 = ERROR_INVALID_PARAMETER: the PID is gone. Access denied means an unknown live holder.
+                return ctypes.get_last_error() != 87
+            try:
+                code = wintypes.DWORD()
+                ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+                return bool(ok) and code.value == 259  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+
+def _lease_read_checked(path: Path):
+    """(info, unreadable): the lease record, or None when missing, empty or legacy.
+
+    unreadable is True only when the read failed with an OSError other than a missing file
+    (for example a transient Windows sharing violation), so callers can retry instead of
+    treating a live lease as gone.
+    """
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    except FileNotFoundError:
+        return None, False
+    except OSError:
+        return None, True
+    if not raw:
+        return None, False
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None, False
+    return (data if isinstance(data, dict) else None), False
+
+
+def _lease_read(path: Path):
+    """The lease record, or None when missing, empty, legacy or unreadable."""
+    return _lease_read_checked(path)[0]
+
+
+def _lease_write(path: Path, info: dict, expect_token=None):
+    """Replace the lease record atomically when possible, in place when a stale holder holds the file open.
+
+    Caller holds the claim lock. When expect_token is given, the in-place fallback re-reads the
+    record it is about to overwrite and refuses to write if the token changed, so a recovery
+    or heartbeat can never clobber a successor's lease.
+    """
+    text = json.dumps(info)
+    if expect_token is not None:
+        if not path.exists():
+            raise FileNotFoundError(str(path))
+        cur = _lease_read(path)
+        if not isinstance(cur, dict) or cur.get("token") != expect_token:
+            raise OSError("lease changed before write")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    try:
+        if expect_token is not None:
+            cur = _lease_read(path)
+            if not isinstance(cur, dict) or cur.get("token") != expect_token:
+                raise OSError("lease changed before replace")
+        os.replace(tmp, path)
+    except OSError:
+        if not path.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+        try:
+            if expect_token is not None:
+                cur = _lease_read(path)
+                if not isinstance(cur, dict) or cur.get("token") != expect_token:
+                    raise OSError("lease changed before in-place write")
+            with open(path, "r+", encoding="utf-8") as fh:
+                fh.seek(0)
+                fh.write(text)
+                fh.truncate()
+                fh.flush()
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _lease_create(path: Path, info: dict) -> bool:
+    """Atomically create the lease file. False when it already exists."""
+    try:
+        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False
+    except OSError as e:
+        if getattr(e, "errno", None) == 17:  # EEXIST (Windows errno for a file that exists)
+            return False
+        raise
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(info))
+    return True
+
+
+def _lease_stale(path: Path, info, now: float):
+    """(stale, reason): a lease is stale when its owner pid is gone or its heartbeat is too old."""
+    if info is None:
+        # Legacy or half-written lock file: only its age can be judged.
+        try:
+            age = now - path.stat().st_mtime
+        except OSError:
+            return True, "lock file vanished"
+        if age > LOCK_STALE_S:
+            return True, f"lock file has no owner record and is {age:.0f}s old"
+        return False, ""
+    if info.get("released"):
+        return True, "lease was released"
+    pid = info.get("pid")
+    host = str(info.get("host") or "")
+    if not host or host.lower() == socket.gethostname().lower():
+        if not _lock_pid_alive(pid):
+            return True, f"owner pid {pid} is not running"
+    try:
+        beat = float(info.get("heartbeat") or info.get("started") or 0)
+    except (TypeError, ValueError):
+        beat = 0.0
+    beat = min(beat, now)  # a clock-skewed future heartbeat must not extend the stale window
+    age = now - beat
+    if age > LOCK_STALE_S:
+        return True, f"owner pid {pid} heartbeat is {age:.0f}s old"
+    return False, ""
+
+
+class _LeaseClaim:
+    """Short exclusive OS lock on a sidecar file beside the lease.
+
+    Every mutation of the lease file (create, stale recovery, heartbeat, release) runs
+    inside this lock. The lock is an OS byte lock (msvcrt.locking on Windows, fcntl.flock
+    on POSIX) on a sidecar file opened non-inheritable, so:
+      - a live holder's claim can never be taken over by another process, however long the
+        holder pauses between its token check and its unlink or replace;
+      - the OS releases the lock when the holder closes it or its process dies, so a
+        crashed holder never blocks later ticks and there is no stale-claim takeover path.
+    The sidecar name is new (".claim.lock") so a leftover ".claim" byte-lock file or
+    ".claim.d" directory from older versions is ignored rather than inherited.
+    """
+
+    def __init__(self, path: Path, timeout: float = None):
+        self.claim_path = Path(path).with_name(Path(path).name + ".claim.lock")
+        self.timeout = LOCK_CLAIM_TIMEOUT_S if timeout is None else timeout
+        self._token = f"{os.getpid()}-{uuid.uuid4().hex}"
+        self._fd = None
+        self._held = False
+
+    def still_owned(self) -> bool:
+        """True only while this object holds the OS claim lock."""
+        return self._held and self._fd is not None
+
+    @staticmethod
+    def _try_lock(fd: int):
         if os.name == "nt":
             import msvcrt
-            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    @staticmethod
+    def _unlock(fd: int):
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+    def __enter__(self):
+        self.claim_path.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + self.timeout
+        flags = os.O_CREAT | os.O_RDWR
+        if hasattr(os, "O_NOINHERIT"):
+            flags |= os.O_NOINHERIT  # never inherited by a child process
+        while True:
+            fd = os.open(str(self.claim_path), flags, 0o600)
+            try:
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"\0")  # msvcrt.locking needs a byte to lock
+                self._try_lock(fd)
+            except OSError:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"lease claim busy: {self.claim_path}")
+                time.sleep(0.01)
+                continue
+            self._fd = fd
+            self._held = True
+            return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if not self._held:
+            return False
+        self._held = False
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            try:
+                self._unlock(fd)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return False
+
+
+def _lease_moved_name(path: Path, tag: str) -> Path:
+    return path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.{tag}")
+
+
+def _lease_relink(moved: Path, path: Path) -> bool:
+    """Put a moved lease record back without clobbering a newer lease already at path.
+
+    Returns True when the moved record is back at path (or a newer lease already sits
+    there and the moved copy is left alone), False when it could not be placed and was
+    kept aside rather than deleted.
+    """
+    try:
+        os.link(str(moved), str(path))
     except OSError:
-        fh.close()
-        return None
-    return fh
+        if path.exists():
+            # A newer lease is already in place: never overwrite or unlink it, drop our stale copy.
+            try:
+                moved.unlink()
+            except OSError:
+                pass
+            return True
+        # Never clobber a lease that appeared between the exists() check and the write:
+        # create the destination atomically with O_EXCL and copy the record into it.
+        try:
+            dst_fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except OSError:
+            return False  # leave the moved copy on disk instead of losing the record
+        try:
+            with os.fdopen(dst_fd, "wb") as out:
+                out.write(moved.read_bytes())
+        except OSError:
+            return False
+    try:
+        moved.unlink()
+    except OSError:
+        pass
+    return True
+
+
+_REFRESH_OK = "ok"      # heartbeat written
+_REFRESH_LOST = "lost"  # the lease no longer holds our token (or is gone): another tick owns it
+_REFRESH_ERROR = "error"  # transient I/O failure: keep beating and retry on the next interval
+
+
+def _lease_refresh_in_place(path: Path, token: str) -> str:
+    """Token-verified heartbeat rewrite without renaming the lease file.
+
+    Caller holds the claim lock, so no other claim-holder can interleave. Used when the lease
+    file cannot be renamed or replaced, for example a legacy tick that still holds the file
+    open without delete sharing on Windows. Returns _REFRESH_OK, _REFRESH_LOST or _REFRESH_ERROR.
+    """
+    cur = None
+    for attempt in range(3):
+        try:
+            raw = path.read_text(encoding="utf-8", errors="replace").strip()
+        except FileNotFoundError:
+            return _REFRESH_LOST
+        except OSError:
+            return _REFRESH_ERROR
+        try:
+            cur = json.loads(raw) if raw else None
+        except ValueError:
+            cur = None
+        if isinstance(cur, dict) or attempt == 2:
+            break
+        time.sleep(0.02)  # a concurrent in-place write can be seen half-written; retry briefly
+    if not isinstance(cur, dict) or cur.get("token") != token:
+        return _REFRESH_LOST
+    info = dict(cur)
+    info["heartbeat"] = time.time()
+    text = json.dumps(info)
+    try:
+        with open(path, "r+", encoding="utf-8") as fh:
+            fh.seek(0)
+            fh.write(text)
+            fh.truncate()
+            fh.flush()
+    except FileNotFoundError:
+        return _REFRESH_LOST
+    except OSError:
+        return _REFRESH_ERROR
+    return _REFRESH_OK
+
+
+def _lease_refresh_if_token(path: Path, token: str) -> str:
+    """Heartbeat update that only touches a lease still holding token, atomically.
+
+    Caller holds the claim lock, so no other claim-holder can interleave between the token
+    check and the write. The lease is never renamed away: the refreshed record is written to
+    a temp file and moved over the lease, so a crash leaves either the old record or the new
+    one, never a missing lease. When the file cannot be replaced (a legacy process holds it
+    open without delete sharing on Windows), a token-verified in-place rewrite is used.
+    Returns _REFRESH_OK, _REFRESH_LOST (token mismatch or lease gone) or _REFRESH_ERROR
+    (I/O failure, so the caller retries on the next beat instead of giving the lease up).
+    """
+    cur, unreadable = _lease_read_checked(path)
+    if unreadable:
+        return _REFRESH_ERROR
+    if cur is None:
+        if not path.exists():
+            return _REFRESH_LOST
+        return _lease_refresh_in_place(path, token)
+    if cur.get("token") != token or cur.get("released"):
+        return _REFRESH_LOST
+    info = dict(cur)
+    info["heartbeat"] = time.time()
+    try:
+        _lease_write(path, info, expect_token=token)
+    except FileNotFoundError:
+        return _REFRESH_LOST
+    except OSError:
+        return _REFRESH_ERROR
+    return _REFRESH_OK
+
+
+def _lease_release_if_token(path: Path, token: str) -> bool:
+    """Release the lease only when it still holds token.
+
+    Caller holds the claim lock, so the token check and the unlink cannot interleave with
+    another claim-holder. A successor's lease is never touched. When a legacy handle still
+    holds the file open without delete sharing the unlink fails; the record is then marked
+    released in place (same token) so the next acquire treats it as stale at once instead of
+    seeing this process's live pid and fresh heartbeat as a live holder.
+    """
+    cur, unreadable = _lease_read_checked(path)
+    if unreadable or not isinstance(cur, dict) or cur.get("token") != token:
+        return False
+    try:
+        path.unlink()
+    except OSError:
+        info = dict(cur)
+        info["released"] = True
+        try:
+            _lease_write(path, info, expect_token=token)
+        except OSError:
+            return False
+        return True
+    return True
+
+
+def _lease_owned(path: Path, token: str) -> bool:
+    """Token-verified read of the live lease, done under the claim lock.
+
+    A transient read failure is retried briefly and then raised as OSError so the caller
+    keeps its last known state; only a missing lease or a different token counts as lost.
+    """
+    with _LeaseClaim(path) as claim:
+        if not claim.still_owned():
+            return False
+        for attempt in range(3):
+            cur, unreadable = _lease_read_checked(path)
+            if not unreadable:
+                break
+            if attempt < 2:
+                time.sleep(0.02)
+        if unreadable:
+            raise OSError("lease record unreadable")
+        return bool(cur and cur.get("token") == token and not cur.get("released"))
+
+
+class _LeaseLock:
+    """Held lease: refreshes its heartbeat in the background and releases only its own record."""
+
+    def __init__(self, path: Path, token: str):
+        self.path = Path(path)
+        self.token = token
+        self.lost = False
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._beat, name="orchestrator-lock-heartbeat", daemon=True)
+        self._thread.start()
+
+    def _beat(self):
+        interval = max(LOCK_HEARTBEAT_S, LOCK_HEARTBEAT_MIN_S)
+        while not self._stop.wait(interval):
+            try:
+                with _LeaseClaim(self.path) as claim:
+                    if not claim.still_owned():
+                        continue
+                    status = _lease_refresh_if_token(self.path, self.token)
+                if status == _REFRESH_LOST:
+                    self.lost = True  # another tick recovered the lease; stop writing over it
+                    return
+                # _REFRESH_ERROR is a transient I/O failure: keep the lease and retry next beat.
+            except (OSError, TimeoutError):
+                pass
+
+    def close(self):
+        self._stop.set()
+        if self._thread.is_alive() and self._thread is not threading.current_thread():
+            self._thread.join(timeout=1.0)
+        try:
+            with _LeaseClaim(self.path) as claim:
+                if claim.still_owned():
+                    _lease_release_if_token(self.path, self.token)
+        except (OSError, TimeoutError):
+            pass
+
+    def held(self) -> bool:
+        """True only while the live lease still holds our token.
+
+        Marks self.lost and returns False once another tick recovered the lease, so a
+        production tick can stop before its next state change or dispatch.
+        """
+        if self.lost:
+            return False
+        try:
+            ok = _lease_owned(self.path, self.token)
+        except (OSError, TimeoutError):
+            return True  # claim briefly busy: keep last known state, retry on next check
+        if not ok:
+            self.lost = True
+            return False
+        return True
+
+
+class _LeaseLost(RuntimeError):
+    _lease_lost = True
+    """The tick no longer owns the orchestrator lease: stop before any further side effect."""
+
+
+def _check_abort(abort):
+    """Raise _LeaseLost when the abort callback (typically lock.held) reports the lease lost."""
+    if abort is not None and not abort():
+        raise _LeaseLost("orchestrator lease lost: another tick took over the lock")
+
+
+def _lease_abort(lock):
+    """abort callback for a lease lock, or None for a simple/fake lock without held()."""
+    held = getattr(lock, "held", None)
+    return held if callable(held) else None
+
+
+def _lease_abort_raiser(abort):
+    """Callable that raises _LeaseLost when abort reports the lease lost, else returns None."""
+    def check():
+        _check_abort(abort)
+    return check
+
+
+def _legacy_byte_lock_held(path: Path) -> bool:
+    """True when another live process still holds the OLD OS byte lock on the lock file.
+
+    The old acquire_lock took msvcrt.locking(fd, LK_NBLCK, 1) on byte 0 and CPython opened the
+    file without FILE_SHARE_DELETE. A live old-version tick keeps that byte lock mandatory, so
+    it is a live holder and must be respected. When the old process dies the byte lock is
+    released even if an inherited handle still keeps the file open (blocking rename/replace);
+    that is the stale case the in-place recovery handles. Returns False on non-Windows hosts.
+    """
+    if os.name != "nt":
+        return False
+    try:
+        import msvcrt
+        with open(path, "r+b") as fh:
+            fh.seek(0)
+            try:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return True  # a live process holds the old byte lock
+            try:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            return False
+    except OSError:
+        return True  # unreadable/hostile handle: treat as a live holder rather than stealing
+
+
+def acquire_lock(path: Path, log=None):
+    """Take the orchestrator lease. Returns a handle, or None while a live fresh holder has it.
+
+    A stale lease (owner pid gone, or heartbeat older than LOCK_STALE_S) is recovered under
+    the sidecar claim lock: the stale check, the replace and the token-verified read-back
+    all happen inside the lock, so only one waiter recovering the same stale lease can win
+    and a live holder's record is never overwritten.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if log is None:
+        def log(msg, _p=path):
+            try:
+                with (_p.parent / "orchestrator.log").open("a", encoding="utf-8") as fh:
+                    fh.write(f"{now_s()} {msg}\n")
+            except OSError:
+                pass
+            try:
+                print(msg)
+            except OSError:
+                pass
+    token = f"{os.getpid()}-{uuid.uuid4().hex}"
+    for _ in range(4):
+        try:
+            with _LeaseClaim(path) as claim:
+                if not claim.still_owned():
+                    return None  # our claim was reclaimed as stale before we touched the lease
+                now = time.time()
+                info = {"pid": os.getpid(), "host": socket.gethostname(), "token": token,
+                        "started": now, "heartbeat": now}
+                if _lease_create(path, info):
+                    return _LeaseLock(path, token)
+                if not path.exists():
+                    continue  # released between create and read: try again
+                current = _lease_read(path)
+                # The stale check and the write both happen inside this claim, so no other
+                # waiter or heartbeat can interleave between them.
+                stale, reason = _lease_stale(path, current, time.time())
+                if not stale:
+                    return None
+                if not claim.still_owned():
+                    return None
+                if current is None and _legacy_byte_lock_held(path):
+                    # A live old-version tick still owns the OLD OS byte lock. It is a live
+                    # holder, not a stale lock: respect it and never try to steal it.
+                    if log is not None:
+                        log("orchestrator lock is byte-locked by a live old-version tick; respecting it")
+                    return None
+                expect = current.get("token") if isinstance(current, dict) else None
+                try:
+                    _lease_write(path, info, expect_token=expect)
+                except OSError as e:
+                    if log is not None:
+                        log(f"could not recover stale orchestrator lock ({reason}): {type(e).__name__}: {e}")
+                    return None
+            # Re-read through the token-verified operation rather than trusting a plain read-back.
+            try:
+                owned = _lease_owned(path, token)
+            except (OSError, TimeoutError):
+                # Could not verify ownership: release the record we just wrote so it never
+                # sits fresh on disk blocking later ticks.
+                try:
+                    with _LeaseClaim(path) as claim:
+                        if claim.still_owned():
+                            _lease_release_if_token(path, token)
+                except (OSError, TimeoutError):
+                    pass
+                if log is not None:
+                    log("could not verify recovered orchestrator lock; released it")
+                return None
+            if owned:
+                if log is not None:
+                    log(f"recovered stale orchestrator lock ({reason}) and took over")
+                return _LeaseLock(path, token)
+            # Not verified (another waiter won or the claim was lost): release our record if it
+            # is still on disk so it never sits fresh and blocks later ticks.
+            try:
+                with _LeaseClaim(path) as claim:
+                    if claim.still_owned():
+                        _lease_release_if_token(path, token)
+            except (OSError, TimeoutError):
+                pass
+            return None  # another waiter won the recovery race
+        except (OSError, TimeoutError) as e:
+            if log is not None:
+                log(f"could not take orchestrator lock claim: {type(e).__name__}: {e}")
+            return None
+    return None
 
 
 # A tick that finds the lock busy waits for the holder instead of exiting: a handoff that lands
@@ -1896,9 +2493,10 @@ def due(item: Path, conf: Path) -> bool:
     return time.time() >= float(w.get("next_at", 0)) or changed > float(w.get("at", 0))
 
 
-def send_reports(root: Path, log, cache=None, note=None):
+def send_reports(root: Path, log, cache=None, note=None, abort=None):
     """Never raises: reporting must not break the orchestrator. Appends to the vault note only."""
     try:
+        _check_abort(abort)
         try:
             hyper_proactive.emit_merged_reports(root / "orchestrator", root / "orchestrator" / "prs.json", log)
         except Exception:
@@ -1907,6 +2505,7 @@ def send_reports(root: Path, log, cache=None, note=None):
         since = report_since(od)
         review_cfg = review_settings(od, cache)
         for p in sorted((od / "plans").glob("*.json")):
+            _check_abort(abort)
             try:
                 plan = read_json(p, {}, cache=cache)
                 if plan.get("state") not in ("running", "done", "blocked", "already-done"):
@@ -1918,6 +2517,8 @@ def send_reports(root: Path, log, cache=None, note=None):
                         queue_report(od, plan["work_id"], asked=bool(plan.get("report_to_main")), note=note, **report)
             except Exception as e:
                 log(f"REPORT not appended for {p.name}: {type(e).__name__}: {e}")
+    except _LeaseLost:
+        raise
     except Exception as e:
         try:
             log(f"REPORT step failed: {type(e).__name__}: {e}")
@@ -2125,16 +2726,20 @@ def _plan_dict(ins: dict, wid: str, dec: dict) -> dict:
                        for i, s in enumerate(dec["subagents"], 1)]}
 
 
-def _save_and_move(od: Path, root: Path, e: dict, dec: dict, log, on_plan=None):
+def _save_and_move(od: Path, root: Path, e: dict, dec: dict, log, on_plan=None, abort=None):
     """Save the plan first (crash-safe), then move the handoff to processed, like the base did."""
     f, wid, ins = e["f"], e["wid"], e["ins"]
     plan = _plan_dict(ins, wid, dec)
+    _check_abort(abort)
     save_plan(root, plan)  # plan first, so a crash never re-decides or renames briefs
     add_event(root, wid, plan["state"], f"{plan['count']} subagents: {dec['reason']}")
     log(f"PLANNED {wid}: {plan['count']}")
     if on_plan is not None:  # dispatch this new plan's ready pieces now, before the next inbox item
+        _check_abort(abort)
         try:
             on_plan()
+        except _LeaseLost:
+            raise
         except Exception as ex:
             log(f"ADVANCE after plan {wid} failed: {type(ex).__name__}: {ex}")
     (od / "inbox" / (f.name + ".retry")).unlink(missing_ok=True)
@@ -2195,13 +2800,15 @@ def _manager_failed(root: Path, od: Path, e: dict, err, log):
         log(f"MOVE-ERR {f.name}: {type(ex).__name__}: {ex}")
 
 
-def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None, plan_concurrency: int = None):
+def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None, abort=None, plan_concurrency: int = None):
     od = root / "orchestrator"
     conc = max(1, int(PLAN_CONCURRENCY if plan_concurrency is None else plan_concurrency))
     claimed, entries = [], []
     try:
+        _check_abort(abort)
         # Pass 1 (sorted order): claim each handoff atomically and keep only valid instructions.
         for f in sorted((od / "inbox").glob("*.json"), key=lambda p: (_safe_mtime(p), p.name)):
+            _check_abort(abort)
             if not f.exists():  # another run already moved it
                 continue
             claim = claim_inbox_file(f)
@@ -2301,7 +2908,9 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None, plan_c
                                 results[e["wid"]] = ("failed", ex)
                                 continue
                             try:
-                                _save_and_move(od, root, e, dec, log, on_plan=on_plan)
+                                _save_and_move(od, root, e, dec, log, on_plan=on_plan, abort=abort)
+                            except _LeaseLost:
+                                raise
                             except Exception as sx:
                                 # The decision is made; a save/log error for one item is isolated and
                                 # never re-asks the manager or touches the other items. If no plan file
@@ -2320,14 +2929,18 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None, plan_c
                 # call, so recent_work sees earlier plans from the same batch and a slow call never
                 # holds a finished plan back.
                 for e in jobs:
+                    _check_abort(abort)
                     try:
                         dec = ask_manager(root, e["ins"], recent_work(root), cmd, timeout)
                     except Exception as ex:
+                        _check_abort(abort)
                         _manager_failed(root, od, e, ex, log)
                         saved_ids.add(e["wid"])  # handled (failed); never retried or failed twice
                         continue
                     try:
-                        _save_and_move(od, root, e, dec, log, on_plan=on_plan)
+                        _save_and_move(od, root, e, dec, log, on_plan=on_plan, abort=abort)
+                    except _LeaseLost:
+                        raise
                     except Exception as sx:
                         log(f"SAVE-ERR {e['wid']}: {type(sx).__name__}: {sx}")
                         if not (od / "plans" / f"{e['wid']}.json").exists():
@@ -2344,13 +2957,17 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None, plan_c
                 continue
             status, val = results.get(e["wid"], ("failed", RuntimeError("no result")))
             if status == "fallback":
+                _check_abort(abort)
                 try:
                     dec = ask_manager(root, e["ins"], recent_work(root), cmd, timeout)
                 except Exception as ex:
+                    _check_abort(abort)
                     _manager_failed(root, od, e, ex, log)
                     continue
                 try:
-                    _save_and_move(od, root, e, dec, log, on_plan=on_plan)
+                    _save_and_move(od, root, e, dec, log, on_plan=on_plan, abort=abort)
+                except _LeaseLost:
+                    raise
                 except Exception as sx:
                     log(f"SAVE-ERR {e['wid']}: {type(sx).__name__}: {sx}")
                     if not (od / "plans" / f"{e['wid']}.json").exists():
@@ -2359,6 +2976,7 @@ def process_inbox(root: Path, cmd: list, timeout: int, log, on_plan=None, plan_c
                         except Exception as fx:
                             log(f"SAVE-FAIL-HANDLE {e['wid']}: {type(fx).__name__}: {fx}")
                 continue
+            _check_abort(abort)
             _manager_failed(root, od, e, val, log)
 
         # Files that were not planned now: already-planned duplicates/existing move on, waited ones stay.
@@ -2564,7 +3182,7 @@ def piece_ready(plan: dict, b: dict, passed: dict) -> bool:
     return all(passed.get(s) for s in dep_stems(plan, b))
 
 
-def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=None):
+def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=None, abort=None):
     """Queue the next due briefs and record finished or failed work.
 
     One tick reads through one TickCache: each plan, status.json, result.md and the reviewer
@@ -2573,7 +3191,11 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
 
     A piece that ended on an infrastructure glitch and left no genuine content verdict is requeued
     under a retry stem with backoff and a capped retry counter, instead of parking the plan blocked.
+
+    abort: optional callable; when it returns False (lease lost) _LeaseLost is raised before
+    any further plan state change or piece dispatch.
     """
+    _check_abort(abort)
     od = root / "orchestrator"
     if cache is None and FAST_PLANNER:
         cache = planner_speed.TickCache()
@@ -2587,6 +3209,7 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
     review_cfg = review_settings(od, cache) if active else None
     queued_total = 0
     for p, plan in active:
+        _check_abort(abort)
         prev = {"state": plan.get("state"), "occurrence": plan.get("occurrence")}  # for save_plan without re-reading
         review_gate.collect(plan, od / "reviews", stem_for, review_cfg)
         max_retries, base_delay, max_delay = piece_retry_config(od)
@@ -2693,6 +3316,7 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
                 if folders.get(b["stem"]) is not None and not passed.get(b["stem"]):
                     b["queued"] = True
             def _write_brief(b, target, _folders=folders, _passed=passed, _cache=cache, _plan=plan):
+                _check_abort(abort)
                 deps = dep_stems(_plan, b)
                 earlier = inline_results([_folders[s] for s in deps if _passed.get(s) and _folders.get(s)], cache=_cache)
                 atomic_write(target, brief_text(_plan, b, earlier + ([b["review_notes"]] if b.get("review_notes") else []), root))
@@ -2720,6 +3344,7 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
         if new_state != plan.get("state") or finished != plan.get("finished", 0) or note != plan.get("note", ""):
             add_event(root, plan["work_id"], new_state,
                       f"{finished}/{len(states)} passed gate and content check" + (f"; problem: {note}" if problems else ""))
+        _check_abort(abort)
         plan["state"], plan["finished"], plan["note"] = new_state, finished, note
         plan["waves_done"] = sorted(set(plan.get("waves_done") or []) | set(finished_waves(plan["briefs"], passed)))
         plan["results"] = [str(folders[s] / "result.md") for s, ok in passed.items() if ok and folders[s]]
@@ -2732,15 +3357,19 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
                 log(f"REVIEW-HOOK job_done failed for {plan.get('work_id')}: {type(e).__name__}: {e}")
 
     # Priority review loop: retry failed or stale launches on every tick (with backoff).
+    _check_abort(abort)
+    abort_check = _lease_abort_raiser(abort)
     try:
-        review_loop_hook.tick(root, log=log)
+        review_loop_hook.tick(root, log=log, abort=abort_check)
+    except _LeaseLost:
+        raise
     except Exception as e:
         log(f"REVIEW-HOOK tick failed: {type(e).__name__}: {e}")
 
     # Hyper active host tick: wake report, provider order and auto workflow over the live files.
-    hyper_wire.host_tick(root, queue, results_root, log=log, now=time.time())
+    _check_abort(abort)
+    hyper_wire.host_tick(root, queue, results_root, log=log, now=time.time(), abort=abort_check)
     return queued_total
-
 
 
 REVIEW_PASSED_STATUSES = ("pass", "skipped-off", "skipped-scope")
@@ -2759,8 +3388,9 @@ def _review_passed(rv, review_cfg=None, plan=None) -> bool:
     return str(rv.get("status") or "").strip().lower() in REVIEW_PASSED_STATUSES
 
 
-def write_summary(root: Path, cache=None):
+def write_summary(root: Path, cache=None, abort=None):
     """No timestamp in the file, and written only when it changes, so a watcher can hash it."""
+    _check_abort(abort)
     lines = ["# Results for Hermes (written by the orchestrator)", "",
              "Result text is a worker's claim. Open result.md and check the proof before telling Boss.", ""]
     od = root / "orchestrator"
@@ -2799,6 +3429,7 @@ def write_summary(root: Path, cache=None):
         lines += [f"- result with a problem: {x}" for x in r.get("failed_results", [])]
         lines += [""]
     out, text = root / "orchestrator" / "RESULTS-FOR-HERMES.md", "\n".join(lines)
+    _check_abort(abort)
     if not out.exists() or out.read_text(encoding="utf-8") != text:
         atomic_write(out, text)
 
@@ -2867,19 +3498,26 @@ def tick_once(root: Path, *, live_queue: bool = False, manager_cmd=None, manager
         for _ in range(20):
             cache = planner_speed.TickCache()
             timer = planner_speed.TickTimer()
-            advance(root, queue, results_root, log, None, cache=cache)
+            abort = _lease_abort(lock)
+            _check_abort(abort)
+            advance(root, queue, results_root, log, None, cache=cache, abort=abort)
             timer.mark("advance")
-            process_inbox(root, cmd, manager_timeout, log,
-                          on_plan=lambda: advance(root, queue, results_root, log, None, cache=cache),
+            _check_abort(abort)
+            process_inbox(root, cmd, manager_timeout, log, abort=abort,
+                          on_plan=lambda: advance(root, queue, results_root, log, None, cache=cache, abort=abort),
                           plan_concurrency=plan_concurrency)
             timer.mark("inbox")
-            write_summary(root, cache=cache)
+            _check_abort(abort)
+            write_summary(root, cache=cache, abort=abort)
             timer.mark("summary")
-            send_reports(root, log, cache=cache)
+            _check_abort(abort)
+            send_reports(root, log, cache=cache, abort=abort)
             timer.mark("reports")
             planner_speed.finish_tick(od, timer, log=log, cache=cache)
             if not inbox_actionable(od, cache=cache):
                 break
+    except _LeaseLost as e:
+        log(f"{e}; aborting tick before any further dispatch")
     finally:
         release_lock(lock)
     return 0
@@ -2948,20 +3586,25 @@ def main():
 
     lock_path = od / "orchestrator.lock"
 
-    def core_section(ctx, cache=None):
+    def core_section(ctx, cache=None, lock=None):
         """One planner pass: one shared TickCache, phase timings, one TICK record."""
         cache = cache or planner_speed.TickCache()
         timer = planner_speed.TickTimer()
+        abort = _lease_abort(lock) if lock is not None else None
+        _check_abort(abort)
         # Dispatch ready work before any slow manager call, then again as each inbox item plans.
-        advance(root, queue, results_root, log, ctx, cache=cache)
+        advance(root, queue, results_root, log, ctx, cache=cache, abort=abort)
         timer.mark("advance")
-        process_inbox(root, cmd, a.manager_timeout, log,
-                      on_plan=lambda: advance(root, queue, results_root, log, ctx, cache=cache),
+        _check_abort(abort)
+        process_inbox(root, cmd, a.manager_timeout, log, abort=abort,
+                      on_plan=lambda: advance(root, queue, results_root, log, ctx, cache=cache, abort=abort),
                       plan_concurrency=a.plan_concurrency)
         timer.mark("inbox")
-        write_summary(root, cache=cache)
+        _check_abort(abort)
+        write_summary(root, cache=cache, abort=abort)
         timer.mark("summary")
-        send_reports(root, log, cache=cache)
+        _check_abort(abort)
+        send_reports(root, log, cache=cache, abort=abort)
         timer.mark("reports")
         planner_speed.finish_tick(od, timer, log=log, cache=cache)
         return cache
@@ -2973,9 +3616,11 @@ def main():
         try:
             # Loop so an instruction that arrives during a long manager call is not left behind.
             for _ in range(20):
-                cache = core_section(None)
+                cache = core_section(None, lock=lock)
                 if not inbox_actionable(od, cache=cache) and not hyper_proactive.watch_inbox(od / "inbox"):
                     break
+        except _LeaseLost as e:
+            log(f"{e}; aborting tick before any further dispatch")
         finally:
             release_lock(lock)
         return 0
@@ -3019,20 +3664,28 @@ def main():
                 cache = planner_speed.TickCache()
                 timer = planner_speed.TickTimer()
                 bctx = step2_budget()
-                advance(root, queue, results_root, log, bctx, cache=cache)  # dispatch ready work before slow manager calls
+                abort = _lease_abort(lock)
+                _check_abort(abort)
+                advance(root, queue, results_root, log, bctx, cache=cache, abort=abort)  # dispatch ready work before slow manager calls
                 timer.mark("advance")
                 for _ in range(20):
-                    process_inbox(root, cmd, a.manager_timeout, log,
-                                  on_plan=lambda: advance(root, queue, results_root, log, bctx, cache=cache),
+                    _check_abort(abort)
+                    process_inbox(root, cmd, a.manager_timeout, log, abort=abort,
+                                  on_plan=lambda: advance(root, queue, results_root, log, bctx, cache=cache, abort=abort),
                                   plan_concurrency=a.plan_concurrency)
                     if not inbox_actionable(od, cache=cache):
                         break
                 timer.mark("inbox")
-                write_summary(root, cache=cache)
+                _check_abort(abort)
+                write_summary(root, cache=cache, abort=abort)
                 timer.mark("summary")
-                send_reports(root, log, cache=cache)
+                _check_abort(abort)
+                send_reports(root, log, cache=cache, abort=abort)
                 timer.mark("reports")
                 planner_speed.finish_tick(od, timer, log=log, cache=cache)
+            except _LeaseLost as e:
+                log(f"{e}; aborting tick before any further dispatch")
+                return 0
             finally:
                 release_lock(lock)
             # A handoff that landed while the lock was held (for example during send_reports)
@@ -3054,6 +3707,8 @@ def main():
         try:
             cache = planner_speed.TickCache()
             timer = planner_speed.TickTimer()
+            abort = _lease_abort(lock)
+            _check_abort(abort)
             budget_after = obs["budget"] if obs else None
             if obs is not None:
                 try:
@@ -3069,13 +3724,19 @@ def main():
                 except Exception as e:
                     log(f"PROACTIVE budget refresh failed: {type(e).__name__}: {e}")
             timer.mark("brain")
-            advance(root, queue, results_root, log, {"budget": budget_after}, cache=cache)
+            _check_abort(abort)
+            advance(root, queue, results_root, log, {"budget": budget_after}, cache=cache, abort=abort)
             timer.mark("advance")
-            write_summary(root, cache=cache)
+            _check_abort(abort)
+            write_summary(root, cache=cache, abort=abort)
             timer.mark("summary")
-            send_reports(root, log, cache=cache)
+            _check_abort(abort)
+            send_reports(root, log, cache=cache, abort=abort)
             timer.mark("reports")
             planner_speed.finish_tick(od, timer, log=log, cache=cache)
+        except _LeaseLost as e:
+            log(f"{e}; aborting tick before any further dispatch")
+            return 0
         finally:
             release_lock(lock)
         if not inbox_actionable(od, cache=cache) and not hyper_proactive.watch_inbox(od / "inbox"):
