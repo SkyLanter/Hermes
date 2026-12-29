@@ -4,9 +4,14 @@ Run: python -m unittest discover -s patches/hermes-agent/wake-boss-line-delivery
 """
 from __future__ import annotations
 
+import shutil
+import subprocess
 import sys
+import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -181,6 +186,107 @@ class RealCoreSeamTests(unittest.TestCase):
         response, silent = self._shape(None, OLD_WAKE_ENDED_HISTORY,
                                        "reply text", False, is_internal=True)
         self.assertEqual((response, silent), ("reply text", False))
+
+
+def _patched_runner_method_source():
+    """Build a runnable _setup_stream_consumer from gateway_run_turn_runner.patch itself.
+
+    Parses the unified diff hunk, takes the post-image lines (context + added), and wraps
+    them in a minimal TurnRunner-like method. After the hunk it raises _ReachedStreamSetup
+    so a test can prove the wake early-return was NOT taken.
+    """
+    patch_text = (HERE / "gateway_run_turn_runner.patch").read_text(encoding="utf-8")
+    post = []
+    in_hunk = False
+    for line in patch_text.splitlines():
+        if line.startswith("@@"):
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        if line.startswith("+++") or line.startswith("---"):
+            continue
+        if line.startswith("+"):
+            post.append(line[1:])
+        elif line.startswith(" "):
+            post.append(line[1:])
+        elif line.startswith("-"):
+            continue
+    assert post, "gateway_run_turn_runner.patch hunk had no post-image lines"
+    body = "\n".join(post)
+    src = (
+        "class _ReachedStreamSetup(Exception):\n"
+        "    pass\n"
+        "class _FakeTurnRunner:\n"
+        "    def __init__(self, ctx):\n"
+        "        self._ctx = ctx\n"
+        "    def _setup_stream_consumer(self, platform_key):\n"
+        "        ctx = self._ctx\n"
+        + body + "\n"
+        "        raise _ReachedStreamSetup()\n"
+    )
+    ns = {}
+    exec(compile(src, "gateway_run_turn_runner.patch", "exec"), ns)
+    return ns["_FakeTurnRunner"], ns["_ReachedStreamSetup"]
+
+
+class PatchedRunnerStreamSkipTests(unittest.TestCase):
+    """Exercise the real gateway_run_turn_runner.patch hunk (Sonnet 5.6 finding 5)."""
+
+    def setUp(self):
+        self.Runner, self.Reached = _patched_runner_method_source()
+
+    def _ctx(self, **attrs):
+        return types.SimpleNamespace(mute_notification_reply=False, **attrs)
+
+    def test_wake_prompt_returns_no_stream_consumer(self):
+        """A wake prompt must not create a stream consumer, so nothing streams to chat."""
+        ctx = self._ctx(message=wake_prompt("a pull request went through"))
+        # gateway.stream_consumer set to None makes any import attempt raise ImportError.
+        with mock.patch.dict(sys.modules, {"gateway.stream_consumer": None}):
+            result = self.Runner(ctx)._setup_stream_consumer("slack")
+        self.assertEqual(result, (None, None, None, False))
+
+    def test_wake_prompt_with_leading_whitespace_returns_no_stream_consumer(self):
+        ctx = self._ctx(message="\n  [WAKE hidden timer 20:00 PT]\nWAKE_BOSS_LINE: NONE\n")
+        self.assertEqual(self.Runner(ctx)._setup_stream_consumer("slack"),
+                         (None, None, None, False))
+
+    def test_missing_message_attribute_does_not_skip_streaming(self):
+        """getattr default: a ctx without .message is not a wake and keeps normal streaming."""
+        ctx = self._ctx()
+        with self.assertRaises(self.Reached):
+            self.Runner(ctx)._setup_stream_consumer("slack")
+
+    def test_non_wake_message_does_not_skip_streaming(self):
+        for message in ("hello boss", "", None, ["[WAKE hidden]"], "[WAKEUP] timer"):
+            with self.subTest(message=message):
+                ctx = self._ctx(message=message)
+                with self.assertRaises(self.Reached):
+                    self.Runner(ctx)._setup_stream_consumer("slack")
+
+    def test_voice_silent_still_returns_no_stream_consumer(self):
+        ctx = self._ctx(message="hello boss", voice_consult_silent=True)
+        self.assertEqual(self.Runner(ctx)._setup_stream_consumer("slack"),
+                         (None, None, None, False))
+
+
+INSTALLED_RUNNER = Path("C:/hermes/payload/hermes-agent/gateway/run_turn_runner.py")
+
+
+@unittest.skipUnless(INSTALLED_RUNNER.is_file() and shutil.which("patch"),
+                     "installed core or patch tool not present on this host")
+class InstalledCorePatchTests(unittest.TestCase):
+    def test_patch_applies_cleanly_to_installed_runner(self):
+        with tempfile.TemporaryDirectory() as td:
+            dst = Path(td) / "gateway" / "run_turn_runner.py"
+            dst.parent.mkdir(parents=True)
+            shutil.copyfile(INSTALLED_RUNNER, dst)
+            proc = subprocess.run(
+                ["patch", "--binary", "-p1", "--dry-run", "-i",
+                 str(HERE / "gateway_run_turn_runner.patch")],
+                cwd=td, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":

@@ -95,19 +95,21 @@ Notes on behaviour:
 
 ## Deploy (pending, needs Boss OK; not done by any worker)
 
+    copy plugins/hermes-wake/{__init__.py,wake_engine.py,plugin.yaml,...} to the shared
+    C:/hermes/home/plugins/hermes-wake/
     copy wake_line_guard.py to C:/hermes/payload/hermes-agent/wake_line_guard.py
     cd C:/hermes/payload/hermes-agent && patch --binary -p1 --dry-run < gateway_turn_persistence.patch
     cd C:/hermes/payload/hermes-agent && patch --binary -p1 < gateway_turn_persistence.patch
     cd C:/hermes/payload/hermes-agent && patch --binary -p1 < gateway_run_turn.patch
     cd C:/hermes/payload/hermes-agent && patch --binary -p1 < gateway_run_turn_runner.patch
-    copy plugins/hermes-wake/{__init__.py,wake_engine.py,plugin.yaml,...} to the shared
-    C:/hermes/home/plugins/hermes-wake/
     restart of the gateway is a Boss decision; no worker restarts anything.
 
-Deploy order: apply the core patch BEFORE copying the updated plugin. Any wake prompt
-from the still-installed v0.2.1 plugin lacks the WAKE_BOSS_LINE line, and
-parse_wake_line returns (True, "") for it, so the guard would force those wakes silent
-in the window between the two deploy steps. Applying both together avoids the window.
+Deploy order: copy the updated plugin BEFORE applying the core patch (or apply both
+together with no gap). The old core ignores the WAKE_BOSS_LINE marker line, so wakes
+still work with the new plugin installed on the old core. The reverse order is unsafe:
+with the guard active and the old plugin still sending prompts without WAKE_BOSS_LINE,
+parse_wake_line returns (True, "") and the guard blanks every wake until the plugin is
+copied.
 
 Rollback: reverse the three patches (`patch -R -p1`) and delete `wake_line_guard.py`; restore
 the previous plugin files.
@@ -116,9 +118,13 @@ the previous plugin files.
 
     python -m unittest discover -s patches/hermes-agent/wake-boss-line-delivery -p "test_*.py" -v
 
-19 stdlib tests in `test_wake_line_guard.py`, including `RealCoreSeamTests` which replays the
+25 stdlib tests in `test_wake_line_guard.py`, including `RealCoreSeamTests` which replays the
 real seam call shape with prior-only history, the next user turn after a wake, and a
-non-string (list of parts / None) inbound turn after a wake. See
+non-string (list of parts / None) inbound turn after a wake, and
+`PatchedRunnerStreamSkipTests` which runs the real `gateway_run_turn_runner.patch` hunk
+with a wake prompt and asserts no stream consumer is returned (plus missing/non-wake
+`ctx.message` cases). `InstalledCorePatchTests` dry-runs the patch against the installed
+runner when present on the host. See
 `EVIDENCE-NUC2.md` (round 1) and `EVIDENCE-NUC3-ROUND2.md` (round 2) for the real outputs,
 including `patch -p1` against copies of the installed modules and `py_compile` of the patched
 copies.
