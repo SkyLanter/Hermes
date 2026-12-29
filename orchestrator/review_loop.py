@@ -1102,12 +1102,15 @@ class LiveAdapters:
         if not _is_hex_sha(new_sha):
             _revert_raise([], "git rev-parse HEAD returned %r before push" % new_sha)
         # The pushed range is everything on new_sha that the remote branch lacks, which is
-        # origin/<branch>..new_sha, not necessarily sha..new_sha. Refresh and verify the
-        # remote-tracking ref first; fail closed if it cannot be resolved.
-        fetch = _run(["git", "fetch", "origin", branch_name], self.repo_dir, timeout=120)
+        # origin/<branch>..new_sha, not necessarily sha..new_sha. Refresh the remote-tracking
+        # ref with an explicit source-to-destination refspec so a restrictive fetch refspec
+        # cannot leave a stale tracking ref hiding protected commits, then verify the
+        # refreshed commit is the one the scan will use; fail closed if it cannot be resolved.
+        refspec = "+refs/heads/%s:refs/remotes/origin/%s" % (branch_name, branch_name)
+        fetch = _run(["git", "fetch", "origin", refspec], self.repo_dir, timeout=120)
         if fetch.returncode != 0:
             _revert_raise([], "git fetch origin %s failed before push-range check: %s"
-                          % (branch_name, fetch.stderr.strip()[:200]))
+                          % (refspec, fetch.stderr.strip()[:200]))
         remote_ref = _run(["git", "rev-parse", "--verify", "--quiet",
                            "refs/remotes/origin/%s" % branch_name],
                           self.repo_dir, timeout=60)
@@ -1116,6 +1119,14 @@ class LiveAdapters:
             _revert_raise([], "cannot verify remote-tracking ref origin/%s before push "
                           "(found %r); refusing to push"
                           % (branch_name, remote_sha[:40] or "none"))
+        fetched_ref = _run(["git", "rev-parse", "--verify", "--quiet", "FETCH_HEAD"],
+                           self.repo_dir, timeout=60)
+        fetched_sha = fetched_ref.stdout.strip() if fetched_ref.returncode == 0 else ""
+        if not _is_hex_sha(fetched_sha) or fetched_sha != remote_sha:
+            _revert_raise([], "refreshed remote-tracking ref origin/%s is %s but the fetched "
+                          "commit is %s; refusing to push"
+                          % (branch_name, remote_sha[:12] or "none",
+                             fetched_sha[:12] or "none"))
         scan_ranges = [("%s..%s" % (remote_sha, new_sha),
                         "origin/%s..%s" % (branch_name, new_sha[:12]))]
         if remote_sha != sha:
@@ -1145,7 +1156,16 @@ class LiveAdapters:
             _revert_raise([], "branch %s is not at %s before push (found %s)"
                           % (branch_name, new_sha[:12],
                              branch_ref.stdout.strip()[:12] or "none"))
-        push = _run(["git", "push", "origin", branch_name], self.repo_dir, timeout=300)
+        ancestor = _run(["git", "merge-base", "--is-ancestor", remote_sha, new_sha],
+                        self.repo_dir, timeout=60)
+        if ancestor.returncode != 0:
+            _revert_raise([], "scanned remote %s is not an ancestor of %s (a non-fast-forward "
+                          "push would republish commits outside the scanned range); refusing "
+                          "to push" % (remote_sha[:12], new_sha[:12]))
+        push = _run(["git", "push", "origin",
+                     "--force-with-lease=refs/heads/%s:%s" % (branch_name, remote_sha),
+                     "%s:refs/heads/%s" % (new_sha, branch_name)],
+                    self.repo_dir, timeout=300)
         if push.returncode != 0:
             raise LoopError("git push failed: %s" % push.stderr.strip()[:300])
         live = ""

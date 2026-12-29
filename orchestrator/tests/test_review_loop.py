@@ -1459,6 +1459,100 @@ class LiveAdapterTests(unittest.TestCase):
                 self.assertFalse((repo / name).exists())
 
 
+class PushSafetyTests(unittest.TestCase):
+    """Pre-push fetch and push must not be fooled by stale refs or a concurrent rewind."""
+
+    def _git(self, cwd, *args):
+        res = subprocess.run(["git", *args], cwd=str(cwd),
+                             capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return res.stdout.strip()
+
+    def _setup(self, tmp):
+        root = Path(tmp)
+        repo = root / "repo"
+        remote = root / "remote.git"
+        repo.mkdir()
+        self._git(root, "init", "--bare", str(remote))
+        self._git(repo, "init", "-b", "fixbranch")
+        self._git(repo, "config", "user.email", "test@example.com")
+        self._git(repo, "config", "user.name", "Test")
+        (repo / "a.txt").write_text("one\n", encoding="utf-8")
+        self._git(repo, "add", "a.txt")
+        self._git(repo, "commit", "-m", "base")
+        self._git(repo, "remote", "add", "origin", str(remote))
+        self._git(repo, "push", "-u", "origin", "fixbranch")
+        return root, repo, remote
+
+    def _fake_gh(self, repo):
+        def fake_gh(repo_dir, gh_repo, args, timeout=90):
+            if "headRefName" in args:
+                return "fixbranch\n"
+            if "headRefOid" in args:
+                return self._git(repo, "rev-parse", "HEAD") + "\n"
+            return "diff --git a/a b/a\n"
+        return fake_gh
+
+    def _fixer_template(self, root):
+        fixer = root / "fixer.py"
+        fixer.write_text("open('fixed.txt', 'w').write('fixed\\n')\n", encoding="utf-8")
+        return '"%s" "%s"' % (
+            sys.executable.replace("\\", "/"), str(fixer).replace("\\", "/"))
+
+    def test_stale_tracking_ref_with_restrictive_fetch_refspec_is_refreshed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, repo, remote = self._setup(tmp)
+            base = self._git(repo, "rev-parse", "HEAD")
+            (repo / "SOUL.md").write_text("locked\n", encoding="utf-8")
+            self._git(repo, "add", "SOUL.md")
+            self._git(repo, "commit", "-m", "protected")
+            reviewed = self._git(repo, "rev-parse", "HEAD")
+            self._git(repo, "push", "origin", "fixbranch")
+            # Rewind the remote to base so the next push would republish the protected
+            # commit, then leave the tracking ref stale at the protected commit and
+            # configure a fetch refspec that excludes fixbranch.
+            self._git(repo, "push", "--force", "origin", "%s:refs/heads/fixbranch" % base)
+            self._git(repo, "update-ref", "refs/remotes/origin/fixbranch", reviewed)
+            self._git(repo, "config", "remote.origin.fetch",
+                      "+refs/heads/other:refs/remotes/origin/other")
+            adapters = review_loop.LiveAdapters(str(repo),
+                                                fix_cmd=self._fixer_template(root))
+            with mock.patch.object(review_loop, "_gh", side_effect=self._fake_gh(repo)):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.apply_fix("deepseek-1214", 7, reviewed, ("bug",), 1)
+            self.assertIn("protected path", str(ctx.exception))
+            self.assertEqual(self._git(remote, "rev-parse", "fixbranch"), base)
+            self.assertEqual(
+                self._git(repo, "rev-parse", "refs/remotes/origin/fixbranch"), base)
+
+    def test_concurrent_remote_rewind_prevents_push(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, repo, remote = self._setup(tmp)
+            base = self._git(repo, "rev-parse", "HEAD")
+            (repo / "b.txt").write_text("two\n", encoding="utf-8")
+            self._git(repo, "add", "b.txt")
+            self._git(repo, "commit", "-m", "second")
+            reviewed = self._git(repo, "rev-parse", "HEAD")
+            self._git(repo, "push", "origin", "fixbranch")
+            real_run = review_loop._run
+
+            def rewinding_run(argv, cwd, timeout=1500, stdin_text=None):
+                if list(argv)[:2] == ["git", "push"]:
+                    # Concurrent remote rewind after the scan, before the push lands.
+                    self._git(repo, "push", "--force", "origin",
+                              "%s:refs/heads/fixbranch" % base)
+                return real_run(argv, cwd, timeout=timeout, stdin_text=stdin_text)
+
+            adapters = review_loop.LiveAdapters(str(repo),
+                                                fix_cmd=self._fixer_template(root))
+            with mock.patch.object(review_loop, "_gh", side_effect=self._fake_gh(repo)), \
+                    mock.patch.object(review_loop, "_run", side_effect=rewinding_run):
+                with self.assertRaises(review_loop.LoopError) as ctx:
+                    adapters.apply_fix("deepseek-1214", 7, reviewed, ("bug",), 1)
+            self.assertIn("git push failed", str(ctx.exception))
+            self.assertEqual(self._git(remote, "rev-parse", "fixbranch"), base)
+
+
 class FixerGuardAndState(unittest.TestCase):
     def _repo(self, tmp, gitignore=None):
         root = Path(tmp)
@@ -2252,8 +2346,8 @@ class HardeningTests(unittest.TestCase):
             with mock.patch.object(review_loop, "_gh", side_effect=fake_gh):
                 with self.assertRaises(review_loop.LoopError) as ctx:
                     adapters.apply_fix("deepseek-1214", 7, base_sha, ("bug",), 1)
-            self.assertIn("git fetch origin fixbranch failed before push-range check",
-                          str(ctx.exception))
+            self.assertIn("git fetch origin +refs/heads/fixbranch:refs/remotes/origin/fixbranch "
+                          "failed before push-range check", str(ctx.exception))
             self.assertEqual(git(repo, "rev-parse", "HEAD"), base_sha)
 
     def test_apply_fix_reports_revert_failure_in_error(self):
