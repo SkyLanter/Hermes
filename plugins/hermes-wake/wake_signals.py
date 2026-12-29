@@ -192,12 +192,10 @@ def classify(k, old, new):
     elif k.startswith("results:"): c.update(type="results_rewrite", milestone=True, broken=(new is None), text="results file rewritten" if new is not None else "results file removed")
     elif k.startswith("board:"): c.update(type="job_board_flag", text="job board %s flags %s to %s" % (k[6:], _s(o), _s(n)))
     elif k == "fleet" or k.startswith("fleet:"):
-        a, b = set(str(old or "").split("\n")), set(str(new or "").split("\n"))
-        add, rem = sorted(x for x in b - a if x.strip()), sorted(x for x in a - b if x.strip())
-        gone = new is None
-        broken = gone or bool(rem) or bool(re.search(r"\boff\b|offline|\bdown\b|broken", " ".join(add).lower()))
-        verb = "changed" if add and rem else "added" if add else "removed"
-        c.update(type="fleet_change", added=add, removed=rem, broken=broken,
+        a, b = set(str(old or "").split("\n")) - {""}, set(str(new or "").split("\n")) - {""}
+        add, rem = sorted(b - a), sorted(a - b)
+        verb = "changed" if add and rem else ("removed" if rem else "added")
+        c.update(type="fleet_change", added=add, removed=rem, broken=bool(new is None or rem or re.search(r"\boff\b|offline|\bdown\b|broken", " ".join(add).lower())),
                  text="fleet: line %s %s" % (verb, _s(add[0] if add else (rem[0] if rem else ""), 90)))
     elif k.startswith("pr:"):
         pr, f = k[3:].rsplit(":", 1)
