@@ -170,11 +170,22 @@ class IsInJob(unittest.TestCase):
 class ClaimAccuracy(unittest.TestCase):
     """Reviewer note 4: the PR must not claim spawn_worker_child() is active in worker.py."""
 
+    def _worker_wired(self):
+        worker = REPO / "device-router" / "worker.py"
+        if not worker.exists():
+            return False
+        return "spawn_worker_child" in worker.read_text(encoding="utf-8")
+
     def test_doc_states_spawn_helper_not_wired_into_worker(self):
         doc = (REPO / "docs" / "WORKER-START-BREAKAWAY.md").read_text(encoding="utf-8")
-        self.assertIn("not wired into `worker.py` yet", doc)
-        self.assertIn("in-job retry fallback is inactive", doc)
-        self.assertIn("does not fix the", doc)
+        if self._worker_wired():
+            # Once worker.py calls the helper, the doc must stop saying it is inactive.
+            self.assertNotIn("in-job retry fallback is inactive", doc)
+            self.assertNotIn("not wired into `worker.py` yet", doc)
+        else:
+            self.assertIn("not wired into `worker.py` yet", doc)
+            self.assertIn("in-job retry fallback is inactive", doc)
+            self.assertIn("does not fix the", doc)
 
     def test_worker_py_wires_spawn_worker_child_when_present(self):
         worker = REPO / "device-router" / "worker.py"
