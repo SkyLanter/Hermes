@@ -110,7 +110,7 @@ class HostOps:
             self.queue.mkdir(parents=True, exist_ok=True)
             f.write_text(
                 f"title: PR #{number} review gate\ndifficulty: hard\nreview: yes\n\n"
-                f"Run the DeepSeek 1214 review then the Opus 5.6 review through the Claude Code CLI "
+                f"Run the DeepSeek 1214 review then the Sonnet 5.6 review through the Claude Code CLI "
                 f"on the full PR #{number} diff at commit {sha}, fix blockers on the branch, re-run "
                 f"tests and re-review. Write result.md and done.json.\n", encoding="utf-8")
         self.log(f"HYPER REVIEW requested PR #{number} {str(sha)[:8]}")

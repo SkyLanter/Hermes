@@ -42,7 +42,7 @@ SHA2 = "2" * 40
 SHA3 = "3" * 40
 SHA_MERGED = "9" * 40
 DEEPSEEK = "deepseek-1214"
-OPUS = "opus-5.6"
+OPUS = "sonnet-5.6"
 
 
 def gh_for_review(diff_text="diff\n"):
@@ -424,11 +424,11 @@ class CliContract(unittest.TestCase):
         self.assertIn("{prompt_file}", args.reviewer_cmd_1)
         self.assertIn("claude", args.reviewer_cmd_2)
         self.assertIn("--match-head-commit", args.merge_cmd)
-        # reviewer 1 runs with tools disabled; reviewer 2 is pinned to the exact Opus 5.6 id
+        # reviewer 1 runs with tools disabled; reviewer 2 is pinned to the exact Sonnet 5.6 id
         self.assertIn('-t ""', args.reviewer_cmd_1)
         self.assertIn("-m deepseek-v4.1-flash-1214", args.reviewer_cmd_1)
         self.assertIn('--tools ""', args.reviewer_cmd_2)
-        self.assertIn("--model claude-opus-5-6", args.reviewer_cmd_2)
+        self.assertIn("--model claude-sonnet-5-6", args.reviewer_cmd_2)
         self.assertNotIn('--tools ""', args.reviewer_cmd_1.replace('-t ""', ""))
         self.assertNotIn('-t ""', args.fix_cmd)
 
@@ -546,7 +546,7 @@ class LiveAdapterTests(unittest.TestCase):
         with mock.patch.object(review_loop, "_gh", side_effect=gh_for_review()):
             with mock.patch.object(review_loop, "_run", side_effect=fake_run):
                 with self.assertRaises(review_loop.LoopError) as ctx:
-                    adapters.run_reviewer("opus-5.6", 12, SHA1, 2)
+                    adapters.run_reviewer("sonnet-5.6", 12, SHA1, 2)
         self.assertIn("exited 3", str(ctx.exception))
 
     def test_run_reviewer_tree_mutation_blocks(self):

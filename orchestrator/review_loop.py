@@ -5,7 +5,7 @@ Loop for one PR:
   1. Resolve the PR head SHA.
   2. Reviewer 1 (deepseek-1214, DeepSeek V4.1 Flash 1214) reviews that exact SHA.
   3. On FAIL: apply or dispatch a fix, push, resolve the new head SHA, re-review.
-  4. On PASS: Reviewer 2 (opus-5.6, Opus 5.6) reviews the same head SHA.
+  4. On PASS: Reviewer 2 (sonnet-5.6, Sonnet 5.6) reviews the same head SHA.
   5. On FAIL: apply or dispatch a fix, push, resolve the new head SHA, and start
      again from Reviewer 1 so both reviewers pass on the same head SHA.
   6. Both PASS on the same SHA, and Boss has named that SHA (--boss-ok-sha or
@@ -61,7 +61,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 PASS = "PASS"
 FAIL = "FAIL"
-REVIEWERS = ("deepseek-1214", "opus-5.6")
+REVIEWERS = ("deepseek-1214", "sonnet-5.6")
 DIFF_CAP = 120_000
 PROMPT_HEAD = (
     "You are the Reviewer. No tools. Check the pull request diff for bugs, missed "
@@ -84,7 +84,7 @@ DEFAULT_REVIEWER_CMD_1 = (
     "--query-file {prompt_file}"
 )
 DEFAULT_REVIEWER_CMD_2 = (
-    'claude -p --model claude-opus-5-6 --tools "" --strict-mcp-config --no-session-persistence'
+    'claude -p --model claude-sonnet-5-6 --tools "" --strict-mcp-config --no-session-persistence'
 )
 DEFAULT_FIX_CMD = (
     "hermes chat -Q --provider custom:openkodo -m deepseek-v4.1-flash-1214 "
@@ -647,7 +647,7 @@ class LiveAdapters:
         self.gh_repo = gh_repo or ""
         self.reviewer_cmds = dict(reviewer_cmds or {
             "deepseek-1214": DEFAULT_REVIEWER_CMD_1,
-            "opus-5.6": DEFAULT_REVIEWER_CMD_2,
+            "sonnet-5.6": DEFAULT_REVIEWER_CMD_2,
         })
         self.fix_cmd = fix_cmd or DEFAULT_FIX_CMD
         self.merge_cmd = merge_cmd or DEFAULT_MERGE_CMD
@@ -1253,7 +1253,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="review_loop.py",
         description="Automatic review-fix-merge loop for one PR: DeepSeek 1214 review, "
-                    "fix on FAIL, Opus 5.6 on the same head SHA, fix on FAIL, merge when both PASS.")
+                    "fix on FAIL, Sonnet 5.6 on the same head SHA, fix on FAIL, merge when both PASS.")
     parser.add_argument("--pr", type=int, required=True, help="pull request number")
     parser.add_argument("--repo", default=".", help="path to the git checkout (default: .)")
     parser.add_argument("--gh-repo", default="", help="optional owner/name for gh --repo")
@@ -1262,7 +1262,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--reviewer-cmd-1", default=os.environ.get("REVIEW_LOOP_CMD_1", DEFAULT_REVIEWER_CMD_1),
                         help="argv template for reviewer 1 (deepseek-1214)")
     parser.add_argument("--reviewer-cmd-2", default=os.environ.get("REVIEW_LOOP_CMD_2", DEFAULT_REVIEWER_CMD_2),
-                        help="argv template for reviewer 2 (opus-5.6)")
+                        help="argv template for reviewer 2 (sonnet-5.6)")
     parser.add_argument("--fix-cmd", default=os.environ.get("REVIEW_LOOP_FIX_CMD", DEFAULT_FIX_CMD),
                         help="argv template for the fixer")
     parser.add_argument("--merge-cmd", default=os.environ.get("REVIEW_LOOP_MERGE_CMD", DEFAULT_MERGE_CMD),
