@@ -394,9 +394,8 @@ class ReviewLoop:
                 if index == len(self.reviewers) - 1:
                     # Every reviewer passed on this exact head SHA with a valid signature.
                     sig_problems = []
-                    seen = {s.get("reviewer") for s in signatures}
                     for name in self.reviewers:
-                        if name not in seen:
+                        if review_chain.find_signature(signatures, name, sha) is None:
                             sig_problems.append("%s: no pass signature on this head SHA" % name)
                     for s in signatures:
                         sig_problems += ["%s: %s" % (s.get("reviewer"), p)

@@ -239,22 +239,20 @@ class MergeGateTests(unittest.TestCase):
             "mergeStateStatus": "CLEAN",
             "boss_ok": True,
             "boss_ok_sha": HEAD,
-            "mergeable": True,
-            "mergeStateStatus": "CLEAN",
         }
 
     def sig(self, reviewer="deepseek-1214", model="deepseek-v4.1-flash-1214"):
         text = "\n".join([
             "Reviewer: " + reviewer,
             "Model: " + model,
-            "Commit reviewed: " + HEAD[:12],
+            "Commit reviewed: " + HEAD,
             "Date (PT): 2026-12-26 02:10 PT",
             "Verdict: PASS",
             "Signed-off: " + reviewer,
         ])
         parsed = self.wa.parse_signature(text)
         self.assertEqual(parsed.get("verdict"), "PASS")
-        self.assertEqual(str(parsed.get("commit", "")).lower(), HEAD[:12])
+        self.assertEqual(str(parsed.get("commit", "")).lower(), HEAD)
         return parsed
 
     def pair(self):

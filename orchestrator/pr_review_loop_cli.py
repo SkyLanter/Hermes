@@ -182,7 +182,7 @@ class LiveAdapters:
                   + "REVIEWER DETAILS:\n"
                   + f"Reviewer: {reviewer}\nModel: {rv.get('model') or review_chain.REVIEWER_MODELS.get(reviewer, reviewer)}\n"
                   + f"Commit reviewed: {sha}\nDate (PT): {review_chain.pt_now()}\n"
-                  + "Verdict: PASS (or FAIL when REVIEW: FIX)\n"
+                  + "Verdict: PASS or FAIL (must match the final REVIEW line)\n"
                   + f"Signed-off: {reviewer}\n\n"
                   + f"PR BODY:\n{str(pr.get('body') or '')[:4000]}\n\nDIFF:\n{diff}\n")
         settings = {

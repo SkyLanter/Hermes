@@ -322,6 +322,9 @@ def next_step(pr, sigs, checks=None, now=None) -> dict:
     # The merge needs an explicit boss_ok that names this exact head sha.
     if pr.get("boss_ok") is not True or str(pr.get("boss_ok_sha") or "").strip().lower() != sha:
         return {"action": "wait", "reason": "no boss_ok", "sha": sha, "pr": number}
+    policy = pr.get("merge_policy")
+    if policy not in (None, "boss_ok"):
+        return {"action": "wait", "reason": "unknown merge policy %s" % policy, "sha": sha, "pr": number}
     return {"action": "merge", "sha": sha, "pr": number,
             "reviewers": list(REVIEWERS)}
 
