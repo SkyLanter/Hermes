@@ -22,4 +22,4 @@ jobs:
         with:
           python-version: "3.12"
       - name: Run pr_chain unit tests
-        run: python -m unittest discover -s orchestrator/tests -p "test_pr_chain.py" -v
+        run: python -m unittest discover -s orchestrator/tests -p "test_pr_chain*.py" -v

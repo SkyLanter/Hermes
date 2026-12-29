@@ -14,9 +14,21 @@ them when both reviewers pass.
   and the PR is reviewed again on the new SHA.
 - **RouterPlus limits.** A shared limiter caps reviews at 20 in flight and 300
   requests per minute (`--max-in-flight`, `--max-per-min`).
-- **Run frequency.** The HermesPrChain scheduled task runs every 1 minute
-  instead of every 5 minutes. Install or update it with
-  `scripts/admin/pr-chain/install-pr-chain.ps1` (uses `schtasks /SC MINUTE /MO 1`).
+- **Independent reviewer slots.** Reviews run on a shared pool of independent
+  slots (`--slots`, default 16). Each slot runs one review call at a time and
+  picks up the next task the moment it is free, so both reviewers for one PR
+  and reviews for different PRs run at the same time instead of one slot at a
+  time. The RouterPlus limiter still bounds total in-flight requests.
+- **Continuous chain, immediate start.** `--continuous` scans open PRs every
+  `--poll-seconds` (default 2 s) and starts a ready PR the moment it is seen,
+  instead of waiting for the next scheduled task tick. The loop runs until the
+  off switch appears. A lock file (`--lock-file`) keeps the 1-minute task from
+  starting a second chain; the next minute's instance takes over if the
+  continuous chain died.
+- **Run frequency.** The HermesPrChain scheduled task runs every 1 minute as a
+  watchdog for the continuous chain. Install or update it with
+  `scripts/admin/pr-chain/install-pr-chain.ps1` (uses `schtasks /SC MINUTE /MO 1`
+  and passes `--continuous --poll-seconds 2 --slots 16 --lock-file ...`).
 
 ## Rules kept
 
@@ -30,12 +42,18 @@ them when both reviewers pass.
 - Both reviews PASS but Boss has not OKed the SHA (label `boss-ok` or a
   checked `- [x] Boss OK` box in the PR body) -> `waiting-boss`, no merge.
 - The off switch file `C:/AI/orchestrator/pr_chain.OFF` stops the whole run.
+- A Sonnet usage/rate limit is not a code defect: the PR is marked
+  `waiting-limit` and retried after the cooldown (default 5 h), or reviewed
+  with `--sonnet-fallback-model` when one is configured.
 
 ## Files
 
 - `orchestrator/pr_chain.py` - chain engine, RouterPlus limiter, live adapters.
 - `orchestrator/tests/test_pr_chain.py` - unit tests for multi-PR, parallel
   review, same-SHA, limiter, 3-round fix rule, conflict rule, off switch.
+- `orchestrator/tests/test_pr_chain_slots.py` - tests for parallel reviewer
+  slots, immediate continuous start, Sonnet rate-limit fallback and the
+  single-instance lock.
 - `scripts/admin/pr-chain/install-pr-chain.ps1` - registers HermesPrChain every
   1 minute.
 

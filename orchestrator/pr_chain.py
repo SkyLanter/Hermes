@@ -29,6 +29,7 @@ import concurrent.futures
 import contextlib
 import json
 import os
+import queue
 import re
 import subprocess
 import sys
@@ -45,11 +46,15 @@ DEFAULT_MAX_FIX_ROUNDS = 3
 DEFAULT_MAX_IN_FLIGHT = 20
 DEFAULT_MAX_PER_MIN = 300
 DEFAULT_MAX_PRS_PARALLEL = 8
+DEFAULT_REVIEW_SLOTS = 16
+DEFAULT_POLL_SECONDS = 2.0
+DEFAULT_LIMIT_COOLDOWN_S = 5 * 3600
 DEFAULT_DEEPSEEK_MODEL = "deepseek-v4.1-flash-1214"
 DEFAULT_SONNET_MODEL = "claude-sonnet-5-6"
 TERMINAL_STATUSES = frozenset({"merged", "needs-human"})
 GREEN_CONCLUSIONS = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
 CONFLICT_STATES = frozenset({"DIRTY", "CONFLICTING", "CONFLICT"})
+LIMIT_RE = re.compile(r"(?i)usage limit|5-hour limit|hit your limit|rate limit|too many requests|\b429\b")
 
 
 def now_pt() -> str:
@@ -116,6 +121,113 @@ class RouterPlusLimiter:
         return False
 
 
+class ReviewerSlotPool:
+    """N independent reviewer slots; each slot runs one review call at a time.
+
+    A task is picked up the moment a slot is free, so many reviews (both
+    reviewers for one PR and reviews for different PRs) run at the same time
+    on separate slots instead of one slot at a time.  The optional RouterPlus
+    limiter still bounds the total in-flight requests.
+    """
+
+    def __init__(self, slots=DEFAULT_REVIEW_SLOTS, limiter=None):
+        self.slots = max(1, int(slots))
+        self.limiter = limiter
+        self._queue = queue.Queue()
+        self._lock = threading.Lock()
+        self.active = 0
+        self.peak_active = 0
+        self.completed = 0
+        self._closed = False
+        self._workers = []
+        for i in range(self.slots):
+            t = threading.Thread(target=self._worker, args=(i,), daemon=True,
+                                 name="review-slot-%d" % i)
+            t.start()
+            self._workers.append(t)
+
+    def _worker(self, slot_id):
+        while True:
+            item = self._queue.get()
+            if item is None:
+                self._queue.task_done()
+                return
+            fut, fn = item
+            with self._lock:
+                self.active += 1
+                if self.active > self.peak_active:
+                    self.peak_active = self.active
+            try:
+                if self.limiter is not None:
+                    with self.limiter:
+                        res = fn(slot_id)
+                else:
+                    res = fn(slot_id)
+                if not fut.cancelled():
+                    fut.set_result(res)
+            except Exception as exc:
+                if not fut.cancelled():
+                    fut.set_exception(exc)
+            finally:
+                with self._lock:
+                    self.active -= 1
+                    self.completed += 1
+                self._queue.task_done()
+
+    def submit(self, fn):
+        fut = concurrent.futures.Future()
+        self._queue.put((fut, fn))
+        return fut
+
+    def shutdown(self, wait=True):
+        if self._closed:
+            return
+        self._closed = True
+        for _ in self._workers:
+            self._queue.put(None)
+        if wait:
+            for t in self._workers:
+                t.join(timeout=5)
+
+
+class SingleInstanceLock:
+    """File lock so the 1-minute HermesPrChain task never runs two chains.
+
+    The continuous loop touches the lock file every scan; a lock older than
+    ``stale_after`` seconds is treated as a crashed instance and taken over.
+    """
+
+    def __init__(self, path, stale_after=60.0, clock=time.time):
+        self.path = Path(path)
+        self.stale_after = float(stale_after)
+        self._clock = clock
+
+    def acquire(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.exists():
+            try:
+                age = self._clock() - self.path.stat().st_mtime
+            except OSError:
+                age = self.stale_after + 1
+            if age < self.stale_after:
+                return False
+        self.path.write_text(str(os.getpid()), encoding="utf-8")
+        return True
+
+    def heartbeat(self):
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(str(os.getpid()), encoding="utf-8")
+        except OSError:
+            pass
+
+    def release(self):
+        try:
+            self.path.unlink()
+        except OSError:
+            pass
+
+
 def _new_record(number, pr):
     return {
         "number": int(number),
@@ -139,7 +251,10 @@ class PRChain:
 
     def __init__(self, adapters, state_file, log_file=None, off_switch=None,
                  max_fix_rounds=DEFAULT_MAX_FIX_ROUNDS,
-                 limiter=None, max_prs_parallel=DEFAULT_MAX_PRS_PARALLEL):
+                 limiter=None, max_prs_parallel=DEFAULT_MAX_PRS_PARALLEL,
+                 slots=DEFAULT_REVIEW_SLOTS, slot_pool=None,
+                 limit_cooldown_s=DEFAULT_LIMIT_COOLDOWN_S,
+                 sonnet_fallback_model=None, clock=time.time):
         self.adapters = adapters
         self.state_file = Path(state_file)
         self.log_file = Path(log_file) if log_file else None
@@ -147,8 +262,21 @@ class PRChain:
         self.max_fix_rounds = int(max_fix_rounds)
         self.limiter = limiter or RouterPlusLimiter()
         self.max_prs_parallel = max(1, int(max_prs_parallel))
+        self.slots = max(1, int(slots))
+        self.slot_pool = slot_pool or ReviewerSlotPool(slots=self.slots,
+                                                       limiter=self.limiter)
+        self.limit_cooldown_s = float(limit_cooldown_s)
+        self.sonnet_fallback_model = sonnet_fallback_model
+        self._clock = clock
+        self.slot_usage = []
         self._state_lock = threading.Lock()
         self._log_lock = threading.Lock()
+
+    def close(self):
+        try:
+            self.slot_pool.shutdown()
+        except Exception:
+            pass
 
     # -- logging / state -------------------------------------------------
     def log(self, line):
@@ -220,6 +348,95 @@ class PRChain:
         return {"skipped": None, "processed": len(eligible), "merged": merged,
                 "requests": self.limiter.total_requests}
 
+    def run_continuous(self, poll_seconds=DEFAULT_POLL_SECONDS,
+                       max_iterations=None, stop_event=None, lock=None):
+        """Run the chain continuously: start each ready PR the moment it is seen.
+
+        Instead of waiting for the next scheduled task tick, the loop scans
+        open PRs every ``poll_seconds`` (default 2 s) and submits every ready
+        PR to the PR worker pool immediately.  Reviews run on the shared
+        independent reviewer slot pool.  The loop stops on the off switch,
+        ``stop_event`` or ``max_iterations``.
+        """
+        stop_event = stop_event or threading.Event()
+        state = self._load_state()
+        in_flight = {}
+        iterations = 0
+        started = 0
+        pr_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self.max_prs_parallel)
+        try:
+            while not stop_event.is_set():
+                iterations += 1
+                if lock is not None:
+                    lock.heartbeat()
+                if self.off_switch is not None and self.off_switch.exists():
+                    self.log("off switch present (%s); continuous chain stopping"
+                             % self.off_switch)
+                    break
+                for num in list(in_flight):
+                    if in_flight[num].done():
+                        try:
+                            in_flight[num].result()
+                        except Exception as exc:
+                            self.log("PR #%d worker error: %s: %s"
+                                     % (num, type(exc).__name__, exc))
+                        del in_flight[num]
+                try:
+                    prs = list(self.adapters.list_open_prs() or [])
+                except Exception as exc:
+                    self.log("list_open_prs failed: %s: %s"
+                             % (type(exc).__name__, exc))
+                    prs = []
+                for pr in prs:
+                    number = int(pr["number"])
+                    if number in in_flight:
+                        continue
+                    with self._state_lock:
+                        rec = state["prs"].get(str(number))
+                        if rec is None:
+                            rec = _new_record(number, pr)
+                            state["prs"][str(number)] = rec
+                    if rec.get("status") in TERMINAL_STATUSES:
+                        continue
+                    if pr.get("isDraft"):
+                        continue
+                    sha = pr.get("headRefOid") or pr.get("head_sha")
+                    if (rec.get("status") == "waiting-boss"
+                            and rec.get("head_sha") == sha
+                            and all((rec.get(rv) or {}).get("verdict") == "PASS"
+                                    for rv in REVIEWERS)):
+                        continue
+                    if (rec.get("status") == "waiting-limit"
+                            and float(rec.get("limit_until") or 0) > self._clock()):
+                        continue
+                    job_id = rec.get("fix_job_id")
+                    if job_id and rec.get("status") == "waiting-fix":
+                        try:
+                            if self.adapters.fix_job_running(job_id):
+                                continue
+                        except Exception:
+                            pass
+                    in_flight[number] = pr_pool.submit(
+                        self._process_pr, pr, number, state)
+                    started += 1
+                    self.log("PR #%d ready; review started immediately" % number)
+                self._save_state(state)
+                if max_iterations is not None and iterations >= max_iterations:
+                    break
+                stop_event.wait(poll_seconds)
+            for fut in list(in_flight.values()):
+                try:
+                    fut.result()
+                except Exception:
+                    pass
+            self._save_state(state)
+        finally:
+            pr_pool.shutdown(wait=True)
+        self.log("continuous chain stopped: %d iterations, %d PRs started"
+                 % (iterations, started))
+        return {"iterations": iterations, "started": started}
+
     # -- per PR ----------------------------------------------------------
     def _process_pr(self, pr, number, state):
         with self._state_lock:
@@ -284,6 +501,23 @@ class PRChain:
             rec["head_sha"] = latest_sha
             self._save_state(state)
             return False
+
+        # Sonnet rate-limit fallback: a usage/rate limit is not a code defect.
+        # Queue the PR until the limit resets (or use the configured fallback
+        # model) instead of sending it to a fix round.
+        sonnet_res = results.get("sonnet") or {}
+        if sonnet_res.get("error") and LIMIT_RE.search(str(sonnet_res["error"])):
+            fb = self._sonnet_limit_fallback(number, sha, pr)
+            if fb is not None:
+                results["sonnet"] = fb
+            else:
+                rec["status"] = "waiting-limit"
+                rec["limit_until"] = self._clock() + self.limit_cooldown_s
+                rec["last_error"] = str(sonnet_res["error"])[:300]
+                rec["updated"] = now_pt()
+                self.log("PR #%d Sonnet rate limited; queued until reset" % number)
+                self._save_state(state)
+                return False
 
         errors = []
         for rv in REVIEWERS:
@@ -372,24 +606,56 @@ class PRChain:
         rec["updated"] = now_pt()
         self.log("PR #%d NEEDS HUMAN: %s" % (rec["number"], reason))
 
+    def _sonnet_limit_fallback(self, number, sha, pr):
+        model = self.sonnet_fallback_model
+        if not model:
+            return None
+        fn = getattr(self.adapters, "run_review_with_model", None)
+        if fn is None:
+            return None
+        try:
+            with self.limiter:
+                res = fn("sonnet", number, sha, pr, model)
+        except Exception as exc:
+            return {"error": "%s: %s" % (type(exc).__name__, exc)}
+        if isinstance(res, dict) and not res.get("error"):
+            res = dict(res)
+            res["fallback_model"] = model
+            self.log("PR #%d Sonnet rate limited; used fallback model %s"
+                     % (number, model))
+            return res
+        return None
+
     def _run_reviews_parallel(self, number, sha, pr):
+        """Run each reviewer on its own independent slot in the shared pool.
+
+        The pool has ``slots`` workers, so reviews for different PRs and both
+        reviewers for one PR run at the same time on separate slots instead of
+        one slot at a time.  The RouterPlus limiter still bounds the total.
+        """
+        futures = {}
+
+        def one(slot_id, reviewer):
+            res = self.adapters.run_review(reviewer, number, sha, pr)
+            if not isinstance(res, dict):
+                res = {"error": "review adapter returned no dict"}
+            res = dict(res)
+            res["slot"] = slot_id
+            return res
+
+        for rv in REVIEWERS:
+            futures[rv] = self.slot_pool.submit(
+                lambda slot_id, reviewer=rv: one(slot_id, reviewer))
         results = {}
-
-        def one(reviewer):
+        for rv, fut in futures.items():
             try:
-                with self.limiter:
-                    res = self.adapters.run_review(reviewer, number, sha, pr)
-                results[reviewer] = res if isinstance(res, dict) else {
-                    "error": "review adapter returned no dict"}
+                results[rv] = fut.result()
             except Exception as exc:
-                results[reviewer] = {"error": "%s: %s" % (type(exc).__name__, exc)}
-
-        threads = [threading.Thread(target=one, args=(rv,), daemon=True)
-                   for rv in REVIEWERS]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+                results[rv] = {"error": "%s: %s" % (type(exc).__name__, exc)}
+            slot = (results[rv] or {}).get("slot")
+            if slot is not None:
+                with self._state_lock:
+                    self.slot_usage.append((number, rv, slot))
         return results
 
 
@@ -590,6 +856,15 @@ def build_parser():
     parser.add_argument("--max-in-flight", type=int, default=DEFAULT_MAX_IN_FLIGHT)
     parser.add_argument("--max-per-min", type=int, default=DEFAULT_MAX_PER_MIN)
     parser.add_argument("--max-prs-parallel", type=int, default=DEFAULT_MAX_PRS_PARALLEL)
+    parser.add_argument("--slots", type=int, default=DEFAULT_REVIEW_SLOTS)
+    parser.add_argument("--continuous", action="store_true")
+    parser.add_argument("--poll-seconds", type=float, default=DEFAULT_POLL_SECONDS)
+    parser.add_argument("--max-iterations", type=int, default=None)
+    parser.add_argument("--lock-file",
+                        default="C:/AI/orchestrator-home/orchestrator/pr-chain.lock")
+    parser.add_argument("--limit-cooldown-seconds", type=int,
+                        default=DEFAULT_LIMIT_COOLDOWN_S)
+    parser.add_argument("--sonnet-fallback-model", default=None)
     parser.add_argument("--timeout", type=int, default=1800)
     return parser
 
@@ -605,8 +880,28 @@ def main(argv=None):
                                 max_per_min=args.max_per_min)
     chain = PRChain(adapters, state_file=args.state_file, log_file=args.log_file,
                     off_switch=args.off_switch, max_fix_rounds=args.max_fix_rounds,
-                    limiter=limiter, max_prs_parallel=args.max_prs_parallel)
-    summary = chain.run()
+                    limiter=limiter, max_prs_parallel=args.max_prs_parallel,
+                    slots=args.slots,
+                    limit_cooldown_s=args.limit_cooldown_seconds,
+                    sonnet_fallback_model=args.sonnet_fallback_model)
+    if args.continuous:
+        lock = SingleInstanceLock(args.lock_file)
+        if not lock.acquire():
+            chain.log("another continuous chain is running (%s); exiting"
+                      % args.lock_file)
+            chain.close()
+            return 0
+        try:
+            chain.run_continuous(poll_seconds=args.poll_seconds,
+                                 max_iterations=args.max_iterations, lock=lock)
+        finally:
+            lock.release()
+            chain.close()
+        return 0
+    try:
+        summary = chain.run()
+    finally:
+        chain.close()
     return 0 if not summary.get("skipped") else 0
 
 
