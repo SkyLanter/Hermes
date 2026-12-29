@@ -794,8 +794,39 @@ class D:
         self.jobs = st.get("jobs", {})          # id -> job dict
         self.last_launch = st.get("last_launch", {})
         self.reports = {}
+        self.report_hint = {}                   # device -> total_hint used for the cached report
         self.job_res_gb = st.get("job_res_gb", {}) if isinstance(st.get("job_res_gb"), dict) else {}
         self.reserved_gb = {}                   # device -> admitted job RAM not yet visible in a live reading
+        # Persist the release baseline across restarts so a restart does not forget the last usable
+        # free-RAM reading (and cannot release a reservation twice or miss a real drop).
+        lf = st.get("last_free_gb", {})
+        self.last_free_gb = {}
+        if isinstance(lf, dict):
+            for dev, val in lf.items():
+                if not isinstance(dev, str) or not dev or isinstance(val, bool):
+                    continue
+                try:
+                    fv = float(val)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(fv) and fv >= 0:
+                    self.last_free_gb[dev] = fv
+        lm = st.get("last_free_meta", {})
+        self.last_free_meta = {}
+        if isinstance(lm, dict):
+            for dev, meta in lm.items():
+                if not isinstance(dev, str) or not dev or not isinstance(meta, dict):
+                    continue
+                try:
+                    mt = float(meta.get("total"))
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(mt) or mt <= 0:
+                    continue
+                src = meta.get("src")
+                if src not in ("pct", "bytes"):
+                    continue
+                self.last_free_meta[dev] = {"total": mt, "src": src}
         obs = st.get("observed_job_gb", {})
         self.observed_job_gb = obs if isinstance(obs, dict) else {}  # device -> measured GB per running job (EWMA)
         self.cal_anchor = {}                    # device -> last steady-state (free GB, running jobs) for calibration
@@ -863,7 +894,9 @@ class D:
     def save(self):
         sj(STATEF, {"jobs": self.jobs, "last_launch": self.last_launch,
                     "job_res_gb": getattr(self, "job_res_gb", {}),
-                    "observed_job_gb": getattr(self, "observed_job_gb", {})})
+                    "observed_job_gb": getattr(self, "observed_job_gb", {}),
+                    "last_free_gb": getattr(self, "last_free_gb", {}),
+                    "last_free_meta": getattr(self, "last_free_meta", {})})
 
     def jstatus(self, j):
         sj(SHARED / j["id"] / "status.json", {k: v for k, v in j.items() if k != "brief_path"})
@@ -1300,6 +1333,8 @@ class D:
         mj = dev.get("max_jobs")
         if mj is None:
             return None
+        if isinstance(mj, bool):
+            return 0  # bool is an int subclass: True must not silently become a 1-job cap
         try:
             mj = int(mj)
         except (TypeError, ValueError):
@@ -1415,6 +1450,30 @@ class D:
                 ent["gb"] = gb
             if left <= 1e-9:
                 break
+        # Reconcile the per-device aggregate with the ledger after consuming: if the two had
+        # diverged (for example a persisted/edited state), the ledger is the source of truth.
+        total = 0.0
+        entries_for_dev = 0
+        for ent in ledger.values():
+            if ent.get("device") != name:
+                continue
+            entries_for_dev += 1
+            try:
+                g = float(ent.get("gb") or 0.0)
+            except (TypeError, ValueError):
+                g = 0.0
+            if math.isfinite(g) and g > 0:
+                total += g
+        res = getattr(self, "reserved_gb", None)
+        if res is None:
+            res = {}
+            self.reserved_gb = res
+        if entries_for_dev == 0:
+            # No ledger entry backs this device's aggregate: it is orphaned, drop it.
+            res.pop(name, None)
+        elif total > 1e-9:
+            res[name] = total
+        # entries_for_dev > 0 but no valid gb: leave the aggregate untouched (defensive on bad data)
 
     def _reconcile_job_reservations(self):
         """Drop reservations for jobs that are no longer running, and expire any entry older
@@ -1992,7 +2051,10 @@ class D:
             if base is None:
                 prev = self.reports.get(name)
                 if prev is not None and report_has_ram_reading(prev):
-                    prev_total, base = report_mem_gb(prev, hint)
+                    # Use the hint the cached report was recorded with, not the current hint, so a
+                    # changed device total cannot silently recompute the previous baseline.
+                    prev_hint = getattr(self, "report_hint", {}).get(name, hint)
+                    prev_total, base = report_mem_gb(prev, prev_hint)
                     prev_src = "bytes" if _explicit_free_gb(prev) is not None else "pct"
                     base_meta = {"total": prev_total, "src": prev_src}
             if base is not None and not base_meta:
@@ -2020,7 +2082,10 @@ class D:
             rep_at = None
             try:
                 rep_at = float(rep.get("at"))
-                if not math.isfinite(rep_at) or rep_at <= 0:
+                # A future-dated timestamp cannot prove a job's memory is already in the reading;
+                # ignore it (same 5 s skew bound as _reconcile_job_reservations).
+                if (not math.isfinite(rep_at) or rep_at <= 0
+                        or rep_at > time.time() + 5.0):
                     rep_at = None
             except (TypeError, ValueError):
                 rep_at = None
@@ -2076,6 +2141,18 @@ class D:
                             old = None
                         self.observed_job_gb[name] = sample if old is None else round(0.5 * old + 0.5 * sample, 4)
                     self.cal_anchor[name] = {"free": nf, "running": running_now}
+            else:
+                # Reservations are outstanding, so free RAM does not yet reflect every running job.
+                # Keep the anchor across a pure burst (running only rises) so calibration still has
+                # a steady-state baseline, but refresh it when jobs exit (running falls) so a stale
+                # high running count cannot distort the next sample after job churn.
+                running_now = 0
+                for j in (getattr(self, "jobs", {}) or {}).values():
+                    if j.get("state") == "running" and j.get("device") == name:
+                        running_now += 1
+                anchor = self.cal_anchor.get(name)
+                if not isinstance(anchor, dict) or running_now < int(anchor.get("running") or 0):
+                    self.cal_anchor[name] = {"free": nf, "running": running_now}
             # The baseline never rises while reservations are still outstanding: a free-RAM rise
             # must not let a later fall release the same reservation again (RAM oscillation).
             still = self.reserved_gb.get(name, 0.0)
@@ -2090,6 +2167,10 @@ class D:
                 self.last_free_gb[name] = nf
                 self.last_free_meta[name] = {"total": total, "src": src}
         self.reports[name] = rep
+        if report_has_ram_reading(rep):
+            if not hasattr(self, "report_hint"):
+                self.report_hint = {}
+            self.report_hint[name] = hint
 
     def _drop_report(self, name):
         """Drop only the cached live report; never pop reserved_gb.
@@ -2216,7 +2297,7 @@ class D:
             return bool(report_has_ram_reading(rep) and self._sizing(c, name, rep)["slots"] > 0)
         # wait_for_finish=True with zero running jobs and no cached report: nothing is known to
         # free or admit, so do not spin the wait loop on a dropped report (the caller's explicit
-        # fallback refresh still re-reads once when it has launches to justify it).
+        # fallback refresh still re-reads once when it has launches or a dropped report).
         return False
 
     def _dispatch_one_at_a_time(self, c, live_cfg_from_file=False):
@@ -2282,12 +2363,13 @@ class D:
                 return launches
             if wait_s <= 0:
                 return launches
-            if not self.has_live_worker(c, wait_for_finish=launches > 0, include_dropped=True):
+            if not self.has_live_worker(c, wait_for_finish=True, include_dropped=True):
                 # A job might have finished since the last RAM read, so the cached at/over-gate
                 # reading can be stale. Take one fresh reading and try the queued pieces again
                 # before giving up on the wait (a worker with zero running jobs and a fresh
-                # at/over-gate reading has nothing to wait for).
-                if launches > 0:
+                # at/over-gate reading has nothing to wait for). Also re-read once when a report
+                # was dropped by a failed push this tick, so the next piece can still launch.
+                if launches > 0 or getattr(self, "dropped_reports", None):
                     left = deadline - time.monotonic()
                     if left <= 0:
                         return launches

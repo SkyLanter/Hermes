@@ -489,7 +489,8 @@ class TestDispatcherParallel(unittest.TestCase):
             self.assertFalse(hasattr(d, gone), "D must not expose %s" % gone)
         d.save()
         saved = json.loads((env.tmp / "base" / "dispatcher-state.json").read_text(encoding="utf-8"))
-        self.assertEqual(set(saved), {"jobs", "last_launch", "job_res_gb", "observed_job_gb"},
+        self.assertEqual(set(saved), {"jobs", "last_launch", "job_res_gb", "observed_job_gb",
+                                      "last_free_gb", "last_free_meta"},
                          "state file holds no avoid/pending data")
 
     def test_49_avoid_device_header_never_diverts_a_job(self):

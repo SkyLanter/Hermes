@@ -101,7 +101,16 @@ covered jobs launched moments ago whose memory had not yet appeared in the live 
   finding 3, round 4 finding 5).
 - The one-at-a-time wait-loop fallback refresh uses the remaining deadline as `timeout_s`,
   `only_alive` + `wait_candidates`, skips and records failed ids, and rechecks PAUSED/STOP/enabled
-  before every launch.
+  before every launch. It also runs once when a report was dropped by a failed push this tick,
+  so the next queued piece can still launch in the same tick.
+- Round 7 hardening: `last_free_gb`/`last_free_meta` are persisted in dispatcher-state.json and
+  restored on start (validated); the previous-report baseline uses the total hint the cached
+  report was recorded with (`report_hint`); a future-dated report `at` cannot release a
+  warm-up reservation; `max_jobs: true/false` is a zero cap, not 1; the calibration anchor is
+  refreshed when running jobs fall while reservations are outstanding (job churn); and
+  `_consume_job_reservations` reconciles `reserved_gb` with the per-job ledger after consuming
+  (orphaned aggregate dropped, bad ledger entries left untouched). A job leaving running
+  (including the `collect()` done path) releases its reservation.
 
 ## Tests
 
@@ -115,6 +124,9 @@ covered jobs launched moments ago whose memory had not yet appeared in the live 
   release idempotence; round 5 tests 33-37 cover max_jobs zero cap, dropped-report baseline,
   bool totals/job_ram_gb, idle dropped worker wait, and exact gate-boundary slot counts;
   round 6 tests 38-41 cover malformed persisted device/gb, future timestamps, missing baseline
-  metadata, and the non-positive job_ram_gb fallback).
+  metadata, and the non-positive job_ram_gb fallback; round 7 tests 42-48 cover bool max_jobs,
+  future-dated report at, previous-report baseline hint, persisted baseline across restart,
+  calibration anchor refresh on churn, ledger/aggregate reconcile, and the collect() done
+  reservation release).
 - Updated: existing tests that asserted the removed fixed 14 cap and "no reserve" rules
   (`test_parallel_dispatch.py`, `test_two_worker_memory_model.py`, `test_same_pass_launch.py`).

@@ -456,10 +456,9 @@ class Round2FixTests(unittest.TestCase):
         d.jobs.pop("j0")
         d.reports["nuc2"] = {"worker_alive": True, "ram": 50.0, "ram_total_gb": 16.0, "at": 10.0}
         self.assertTrue(d.has_live_worker(cfg, wait_for_finish=True))
-        # Caller behaviour after restoring the earlier (#80) non-wait rule: with launches == 0 the
-        # one-at-a-time wait loop passes wait_for_finish=False, so an alive idle worker at 95% still
-        # counts and the loop waits up to dispatch_wait_max_s, re-reading RAM each pass, then gives
-        # up. It never fails, reroutes or parks the queued job (it stays queued for the next tick).
+        # One-at-a-time wait loop always passes wait_for_finish=True: an idle worker at/over the
+        # gate with zero running jobs has nothing to wait for, so the loop returns at once and
+        # leaves the queued job queued for the next tick (never fails, reroutes or parks it).
         env.patch("report", lambda name, dev: {"worker_alive": True, "ram": 95.0,
                                                "ram_total_gb": 16.0, "at": time.time() + 100})
         d.reports["nuc2"] = {"worker_alive": True, "ram": 95.0, "ram_total_gb": 16.0, "at": 10.0}
@@ -470,8 +469,7 @@ class Round2FixTests(unittest.TestCase):
         launches = d._dispatch_one_at_a_time(cfg)
         elapsed = time.monotonic() - t0
         self.assertEqual(launches, 0)
-        self.assertGreaterEqual(elapsed, 0.25, "non-wait wait loop should wait up to wait_max")
-        self.assertLess(elapsed, 2.5, "wait loop overran dispatch_wait_max_s: %.2fs" % elapsed)
+        self.assertLess(elapsed, 0.25, "idle worker at gate must not spin the wait loop: %.2fs" % elapsed)
         self.assertEqual(d.jobs["j1"]["state"], "queued", "queued job must stay queued, not failed or parked")
 
 
@@ -1055,6 +1053,105 @@ class Round6FixTests(unittest.TestCase):
         self.assertEqual(d.last_free_meta["nuc2"]["src"], "bytes")
         d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 6.65})
         self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.35, places=6)
+
+
+class Round7FixTests(unittest.TestCase):
+    """DeepSeek review findings on head 1569c70: future-dated report at, previous-report
+    baseline hint, bool max_jobs, one-at-a-time wait_for_finish, persisted baseline,
+    calibration anchor reset, ledger/aggregate reconcile, collect() done release."""
+
+    def _env(self, jobs=None):
+        env = Env(SizeModel(50.0, 0.35), jobs if jobs is not None else [])
+        self.addCleanup(env.close)
+        return env
+
+    def test_42_config_job_cap_rejects_bool(self):
+        env = self._env([])
+        d, cfg = env.d, env.cfg
+        cfg["devices"]["nuc2"]["max_jobs"] = True
+        self.assertEqual(d._config_job_cap(cfg, "nuc2"), 0)
+        cfg["devices"]["nuc2"]["max_jobs"] = False
+        self.assertEqual(d._config_job_cap(cfg, "nuc2"), 0)
+        cfg["devices"]["nuc2"]["max_jobs"] = 3
+        self.assertEqual(d._config_job_cap(cfg, "nuc2"), 3)
+
+    def test_43_future_dated_report_at_does_not_release_warmup(self):
+        env = self._env([mkjob("w0")])
+        d = env.d
+        j = d.jobs["w0"]
+        j["state"] = "running"; j["device"] = "nuc2"
+        d.job_res_gb = {"w0": {"device": "nuc2", "gb": 0.35, "t": time.time() - 1000}}
+        d.reserved_gb = {"nuc2": 0.35}
+        d.last_free_gb = {"nuc2": 8.0}
+        d.last_free_meta = {"nuc2": {"total": 16.0, "src": "bytes"}}
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 8.0,
+                               "worker_alive": True, "at": time.time() + 10000})
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.35, places=6)
+        self.assertIn("w0", d.job_res_gb)
+
+    def test_44_previous_report_baseline_uses_recorded_hint(self):
+        env = self._env([])
+        d = env.d
+        d.reports = {"nuc2": {"ram": 50.0, "worker_alive": True}}
+        d.report_hint = {"nuc2": 16.0}
+        d.reserved_gb = {"nuc2": 1.0}
+        d._set_report("nuc2", {"ram": 60.0, "worker_alive": True}, total_hint=8.0)
+        # prev baseline 8.0 on 16 GB rescaled to 4.0 on 8 GB; current 3.2 -> 0.8 GB drop released.
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.2, places=6)
+
+    def test_45_last_free_baseline_persists_across_restart(self):
+        env = self._env([])
+        d = env.d
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 8.0,
+                               "worker_alive": True})
+        d.save()
+        d2 = disp.D()
+        self.assertAlmostEqual(d2.last_free_gb["nuc2"], 8.0, places=6)
+        self.assertEqual(d2.last_free_meta["nuc2"]["src"], "bytes")
+        self.assertEqual(d2.last_free_meta["nuc2"]["total"], 16.0)
+
+    def test_46_cal_anchor_reset_while_reservations_outstanding(self):
+        env = self._env([mkjob("a0")])
+        d = env.d
+        j = d.jobs["a0"]
+        j["state"] = "running"; j["device"] = "nuc2"
+        d.job_res_gb = {"a0": {"device": "nuc2", "gb": 0.35, "t": time.time()}}
+        d.reserved_gb = {"nuc2": 0.35}
+        # Stale anchor says 3 running; only 1 is running now (job churn while reserved).
+        d.cal_anchor = {"nuc2": {"free": 8.0, "running": 3}}
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 8.0,
+                               "worker_alive": True})
+        self.assertEqual(d.cal_anchor["nuc2"]["running"], 1)
+        self.assertAlmostEqual(d.cal_anchor["nuc2"]["free"], 8.0, places=6)
+
+    def test_47_consume_reconciles_reserved_gb_with_ledger(self):
+        env = self._env([])
+        d = env.d
+        d.job_res_gb = {"a": {"device": "nuc2", "gb": 0.5}}
+        d.reserved_gb = {"nuc2": 2.0}
+        d._consume_job_reservations("nuc2", 0.2)
+        self.assertAlmostEqual(d.job_res_gb["a"]["gb"], 0.3, places=6)
+        self.assertAlmostEqual(d.reserved_gb["nuc2"], 0.3, places=6)
+
+    def test_48_collect_done_releases_reservation(self):
+        env = self._env([mkjob("d0")])
+        d, cfg = env.d, env.cfg
+        j = d.jobs["d0"]
+        j["state"] = "running"; j["device"] = "nuc2"; j["key"] = "d0__a1"
+        j["started"] = time.time() - 10; j["last_progress"] = time.time()
+        d.job_res_gb = {"d0": {"device": "nuc2", "gb": 0.35, "t": time.time()}}
+        d.reserved_gb = {"nuc2": 0.35}
+        d.reports["nuc2"] = {"ram": 50.0, "ram_total_gb": 16.0, "worker_alive": True,
+                             "at": time.time(), "jobs": {"d0__a1": {"state": "done", "exit": 0}}}
+        env.patch("PAUSED", env.tmp / "base" / "PAUSED")
+        env.patch("pull_results", lambda name, dev, key, dest: None)
+        outdir = env.tmp / "shared" / "d0"
+        outdir.mkdir(parents=True, exist_ok=True)
+        (outdir / "output.txt").write_text("ok", encoding="utf-8")
+        d.collect(cfg)
+        self.assertEqual(j["state"], "done")
+        self.assertNotIn("nuc2", d.reserved_gb)
+        self.assertFalse(d.job_res_gb)
 
 
 def main():
