@@ -28,7 +28,7 @@ covered jobs launched moments ago whose memory had not yet appeared in the live 
 - `DEFAULT_JOB_RAM_GB = 0.35` admitted RAM per job (config `job_ram_gb`).
 - `report_mem_gb()` reads worker report bytes (`ram_total_gb`/`mem_total_gb`,
   `ram_avail_gb`/`mem_free_gb`) when present, else derives free GB from the live
-  percent and `ram_total_gb` (device hint or 16 GB fallback).
+  percent and `ram_total_gb` (device hint or 8 GB fallback).
 - `admission_sizing(rep, ...)` returns slots:
   `floor_gb = max(1.2 GB reserve, total_gb * (100 - 92) / 100)`;
   `slots = floor((free_gb - floor_gb - reserved_gb) / job_ram_gb)`, and 0 at/over 92%.

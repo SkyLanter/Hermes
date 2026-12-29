@@ -152,7 +152,7 @@ class DispatchGate(unittest.TestCase):
             self.d.tick()
         self.assertEqual(self.launched, [])
 
-    def test_reserve_config_and_estimate_fields_never_block_a_real_reading(self):
+    def test_reserve_config_raises_floor_and_estimate_fields_never_help(self):
         # Config reserve_gb may raise the 1.2 GB floor; estimate fields never help.
         self.cfg = make_cfg({"reserve_gb": 64})
         for name in WORKERS:

@@ -255,7 +255,7 @@ class TestDispatcherParallel(unittest.TestCase):
         jobs = [mkjob("j%02d" % i, queued_at=1000 + i) for i in range(25)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": 50})
         d.tick()
-        self.assertGreater(len(env.running("nuc2")), 14, "more than the old fixed 14 cap")
+        self.assertGreaterEqual(len(env.running("nuc2")), 19, "sized from live RAM, above the old 14 cap")
         self.assertEqual(len(env.running("nuc2")) + len(env.queued()), 25)
 
     def test_29_null_config_max_jobs_uses_ram_sizing_only(self):

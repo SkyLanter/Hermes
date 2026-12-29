@@ -1154,6 +1154,59 @@ class Round7FixTests(unittest.TestCase):
         self.assertFalse(d.job_res_gb)
 
 
+class Round8FixTests(unittest.TestCase):
+    """Round 8: input bounds and behavioral coverage for free-bytes fields, the 1.2 GB floor,
+    observed_job_gb learning/persistence, and garbled totals."""
+
+    def _env(self, jobs=None):
+        env = Env(SizeModel(50.0, 0.35), jobs if jobs is not None else [])
+        self.addCleanup(env.close)
+        return env
+
+    def test_49_garbled_free_bytes_ignored_and_free_bounded_to_total(self):
+        # Garbled / NaN / inf / negative free-bytes fields are refused (ignored) and the live
+        # percent reading is used instead; a free value above total RAM is bounded to total.
+        for bad in ("nan", "inf", "garbage", float("nan"), float("inf"), -1.0):
+            sz = disp.admission_sizing({"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": bad})
+            self.assertAlmostEqual(sz["free_gb"], 8.0, places=6, msg="bad mem_free_gb %r" % (bad,))
+            self.assertEqual(sz["slots"], 19)
+        sz = disp.admission_sizing({"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 999.0})
+        self.assertAlmostEqual(sz["free_gb"], 16.0, places=6)
+        # Garbled ram_total_gb falls back to the conservative 8 GB default, never 16 GB.
+        sz = disp.admission_sizing({"ram": 50.0, "ram_total_gb": "nan"})
+        self.assertAlmostEqual(sz["total_gb"], 8.0, places=6)
+        self.assertAlmostEqual(sz["free_gb"], 4.0, places=6)
+
+    def test_50_one_point_two_gb_floor_boundary(self):
+        # 8 GB worker: 8% gate headroom is 0.64 GB, so the 1.2 GB reserve is the floor.
+        # At 85% used free is exactly 1.2 GB -> budget 0 -> nothing admitted.
+        sz = disp.admission_sizing({"ram": 85.0, "ram_total_gb": 8.0})
+        self.assertEqual(sz["floor_gb"], 1.2)
+        self.assertEqual(sz["slots"], 0)
+        # At 84% used free is 1.28 GB -> budget 0.08 GB -> one 0.05 GB job fits, 0.35 GB does not.
+        sz = disp.admission_sizing({"ram": 84.0, "ram_total_gb": 8.0}, job_ram_gb=0.05)
+        self.assertEqual(sz["slots"], 1)
+        sz = disp.admission_sizing({"ram": 84.0, "ram_total_gb": 8.0})
+        self.assertEqual(sz["slots"], 0)
+
+    def test_51_observed_job_gb_learned_and_persisted(self):
+        env = self._env([mkjob("o0")])
+        d = env.d
+        # Steady-state baseline: no running jobs, 8.0 GB free on a 16 GB worker.
+        d._set_report("nuc2", {"ram": 50.0, "ram_total_gb": 16.0, "mem_free_gb": 8.0,
+                               "worker_alive": True, "at": time.time()})
+        # One job starts and free RAM drops 0.3 GB -> observed per-job size 0.3 GB.
+        j = d.jobs["o0"]
+        j["state"] = "running"; j["device"] = "nuc2"
+        d._set_report("nuc2", {"ram": 51.875, "ram_total_gb": 16.0, "mem_free_gb": 7.7,
+                               "worker_alive": True, "at": time.time() + 1})
+        self.assertAlmostEqual(d.observed_job_gb["nuc2"], 0.3, places=6)
+        # save() persists it and a fresh D() restores it.
+        d.save()
+        d2 = disp.D()
+        self.assertAlmostEqual(d2.observed_job_gb["nuc2"], 0.3, places=6)
+
+
 def main():
     print("dispatcher copy:", STAGED)
     print("dispatcher.py bytes:", (STAGED / "device-router" / "dispatcher.py").stat().st_size)
