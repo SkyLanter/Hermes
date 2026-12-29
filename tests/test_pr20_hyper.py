@@ -15,7 +15,8 @@ SIG = ("Reviewer: r1\nModel: opus\nCommit reviewed: {sha}\nDate (PT): 2026-12-26
 
 def pr(n=12, sha=SHA, **k):
     d = {"number": n, "state": "OPEN", "isDraft": False, "headRefOid": sha,
-         "boss_ok": True, "boss_ok_sha": sha}
+         "baseRefName": "main", "files": ["orchestrator/x.py"], "boss_ok": True, "boss_ok_sha": sha,
+         "mergeable": True, "mergeStateStatus": "CLEAN"}
     d.update(k)
     return d
 
@@ -58,6 +59,10 @@ class R429(Exception):
 
 class R500(Exception):
     status_code = 500
+
+
+class R400(Exception):
+    status_code = 400
 
 
 GO = lambda n, s: [{"conclusion": "SUCCESS"}]
@@ -183,6 +188,14 @@ class WFTests(unittest.TestCase):
         # PR 20 already carries a PASS signature for this head, so no review is requested again.
         self.assertEqual(r, {"reviewed": [], "merged": [20], "relaunched": ["W-1"]})
 
+    def test_hyper_tick_passes_report_to_workflow(self):
+        msgs = []
+        r = HT({"jobs": 1}, {"sig": {"jobs": h._sig(1)}, "workflow": {"reviews": 5}}, 10, [], [],
+               lambda x: 0, lambda h_, i: None, [], {}, None, prs=[pr(12)], plans=[],
+               sigs={}, wf_ops=Ops(), wf_state={"reviews": 5}, report=msgs.append)
+        self.assertEqual(r["workflow"], {"reviewed": [], "merged": [], "relaunched": []})
+        self.assertTrue(any(m.startswith("WORKFLOW review ERROR ") for m in msgs), msgs)
+
     def test_lint(self):
         root = Path(__file__).resolve().parents[1]
         for rel in ("orchestrator/workflow_auto.py", "orchestrator/hyper_active.py", "tests/test_pr20_hyper.py"):
@@ -241,7 +254,9 @@ class HyperTests(unittest.TestCase):
             raise RuntimeError("spawn failed")
 
         self.assertEqual(DO(q, [{"host": "nuc2"}], lambda x: 1, boom), [])
-        self.assertEqual(q, [{"id": "A"}])
+        self.assertEqual([i["id"] for i in q], ["A"])
+        self.assertEqual(q[0]["retries"], 1)
+        self.assertIn("nuc2", q[0]["retry_hosts"])
 
     def test_route(self):
         A = self.assertEqual
@@ -263,14 +278,14 @@ class HyperTests(unittest.TestCase):
         # All providers limited: nothing is called.
         A(RC(pv, st, 10 + h.ROUTE_429_COOLDOWN_S, lambda n: (_ for _ in ()).throw(R429("x")), names=["fast"]),
           (None, None))
-        # Non-429 errors are raised, not swallowed.
-        with self.assertRaises(R500):
-            RC(pv, {}, 10, lambda n: (_ for _ in ()).throw(R500("boom")))
-        # hyper_tick catches a non-429 route error, reports it, and still runs the workflow.
+        # Non-429, non-5xx errors are raised, not swallowed.
+        with self.assertRaises(R400):
+            RC(pv, {}, 10, lambda n: (_ for _ in ()).throw(R400("boom")))
+        # hyper_tick reports a 5xx outage when all providers fail, and still runs the workflow.
         msgs = []
         r = HT({"jobs": 1}, {"sig": {"jobs": h._sig(1)}}, 10, [], [], lambda x: 0, lambda h_, i: None,
                pv, {}, lambda n: (_ for _ in ()).throw(R500("boom")), lambda: "wf", msgs.append)
-        self.assertEqual((r["routed"], r["route_error"], r["workflow"]), (None, "R500", "wf"))
+        self.assertEqual((r["routed"], r["route_error"], r["workflow"]), ((None, None), "R500", "wf"))
         self.assertEqual(msgs, ["ROUTE ERROR R500"])
 
     def test_integration_tick(self):

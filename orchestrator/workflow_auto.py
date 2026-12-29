@@ -22,7 +22,9 @@ REVIEW_RUNNING_TIMEOUT_S = 1800
 REVIEW_RETRY_COOLDOWN_S = 300
 REVIEW_MAX_ATTEMPTS = 3
 MERGE_MAX_ATTEMPTS = 3
-RESTRICTED_HOSTS = frozenset({"nuc1", "mainnuc", "main", "scar", "acer"})
+RESTRICTED_HOSTS = frozenset({"nuc1", "mainnuc", "main", "scar", "acer", "retard"})
+# Plan "name" is a plan title, not a host, so it is not an identity field.
+IDENTITY_FIELDS = ("host", "device", "target", "worker", "machine")
 
 
 def host_key(host):
@@ -40,6 +42,22 @@ def is_restricted_host(host):
     text = str(host or "").lower()
     parts = [p for p in re.split(r"[^a-z0-9]+", text) if p]
     return any(p in RESTRICTED_HOSTS for p in parts)
+
+
+_ALLOWED_HOST = re.compile(r"^nuc[23](?:lan|local|home|worker)?$")
+
+
+def host_allowed(host):  # allowlist: NUC 2 / NUC 3 workers only, optional known suffix
+    return bool(_ALLOWED_HOST.match(host_key(host)))
+
+
+def identity_values(obj):  # present host identity fields on a plan
+    return [obj.get(k) for k in IDENTITY_FIELDS if obj.get(k) not in (None, "")]
+
+
+def code_hosts_ok(obj):  # at least one identity field, every one of them permitted
+    ids = identity_values(obj)
+    return bool(ids) and all(host_allowed(x) for x in ids)
 
 
 def _num(value, default=0.0):
@@ -101,6 +119,24 @@ def parse_signature(text):
     return out
 
 
+def verdict_at_head(sig, sha):
+    """A completed verdict (PASS, FAIL or FIX) for this head sha, or None.
+
+    Accepts the full head sha or a 7+ char prefix, the same rule as review_passed, and a
+    verdict with detail after it ("FAIL: reason") as the plain verdict tag.
+    """
+    if not isinstance(sig, dict) or not sha or not all(_ok(sig.get(k)) for k, _ in FIELDS):
+        return None
+    commit = str(sig.get("commit", "")).strip().lower()
+    head = str(sha).strip().lower()
+    if len(commit) < 7 or not (head.startswith(commit) or commit.startswith(head)):
+        return None
+    v = str(sig.get("verdict", "")).strip().upper()
+    m = re.match(r"[A-Z]+", v)
+    tag = m.group(0) if m else ""
+    return tag if tag in ("PASS", "FAIL", "FIX") else None
+
+
 def review_passed(sig, sha):
     """True only when every signature field is filled, the verdict is PASS and it names this head sha."""
     if not isinstance(sig, dict) or not sha:
@@ -115,12 +151,14 @@ def review_passed(sig, sha):
     return len(commit) >= 7 and (head.startswith(commit) or commit.startswith(head))
 
 
-def auto_review(prs, st, go, now=None, done=None, active=None):
+def auto_review(prs, st, go, now=None, done=None, active=None, sigs=None):
     """Start a review for each open, non-draft priority PR whose head changed since the last review.
 
+    A head that already carries a completed verdict (PASS or FIX) for this sha is skipped.
     done(pr, sha) marks a review finished (signature or done.json present) and active(pr, sha)
     marks one still in flight: neither is queued again. A review stuck in "running" for longer
     than REVIEW_RUNNING_TIMEOUT_S may be queued again when the host has no active/done check.
+    "running" is saved before go() so a sync completion is not overwritten.
     """
     now = _nw(now)
     reviews = st.setdefault("reviews", {})
@@ -130,13 +168,18 @@ def auto_review(prs, st, go, now=None, done=None, active=None):
             continue
         number = pr.get("number")
         sha = pr.get("headRefOid") or ""
-        rec = reviews.get(str(number)) or {}
-        if not isinstance(rec, dict):
-            rec = {}
         if number not in PRIORITY_PRS:
             continue
         if pr.get("state") != "OPEN" or pr.get("isDraft") or not sha:
             continue
+        sig = (sigs or {}).get(str(number))
+        if sig is None:
+            sig = (sigs or {}).get(number)  # callers key signatures by PR number or its string
+        if verdict_at_head(sig or {}, sha):
+            continue
+        rec = reviews.get(str(number)) or {}
+        if not isinstance(rec, dict):
+            rec = {}
         same = rec.get("sha") == sha
         attempts = _int(rec.get("attempts"), 0) if same else 0
         try:
@@ -150,7 +193,7 @@ def auto_review(prs, st, go, now=None, done=None, active=None):
         except Exception:
             pass
         if same:
-            if rec.get("status") in ("done", "pass", "fix"):
+            if rec.get("status") in ("done", "pass", "fix", "merged"):
                 continue
             if attempts >= REVIEW_MAX_ATTEMPTS:
                 continue
@@ -159,12 +202,13 @@ def auto_review(prs, st, go, now=None, done=None, active=None):
             if rec.get("status") == "error" and now - _num(rec.get("at"), now) < REVIEW_RETRY_COOLDOWN_S:
                 continue
         attempts += 1
+        reviews[str(number)] = {"sha": sha, "status": "running", "at": now, "attempts": attempts}
         try:
             go(number, sha)
-            reviews[str(number)] = {"sha": sha, "status": "running", "at": now, "attempts": attempts}
-            queued.append(number)
         except Exception:
             reviews[str(number)] = {"sha": sha, "status": "error", "at": now, "attempts": attempts}
+            continue
+        queued.append(number)  # go() may replace the record: keep its result
     return queued
 
 
@@ -176,8 +220,35 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
         return "not priority"
     if pr.get("state") != "OPEN" or pr.get("isDraft") or pr.get("merged"):
         return "not ready"
+    if pr.get("baseRefName") != "main":
+        return "not main"
+    files = pr.get("files")
+    if not isinstance(files, list) or not files:
+        return "no files"
+    changed = pr.get("changedFiles")
+    if changed is not None:
+        if _int(changed, -1) != len(files):
+            return "files incomplete"
+    elif len(files) >= 100:
+        return "files incomplete"
+    for f in files:
+        if isinstance(f, dict):
+            paths = [f.get("path"), f.get("filename"), f.get("previous_filename"), f.get("previousPath")]
+        elif isinstance(f, str):
+            paths = [f]
+        else:
+            return "bad files data"
+        paths = [p for p in paths if isinstance(p, str) and p.strip()]
+        if not paths:
+            return "bad files data"
+        if any(p.replace("\\", "/").split("/")[-1].lower() == "soul.md" for p in paths):
+            return "protected file"
     if rec.get("status") == "merged" and rec.get("sha") and rec.get("sha") == pr.get("headRefOid"):
         return "already merged"
+    if merge_conflict(pr):
+        return "merge conflict"
+    if mergeability_unknown(pr):
+        return "mergeability unknown"
     if not review_passed(sig or {}, pr.get("headRefOid")):
         return "no review"
     # Boss's OK is required before anything goes live (README, docs/PR-FLOW.md section 7).
@@ -190,9 +261,49 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
         if now - _num(rec.get("at"), 0) < MERGE_RETRY_COOLDOWN_S:
             return "merge cooldown"
     if checks is None or not checks or any(
-            not isinstance(c, dict) or c.get("conclusion") != "SUCCESS" for c in checks):
+            not isinstance(c, dict) or str(c.get("conclusion") or "").strip().upper() != "SUCCESS"
+            for c in checks):
         return "checks red"
     return None
+
+
+def merge_conflict(pr):
+    """True when the PR data says the branch cannot merge cleanly (never merge a conflict).
+
+    GitHub's `gh pr view --json mergeable` returns the string enum "MERGEABLE",
+    "CONFLICTING" or "UNKNOWN". Older callers pass the boolean False, so both
+    shapes are treated as a conflict.
+    """
+    if not isinstance(pr, dict):
+        return False
+    mergeable = pr.get("mergeable")
+    if mergeable is False:
+        return True
+    if str(mergeable).strip().upper() == "CONFLICTING":
+        return True
+    for key in ("mergeStateStatus", "mergeable_state", "mergeableStatus"):
+        state = str(pr.get(key) or "").strip().upper()
+        if state in ("DIRTY", "CONFLICTING", "CONFLICT"):
+            return True
+    return bool(pr.get("has_conflict") or pr.get("conflict"))
+
+
+def mergeability_unknown(pr):
+    """True when GitHub has not reported a usable mergeability answer yet.
+
+    Fail closed: a missing, null or "UNKNOWN" mergeable with an empty or
+    "UNKNOWN" merge state means the gate must wait, never attempt a merge.
+    """
+    if not isinstance(pr, dict):
+        return True
+    mergeable = pr.get("mergeable")
+    if isinstance(mergeable, bool):
+        return False  # True = mergeable, False = conflict (already handled)
+    if str(mergeable).strip().upper() in ("MERGEABLE", "CONFLICTING"):
+        return False
+    # Any other mergeable value (missing, null, "", "UNKNOWN") is not a usable
+    # answer: wait even when mergeStateStatus reports CLEAN or BLOCKED.
+    return True
 
 
 def _gate_reason(pr, rec, sig, now):
@@ -200,11 +311,15 @@ def _gate_reason(pr, rec, sig, now):
     return merge_block_reason(pr, rec, sig, [{"conclusion": "SUCCESS"}], now)
 
 
-def auto_merge(prs, sigs, st, gh, checks_for=None, now=None):
-    """Squash-merge priority PRs that pass review, checks and cooldown, then confirm MERGED."""
+def auto_merge(prs, sigs, st, gh, checks_for=None, now=None, merged_out=None):
+    """Squash-merge priority PRs that pass review, checks and cooldown, then confirm MERGED.
+
+    merged_out, when given, receives each confirmed merge immediately so a caller can keep
+    completed merges visible even if the loop raises later.
+    """
     now = _nw(now)
     merges = st.setdefault("merges", {})
-    merged = []
+    merged = merged_out if merged_out is not None else []
     for pr in prs:
         if not isinstance(pr, dict):
             continue
@@ -248,8 +363,10 @@ def relaunch_block_reason(plan, rec, now=None):
     reviewer = plan.get("reviewer")
     if (isinstance(reviewer, dict) and reviewer.get("status") == "exhausted") or "review" in str(plan.get("hold") or "").lower():
         return "review"
-    if any(is_restricted_host(plan.get(k)) for k in ("host", "device", "target", "worker", "machine")):
-        return "restricted host"
+    # Placement is the device-router's job, so a plan with no identity field is allowed;
+    # any identity field present must be a permitted worker (NUC 2 / NUC 3).
+    if identity_values(plan) and not code_hosts_ok(plan):
+        return "host not permitted"
     note = str(plan.get("note") or plan.get("blocked_reason") or "")
     if STICKY.search(note) or not TRANSIENT.search(note):
         return "not transient"
@@ -290,10 +407,13 @@ def relaunch_blocked(plans, st, launch, get_plan, now=None):
     return launched
 
 
-def run_tick(prs, plans, sigs, st, ops, checks_for=None, now=None):
-    """Run one workflow automation tick: review, then safe merge, then relaunch."""
-    done_cb = getattr(ops, "review_done", None)
-    active_cb = getattr(ops, "review_active", None)
+def run_tick(prs, plans, sigs, st, ops, checks_for=None, now=None, report=None):
+    """Run one workflow automation tick: review, then safe merge, then relaunch. Never raises."""
+    try:
+        done_cb = getattr(ops, "review_done", None)
+        active_cb = getattr(ops, "review_active", None)
+    except Exception:
+        done_cb = active_cb = None
 
     def _done(number, sha):
         # A PASS signature for this head, a finished job, or a done record all count as reviewed.
@@ -301,8 +421,23 @@ def run_tick(prs, plans, sigs, st, ops, checks_for=None, now=None):
             return True
         return review_passed((sigs or {}).get(str(number)) or {}, sha)
 
-    return {
-        "reviewed": auto_review(prs, st, ops.review, now, done=_done, active=active_cb),
-        "merged": auto_merge(prs, sigs, st, ops, checks_for, now),
-        "relaunched": relaunch_blocked(plans, st, ops.relaunch, ops.get_plan, now),
+    def safe(fn, name):
+        try:
+            return fn()
+        except Exception as exc:
+            if report:
+                try:
+                    report(f"WORKFLOW {name} ERROR {type(exc).__name__}")
+                except Exception:
+                    pass
+            return []
+
+    merged_out = []
+    result = {
+        "reviewed": safe(lambda: auto_review(prs, st, ops.review, now, done=_done, active=active_cb, sigs=sigs), "review"),
+        "merged": safe(lambda: auto_merge(prs, sigs, st, ops, checks_for, now, merged_out=merged_out), "merge"),
+        "relaunched": safe(lambda: relaunch_blocked(plans, st, ops.relaunch, ops.get_plan, now), "relaunch"),
     }
+    if not result["merged"] and merged_out:
+        result["merged"] = list(merged_out)  # keep confirmed merges from a stage that raised later
+    return result
