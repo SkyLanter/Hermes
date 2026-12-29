@@ -113,24 +113,19 @@ class RoomOpensTest(unittest.TestCase):
         (root / "orchestrator" / "plans" / "W-P2.json").write_text(json.dumps(_plan(n)), encoding="utf-8")
         return root, queue, results
 
-    def test_advance_dispatches_one_piece_at_a_time_as_room_opens(self):
+    def test_advance_queues_every_ready_piece_when_no_budget_is_set(self):
+        # D1: with no budget the orchestrator queues every ready piece; the router's 92% real-RAM gate decides.
         with tempfile.TemporaryDirectory() as td:
             root, queue, results = self._setup(td)
             logs = []
-            # No ctx budget: room comes from the status file (one ready worker nuc2 = one slot).
-            self.assertEqual(orc.advance(root, queue, results, logs.append), 1)
-            self.assertEqual([p.stem for p in queue.glob("*.md")], ["o-p2-p1s1"])
-            # While p1s1 is in flight the next piece must stay held even with another tick.
+            self.assertEqual(orc.advance(root, queue, results, logs.append), 3)
+            self.assertEqual(sorted(p.stem for p in queue.glob("*.md")),
+                             ["o-p2-p1s1", "o-p2-p1s2", "o-p2-p1s3"])
+            # Already queued pieces are never queued twice.
             self.assertEqual(orc.advance(root, queue, results, logs.append), 0)
-            self.assertEqual([p.stem for p in queue.glob("*.md")], ["o-p2-p1s1"])
-            # Room opens -> the next piece is queued in the same tick, one at a time.
-            _mark_done(results, "o-p2-p1s1")
-            self.assertEqual(orc.advance(root, queue, results, logs.append), 1)
-            self.assertEqual(sorted(p.stem for p in queue.glob("*.md")), ["o-p2-p1s1", "o-p2-p1s2"])
-            # And p1s3 still waits for p1s2.
-            self.assertEqual(orc.advance(root, queue, results, logs.append), 0)
+            self.assertEqual(len(list(queue.glob("*.md"))), 3)
 
-    def test_advance_with_two_ready_workers_opens_two_slots(self):
+    def test_advance_with_two_ready_workers_queues_all_ready_in_one_tick(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "orchestrator" / "plans").mkdir(parents=True)
@@ -139,8 +134,9 @@ class RoomOpensTest(unittest.TestCase):
             results.mkdir()
             _status(root, {"nuc2": "70% RAM, 0 jobs", "nuc3": "60% RAM, 0 jobs"})
             (root / "orchestrator" / "plans" / "W-P2.json").write_text(json.dumps(_plan(3)), encoding="utf-8")
-            self.assertEqual(orc.advance(root, queue, results, lambda m: None), 2)
-            self.assertEqual(sorted(p.stem for p in queue.glob("*.md")), ["o-p2-p1s1", "o-p2-p1s2"])
+            self.assertEqual(orc.advance(root, queue, results, lambda m: None), 3)
+            self.assertEqual(sorted(p.stem for p in queue.glob("*.md")),
+                             ["o-p2-p1s1", "o-p2-p1s2", "o-p2-p1s3"])
 
 
 class InstantPickupTest(unittest.TestCase):

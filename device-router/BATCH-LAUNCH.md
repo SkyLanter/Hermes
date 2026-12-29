@@ -1,85 +1,52 @@
-# Batch launch pass in device-router (opt-in)
+# Parallel wave dispatch in device-router (default)
 
-Piece o-20a2fc4a6c9f-p1s2 (W-20261226-154312-2a1573). Goal: the dispatcher can launch many queued pieces per
-pass in parallel instead of one piece every few seconds, and keep launching while a real RAM reading is under 92%.
+Piece o-20a2fc4a6c9f-p3s6 (W-20261226-154312-2a1573) applied the review fixes D1-D10. Parallel launch is now the
+default and the 92% real-RAM gate is the only limit.
 
-## Off by default: the real_ram_only rule still wins
+## Behavior in device-router/dispatcher.py
 
-The orchestrator rule on main (`orchestrator/orchestrator-rules.json`, `real_ram_only.dispatch_one_at_a_time =
-true`, prompt "dispatches as room opens, one at a time") describes the default behavior. This PR therefore ships
-batching as an opt-in config flag: `"batch_launch": true` in device-router/config.json (DEFAULT_CFG ships
-`batch_launch: false`). With the flag off or absent, `dispatch_ready()` takes the unchanged one-at-a-time path
-(`_dispatch_one_at_a_time`): one piece per launch, a fresh real RAM read after every launch, the 92% gate on
-that live reading, and the bounded wait loop when no worker has room. Turning the flag on is a Boss decision
-that goes with updating the rule flag and prompt text; the code and docs here do not change the rule file.
+- `dispatch_ready()` loops in waves. Each wave picks at most one queued piece per eligible worker (both NUC 2 and
+  NUC 3 at once, via `_pick_in_batch` so the second worker is chosen with the same load balancing), pushes those
+  pieces in parallel through `launch_wave()` (`ThreadPoolExecutor`; at most `MAX_PUSH_PER_DEVICE = 6` pushes per
+  worker at a time for the SSH transport only), and then re-reads the REAL RAM of every worker that just got a
+  launch (`refresh_reports(c, names)`) before that worker can be picked for the next wave.
+- While the fresh reading is under 92% the next wave leaves at once (no sleep, no poll gap). A real reading at or
+  above 92.0 stops that worker for the rest of the pass. Workers are filled in parallel until the real 92% gate
+  is hit on each one.
+- No job-count cap: `MAX_JOBS_PER_DEVICE` is gone. An explicit per-device config `max_jobs` (default `None`) is
+  honoured only if set. No RAM reserve, no pre-estimate, no pending projection, no avoid lock.
+- STOP, PAUSED, `enabled: false` and live config are re-checked before every wave (before every launch).
+- A failed push leaves its job queued, drops that worker's reading and skips that job for the rest of the tick;
+  the other worker keeps launching. A commit error after a delivered brief is isolated and persisted, so the job
+  is never pushed twice.
+- START Slack notices are queued during the pass and flushed once after all launches (never between launches or
+  before a RAM read), so a slow Slack call cannot delay the next launch or the gate check.
+- `launch_batch()` remains as a thin back-compat wrapper around `launch_wave()` and flushes its START notices
+  itself. The old one-at-a-time path `_dispatch_one_at_a_time()` is removed. The old `batch_launch` config key is
+  gone from `DEFAULT_CFG` and ignored if an old config.json still carries it: parallel waves always run.
 
-## What changed in device-router/dispatcher.py
+## Tests (device-router/tests/test_parallel_dispatch.py)
 
-- `dispatch_ready()` checks `c.get("batch_launch", False)`. Off (default): one piece at a time via
-  `_dispatch_one_at_a_time()` (same code main had). On: each pass builds assignments for every eligible
-  queued piece across the eligible workers (respecting the live RAM reading under the 92% gate, the hard
-  14-job per-worker cap, the head guard, and Scar/Acer refusal) and sends the whole batch through
-  `launch_batch()` in one concurrent pass.
-- `launch_batch()` runs every brief push in parallel threads (ThreadPoolExecutor, cap 32, at most
-  MAX_PUSH_PER_DEVICE = 6 concurrent pushes per worker so OpenSSH MaxStartups 10 is not flooded) so
-  the batch costs one push latency instead of N. Each push runs `push_brief` sequentially inside
-  its own thread: scp the tmp brief, then one ssh move command, so a worker sees at most 6 open ssh
-  connections from pushes at once. Successful pushes are committed one by one through
-  `_commit_launch` with a per-item error guard: a commit error logs COMMIT-ERR, does the same
-  bookkeeping (attempt, counted_attempts, running state, history, last_launch), calls `jstatus`
-  and saves, so the piece stays running and is never re-dispatched, while the rest still commit.
-  A failed push leaves its job queued, drops that worker's reading, and excludes the worker from
-  the post-batch RAM refresh in the same pass (its reading is re-read on the next wait pass or the
-  next tick); the failed job itself is not retried in a tight loop inside the same tick. START
-  notifications are sent after the commits one at a time, never from concurrent threads (`slack()`
-  shares session/retry state); a failed notice is logged and never blocks the batch.
-- No RAM projection, no pending projection, no reserve: the batch uses the real reading already taken, and
-  the worker's RAM is read once per worker after the whole batch (in parallel), never once per piece.
-- If the real reading after a batch is still under 92% (and the worker still has cap room with queued work
-  left), the next batch launches immediately in the same tick. Once a real reading is at or above 92%, that
-  worker takes no more pieces until a later fresh reading drops below 92% (the existing bounded wait loop
-  re-reads RAM so the next batch leaves as soon as room opens).
-- `launch()` keeps its old single-job behavior by sharing `_prepare_launch()` and `_commit_launch()` with the
-  batch path. `refresh_reports()` reads all devices in parallel too (one thread per device); that is the only
-  change the default one-at-a-time mode sees.
-
-- `_batch_failed` is reset at the top of `launch_batch()`, before the early return when nothing was prepared.
-
-## Tests added/updated (device-router/tests/test_parallel_dispatch.py)
-
-- 55: 20 pieces x 0.2s push complete in one pass under 1.5s with max concurrent pushes >= 4 (no sequential
-  per-piece throttle; one-by-one would be 4s).
-- 56: 30 queued pieces across nuc2 and nuc3 -> 28 launch in one batch pass (14 each), 2 stay queued, RAM is read
-  exactly twice per worker (before and after the batch).
-- 57: a failed push inside a batch does not block the other pieces and does not count as an attempt.
-- 58: the dispatcher log carries one combined `BATCH-PASS launched N/M` line naming both workers (START notices are sent one at a time: slack() is not called from threads).
-- 59: dispatch_ready has no per-piece sleep and no "one piece at a time" break.
-- 60: at most MAX_PUSH_PER_DEVICE = 6 concurrent pushes per worker (below OpenSSH MaxStartups 10).
-- 61: a commit error is isolated per item, the piece stays running, the bookkeeping is persisted and it is never pushed twice; every pushed piece, including the commit-error fallback, still gets its START notice.
-- 62: _batch_failed is reset at the top of launch_batch even when nothing was prepared.
-- 63: all-refused prepares or only-failed-pushes return at once (no 5 s deadline spin).
-- 64: a START notice that raises slack() on a one-piece batch is logged as SLACK-ERR and the pass still completes its refresh.
-- 23 and 27 updated to the batch contract: one reading after the batch (23); 27: 20 queued, reading after
-  the batch 93%, 14 launched and 6 stay queued. Note: the hard 14-job cap alone would also keep the 6
-  queued, so test 27 does not isolate the post-batch 92% gate; the gate on a fresh reading is proven by
-  can_take and the one-at-a-time test_55 (post-launch read 93% stops further launches).
-- 65: DEFAULT_CFG ships batch_launch False; with batch_launch False the dispatcher reads RAM after every
-  launch (one at a time) and never logs BATCH-PASS. `test_55_keeps_spawning_while_post_launch_reading_stays_under_92`
-  runs with batch_launch False for the same reason; every other batch test in this file runs with
-  batch_launch True (make_cfg sets it).
+- test_27: 20 queued, 50% then 60% then 93% post-launch readings; launches stop after 2 even with no job cap.
+- test_28 / test_29: no hard 14-job cap; all 18 or 16 queued pieces launch under the gate.
+- test_44: 30 queued across nuc2 and nuc3 -> 15 each, 0 queued, 30 pushes.
+- test_55: 20 pieces, 0.1s simulated push; both workers overlap (max in flight 2, one per worker per wave) and the
+  RAM gate is read after each launch. No wall-clock assertion (overlap is the proof).
+- test_56: 30 queued -> 15 each; 16 RAM reads per worker (start + one after every launch).
+- test_57: a failed push on one worker never blocks the other worker's pieces; the failed job stays queued.
+- test_58: one `PARALLEL-WAVE launched N/M ... across {...}` log line per wave.
+- test_60: push concurrency stays under the transport cap and both workers push in parallel.
+- test_61: commit error isolated and persisted, START notice still sent.
+- test_63: all-refused prepares or only-failed-pushes return at once (no deadline spin).
+- test_64: a START Slack error is logged as SLACK-ERR after the launches and the pass still completes.
+- test_65: `DEFAULT_CFG` has no `batch_launch` key (old config value ignored); parallel waves are the default
+  with a fresh reading after every launch. test_65b: old `batch_launch: false` config still runs parallel waves.
+  test_65c: direct `launch_batch` flushes its START notice. test_65d: a prepare failure on one job does not
+  abort the remaining queued jobs in the same tick. test_65e: skewed load (nuc2 0 running, nuc3 5 running)
+  still gives one piece to each worker in the same wave.
+- test_89: failed pushes are tried once per job per tick, no tight retry loop.
 
 Run:
 
     python device-router/tests/test_parallel_dispatch.py
-
-Run-log proof for this piece (captured in the job work folder, not committed; scenario A: 28 pieces across nuc2 + nuc3 in one pass
-(28 concurrent pushes with 0.15s simulated SSH latency finish in under 1s, versus 4.2s one by one), then
-readings 93%/94% stop launches; scenario B: nuc3 at 95% at tick start,
-batch 1 fills nuc2 with 14, re-read shows nuc3 at 60%, batch 2 launches 6 in the same tick).
-
-Full file run: `Ran 58 tests in ...` / `OK` (tests 21 to 65; 55 to 64 cover the batch pass, 65 covers
-the rule-compliant default; 61 checks the real commit path for the other items and the persisted fallback
-for the failing item; 57 also checks the failed worker's reading is dropped and not re-read in the same
-pass; 64 checks a slack error on a one-piece batch never escapes). The whole device-router/tests folder
-runs 100 tests: 99 pass; test_same_pass_launch test_03 (no room: one RAM read per pass) is a known
-pre-existing failure on main, reproduced on a pristine main checkout.
+    python -B -m unittest discover -s device-router/tests -p "test_*.py"

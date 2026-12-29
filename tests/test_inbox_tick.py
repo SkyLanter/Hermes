@@ -42,7 +42,7 @@ def noop(_msg):
 FAKE_PLAN = {
     "already_done": False, "reason": "fake plan", "atomic": True,
     "subagents": [
-        {"piece": "do the thing", "done_means": "proof", "kind": "coding", "phase": 1, "owns": ["work/"]},
+        {"piece": "do the thing", "done_means": "proof", "kind": "coding", "phase": 1, "owns": ["work.md"]},
         {"piece": "check the thing", "done_means": "verdict", "kind": "review", "phase": 2,
          "check": True, "needs": [1], "owns": ["qa/check/"]},
     ],

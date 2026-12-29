@@ -4,7 +4,10 @@ Boss's goal: pick everything and start everything in parallel instead of queued.
 
 ## What changed in orchestrator/orchestrator.py
 
-- `MAX_SUBAGENTS` is 28 (14 jobs per worker on NUC 2 and NUC 3), so one instruction can fan out to both workers. Briefs over the current worker capacity stay in the shared queue file and the router launches them as soon as a worker has room, so nothing is dropped when only one worker is free.
+- `MAX_SUBAGENTS` is 64, a plan-size sanity bound only; there is no per-worker job cap. The device router fills
+  both workers in parallel waves until a real live RAM reading reaches 92%, so a plan is never shrunk to fit an
+  imaginary slot count. Briefs over current worker room stay in the shared queue file until the router launches
+  them.
 - The manager prompt tells the planner to use as many non-overlapping phase 1 pieces as are useful, that phase 1 pieces all go out at once, and that a piece may carry `needs: [1-based piece numbers]` to wait only for the pieces it truly needs.
 - `validate()` keeps the optional `needs` list per piece, sorted and de-duplicated. Entries must be integers (1-based piece numbers) that name a piece in an earlier phase, whatever its position in the list; booleans, strings, floats, out-of-range numbers, same-phase or later-phase targets, `null` and non-list values raise a clear error. An omitted `needs` stays `None` so the old phase gate still applies; an explicit `needs: []` means no wait. Every dependency moves to a strictly earlier phase, so dependency cycles are impossible.
 - `dep_stems(plan, brief)` returns the stems a piece depends on: the named pieces when `needs` is present, otherwise every piece in an earlier phase (the old phase rule, kept for plans that do not use `needs`).
@@ -92,8 +95,9 @@ forbidden Scar/Acer.
 
 - Manager prompt (`PROMPT`): old wording "No minimum, no quota. One small task = 1." is gone.
   It now orders a swarm split: as many useful, independent, non-overlapping pieces as the workers
-  can hold (up to `MAX_SUBAGENTS` = 28), all independent work in phase 1 so both workers fill at
-  once, never one giant piece when two or more useful pieces exist. A single work piece is only
+  can hold (plan sanity bound `MAX_SUBAGENTS` = 64; the router fills both workers until the real 92% RAM
+  gate), all independent work in phase 1 so both workers fill at once, never one giant piece when two or more
+  useful pieces exist. A single work piece is only
   allowed for a truly atomic one-file change and needs `"atomic": true` plus the reason in `reason`.
 - Every job that changes or produces anything must include an independent check piece
   (`"check": true`, or `kind: "review"` in phase 2 or later, with `"needs"` naming the work pieces
@@ -103,15 +107,38 @@ forbidden Scar/Acer.
 - File ownership: every piece lists its files or folders in `"owns"`; empty owns is rejected by
   `split_check`. `validate()` rejects root, absolute and `..` paths and canonicalizes variants
   (backslashes, `./`, `//`, case) before comparing. `owns_overlap(a, b)` is the shared check: same
-  file, parent/child folder, glob-vs-file match, and conservative glob-vs-folder or glob-vs-glob
-  overlap based on the folder prefix before the first wildcard segment (`*`, `?` or `[...]`).
+  file, parent/child folder, brace alternatives (`src/{a,b}.py`), glob-vs-file match and glob-vs-folder
+  containment for `*`, `?` and `**`. Square brackets are literal path characters (`app/[id]/page.tsx`
+  never collides with `app/about/page.tsx`). Shared ownership is allowed only when one piece depends on
+  the other (for example a phase-2 merge editing a phase-1 file); check pieces never share a work file.
 - `split_check(plan)` (the splitter gate, run in `ask_manager` after `validate`) rejects a plan with
   no independent check piece, a check piece in phase 1 or with `needs: []` or with no work piece in `needs`,
-  or one work piece without `"atomic": true` and a reason.
+  a check piece that does not cover every work piece (every work piece must be in some check's `needs` or in
+  an earlier phase the check waits for), one work piece without `"atomic": true` and a reason, and
+  `"atomic": true` on anything larger than one concrete file with an extension (no folder, glob or brace).
   A rejection is fed back to the manager as "Your previous answer was rejected: ..." so it retries.
 - `brief_text()` writes a `FILES YOU OWN: ...` line into every worker brief so the worker sees
   exactly which paths it owns (and that a check piece owns only its report path).
-- Tests: `orchestrator/tests/test_swarm_split.py` (33 tests: overlap variants, root/absolute/empty
-  owns rejection, glob/folder/bracket overlaps, missing check, phase-1 check, phase-1 review work
-  pieces, collapsed plan, atomic single + check, prompt wording, brief ownership line, manager
-  retry and 3-try failure). Full orchestrator suite: 61 tests pass.
+- Tests: `orchestrator/tests/test_swarm_split.py` (overlap variants, literal brackets, braces, dependent
+  ownership, root/absolute/empty owns rejection, missing check, phase-1 check, check coverage of every work
+  piece, collapsed plan, atomic one-file rule, prompt wording, brief ownership line, manager retry and
+  3-try failure). CI now runs test_swarm_split, test_parallel_dispatch and test_two_worker_memory_model.
+
+
+## Review fixes D1-D10 (piece o-20a2fc4a6c9f-p3s6)
+
+- D1: `hyper_proactive.dispatch_ready` queues every ready piece when no budget is set (room_limit =
+  len(briefs) + 1) and lets the router apply 92%. An explicit budget still caps.
+- D2/D3: parallel wave dispatch is the default in device-router/dispatcher.py: both workers launch together,
+  one piece per worker per wave, and each worker's real RAM is read again after every single launch before its
+  next launch. `real_ram_only.dispatch_one_at_a_time` is false in orchestrator-rules.json and the prompt says
+  parallel with a 92% real-RAM gate.
+- D4: the 14-job cap is removed (config `max_jobs` optional, default none); only the 92% live RAM gate limits.
+- D5: STOP, PAUSED, enabled:false and live config are checked before every wave.
+- D6: checks must cover every work piece; atomic is limited to one concrete file.
+- D7: braces are globs, square brackets are literal, filenames are matched by glob, dependent phase-2 edits are
+  allowed, check pieces never share a work file.
+- D8: START Slack notices are flushed after all launches, never between launches or before a RAM read.
+- D9: test_27 now isolates the 93% reading (no job cap), test_55 asserts overlap (no wall-clock bound).
+- D10: CI runs test_parallel_dispatch.py, test_two_worker_memory_model.py and test_swarm_split.py; the memory
+  model tests patch PAUSED to a temp path.

@@ -107,10 +107,13 @@ def worker_preflight(status_path: Path, now: float = None, max_age_s: float = HE
 # ---- 3. dispatch as room opens: never pile pieces into the queue ----
 def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=None, health=None,
                    now: float = None, log=None, ready=None) -> list:
-    """Queue at most as many briefs as there are free worker slots.
-    slots None means one slot per ready worker from the preflight. ready(b) is an optional
-    per-piece readiness test (for example piece_ready from orchestrator.py); without it the
-    next open phase is used. Returns the stems queued."""
+    """Queue every ready brief when no budget is set; the device router applies the 92% RAM gate.
+
+    slots None (no queue budget) queues every ready piece: the router's real-RAM 92% gate and live
+    readings decide how many run, so the orchestrator must never throttle a swarm split to one
+    piece per worker. An explicit slots budget (proactive-v2 RAM/429 budget) is still honoured.
+    ready(b) is an optional per-piece readiness test (for example piece_ready from orchestrator.py);
+    without it the next open phase is used. Returns the stems queued."""
     if plan.get("hold"):
         return []
     if callable(health):
@@ -129,7 +132,7 @@ def dispatch_ready(plan: dict, passed: dict, queue: Path, write_brief, *, slots=
     if slots is not None:
         room_limit = int(slots)  # remaining NEW-brief budget for this tick (in-flight already spent it)
     elif workers:
-        room_limit = max(1, len(workers))  # one slot per ready worker (PR #118 room-opens contract)
+        room_limit = len(briefs) + 1  # no budget: queue every ready piece, let the router apply 92% RAM
     else:
         room_limit = len(briefs) + 1  # no router slot info (no status file): budget-limited only
     if room_limit <= 0:

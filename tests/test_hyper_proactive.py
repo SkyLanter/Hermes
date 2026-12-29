@@ -190,6 +190,27 @@ class DispatchTest(unittest.TestCase):
             self.assertEqual(hp.dispatch_ready(plan, {"b": True, "a": True}, q, lambda b, t: t.write_text("x"),
                                                slots=5, health=health), ["c"])
 
+    def test_no_budget_queues_every_ready_piece_for_two_workers(self):
+        # D1: with no budget set, 27 ready pieces across 2 healthy workers must all queue; the device
+        # router's 92% real-RAM gate decides how many run, the orchestrator must not throttle to 2.
+        with tempfile.TemporaryDirectory() as td:
+            q = Path(td)
+            plan, passed = self._plan(27), {}
+            health = {"ok": True, "workers": ["nuc2", "nuc3"], "why": "ok"}
+            out = hp.dispatch_ready(plan, passed, q, lambda b, t: t.write_text("x", encoding="utf-8"),
+                                    slots=None, health=health)
+            self.assertEqual(len(out), 27, "all 27 ready pieces queue when no budget is set")
+            self.assertEqual(len(list(q.glob("*.md"))), 27)
+            # A second call queues nothing new (already queued), and an explicit budget still caps.
+            self.assertEqual(hp.dispatch_ready(plan, passed, q, lambda b, t: t.write_text("x"),
+                                               slots=None, health=health), [])
+            plan2 = self._plan(5)
+            plan2["briefs"] = [{**b, "stem": "z-p1s%d" % i, "queued": False}
+                               for i, b in enumerate(plan2["briefs"], 1)]
+            out2 = hp.dispatch_ready(plan2, {}, q, lambda b, t: t.write_text("x", encoding="utf-8"),
+                                     slots=2, health=health)
+            self.assertEqual(out2, ["z-p1s1", "z-p1s2"], "an explicit budget is still honoured")
+
     def test_no_dispatch_when_preflight_fails(self):
         with tempfile.TemporaryDirectory() as td:
             q = Path(td)
@@ -345,10 +366,11 @@ class MainFlowTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr[-500:])
             self.assertLess(took, 8.0)
             self.assertTrue((od / "plans" / "W-9.json").exists())
-            self.assertEqual([q.stem for q in (root / "test-queue").glob("*.md")],
-                             [b["stem"] for b in json.loads((od / "plans" / "W-9.json").read_text(encoding="utf-8"))["briefs"]][:1])
-            self.assertEqual(len(list((root / "test-queue").glob("*.md"))), 1)  # one slot, one piece; no pile
-
+            p1 = [b["stem"] for b in json.loads((od / "plans" / "W-9.json").read_text(encoding="utf-8"))["briefs"]
+                  if b.get("phase", 1) == 1]
+            self.assertEqual(sorted(q.stem for q in (root / "test-queue").glob("*.md")), sorted(p1))
+            self.assertEqual(len(list((root / "test-queue").glob("*.md"))), len(p1),
+                             "no budget: every ready phase-1 piece queues; the router applies the 92% RAM gate")
 
 class MergedPrReportTest(unittest.TestCase):
     def test_one_line_per_merged_pr_reported_once(self):
