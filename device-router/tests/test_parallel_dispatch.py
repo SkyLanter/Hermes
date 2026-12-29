@@ -2362,6 +2362,33 @@ class TestConfigSanitize(unittest.TestCase):
                          "brief.md outside SHARED is untouched")
 
 
+    def test_98_review_direct_caller_clamps_pass_score_and_min_loops(self):
+        env = DispEnv(); self.addCleanup(env.restore)
+        env.patch("SHARED", env.tmp / "shared")
+        (env.tmp / "shared" / "j1").mkdir(parents=True, exist_ok=True)
+        cfg = make_cfg({"nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None}})
+        cfg["review"] = {"enabled": True, "mode": "hermes-self", "pass_score": 0, "min_loops": 0, "max_loops": 5}
+        j = mkjob("j1")
+        j.update({"state": "needs-review", "device": "nuc2", "key": "k1", "attempts": [], "history": []})
+        d = env.install(cfg, [j], FakeReports({"nuc2": 50}))
+        d.self_review = lambda d_: (8.9, 1, "")
+        disp.D.review(d, cfg)
+        self.assertEqual(j["state"], "needs-fix", "pass_score 0 must clamp to 9 and min_loops 0 to 5")
+        review_md = (env.tmp / "shared" / "j1" / "review.md").read_text(encoding="utf-8")
+        self.assertIn("self-score >= 9", review_md)
+        self.assertIn("at least 5 loops", review_md)
+        cfg2 = copy.deepcopy(cfg)
+        cfg2["review"] = {"enabled": True, "mode": "hermes-self", "pass_score": 9.1, "min_loops": 5.1, "max_loops": 9}
+        j.update({"state": "needs-review", "attempts": [], "history": []})
+        j.pop("reason", None); j.pop("needs_fix", None)
+        d.self_review = lambda d_: (9.5, 5, "")
+        disp.D.review(d, cfg2)
+        self.assertEqual(j["state"], "needs-fix", "pass_score 9.1 ceils to 10 and min_loops 5.1 ceils to 6")
+        review_md = (env.tmp / "shared" / "j1" / "review.md").read_text(encoding="utf-8")
+        self.assertIn("self-score >= 10", review_md)
+        self.assertIn("at least 6 loops", review_md)
+
+
 if __name__ == "__main__":
     print("dispatcher copy:", STAGED)
     print("dispatcher.py bytes:", (STAGED / "device-router" / "dispatcher.py").stat().st_size)

@@ -1909,16 +1909,20 @@ class D:
         rc_cfg = c.get("review") or {}
         if not rc_cfg.get("enabled"):
             return
-        try:
-            pass_score = float(rc_cfg.get("pass_score", 9))
-        except (TypeError, ValueError, OverflowError):
-            pass_score = float("inf")  # malformed or huge limit fails closed, never crashes review
-        try:
-            min_loops = int(rc_cfg.get("min_loops", 5))
-        except (TypeError, ValueError, OverflowError):
-            min_loops = 5
-        # Same normalization as sanitize_cfg(): non-numeric or null resets to the shipped 5,
-        # positive overflow clamps to the 10 ceiling, negative overflow clamps to 0 (fail closed).
+        # Same normalization as sanitize_cfg(): pass_score >= 9 and min_loops >= 5 (ceil),
+        # non-numeric resets to the shipped 9/5, positive overflow fails closed at 11.
+        ps = _strict_num(rc_cfg.get("pass_score", 9))
+        if ps is None:
+            pass_score = 11 if _pos_overflow(rc_cfg.get("pass_score", 9)) else 9
+        else:
+            pass_score = int(max(9, math.ceil(ps)))
+        mn = _strict_num(rc_cfg.get("min_loops", 5))
+        if mn is None:
+            min_loops = 11 if _pos_overflow(rc_cfg.get("min_loops", 5)) else 5
+        else:
+            min_loops = int(max(5, math.ceil(mn)))
+        # Same normalization as sanitize_cfg() for max_loops: non-numeric or null resets to the
+        # shipped 5, positive overflow clamps to the 10 ceiling, negative overflow clamps to 0.
         mx = _strict_num(rc_cfg.get("max_loops", 5))
         if mx is None:
             if _pos_overflow(rc_cfg.get("max_loops", 5)):
@@ -1962,7 +1966,7 @@ class D:
             ok = score_ok and loops_ok and window_ok
             (d / "review.md").write_text(
                 f"Reviewer: hermes-self (DeepSeek self-score)\n\nSelf-score: {score:g}/10\nLoops: {loops if loops is not None else 'not stated'}\n"
-                f"Pass rule: self-score >= {pass_score:g}, at least {min_loops} loops and min_loops <= max_loops ({min_loops}/{max_loops}).\n"
+                f"Pass rule: self-score >= {pass_score}, at least {min_loops} loops and min_loops <= max_loops ({min_loops}/{max_loops}).\n"
                 f"Verdict: {'PASS' if ok else 'FAIL'}\n", encoding="utf-8")
             j["history"].append({"t": time.time(), "event": "review", "reviewer": "hermes-self", "score": score, "loops": loops})
             j["review_score"] = score
@@ -1976,7 +1980,7 @@ class D:
             parts = []
             if not score_ok:
                 if 0 <= score <= 10:
-                    parts.append(f"self-score {score:g}/10 below {pass_score:g}/10")
+                    parts.append(f"self-score {score:g}/10 below {pass_score}/10")
                 else:
                     parts.append(f"self-score {score:g}/10 out of range (need 0..10)")
             if not loops_ok:

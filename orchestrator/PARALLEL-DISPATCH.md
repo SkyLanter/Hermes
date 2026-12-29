@@ -142,6 +142,9 @@ the key to use the 14 cap, or set a positive number), so a device with `max_jobs
 no jobs at all. This migration is enforced at startup: `sanitize_cfg()` logs a loud
 `CFG-REVIEW-WINDOW max_loops X < min_loops Y` line on every config load while the window is
 inconsistent, and `review()` fails closed to `needs-fix` for every job until it is fixed.
+Also note: `has_remote_ssh()` now refuses any ssh target containing `:port` (for example
+`user@nuc2:22`); set ports in `~/.ssh/config` instead, and update any device entry that used
+`host:port`.
 
 Round 5 (DeepSeek 1214 FAIL fixes at head 7d9f3e3):
 - Local-device policy is settled: local devices are refused everywhere (report, push_brief,
@@ -182,7 +185,8 @@ Round 6 (DeepSeek 1214 FAIL fixes at head 8111c27):
   5 (and a huge positive overflow clamps to the 10 ceiling), so it only passes when
   `min_loops <= 5`; an absent `max_loops` also defaults to 5 through `sanitize_cfg()`. The
   shipped `DEFAULT_CFG` and example config use `min_loops: 5, max_loops: 5`. `review()` uses
-  the same normalization for a direct caller and never crashes on malformed values.
+  the same normalization for a direct caller (pass_score >= 9, min_loops >= 5, ceil) and never
+  crashes on malformed values.
 - New tests 91-94 cover the junction/symlink escape, Windows-invalid and over-long ids with no job
   folder written, `remote_report_args()` refusals, and the migration log line.
 
@@ -195,7 +199,7 @@ Observed on the branch after merging latest main: the orchestrator suite runs 37
 error in test_pr_review_loop (`test_review_cleans_prompt_dir_when_command_fails`, review_runner.command
 AttributeError under full discovery); the same command on latest main (5ad1c78) gives the identical
 374 tests, 1 error, so it is pre-existing and unrelated to this PR. The dispatcher suite
-(`device-router/tests/test_parallel_dispatch.py`) runs 129 tests, OK on the branch after the last
+(`device-router/tests/test_parallel_dispatch.py`) runs 132 tests, OK on the branch after the last
 code change, covering parallel dispatch,
 head-guard, forbidden-alias, local-device refusal, loopback, config-sanitize, remote-command,
 review-window and pull-failure paths, stdlib only. The CI workflow commands (dispatcher never-idle,
