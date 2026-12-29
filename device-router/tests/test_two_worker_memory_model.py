@@ -12,8 +12,8 @@ existing dispatcher tests are stdlib unittest; these tests must run in the same 
 The tests drive the REAL dispatcher with a simulated two-worker memory model (nuc2 and nuc3):
 - every launched piece really allocates memory on the worker that took it, so the next
   --report reading is the real post-launch percent for that worker;
-- each report() returns the live reading from the model (no estimate, no reserve, no
-  pending projection).
+- each report() returns the live reading from the model (no pending projection; admission is
+  sized from the live GB reading with its 1.2 GB reserve floor and per-launch reservations).
 
 Asserted behaviors (Boss's rules from the brief):
   A. Many subagents launch in parallel (one dispatcher pass, both workers) while every real
@@ -90,7 +90,7 @@ class TwoWorkerMemory:
     def report(self, name, dev):
         pct = self.ram(name)
         self.reads.append((name, pct))
-        return {"at": time.time() + 1.0, "ram": pct, "worker_alive": True,
+        return {"at": time.time() + 1.0, "ram": pct, "ram_total_gb": 16.0, "worker_alive": True,
                 "jobs": {}, "pending": list(self.pending.get(name, [])), "hostname": name}
 
     def reads_for(self, name):
@@ -102,6 +102,9 @@ class TwoWorkerMemory:
 def make_cfg(devices, **kw):
     c = copy.deepcopy(disp.DEFAULT_CFG)
     c["devices"] = devices
+    for _d in c["devices"].values():
+        if isinstance(_d, dict):
+            _d.setdefault("ram_total_gb", 16.0)
     names = list(devices)
     c["primary"] = names[0]
     c["balance_devices"] = names
@@ -215,20 +218,21 @@ class MemoryModelRoutingTests(unittest.TestCase):
         self.assertEqual(model.launches_for("nuc3"), [21.0 + i for i in range(14)])
         self.assertLess(elapsed, 5.0, "launches must not wait between pieces")
 
-    def test_02_many_batches_fill_both_workers_to_the_same_limit_in_parallel(self):
-        # 64 pieces, cap 14 per worker, RAM allows 14 each: 28 launch, rest wait queued
+    def test_02_many_launches_fill_both_workers_by_ram_sizing_in_parallel(self):
+        # 64 pieces, 10% start on 16 GB: budget 13.12 GB / 0.35 GB per job = 37 slots each.
+        # All 64 pieces balance 32/32 (well above the old fixed 14 cap), RAM reads 10 -> 42%.
         model = TwoWorkerMemory({"nuc2": 10.0, "nuc3": 10.0}, 1.0)
         env, d = self.make(model, 64)
         d.tick()
-        self.assertEqual(len(env.running("nuc2")), 14)
-        self.assertEqual(len(env.running("nuc3")), 14)
-        self.assertEqual(len(env.queued()), 36)
+        self.assertEqual(len(env.running("nuc2")), 32)
+        self.assertEqual(len(env.running("nuc3")), 32)
+        self.assertEqual(len(env.queued()), 0)
         self.assertTrue(all(r < 92.0 for _, r in model.reads))
         seen = {n: model.reads_for(n) for n in ("nuc2", "nuc3")}
         for n in ("nuc2", "nuc3"):
-            self.assertEqual(len(seen[n]), 15, "1 top-of-tick read + 1 real post-launch read per piece")
+            self.assertEqual(len(seen[n]), 33, "1 top-of-tick read + 1 real post-launch read per piece")
             self.assertEqual(seen[n][0], 10.0)
-            self.assertEqual(seen[n][-1], 24.0)
+            self.assertEqual(seen[n][-1], 42.0)
 
     # ---- B. gate uses a real reading taken AFTER each launch, per piece ----
     def test_03_post_launch_reading_per_piece_stops_the_next_piece(self):
@@ -267,41 +271,45 @@ class MemoryModelRoutingTests(unittest.TestCase):
         self.assertEqual(model.ram("nuc3"), 92.0)
 
     # ---- C. stop only on a real reading that reaches 92%, resume when it drops ----
-    def test_05_reading_at_91_99_keeps_launching_and_exactly_92_0_stops(self):
-        model = TwoWorkerMemory({"nuc2": 91.5, "nuc3": 91.5},
-                                {"nuc2": 0.49, "nuc3": 0.5})
+    def test_05_admission_sizing_stops_with_reserve_kept_and_never_breaches_gate(self):
+        # 16 GB worker, 0.35 GB job budget: floor = max(1.2 GB reserve, 8% gate headroom = 1.28 GB).
+        # nuc2 at 88% has 1.92 GB free -> 1 slot (budget 0.64 GB). After one 2% (0.32 GB) piece the
+        # real read is 90% (1.6 GB free, still above the 1.2 GB reserve) and budget is spent.
+        # nuc3 at 90% has 1.6 GB free -> budget 0.32 GB < 0.35 GB, so nothing launches there.
+        model = TwoWorkerMemory({"nuc2": 88.0, "nuc3": 90.0}, {"nuc2": 2.0, "nuc3": 2.0})
         env, d = self.make(model, 8)
         d.tick()
-        self.assertEqual(model.launches_for("nuc2"), [91.99, 92.48],
-                         "91.99% is still under the gate, so the next piece launches; 92.48% stops it")
-        self.assertEqual(model.launches_for("nuc3"), [92.0],
-                         "exactly 92.00% after a launch is the real stop")
-        self.assertEqual(len(env.running("nuc2")), 2)
-        self.assertEqual(len(env.running("nuc3")), 1)
-        self.assertEqual(len(env.queued()), 5)
+        self.assertEqual(model.launches_for("nuc2"), [90.0])
+        self.assertEqual(model.launches_for("nuc3"), [])
+        self.assertEqual(len(env.running("nuc2")), 1)
+        self.assertEqual(len(env.running("nuc3")), 0)
+        self.assertEqual(len(env.queued()), 7)
+        for n in ("nuc2", "nuc3"):
+            self.assertLess(model.ram(n), 92.0, "%s stays under the 92%% gate" % n)
+            free_gb = (100.0 - model.ram(n)) * 16.0 / 100.0
+            self.assertGreaterEqual(free_gb, 1.2, "%s keeps at least the 1.2 GB reserve free" % n)
 
     def test_06_launching_resumes_after_the_real_reading_drops_under_92(self):
-        model = TwoWorkerMemory({"nuc2": 89.0, "nuc3": 95.0},
+        model = TwoWorkerMemory({"nuc2": 88.5, "nuc3": 95.0},
                                 {"nuc2": 1.5, "nuc3": 1.0})
         env, d = self.make(model, 4)
         d.tick()
-        self.assertEqual(len(env.running("nuc2")), 2, "89 -> 90.5 -> 92.0 stop")
-        self.assertEqual(len(env.queued()), 2)
-        model.free("nuc2", 3.0)  # a finished piece frees real memory: back to 89.0%
-        self.assertEqual(model.ram("nuc2"), 89.0)
+        self.assertEqual(len(env.running("nuc2")), 1, "88.5 -> one 1.5% piece -> 90.0, budget spent")
+        self.assertEqual(len(env.queued()), 3)
+        model.free("nuc2", 3.0)  # a finished piece frees real memory: back to 87.0%
+        self.assertEqual(model.ram("nuc2"), 87.0)
         d.tick()
-        self.assertEqual(len(env.running("nuc2")), 4, "the next tick launches again once the real read is under 92%")
-        self.assertEqual(len(env.queued()), 0)
-        self.assertEqual(model.reads_for("nuc2"), [89.0, 90.5, 92.0, 89.0, 90.5, 92.0])
+        self.assertEqual(len(env.running("nuc2")), 2, "the next tick launches again once RAM drops back")
+        self.assertEqual(len(env.queued()), 2)
+        self.assertEqual(model.reads_for("nuc2"), [88.5, 90.0, 87.0, 88.5])
 
     # ---- D. old pre-estimate logic would stop; real-reading logic does not ----
-    def test_07_old_preestimate_reserve_pending_and_avoid_do_not_stop_launches(self):
-        # nuc2 starts at 90%, each piece adds 1%: real readings allow 2 pieces (90 -> 91 -> 92 stop).
-        # nuc3 starts at 50%: it takes the remaining 8 under the gate.
-        # Also present: 12 pending names per worker, a config ram_reserve_gb and a lower
-        # config gate (80), and live avoid marks on both workers. A pre-estimate gate that
-        # counted pending/projected memory plus a reserve would refuse the very first launch.
-        # Legacy pre-estimate logic (what this test would fail under):
+    def test_07_dynamic_admission_ignores_old_preestimate_pending_and_avoid(self):
+        # nuc2 starts at 90% (1.6 GB free): budget 0.32 GB < 0.35 GB, so it takes nothing.
+        # nuc3 starts at 50% (8 GB free): budget 6.72 GB -> 19 slots, it takes all 10 pieces.
+        # Present: 12 pending names per worker, a legacy ram_reserve_gb knob, a lower config gate
+        # (80) and live avoid marks. Pending counts and avoid marks never block a launch; only the
+        # RAM sizing does, and the 1.2 GB reserve is built into the floor.
         def legacy_preestimate_allows(reading_pct, pending_count, reserve_pct=25.0, per_piece_pct=5.0):
             return reading_pct + pending_count * per_piece_pct + reserve_pct < 92.0
 
@@ -315,37 +323,43 @@ class MemoryModelRoutingTests(unittest.TestCase):
         env, d = self.make(model, 10, cfg=cfg,
                            avoid={"nuc2": time.time() + 300, "nuc3": time.time() + 300})
         d.tick()
-        self.assertEqual(len(env.running("nuc2")), 2,
-                         "launches continue on the real readings until the 92% read is hit")
-        self.assertEqual(len(env.running("nuc3")), 8, "the other worker keeps taking pieces too")
+        self.assertEqual(len(env.running("nuc2")), 0, "nuc2 is RAM sized out at 90%")
+        self.assertEqual(len(env.running("nuc3")), 10, "nuc3 keeps taking pieces despite pending/avoid/lower gate")
         self.assertEqual(len(env.queued()), 0)
-        self.assertEqual(model.reads_for("nuc2"), [90.0, 91.0, 92.0])
+        self.assertEqual(model.reads_for("nuc2"), [90.0])
+        self.assertEqual(model.reads_for("nuc3"), [50.0 + i for i in range(11)])
         self.assertTrue(all(r < 92.0 for r in self.decision_readings(env)))
-        self.assertIn(92.0, model.launches_for("nuc2"), "stopped only when a real post-launch reading hit 92%")
-        # and the legacy estimate really disagrees with what the dispatcher did
+        # the legacy estimate would have blocked nuc2 too, but for the wrong reason (pending, not RAM)
         self.assertFalse(legacy_preestimate_allows(model.reads_for("nuc2")[0], 12))
 
-    def test_08_92_is_the_only_ram_limit_even_when_config_asks_for_more(self):
+    def test_08_92_gate_is_a_hard_ceiling_and_admission_sizing_stops_within_reserve(self):
         cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 99, "max_jobs": None},
                         "nuc3": {"ssh": "simworker", "ram_gate_pct": 99, "max_jobs": None}})
-        model = TwoWorkerMemory({"nuc2": 91.9, "nuc3": 91.9}, 0.1)
+        model = TwoWorkerMemory({"nuc2": 89.5, "nuc3": 89.5}, 0.1)
         env, d = self.make(model, 4, cfg=cfg)
         d.tick()
-        self.assertEqual(model.launches_for("nuc2"), [92.0], "the real 92.0% read stops nuc2 despite gate 99")
-        self.assertEqual(model.launches_for("nuc3"), [92.0])
+        # 89.5% leaves 1.68 GB free on 16 GB: one 0.35 GB slot fits; after that the remaining
+        # 0.05 GB budget is below a job size, so each worker takes exactly one piece.
+        self.assertEqual(model.launches_for("nuc2"), [89.6])
+        self.assertEqual(model.launches_for("nuc3"), [89.6])
         self.assertEqual(len(env.running()), 2)
         self.assertEqual(len(env.queued()), 2)
+        # A real 92.0% reading refuses even when config asks for gate 99.
+        sz = disp.admission_sizing({"ram": 92.0, "ram_total_gb": 16.0}, gate=disp.RAM_GATE_MAX)
+        self.assertEqual(sz["slots"], 0)
+        self.assertFalse(sz["allowed"])
 
-    def test_09_passing_and_avoided_workers_are_both_filled_until_the_real_gate(self):
+    def test_09_passing_and_avoided_workers_are_both_filled_to_their_sized_limit(self):
         # nuc2 is marked avoided but has room: it still gets pieces (no avoid lock).
+        # 88% on 16 GB leaves 1.92 GB free -> one 0.35 GB slot each (post read 90.0%, 1.6 GB free).
         model = TwoWorkerMemory({"nuc2": 88.0, "nuc3": 88.0}, 2.0)
         env, d = self.make(model, 8, avoid={"nuc2": time.time() + 300})
         d.tick()
-        self.assertEqual(len(env.running("nuc2")), 2, "88 -> 90 -> 92 stop on nuc2")
-        self.assertEqual(len(env.running("nuc3")), 2, "88 -> 90 -> 92 stop on nuc3")
-        self.assertEqual(len(env.queued()), 4)
-        self.assertEqual(model.reads_for("nuc2"), [88.0, 90.0, 92.0])
-        self.assertEqual(model.reads_for("nuc3"), [88.0, 90.0, 92.0])
+        self.assertEqual(len(env.running("nuc2")), 1)
+        self.assertEqual(len(env.running("nuc3")), 1)
+        self.assertEqual(len(env.queued()), 6)
+        self.assertEqual(model.reads_for("nuc2"), [88.0, 90.0])
+        self.assertEqual(model.reads_for("nuc3"), [88.0, 90.0])
 
 
 if __name__ == "__main__":

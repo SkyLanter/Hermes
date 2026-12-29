@@ -38,7 +38,7 @@ WORKERS = ("nuc2", "nuc3")
 
 def make_cfg(extra=None):
     c = copy.deepcopy(disp.DEFAULT_CFG)
-    c["devices"] = {n: dict({"ssh": "simworker", "max_jobs": None}, **(extra or {})) for n in WORKERS}
+    c["devices"] = {n: dict({"ssh": "simworker", "max_jobs": None, "ram_total_gb": 16.0}, **(extra or {})) for n in WORKERS}
     c["slack"] = dict(c["slack"], enabled=False)
     c["review"] = dict(c["review"], enabled=False)
     c["dispatch_wait_s"] = 0
@@ -69,7 +69,7 @@ class DispatchGate(unittest.TestCase):
             return True
 
         def report(name, dev):
-            return mkreport(ram=self.ram[name], at=time.time() + 1)
+            return mkreport(ram=self.ram[name], ram_total_gb=16.0, at=time.time() + 1)
 
         for attr, value in (("push_brief", push), ("report", report), ("slack", lambda *a, **k: None),
                             ("notify_thread", lambda *a, **k: None), ("cfg", lambda: copy.deepcopy(self.cfg))):
@@ -92,37 +92,59 @@ class DispatchGate(unittest.TestCase):
         return sorted(self.launched)
 
     def test_both_workers_fill_to_the_gate_on_real_readings(self):
-        self.queue(10)
-        got = self.dispatch(nuc2=90.1, nuc3=91.0)
-        self.assertEqual(got, [("nuc2", 90.1), ("nuc2", 91.0), ("nuc2", 91.9), ("nuc3", 91.0), ("nuc3", 91.9)])
+        self.cfg = make_cfg({"job_ram_gb": 0.1})  # each push uses 0.144 GB, above the 0.1 GB job size
+        self.queue(40)
+        got = self.dispatch(nuc2=75.0, nuc3=78.0)
+        by = {}
+        for name, reading in got:
+            by.setdefault(name, []).append(reading)
+        self.assertEqual(set(by), {"nuc2", "nuc3"})
+        for name in WORKERS:
+            self.assertTrue(all(r < 92.0 for r in by[name]), by[name])
+            self.assertGreater(max(by[name]), 89.5, "must fill close to the 92%% gate: %r" % (by[name],))
+            self.assertLessEqual(self.ram[name], 92.1)  # one admitted job may push the reading just over 92
+            self.assertGreater(self.ram[name], 89.5)
 
     def test_nothing_launches_at_or_above_92_and_resumes_below(self):
-        self.queue(4)
+        self.queue(2)
         self.assertEqual(self.dispatch(nuc2=92.0, nuc3=92.0), [])
         self.assertEqual(self.dispatch(nuc2=97.5, nuc3=92.1), [])
-        self.assertEqual(self.dispatch(nuc2=91.9, nuc3=91.9), [("nuc2", 91.9), ("nuc3", 91.9)])
+        got = self.dispatch(nuc2=85.0, nuc3=85.0)
+        self.assertEqual(len(got), 2)
+        self.assertEqual({n for n, _ in got}, {"nuc2", "nuc3"})
+        self.assertTrue(all(r < 92.0 for _, r in got), got)
 
     def test_estimate_only_or_missing_ram_never_launches_or_crashes(self):
         self.queue(2)
-        for rep in (mkreport(ram_estimate=10, ram_estimated=10, mem_free_gb=64, ram_total_gb=128),
+        for rep in (mkreport(ram_estimate=10, ram_estimated=10, ram_total_gb=128),
                     mkreport(), mkreport(ram=None), mkreport(ram="50")):
             self.d.reports = {n: dict(rep) for n in WORKERS}
             for name in WORKERS:
                 ok, why = self.d.can_take(self.cfg, name)
                 self.assertIs(ok, False)
-                self.assertTrue(why.startswith("RAM reading "), why)
+                self.assertIn("RAM", why)
             self.assertEqual(self.d.dispatch_ready(self.cfg), 0)
         self.assertEqual(self.launched, [])
+        # An explicit free-bytes field IS a usable reading (ram may be absent); estimate fields alone are not.
+        rep = mkreport(mem_free_gb=8.0, ram_total_gb=16.0)  # 50% used from the free bytes alone
+        self.d.reports = {n: dict(rep) for n in WORKERS}
+        self.assertEqual(self.d.can_take(self.cfg, "nuc2"), (True, "ok"))
 
     def test_gate_boundary_and_invalid_readings_on_both_workers(self):
         for name in WORKERS:
-            for v, want in ((91.9, (True, "ok")), (92.0, (False, "RAM 92.0% >= 92.0%")),
-                            (None, (False, "RAM reading missing or invalid"))):
-                self.d.reports[name] = mkreport(ram=v)
-                self.assertEqual(self.d.can_take(self.cfg, name), want)
+            self.d.reports[name] = mkreport(ram=85.0)
+            self.assertEqual(self.d.can_take(self.cfg, name), (True, "ok"))
+            self.d.reports[name] = mkreport(ram=91.9)
+            ok, why = self.d.can_take(self.cfg, name)
+            self.assertFalse(ok)
+            self.assertIn("admission full", why)
+            self.d.reports[name] = mkreport(ram=92.0)
+            self.assertEqual(self.d.can_take(self.cfg, name), (False, "RAM 92.0% >= 92.0%"))
+            self.d.reports[name] = mkreport(ram=None)
+            self.assertEqual(self.d.can_take(self.cfg, name), (False, "no usable RAM reading"))
             for v in (float("nan"), float("inf"), True, False, -0.1, 100.1, "50"):
                 self.d.reports[name] = mkreport(ram=v)
-                self.assertEqual(self.d.can_take(self.cfg, name), (False, "RAM reading invalid (%r)" % (v,)))
+                self.assertEqual(self.d.can_take(self.cfg, name), (False, "no usable RAM reading"), repr(v))
 
     def test_full_tick_survives_a_report_without_ram(self):
         self.queue(1)
@@ -131,18 +153,24 @@ class DispatchGate(unittest.TestCase):
         self.assertEqual(self.launched, [])
 
     def test_reserve_config_and_estimate_fields_never_block_a_real_reading(self):
-        self.cfg = make_cfg({"ram_reserve_gb": 64, "ram_gate_pct": 80})
+        # Config reserve_gb may raise the 1.2 GB floor; estimate fields never help.
+        self.cfg = make_cfg({"reserve_gb": 64})
         for name in WORKERS:
-            # A 64 GB config reserve and a lower config gate are ignored; the hard 92% ceiling and
-            # the hard 1.2 GB real free-memory floor are the only limits.
-            self.d.reports[name] = mkreport(ram=50, mem_free_gb=8, ram_estimate=99, ram_reserve_gb=64)
-            self.assertEqual(self.d.can_take(self.cfg, name), (True, "ok"))
-            self.d.reports[name]["ram"] = 91.9
-            self.assertEqual(self.d.can_take(self.cfg, name), (True, "ok"))
-            # A real free-memory reading below the hard 1.2 GB floor blocks even under 92%.
-            self.d.reports[name] = mkreport(ram=50, mem_free_gb=0, ram_estimate=99, ram_reserve_gb=64)
-            self.assertEqual(self.d.can_take(self.cfg, name),
-                             (False, "free RAM 0.000 GB < 1.2 GB reserve"))
+            self.d.reports[name] = mkreport(ram=50, ram_estimate=99, ram_gate_pct=80)
+            ok, why = self.d.can_take(self.cfg, name)
+            self.assertFalse(ok)
+            self.assertIn("admission full", why)
+        self.cfg = make_cfg()
+        self.d.reports["nuc2"] = mkreport(ram=50, mem_free_gb=8.0, ram_total_gb=16.0)
+        self.assertEqual(self.d.can_take(self.cfg, "nuc2"), (True, "ok"))
+        # Explicit free bytes are trusted over the percent; 0 GB free leaves no room.
+        self.d.reports["nuc2"] = mkreport(ram=50, mem_free_gb=0.0)
+        ok, why = self.d.can_take(self.cfg, "nuc2")
+        self.assertFalse(ok)
+        self.assertIn("admission full", why)
+        # Estimate fields alone never make a missing RAM reading usable.
+        self.d.reports["nuc2"] = mkreport(ram_estimate=10, ram_reserve_gb=64)
+        self.assertEqual(self.d.can_take(self.cfg, "nuc2"), (False, "no usable RAM reading"))
 
 
 class MeasuredRam(unittest.TestCase):

@@ -87,6 +87,8 @@ jobs:
       # Job working directory is the repo root (no working-directory set), same as tests/test_dispatcher_never_idle.py above.
       - name: Run same-pass parallel launch proof test
         run: python device-router/tests/test_same_pass_parallel_launch.py -v
+      - name: Run worker lifecycle tests
+        run: python device-router/tests/test_worker_lifecycle.py -v
       - name: Run same-pass dispatch fanout proof test
         run: python device-router/tests/test_same_pass_dispatch_fanout.py -v
       - name: Run RAM gate and gateway spawn tests

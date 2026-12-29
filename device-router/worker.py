@@ -27,6 +27,25 @@ import hashlib
 import tempfile
 import ctypes, json, os, re, subprocess, sys, time, shutil, sqlite3, threading
 from pathlib import Path
+
+
+CREATE_FLAGS = 0x08000000 | 0x00000200 | 0x01000000  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB
+BREAKAWAY_FLAG = 0x01000000
+
+
+def spawn_job_process(cmd, cwd, env, stdout=None, stderr=None):
+    """Popen a job process, falling back without CREATE_BREAKAWAY_FROM_JOB when the worker itself runs
+    inside a job that forbids breakaway (WinError 5 Access is denied), instead of failing every launch."""
+    flags = CREATE_FLAGS if os.name == "nt" else 0
+    try:
+        return subprocess.Popen(cmd, cwd=cwd, env=env, stdout=stdout, stderr=stderr,
+                                stdin=subprocess.DEVNULL, creationflags=flags)
+    except OSError as e:
+        if os.name != "nt" or getattr(e, "winerror", None) != 5:
+            raise
+        retry_flags = (CREATE_FLAGS & ~BREAKAWAY_FLAG) if os.name == "nt" else 0
+        return subprocess.Popen(cmd, cwd=cwd, env=env, stdout=stdout, stderr=stderr,
+                                stdin=subprocess.DEVNULL, creationflags=retry_flags)
 try:
     import psutil
 except Exception:
@@ -1235,8 +1254,7 @@ def _b5_hold_after_reject(key: str, s: dict) -> bool:
         tries = int(s.get("reasoning_retry") or 0)
         if tries < B5_MAX_REASONING_RETRIES and scar_busy(meta.get("cfg") or {}) is False:
             out = open(d / "output.txt", "ab"); err = open(d / "err.log", "ab")
-            p2 = subprocess.Popen(cmd, cwd=meta["cwd"], env=meta["env"], stdout=out, stderr=err,
-                                  stdin=subprocess.DEVNULL, creationflags=0x08000000 | 0x00000200 | 0x01000000)
+            p2 = spawn_job_process(cmd, meta["cwd"], meta["env"], stdout=out, stderr=err)
             out.close(); err.close()
             RUNNING[key] = p2
             s.update({"state": "running", "pid": p2.pid, "reasoning_retry": tries + 1})
@@ -1445,8 +1463,7 @@ def start_job(key: str, brief: Path, cfg: dict) -> bool:
                 pass
             return False
     out = open(d / "output.txt", "wb"); err = open(d / "err.log", "wb")
-    p = subprocess.Popen(cmd, cwd=str(d / "work"), env=env, stdout=out, stderr=err, stdin=subprocess.DEVNULL,
-                         creationflags=0x08000000 | 0x00000200 | 0x01000000)  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    p = spawn_job_process(cmd, str(d / "work"), env, stdout=out, stderr=err)
     out.close(); err.close()
     save_json(STATE / f"{key}.json", {"state": "running", "pid": p.pid, "started": time.time(), "ram_at_start": ram_pct(),
                                       "worker_pid": os.getpid(), "profile": profile})
