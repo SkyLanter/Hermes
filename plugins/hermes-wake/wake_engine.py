@@ -900,12 +900,23 @@ class FileNudgeSource:
                 jid = str(data.get("id") or d.name)[:80]
                 state = str(data.get("state") or data.get("status") or "").strip().lower()[:24]
                 if not state and pmtext:
-                    m = re.search(r"\b(?:state|status)\s*[:=]\s*([a-z_][a-z_-]{0,23})", pmtext, re.I)
-                    state = m.group(1).lower() if m else ""
+                    ms = list(re.finditer(r"\b(?:state|status)\s*[:=]\s*([a-z_][a-z_-]{0,23})", pmtext, re.I))
+                    state = ms[-1].group(1).lower() if ms else ""
                 loops = ""
                 if data.get("loops") is not None:
                     loops = "%s/%s" % (data.get("loops"), data.get("loops_total", data.get("loops")))
-                entry = {"state": state, "loops": loops}
+                elif pmtext:
+                    ml = list(re.finditer(r"loops?\s*[:=]?\s*(\d{1,3})\s*/\s*(\d{1,3})", pmtext, re.I))
+                    if ml:
+                        loops = "%s/%s" % (ml[-1].group(1), ml[-1].group(2))
+                progress = ""
+                if data.get("progress") is not None:
+                    progress = str(data.get("progress"))[:24]
+                elif pmtext:
+                    mp = list(re.finditer(r"\bprogress\s*[:=]?\s*(\d{1,3})\s*/\s*(\d{1,3})", pmtext, re.I))
+                    if mp:
+                        progress = "%s/%s" % (mp[-1].group(1), mp[-1].group(2))
+                entry = {"state": state, "loops": loops, "progress": progress}
                 cache[key] = (sig, jid, entry)
             if entry is None:
                 continue
@@ -922,12 +933,19 @@ class FileNudgeSource:
         self.sig_primed = True
         self.primed = True
 
-    def _state_changes(self, kind, prev, cur, fields, label):
+    def _state_changes(self, kind, prev, cur, fields, label, wake_new_states=None):
         events = []
         if not self.sig_primed:
             return events  # migrated old state: baseline silently, no burst
         for key in sorted(cur):
             if key not in prev:
+                new = cur[key]
+                if wake_new_states and (new.get("state") or "") in wake_new_states:
+                    self.result_seq += 1
+                    tag = "%s:%s:new%s" % (kind, key[:60], (new.get("state") or "").replace(" ", ""))
+                    events.append({"id": "%s#%d" % (tag, self.result_seq),
+                                   "detail": "%s %s new state %s" % (label, key[:60], new.get("state")),
+                                   "kind": kind})
                 continue  # first sight is a new job (heading/new-job event), not a state change
             old, new = prev.get(key) or {}, cur[key]
             parts = []
@@ -966,7 +984,8 @@ class FileNudgeSource:
         self.results_sig = states
         jdirs = self._jobdirs()
         events += self._state_changes("jobdir_state", self.jobdir_sig, jdirs,
-                                      ("state", "loops"), "job")
+                                      ("state", "loops", "progress"), "job",
+                                      wake_new_states={"blocked", "failed", "error", "stuck", "done", "complete"})
         self.jobdir_sig = jdirs
         self.sig_primed = True
         return events

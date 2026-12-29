@@ -48,9 +48,15 @@ def job_states(text):
             if re.search(r"\b(?:state|status|progress|step)\b", ln, re.I):
                 pg = PG.search(ln)
                 if pg: break
-        out[k[:120]] = {"title": title, "state": hst or (st.group(1).strip().lower() if st else ""),
-                        "progress": hpg or (pg.group(0) if pg else ""),
-                        "verdict": re.sub(r"\s+", " ", vd.group(1).strip().lower())[:60] if vd else ""}
+        key = k[:120]
+        if key in out:
+            n = 2
+            while f"{key}#{n}" in out:
+                n += 1
+            key = f"{key}#{n}"
+        out[key] = {"title": title, "state": hst or (st.group(1).strip().lower() if st else ""),
+                    "progress": hpg or (pg.group(0) if pg else ""),
+                    "verdict": re.sub(r"\s+", " ", vd.group(1).strip().lower())[:60] if vd else ""}
     return out
 def _t(p):
     try: return Path(p).read_text(encoding="utf-8", errors="replace") if p else ""
@@ -112,15 +118,15 @@ def snapshot(c):
             st = str(data.get("state") or data.get("status") or "").strip().lower()[:24]
             if st: s["jobdir:%s:state" % jid] = st
             if pmtext:
-                m = re.search(r"\b(?:state|status)\s*[:=]\s*([a-z_][a-z_-]{0,23})", pmtext, re.I)
-                if m: s["jobdir:%s:state_md" % jid] = m.group(1).lower()
+                ms = list(re.finditer(r"\b(?:state|status)\s*[:=]\s*([a-z_][a-z_-]{0,23})", pmtext, re.I))
+                if ms: s["jobdir:%s:state_md" % jid] = ms[-1].group(1).lower()
             lp = ""
             if data.get("loops") is not None:
                 lp = "%s/%s" % (data.get("loops"), data.get("loops_total", data.get("loops")))
                 s["jobdir:%s:loops" % jid] = lp
             if pmtext:
-                m = re.search(r"loops?\s*[:=]?\s*(\d{1,3})\s*/\s*(\d{1,3})", pmtext, re.I)
-                if m: s["jobdir:%s:progress_md" % jid] = "%s/%s" % (m.group(1), m.group(2))
+                ml = list(re.finditer(r"loops?\s*[:=]?\s*(\d{1,3})\s*/\s*(\d{1,3})", pmtext, re.I))
+                if ml: s["jobdir:%s:progress_md" % jid] = "%s/%s" % (ml[-1].group(1), ml[-1].group(2))
     for ln in _t(c.get("orch_report", ORCH)).splitlines():
         t = re.sub(r"\s+", " ", ln.strip())
         if not t or t.startswith("#") or not _orch_state(t): continue

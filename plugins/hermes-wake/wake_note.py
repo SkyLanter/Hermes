@@ -749,16 +749,22 @@ def render_sections(note: WakeNote) -> str:
         out.extend(raw["__preamble__"])
         out.append("")
     out.append("## Priority Todos")
-    out.extend(raw["Priority Todos"] if raw.get("Priority Todos")
-               else (_render_todo(t) for t in sort_todos(note.todos)))
+    if raw.get("Priority Todos"):
+        out.extend(raw["Priority Todos"])
+    if note.todos:
+        out.extend(_render_todo(t) for t in sort_todos(note.todos))
     out.append("")
     out.append("## Task Details")
-    out.extend(raw["Task Details"] if raw.get("Task Details")
-               else (ln for d in note.details for ln in _render_detail(d)))
+    if raw.get("Task Details"):
+        out.extend(raw["Task Details"])
+    if note.details:
+        out.extend(ln for d in note.details for ln in _render_detail(d))
     out.append("")
     out.append("## Background Info")
-    out.extend(raw["Background Info"] if raw.get("Background Info")
-               else (_render_background(b) for b in note.background))
+    if raw.get("Background Info"):
+        out.extend(raw["Background Info"])
+    if note.background:
+        out.extend(_render_background(b) for b in note.background)
     out.append("")
     out.append("## Last Session Notes")
     out.extend(raw.get("Last Session Notes") or [])
@@ -1171,30 +1177,46 @@ def save_note_merging(path: str | os.PathLike, note: WakeNote, *, now: Optional[
     p = assert_safe_note_path(path)
     dt = localize(now, tz)
     use_today = today or dt.date()
-    existing = b""
-    if p.exists():
-        try:
-            existing = p.read_bytes()
-        except OSError as exc:
-            return WriteResult(ok=False, path=str(p), updated=fmt_stamp(dt),
-                               reason=f"existing_unreadable: {exc}")
-    if not existing.strip():
-        base = None
-    else:
-        try:
-            text = existing.decode("utf-8-sig")
-        except UnicodeDecodeError as exc:
-            return WriteResult(ok=False, path=str(p), updated=fmt_stamp(dt),
-                               reason=f"existing_unreadable: {exc}")
-        try:
-            base = parse_note(text, today=use_today)
-        except NoteSchemaError:
-            base, _merged = merge_parse(text, updated=fmt_stamp(dt), today=use_today)
-    if base is None:
-        return save_note(p, note, now=dt, tz=tz, updated_by=updated_by,
-                         lock_path=lock_path, today=use_today)
-    return save_note(p, merge_notes(base, note), now=dt, tz=tz, updated_by=updated_by,
-                     lock_path=lock_path, today=use_today)
+    lock = Path(lock_path) if lock_path is not None else None
+    acquired = False
+    if lock is not None:
+        acquired = _acquire_lock(lock)
+        if not acquired:
+            return WriteResult(ok=False, path=str(p), updated=fmt_stamp(dt), reason="locked")
+    try:
+        existing = b""
+        if p.exists():
+            try:
+                existing = p.read_bytes()
+            except OSError as exc:
+                return WriteResult(ok=False, path=str(p), updated=fmt_stamp(dt),
+                                   reason=f"existing_unreadable: {exc}")
+            if not existing.strip():
+                return WriteResult(ok=False, path=str(p), updated=fmt_stamp(dt),
+                                   reason="existing_unreadable: blank")
+        if not existing:
+            base = None
+        else:
+            try:
+                text = existing.decode("utf-8-sig")
+            except UnicodeDecodeError as exc:
+                return WriteResult(ok=False, path=str(p), updated=fmt_stamp(dt),
+                                   reason=f"existing_unreadable: {exc}")
+            try:
+                base = parse_note(text, today=use_today)
+            except NoteSchemaError:
+                base, merged = merge_parse(text, updated=fmt_stamp(dt), today=use_today)
+                if not merged:
+                    return WriteResult(ok=False, path=str(p), updated=fmt_stamp(dt),
+                                       reason="existing_unreadable: unparseable")
+        if base is None:
+            return save_note(p, note, now=dt, tz=tz, updated_by=updated_by,
+                             lock_path=None, today=use_today)
+        return save_note(p, merge_notes(base, note), now=dt, tz=tz, updated_by=updated_by,
+                         lock_path=None, today=use_today)
+    finally:
+        if lock is not None and acquired:
+            _release_lock(lock)
 
 
 # --------------------------------------------------------------------------- #
