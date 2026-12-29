@@ -113,7 +113,7 @@ def is_claude_model(model):
 
 
 CLAUDE_ID_RE = re.compile(
-    r"(?:claude-(?:opus|sonnet|haiku|fable)-[\d.-]+|claude-[a-z0-9.-]+"
+    r"(?:claude-[a-z0-9]+(?:[.-][a-z0-9]+)*"
     r"|(?:opus|sonnet|haiku|fable)(?:-\d+(?:[.-]\d+)*)?)",
     re.IGNORECASE)
 

@@ -1277,5 +1277,18 @@ class SuffixedAndDotClaudeIds(unittest.TestCase):
                 argv, stdin = rr.command(cfg, pf)
             self.assertEqual(argv[argv.index("--model") + 1], want, model)
 
+    def test_suffixed_ids_keep_suffix_without_trailing_dash(self):
+        cases = (
+            ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", "claude-sonnet-4-5-20250929-v1"),
+            ("claude-opus-4-6-v1", "claude-opus-4-6-v1"),
+            ("claude-opus-5.6-fast", "claude-opus-5-6-fast"),
+            ("us.anthropic.claude-opus-5.6-fast", "claude-opus-5-6-fast"),
+        )
+        for model, want in cases:
+            got = reviewer_slot.claude_cli_id(model)
+            self.assertEqual(got, want, model)
+            self.assertFalse(got.endswith("-"), model)
+            self.assertTrue(reviewer_slot.model_fits(model, "claude-cli"), model)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
