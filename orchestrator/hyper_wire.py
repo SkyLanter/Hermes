@@ -12,6 +12,8 @@ drive one hyper-active tick:
 - workflow: workflow_auto.run_tick with real adapters: review drops a review brief in the
   live queue (device-router launches it), merge and checks use the gh CLI pinned to the repo,
   relaunch flips a blocked plan back to running on disk, get_plan reads the plan file back.
+  A merge needs a review PASS at the head sha and Boss OK from od/boss-ok.json bound to that
+  sha; any boss_ok values in prs.json are always discarded.
 """
 import json
 import os
@@ -171,6 +173,25 @@ def manager_providers(root, cmd):
     return [{"name": flag or "default", "flag": flag, "latency_ms": 0}]
 
 
+def apply_boss_ok(prs, boss):
+    """Set boss_ok/boss_ok_sha on PR entries from od/boss-ok.json only.
+
+    Any boss_ok values already in prs.json are discarded, so a PR snapshot cannot
+    approve itself. The approval names the exact head sha Boss approved.
+    """
+    boss = boss if isinstance(boss, dict) else {}
+    for pr in prs:
+        if not isinstance(pr, dict):
+            continue
+        pr.pop("boss_ok", None)
+        pr.pop("boss_ok_sha", None)
+        sha = boss.get(str(pr.get("number")))
+        if sha:
+            pr["boss_ok"] = True
+            pr["boss_ok_sha"] = str(sha)
+    return prs
+
+
 def _save_section(path, key, value):
     """Update only one section of the shared state file so another writer's sections are kept."""
     st = _read_json(path, {})
@@ -238,6 +259,7 @@ def host_tick(root, queue, results_root=None, log=lambda m: None, now=None, call
         if isinstance(prs, dict):
             prs = prs.get("items") or []
         prs = [pr for pr in prs if isinstance(pr, dict)]
+        apply_boss_ok(prs, _read_json(od / "boss-ok.json", {}) or {})
         sigs = _read_json(od / "review-signatures.json", {}) or {}
         provs = _read_json(od / "providers.json", []) or []
         qdir = Path(queue)

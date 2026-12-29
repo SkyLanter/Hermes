@@ -12,9 +12,10 @@ Routing (config.json, all values editable live):
   * The head NUC 1 (device "nuc"/"nuc1", or any device marked head) is NEVER selected: it coordinates only.
   * Worker utilization: every ready queued job is launched to the least-loaded eligible device (equal-load
     ties rotate round-robin, least recent launch first, never pinned to the primary name) whose LIVE RAM
-    reading is under the single 92% gate and which has fewer than max_jobs running (hard cap 14). There is no
-    RAM reserve, no pre-estimate, no projected/pending RAM and no avoid lock: room is judged on the real live
-    reading only, and the 92% RAM gate (RAM_GATE_MAX) is the only RAM threshold.
+    reading is under the hard 92% gate (RAM_GATE_MAX) with at least 1.2 GB of real free memory when the report
+    carries free/total memory (RAM_RESERVE_MIN_GB), and which has fewer than max_jobs running (hard cap 14).
+    There is no pre-estimate, no projected/pending RAM and no avoid lock: room is judged on the real live
+    reading only.
   * Default dispatch is one piece at a time (config batch_launch false or absent, matching the real_ram_only
     rule dispatch_one_at_a_time = true): after each launch that device's RAM is read again before the next
     launch decision. With config "batch_launch": true each pass batches every eligible queued piece per
@@ -55,7 +56,8 @@ LOG = BASE / "dispatcher.log"
 PY_REMOTE = r"C:\Users\skyla\AppData\Local\Programs\Python\Python314\python.exe"
 WORKER = r"C:\AI\device-router\worker.py"
 # Hard safety ceilings. Config may make these stricter, never looser.
-RAM_GATE_MAX = 92.0        # the ONLY RAM gate/reserve constant: no job is launched at or above this live RAM percent
+RAM_GATE_MAX = 92.0        # hard ceiling: no job is launched at or above this live RAM percent
+RAM_RESERVE_MIN_GB = 1.2   # keep at least 1.2 GB of real free memory on a worker before launching
 MAX_JOBS_PER_DEVICE = 14   # hard cap of concurrent jobs on one worker
 DISPATCH_WAIT_S = 0.25     # short wait between live RAM re-checks when all workers are full
 MAX_PUSH_PER_DEVICE = 6    # concurrent brief pushes per worker: below OpenSSH MaxStartups default 10
@@ -98,6 +100,28 @@ def is_forbidden(name, dev=None):
         return bool(re.match(r"^(scar|acer)($|[.\-_])", compact))
 
     return any(hit(n) for n in (name, dev.get("ssh"), dev.get("hostname")))
+
+
+def ram_free_gb(rep):
+    """Real free memory in GB from a live worker report, or None when the report has no
+    mem_free_gb and no ram_total_gb to derive it from (older worker reports carry only ram%).
+    Prefers the worker's own mem_free_gb; otherwise derives it from ram_total_gb and the live ram
+    percent. Raises ValueError for a present but non-finite/invalid field so the gate fails closed."""
+    rep = rep or {}
+    if rep.get("mem_free_gb") is not None:
+        v = float(rep["mem_free_gb"])
+        if not math.isfinite(v):
+            raise ValueError("mem_free_gb")
+        return v
+    if rep.get("ram_total_gb") is not None:
+        total = float(rep["ram_total_gb"])
+        if not math.isfinite(total) or total <= 0:
+            raise ValueError("ram_total_gb")
+        ram = float(rep.get("ram"))
+        if not math.isfinite(ram):
+            raise ValueError("ram")
+        return total * (100.0 - ram) / 100.0
+    return None
 # The head NUC 1 device coordinates only and never takes a dispatched job.
 HEAD_DEVICES = {"nuc", "nuc1", "nuc-1", "nuc_1", "head"}
 for _d in (QUEUE, BASE / "inbox", DROPPED):
@@ -498,6 +522,71 @@ def _brief_text(p):
         return ""  # binary/half-synced garbage is not a brief
 
 
+_SHARED_SKIP_DIRS = {"queue", "dropped", "archive", "stage1", "PAUSED"}
+
+
+class _DispatchHistoryUnavailable(Exception):
+    """Raised when SHARED dispatch history cannot be read, so recovery must be deferred."""
+
+
+def _brief_already_dispatched(p, text, shared=None):
+    """True when SHARED already has a job folder for this brief (same stem or identical content).
+
+    Intake removes a dispatched brief from the queue, so a leftover Syncthing temp with full text
+    for an already dispatched brief must never be renamed and run again as a second job.
+    Raises _DispatchHistoryUnavailable when SHARED cannot be read: a transient access failure must
+    never look like "not dispatched" and trigger a duplicate run.
+    """
+    name = p.name
+    inner = name[len(SYNCTHING_TMP_PREFIX):-len(SYNCTHING_TMP_SUFFIX)]
+    stem = inner[:-3] if inner.lower().endswith(".md") else inner
+    safe_stem = re.sub(r"[^A-Za-z0-9_-]", "-", stem)[:40]
+    def flat(t):
+        # compare ignoring a leading "stage: prototype" line, which intake may add using the
+        # temp name, the title or the job id
+        t = re.sub(r"^\s*stage:\s*prototype\s*(?:\r?\n)+", "", str(t or "").lstrip(), flags=re.I)
+        return " ".join(t.split())
+    want = flat(text)
+    stamp = r"^\d{8}-\d{6}-"
+    # Only an untruncated exact stem can match by name alone; a 40-char truncated/sanitized
+    # stem shared by two different briefs must fall through to the content comparison.
+    exact = [re.compile(stamp + re.escape(stem) + r"$")] if stem else []
+    root = SHARED if shared is None else shared
+    try:
+        entries = list(root.iterdir())
+    except OSError as e:
+        raise _DispatchHistoryUnavailable(f"cannot list {root}: {e}") from e
+    for d in entries:
+        try:
+            is_dir = d.is_dir()
+        except OSError as e:
+            raise _DispatchHistoryUnavailable(f"cannot stat {d}: {e}") from e
+        if not is_dir or d.name in _SHARED_SKIP_DIRS:
+            continue
+        if d.name == stem or any(rx.match(d.name) for rx in exact):
+            return True
+        b = d / "brief.md"
+        try:
+            is_file = b.is_file()
+        except OSError as e:
+            raise _DispatchHistoryUnavailable(f"cannot stat {b}: {e}") from e
+        if is_file:
+            try:
+                raw = b.read_bytes()
+            except OSError as e:
+                raise _DispatchHistoryUnavailable(f"cannot read {b}: {e}") from e
+            if not raw or b"\x00" in raw:
+                saved = ""
+            else:
+                try:
+                    saved = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    saved = ""
+            if flat(saved) == want:
+                return True
+    return False
+
+
 def syncthing_tmp_recoverable(p, now=None):
     """Read-only check: True when p is an aged, non-empty Syncthing temp brief ready to be renamed.
 
@@ -522,8 +611,14 @@ def syncthing_tmp_recoverable(p, now=None):
     failed = _TMP_RENAME_FAILS.get(str(p))
     if failed and failed[0] == st.st_mtime and now - failed[1] < TMP_RENAME_BACKOFF_S:
         return False  # rename keeps failing (for example the file is locked): do not fast-poll for it
-    if not _brief_text(p).strip():
+    text = _brief_text(p)
+    if not text.strip():
         return False  # zero-filled/empty placeholder: not a brief, leave it alone
+    try:
+        if _brief_already_dispatched(p, text):
+            return False  # this brief was already dispatched as a job: never run it twice
+    except _DispatchHistoryUnavailable:
+        return False  # cannot verify dispatch history: defer recovery, leave the temp untouched
     if p.with_name(inner).exists():
         return False  # never overwrite a brief already in the queue
     return True
@@ -978,8 +1073,9 @@ class D:
         last = float(self.last_launch.get(name, 0))
         if float(rep.get("at", 0)) <= last:
             return None, "settling"  # need a RAM reading taken AFTER the last launch on this device
-        # The single 92% gate from the real live RAM reading only. Per-device config gates and any
-        # reserve/projection math are ignored so no worker is idled by a stale safety margin.
+        # The hard 92% gate on the real live RAM percent, plus the 1.2 GB real free-memory reserve
+        # when the report carries real free/total memory. Per-device config gates and config reserve
+        # values are ignored so no worker is idled by a stale safety margin.
         ram = measured_ram_pct(rep)
         if ram is None:  # never crash the tick or guess room; NaN must not pass the gate
             raw = rep.get("ram")
@@ -988,6 +1084,12 @@ class D:
             return False, f"RAM reading invalid ({raw!r})"
         if ram >= RAM_GATE_MAX:
             return False, f"RAM {ram}% >= {RAM_GATE_MAX}%"
+        try:
+            free_gb = ram_free_gb(rep)
+        except (TypeError, ValueError):
+            return False, "free RAM reading missing or invalid"  # fail closed on a garbled field
+        if free_gb is not None and free_gb < RAM_RESERVE_MIN_GB:
+            return False, f"free RAM {free_gb:.3f} GB < {RAM_RESERVE_MIN_GB} GB reserve"
         mj = self._job_cap(c, name)
         running = sum(1 for j in self.jobs.values() if j["state"] == "running" and j.get("device") == name)
         if running >= mj:
@@ -1772,7 +1874,9 @@ class D:
         gate stops new launches. With config batch_launch true: each pass batches every eligible queued
         piece per worker into one concurrent launch_batch() (all pushes in parallel, one RAM reading per
         worker after the batch); if the real reading is still under 92% the next batch launches at once.
-        Never adds pending/projected RAM, never subtracts a reserve and never applies an avoid lock. When no
+        Never adds pending/projected RAM, never subtracts a config reserve and never applies an avoid lock.
+        The only reserve is the hard 1.2 GB real free memory floor (RAM_RESERVE_MIN_GB) when the worker report
+        carries mem_free_gb or ram_total_gb. When no
         worker has room, a short bounded wait re-reads memory so the next piece leaves the moment room opens
         instead of sitting queued.
         """
