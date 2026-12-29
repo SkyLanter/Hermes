@@ -285,6 +285,13 @@ class ActionableWakeTest(unittest.TestCase):
         self.assertEqual(E._devices_from({"devices": {"nuc2": "down"}}), {"nuc2": "off"})
         self.assertEqual(E._devices_from({"devices": {"nuc2": "on"}}), {"nuc2": "on"})
 
+    def test_device_normalization_recognizes_inactive_tokens(self):
+        # Token matching covers offline/down/off without matching words that merely contain them.
+        self.assertEqual(E._devices_from({"devices": {"a": "offline", "b": "down", "c": "off"}}),
+                         {"a": "off", "b": "off", "c": "off"})
+        self.assertEqual(E._devices_from({"devices": {"a": "on", "b": "70% RAM", "c": "downstream"}}),
+                         {"a": "on", "b": "on", "c": "on"})
+
 
 if __name__ == "__main__":
     unittest.main()
