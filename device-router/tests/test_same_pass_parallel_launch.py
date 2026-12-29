@@ -25,9 +25,10 @@ one-at-a-time mode is covered by other tests) and asserts:
      launched piece.
   3. No room anywhere: nothing launches, each worker's RAM is read once per pass, jobs stay queued, and no
      real ssh/scp command is attempted.
-  4. Hard 92% gate with no estimate: 92.0% is refused and 91.9% takes 3 pieces in the same pass; the next
-     pass re-reads swapped values and routes the new piece to the other worker, and no real ssh/scp command
-     is attempted in either pass.
+  4. Hard 92% gate with no estimate: 92.0% is refused and 80% (below the gate with RAM-sized room) takes 3
+     pieces in the same pass; 91.9% is under the gate but refused by the 1.2 GB reserve / 92% headroom floor;
+     the next pass re-reads swapped values and routes the new piece to the other worker, and no real
+     ssh/scp command is attempted in either pass.
 """
 import copy
 import importlib.util
@@ -77,13 +78,16 @@ class FakeReports:
     def __call__(self, name, dev):
         with self._lock:
             self.calls.append(name)
-        return {"at": time.time() + 10.0, "ram": self.rams.get(name, 50), "worker_alive": True,
+        return {"at": time.time() + 10.0, "ram": self.rams.get(name, 50), "ram_total_gb": 16.0, "worker_alive": True,
                 "jobs": {}, "pending": [], "hostname": name}
 
 
 def make_cfg(devices, **kw):
     c = copy.deepcopy(disp.DEFAULT_CFG)
     c["devices"] = devices
+    for _d in c["devices"].values():
+        if isinstance(_d, dict):
+            _d.setdefault("ram_total_gb", 16.0)
     names = list(devices)
     c["primary"] = names[0]
     c["balance_devices"] = names
@@ -283,13 +287,13 @@ class TestSamePassParallelLaunch(unittest.TestCase):
     def test_04_hard_92_gate_no_estimate_boundary(self):
         cfg = make_cfg(DEV2)
         jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(3)]
-        env, d, rep = self.make(cfg, jobs, {"nuc2": 92.0, "nuc3": 91.9}, delay_s=0.10)
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 92.0, "nuc3": 80.0}, delay_s=0.10)
 
         env.one_pass()
 
         self.assertEqual(env.foreign_cmds, [], "no real ssh/scp/subprocess call may run during pass 1")
         self.assertEqual(len(env.running("nuc2")), 0, "92.0% is at the hard gate and must be refused")
-        self.assertEqual(len(env.running("nuc3")), 3, "91.9% is below the gate and takes all 3 in one pass")
+        self.assertEqual(len(env.running("nuc3")), 3, "80% is below the gate with RAM-sized room and takes all 3")
         self.assertEqual(len(env.launcher.launches), 3)
         self.assertTrue(all(r["pass_no"] == 1 and r["device"] == "nuc3" for r in env.launcher.launches),
                         "all 3 pieces launch on nuc3 in the same pass")
@@ -298,8 +302,13 @@ class TestSamePassParallelLaunch(unittest.TestCase):
                          % rep.calls.count("nuc2"))
         self.assertEqual(rep.calls.count("nuc3"), 2,
                          "nuc3 RAM read once at pass start + once after its batch, got %d" % rep.calls.count("nuc3"))
-        # Next pass re-reads RAM: swap the readings (nuc2 91.9%, nuc3 92.0%) and the new piece goes to nuc2.
-        rep.rams["nuc2"] = 91.9
+        # 91.9% is under the 92% gate but a 16 GB box has 1.296 GB free there, less than the 1.28 GB floor
+        # plus one 0.35 GB job, so RAM-sized admission refuses it (the 1.2 GB reserve is kept).
+        d.reports["nuc2"] = {"worker_alive": True, "ram": 91.9, "ram_total_gb": 16.0, "at": time.time() + 10}
+        ok, why = d.can_take(cfg, "nuc2")
+        self.assertFalse(ok, why)
+        # Next pass re-reads RAM: swap the readings (nuc2 80.0%, nuc3 92.0%) and the new piece goes to nuc2.
+        rep.rams["nuc2"] = 80.0
         rep.rams["nuc3"] = 92.0
         d.jobs["j_extra"] = mkjob("j_extra", queued_at=2000)
         env.one_pass()

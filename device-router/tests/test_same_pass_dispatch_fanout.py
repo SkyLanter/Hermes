@@ -70,8 +70,8 @@ class FakeReports:
     def __call__(self, name, dev):
         with self._lock:
             self.calls.append(name)
-        return {"at": time.time() + 10.0, "ram": self.rams.get(name, 50), "worker_alive": True,
-                "jobs": {}, "pending": [], "hostname": name}
+        return {"at": time.time() + 10.0, "ram": self.rams.get(name, 50), "ram_total_gb": 16.0,
+                "worker_alive": True, "jobs": {}, "pending": [], "hostname": name}
 
 
 def make_cfg(devices, **kw):
@@ -96,8 +96,8 @@ def mkjob(jid, diff="hard", queued_at=None):
             "game": jid, "history": [], "attempts": []}
 
 
-DEV2 = {"nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None},
-        "nuc3": {"ssh": "nuc3", "ram_gate_pct": 92, "max_jobs": None}}
+DEV2 = {"nuc2": {"ssh": "nuc2", "ram_gate_pct": 92, "max_jobs": None, "ram_total_gb": 16.0},
+        "nuc3": {"ssh": "nuc3", "ram_gate_pct": 92, "max_jobs": None, "ram_total_gb": 16.0}}
 
 
 class LaunchRecorder:
@@ -258,13 +258,15 @@ class TestSamePassDispatchFanout(unittest.TestCase):
     def test_04_hard_92_gate_no_estimate(self):
         cfg = make_cfg(DEV2)
         jobs = [mkjob("j%d" % i, queued_at=1000 + i) for i in range(3)]
-        env, d, rep = self.make(cfg, jobs, {"nuc2": 92.0, "nuc3": 91.9}, delay_s=0.10)
+        # PR 98 RAM-sized admission: at 16 GB, 85% leaves 2.4 GB free; floor 1.28 GB leaves
+        # 1.12 GB budget, 3 slots of 0.35 GB. 91.9% would leave 0 slots, so use 85%.
+        env, d, rep = self.make(cfg, jobs, {"nuc2": 92.0, "nuc3": 85.0}, delay_s=0.10)
 
         env.one_pass()
 
         self.assertEqual(env.foreign_cmds, [], "no real ssh/scp call may run during the pass")
         self.assertEqual(len(env.running("nuc2")), 0, "92.0% is at the hard gate and must be refused")
-        self.assertEqual(len(env.running("nuc3")), 3, "91.9% is below the gate and takes all 3 in one pass")
+        self.assertEqual(len(env.running("nuc3")), 3, "85% is below the gate with 3 sized slots and takes all 3 in one pass")
         self.assertEqual(len(env.launcher.launches), 3)
         self.assertTrue(all(r["pass_no"] == 1 and r["device"] == "nuc3" for r in env.launcher.launches))
         self.assertEqual(rep.calls.count("nuc2"), 1)
