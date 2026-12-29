@@ -30,6 +30,7 @@ SRC = Path(os.environ.get("REVIEWER_SRC_DIR", str(Path(__file__).resolve().paren
 sys.path.insert(0, str(SRC))
 import reviewer_slot
 import reviewer_gate
+import review_runner as rr
 
 CLAUDE = "C:/Users/skyla/.local/bin/claude.exe"
 CODEX = "C:/hermes/home/tools/node-26.12.1-win32-x64/codex.cmd"
@@ -1041,6 +1042,9 @@ class OpusClaudeCliOnly(Base):
 
         body = review_runner.run(pf, sf, out, runner=runner, check_cli=False)
         self.assertEqual(body["status"], "error")
+        self.assertIn("why", body, "runner error must carry top-level why for the gate blocker signal")
+        self.assertIn("process crashed before answering", body["why"])
+        self.assertIn("Claude CLI failed", body["why"])
         v = body["verdicts"]["opus-5.6"]
         self.assertEqual(v["verdict"], "error")
         self.assertIn("Claude CLI failed", v["text"])
@@ -1048,6 +1052,18 @@ class OpusClaudeCliOnly(Base):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][0], CLAUDE)
         self.assertFalse(any("openkodo" in a.lower() for a in calls[0]))
+
+    def test_prefixed_and_alias_claude_ids_stay_locked_to_claude_cli(self):
+        import reviewer_slot
+        for model in ("anthropic/claude-opus-5.6", "opus-latest", "openkodo/opus-5.6"):
+            with self.assertRaises(ValueError, msg=model):
+                reviewer_slot.reviewers_of({"reviewers": [
+                    {"name": "opus-5.6", "provider": "custom:openkodo", "model": model, "cli": "hermes"}]})
+            self.assertFalse(reviewer_slot.model_fits(model, "custom:openkodo"), model)
+        rs = reviewer_slot.reviewers_of({"reviewers": [
+            {"name": "opus-5.6", "provider": "claude-cli", "model": "anthropic/claude-opus-5.6",
+             "cli": reviewer_slot.CLAUDE_EXE}]})
+        self.assertEqual(rs[0]["provider"], "claude-cli")
 
     def test_claude_cli_usage_limit_queues_and_never_falls_back(self):
         import review_runner
@@ -1145,6 +1161,17 @@ class OpusFromWorkerWithoutCli(Base):
         argv, _ = review_runner.command(dict(R1, model="Opus-5.6"), prompt)
         self.assertEqual(argv[1:4], ["-p", "--model", "claude-opus-5-6"])
 
+    def test_bare_alias_ids_map_to_cli_alias_in_command(self):
+        import review_runner, reviewer_slot
+        self.assertEqual(reviewer_slot.claude_cli_id("opus-latest"), "opus")
+        self.assertEqual(reviewer_slot.claude_cli_id("claude"), "opus")
+        prompt = self.root / "p.md"
+        prompt.write_text("Review this", encoding="utf-8")
+        for model, want in (("opus-latest", "opus"), ("claude", "opus")):
+            argv, stdin = review_runner.command(dict(R1, model=model), prompt)
+            self.assertEqual(argv[:4], [CLAUDE, "-p", "--model", want], model)
+            self.assertEqual(stdin, "Review this")
+
     def test_claude_lock_case_insensitive_and_every_provider(self):
         import reviewer_slot
         for model in ("Opus-5.6", "OPUS", "CLAUDE-OPUS-5-6", "Sonnet", "claude-sonnet-4-5-20250929"):
@@ -1216,6 +1243,30 @@ class OpusFromWorkerWithoutCli(Base):
         self.assertIn("Claude CLI not found", why)
         self.assertIn("never falls back to OpenKodo", why)
 
+
+
+class SuffixedAndDotClaudeIds(unittest.TestCase):
+    def test_route_lock_blocks_suffixed_and_dot_prefixed_ids_on_openkodo(self):
+        for model in ("anthropic/claude-opus-5.6:thinking", "anthropic.claude-opus-5-6",
+                      "claude-opus-5.6:thinking"):
+            self.assertTrue(reviewer_slot.is_claude_model(model), model)
+            self.assertFalse(reviewer_slot.model_fits(model, "custom:openkodo"), model)
+            why = reviewer_slot.claude_route_error({"model": model, "provider": "custom:openkodo"})
+            self.assertTrue(why, model)
+            self.assertTrue(reviewer_slot.unsupported({"provider": "custom:openkodo", "model": model}))
+
+    def test_prefixed_claude_id_runs_on_claude_cli_with_canonical_model(self):
+        import tempfile
+        from pathlib import Path
+        for model in ("anthropic/claude-opus-5.6:thinking", "anthropic.claude-opus-5-6"):
+            self.assertTrue(reviewer_slot.model_fits(model, "claude-cli"), model)
+            cfg = {"provider": "claude-cli", "model": model, "cli": reviewer_slot.CLAUDE_EXE}
+            self.assertIsNone(reviewer_slot.unsupported(cfg), model)
+            with tempfile.TemporaryDirectory() as d:
+                pf = Path(d) / "prompt.md"
+                pf.write_text("hi", encoding="utf-8")
+                argv, stdin = rr.command(cfg, pf)
+            self.assertEqual(argv[argv.index("--model") + 1], "claude-opus-5-6", model)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
