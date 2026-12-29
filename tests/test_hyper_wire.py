@@ -113,6 +113,52 @@ class HostWireTest(unittest.TestCase):
             hw.host_tick(root, q, results_root=res, now=100 + 7400)
             self.assertEqual(sorted(x.name for x in q.glob("*.md")), ["pr-review-20-bbbbbbbb.md"])
 
+    def test_boss_ok_comes_only_from_boss_ok_file(self):
+        prs = [{"number": 20, "headRefOid": "a" * 40, "boss_ok": True, "boss_ok_sha": "a" * 40}]
+        hw.apply_boss_ok(prs, {})
+        self.assertNotIn("boss_ok", prs[0])
+        self.assertNotIn("boss_ok_sha", prs[0])
+        hw.apply_boss_ok(prs, {"20": "b" * 40})
+        self.assertEqual((prs[0]["boss_ok"], prs[0]["boss_ok_sha"]), (True, "b" * 40))
+
+    def test_host_tick_merges_only_with_boss_ok_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, od, q = Path(d), Path(d) / "orchestrator", Path(d) / "queue"
+            od.mkdir()
+            (od / "plans").mkdir()
+            q.mkdir()
+            sha, other = "a" * 40, "b" * 40
+            sig = ("Reviewer: r1\nModel: opus\nCommit reviewed: {sha}\nDate (PT): 2026-12-26 03:00\n"
+                   "Verdict: PASS\nSigned-off: r1").format(sha=sha)
+            prs = od / "prs.json"
+            prs.write_text(json.dumps([{
+                "number": 20, "state": "OPEN", "isDraft": False, "headRefOid": sha,
+                "baseRefName": "main", "files": ["orchestrator/x.py"], "mergeable": True,
+                "body": sig, "boss_ok": True, "boss_ok_sha": sha,
+            }]), encoding="utf-8")
+            (od / "review-signatures.json").write_text(json.dumps({"20": {
+                "reviewer": "r1", "model": "opus", "commit": sha,
+                "date": "2026-12-26 03:00", "verdict": "PASS", "signed_off": "r1",
+            }}), encoding="utf-8")
+            merged = []
+            orig_merge, orig_checks = hw.HostOps.merge, hw.HostOps.checks_for
+            hw.HostOps.merge = lambda self, n, s: merged.append((n, s))
+            hw.HostOps.checks_for = lambda self, n, s=None: [{"conclusion": "SUCCESS"}]
+            try:
+                # prs.json claims Boss OK, but no boss-ok.json: no merge.
+                hw.host_tick(root, q, now=100)
+                self.assertEqual(merged, [])
+                # boss-ok.json bound to another sha: still no merge.
+                (od / "boss-ok.json").write_text(json.dumps({"20": other}), encoding="utf-8")
+                hw.host_tick(root, q, now=200)
+                self.assertEqual(merged, [])
+                # boss-ok.json bound to the head sha: merge goes through.
+                (od / "boss-ok.json").write_text(json.dumps({"20": sha}), encoding="utf-8")
+                hw.host_tick(root, q, now=300)
+                self.assertEqual(merged, [(20, sha)])
+            finally:
+                hw.HostOps.merge, hw.HostOps.checks_for = orig_merge, orig_checks
+
     def test_wake_restricted_label_and_transient_killed(self):
         self.assertTrue(h.wf.is_restricted_host("scar.local"))
         self.assertTrue(h.wf.is_restricted_host("nuc-1.local"))
