@@ -421,3 +421,37 @@ class AtomicWriteTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class WriteFailureAndOwnerTests(unittest.TestCase):
+    def _snapshot(self, home, pid=4242):
+        return {"pid": pid, "gateway_state": "running", "hermes_home": str(home),
+                "updated_at": "2026-01-01T00:00:00+00:00", "served_profiles": ["default", "work"]}
+
+    def test_write_failure_still_answers_identify_from_snapshot(self):
+        import tempfile
+        from pathlib import Path
+        m = heal
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            snap = self._snapshot(home)
+            def boom(path, record):
+                raise OSError("locked")
+            got = m.served_profiles_for_identify(
+                home, snapshot=snap, live_pid_check=lambda s: s["pid"], write_fn=boom)
+            self.assertEqual(got, ["default", "work"])
+
+    def test_backfill_refuses_when_disk_pid_differs_from_snapshot(self):
+        import tempfile
+        from pathlib import Path
+        m = heal
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            path = m.state_path(home)
+            disk = {"pid": 1111, "gateway_state": "running", "hermes_home": str(home),
+                    "updated_at": "2026-01-01T00:00:00+00:00"}
+            path.write_text(json.dumps(disk), encoding="utf-8")
+            snap = self._snapshot(home, pid=4242)
+            got = m.served_profiles_for_identify(
+                home, snapshot=snap, live_pid_check=lambda s: s["pid"])
+            self.assertIsNone(got)
+            self.assertNotIn("served_profiles", json.loads(path.read_text(encoding="utf-8")))

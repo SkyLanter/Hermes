@@ -244,7 +244,14 @@ def recover_from_live_owner(
     record = dict(snapshot)
     record["healed_at"] = now_iso or _utc_now_iso()
     record["self_healed_from"] = kind
-    (write_fn or atomic_write_json)(path, record)
+    try:
+        (write_fn or atomic_write_json)(path, record)
+    except Exception as exc:
+        # The write can fail (locked file on Windows, permissions, full disk). The caller can
+        # still answer identify from the proven-live snapshot, so return the record with the
+        # failure reason instead of raising.
+        return {"healed": False, "kind": kind, "reason": "write_failed", "error": str(exc),
+                "path": str(path), "record": record}
     return {"healed": True, "kind": kind, "reason": "recovered_from_live_owner",
             "path": str(path), "record": record}
 
@@ -267,8 +274,8 @@ def served_profiles_for_identify(
             return served
     healed = recover_from_live_owner(
         home, snapshot=snapshot, live_pid_check=live_pid_check, now_iso=now_iso, write_fn=write_fn)
-    if healed.get("healed"):
-        served = healed["record"].get("served_profiles")
+    if healed.get("healed") or healed.get("reason") == "write_failed":
+        served = (healed.get("record") or {}).get("served_profiles")
         if isinstance(served, list) and served:
             return served
     if kind == "ok" and isinstance(payload, dict) and validate_record(snapshot) \
@@ -282,13 +289,17 @@ def served_profiles_for_identify(
             live_pid = None
         served = snapshot.get("served_profiles")
         if live_pid is not None and live_pid == snapshot.get("pid") \
+                and payload.get("pid") == snapshot.get("pid") \
                 and isinstance(served, list) and served:
             record = dict(payload)
             record["served_profiles"] = served
             # Preserve the disk record's original ``updated_at`` (freshness stamp); mark the
             # backfill with its own ``healed_at`` so liveness readers still see a stale writer.
             record["healed_at"] = now_iso or _utc_now_iso()
-            (write_fn or atomic_write_json)(state_path(home), record)
+            try:
+                (write_fn or atomic_write_json)(state_path(home), record)
+            except Exception:
+                pass  # still answer from the proven-live snapshot
             return served
     return None
 

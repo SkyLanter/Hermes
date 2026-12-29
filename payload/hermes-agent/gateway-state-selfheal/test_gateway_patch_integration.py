@@ -460,6 +460,11 @@ class FixtureTreeTests(unittest.TestCase):
             cmd = ["git", "apply", "-p1", "--check", str(PATCH)]
         dry_run = subprocess.run(cmd, cwd=tree, capture_output=True, text=True)
         self.assertEqual(dry_run.returncode, 0, dry_run.stdout + dry_run.stderr)
+        git = shutil.which("git")
+        if git:
+            git_check = subprocess.run([git, "apply", "-p1", "--check", str(PATCH)],
+                                       cwd=tree, capture_output=True, text=True)
+            self.assertEqual(git_check.returncode, 0, git_check.stdout + git_check.stderr)
 
     def test_fixture_liveness_probe_does_not_kill_own_pid(self):
         # On Windows os.kill(pid, 0) terminates the target; the stub must not use it there.
@@ -545,7 +550,9 @@ class InstallerApplyTests(unittest.TestCase):
                 [sys.executable, str(HERE / "install_gateway_state_selfheal.py"),
                  "--hermes-agent", str(target), "--check"],
                 capture_output=True, text=True, timeout=60)
-            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            # Already patched: --check must say so (not silently pass via patch auto-reverse).
+            self.assertEqual(check.returncode, 1, check.stdout + check.stderr)
+            self.assertIn("previously applied", check.stdout + check.stderr)
             # A second apply must refuse, never reverse-apply the patch and strip the fix.
             again = subprocess.run(
                 [sys.executable, str(HERE / "install_gateway_state_selfheal.py"),
@@ -554,6 +561,35 @@ class InstallerApplyTests(unittest.TestCase):
             self.assertNotEqual(again.returncode, 0, again.stdout + again.stderr)
             self.assertIn("in_memory_runtime_status", (target / "gateway" / "status.py").read_text(encoding="utf-8"))
             self.assertIn("served_profiles_for_identify", (target / "gateway" / "control_socket.py").read_text(encoding="utf-8"))
+
+
+    def test_apply_works_in_nested_git_repo_without_patch_tool(self):
+        # git apply inside an outer work tree skips paths outside the subdir and exits 0;
+        # the installer must still patch the files (GIT_CEILING_DIRECTORIES + content check).
+        git = shutil.which("git")
+        if not git:
+            self.skipTest("git not on PATH")
+        with tempfile.TemporaryDirectory() as tmp:
+            outer = Path(tmp) / "outer"
+            target = outer / "sub" / "target"
+            (target / "gateway").mkdir(parents=True)
+            for name in FILES:
+                shutil.copy2(self.tree / "gateway" / name, target / "gateway" / name)
+            subprocess.run([git, "init", "-q"], cwd=outer, check=True, capture_output=True)
+            # PATH with git and python but no GNU patch.
+            dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep)
+                    if d and not (Path(d) / "patch.exe").exists() and not (Path(d) / "patch").exists()]
+            env = dict(os.environ)
+            env["PATH"] = os.pathsep.join(dirs)
+            self.assertIsNone(shutil.which("patch", path=env["PATH"]))
+            proc = subprocess.run(
+                [sys.executable, str(HERE / "install_gateway_state_selfheal.py"),
+                 "--hermes-agent", str(target), "--i-have-boss-ok"],
+                capture_output=True, text=True, timeout=120, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("in_memory_runtime_status", (target / "gateway" / "status.py").read_text(encoding="utf-8"))
+            self.assertIn("served_profiles_for_identify", (target / "gateway" / "control_socket.py").read_text(encoding="utf-8"))
+            self.assertIn("ensure_startup_state", (target / "gateway" / "run_startup.py").read_text(encoding="utf-8"))
 
 
 class InstallerReadOnlyTests(unittest.TestCase):

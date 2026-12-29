@@ -19,8 +19,14 @@ def identity_fields():
     return {"pid": 1}
 
 
+def _get_code_identity_fields():
+    return {}
+
+
 def build_identify_payload():
-    payload = {}
+    supervisor = None
+    payload = {"supervisor": supervisor, "launch_supervisor": supervisor, **_get_code_identity_fields()}
+    from gateway.run_sessions_only import identity_fields
     payload.update(identity_fields())  # ``sessions_only: true`` only on such a gateway
     with contextlib.suppress(Exception):
         # served_profiles (multiplex mode) is stamped into runtime status by the runner.

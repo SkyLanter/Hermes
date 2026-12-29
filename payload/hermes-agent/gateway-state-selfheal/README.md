@@ -60,9 +60,9 @@ or truncated while the gateway process was still alive.
   the real apply requires `--i-have-boss-ok` (Boss OK gate), backs up the touched files, copies
   the module into `gateway/`, applies the patch, compiles the results and rolls back on any
   failure.
-- `payload/hermes-agent/gateway-state-selfheal/test_gateway_state_selfheal.py`: 39 stdlib unit
+- `payload/hermes-agent/gateway-state-selfheal/test_gateway_state_selfheal.py`: 41 stdlib unit
   tests for the module policy.
-- `payload/hermes-agent/gateway-state-selfheal/test_gateway_patch_integration.py` (13 stdlib
+- `payload/hermes-agent/gateway-state-selfheal/test_gateway_patch_integration.py` (14 stdlib
   tests): applies the patch to a hermes-agent gateway tree in a temp overlay (tree from
   `HERMES_AGENT_ROOT`, the repo payload dir, the deployed `C:\hermes\payload\hermes-agent`,
   or the committed stub tree under `fixtures/gateway-tree` as a last-resort fallback for local
@@ -122,7 +122,7 @@ Nothing restarts automatically; a running gateway picks the change up on its nex
 ```sh
 # with HERMES_AGENT_ROOT pointing at the pinned hermes-agent checkout, as CI does:
 HERMES_AGENT_ROOT=<pinned-checkout> python -m unittest discover -s payload/hermes-agent/gateway-state-selfheal -p "test_*.py" -v
-  -> Ran 52 tests, OK (0 skipped)
+  -> Ran 55 tests, OK (0 skipped)
 python .github/scripts/ci_lint.py
 python .github/scripts/secret_scan.py
 python -m unittest discover -s .github/tests -p "test_*.py"

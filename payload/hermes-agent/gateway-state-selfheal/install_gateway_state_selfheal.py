@@ -31,6 +31,11 @@ HERE = Path(__file__).resolve().parent
 DEFAULT_PATCH = HERE / "gateway_state_selfheal.patch"
 DEFAULT_MODULE = HERE.parent / "gateway" / "gateway_state_selfheal.py"
 PATCHED_FILES = ("gateway/status.py", "gateway/control_socket.py", "gateway/run_startup.py")
+PATCH_MARKERS = {
+    "gateway/status.py": "in_memory_runtime_status",
+    "gateway/control_socket.py": "served_profiles_for_identify",
+    "gateway/run_startup.py": "ensure_startup_state",
+}
 INSTALLED_MODULE = "gateway/gateway_state_selfheal.py"
 
 
@@ -104,8 +109,12 @@ def _patch_cmd(target: Path, patch: Path, *, reverse: bool = False, dry_run: boo
 
 
 def _run(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    # Stop git apply from walking up into an outer work tree, where it silently skips paths
+    # outside the current subdirectory and still exits 0.
+    env["GIT_CEILING_DIRECTORIES"] = str(cwd.resolve().parent)
     try:
-        return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+        return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env)
     except OSError as exc:
         # Neither patch nor git on PATH: report a clean failure instead of a traceback.
         return subprocess.CompletedProcess(cmd, 127, "", f"cannot run {cmd[0]}: {exc}")
@@ -127,7 +136,7 @@ def check(target: Path, patch: Path, module: Path) -> tuple[bool, list[str]]:
     except (SyntaxError, ValueError) as exc:
         problems.append(f"module does not compile: {exc}")
         return False, problems
-    dry = _run(_patch_cmd(target, patch, dry_run=True), target)
+    dry = _run(_patch_cmd(target, patch, dry_run=True, forward=True), target)
     if dry.returncode != 0:
         problems.append(f"patch does not apply cleanly: {dry.stdout}{dry.stderr}")
     return not problems, problems
@@ -140,6 +149,7 @@ def apply(target: Path, patch: Path, module: Path) -> tuple[bool, list[str]]:
     messages: list[str] = []
     touched = PATCHED_FILES + (INSTALLED_MODULE,)
     before_bytecode = _bytecode_files(target, touched)
+    before_rej = {target / (rel + ".rej") for rel in touched if (target / (rel + ".rej")).exists()}
     with tempfile.TemporaryDirectory() as backup_dir:
         backups: list[tuple[Path, Path]] = []
         backup_root = Path(backup_dir)
@@ -158,6 +168,9 @@ def apply(target: Path, patch: Path, module: Path) -> tuple[bool, list[str]]:
             result = _run(_patch_cmd(target, patch, forward=True), target)
             if result.returncode != 0:
                 raise RuntimeError(f"patch failed: {result.stdout}{result.stderr}")
+            for rel, marker in PATCH_MARKERS.items():
+                if marker not in (target / rel).read_text(encoding="utf-8"):
+                    raise RuntimeError(f"patch did not change {rel} (missing {marker})")
             for rel in touched:
                 _compile_verified(target / rel)
             reverse = _run(_patch_cmd(target, patch, reverse=True, dry_run=True, forward=True), target)
@@ -173,6 +186,10 @@ def apply(target: Path, patch: Path, module: Path) -> tuple[bool, list[str]]:
                     elif saved.exists():
                         shutil.copy2(saved, dst)
                 _remove_new_bytecode(target, touched, before_bytecode)
+                for rel in touched:
+                    rej = target / (rel + ".rej")
+                    if rej.exists() and rej not in before_rej:
+                        rej.unlink()
             except Exception as rb_exc:
                 return False, [f"apply failed: {exc}; rollback also failed: {rb_exc}"]
             return False, [f"apply failed, rolled back: {exc}"]
