@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("disp_dedup", str(ROOT / "device-router" / "dispatcher.py"))
@@ -84,6 +85,38 @@ class TestQueueDedup(unittest.TestCase):
         p = self.drop_tmp("~syncthing~snake-copy.md.tmp", text=text)
         self.assertFalse(disp.syncthing_tmp_recoverable(p),
                          "identical brief whose saved copy differs only by stage: prototype must match")
+
+    def test_lookup_error_defers_recovery_until_verification_succeeds(self):
+        p = self.drop_tmp("~syncthing~fresh-brief.md.tmp")
+        with mock.patch.object(Path, "iterdir", side_effect=PermissionError("sharing violation")):
+            self.assertFalse(disp.syncthing_tmp_recoverable(p),
+                             "a SHARED lookup error must defer recovery, not treat the brief as new")
+            self.assertIsNone(disp.finalize_syncthing_tmp(p))
+            self.assertTrue(p.exists(), "the temp brief must stay untouched while verification fails")
+            self.assertFalse(disp.has_queued_work([]),
+                             "an unverifiable temp brief must not fast-poll as queued work")
+        self.assertTrue(disp.syncthing_tmp_recoverable(p),
+                        "once dispatch history is readable again the brief recovers")
+        self.assertEqual(disp.finalize_syncthing_tmp(p), self.q / "fresh-brief.md")
+        self.assertFalse(p.exists())
+
+    def test_brief_read_error_defers_recovery(self):
+        self.job_dir("20261226-120000-old-name", brief="title: other\n")
+        p = self.drop_tmp("~syncthing~fresh-brief.md.tmp")
+        orig_read = Path.read_bytes
+
+        def flaky_read(self_path):
+            if self_path.name == "brief.md":
+                raise PermissionError("sharing violation")
+            return orig_read(self_path)
+
+        with mock.patch.object(Path, "read_bytes", flaky_read):
+            self.assertFalse(disp.syncthing_tmp_recoverable(p),
+                             "an unreadable SHARED brief.md must defer recovery")
+            self.assertIsNone(disp.finalize_syncthing_tmp(p))
+            self.assertTrue(p.exists(), "the temp brief must stay untouched while verification fails")
+        self.assertTrue(disp.syncthing_tmp_recoverable(p))
+        self.assertEqual(disp.finalize_syncthing_tmp(p), self.q / "fresh-brief.md")
 
     def test_unrelated_job_still_recovers(self):
         self.job_dir("20261226-120000-other-job", brief="title: other\n")

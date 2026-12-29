@@ -486,11 +486,17 @@ def _brief_text(p):
 _SHARED_SKIP_DIRS = {"queue", "dropped", "archive", "stage1", "PAUSED"}
 
 
+class _DispatchHistoryUnavailable(Exception):
+    """Raised when SHARED dispatch history cannot be read, so recovery must be deferred."""
+
+
 def _brief_already_dispatched(p, text, shared=None):
     """True when SHARED already has a job folder for this brief (same stem or identical content).
 
     Intake removes a dispatched brief from the queue, so a leftover Syncthing temp with full text
     for an already dispatched brief must never be renamed and run again as a second job.
+    Raises _DispatchHistoryUnavailable when SHARED cannot be read: a transient access failure must
+    never look like "not dispatched" and trigger a duplicate run.
     """
     name = p.name
     inner = name[len(SYNCTHING_TMP_PREFIX):-len(SYNCTHING_TMP_SUFFIX)]
@@ -508,20 +514,37 @@ def _brief_already_dispatched(p, text, shared=None):
     exact = [re.compile(stamp + re.escape(stem) + r"$")] if stem else []
     root = SHARED if shared is None else shared
     try:
-        for d in root.iterdir():
-            if not d.is_dir() or d.name in _SHARED_SKIP_DIRS:
-                continue
-            if d.name == stem or any(rx.match(d.name) for rx in exact):
-                return True
-            b = d / "brief.md"
-            if b.is_file():
+        entries = list(root.iterdir())
+    except OSError as e:
+        raise _DispatchHistoryUnavailable(f"cannot list {root}: {e}") from e
+    for d in entries:
+        try:
+            is_dir = d.is_dir()
+        except OSError as e:
+            raise _DispatchHistoryUnavailable(f"cannot stat {d}: {e}") from e
+        if not is_dir or d.name in _SHARED_SKIP_DIRS:
+            continue
+        if d.name == stem or any(rx.match(d.name) for rx in exact):
+            return True
+        b = d / "brief.md"
+        try:
+            is_file = b.is_file()
+        except OSError as e:
+            raise _DispatchHistoryUnavailable(f"cannot stat {b}: {e}") from e
+        if is_file:
+            try:
+                raw = b.read_bytes()
+            except OSError as e:
+                raise _DispatchHistoryUnavailable(f"cannot read {b}: {e}") from e
+            if not raw or b"\x00" in raw:
+                saved = ""
+            else:
                 try:
-                    if flat(_brief_text(b)) == want:
-                        return True
-                except OSError:
-                    pass
-    except OSError:
-        pass
+                    saved = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    saved = ""
+            if flat(saved) == want:
+                return True
     return False
 
 
@@ -552,8 +575,11 @@ def syncthing_tmp_recoverable(p, now=None):
     text = _brief_text(p)
     if not text.strip():
         return False  # zero-filled/empty placeholder: not a brief, leave it alone
-    if _brief_already_dispatched(p, text):
-        return False  # this brief was already dispatched as a job: never run it twice
+    try:
+        if _brief_already_dispatched(p, text):
+            return False  # this brief was already dispatched as a job: never run it twice
+    except _DispatchHistoryUnavailable:
+        return False  # cannot verify dispatch history: defer recovery, leave the temp untouched
     if p.with_name(inner).exists():
         return False  # never overwrite a brief already in the queue
     return True
