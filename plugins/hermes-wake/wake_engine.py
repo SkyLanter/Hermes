@@ -502,7 +502,9 @@ def _devices_from(data):
         return out
     for name, desc in sorted(raw.items()):
         text = str(desc).lower()
-        out[str(name)] = "off" if ("offline" in text or text.startswith("off")) else "on"
+        tokens = [t for t in re.split(r"[^a-z0-9]+", text) if t]
+        inactive = any(t in ("offline", "down", "off") for t in tokens)
+        out[str(name)] = "off" if inactive else "on"
     return out
 
 
@@ -1100,6 +1102,9 @@ _TERMINAL_STATES = frozenset({
 })
 _ACTIONABLE_VERDICTS = frozenset({"fail", "failed", "fix", "needs_fix", "needs-fix", "blocked", "error"})
 _INACTIVE_DEVICE_VALUES = frozenset({"off", "offline", "down"})
+# Nudge event kinds that are explicitly recognized as actionable. Any other or unknown
+# nudge: event is informational and never becomes mandatory action.
+_ACTIONABLE_NUDGE_KINDS = frozenset({"handoff", "result", "result_state", "jobdir_state"})
 
 _STATE_CHANGE_RE = re.compile(
     r"\b(?:state|status)\s*[:=]?\s*\(?([a-z][a-z0-9_-]*)\)?\s*(?:->|\u2192|\bto\b)\s*\(?([a-z][a-z0-9_-]*)\)?",
@@ -1175,17 +1180,19 @@ def _structured_key_needs_action(change):
 
 
 def _result_heading_item(change):
-    """New result heading: terminal state means informational, unknown means review and report."""
+    """New result heading: only a recognized actionable state token is actionable.
+
+    A terminal state or an unknown descriptive heading is informational (returns None); it
+    never forces live intervention. Only a recognized actionable state token returns the change.
+    """
     body = re.sub(r"^nudge:", "", str(change or "").strip(), flags=re.I)
     body = re.sub(r"^result:", "", body, flags=re.I).strip()
     tokens = re.findall(r"[a-z0-9_]+", body.lower())
     if tokens:
         last = tokens[-1]
-        if last in _TERMINAL_STATES:
-            return None
         if last in _ACTIONABLE_STATES:
             return change
-    return "new result came in: %s (review and report, do not relaunch)" % body[:100]
+    return None
 
 
 def actionable_items(changes, snapshot=None, note=None, today=None):
@@ -1293,9 +1300,13 @@ def actionable_items(changes, snapshot=None, note=None, today=None):
                 add(c)
             continue
         if low.startswith("nudge:"):
-            body = c.split("nudge:", 1)[-1]
-            if body not in ("direct", "timer") and not body.startswith(("boss_message", "timer")):
-                add("new wake item: " + body)
+            # Only explicitly recognized actionable nudge event types become mandatory action.
+            # Recognized actionable kinds (handoff, result, result_state, jobdir_state) are
+            # classified above; any other or unknown nudge event is informational.
+            kind = c.split(":", 2)[1].strip().lower() if c.count(":") >= 1 else ""
+            if kind in _ACTIONABLE_NUDGE_KINDS:
+                add("new wake item: " + c.split("nudge:", 1)[-1])
+            continue
     return items
 
 

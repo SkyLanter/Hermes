@@ -238,6 +238,53 @@ class ActionableWakeTest(unittest.TestCase):
         self.assertEqual(E.actionable_items(["Hyper change: jobs"]), [])
         self.assertTrue(E.actionable_items(["Hyper: needs fix nuc2 (12:00:00 PT)"]))
 
+    def test_completed_result_with_descriptive_heading_is_informational(self):
+        # An ordinary completed result whose heading has no recognized terminal suffix must
+        # stay informational, never mandatory live action.
+        self.assertEqual(E._result_heading_item("result:W-9 nightly cleanup report"), None)
+        self.assertEqual(E.actionable_items(["result:W-9 nightly cleanup report"]), [])
+        self.assertEqual(E.actionable_items(["nudge:result:W-9 weekly digest summary"]), [])
+        # End-to-end polling: a new descriptive result heading must not become actionable.
+        e = self.engine()
+        e.poll()
+        Path(self.cfg["results"]).write_text(
+            "## W-1 done\n- something finished\n## W-9 nightly cleanup report\n- all clear\n",
+            encoding="utf-8")
+        self.now[0] += 120
+        out = e.poll()
+        self.assertTrue(out["fired"], out)
+        self.assertEqual(out["actionable"], [], out["actionable"])
+        # A recognized actionable state token in the heading is still actionable.
+        self.assertTrue(E.actionable_items(["result:W-9 job blocked"]))
+        self.assertTrue(E.actionable_items(["result:W-9 job failed"]))
+
+    def test_unknown_nudge_event_is_informational(self):
+        # Unknown nudge: event types are informational, never mandatory action.
+        self.assertEqual(E.actionable_items(["nudge:mystery:something happened"]), [])
+        self.assertEqual(E.actionable_items(["nudge:weird_event:payload"]), [])
+        # Recognized actionable nudge kinds still work.
+        self.assertTrue(E.actionable_items(["nudge:handoff:handoff-7.json"]))
+        self.assertTrue(E.actionable_items(["nudge:jobdir_state:job job-a blocked"]))
+
+    def test_device_on_to_down_transition_is_actionable_end_to_end(self):
+        # End-to-end polling: a device that goes from "on" to "down" through the actual
+        # snapshot file must be detected as an actionable change (not normalized to "on").
+        (self.dir / "device-router-status.json").write_text(
+            '{"running": true, "queued": 0, "devices": {"nuc": "70% RAM", "nuc2": "on"}}',
+            encoding="utf-8")
+        e = self.engine()
+        e.poll()
+        (self.dir / "device-router-status.json").write_text(
+            '{"running": true, "queued": 0, "devices": {"nuc": "70% RAM", "nuc2": "down"}}',
+            encoding="utf-8")
+        self.now[0] += 120
+        out = e.poll()
+        self.assertTrue(out["fired"], out)
+        self.assertTrue(any("devices.devices.nuc2" in a for a in out["actionable"]), out["actionable"])
+        self.assertTrue(any("device down: nuc2" in a.lower() for a in out.get("check_items", [])), out)
+        self.assertEqual(E._devices_from({"devices": {"nuc2": "down"}}), {"nuc2": "off"})
+        self.assertEqual(E._devices_from({"devices": {"nuc2": "on"}}), {"nuc2": "on"})
+
 
 if __name__ == "__main__":
     unittest.main()
