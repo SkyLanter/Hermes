@@ -133,10 +133,16 @@ class DispatchGate(unittest.TestCase):
     def test_reserve_config_and_estimate_fields_never_block_a_real_reading(self):
         self.cfg = make_cfg({"ram_reserve_gb": 64, "ram_gate_pct": 80})
         for name in WORKERS:
-            self.d.reports[name] = mkreport(ram=50, mem_free_gb=0, ram_estimate=99, ram_reserve_gb=64)
+            # A 64 GB config reserve and a lower config gate are ignored; the hard 92% ceiling and
+            # the hard 1.2 GB real free-memory floor are the only limits.
+            self.d.reports[name] = mkreport(ram=50, mem_free_gb=8, ram_estimate=99, ram_reserve_gb=64)
             self.assertEqual(self.d.can_take(self.cfg, name), (True, "ok"))
             self.d.reports[name]["ram"] = 91.9
             self.assertEqual(self.d.can_take(self.cfg, name), (True, "ok"))
+            # A real free-memory reading below the hard 1.2 GB floor blocks even under 92%.
+            self.d.reports[name] = mkreport(ram=50, mem_free_gb=0, ram_estimate=99, ram_reserve_gb=64)
+            self.assertEqual(self.d.can_take(self.cfg, name),
+                             (False, "free RAM 0.000 GB < 1.2 GB reserve"))
 
 
 class MeasuredRam(unittest.TestCase):

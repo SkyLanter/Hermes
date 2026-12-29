@@ -197,8 +197,8 @@ class DispEnv:
 
         self.patch("push_brief", fake_push)
 
-        def fake_kill(dev, pid):
-            self.kills.append((dev.get("ssh") or dev.get("name"), pid))
+        def fake_kill(name, dev, pid):
+            self.kills.append((name, pid))
             return True
 
         self.patch("kill_pid", fake_kill)
