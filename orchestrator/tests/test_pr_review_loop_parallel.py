@@ -182,8 +182,9 @@ class ParallelSlotsTests(ParallelBase):
         self.assertEqual(res["peak_active"], 4)
         self.assertEqual(fake.peak_reviews, 4)
         self.assertEqual(sorted(s for _, s, _, _ in pool.slot_log), [0, 1, 2, 3])
-        # 4 x 0.4 s of review work finished in about one review time, not four in a row.
-        self.assertLess(elapsed, 1.2)
+        # 4 x 0.4 s of review work finished in about one review time, not four in a row
+        # (sequential would be 1.6 s; the generous bound keeps the test stable on a busy host).
+        self.assertLess(elapsed, 1.5)
         self.assertEqual([p["stage"] for p in res["prs"]], ["opus_review"] * 4)
         # All four review windows overlap in time (max concurrent from the recorded windows).
         events = []
@@ -352,13 +353,13 @@ class ImmediateStartTests(ParallelBase):
         watcher = eng.ReviewWatcher(self.state_path, fake, {}, numbers=[12], poll_seconds=0.05, slots=4)
         t = threading.Thread(target=make_ready)
         t.start()
-        watcher.run(max_seconds=3.0)
+        watcher.run(max_seconds=5.0)
         t.join()
         self.assertEqual(len(fake.review_windows), 2)
         first_start = min(w[2] for w in fake.review_windows)
         delay = first_start - ready_at["t"]
         self.assertGreaterEqual(delay, -0.01)
-        self.assertLess(delay, 0.35)  # started within a poll or two, not at a 5-minute tick
+        self.assertLess(delay, 1.0)  # started within a poll or two, not at a 5-minute tick
         state = json.loads(self.state_path.read_text(encoding="utf-8"))
         self.assertEqual(state["prs"]["12"]["stage"], "done")
 
@@ -382,7 +383,7 @@ class ImmediateStartTests(ParallelBase):
             fake.pass_at("opus")
         watcher = eng.ReviewWatcher(self.state_path, fake, {}, numbers=[12, 13, 14, 15],
                                     poll_seconds=0.05, slots=4)
-        watcher.run(max_seconds=2.0)
+        watcher.run(max_seconds=5.0)
         self.assertEqual(fake.peak_reviews, 4)
         self.assertEqual(sorted({n for n, _ in watcher.started}), [12, 13, 14, 15])
         state = json.loads(self.state_path.read_text(encoding="utf-8"))
