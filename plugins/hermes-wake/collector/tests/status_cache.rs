@@ -3,10 +3,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use wake_collector::config::Config;
 use wake_collector::json::Json;
 use wake_collector::status_cache::{
-    self, annotate, evaluate, load_or_collect, parse_doc, wrap_doc, write_cache, CacheInfo,
-    DEFAULT_MAX_AGE_SECS, SCHEMA,
+    self, annotate, config_fingerprint, evaluate, load_or_collect, load_or_collect_for, parse_doc,
+    wrap_doc, write_cache, write_cache_with_id, CacheInfo, DEFAULT_MAX_AGE_SECS, SCHEMA,
 };
 use wake_collector::timept::{self, unix_from_utc};
 
@@ -586,6 +587,304 @@ fn cli_status_cache_hits_under_30_min_and_refreshes_after() {
     assert!(ok, "run4 stderr: {}", stderr);
     assert!(
         stdout.contains("CACHE source=live hit=false fresh=true age_secs=0 max_age_secs=60"),
+        "run4 stdout:\n{}",
+        stdout
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn identity_for(cfg: &Config, host: &str) -> String {
+    format!("{}:{}", host, config_fingerprint(cfg, host))
+}
+
+fn abs_fixture_config(tag: &str, router_fresh_secs: i64) -> PathBuf {
+    let fx = fixture_dir().to_string_lossy().replace('\\', "/");
+    let text = format!(
+        "{{\n  \"hermes_home\": \"{fx}/hermes_home\",\n  \"vault\": \"{fx}/vault\",\n  \"device_status\": \"{fx}/router/device-router-status.json\",\n  \"router_heartbeat\": \"{fx}/router/heartbeat.json\",\n  \"orchestrator_results\": \"{fx}/orchestrator-home/RESULTS-FOR-HERMES.md\",\n  \"orchestrator_inbox\": \"{fx}/orchestrator-home/inbox\",\n  \"results_dir\": \"{fx}/shared_jobs\",\n  \"pr_json_file\": \"{fx}/prs.json\",\n  \"pr_repos\": [\"acme/app\"],\n  \"latest_results_max\": 5,\n  \"router_fresh_secs\": {router_fresh_secs},\n  \"router_aging_secs\": 1800,\n  \"fleet_fresh_secs\": 3600,\n  \"fleet_aging_secs\": 21600,\n  \"limits_fresh_secs\": 600,\n  \"limits_aging_secs\": 3600,\n  \"allow_network\": false\n}}\n",
+        fx = fx
+    );
+    let dir = temp_root(tag);
+    let path = dir.join("config.json");
+    fs::write(&path, text).unwrap();
+    path
+}
+
+#[test]
+fn config_fingerprint_is_stable_for_identical_real_config() {
+    let cfg = Config::defaults();
+    let same = Config::defaults();
+    let fp = config_fingerprint(&cfg, "NUC2");
+    assert_eq!(
+        fp,
+        config_fingerprint(&same, "NUC2"),
+        "identical host and config must give the same identity"
+    );
+    assert_eq!(fp.len(), 64, "sha256 hex fingerprint");
+    assert!(fp.chars().all(|c| c.is_ascii_hexdigit()));
+
+    // A reloaded copy of the same real config file is also identical.
+    let fixture = fixture_dir().join("config.json");
+    let loaded_a = Config::load(&fixture.to_string_lossy()).unwrap();
+    let loaded_b = Config::load(&fixture.to_string_lossy()).unwrap();
+    assert_eq!(
+        config_fingerprint(&loaded_a, "NUC3"),
+        config_fingerprint(&loaded_b, "NUC3")
+    );
+
+    // Same config, different host -> different identity.
+    assert_ne!(fp, config_fingerprint(&cfg, "NUC3"));
+}
+
+#[test]
+fn config_fingerprint_changes_when_effective_config_changes() {
+    let base = Config::defaults();
+    let base_fp = config_fingerprint(&base, "NUC2");
+
+    let mut changed = base.clone();
+    changed.vault = "C:/Users/skyla/Documents/OtherVault".to_string();
+    assert_ne!(
+        base_fp,
+        config_fingerprint(&changed, "NUC2"),
+        "vault change must change identity"
+    );
+
+    let mut changed = base.clone();
+    changed.hermes_home = "C:/hermes/other".to_string();
+    assert_ne!(
+        base_fp,
+        config_fingerprint(&changed, "NUC2"),
+        "hermes_home change must change identity"
+    );
+
+    let mut changed = base.clone();
+    changed.results_dir = "C:/AI/shared/other-jobs".to_string();
+    assert_ne!(base_fp, config_fingerprint(&changed, "NUC2"));
+
+    let mut changed = base.clone();
+    changed.router_fresh_secs = base.router_fresh_secs + 1;
+    assert_ne!(
+        base_fp,
+        config_fingerprint(&changed, "NUC2"),
+        "timing threshold change must change identity"
+    );
+
+    let mut changed = base.clone();
+    changed.allow_network = !base.allow_network;
+    assert_ne!(base_fp, config_fingerprint(&changed, "NUC2"));
+
+    let mut changed = base.clone();
+    changed.pr_repos.push("acme/extra".to_string());
+    assert_ne!(base_fp, config_fingerprint(&changed, "NUC2"));
+
+    let mut changed = base.clone();
+    changed.latest_results_max += 1;
+    assert_ne!(base_fp, config_fingerprint(&changed, "NUC2"));
+
+    // Effective config loaded from disk: an edited field in a real config file
+    // changes the identity.
+    let tmp = temp_root("fp-load");
+    let fixture = fixture_dir().join("config.json");
+    let raw = fs::read_to_string(&fixture).unwrap();
+    let cfg_a = tmp.join("config-a.json");
+    let cfg_b = tmp.join("config-b.json");
+    fs::write(&cfg_a, &raw).unwrap();
+    fs::write(
+        &cfg_b,
+        raw.replace("\"router_fresh_secs\": 600", "\"router_fresh_secs\": 900"),
+    )
+    .unwrap();
+    let a = Config::load(&cfg_a.to_string_lossy()).unwrap();
+    let b = Config::load(&cfg_b.to_string_lossy()).unwrap();
+    assert_ne!(a.router_fresh_secs, b.router_fresh_secs);
+    assert_ne!(
+        config_fingerprint(&a, "NUC2"),
+        config_fingerprint(&b, "NUC2")
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cache_identity_from_real_config_hits_and_misses() {
+    let tmp = temp_root("config-id");
+    let cache = tmp.join("cache.json");
+    let now = t0();
+    let cfg = Config::defaults();
+    let host = "NUC2";
+    let id_a = identity_for(&cfg, host);
+
+    // First write stores the identity that produced the snapshot.
+    let (_s1, info1) =
+        load_or_collect_for(Some(&cache), now, 1800, Some(&id_a), |n| mock_snap("a", n));
+    assert_eq!(info1.source, "live");
+    assert!(!info1.hit);
+
+    // Same host and same config inside max age is a real cache hit.
+    let (snap2, info2) = load_or_collect_for(Some(&cache), now + 10, 1800, Some(&id_a), |n| {
+        mock_snap("live-for-a", n)
+    });
+    assert!(info2.hit, "same host and config identity should hit");
+    assert_eq!(s(&snap2, "marker"), "a");
+
+    // Same config on a different host must miss.
+    let id_other_host = identity_for(&cfg, "NUC3");
+    assert_ne!(id_a, id_other_host);
+    let (snap3, info3) =
+        load_or_collect_for(Some(&cache), now + 20, 1800, Some(&id_other_host), |n| {
+            mock_snap("other-host", n)
+        });
+    assert!(!info3.hit, "different host identity must miss");
+    assert_eq!(info3.source, "live");
+    assert_eq!(s(&snap3, "marker"), "other-host");
+    assert!(
+        info3.reason.contains("config_mismatch"),
+        "reason: {}",
+        info3.reason
+    );
+
+    // Same host, changed effective config must miss.
+    let mut changed = cfg.clone();
+    changed.router_fresh_secs += 300;
+    let id_changed = identity_for(&changed, host);
+    assert_ne!(id_a, id_changed);
+    let (snap4, info4) =
+        load_or_collect_for(Some(&cache), now + 30, 1800, Some(&id_changed), |n| {
+            mock_snap("changed-cfg", n)
+        });
+    assert!(!info4.hit, "changed config identity must miss");
+    assert_eq!(info4.source, "live");
+    assert_eq!(s(&snap4, "marker"), "changed-cfg");
+    assert!(
+        info4.reason.contains("config_mismatch"),
+        "reason: {}",
+        info4.reason
+    );
+
+    // The cache now holds the changed config's snapshot; the original identity misses.
+    let (snap5, info5) = load_or_collect_for(Some(&cache), now + 40, 1800, Some(&id_a), |n| {
+        mock_snap("back-to-a", n)
+    });
+    assert!(!info5.hit);
+    assert_eq!(s(&snap5, "marker"), "back-to-a");
+
+    // A legacy document with no config_id is not trusted by an identity caller.
+    write_cache(&cache, &mock_snap("legacy", now + 50), now + 50, 1800).unwrap();
+    let (snap6, info6) = load_or_collect_for(Some(&cache), now + 60, 1800, Some(&id_a), |n| {
+        mock_snap("c", n)
+    });
+    assert!(!info6.hit, "missing config identity must miss");
+    assert_eq!(s(&snap6, "marker"), "c");
+    assert!(
+        info6.reason.contains("config_identity_missing"),
+        "reason: {}",
+        info6.reason
+    );
+
+    // Writing with an identity records it in the document and a matching reader hits.
+    write_cache_with_id(
+        &cache,
+        &mock_snap("d", now + 70),
+        now + 70,
+        1800,
+        Some(&id_changed),
+    )
+    .unwrap();
+    let doc = parse_doc(&fs::read_to_string(&cache).unwrap()).unwrap();
+    assert_eq!(doc.config_id.as_deref(), Some(id_changed.as_str()));
+    let (snap7, info7) =
+        load_or_collect_for(Some(&cache), now + 80, 1800, Some(&id_changed), |n| {
+            mock_snap("live-for-changed", n)
+        });
+    assert!(info7.hit);
+    assert_eq!(s(&snap7, "marker"), "d");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_config_change_forces_cache_miss() {
+    let tmp = temp_root("cli-cfg");
+    let cache = tmp.join("shared").join("fleet-status-cache.json");
+    let cfg_a = abs_fixture_config("cli-cfg-a", 600);
+    let cfg_b = abs_fixture_config("cli-cfg-b", 900);
+    let t = t0();
+    let cache_s = cache.to_string_lossy().to_string();
+    let cfg_a_s = cfg_a.to_string_lossy().to_string();
+    let cfg_b_s = cfg_b.to_string_lossy().to_string();
+
+    let (ok, stdout, stderr) = run_cli(&[
+        "--config",
+        &cfg_a_s,
+        "--now",
+        &t.to_string(),
+        "--status-cache",
+        &cache_s,
+        "--summary",
+    ]);
+    assert!(ok, "run1 stderr: {}", stderr);
+    assert!(
+        stdout.contains("CACHE source=live hit=false"),
+        "run1 stdout:\n{}",
+        stdout
+    );
+
+    // Same config, 10 minutes later -> hit.
+    let (ok, stdout, stderr) = run_cli(&[
+        "--config",
+        &cfg_a_s,
+        "--now",
+        &(t + 600).to_string(),
+        "--status-cache",
+        &cache_s,
+        "--summary",
+    ]);
+    assert!(ok, "run2 stderr: {}", stderr);
+    assert!(
+        stdout.contains("CACHE source=cache hit=true"),
+        "run2 stdout:\n{}",
+        stdout
+    );
+
+    // Changed effective config on the same cache path -> miss and refresh.
+    let (ok, stdout, stderr) = run_cli(&[
+        "--config",
+        &cfg_b_s,
+        "--now",
+        &(t + 610).to_string(),
+        "--status-cache",
+        &cache_s,
+        "--summary",
+    ]);
+    assert!(ok, "run3 stderr: {}", stderr);
+    assert!(
+        stdout.contains("CACHE source=live hit=false"),
+        "run3 stdout:\n{}",
+        stdout
+    );
+    assert!(
+        stdout.contains("reason=refreshed_config_mismatch"),
+        "run3 stdout:\n{}",
+        stdout
+    );
+
+    // The original config no longer hits the cache written by the changed config.
+    let (ok, stdout, stderr) = run_cli(&[
+        "--config",
+        &cfg_a_s,
+        "--now",
+        &(t + 620).to_string(),
+        "--status-cache",
+        &cache_s,
+        "--summary",
+    ]);
+    assert!(ok, "run4 stderr: {}", stderr);
+    assert!(
+        stdout.contains("CACHE source=live hit=false"),
+        "run4 stdout:\n{}",
+        stdout
+    );
+    assert!(
+        stdout.contains("reason=refreshed_config_mismatch"),
         "run4 stdout:\n{}",
         stdout
     );
