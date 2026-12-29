@@ -204,11 +204,18 @@ class _FakeAdapters:
     def get_pr(self, number):
         return copy.deepcopy(self.pr)
 
+    def predone_report(self, number, sha, pr):
+        return {"text": f"Predone report for PR {number} at {sha}", "path": "PR body"}
+
     def review(self, reviewer, number, sha, pr):
         self.reviews.append((reviewer, sha))
         if not self.review_q[reviewer]:
             return {"verdict": "error", "sha": sha, "why": "no script"}
-        return copy.deepcopy(self.review_q[reviewer].pop(0))
+        out = copy.deepcopy(self.review_q[reviewer].pop(0))
+        out.setdefault("model", eng.rro.MODELS[eng.rro.DEEPSEEK] if reviewer == "deepseek"
+                       else eng.rro.MODELS[eng.rro.SONNET])
+        out.setdefault("report_sha256", pr.get("report_sha256"))
+        return out
 
     def fix(self, reviewer, number, sha, notes, pr):
         self.fixes.append((reviewer, sha))

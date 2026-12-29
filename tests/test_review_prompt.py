@@ -176,6 +176,7 @@ class FlowAdapters:
             "merge_commit": SHA_A if self.merged else "", "headRefOid": SHA_A,
             "body": self.body, "checks": [{"name": "ci", "conclusion": "SUCCESS"}],
             "boss_ok": True, "boss_ok_sha": SHA_A,
+            "mergeable": True, "mergeStateStatus": "CLEAN",
         }
 
     def predone_report(self, number, sha, pr):
