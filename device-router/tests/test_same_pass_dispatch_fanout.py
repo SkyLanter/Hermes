@@ -71,6 +71,7 @@ class FakeReports:
     def __call__(self, name, dev):
         with self._lock:
             self.calls.append(name)
+            self.calls_ts.append((name, time.time()))
         return {"at": time.time() + 10.0, "ram": self.rams.get(name, 50), "ram_total_gb": 16.0,
                 "worker_alive": True, "jobs": {}, "pending": [], "hostname": name}
 
