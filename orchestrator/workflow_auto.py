@@ -119,6 +119,26 @@ def parse_signature(text):
     return out
 
 
+_PLACEHOLDER_VERDICT_RE = re.compile(
+    r"^(?:pass|fail|fix)\s*(?:or|/)\s*(?:pass|fail|fix)\b", re.IGNORECASE
+)
+
+
+def _verdict_tag(value):
+    """PASS, FAIL or FIX when the value starts with that verdict word; None otherwise.
+
+    An unfilled template value ("PASS or FAIL", "PASS or FIX", "PASS/FIX") is a
+    placeholder, never a completed verdict, the same rule as the GitHub
+    review-signature gate.
+    """
+    v = str(value or "").strip()
+    if _PLACEHOLDER_VERDICT_RE.match(v):
+        return None
+    m = re.match(r"[A-Z]+", v.upper())
+    tag = m.group(0) if m else ""
+    return tag if tag in ("PASS", "FAIL", "FIX") else None
+
+
 def verdict_at_head(sig, sha):
     """A completed verdict (PASS, FAIL or FIX) for this head sha, or None.
 
@@ -131,24 +151,21 @@ def verdict_at_head(sig, sha):
     head = str(sha).strip().lower()
     if len(commit) < 7 or not (head.startswith(commit) or commit.startswith(head)):
         return None
-    v = str(sig.get("verdict", "")).strip().upper()
-    m = re.match(r"[A-Z]+", v)
-    tag = m.group(0) if m else ""
-    return tag if tag in ("PASS", "FAIL", "FIX") else None
+    return _verdict_tag(sig.get("verdict"))
 
 
 def review_passed(sig, sha):
-    """True only when every signature field is filled, the verdict is PASS and it names this head sha."""
+    """True only when every signature field is filled, the verdict is PASS and it names this head sha.
+
+    Uses the same verdict tag rule as verdict_at_head and the GitHub gate: detail after PASS
+    ("PASS: reason", "PASS - note") still counts, the "PASS or FAIL" and
+    "PASS or FIX"/"PASS/FIX" placeholders never do.
+    """
     if not isinstance(sig, dict) or not sha:
         return False
     if not all(_ok(sig.get(k)) for k, _ in FIELDS):
         return False
-    if str(sig.get("verdict", "")).strip().upper() != "PASS":
-        return False
-    # Accept the full head sha or a 7+ char prefix, same rule as the GitHub gate script.
-    commit = str(sig.get("commit", "")).strip().lower()
-    head = str(sha).strip().lower()
-    return len(commit) >= 7 and (head.startswith(commit) or commit.startswith(head))
+    return verdict_at_head(sig, sha) == "PASS"
 
 
 def auto_review(prs, st, go, now=None, done=None, active=None, sigs=None):
