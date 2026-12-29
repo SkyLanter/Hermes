@@ -27,7 +27,8 @@ rotation_mode: 'off'  # Dec 16 2026: OpenKodo ALWAYS first; only when OpenKodo i
 
 # all_limited_wait_s: when every chain provider is limited/full/paused, sleep this long and retry the chain.
 # It never falls back to Hermes's active model.
-all_limited_wait_s: 120
+all_limited_wait_s: 5
+all_limited_max_passes: 3
 
 # Order: OpenKodo, then the OpenCode Go / GOAT split.
 # Peak swap (peak_chain) stays off: OpenCode Go and GOAT still bill 2x in the same peak windows.

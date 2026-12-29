@@ -111,6 +111,7 @@ DEFAULTS = {
     "log_snippets": False,
     "error_cooldown_s": 120,
     "all_limited_wait_s": 120,  # v1.9: every chain provider limited/full/paused -> wait this long and retry (never fall back)
+    "all_limited_max_passes": 3,  # v2.1: after this many consecutive all-limited passes, fail fast with a clear error instead of looping forever (0 = unlimited)
     "rotation_mode": "off",  # v2.0: 'round_robin' spreads calls across every usable chain provider (shared counter file)
     "limit_cooldown_minutes": 60,
     "rate_limit_cooldown_minutes": 5,
@@ -2159,6 +2160,7 @@ def llm_execution_middleware(request=None, next_call=None, session_id="", turn_i
         return through(f"active model {model}@{_host(base_url)} is not the router fallback or a trigger model", log=False)
 
     wait_s = max(1.0, _num(cfg, "all_limited_wait_s", 120) or 120)
+    last_names: list = []
 
     def to_fallback(why: str = ""):
         """Hand the call to the uncensored fallback: Hermes's own path when it already IS the active model,
@@ -2288,10 +2290,19 @@ def llm_execution_middleware(request=None, next_call=None, session_id="", turn_i
             for n in limited_now + [h[0] for h in limit_hits]:
                 if n not in names:
                     names.append(n)
+            last_names = names
             _log(f"{tag} WAIT pass={attempts} all providers unavailable/limited ({', '.join(names) or 'none usable'}) "
                  f"-> retry in {wait_s:.0f}s (no fallback to {model})")
             raise _RetryProviders("all-limited")
         except _RetryProviders as e:
+            _max_passes = int(_num(_settings(), "all_limited_max_passes", 3) or 0)
+            if _max_passes > 0 and attempts >= _max_passes:
+                _log(f"{tag} FAIL-FAST after {attempts} all-limited passes ({e}) -> clear error to caller (all_limited_max_passes={_max_passes})")
+                raise RuntimeError(
+                    f"refusal-router: no provider available after {attempts} passes ({e}); "
+                    f"providers limited/unavailable: {', '.join(last_names) or 'none usable'}. "
+                    f"Retry later or add a provider to router.yaml chain."
+                )
             if not _nap(wait_s):
                 _log(f"{tag} INTERRUPTED while waiting for providers ({e}) -> handed to Hermes's interruptible path")
                 return next_call(request)
