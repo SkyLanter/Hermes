@@ -95,8 +95,10 @@ PR #24 additions listed below):
 - tick timer phases, TICK log line, `tick-timing.json` history and averages;
 - `forget()` forces a re-read after a known write; a folder made mid-tick is picked by the
   next tick's scan;
-- short capped backoff values, a real failed-manager `process_inbox` retry marker, and
-  stop-after-6-failures (handoff moved to `.failed`, blocked plan saved, no more retries);
+- short capped backoff values, a real failed-manager `process_inbox` retry marker, retries
+  past the old 6-try cap inside `MANAGER_RETRY_WINDOW_S`, and give-up at
+  `MANAGER_RETRY_MAX_TRIES` / after the window (handoff moved to `.failed`, blocked plan
+  saved, no more retries);
 - `advance()` on 8 plans x 4 briefs: 1 dir scan, 1 settings load, each text read once;
 - cached tick does >=10x fewer `iterdir` calls, fewer reads and runs faster than the
   old path on the same workload;

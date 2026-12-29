@@ -126,7 +126,8 @@ def register(ctx):
     # Startup must not wait on the baseline: prime() can read the wake note, run the
     # collector binary (network gh call, up to collector_timeout_s) and scan the
     # results folder. Hooks register first; the wake loop primes on its first poll
-    # (poll() calls prime() while baseline_done is false) in the background thread.
+    # (the first poll() always runs prime(), including after a restart with saved state)
+    # in the background thread.
     # The cheap nudge baseline (inbox listing and RESULTS headings) is still captured
     # here, so a handoff that arrives during the background prime is not absorbed.
     try:

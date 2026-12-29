@@ -942,6 +942,20 @@ class OpusClaudeCliOnly(Base):
             self.assertIn("claude-cli", str(cm.exception))
             self.assertIn("OpenKodo", str(cm.exception))
 
+    def test_unrecognised_claude_family_ids_refused_off_claude_cli(self):
+        import reviewer_slot
+        ids = ("opus-latest", "opus5.6", "opus-5.6-thinking", "opus-5.6-fast",
+               "claude-opus-5-6:thinking", "anthropic/claude-opus-5-6", "sonnet-latest", "haiku-new")
+        for model in ids:
+            for prov in ("custom:openkodo", "custom:vercel", "opencode-go"):
+                self.assertFalse(reviewer_slot.model_fits(model, prov), (model, prov))
+                why = reviewer_slot.claude_route_error({"name": "opus", "provider": prov, "model": model})
+                self.assertIsNotNone(why, (model, prov))
+        for model in ("deepseek-v4.1-flash-1214", "deepseek", "gpt-5-codex"):
+            self.assertTrue(reviewer_slot.model_fits(model, "custom:openkodo"), model)
+            self.assertIsNone(reviewer_slot.claude_route_error(
+                {"name": "x", "provider": "custom:openkodo", "model": model}), model)
+
     def test_deepseek_and_codex_routes_unchanged(self):
         import reviewer_slot
         self.assertTrue(reviewer_slot.model_fits("deepseek-v4.1-flash-1214", "custom:openkodo"))

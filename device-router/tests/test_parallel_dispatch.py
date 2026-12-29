@@ -1420,15 +1420,18 @@ class TestHeadLocalAndHostNormalizer(unittest.TestCase):
                    "nuc2": {"ssh": "nuc2", "max_jobs": None}}
         cfg = make_cfg(devices, batch_launch=False, dispatch_wait_max_s=0.1)
         env, d, rep = self.make(cfg, [mkjob("j1")], {"box7": 10, "nuc2": 50})
-        self.assertTrue(d.is_head("box7", devices["box7"]))
-        self.assertTrue(d.is_head("box7", {"local": "true"}))
-        self.assertFalse(d.is_head("box7", {"local": False}))
-        ok, why = d.can_take(cfg, "box7")
-        self.assertFalse(ok)
-        self.assertEqual(why, "head device (NUC 1 never takes jobs)")
-        d.tick()
-        self.assertEqual(env.running("box7"), [], "a local:true device must never run a dispatched job")
-        self.assertEqual(len(env.running("nuc2")), 1)
+        # The dispatcher runs on the head NUC 1 in production: local:true is the head there.
+        # (On a worker host, e.g. tests, a local device is that worker; see test_launch_safety.py.)
+        with mock.patch.dict(os.environ, {"COMPUTERNAME": "NUC1"}):
+            self.assertTrue(d.is_head("box7", devices["box7"]))
+            self.assertTrue(d.is_head("box7", {"local": "true"}))
+            self.assertFalse(d.is_head("box7", {"local": False}))
+            ok, why = d.can_take(cfg, "box7")
+            self.assertFalse(ok)
+            self.assertEqual(why, "head device (NUC 1 never takes jobs)")
+            d.tick()
+            self.assertEqual(env.running("box7"), [], "a local:true device must never run a dispatched job")
+            self.assertEqual(len(env.running("nuc2")), 1)
 
     def test_02_user_at_and_port_forms_of_head_are_head(self):
         forms = ["user@nuc1", "admin@nuc-1.lan", "nuc1:22", "user@nuc1:2222", "NUC 1",

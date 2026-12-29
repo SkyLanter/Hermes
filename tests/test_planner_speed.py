@@ -282,7 +282,61 @@ class BackoffTests(TempCase):
         self.assertEqual(w2["tries"], 2)
         self.assertLessEqual(float(w2["next_at"]) - time.time(), 5.0)
 
-    def test_process_inbox_gives_up_after_six_failures(self):
+    def test_json_read_failure_is_not_cached(self):
+        d = Path(tempfile.mkdtemp(dir=self.tmp))
+        p = d / "bad.json"
+        p.write_text("{not json", encoding="utf-8")
+        c = planner_speed.TickCache()
+        self.assertIsNone(c.read_json(p, None))
+        self.assertEqual(c.read_json(p, {}), {}, "a failed read must not serve another caller's default")
+        self.assertEqual(c.stats["json_reads"], 2, "failed reads are never cached")
+        p.write_text('{"a": 1}', encoding="utf-8")
+        self.assertEqual(c.read_json(p, {}), {"a": 1})
+
+    def test_finish_tick_write_failure_does_not_raise(self):
+        od = self.tmp / "od"
+        od.mkdir()
+        timer = planner_speed.TickTimer()
+        logs = []
+        with mock.patch.object(planner_speed.os, "replace", side_effect=PermissionError("busy")):
+            summary = planner_speed.finish_tick(od, timer, logs.append)
+        self.assertEqual(summary["ticks"], 1, "summary must still be returned on a write failure")
+        self.assertIn("write_error", summary)
+        self.assertTrue(any("TICK WRITE FAILED" in l for l in logs))
+
+    def test_process_inbox_retries_inside_window_and_gives_up_after_it(self):
+        root = Path(tempfile.mkdtemp(dir=self.tmp))
+        od = root / "orchestrator"
+        (od / "inbox").mkdir(parents=True)
+        (od / "processed").mkdir()
+        (od / "plans").mkdir()
+        (root / "ALLOW-PROACTIVE").write_text("", encoding="utf-8")
+        ins = {"id": "W-20261226-120002-abcdef", "to": "orchestrator", "goal": "test goal", "label": "test"}
+        (od / "inbox" / "handoff-3.json").write_text(json.dumps(ins), encoding="utf-8")
+        bad = [sys.executable, "-c", "import sys; sys.exit(3)"]
+        mark = od / "inbox" / "handoff-3.json.retry"
+        # seven failures inside the window keep retrying (past the old 6-try cap)
+        for attempt in range(1, 8):
+            if mark.exists():
+                w = json.loads(mark.read_text(encoding="utf-8"))
+                w["next_at"] = 0
+                mark.write_text(json.dumps(w), encoding="utf-8")
+            orchestrator.process_inbox(root, bad, 30, lambda m: None)
+            w = json.loads(mark.read_text(encoding="utf-8"))
+            self.assertEqual(w["tries"], attempt)
+            self.assertIn("first_fail_at", w)
+            self.assertLessEqual(float(w["next_at"]) - time.time(), 301.0)
+        # once the retry window has elapsed the handoff is failed and the plan saved blocked
+        w["next_at"] = 0
+        w["first_fail_at"] = time.time() - orchestrator.MANAGER_RETRY_WINDOW_S - 5
+        mark.write_text(json.dumps(w), encoding="utf-8")
+        orchestrator.process_inbox(root, bad, 30, lambda m: None)
+        self.assertFalse(mark.exists())
+        self.assertTrue((od / "processed" / "handoff-3.json.failed").exists())
+        plan = json.loads((od / "plans" / "W-20261226-120002-abcdef.json").read_text(encoding="utf-8"))
+        self.assertEqual(plan["state"], "blocked")
+
+    def test_process_inbox_gives_up_after_window(self):
         root = Path(tempfile.mkdtemp(dir=self.tmp))
         od = root / "orchestrator"
         (od / "inbox").mkdir(parents=True)
@@ -304,6 +358,7 @@ class BackoffTests(TempCase):
         # the final failure: the bounded try cap stops retries, marks failed and saves blocked
         w = json.loads(mark.read_text(encoding="utf-8"))
         w["next_at"] = 0
+        w["first_failed_at"] = time.time() - planner_speed.INBOX_RETRY_WINDOW_S - 5
         mark.write_text(json.dumps(w), encoding="utf-8")
         orchestrator.process_inbox(root, bad, 30, lambda m: None)
         self.assertFalse(mark.exists())

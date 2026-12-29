@@ -95,11 +95,12 @@ def is_forbidden(name, dev=None):
         compact = norm_host(n)
         if not compact:
             return False
-        return bool(re.match(r"^(scar|acer)($|[.\-_])", compact))
+        # scar, scar-1, scar.lan, scar2, my-scar; never scarlet
+        return bool(re.search(r"(^|[^a-z])(scar|acer)([^a-z]|$)", compact))
 
     return any(hit(n) for n in (name, dev.get("ssh"), dev.get("hostname")))
 # The head NUC 1 device coordinates only and never takes a dispatched job.
-HEAD_DEVICES = {"nuc", "nuc1", "nuc-1", "nuc_1", "head"}
+HEAD_DEVICES = {"nuc", "nuc1", "nuc-1", "nuc_1", "head", "head1", "head-1"}
 for _d in (QUEUE, BASE / "inbox", DROPPED):
     _d.mkdir(parents=True, exist_ok=True)
 
@@ -190,6 +191,19 @@ def report(name, dev):
         return None
 
 
+def _clamp_floor(v, lo, hi, default):
+    """Clamp a hard safety floor up only; missing, non-numeric or below-floor values use the default."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return default
+    if f != f:  # NaN
+        return default
+    if f < lo:
+        return default
+    return max(lo, min(hi, f))
+
+
 def push_brief(name, dev, key, src):
     if dev.get("local"):
         shutil.copyfile(src, BASE / "inbox" / (key + ".tmp"))
@@ -205,16 +219,78 @@ def push_brief(name, dev, key, src):
 
 
 def pull_results(name, dev, key, dest):
+    """Copy the result files into a CLEAN destination folder and return the files that did not arrive.
+
+    The destination is cleared first so an earlier attempt's output.txt/result.md can never pass as
+    this attempt's result. A copy that fails leaves the file absent and its name in the returned list.
+    """
     dest.mkdir(parents=True, exist_ok=True)
     files = ["output.txt", "result.md", "usage.json", "err.log"]
-    if dev.get("local"):
-        for f in files:
-            s = Path(r"C:\AI\jobs-local") / key / f
-            if s.exists():
-                shutil.copyfile(s, dest / f)
-        return
+    required = ("output.txt", "result.md")
+    errors = []
     for f in files:
-        run(["scp", "-q", "-o", "BatchMode=yes", f"{dev['ssh']}:C:/AI/jobs-local/{key}/{f}", str(dest / f)], 60)
+        try:
+            (dest / f).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            # An old file that cannot be removed could pass as this attempt's result: report it.
+            errors.append(f)
+    if dev.get("local"):
+        src = Path(r"C:\AI\jobs-local") / key
+        if not src.is_dir():
+            for f in required:
+                if f not in errors:
+                    errors.append(f)
+            return errors
+        for f in files:
+            if f in errors:
+                continue  # stale file still in place; never copy onto it
+            s = src / f
+            if s.exists():
+                try:
+                    shutil.copyfile(s, dest / f)
+                except OSError:
+                    if f in required:
+                        errors.append(f)
+        return errors
+    for f in files:
+        if f in errors:
+            continue
+        rc, _, _ = run(["scp", "-q", "-o", "BatchMode=yes", f"{dev['ssh']}:C:/AI/jobs-local/{key}/{f}", str(dest / f)], 60)
+        if rc != 0:
+            # A failed or interrupted copy never counts, even if a partial file exists.
+            try:
+                (dest / f).unlink()
+            except OSError:
+                pass
+            # Tell a legitimately missing file (for example result.md on a job that never wrote one)
+            # apart from a failed copy: only an existing file whose copy failed is an error.
+            q, qo, _ = run(SSH + [dev["ssh"], f"if (Test-Path 'C:/AI/jobs-local/{key}/{f}') {{ 'YES' }} else {{ 'NO' }}"], 30)
+            if q != 0:
+                if f in required:
+                    errors.append(f)  # cannot confirm absence: treat as a copy failure
+            elif "YES" in (qo or "") and f in required:
+                errors.append(f)
+    return errors
+
+
+def brief_on_device(name, dev, key):
+    """True when the brief for `key` is on the device, False when definitely absent, None when unknown.
+
+    An SSH probe failure is unknown (None), never absent, so an uncertain launch is never requeued
+    on a failed probe and cannot run on two workers.
+    """
+    if not key:
+        return False
+    if dev.get("local"):
+        return (BASE / "inbox" / (key + ".md")).exists()
+    if not dev.get("ssh"):
+        return None
+    rc, out, _ = run(SSH + [dev["ssh"], f"if (Test-Path 'C:\\AI\\device-router\\inbox\\{key}.md') {{ 'YES' }} else {{ 'NO' }}"], 30)
+    if rc != 0:
+        return None
+    return "YES" in (out or "")
 
 
 def slack(c, text, job=None):
@@ -601,6 +677,8 @@ class D:
         st = lj(STATEF, {})
         self.jobs = st.get("jobs", {})          # id -> job dict
         self.last_launch = st.get("last_launch", {})
+        qs = lj(BASE / "queue-seen.json", {})
+        self.queue_seen = qs if isinstance(qs, dict) else {}  # "name|mtime_ns|size" -> job id, until removed
         self.reports = {}
         self.down_since = {}
         self.dropped_reports = set()
@@ -643,9 +721,26 @@ class D:
 
     def save(self):
         sj(STATEF, {"jobs": self.jobs, "last_launch": self.last_launch})
+        try:
+            sj(BASE / "queue-seen.json", getattr(self, "queue_seen", {}))
+        except Exception:
+            pass
 
     def jstatus(self, j):
-        sj(SHARED / j["id"] / "status.json", {k: v for k, v in j.items() if k != "brief_path"})
+        path = SHARED / j["id"] / "status.json"
+        data = {k: v for k, v in j.items() if k != "brief_path"}
+        # The worker also writes status.json in the same folder; keep its self-review fields once the
+        # job has finished (states before that are dispatcher-only, so no read is needed).
+        if j.get("state") in ("needs-review", "ready-for-qa", "done", "failed"):
+            try:
+                old = json.loads(path.read_text(encoding="utf-8", errors="replace")) if path.exists() else {}
+                if isinstance(old, dict):
+                    for k in ("self_score", "self_loops", "loops"):
+                        if k in old and k not in data:
+                            data[k] = old[k]
+            except Exception:
+                pass
+        sj(path, data)
 
     # ---- guards: heartbeat/stall, retry supersede, max attempts, dropped/parked ------------------------------------
     def live_pid(self, j):
@@ -776,6 +871,8 @@ class D:
     def reconcile_retries(self, c):
         retries = [j for j in self.jobs.values() if j.get("state") in ("queued", "running") and is_retry_job(j)]
         for r in sorted(retries, key=lambda x: x.get("queued_at", 0)):
+            if r.get("state") not in ("queued", "running"):
+                continue  # recheck: an earlier retry in this loop may already have cancelled it
             self.supersede_older(c, r)
 
     def check_drops(self, c):
@@ -818,11 +915,30 @@ class D:
     def intake(self, c):
         if PAUSED.exists():
             return  # Boss pause: leave queue files untouched, start nothing
+        qs = getattr(self, "queue_seen", None)
+        if not isinstance(qs, dict):
+            qs = self.queue_seen = {}
+        for key in list(qs):  # drop markers whose queue file is gone
+            if not (QUEUE / str(key).split("|")[0]).exists():
+                qs.pop(key, None)
         for f in queued_brief_files():
             try:
-                if time.time() - f.stat().st_mtime < QUEUE_SETTLE_S:
+                fst = f.stat()
+                if time.time() - fst.st_mtime < QUEUE_SETTLE_S:
                     continue  # still being written / synced
             except OSError:
+                continue
+            sig_key = f"{f.name}|{fst.st_mtime_ns}|{fst.st_size}"
+            if sig_key in qs:
+                # Already ingested and the queue file could not be removed yet: retry the removal.
+                try:
+                    f.unlink()
+                except FileNotFoundError:
+                    qs.pop(sig_key, None)
+                except OSError as e:
+                    log(f"UNLINK-RETRY {f.name}: {e!r}")
+                else:
+                    qs.pop(sig_key, None)
                 continue
             jid = time.strftime("%Y%m%d-%H%M%S-") + re.sub(r"[^A-Za-z0-9_-]", "-", f.stem)[:40]
             d = SHARED / jid
@@ -830,7 +946,6 @@ class D:
             text = f.read_text(encoding="utf-8", errors="replace")
             text = ensure_proto_header(text, f.stem)
             (d / "brief.md").write_text(text, encoding="utf-8")
-            f.unlink()
             diff, review, notify, title = parse_brief(text, c)
             if "proto" in (jid + " " + str(title or f.stem)).lower():
                 btxt = (d / "brief.md").read_text(encoding="utf-8", errors="replace")
@@ -842,7 +957,7 @@ class D:
                 stage = "prototype" if "proto" in (jid + " " + str(title or f.stem)).lower() else _stage_of(text)
             else:
                 stage = _stage_of(text)
-            j = {"id": jid, "title": title or f.stem, "difficulty": diff, "review": review, "notify": notify,
+            j = {"id": jid, "title": title or f.stem, "queue_source": sig_key, "difficulty": diff, "review": review, "notify": notify,
                  "state": "queued", "attempt": 0, "counted_attempts": 0, "retries": 0, "review_loops": 0, "stage": stage, "queued_at": time.time(),
                  "game": derive_game_slug(title or f.stem, jid), "history": [], "attempts": []}
             stall_sec = parse_stall_sec(text)
@@ -852,7 +967,14 @@ class D:
             if m:
                 j["thread"] = "slack:C0CQTK01328:" + m.group(1)
             self.jobs[jid] = j
+            qs[sig_key] = jid
             self.jstatus(j)
+            try:
+                f.unlink(missing_ok=True)  # only after the job is recoverable from dispatcher-state.json
+            except OSError as e:
+                log(f"UNLINK-RETRY {f.name}: {e!r}")
+            else:
+                qs.pop(sig_key, None)
             log(f"QUEUED {jid} difficulty={diff} review={review} game={j['game']}")
             if is_retry_job(j):
                 self.supersede_older(c, j)
@@ -937,9 +1059,9 @@ class D:
 
     # ---- device eligibility ----------------------------------------------------------------------------------
     def is_head(self, name, dev=None):
-        """True for the head NUC 1 device (or any device marked head or local): coordinates only,
-        never takes a job. Matches name, ssh alias and hostname in user@host and host:port forms
-        too, and any device with local:true, because the dispatcher host is NUC 1."""
+        """True for the head NUC 1 device (or any device marked head or local on the head host):
+        coordinates only, never takes a job. Matches name, ssh alias and hostname in user@host and
+        host:port forms too, and a local:true device when the dispatcher runs on the head host (NUC 1)."""
         dev = dev or {}
 
         def alias(n):
@@ -948,16 +1070,21 @@ class D:
                 return False
             if compact in HEAD_DEVICES:  # also covers "nuc 1", "nuc_1" -> "nuc-1"
                 return True
-            # nuc1, nuc-1, nuc1.lan, nuc-1-pc, user@nuc1:22; never nuc10 or nuc-10 (workers)
-            return bool(re.match(r"^nuc-?1($|[.-])", compact))
+            if compact == "nuc" or compact.startswith("nuc."):
+                return True  # nuc, nuc.lan, nuc.local
+            # nuc1, nuc-1, nuc1.lan, nuc-1-pc, head1; never nuc10 or nuc-10 (workers)
+            return bool(re.match(r"^(nuc|head)-?1($|[.-])", compact))
 
         if any(alias(n) for n in (name, dev.get("ssh"), dev.get("hostname"))):
             return True
+        if dev.get("local"):
+            # The dispatcher runs on the head NUC 1 in production: a local device there IS the head.
+            # (On a worker host, e.g. tests, local devices are that worker.)
+            host = (os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or "").strip().lower()
+            if host in HEAD_DEVICES or re.match(r"^nuc-?1($|[.-])", host):
+                return True
         head_flag = dev.get("head")
         if head_flag is True or str(head_flag).strip().lower() in ("true", "yes", "1", "head"):
-            return True
-        local_flag = dev.get("local")
-        if local_flag is True or str(local_flag).strip().lower() in ("true", "yes", "1"):
             return True
         role = str(dev.get("role") or "").strip().lower()
         return role == "head" or role.startswith("head ")
@@ -1036,10 +1163,17 @@ class D:
 
     # ---- launch / collect ---------------------------------------------------------------------------------
     def _job_cap(self, c, name):
-        """Hard job cap for a worker: config max_jobs clamped to MAX_JOBS_PER_DEVICE (14)."""
+        """Hard job cap for a worker: config max_jobs clamped to MAX_JOBS_PER_DEVICE (14).
+        0 (or below) is a valid drain setting: that worker takes no jobs."""
         dev = c.get("devices", {}).get(name) or {}
         mj = dev.get("max_jobs")
-        return MAX_JOBS_PER_DEVICE if mj is None else min(int(mj), MAX_JOBS_PER_DEVICE)
+        if mj is None:
+            return MAX_JOBS_PER_DEVICE
+        try:
+            mj = int(mj)
+        except (TypeError, ValueError):
+            return MAX_JOBS_PER_DEVICE
+        return max(0, min(mj, MAX_JOBS_PER_DEVICE))
 
     def _prepare_launch(self, c, j, name):
         """Validate and prepare one launch (checks, retry supersede, key). No push, no state=running yet."""
@@ -1085,6 +1219,102 @@ class D:
         return {"key": new_key, "attempt": attempt_total, "old_counted": old_counted,
                 "review_launch": review_launch}
 
+    def _mark_launching(self, c, j, name, prep, save=True):
+        """Persist the launch intent before pushing so an uncertain push never lets another worker pick it."""
+        j["launching"] = {"device": name, "key": prep["key"], "attempt": prep["attempt"],
+                          "prev_key": j.get("key"), "prev_device": j.get("device"), "at": time.time()}
+        j["state"] = "launching"
+        j["device"] = name
+        j["key"] = prep["key"]
+        if save:
+            self.jstatus(j)
+            self.save()
+
+    def _reconcile_launching_job(self, c, j, probe=True):
+        """Resolve a launch stuck in 'launching': confirm the brief on its device or requeue it.
+
+        probe=False is used right after push_brief returned False (a definite push failure): the
+        brief is not launchable, so the job goes straight back to the queue without a slow SSH probe.
+        """
+        lz = j.get("launching") if isinstance(j.get("launching"), dict) else {}
+        name = lz.get("device") or j.get("device")
+        key = lz.get("key") or j.get("key")
+        dev = (c.get("devices") or {}).get(name) or {}
+        present = False
+        if probe:
+            present = brief_on_device(name, dev, key) if (name and key) else False
+            if present is None:
+                log(f"LAUNCH-UNKNOWN {j['id']} on {name} key={key}: probe failed, keeping launching state")
+                return False
+            if present is False:
+                # The cached report was read before the push, so ask the device for a fresh one now.
+                rep = None
+                try:
+                    rep = report(name, dev)
+                except Exception:
+                    rep = None
+                if not isinstance(rep, dict):
+                    log(f"LAUNCH-UNKNOWN {j['id']} on {name} key={key}: report unavailable, keeping launching state")
+                    return False
+                self.reports[name] = rep
+                try:
+                    in_report = key in (rep.get("pending") or []) or key in (rep.get("jobs") or {})
+                except Exception:
+                    in_report = False
+                if in_report:
+                    present = True
+        if present:
+            j.pop("launching", None)
+            j["attempt"] = int(lz.get("attempt") or j.get("attempt") or 1)
+            if j.get("review_loop_pending"):
+                j["review_loop_pending"] = False
+            else:
+                j["counted_attempts"] = int(j.get("counted_attempts", 0)) + 1
+            j.update({"state": "running", "device": name, "key": key,
+                      "started": time.time(), "last_progress": time.time()})
+            for k in ("stalled", "stall_flagged", "stall_flag_act"):
+                j.pop(k, None)
+            self.mark_attempt(j, key, "running", {"attempt": j["attempt"], "device": name, "started": time.time()})
+            j["history"].append({"t": time.time(), "event": "start", "device": name, "key": key, "reconciled": True})
+            self.last_launch[name] = time.time()
+            log(f"RECONCILED-LAUNCH {j['id']} on {name} key={key}: brief present, marked running")
+            self.jstatus(j)
+            self.save()
+            return True
+        # Only a confirmed absent brief goes back to the queue; unknown kept the launching state above.
+        j.pop("launching", None)
+        j["state"] = "queued"
+        j["key"] = lz.get("prev_key")
+        j["device"] = lz.get("prev_device")
+        j["history"].append({"t": time.time(), "event": "launch-uncertain", "device": name, "key": key,
+                             "why": "brief not on device, back to queued"})
+        log(f"LAUNCH-UNCERTAIN {j['id']} on {name} key={key}: brief not on device, back to queued")
+        self.jstatus(j)
+        self.save()
+        return False
+
+    def reconcile_launching(self, c):
+        for j in list(self.jobs.values()):
+            if j.get("state") == "launching":
+                try:
+                    self._reconcile_launching_job(c, j)
+                except Exception as e:
+                    log(f"RECONCILE-LAUNCH-ERR {j.get('id')}: {e!r}")
+
+    def resume_paused(self, c):
+        """After PAUSED is gone, put paused jobs back in the queue so they are picked up again."""
+        for j in list(self.jobs.values()):
+            if j.get("state") != "paused":
+                continue
+            j["state"] = "queued"
+            # Keep the original queued_at so a resumed old retry never looks newer than newer work.
+            j["counted_attempts"] = max(0, int(j.get("counted_attempts", 0)) - 1)
+            j.pop("paused_at", None)
+            j.pop("paused_reason", None)
+            j["history"].append({"t": time.time(), "event": "resumed", "device": j.get("device"), "key": j.get("key")})
+            log(f"RESUMED {j['id']} -> queued")
+            self.jstatus(j)
+
     def _commit_launch(self, c, j, name, prep, notify=True):
         """After a successful brief push: mark the job running and record the launch."""
         key = prep["key"]
@@ -1094,6 +1324,7 @@ class D:
             j["review_loop_pending"] = False
         else:
             j["counted_attempts"] = prep["old_counted"] + 1
+        j.pop("launching", None)
         j.update({"state": "running", "device": name, "key": key, "started": time.time(), "last_progress": time.time()})
         j.pop("stalled", None)
         j.pop("stall_flagged", None)
@@ -1114,12 +1345,16 @@ class D:
         prep = self._prepare_launch(c, j, name)
         if not prep:
             return False
+        self._mark_launching(c, j, name, prep)
         if not push_brief(name, dev, prep["key"], SHARED / j["id"] / "brief.md"):
+            # push_brief returned False: the brief is not launchable, so put the job straight back in
+            # the queue (no slow SSH probe) and never leave it launchable on another worker.
+            reconciled = self._reconcile_launching_job(c, j, probe=False)
             self.reports.pop(name, None)
             if not hasattr(self, "dropped_reports"):
                 self.dropped_reports = set()
             self.dropped_reports.add(name)
-            return False
+            return reconciled
         self._commit_launch(c, j, name, prep)
         return True
 
@@ -1143,6 +1378,12 @@ class D:
                 items.append((j, name, c["devices"].get(name) or {}, prep))
         if not items:
             return 0
+        for _j, _name, _dev, _prep in items:
+            self._mark_launching(c, _j, _name, _prep, save=False)
+        try:
+            self.save()  # one state write for the whole batch of launch intents
+        except Exception:
+            pass
         t0 = time.monotonic()
 
         def _push(it):
@@ -1201,6 +1442,12 @@ class D:
                         log(f"COMMIT-ERR save failed for {j.get('id')}: {e2!r}")
                 launched.append((j, name))
             else:
+                try:
+                    if self._reconcile_launching_job(c, j, probe=False):
+                        launched.append((j, name))
+                        continue
+                except Exception as e:
+                    log(f"RECONCILE-LAUNCH-ERR {j.get('id')}: {e!r}")
                 self.reports.pop(name, None)
                 if not hasattr(self, "dropped_reports"):
                     self.dropped_reports = set()
@@ -1379,11 +1626,26 @@ class D:
                     slack(c, f"[device-router] still running {j['title']} on {name.upper()} ({mins} min)", j)
                 continue
             dest = SHARED / j["id"]
-            pull_results(name, dev, j["key"], dest)
+            pull_errs = pull_results(name, dev, j["key"], dest) or []
             out = (dest / "output.txt").read_text(encoding="utf-8", errors="replace").strip() if (dest / "output.txt").exists() else ""
-            if PAUSED.exists():
+            if PAUSED.exists() and not (st == "done" and out):
+                # Work that already finished with output is collected, not stranded in paused.
                 self.pause_job(c, j, f"hustle paused; worker state={st} exit={js.get('exit')}")
                 continue
+            required_errs = [f for f in pull_errs if f == "output.txt" or (f == "result.md" and j.get("review"))]
+            if st == "done" and required_errs:
+                since = j.get("pull_fail_since")
+                if not since:
+                    j["pull_fail_since"] = time.time()
+                    log(f"PULL-RETRY {j['id']} on {name}: {','.join(required_errs)}; retrying copy")
+                    continue
+                if time.time() - since < 180:
+                    continue
+                j.pop("pull_fail_since", None)
+                self.requeue(c, j, "result copy failed")
+                continue
+            if out:
+                j.pop("pull_fail_since", None)
             if st == "done" and out:
                 j.update({"ended": time.time(), "exit": js.get("exit")})
                 j["history"].append({"t": time.time(), "event": "done", "device": name})
@@ -1482,7 +1744,7 @@ class D:
         j["review_score"] = score
         j.pop("review_note", None)
         proto = self.is_prototype(j, d)
-        pass_score = 7 if proto else int(rc_cfg.get("pass_score", 8))
+        pass_score = 7 if proto else int(_clamp_floor(rc_cfg.get("pass_score", 9), 9, 10, 9))
         if score >= pass_score:
             j["state"] = "ready-for-qa"
             slack(c, f"[device-router] REVIEW PASS {j['title']}: {reviewer} {score}/10 - ready for Retard QA", j)
@@ -1546,8 +1808,8 @@ class D:
             return
         if int(rc_cfg.get("max_loops", 0) or 0) > 0:
             log("REVIEW-CONFIG max_loops is not used: fail-fast needs-fix has no fix loop")
-        pass_score = float(rc_cfg.get("pass_score", 9))
-        min_loops = int(rc_cfg.get("min_loops", 5))
+        pass_score = float(_clamp_floor(rc_cfg.get("pass_score", 9), 9, 10, 9))
+        min_loops = int(_clamp_floor(rc_cfg.get("min_loops", 5), 5, 10, 5))
         for j in [x for x in self.jobs.values() if x["state"] == "needs-review"]:
             d = SHARED / j["id"]
             score, loops, note = self.self_review(d)
@@ -1833,8 +2095,10 @@ class D:
     def tick(self):
         c = cfg()
         self.refresh_reports(c)
+        self.reconcile_launching(c)
         paused = PAUSED.exists()
         if not paused:
+            self.resume_paused(c)
             self.reconcile_retries(c)
             self.normalize_proto_briefs()
             self.intake(c)

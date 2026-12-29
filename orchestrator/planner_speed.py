@@ -16,6 +16,8 @@ from pathlib import Path
 TICK_HISTORY = 20
 INBOX_BACKOFF_BASE_S = 2
 INBOX_BACKOFF_MAX_S = 30
+# Total window a failing handoff keeps retrying with the short waits before it is failed.
+INBOX_RETRY_WINDOW_S = 1800
 
 
 def inbox_backoff_seconds(tries):
@@ -72,15 +74,13 @@ class TickCache:
         if key is None:
             self._json.pop(slot, None)
             return default
+        self.stats["json_reads"] += 1
         try:
             val = json.loads(path.read_text(encoding="utf-8-sig"))
         except Exception:
-            # Never cache a failure: another caller later in the tick asks for the same path
-            # with a different default and must get its own default, not this one.
-            self.stats["json_reads"] += 1
+            # Never cache a failed read or parse: a caller default is not the file's value.
             self._json.pop(slot, None)
             return default
-        self.stats["json_reads"] += 1
         self._json[slot] = (key, val)
         return val
 
@@ -207,8 +207,13 @@ def finish_tick(od, timer, log=None, cache=None):
     summary["recent_ms"] = recent
     summary["avg_ms"] = round(sum(recent) / len(recent), 3)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        tmp.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        summary["write_error"] = f"{type(exc).__name__}: {exc}"
+        if log:
+            log(f"TICK WRITE FAILED {type(exc).__name__}: {exc}")
     if log:
         log(format_tick_line(summary))
     return summary
