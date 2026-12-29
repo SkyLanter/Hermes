@@ -528,6 +528,15 @@ def pull_results(name, dev, key, dest):
         return False
     dest.mkdir(parents=True, exist_ok=True)
     files = ["output.txt", "result.md", "usage.json", "err.log"]
+    # Remove result files from an earlier attempt first, so a failed or partial pull can never
+    # leave a stale output.txt that looks like this attempt's result.
+    for f in files:
+        try:
+            (dest / f).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            log(f"PULL-CLEAN-FAIL {key}/{f}: {e}")
     ok = True
     for f in files:
         rc, _, err = run(["scp", "-q", "-o", "BatchMode=yes", f"{dev['ssh']}:C:/AI/jobs-local/{key}/{f}", str(dest / f)], 60)
@@ -1754,7 +1763,53 @@ class D:
             return last.get("state") not in dead
         return True
 
+    def kill_orphans(self, c):
+        """Kill an old attempt still running on a worker after its job was requeued (for example
+        after a short offline blip), so it cannot duplicate work or overwrite the new attempt's
+        results. Runs only while not paused."""
+        for j in list(self.jobs.values()):
+            o = j.get("orphan")
+            if not isinstance(o, dict):
+                continue
+            name, key = o.get("device"), o.get("key")
+            rep = self.reports.get(name)
+            if rep is None:
+                continue  # worker still unreachable; try again on a later tick
+            js = (rep.get("jobs") or {}).get(key)
+            if isinstance(js, dict) and js.get("state") == "running":
+                dev = c["devices"].get(name, {})
+                kill_pid(name, dev, js.get("pid"))
+                log(f"ORPHAN-KILL {j['id']} on {name} key={key} pid={js.get('pid')}")
+                j.setdefault("history", []).append({"t": time.time(), "event": "orphan-kill",
+                                                    "device": name, "key": key})
+            j.pop("orphan", None)
+
+    def resume_paused(self, c):
+        """Move jobs paused by a Boss pause back to work once PAUSED is gone: back to running
+        when the worker job is still running, otherwise back to queued so it is dispatched again."""
+        resumed = []
+        for j in self.jobs.values():
+            if j.get("state") != "paused":
+                continue
+            name = j.get("device")
+            rep = self.reports.get(name) if name else None
+            js = ((rep or {}).get("jobs") or {}).get(j.get("key")) if isinstance(rep, dict) else None
+            if isinstance(js, dict) and js.get("state") == "running":
+                j["state"] = "running"
+            else:
+                j["state"] = "queued"
+            j.pop("paused_at", None)
+            j.pop("paused_reason", None)
+            j.setdefault("history", []).append({"t": time.time(), "event": "resumed",
+                                                "device": name, "key": j.get("key")})
+            resumed.append(j["id"])
+        if resumed:
+            log(f"RESUMED {len(resumed)} paused job(s): {', '.join(resumed)}")
+        return resumed
+
     def collect(self, c):
+        if not PAUSED.exists():
+            self.kill_orphans(c)
         for j in list(self.jobs.values()):
             if j["state"] != "running":
                 continue
@@ -1767,6 +1822,7 @@ class D:
                     continue
                 since = self.down_since.setdefault(name, time.time())
                 if time.time() - since > c["offline_requeue_s"]:
+                    j["orphan"] = {"device": name, "key": j["key"]}
                     self.requeue(c, j, f"{name} offline")
                 continue
             js = rep["jobs"].get(j["key"])
@@ -1847,12 +1903,10 @@ class D:
                     slack(c, f"[device-router] still running {j['title']} on {name.upper()} ({mins} min)", j)
                 continue
             dest = SHARED / j["id"]
-            if not pull_results(name, dev, j["key"], dest):
+            pulled = pull_results(name, dev, j["key"], dest)
+            if not pulled:
                 log(f"COLLECT-PULL-INCOMPLETE {j['id']} from {name} key={j['key']} (some result files missing)")
             out = (dest / "output.txt").read_text(encoding="utf-8", errors="replace").strip() if (dest / "output.txt").exists() else ""
-            if PAUSED.exists():
-                self.pause_job(c, j, f"hustle paused; worker state={st} exit={js.get('exit')}")
-                continue
             if st == "done" and out:
                 j.update({"ended": time.time(), "exit": js.get("exit")})
                 j["history"].append({"t": time.time(), "event": "done", "device": name})
@@ -1862,7 +1916,11 @@ class D:
                 slack(c, f"[device-router] DONE {j['title']} on {name.upper()} in {int((j['ended'] - j['started']) / 60)} min"
                          + (" - waiting for Hermes self-review" if j["review"] else "") + f"\nResult: C:\\AI\\shared\\jobs\\{j['id']}", j)
                 self.jstatus(j)
-            elif is_dead_dispatch(st, js.get("exit"), out):
+                continue
+            if PAUSED.exists():
+                self.pause_job(c, j, f"hustle paused; worker state={st} exit={js.get('exit')}")
+                continue
+            if is_dead_dispatch(st, js.get("exit"), out):
                 # Fail fast: the gateway-down signature gets state needs-fix on the first dead attempt,
                 # but only after a short grace so a lagging or failed result pull is not treated as final.
                 pending = getattr(self, "dead_pending", None)
@@ -2383,6 +2441,7 @@ class D:
         self.refresh_reports(c)
         paused = PAUSED.exists()
         if not paused:
+            self.resume_paused(c)
             self.reconcile_retries(c)
             self.normalize_proto_briefs()
             self.intake(c)

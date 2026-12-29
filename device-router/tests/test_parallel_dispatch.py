@@ -2464,6 +2464,72 @@ class TestConfigSanitize(unittest.TestCase):
         self.assertIn("at least 6 loops", review_md)
 
 
+class TestOpus56Round1Fixes(unittest.TestCase):
+    """Fixes for the Opus 5.6 round 1 findings on PR #6 (paused jobs, offline duplicate, stale output)."""
+
+    def _env(self, jobs):
+        cfg = make_cfg({"nuc2": {"ssh": "nuc2", "max_jobs": None}}, batch_launch=False, dispatch_wait_max_s=0.1)
+        env = DispEnv()
+        self.addCleanup(env.restore)
+        d = env.install(cfg, jobs, FakeReports({"nuc2": 50}))
+        return env, cfg, d
+
+    def test_paused_job_with_done_result_finishes_during_pause(self):
+        j = mkjob("j1"); j.update({"state": "running", "device": "nuc2", "key": "k1", "started": time.time()})
+        env, cfg, d = self._env([j])
+        (env.tmp / "base" / "PAUSED").write_text("paused", encoding="utf-8")
+        src = env.tmp / "shared" / "j1"; src.mkdir(parents=True)
+        (src / "output.txt").write_text("ok", encoding="utf-8")
+        env.patch("pull_results", lambda name, dev, key, dest: True)
+        d.reports["nuc2"] = {"at": time.time() + 5, "ram": 50, "worker_alive": True,
+                             "jobs": {"k1": {"state": "done", "exit": 0}}, "pending": []}
+        d.collect(cfg)
+        self.assertEqual(j["state"], "done", "a finished result must not be stranded by a pause")
+
+    def test_paused_job_resumes_to_queued_after_unpause(self):
+        j = mkjob("j1"); j.update({"state": "paused", "device": "nuc2", "key": "k1", "paused_at": time.time()})
+        env, cfg, d = self._env([j])
+        d.reports["nuc2"] = {"at": time.time() + 5, "ram": 50, "worker_alive": True, "jobs": {}, "pending": []}
+        resumed = d.resume_paused(cfg)
+        self.assertEqual(resumed, ["j1"])
+        self.assertEqual(j["state"], "queued")
+        self.assertNotIn("paused_at", j)
+
+    def test_paused_job_still_running_on_worker_resumes_to_running(self):
+        j = mkjob("j1"); j.update({"state": "paused", "device": "nuc2", "key": "k1"})
+        env, cfg, d = self._env([j])
+        d.reports["nuc2"] = {"at": time.time() + 5, "ram": 50, "worker_alive": True,
+                             "jobs": {"k1": {"state": "running", "pid": 123}}, "pending": []}
+        d.resume_paused(cfg)
+        self.assertEqual(j["state"], "running")
+
+    def test_offline_requeue_records_orphan_and_kills_it_on_reconnect(self):
+        j = mkjob("j1"); j.update({"state": "running", "device": "nuc2", "key": "k1", "started": time.time() - 500})
+        env, cfg, d = self._env([j])
+        (env.tmp / "shared" / "j1").mkdir(parents=True)
+        d.down_since["nuc2"] = time.time() - 500
+        d.reports.pop("nuc2", None)
+        d.collect(cfg)
+        self.assertEqual(j["state"], "queued")
+        self.assertEqual(j.get("orphan"), {"device": "nuc2", "key": "k1"})
+        killed = []
+        env.patch("kill_pid", lambda name, dev, pid: killed.append(pid) or True)
+        d.reports["nuc2"] = {"at": time.time() + 5, "ram": 50, "worker_alive": True,
+                             "jobs": {"k1": {"state": "running", "pid": 4321}}, "pending": []}
+        d.collect(cfg)
+        self.assertEqual(killed, [4321], "old attempt still running after reconnect must be killed")
+        self.assertNotIn("orphan", j)
+
+    def test_pull_results_clears_stale_output_when_copy_fails(self):
+        env = DispEnv(); self.addCleanup(env.restore)
+        env.install(make_cfg({"nuc2": {"ssh": "nuc2", "max_jobs": None}}), [], FakeReports({"nuc2": 50}))
+        dest = env.tmp / "shared" / "j1"; dest.mkdir(parents=True)
+        (dest / "output.txt").write_text("OLD RESULT", encoding="utf-8")
+        env.patch("run", lambda *a, **k: (1, "", "scp: connection refused"))
+        self.assertFalse(disp.pull_results("nuc2", {"ssh": "nuc2"}, "jobkey1", dest))
+        self.assertFalse((dest / "output.txt").exists(), "stale output from an earlier attempt must be removed")
+
+
 if __name__ == "__main__":
     print("dispatcher copy:", STAGED)
     print("dispatcher.py bytes:", (STAGED / "device-router" / "dispatcher.py").stat().st_size)
