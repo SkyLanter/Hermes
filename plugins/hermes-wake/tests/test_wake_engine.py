@@ -184,6 +184,12 @@ class NudgeTest(EngineBase):
         state = {"wake": False}
         real_scan = WS.scan
         real_save = WS.save_scan_state
+        import inspect
+        self.assertIn("save", inspect.signature(real_scan).parameters,
+                      "real wake_signals.scan must accept save= for peek scans")
+        self.assertTrue(callable(real_save), "real wake_signals.save_scan_state must exist")
+        self.assertGreaterEqual(len(inspect.signature(real_save).parameters), 2,
+                                "real save_scan_state must take (cfg, decision)")
         saved = []
         def fake_scan(cfg, now=None, save=True):
             calls.append(save)
