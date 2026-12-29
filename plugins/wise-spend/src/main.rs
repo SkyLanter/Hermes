@@ -167,7 +167,7 @@ fn run_plan(args: &[String]) -> i32 {
     };
     if decision.store_after_read {
         if let Some(value) = arg_value(args, "--value") {
-            wise_spend::remember_status(&mut cache, &question, &value, now, ttl);
+            wise_spend::remember_status(&mut cache, &question, &wise_spend::target_of(&reads), &value, now, ttl);
             if let Some(path) = &cache_path {
                 if let Err(e) = std::fs::write(path, cache.to_json().to_pretty()) {
                     eprintln!("cache {}: {}", path, e);

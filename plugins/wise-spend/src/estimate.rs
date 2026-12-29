@@ -199,7 +199,7 @@ pub fn estimate(scenario: &Scenario) -> Result<Estimate, String> {
             // later cache hit charges the right amount for the embedded value.
             let size = turn.reads.first().map(|r| r.tokens).unwrap_or(0) as usize;
             let value = "x".repeat(size * 4);
-            let key = crate::cache::normalize_key(&turn.question);
+            let key = crate::cache::normalize_key_for(&turn.question, &crate::target_of(&turn.reads));
             cache.store(&key, &turn.question, &value, turn.at, scenario.ttl_secs);
         }
 
