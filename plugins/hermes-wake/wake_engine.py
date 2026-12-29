@@ -1590,10 +1590,13 @@ class WakeEngine:
                 pb = {}
         playbook_text = (f"5) WAKE PLAYBOOK ({pb.get('path') or 'not found'}):\n"
                          f"{pb.get('excerpt') or '(playbook missing: read the vault playbook if you can)'}\n\n")
-        act_lines = ("ACT FIRST ON THIS WAKE: read the wake playbook, check the results, the job board "
-                     "and the queue, and take the next real action (retry, relaunch, dispatch, fix).\n")
         need_act = bool(la.get("act_needed")) or bool(act and not act.get("executed"))
+        executed_ok = bool(act and act.get("executed") and act.get("ok"))
         report = str(la.get("report") or act.get("report") or "").strip()
+        act_lines = ""
+        if need_act or not executed_ok:
+            act_lines += ("ACT FIRST ON THIS WAKE: read the wake playbook, check the results, the job board "
+                          "and the queue, and take the next real action (retry, relaunch, dispatch, fix).\n")
         if need_act:
             raw = str(la.get("instruction") or "").strip()
             if not raw:
@@ -1605,7 +1608,7 @@ class WakeEngine:
             while raw.upper().startswith("ACT NOW:"):
                 raw = raw[len("ACT NOW:"):].strip()
             act_lines += f"ACT NOW: {raw}\n"
-        elif act and act.get("executed") and act.get("ok") and report:
+        elif executed_ok and report:
             # The wired executor already ran it: report only, never tell the wake turn to run it again.
             act_lines += report + "\n"
         return (

@@ -102,8 +102,13 @@ class WakeActor:
     def __init__(self, act=None, playbook_paths=None, playbook_text="", results_path="",
                  board_path="", inbox_dir="", clock=None, tz_offset=-8):
         self.act = act
-        cands = playbook_paths if isinstance(playbook_paths, (list, tuple)) and playbook_paths else (
-            (playbook_paths,) if playbook_paths else PLAYBOOK_CANDIDATES)
+        if isinstance(playbook_paths, (list, tuple)) and playbook_paths:
+            cands = list(playbook_paths)
+        elif playbook_paths:
+            # A single configured path still falls back to the default vault playbooks when missing.
+            cands = [playbook_paths] + [p for p in PLAYBOOK_CANDIDATES if p != str(playbook_paths)]
+        else:
+            cands = list(PLAYBOOK_CANDIDATES)
         self.playbook_paths = [str(p) for p in cands if str(p)]
         self.playbook_text = str(playbook_text or "")
         self.results_path = str(results_path or "")
@@ -196,7 +201,9 @@ class WakeActor:
         if queued > 0:
             out.append(("dispatch", "router-queue", "%d queued for dispatch" % queued))
         busy = queued > 0 or bool(inbox) or any(
-            any(w in st for w in ACTIVE_WORDS) for st in jobs.values())
+            any(w in st for w in ACTIVE_WORDS) for st in jobs.values()) or any(
+            any(w in str(row.get("status") or "") for w in ACTIVE_WORDS)
+            for row in info.get("board") or [])
         todos = info.get("todos") or []
         if todos and not busy:
             for t in todos:

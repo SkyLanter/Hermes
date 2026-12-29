@@ -34,7 +34,9 @@ class PromptActTests(unittest.TestCase):
                              "executed": True, "ok": True}}
             p = self._prompt(e, la)
             self.assertNotIn("ACT NOW:", p)
+            self.assertNotIn("ACT FIRST ON THIS WAKE", p)
             self.assertIn("Wake act: relaunched job-9 (blocked) [14:02:00 PT]", p)
+            self.assertIn("5) WAKE PLAYBOOK", p)
 
     def test_executed_failed_action_adds_no_act_lines(self):
         with tempfile.TemporaryDirectory() as td:
@@ -56,6 +58,7 @@ class PromptActTests(unittest.TestCase):
             p = self._prompt(e, la)
             self.assertNotIn("ACT NOW: ACT NOW:", p)
             self.assertIn("ACT NOW: retry job-3 (failed)", p)
+            self.assertIn("ACT FIRST ON THIS WAKE", p)
 
     def test_doubled_act_now_instruction_is_normalized(self):
         with tempfile.TemporaryDirectory() as td:
@@ -75,6 +78,7 @@ class PromptActTests(unittest.TestCase):
             self.assertIn("5) WAKE PLAYBOOK", p)
             self.assertIn("6) TELL BOSS NOW", p)
             self.assertEqual(p.count("5) "), 1)
+            self.assertIn("ACT FIRST ON THIS WAKE", p)
 
 
 if __name__ == "__main__":

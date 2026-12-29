@@ -137,6 +137,39 @@ class WakeActorUnitTest(unittest.TestCase):
             out = actor.tick(clean_snap(), None, now=PT1400)
             self.assertEqual((out["action"]["kind"], out["action"]["target"]), ("fix", "J-2"))
 
+    def test_single_missing_playbook_path_falls_back_to_default_candidates(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            fallback = d / "PROACTIVE-PLAYBOOK.md"
+            fallback.write_text("# fallback playbook\nFALLBACK-MARKER\n", encoding="utf-8")
+            missing = d / "MISSING-PLAYBOOK.md"
+            old = A.PLAYBOOK_CANDIDATES
+            A.PLAYBOOK_CANDIDATES = (str(fallback),)
+            try:
+                actor = A.WakeActor(playbook_paths=str(missing))
+                out = actor.read_playbook()
+            finally:
+                A.PLAYBOOK_CANDIDATES = old
+            self.assertTrue(out["ok"])
+            self.assertEqual(out["path"], str(fallback))
+            self.assertIn("FALLBACK-MARKER", out["excerpt"])
+
+    def test_active_board_row_blocks_start_next_todo(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            playbook, results, board, inbox = base_files(d)
+            board.write_text("| ID | Goal | Owner | Status | Updated | Due | Next check | Needs Boss? | Next step | Proof |\n"
+                             "|---|---|---|---|---|---|---|---|---|---|\n"
+                             "| J-3 | live item | worker | RUNNING | 2026-12-27 | due | now | no | wait | none |\n",
+                             encoding="utf-8")
+            actor = A.WakeActor(act=lambda k, t: True, playbook_paths=str(playbook),
+                                results_path=str(results), board_path=str(board), inbox_dir=str(inbox))
+            todo = type("Todo", (), {"id": "t-9", "status": "open"})()
+            note = type("Note", (), {"todos": [todo]})()
+            out = actor.tick(clean_snap(), note, now=PT1400)
+            self.assertIsNone(out["action"])
+            self.assertFalse(out["acted"])
+
 
 class WakeActEngineTest(unittest.TestCase):
     def _engine(self, d, playbook, results, board, inbox, act=None, snap=None):
@@ -181,8 +214,8 @@ class WakeActEngineTest(unittest.TestCase):
             self.assertEqual(calls, [("relaunch", "job-9")])
             self.assertTrue(any("Wake act: relaunched job-9" in str(c) for c in out["changes"]))
             prompt = s.calls[0][0]
-            self.assertIn("ACT FIRST ON THIS WAKE", prompt)
             # executor already ran the action: report only, never tell the wake turn to re-run it
+            self.assertNotIn("ACT FIRST ON THIS WAKE", prompt)
             self.assertNotIn("ACT NOW:", prompt)
             self.assertIn("Wake act: relaunched job-9", prompt)
             self.assertIn(PLAYBOOK_MARKER, prompt)
