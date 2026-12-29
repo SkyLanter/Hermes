@@ -314,6 +314,16 @@ class SshLoginGuardTests(TempHome):
         self.assertEqual(decision["kept"], ["gateway.pid"])
         self.assertTrue((self.home / "gateway.pid").exists())
 
+    def test_each_ssh_signal_blocks_start_without_any_gateway_record(self):
+        signals = [({key: "present"}, ()) for key in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")]
+        signals.extend([({}, ("sshd.exe",)), ({}, ("powershell.exe", "sshd-session.exe"))])
+        for env, ancestors in signals:
+            with self.subTest(env=env, ancestors=ancestors):
+                decision = guard.assess_gateway_start(
+                    self.home, **SESSION1_USER, env=env, ancestor_probe=lambda: ancestors)
+                self.assertFalse(decision["allowed"])
+                self.assertEqual(decision["reason"], guard.REASON_SSH_SESSION)
+
     def test_assess_allows_user_session_without_ssh(self):
         decision = guard.assess_gateway_start(
             self.home, **SESSION1_USER, env={}, ancestor_probe=lambda: (),
