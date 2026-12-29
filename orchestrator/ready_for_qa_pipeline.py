@@ -25,9 +25,12 @@ Rules enforced here:
   approval row per (PR, head SHA) in the approval store (ApprovalStore, a JSON file when a
   path is given), reports approval_needed once per row, and merges only after Boss's
   explicit merge approval naming the reviewed head SHA. Boss's approval is read from the
-  approval store in evaluate and again from the fresh PR re-fetch right before merging;
-  GitHubOps derives it from a Boss-OK line written by Boss's own GitHub account
-  (boss_login), the same source the review loop adapter reads.
+  approval store in evaluate and again from the fresh PR re-fetch right before merging.
+  GitHub comments and PR bodies never grant approval: the agents run gh as the same
+  GitHub account (SkyLanter), so a comment route would let any agent approve its own
+  merge. Boss's approval reaches the store only through ApprovalStore.record_boss_approval,
+  called by Boss's own approval step or the module CLI (python ready_for_qa_pipeline.py
+  approve --store <path> --pr <n> --sha <full head sha>).
 - baseRefName must be exactly "main"; a missing or different base is held and reported.
 - mergeable must be exactly "MERGEABLE" and mergeStateStatus must be a known non-conflict
   value; anything else (FALSE, CONFLICTING, UNKNOWN, missing, unexpected) never reaches
@@ -346,7 +349,6 @@ def merge_state_problem(pr):
 
 
 APPROVAL_SCHEMA = "hermes-merge-approvals/1"
-BOSS_OK_RE = re.compile(r"(?im)^\s*(?:boss[- ]ok|boss[- ]approved)\s*:\s*([0-9a-f]{7,40})\s*$")
 
 
 class ApprovalStore:
@@ -559,30 +561,16 @@ def _gh(args, timeout=90):
     return proc.stdout or ""
 
 
-def normalize_github_pr(raw, boss_login="SkyLanter"):
+def normalize_github_pr(raw):
     """Turn raw gh pr view JSON into the PR record the pipeline uses.
 
-    GitHub never returns boss_ok fields, so Boss's approval is read here from a Boss-OK
-    line written by Boss's own GitHub account (boss_login): in the PR body when Boss
-    authored the PR, or in any comment by Boss. Any other author is ignored.
+    GitHub never returns boss_ok fields, and no GitHub comment or PR body can grant
+    approval: the agents run gh as the same account (SkyLanter), so a comment route
+    would let any agent approve its own merge. boss_ok is always False here; Boss's
+    approval is read only from the approval store (ApprovalStore) or an explicit
+    boss_ok record passed in by the caller.
     """
     raw = raw if isinstance(raw, dict) else {}
-    login = str(boss_login or "").strip().lower()
-    pr_author = str(((raw.get("author") or {}).get("login")) or "").strip().lower()
-    boss_sha = ""
-    if login and pr_author == login:
-        m = BOSS_OK_RE.search(str(raw.get("body") or ""))
-        if m:
-            boss_sha = m.group(1).lower()
-    for c in raw.get("comments") or []:
-        if not isinstance(c, dict):
-            continue
-        author = str(((c.get("author") or {}).get("login")) or "").strip().lower()
-        if not login or author != login:
-            continue
-        m = BOSS_OK_RE.search(str(c.get("body") or ""))
-        if m:
-            boss_sha = m.group(1).lower()
     merge_commit = raw.get("mergeCommit")
     merge_sha = str(merge_commit.get("oid") or "") if isinstance(merge_commit, dict) else ""
     return {
@@ -597,9 +585,9 @@ def normalize_github_pr(raw, boss_login="SkyLanter"):
         "mergedAt": raw.get("mergedAt"),
         "mergeCommit": merge_sha,
         "body": str(raw.get("body") or "")[:4000],
-        "boss_ok": bool(boss_sha),
-        "boss_ok_sha": boss_sha,
-        "boss_source": "github_boss_ok" if boss_sha else "",
+        "boss_ok": False,
+        "boss_ok_sha": "",
+        "boss_source": "",
     }
 
 
@@ -611,14 +599,14 @@ class GitHubOps:
     """Real gh CLI adapter for the ready-for-qa pipeline.
 
     get_pr asks gh for baseRefName, mergeable, mergeStateStatus and headRefOid along with
-    the body, author and comments, then derives Boss's approval from Boss's own Boss-OK
-    line (see normalize_github_pr). merge passes --match-head-commit so GitHub refuses the
-    merge when the head moved, then re-reads the PR to confirm it is MERGED.
+    the body, author and comments; comments and body never grant approval (see
+    normalize_github_pr), so Boss's approval comes only from approval_store. merge passes
+    --match-head-commit so GitHub refuses the merge when the head moved, then re-reads
+    the PR to confirm it is MERGED.
     """
 
-    def __init__(self, repo, boss_login="SkyLanter", approval_store=None):
+    def __init__(self, repo, approval_store=None):
         self.repo = str(repo or "")
-        self.boss_login = str(boss_login or "SkyLanter")
         self.approval_store = approval_store
 
     def get_pr(self, number):
@@ -627,7 +615,7 @@ class GitHubOps:
             raw = json.loads(out)
         except ValueError as exc:
             raise RuntimeError("gh pr view returned invalid JSON") from exc
-        return normalize_github_pr(raw, self.boss_login)
+        return normalize_github_pr(raw)
 
     def merge(self, number, sha):
         _gh(["pr", "merge", str(number), "--repo", self.repo, "--squash",
@@ -989,3 +977,39 @@ def drive(piece, pr, signatures, ops, checks_for=None, cfg=None, log=None, max_s
                 "head_sha": sha, "reason": decision.get("reason")}
     return {"status": "held", "merged": False, "steps": steps, "history": history,
             "head_sha": str(pr.get("headRefOid") or ""), "reason": "max steps reached"}
+
+
+def approve_merge(store_path, pr_number, sha, source="boss_approval"):
+    """Record Boss's explicit merge approval for one PR and full head SHA in the store.
+
+    This is the only live path into the approval store: Boss's own approval step (or the
+    CLI below) calls it after Boss names the exact head SHA. Agents and GitHub comments
+    never call it and cannot approve a merge.
+    """
+    store = ApprovalStore(store_path)
+    return store.record_boss_approval(pr_number, sha, source=source)
+
+
+def main(argv=None):
+    """CLI: python ready_for_qa_pipeline.py approve --store PATH --pr N --sha SHA."""
+    import argparse
+    parser = argparse.ArgumentParser(description="Ready-for-qa pipeline approval store")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    ap = sub.add_parser("approve", help="record Boss's merge approval for a PR head SHA")
+    ap.add_argument("--store", required=True, help="path to the approval store JSON file")
+    ap.add_argument("--pr", required=True, type=int, help="PR number")
+    ap.add_argument("--sha", required=True, help="full 40 hex head SHA Boss approved")
+    ap.add_argument("--source", default="boss_approval", help="approval source label")
+    args = parser.parse_args(argv)
+    if args.cmd == "approve":
+        sha = str(args.sha or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            parser.error("--sha must be a full 40 hex head SHA")
+        row = approve_merge(args.store, args.pr, sha, source=args.source)
+        print(json.dumps(row, sort_keys=True))
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

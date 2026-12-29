@@ -619,7 +619,7 @@ class ApprovalGateRound2Tests(unittest.TestCase):
             "mergedAt": None, "mergeCommit": None, "body": body,
             "author": {"login": author}, "comments": comments or [],
             "statusCheckRollup": [{"conclusion": "SUCCESS"}],
-        }, "SkyLanter")
+        })
 
     def store_rows(self):
         return json.loads(self.store_path.read_text(encoding="utf-8"))["rows"]
@@ -707,35 +707,74 @@ class ApprovalGateRound2Tests(unittest.TestCase):
         self.assertEqual(len(self.store_rows()), 1)
         self.assertEqual(self.store_rows()[0]["status"], "boss_approved")
 
-    def test_boss_comment_on_real_github_pr_turns_pending_into_merge(self):
+    def test_github_boss_ok_comment_never_approves_or_merges(self):
+        # Agents run gh as SkyLanter, so a Boss-OK comment from SkyLanter (or anyone)
+        # must never count as approval. Only the approval store can approve a merge.
         store = p.ApprovalStore(self.store_path)
         view = self.github_pr()
         p.run_tick([{"piece": piece(), "pr": view}], {"64": both()}, Ops(pr_view=view),
                    checks_for=lambda n, s: GREEN, cfg={"approval_store": store})
         self.assertEqual(self.store_rows()[0]["status"], "pending_boss_approval")
-        approved = self.github_pr(comments=[{"author": {"login": "SkyLanter"},
-                                             "body": "Boss OK: " + SHA}])
-        self.assertTrue(approved["boss_ok"])
-        self.assertEqual(approved["boss_ok_sha"], SHA)
-        ops = Ops(pr_view=approved)
-        ops.approval_store = store
-        reports = []
-        out = p.run_tick([{"piece": piece(), "pr": approved}], {"64": both()}, ops,
-                         checks_for=lambda n, s: GREEN, report=reports.append)
-        self.assertEqual(out["merged"], [64])
-        self.assertEqual(ops.calls, [("merge", 64, SHA)])
+        texts = [
+            "Boss OK: " + SHA,
+            "boss-approved: " + SHA,
+            "> Boss OK: " + SHA,
+            "not Boss OK: " + SHA,
+            "Do not merge yet. Reply Boss OK " + SHA + " to approve.",
+            "Boss OK: " + SHA + "\nPosted by the pipeline bot.",
+            "Boss OK: " + SHA[:7],
+        ]
+        for text in texts:
+            approved = self.github_pr(comments=[{"author": {"login": "SkyLanter"}, "body": text}],
+                                      author="SkyLanter", body=text)
+            self.assertFalse(approved["boss_ok"], text)
+            self.assertEqual(approved["boss_ok_sha"], "", text)
+            self.assertEqual(approved["boss_source"], "", text)
+            ops = Ops(pr_view=approved)
+            ops.approval_store = store
+            reports = []
+            out = p.run_tick([{"piece": piece(), "pr": approved}], {"64": both()}, ops,
+                             checks_for=lambda n, s: GREEN, report=reports.append)
+            self.assertEqual(out["merged"], [], text)
+            self.assertEqual(ops.calls, [], text)
+            self.assertEqual(out["held"][0]["reason"], "awaiting Boss merge approval", text)
+            self.assertEqual(self.store_rows()[0]["status"], "pending_boss_approval", text)
+            res = p.evaluate(piece(), approved, {"64": both()}, GREEN, {"approval_store": store})
+            self.assertEqual(res["action"], "ready_for_approval", text)
+            self.assertFalse(res["merge"], text)
+        self.assertEqual(len(self.store_rows()), 1)
+
+    def test_approve_merge_cli_records_boss_approval_for_exact_sha(self):
+        # Boss's approval reaches the store through approve_merge / the CLI only.
+        rc = p.main(["approve", "--store", str(self.store_path), "--pr", "64", "--sha", SHA])
+        self.assertEqual(rc, 0)
         rows = self.store_rows()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["status"], "boss_approved")
         self.assertTrue(rows[0]["boss_ok"])
+        self.assertEqual(rows[0]["head_sha"], SHA)
         self.assertEqual(rows[0]["approval_source"], "boss_approval")
+        view = self.github_pr()
+        res = p.evaluate(piece(), view, {"64": both()}, GREEN,
+                         {"approval_store": p.ApprovalStore(self.store_path)})
+        self.assertEqual(res["action"], "merge")
+        self.assertTrue(res["merge"])
+        # Approval for a different head SHA never approves this one.
+        other = "c" * 40
+        p.approve_merge(self.store_path, 64, other)
+        self.assertTrue(p.ApprovalStore(self.store_path).is_approved(64, SHA))
+        self.assertTrue(p.ApprovalStore(self.store_path).is_approved(64, other))
+        self.assertFalse(p.ApprovalStore(self.store_path).is_approved(64, "d" * 40))
+        # A short or non-hex SHA is refused by the CLI.
+        with self.assertRaises(SystemExit):
+            p.main(["approve", "--store", str(self.store_path), "--pr", "64", "--sha", SHA[:7]])
 
-    def test_real_github_adapter_requests_required_fields_and_reads_boss_ok(self):
+    def test_real_github_adapter_requests_required_fields_and_ignores_boss_ok_comments(self):
         seen = []
         raw = {"number": 105, "state": "OPEN", "isDraft": False, "headRefOid": SHA,
                "baseRefName": "main", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
-               "mergedAt": None, "mergeCommit": None, "body": "",
-               "author": {"login": "worker-bot"},
+               "mergedAt": None, "mergeCommit": None, "body": "Boss OK: " + SHA,
+               "author": {"login": "SkyLanter"},
                "comments": [{"author": {"login": "SkyLanter"}, "body": "Boss OK: " + SHA}]}
 
         def fake_gh(args, timeout=90):
@@ -743,7 +782,7 @@ class ApprovalGateRound2Tests(unittest.TestCase):
             return json.dumps(raw)
 
         with mock.patch.object(p, "_gh", fake_gh):
-            got = p.GitHubOps("SkyLanter/Hermes", "SkyLanter").get_pr(105)
+            got = p.GitHubOps("SkyLanter/Hermes").get_pr(105)
         self.assertEqual(len(seen), 1)
         fields = seen[0][seen[0].index("--json") + 1]
         for f in ("baseRefName", "mergeable", "mergeStateStatus", "headRefOid"):
@@ -752,11 +791,12 @@ class ApprovalGateRound2Tests(unittest.TestCase):
         self.assertEqual(got["baseRefName"], "main")
         self.assertEqual(got["mergeable"], "MERGEABLE")
         self.assertEqual(got["mergeStateStatus"], "CLEAN")
-        self.assertTrue(got["boss_ok"])
-        self.assertEqual(got["boss_ok_sha"], SHA)
-        # non-Boss comments never count
+        self.assertFalse(got["boss_ok"])
+        self.assertEqual(got["boss_ok_sha"], "")
+        self.assertEqual(got["boss_source"], "")
+        # non-Boss comments never count either
         raw["comments"] = [{"author": {"login": "random-bot"}, "body": "Boss OK: " + SHA}]
-        self.assertFalse(p.normalize_github_pr(raw, "SkyLanter")["boss_ok"])
+        self.assertFalse(p.normalize_github_pr(raw)["boss_ok"])
 
     def test_review_loop_live_adapter_requests_merge_fields(self):
         import pr_review_loop_cli as cli
@@ -820,7 +860,7 @@ class MergeStateStrictTests(unittest.TestCase):
         raw = {"number": 64, "state": "OPEN", "isDraft": False, "headRefOid": SHA,
                "baseRefName": "main", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
                "author": {"login": "worker-bot"}, "comments": []}
-        normalized = p.normalize_github_pr(raw, "SkyLanter")
+        normalized = p.normalize_github_pr(raw)
         self.assertFalse(normalized["boss_ok"])
         for fresh in (normalized, raw):
             ops = Ops(pr_view=fresh)
