@@ -63,6 +63,17 @@ def ram_pct() -> float:
     return round(100.0 * (1 - m.ullAvailPhys / m.ullTotalPhys), 1)
 
 
+def ram_fields() -> dict:
+    """Free and total physical RAM in GB from the same probe as ram_pct().
+    The dispatcher's 1.2 GB free-RAM reserve reads mem_free_gb / ram_total_gb from this report;
+    without them the reserve can never be evaluated and silently degrades to the 92% gate."""
+    m = MEMSTAT(); m.dwLength = ctypes.sizeof(MEMSTAT)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)) or not m.ullTotalPhys:
+        return {}
+    return {"mem_free_gb": round(m.ullAvailPhys / (1024 ** 3), 2),
+            "ram_total_gb": round(m.ullTotalPhys / (1024 ** 3), 2)}
+
+
 def pid_alive(pid) -> bool:
     try:
         pid = int(pid or 0)
@@ -634,7 +645,7 @@ def report() -> dict:
         jobs[f.stem]["child_writing"] = cw
         jobs[f.stem]["last_child_write"] = lcw
     pending = [f.stem for f in INBOX.glob("*.md")]
-    return {**busy_fields(load_json(CFG, {})), "host": os.environ.get("COMPUTERNAME", "?"), "ram": ram_pct(), "at": time.time(), "jobs": jobs,
+    return {**busy_fields(load_json(CFG, {})), **ram_fields(), "host": os.environ.get("COMPUTERNAME", "?"), "ram": ram_pct(), "at": time.time(), "jobs": jobs,
             "pending": pending, "worker_alive": time.time() - float(hb.get("at", 0)) < 30,
             "running": sum(1 for j in jobs.values() if j["state"] == "running")}
 
@@ -1526,7 +1537,7 @@ def loop() -> None:
                 log(f"CONFIG-FAIL {e}; no new jobs will start until job_profile is set")
             cfg_ok = False
         try:
-            save_json(BASE / "heartbeat.json", {**busy_fields(cfg), "at": time.time(), "pid": os.getpid(), "ram": ram_pct(), "running": len(RUNNING) + len(ADOPTED)})
+            save_json(BASE / "heartbeat.json", {**busy_fields(cfg), **ram_fields(), "at": time.time(), "pid": os.getpid(), "ram": ram_pct(), "running": len(RUNNING) + len(ADOPTED)})
         except Exception:
             pass
         try:
