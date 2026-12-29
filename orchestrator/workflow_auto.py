@@ -245,6 +245,10 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
             return "protected file"
     if rec.get("status") == "merged" and rec.get("sha") and rec.get("sha") == pr.get("headRefOid"):
         return "already merged"
+    if merge_conflict(pr):
+        return "merge conflict"
+    if mergeability_unknown(pr):
+        return "mergeability unknown"
     if not review_passed(sig or {}, pr.get("headRefOid")):
         return "no review"
     # Boss's OK is required before anything goes live (README, docs/PR-FLOW.md section 7).
@@ -257,9 +261,49 @@ def merge_block_reason(pr, rec, sig, checks=None, now=None):
         if now - _num(rec.get("at"), 0) < MERGE_RETRY_COOLDOWN_S:
             return "merge cooldown"
     if checks is None or not checks or any(
-            not isinstance(c, dict) or c.get("conclusion") != "SUCCESS" for c in checks):
+            not isinstance(c, dict) or str(c.get("conclusion") or "").strip().upper() != "SUCCESS"
+            for c in checks):
         return "checks red"
     return None
+
+
+def merge_conflict(pr):
+    """True when the PR data says the branch cannot merge cleanly (never merge a conflict).
+
+    GitHub's `gh pr view --json mergeable` returns the string enum "MERGEABLE",
+    "CONFLICTING" or "UNKNOWN". Older callers pass the boolean False, so both
+    shapes are treated as a conflict.
+    """
+    if not isinstance(pr, dict):
+        return False
+    mergeable = pr.get("mergeable")
+    if mergeable is False:
+        return True
+    if str(mergeable).strip().upper() == "CONFLICTING":
+        return True
+    for key in ("mergeStateStatus", "mergeable_state", "mergeableStatus"):
+        state = str(pr.get(key) or "").strip().upper()
+        if state in ("DIRTY", "CONFLICTING", "CONFLICT"):
+            return True
+    return bool(pr.get("has_conflict") or pr.get("conflict"))
+
+
+def mergeability_unknown(pr):
+    """True when GitHub has not reported a usable mergeability answer yet.
+
+    Fail closed: a missing, null or "UNKNOWN" mergeable with an empty or
+    "UNKNOWN" merge state means the gate must wait, never attempt a merge.
+    """
+    if not isinstance(pr, dict):
+        return True
+    mergeable = pr.get("mergeable")
+    if isinstance(mergeable, bool):
+        return False  # True = mergeable, False = conflict (already handled)
+    if str(mergeable).strip().upper() in ("MERGEABLE", "CONFLICTING"):
+        return False
+    # Any other mergeable value (missing, null, "", "UNKNOWN") is not a usable
+    # answer: wait even when mergeStateStatus reports CLEAN or BLOCKED.
+    return True
 
 
 def _gate_reason(pr, rec, sig, now):
@@ -267,11 +311,15 @@ def _gate_reason(pr, rec, sig, now):
     return merge_block_reason(pr, rec, sig, [{"conclusion": "SUCCESS"}], now)
 
 
-def auto_merge(prs, sigs, st, gh, checks_for=None, now=None):
-    """Squash-merge priority PRs that pass review, checks and cooldown, then confirm MERGED."""
+def auto_merge(prs, sigs, st, gh, checks_for=None, now=None, merged_out=None):
+    """Squash-merge priority PRs that pass review, checks and cooldown, then confirm MERGED.
+
+    merged_out, when given, receives each confirmed merge immediately so a caller can keep
+    completed merges visible even if the loop raises later.
+    """
     now = _nw(now)
     merges = st.setdefault("merges", {})
-    merged = []
+    merged = merged_out if merged_out is not None else []
     for pr in prs:
         if not isinstance(pr, dict):
             continue
@@ -384,8 +432,12 @@ def run_tick(prs, plans, sigs, st, ops, checks_for=None, now=None, report=None):
                     pass
             return []
 
-    return {
+    merged_out = []
+    result = {
         "reviewed": safe(lambda: auto_review(prs, st, ops.review, now, done=_done, active=active_cb, sigs=sigs), "review"),
-        "merged": safe(lambda: auto_merge(prs, sigs, st, ops, checks_for, now), "merge"),
+        "merged": safe(lambda: auto_merge(prs, sigs, st, ops, checks_for, now, merged_out=merged_out), "merge"),
         "relaunched": safe(lambda: relaunch_blocked(plans, st, ops.relaunch, ops.get_plan, now), "relaunch"),
     }
+    if not result["merged"] and merged_out:
+        result["merged"] = list(merged_out)  # keep confirmed merges from a stage that raised later
+    return result

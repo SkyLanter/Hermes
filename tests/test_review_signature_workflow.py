@@ -237,6 +237,8 @@ class MergeGateTests(unittest.TestCase):
             "files": ["orchestrator/x.py"],
             "boss_ok": True,
             "boss_ok_sha": HEAD,
+            "mergeable": True,
+            "mergeStateStatus": "CLEAN",
         }
 
     def sig(self):

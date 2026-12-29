@@ -470,5 +470,61 @@ class PatchedCase(unittest.TestCase):
         self.assertFalse(p.get("retry_attempts"))
         self.assertEqual(p["state"], "blocked")
 
+    def test_blocked_piece_is_requeued_then_completes(self):
+        # A piece whose worker ended blocked (no content verdict) goes back to the workers in a loop.
+        stem = "o-777777777777-p1s1"
+        self.h.write_plan([self.h.brief(stem)])
+        self.h.add_result(stem, "blocked", None)
+        self.h.advance()
+        p = self.h.read_plan()
+        self.assertEqual(p["briefs"][0]["stem"], stem + "r1")
+        self.assertEqual(p["briefs"][0]["retry_count"], 1)
+        self.assertEqual(p["briefs"][0]["retry_reason"], "worker ended blocked")
+        self.assertEqual(p["state"], "running")
+        self.assertEqual(p["retry_attempts"][0]["action"], "scheduled")
+        self.assertFalse((self.h.queue / (stem + "r1.md")).exists())
+
+        self.now += 60
+        self.h.advance()
+        qf = self.h.queue / (stem + "r1.md")
+        self.assertTrue(qf.exists())
+        text = qf.read_text(encoding="utf-8")
+        self.assertIn("RETRY:", text)
+        self.assertIn("worker ended blocked", text)
+        self.assertEqual(self.h.read_plan()["retry_attempts"][0]["action"], "queued")
+
+        self.h.add_result(stem + "r1", "done", PASS_RESULT)
+        self.h.advance()
+        p = self.h.read_plan()
+        self.assertEqual(p["state"], "done")
+        self.assertEqual(p["finished"], 1)
+
+    def test_blocked_piece_retry_cap_then_plan_blocked(self):
+        self.set_cfg(max_retries=1, base_delay_s=0)
+        stem = "o-888888888888-p1s1"
+        self.h.write_plan([self.h.brief(stem)])
+        self.h.add_result(stem, "blocked", None)
+        self.h.advance()
+        p = self.h.read_plan()
+        self.assertEqual(p["briefs"][0]["stem"], stem + "r1")
+        self.h.add_result(stem + "r1", "blocked", None)
+        self.now += 5
+        self.h.advance()
+        p = self.h.read_plan()
+        self.assertEqual(p["state"], "blocked")
+        self.assertEqual(p["briefs"][0]["stem"], stem + "r1")
+        self.assertEqual(p["briefs"][0]["retry_count"], 1)
+        self.assertFalse((self.h.queue / (stem + "r2.md")).exists())
+
+    def test_blocked_piece_with_real_fail_verdict_not_requeued(self):
+        stem = "o-999999999999-p1s1"
+        self.h.write_plan([self.h.brief(stem)])
+        self.h.add_result(stem, "blocked", FAIL_RESULT)
+        self.h.advance()
+        p = self.h.read_plan()
+        self.assertEqual(p["briefs"][0]["stem"], stem)
+        self.assertFalse(p.get("retry_attempts"))
+        self.assertEqual(p["state"], "blocked")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
