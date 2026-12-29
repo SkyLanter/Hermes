@@ -237,12 +237,30 @@ class QueueTests(Base):
         self.assertEqual((out[0]["tier"], out[0]["verdict"]), ("FAIL", "FAIL"))
 
     def test_corrected_ok_after_fail_takes_effect(self):
-        b = rec(reviewer_name="DeepSeek", verdict="FAIL", reviewed_at="2026-12-26T01:00:00-08:00")
-        a = rec(reviewer_name="Opus", verdict="OK", reviewed_at="2026-12-26T01:20:13-08:00")
+        """Same reviewer: DeepSeek FAIL then DeepSeek OK clears the tier."""
+        b = rec(reviewer_name="DeepSeek", reviewer_model="deepseek-v4.1-flash-1214", verdict="FAIL",
+                reviewed_at="2026-12-26T01:00:00-08:00")
+        a = rec(reviewer_name="DeepSeek", reviewer_model="deepseek-v4.1-flash-1214", verdict="OK",
+                reviewed_at="2026-12-26T01:20:13-08:00")
         out = rs.rereview_order([{"repo": "SkyLanter/Hermes", "sha12": SHA[:12], "pr_number": 4}], [b, a])
         self.assertEqual((out[0]["tier"], out[0]["verdict"]), ("OK", "OK"))
         out2 = rs.rereview_order([{"sha12": SHA[:12], "pr_number": 4}], [a])
         self.assertEqual(out2[0]["tier"], "UNREVIEWED")
+
+    def test_deepseek_fail_then_sonnet_ok_stays_fail(self):
+        """A later OK from a different reviewer never clears another reviewer's newest FAIL."""
+        d = rec(reviewer_name="DeepSeek", reviewer_model="deepseek-v4.1-flash-1214", verdict="FAIL",
+                reviewed_at="2026-12-26T01:00:00-08:00")
+        s = rec(reviewer_name="Sonnet", reviewer_model="claude-sonnet-5-6", verdict="OK",
+                reviewed_at="2026-12-26T01:20:00-08:00")
+        out = rs.rereview_order([{"repo": "SkyLanter/Hermes", "sha12": SHA[:12], "pr_number": 4}], [d, s])
+        self.assertEqual(out[0]["tier"], "FAIL")
+        self.assertEqual(out[0]["verdict"], "FAIL")
+        # Same reviewer corrected OK plus the other reviewer OK clears the tier.
+        d_ok = rec(reviewer_name="DeepSeek", reviewer_model="deepseek-v4.1-flash-1214", verdict="OK",
+                   reviewed_at="2026-12-26T01:30:00-08:00")
+        out2 = rs.rereview_order([{"repo": "SkyLanter/Hermes", "sha12": SHA[:12], "pr_number": 4}], [d, s, d_ok])
+        self.assertEqual(out2[0]["tier"], "OK")
 
     def test_repeat_verdict_at_later_time_appends_and_decides_tier(self):
         """FAIL -> OK -> FAIL for one reviewer keeps all rows; the last row wins."""

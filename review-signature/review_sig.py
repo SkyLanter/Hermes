@@ -289,12 +289,25 @@ def rereview_order(changes, records=None):
                "reviewer_model": None, "verdict": None, "reviewed_at": None, "age_days": None,
                "stale": stale}
         if match:
-            # The newest review row for this sha decides the tier: a reviewer's corrected OK
-            # after an earlier FAIL must take effect (an old FAIL never pins the sha to FAIL).
-            latest = max(match, key=lambda m: (m[0], m[1]))[2]
+            # Take the newest row per reviewer (by reviewed_at, ties by ledger line). Under the
+            # two-review gate a FAIL from either reviewer sends the PR back, so the tier is FAIL
+            # if any reviewer's newest verdict is FAIL. A corrected OK after a FAIL only clears
+            # the tier for the same reviewer (DeepSeek FAIL then DeepSeek OK).
+            newest_by_reviewer = {}
+            for m in match:
+                who = m[2]["reviewer_name"]
+                if who not in newest_by_reviewer or (m[0], m[1]) > (newest_by_reviewer[who][0], newest_by_reviewer[who][1]):
+                    newest_by_reviewer[who] = m
+            newest = list(newest_by_reviewer.values())
+            fails = [m for m in newest if m[2]["verdict"] == "FAIL"]
+            if fails:
+                latest = max(fails, key=lambda m: (m[0], m[1]))[2]
+                row["tier"] = "FAIL"
+            else:
+                latest = max(newest, key=lambda m: (m[0], m[1]))[2]
+                row["tier"] = "OK"
             for k in ("reviewer_name", "reviewer_model", "verdict", "reviewed_at"):
                 row[k] = latest[k]
-            row["tier"] = "FAIL" if latest["verdict"] == "FAIL" else "OK"
             row["age_days"] = max(0, int((now - parse_ts(latest["reviewed_at"])).total_seconds() // 86400))
         out.append(row)
         src[id(row)] = c
