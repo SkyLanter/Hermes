@@ -5,6 +5,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import wake_engine as E  # noqa: E402
 import wake_note as WN  # noqa: E402
 from test_wake_act_every_wake import base_files, make_cfg, Sink, PT1400  # noqa: E402
