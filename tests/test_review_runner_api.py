@@ -50,14 +50,36 @@ class ReviewRunnerApi(unittest.TestCase):
             with tempfile.TemporaryDirectory() as d:
                 od = Path(d)
                 (od / "reviewer.json").write_text(json.dumps(reviewer_slot.DEFAULT), encoding="utf-8")
-                plan = {"work_id": "W-TEST", "reviewer": {"round": 2, "errors": 1}}
-                out = rr.launch(od, plan, {})
+                piece = od / "piece1"
+                piece.mkdir()
+                (piece / "result.md").write_text("# result", encoding="utf-8")
+                plan = {"work_id": "W-TEST", "reviewer": {"round": 2, "errors": 1},
+                        "briefs": [{"stem": "piece1"}]}
+                out = rr.launch(od, plan, {"piece1": piece})
                 self.assertEqual(out, od / "reviews" / "W-TEST-r2-a1.json")
                 self.assertEqual(len(calls), 1)
                 self.assertEqual(calls[0][3], out)
                 self.assertIsInstance(calls[0][2], dict)
+                self.assertEqual(calls[0][1]["results"], [str(piece / "result.md")],
+                                 "launch must snapshot passed piece results before start()")
+                self.assertNotIn("results", plan, "caller plan must not be mutated")
         finally:
             rr.start = old
+
+    def test_busy_timeout_scales_with_reviewer_count(self):
+        with tempfile.TemporaryDirectory() as d:
+            rev = Path(d)
+            pf = rev / "W-2-r1-a0.plan"
+            pf.write_text("{}", encoding="utf-8")
+            two = {"reviewers": [
+                {"name": "a", "provider": "claude-cli", "model": "opus", "cli": CLAUDE},
+                {"name": "b", "provider": "claude-cli", "model": "sonnet", "cli": CLAUDE}]}
+            pf.with_suffix(".settings").write_text(json.dumps(two), encoding="utf-8")
+            old = time.time() - (rr.REVIEW_BUSY_TIMEOUT_S + 60)
+            os.utime(pf, (old, old))
+            self.assertTrue(rr.busy(rev), "two reviewers may run 3000s; 35m must still count as busy")
+            os.utime(pf, (time.time() - 3400,) * 2)
+            self.assertFalse(rr.busy(rev))
 
 
 if __name__ == "__main__":

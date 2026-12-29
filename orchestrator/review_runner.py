@@ -260,6 +260,18 @@ def run(plan_file, settings_file, out_file, runner=subprocess.run, check_cli=Non
 
 
 REVIEW_BUSY_TIMEOUT_S = 35 * 60
+REVIEW_TIMEOUT_PER_REVIEWER_S = 1500
+
+
+def _busy_timeout(plan_file):
+    """Wait limit for one review: scales with the reviewer count in its .settings snapshot."""
+    count = 1
+    try:
+        settings = json.loads(plan_file.with_suffix(".settings").read_text(encoding="utf-8-sig"))
+        count = max(1, len(reviewer_slot.reviewers_of(settings)))
+    except Exception:
+        pass
+    return max(REVIEW_BUSY_TIMEOUT_S, REVIEW_TIMEOUT_PER_REVIEWER_S * count + 300)
 
 
 def busy(reviews_dir):
@@ -275,7 +287,7 @@ def busy(reviews_dir):
             age = now - plan_file.stat().st_mtime
         except OSError:
             continue
-        if age < REVIEW_BUSY_TIMEOUT_S:
+        if age < _busy_timeout(plan_file):
             return True
     return False
 
@@ -301,13 +313,28 @@ def unsupported(cfg, reviewer=None):
 
 
 def launch(od, plan, folders=None, settings=None):
-    """Start a detached review for plan under orchestrator folder od; returns the result path."""
+    """Start a detached review for plan under orchestrator folder od; returns the result path.
+
+    The plan snapshot includes the result.md paths of every passed piece from folders, because
+    advance() calls launch() before it refreshes plan["results"].
+    """
     od = Path(od)
     if not isinstance(settings, dict):
         settings = reviewer_slot.load(od / "reviewer.json")
-    r = plan.get("reviewer") or {}
-    out = od / "reviews" / f"{plan['work_id']}-r{r.get('round', 1)}-a{r.get('errors', 0)}.json"
-    start(od, plan, settings, out)
+    pl = dict(plan)
+    if folders:
+        results = []
+        for b in plan.get("briefs") or []:
+            d = folders.get(b.get("stem"))
+            if d:
+                rp = Path(d) / "result.md"
+                if rp.exists():
+                    results.append(str(rp))
+        if results:
+            pl["results"] = results
+    r = pl.get("reviewer") or {}
+    out = od / "reviews" / f"{pl['work_id']}-r{r.get('round', 1)}-a{r.get('errors', 0)}.json"
+    start(od, pl, settings, out)
     return out
 
 def start(root: Path, plan: dict, settings: dict, out_path: Path):
