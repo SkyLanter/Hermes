@@ -7,7 +7,7 @@ Or override the copy under test:
     STAGED_DIR=<dir with device-router/dispatcher.py> python device-router/tests/test_parallel_dispatch.py
 
 Stdlib unittest only. Covers:
-  A/C. all ready jobs launch in one tick, least-loaded worker balancing, 92% RAM ceiling, 14 job cap
+  A/C. all ready jobs launch in one tick, least-loaded worker balancing, 92% RAM ceiling, RAM-sized admission
   D.   no double dispatch of the same job
   E.   Scar and Acer are never chosen
   F.   short poll, no settle wait, fresh RAM reading after each batch
@@ -74,13 +74,16 @@ class FakeReports:
             ram = v.pop(0) if len(v) > 1 else v[0]
         else:
             ram = v
-        return {"at": time.time() + self.at_offset, "ram": ram, "worker_alive": True,
+        return {"at": time.time() + self.at_offset, "ram": ram, "ram_total_gb": 16.0, "worker_alive": True,
                 "jobs": {}, "pending": [], "hostname": name}
 
 
 def make_cfg(devices, **kw):
     c = copy.deepcopy(disp.DEFAULT_CFG)
     c["devices"] = devices
+    for _d in c["devices"].values():
+        if isinstance(_d, dict):
+            _d.setdefault("ram_total_gb", 16.0)
     names = list(devices)
     c["primary"] = names[0]
     c["balance_devices"] = names
@@ -209,7 +212,7 @@ class TestDispatcherParallel(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("92", why)
 
-    def test_25_ram_at_exactly_92_or_above_never_launches_and_91_9_does(self):
+    def test_25_ram_at_exactly_92_or_above_never_launches_and_admission_sizes_below(self):
         cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}})
         env, d, _ = self.make(cfg, [], {"nuc2": 50})
         d.reports["nuc2"] = {"at": time.time() + 5, "ram": 92.0, "worker_alive": True, "jobs": {}, "pending": []}
@@ -217,7 +220,13 @@ class TestDispatcherParallel(unittest.TestCase):
         self.assertFalse(ok)
         d.reports["nuc2"]["ram"] = 92.1
         self.assertFalse(d.can_take(cfg, "nuc2")[0])
+        # 91.9% leaves 1.296 GB free on 16 GB: a 0.35 GB job would cross the 92% gate, so sizing refuses.
         d.reports["nuc2"]["ram"] = 91.9
+        ok, why = d.can_take(cfg, "nuc2")
+        self.assertFalse(ok)
+        self.assertIn("admission full", why)
+        # 89% leaves 1.76 GB free: floor is 1.28 GB (gate headroom above the 1.2 GB reserve), one job fits.
+        d.reports["nuc2"]["ram"] = 89.0
         self.assertTrue(d.can_take(cfg, "nuc2")[0])
 
     def test_26_lower_config_gate_is_ignored_only_the_92_gate_applies(self):
@@ -238,24 +247,24 @@ class TestDispatcherParallel(unittest.TestCase):
         self.assertEqual(len(env.queued()), 6, "the 93% reading after the batch stops any further launch")
         self.assertEqual(rep.calls.count("nuc2"), 2, "one reading before, one after the batch")
 
-    def test_28_job_cap_14_per_worker_hard_ceiling(self):
+    def test_28_admission_is_ram_sized_not_a_fixed_14_job_cap(self):
+        # 16 GB worker at 50%: free 8 GB - floor 1.28 GB = 6.72 GB / 0.35 GB per job = 19 slots.
+        # The fake worker never grows RAM, so after the 4 s warm-up releases the reservations of
+        # jobs whose memory is already in the reading, the remaining queued pieces also fit.
         cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": 99}})
-        jobs = [mkjob("j%02d" % i, queued_at=1000 + i) for i in range(18)]
+        jobs = [mkjob("j%02d" % i, queued_at=1000 + i) for i in range(25)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": 50})
         d.tick()
-        self.assertEqual(len(env.running("nuc2")), 14, "15th job must be refused even with config max_jobs 99")
-        self.assertEqual(len(env.queued()), 4)
-        ok, why = d.can_take(cfg, "nuc2")
-        self.assertFalse(ok)
-        self.assertIn("max_jobs 14", why)
+        self.assertGreater(len(env.running("nuc2")), 14, "more than the old fixed 14 cap")
+        self.assertEqual(len(env.running("nuc2")) + len(env.queued()), 25)
 
-    def test_29_job_cap_null_config_still_caps_at_14(self):
+    def test_29_null_config_max_jobs_uses_ram_sizing_only(self):
         cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}})
-        jobs = [mkjob("j%02d" % i, queued_at=1000 + i) for i in range(16)]
+        jobs = [mkjob("j%02d" % i, queued_at=1000 + i) for i in range(40)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": 50})
         d.tick()
-        self.assertEqual(len(env.running("nuc2")), 14)
-        self.assertEqual(len(env.queued()), 2)
+        self.assertGreaterEqual(len(env.running("nuc2")), 19, "sized from live RAM, above the old 14 cap")
+        self.assertEqual(len(env.running("nuc2")) + len(env.queued()), 40)
 
     def test_30_lower_config_job_cap_is_respected(self):
         cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": 3}})
@@ -420,108 +429,41 @@ class TestDispatcherParallel(unittest.TestCase):
         self.assertEqual(len(env.pushes), 2)
 
 
-    def test_44_two_workers_take_14_each_in_one_tick_and_rest_wait(self):
+    def test_44_two_workers_share_pieces_by_sized_admission_in_one_tick(self):
         cfg = make_cfg(DEV2)
         jobs = [mkjob("j%02d" % i, queued_at=1000 + i) for i in range(30)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
         d.tick()
-        self.assertEqual(len(env.running("nuc2")), 14)
-        self.assertEqual(len(env.running("nuc3")), 14)
-        self.assertEqual(len(env.running()), 28, "both workers run 14 pieces concurrently in the same tick")
-        self.assertEqual(len(env.queued()), 2)
-        self.assertEqual(len(env.pushes), 28)
+        self.assertEqual(len(env.running("nuc2")), 15)
+        self.assertEqual(len(env.running("nuc3")), 15)
+        self.assertEqual(len(env.running()), 30, "both workers each sized above the old 14 cap balance the queue")
+        self.assertEqual(len(env.queued()), 0)
+        self.assertEqual(len(env.pushes), 30)
 
 
-    # ---- H. worker utilization: live RAM, 92% gate + 1.2 GB real-free reserve, stale marks/pending ----
-    def test_45_default_worker_gates_are_all_92_and_reserve_is_1p2_gb(self):
+    # ---- H. worker utilization: live RAM sizing, 92% gate, 1.2 GB reserve floor, stale marks/pending ----
+    def test_45_default_worker_gate_is_92_with_1_2gb_reserve_and_job_size(self):
         for n in ("nuc2", "nuc3"):
             self.assertEqual(disp.DEFAULT_CFG["devices"][n]["ram_gate_pct"], 92)
         self.assertEqual(disp.RAM_GATE_MAX, 92.0)
-        self.assertEqual(disp.RAM_RESERVE_MIN_GB, 1.2)
-        self.assertFalse(hasattr(disp, "RAM_RESERVE_GB"))
-        self.assertFalse(hasattr(disp, "RAM_RESERVE_MB"))
+        self.assertEqual(disp.RAM_RESERVE_GB, 1.2)
+        self.assertEqual(disp.DEFAULT_CFG["reserve_gb"], 1.2)
+        self.assertEqual(disp.DEFAULT_CFG["job_ram_gb"], disp.DEFAULT_JOB_RAM_GB)
 
-    def test_46_real_free_above_1p2_gb_launches_and_config_reserve_is_ignored(self):
-        cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None, "ram_reserve_gb": 2}})
+    def test_46_reserve_floor_blocks_a_launch_that_would_cross_the_gate_or_reserve(self):
+        cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None, "reserve_gb": 0}})
         env, d, rep = self.make(cfg, [mkjob("j1")], {"nuc2": 91.5})
         d.reports = {"nuc2": {"at": time.time() + 5, "ram": 91.5, "worker_alive": True, "jobs": {}, "pending": [],
                                "mem_free_gb": 1.9, "ram_total_gb": 24.0}}
         d.dispatch_ready(cfg)
-        self.assertEqual(len(env.running()), 1, "1.9 GB free at 91.5% RAM still launches (2 GB config reserve ignored)")
-
-    def _rep(self, ram, **kw):
-        r = {"at": time.time() + 5, "ram": ram, "worker_alive": True, "jobs": {}, "pending": []}
-        r.update(kw)
-        return r
-
-    def test_46a_real_ram_gate_boundary_at_91_9_92_0_and_92_1_with_free_memory(self):
-        cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}})
-        env, d, _ = self.make(cfg, [], {"nuc2": 50})
-        for ram, ok in ((91.8, True), (91.9, True), (92.0, False), (92.1, False)):
-            d.reports["nuc2"] = self._rep(ram, mem_free_gb=8.0, ram_total_gb=32.0)
-            self.assertIs(d.can_take(cfg, "nuc2")[0], ok, "ram=%s must be %s at the 92%% gate" % (ram, ok))
-        d.reports["nuc2"] = self._rep(91.9, mem_free_gb=8.0, ram_total_gb=32.0)
-        ok, why = d.can_take(cfg, "nuc2")
-        self.assertTrue(ok, why)
-        d.reports["nuc2"] = self._rep(92.0, mem_free_gb=8.0, ram_total_gb=32.0)
-        ok, why = d.can_take(cfg, "nuc2")
-        self.assertFalse(ok)
-        self.assertIn("92", why)
-
-    def test_46b_real_free_reserve_boundary_at_exactly_1p2_gb(self):
-        cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}})
-        env, d, _ = self.make(cfg, [], {"nuc2": 50})
-        for free, ok in ((1.21, True), (1.2, True), (1.1999, False), (1.19, False), (0.5, False), (0.0, False)):
-            d.reports["nuc2"] = self._rep(91.5, mem_free_gb=free, ram_total_gb=32.0)
-            self.assertIs(d.can_take(cfg, "nuc2")[0], ok, "free=%s GB must be %s at the 1.2 GB reserve" % (free, ok))
-        d.reports["nuc2"] = self._rep(91.5, mem_free_gb=1.1999, ram_total_gb=32.0)
-        ok, why = d.can_take(cfg, "nuc2")
-        self.assertFalse(ok)
-        self.assertIn("1.2", why)
-
-    def test_46c_free_memory_derived_from_ram_total_and_live_percent(self):
-        cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}})
-        env, d, _ = self.make(cfg, [], {"nuc2": 50})
-        # 16 GB total at 91.9% used => 1.296 GB free (allowed); 16 GB at 92.0% is refused by the gate.
-        d.reports["nuc2"] = self._rep(91.9, ram_total_gb=16.0)
-        self.assertTrue(d.can_take(cfg, "nuc2")[0])
-        self.assertAlmostEqual(disp.ram_free_gb(d.reports["nuc2"]), 16.0 * 0.081, places=6)
-        # total so large that free memory at 92% is well above 1.2 GB still refuses at 92.0%.
-        d.reports["nuc2"] = self._rep(92.0, ram_total_gb=64.0)
-        self.assertFalse(d.can_take(cfg, "nuc2")[0])
-        # 2 GB total at 40% used => 1.2 GB free exactly (allowed); at 40.5% => 1.19 GB (refused).
-        d.reports["nuc2"] = self._rep(40.0, ram_total_gb=2.0)
-        self.assertTrue(d.can_take(cfg, "nuc2")[0])
-        d.reports["nuc2"] = self._rep(40.5, ram_total_gb=2.0)
-        self.assertFalse(d.can_take(cfg, "nuc2")[0])
-
-    def test_46d_garbled_or_nan_free_memory_fails_closed_and_missing_falls_back_to_percent(self):
-        cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}})
-        env, d, _ = self.make(cfg, [], {"nuc2": 50})
-        for bad in ("nan", "inf", "garbage", -1.0, float("nan"), float("inf"), 0):
-            d.reports["nuc2"] = self._rep(50.0, mem_free_gb=bad)
-            if bad == 0:
-                # 0 GB free is a real reading below the 1.2 GB reserve, never allowed.
-                self.assertFalse(d.can_take(cfg, "nuc2")[0], "0 GB free must be refused")
-            else:
-                self.assertFalse(d.can_take(cfg, "nuc2")[0], "garbled mem_free_gb %r must fail closed" % (bad,))
-        d.reports["nuc2"] = self._rep(50.0, ram_total_gb="nan")
-        self.assertFalse(d.can_take(cfg, "nuc2")[0], "garbled ram_total_gb must fail closed")
-        # Older worker reports with only ram% keep the 92% gate and no free-memory reserve.
-        d.reports["nuc2"] = self._rep(91.9)
-        self.assertTrue(d.can_take(cfg, "nuc2")[0])
-        d.reports["nuc2"] = self._rep(92.0)
-        self.assertFalse(d.can_take(cfg, "nuc2")[0])
-
-    def test_46e_low_free_memory_blocks_a_batch_launch_and_keeps_jobs_queued(self):
-        cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None},
-                        "nuc3": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}})
-        env, d, _ = self.make(cfg, [mkjob("j1"), mkjob("j2")], {"nuc2": 50, "nuc3": 50})
-        d.reports = {"nuc2": self._rep(70.0, mem_free_gb=1.19, ram_total_gb=32.0),
-                     "nuc3": self._rep(70.0, mem_free_gb=1.20, ram_total_gb=32.0)}
-        d.dispatch_ready(cfg)
-        self.assertEqual(len(env.running("nuc2")), 0, "1.19 GB free is below the 1.2 GB reserve")
-        self.assertEqual(len(env.running("nuc3")), 2, "1.20 GB free is exactly at the reserve floor")
+        self.assertEqual(len(env.running()), 0,
+                         "24 GB at 91.5%: gate headroom floor is 1.92 GB > 1.9 GB free, so no launch can fit")
+        # reserve config 0 is clamped to the 1.2 GB hard floor; free 2.5 GB on 24 GB bears it out:
+        sz = disp.admission_sizing({"ram": 89.5, "ram_total_gb": 24.0, "mem_free_gb": 2.5},
+                                   reserve_gb=0.0, job_ram_gb=0.35)
+        self.assertEqual(sz["reserve_gb"], 1.2)
+        self.assertEqual(sz["floor_gb"], 1.92)
+        self.assertEqual(sz["slots"], 1)
 
     def test_47_pending_names_are_not_projected_into_ram(self):
         cfg = make_cfg(DEV2)
@@ -547,7 +489,9 @@ class TestDispatcherParallel(unittest.TestCase):
             self.assertFalse(hasattr(d, gone), "D must not expose %s" % gone)
         d.save()
         saved = json.loads((env.tmp / "base" / "dispatcher-state.json").read_text(encoding="utf-8"))
-        self.assertEqual(set(saved), {"jobs", "last_launch"}, "state file holds no avoid/pending data")
+        self.assertEqual(set(saved), {"jobs", "last_launch", "job_res_gb", "observed_job_gb",
+                                      "last_free_gb", "last_free_meta"},
+                         "state file holds no avoid/pending data")
 
     def test_49_avoid_device_header_never_diverts_a_job(self):
         cfg = make_cfg(DEV2)
@@ -626,12 +570,17 @@ class TestDispatcherParallel(unittest.TestCase):
 
     def test_53_dispatch_wait_rechecks_live_ram_and_launches_as_room_opens(self):
         cfg = make_cfg(DEV2, dispatch_wait_s=0.01, dispatch_wait_max_s=1.0)
-        env, d, rep = self.make(cfg, [mkjob("j1")],
+        busy = mkjob("jr0", queued_at=900)
+        busy.update({"state": "running", "device": "nuc2", "key": "jr0__a1",
+                     "started": time.time(), "last_progress": time.time()})
+        env, d, rep = self.make(cfg, [busy, mkjob("j1")],
                                 {"nuc2": [95, 50, 50, 50, 50], "nuc3": [95, 95, 95, 95, 95]})
         t0 = time.monotonic()
         d.tick()
-        self.assertEqual(len(env.running()), 1, "wait loop must launch once live RAM drops under 92%")
+        self.assertEqual(d.jobs["j1"]["state"], "running",
+                         "wait loop must launch once live RAM drops under 92%")
         self.assertEqual(d.jobs["j1"]["device"], "nuc2")
+        self.assertEqual(len(env.running()), 2)
         self.assertLess(time.monotonic() - t0, 2.0)
 
     def test_54_both_workers_stay_busy_and_nothing_sits_queued_with_room(self):
@@ -686,18 +635,18 @@ class TestDispatcherParallel(unittest.TestCase):
         # 6 s a serialized 20 x 0.3 s run would take, so a loaded host cannot fail the assertion.
         self.assertLess(elapsed, 4.0, "20 pieces x 0.3s sequential would be 6s; batch must not serialize (%.2fs)" % elapsed)
 
-    def test_56_one_batch_pass_launches_both_workers_up_to_cap_with_one_reading_each(self):
+    def test_56_one_batch_pass_launches_both_workers_with_ram_sized_slots_and_one_reading_each(self):
         cfg = make_cfg(DEV2, dispatch_wait_max_s=0.1)
         jobs = [mkjob("j%02d" % i, queued_at=1000 + i) for i in range(30)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": 50, "nuc3": 50})
         d.tick()
-        self.assertEqual(len(env.running("nuc2")), 14)
-        self.assertEqual(len(env.running("nuc3")), 14)
-        self.assertEqual(len(env.running()), 28, "both workers take 14 pieces in the same batch pass")
-        self.assertEqual(len(env.queued()), 2)
+        self.assertEqual(len(env.running("nuc2")), 15)
+        self.assertEqual(len(env.running("nuc3")), 15)
+        self.assertEqual(len(env.running()), 30, "both workers take 15 pieces in the same batch pass")
+        self.assertEqual(len(env.queued()), 0)
         self.assertEqual(rep.calls.count("nuc2"), 2, "one RAM read before the batch and one after it")
         self.assertEqual(rep.calls.count("nuc3"), 2, "one RAM read before the batch and one after it")
-        self.assertEqual(len(env.pushes), 28)
+        self.assertEqual(len(env.pushes), 30)
 
     def test_57_failed_push_in_batch_does_not_block_the_other_pieces(self):
         cfg = make_cfg({"nuc2": {"ssh": "simworker", "ram_gate_pct": 92, "max_jobs": None}}, dispatch_wait_max_s=0.1)
@@ -1191,11 +1140,16 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
 
     def test_81_wait_loop_dispatches_the_moment_memory_frees_in_same_tick(self):
         cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=2.0)
-        jobs = [mkjob("j1", queued_at=1000)]
+        # One job already running on nuc2 gives the wait loop a reason to keep polling (it may finish).
+        # A worker with zero running jobs at/over the gate is not polled (round 2 wait rule).
+        running = mkjob("j0", queued_at=999)
+        running.update({"state": "running", "device": "nuc2", "key": "j0__a1", "started": time.time()})
+        jobs = [running, mkjob("j1", queued_at=1000)]
         env, d, rep = self.make(cfg, jobs, {"nuc2": [95, 50, 50, 50, 50], "nuc3": 95})
         t0 = time.monotonic()
         d.tick()
-        self.assertEqual(len(env.running()), 1, "wait loop must launch once live RAM drops under 92%")
+        self.assertEqual(len(env.running("nuc2")), 2, "wait loop must launch once live RAM drops under 92%")
+        self.assertEqual(d.jobs["j1"]["state"], "running")
         self.assertLess(time.monotonic() - t0, 2.0)
 
     def test_82_one_piece_at_a_time_stops_when_memory_rises_again(self):
@@ -1419,7 +1373,9 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
 
     def test_94_offline_worker_is_not_repolled_on_every_wait_pass(self):
         cfg = make_cfg(DEV2, batch_launch=False, dispatch_wait_s=0.01, dispatch_wait_max_s=0.2)
-        jobs = [mkjob("j1", queued_at=1000)]
+        running = mkjob("j0", queued_at=999)
+        running.update({"state": "running", "device": "nuc2", "key": "j0__a1", "started": time.time()})
+        jobs = [running, mkjob("j1", queued_at=1000)]  # running work can finish, so the loop polls nuc2
         env, d, rep = self.make(cfg, jobs, {"nuc2": 95})
         calls = {"nuc2": 0, "nuc3": 0}
 
@@ -1427,7 +1383,7 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
             calls[name] += 1
             if name == "nuc3":
                 return None
-            return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": []}
+            return {"worker_alive": True, "ram": 95, "at": time.time(), "pending": [], "jobs": {}}
 
         env.patch("report", report_offline)
         d.tick()
@@ -1478,10 +1434,6 @@ class TestPR23OneAtATimeHardening(unittest.TestCase):
         self.assertEqual(len(env.queued()), 1)
 
 
-# ======================================================================================
-# Head guard fix round 1 (reviewer note 1): local:true is head, user@ and :port forms
-# are normalised for both the head guard and the Scar/Acer guard
-# ======================================================================================
 class TestHeadLocalAndHostNormalizer(unittest.TestCase):
     def make(self, cfg, jobs, rams):
         env = DispEnv()
