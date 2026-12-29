@@ -150,11 +150,11 @@ d3c952b124033f6e518c5f1c54df3b3172a1fb60bcda76ce073a1d6cd6267b38     27169  plug
 ae962c16c13068b01437fe4e70539e4a26c8f7e887cdc937141ed2afeff2974f     10532  plugins/hermes-wake/tests/test_wake_note_scan_action.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 a061310e9e57771532cdfbf462a09d9347b8c4f1be67138a35456e44fe0d376a      5813  plugins/hermes-wake/tests/test_wake_orch_report.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
 adfbda1325828fcb654d1ca7b40f1ef6f69e29473cd41bd68f21ac8ae6f347b2     13756  plugins/hermes-wake/tests/test_wake_progress.py  | PR #24 DeepSeek findings fix (NUC3 2026-12-28)
-575789a6723f2536534ec038c08bf60cf717d3a902f9fc01ab828ba216428ff1     22020  plugins/hermes-wake/tests/test_wake_signals.py  | PR #1 squash (NUC2 job 20261226-014635-o-27f32d4a80ef-p1s1)
-54a1e9ed4b9c06d68205c83f647b8a75f280f61d1f7c0d8be0f721d8e7bef3ba     17766  plugins/hermes-wake/tests/test_wake_speed.py  | PR #15 speed/wake-turn-path (NUC3 job 20261226-123612-o-a6a16f3cf57c-p1s2r1)
-03e61463962c26ba11f0ec949d9e4c77ce8d4cb7a312f7d8e9bbba129c6f51a5     70193  plugins/hermes-wake/wake_engine.py  | origin/main 8100b44 (main moved; file unchanged by PR #24)
+961760b71eef19b9003be29ab92c6619add3ad4a82bd4fb219fa34a26f75f7c6     26225  plugins/hermes-wake/tests/test_wake_signals.py  | PR #1 squash (NUC2 job 20261226-014635-o-27f32d4a80ef-p1s1)
+49862985752450a901edc8deaec5aea9da44c8ff15c8b6a4602d3266e3550e27     19576  plugins/hermes-wake/tests/test_wake_speed.py  | PR #15 speed/wake-turn-path (NUC3 job 20261226-123612-o-a6a16f3cf57c-p1s2r1)
+9b88f1cbf9d522ea9ef7ab63fdd0d4e635691f624aceb02a1bdc8e2e71c208c0     71447  plugins/hermes-wake/wake_engine.py  | origin/main 8100b44 (main moved; file unchanged by PR #24)
 74a1a1e74693cbc7c83ffe24477125a959d316d516a8905ca2d83cf648cc7447     50464  plugins/hermes-wake/wake_note.py  | NUC2:C:/hermes/home/plugins/hermes-wake
-6fb98faf4d62c8500031d04804dd93ccd5068dfa4df24b09bb7216125e40e74b     16506  plugins/hermes-wake/wake_signals.py  | PR #1 squash (NUC2 job 20261226-014635-o-27f32d4a80ef-p1s1)
+5e153ca9144ac57282831b8d76d90f6e2410505154da4cc4a1464c5a32f7985f     17228  plugins/hermes-wake/wake_signals.py  | PR #1 squash (NUC2 job 20261226-014635-o-27f32d4a80ef-p1s1)
 7d7acf9d9d675a1b5a9dddf43b51aa29985f4d7e783550d4c99975359574d7cb      8326  plugins/refusal-router/README.md  | NUC2:C:\hermes\home\plugins\refusal-router
 00ad1ae898d759fa77a11e925edb19fa4d5e7ffcc709fac6709edf5e23f2aa3e    104939  plugins/refusal-router/__init__.py  | NUC2:C:\hermes\home\plugins\refusal-router
 43c88368b6c9bc5a4a5290da93aa45e2bc7fcf6fb5cea98d7e69f7deea467a8c       856  plugins/refusal-router/plugin.yaml  | NUC2:C:\hermes\home\plugins\refusal-router
