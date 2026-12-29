@@ -137,7 +137,9 @@ The phrases are: "something went wrong" for a problem or failed step, "I am fixi
 fix started, "it is fixed", "a pull request was reviewed", "a pull request went through" (only
 the word merged), "a pull request is blocked". Only finished outcomes count, so "needs",
 "pending", "requested" and "will be" lines stay empty. Job handoff and result nudges produce no
-Boss event line and the prompt then allows an [SILENT] reply. The repeat marker also hashes the
+Boss event line and the prompt then allows an [SILENT] reply only when no actionable items
+exist; when actionable items exist the prompt forbids [SILENT] and asks for the action first.
+The repeat marker also hashes the
 normalized snapshot, so two different states that share the same change text both fire. When
 more than three phrases apply, failures and fixes are kept first. Tests:
 `tests/test_wake_event_report.py`

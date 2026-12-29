@@ -1732,6 +1732,14 @@ class WakeEngine:
                 "- Required plain line (no ids, no paths, no costs, no token counts, no raw report text): "
                 f"{boss_line}\n"
             )
+        elif actionable:
+            # Actionable work must never be silenced by the no-event-line wording.
+            tell = (
+                f"{tell_no}) TELL BOSS NOW:\n"
+                f"- This wake fired because: {progress}.\n"
+                "- No Boss event line this wake: no required event line. Do the actionable work above "
+                f"first, then reply with one short plain line saying what you did. Do NOT reply {SILENT}.\n"
+            )
         else:
             tell = (
                 f"{tell_no}) TELL BOSS NOW:\n"

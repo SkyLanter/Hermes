@@ -119,6 +119,69 @@ class ActionableWakeTest(unittest.TestCase):
         self.assertNotIn("ACTIONABLE ITEMS", prompt)
         self.assertIn("reply exactly [SILENT]", prompt)
 
+    def test_actionable_with_no_boss_event_line_never_says_reply_exactly_silent(self):
+        e = self.engine()
+        e.poll()
+        self.now[0] += 120
+        snap = e._ensure_fields(e._collect_snapshot())
+        out = e._fire("timer", self.now[0], True, snapshot=snap,
+                      changes=["nudge:handoff:handoff-7.json"])
+        self.assertTrue(out["fired"])
+        self.assertEqual(out["boss_line"], "")
+        self.assertTrue(out["actionable"])
+        prompt = self.sink.calls[0][0]
+        self.assertIn("ACTIONABLE ITEMS", prompt)
+        self.assertIn("Do NOT reply [SILENT]", prompt)
+        self.assertNotIn("reply exactly [SILENT]", prompt)
+
+    def test_no_actionable_with_no_boss_event_line_still_replies_exactly_silent(self):
+        e = self.engine()
+        e.poll()
+        self.now[0] += 120
+        snap = e._ensure_fields(e._collect_snapshot())
+        out = e._fire("timer", self.now[0], True, snapshot=snap,
+                      changes=["fleet: line added: ok"])
+        self.assertTrue(out["fired"])
+        self.assertEqual(out["boss_line"], "")
+        self.assertEqual(out["actionable"], [])
+        prompt = self.sink.calls[0][0]
+        self.assertNotIn("ACTIONABLE ITEMS", prompt)
+        self.assertIn("reply exactly [SILENT]", prompt)
+
+    def test_actionable_without_event_line_is_not_repeat_suppressed(self):
+        e = self.engine()
+        e.poll()
+        snap = e._ensure_fields(e._collect_snapshot())
+        self.now[0] += 120
+        first = e._fire("timer", self.now[0], True, snapshot=snap,
+                        changes=["nudge:handoff:handoff-7.json"])
+        self.now[0] += 120
+        second = e._fire("timer", self.now[0], True, snapshot=snap,
+                         changes=["nudge:handoff:handoff-7.json"])
+        self.assertTrue(first["fired"])
+        self.assertTrue(second["fired"])
+        self.assertTrue(second["actionable"])
+
+    def test_new_actionable_change_fires_after_repeat_marker(self):
+        e = self.engine()
+        e.poll()
+        snap = e._ensure_fields(e._collect_snapshot())
+        self.now[0] += 120
+        first = e._fire("timer", self.now[0], True, snapshot=snap,
+                        changes=["prs.items.58.state: open -> merged"])
+        self.assertTrue(first["fired"])
+        self.now[0] += 120
+        repeat = e._fire("timer", self.now[0], True, snapshot=snap,
+                         changes=["prs.items.58.state: open -> merged"])
+        self.assertFalse(repeat["fired"])
+        self.assertEqual(repeat["suppressed"], "repeat_state")
+        self.now[0] += 120
+        fresh = e._fire("timer", self.now[0], True, snapshot=snap,
+                        changes=["prs.items.58.state: open -> merged",
+                                 "nudge:handoff:handoff-8.json"])
+        self.assertTrue(fresh["fired"])
+        self.assertTrue(fresh["actionable"])
+
     def test_classifier(self):
         self.assertEqual(E.actionable_items(["devices.devices.nuc2: on -> offline"]),
                          ["devices.devices.nuc2: on -> offline"])
