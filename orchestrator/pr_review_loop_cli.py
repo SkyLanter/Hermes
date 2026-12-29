@@ -3,7 +3,8 @@
 
 Invocation contract: docs/PR-REVIEW-LOOP.md.
 
-  python orchestrator/pr_review_loop_cli.py tick   --repo SkyLanter/Hermes --state <state.json> [--config <cfg.json>] [--prs 12,13,...]
+  python orchestrator/pr_review_loop_cli.py tick   --repo SkyLanter/Hermes --state <state.json> [--config <cfg.json>] [--prs 12,13,...] [--slots 4]
+  python orchestrator/pr_review_loop_cli.py watch  --repo SkyLanter/Hermes --state <state.json> [--config <cfg.json>] [--prs 12,13,...] [--slots 4] [--poll-seconds 2]
   python orchestrator/pr_review_loop_cli.py plan   --repo SkyLanter/Hermes [--prs 12,13,...]
   python orchestrator/pr_review_loop_cli.py status --state <state.json>
   python orchestrator/pr_review_loop_cli.py reset  --state <state.json> --pr 12
@@ -37,6 +38,7 @@ PROMPT_HEAD = (
     "----------\n"
 )
 DIFF_CAP = 180_000
+LIMIT_RE = re.compile(r"(?i)usage limit|5-hour limit|hit your limit|rate limit|rate_limit|too many requests|quota exceeded")
 
 
 class AdapterError(RuntimeError):
@@ -68,6 +70,9 @@ def default_config(script_dir):
     cfg["fix_timeout_s"] = 1800
     cfg["fix_commands"] = {}
     cfg["boss_login"] = "SkyLanter"  # only Boss's GitHub account can give Boss OK
+    cfg["review_slots"] = engine.DEFAULT_SLOTS
+    cfg["limit_cooldown_s"] = 18000
+    cfg["limit_fallback_reviewer"] = ""  # optional key in cfg["reviewers"] used when the primary reviewer hits a limit
     rv_path = Path(script_dir) / "reviewer.json"
     if rv_path.exists():
         try:
@@ -153,6 +158,18 @@ class LiveAdapters:
         return rv
 
     def review(self, reviewer, number, sha, pr):
+        res = self._review_once(reviewer, number, sha, pr)
+        if res.get("verdict") != "limit":
+            return res
+        fb = str(self.cfg.get("limit_fallback_reviewer") or "").strip().lower()
+        if fb and fb != reviewer and fb in (self.cfg.get("reviewers") or {}):
+            alt = self._review_once(fb, number, sha, pr)
+            alt["fallback"] = True
+            alt["fallback_from"] = reviewer
+            return alt
+        return res
+
+    def _review_once(self, reviewer, number, sha, pr):
         rv = self._reviewer_settings(reviewer)
         diff = _gh(["pr", "diff", str(number), "--repo", self.repo], timeout=120)
         if len(diff) > DIFF_CAP:
@@ -198,8 +215,10 @@ class LiveAdapters:
         text = (p.stdout or "").strip()
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
         if p.returncode != 0 or not lines:
-            return {"verdict": "error", "sha": sha, "detail": text[-4000:],
-                    "why": f"reviewer exit {p.returncode}: {(p.stderr or '').strip()[:200]}"}
+            why = f"reviewer exit {p.returncode}: {(p.stderr or '').strip()[:200]}"
+            if LIMIT_RE.search(text + "\n" + (p.stderr or "")):
+                return {"verdict": "limit", "sha": sha, "detail": text[-4000:], "why": why}
+            return {"verdict": "error", "sha": sha, "detail": text[-4000:], "why": why}
         if lines[-1] == "REVIEW: PASS":
             return {"verdict": "pass", "sha": sha, "detail": text[-4000:]}
         if lines[-1] == "REVIEW: FIX":
@@ -287,10 +306,31 @@ def cmd_tick(args):
         raise ValueError("--repo is required")
     adapters = LiveAdapters(cfg["repo"], cfg)
     loop = engine.PrReviewLoop(args.state, adapters, cfg)
-    res = loop.tick(parse_prs(args.prs, cfg))
+    slots = engine.clamp_slots(getattr(args, "slots", None) or cfg.get("review_slots") or engine.DEFAULT_SLOTS)
+    if slots > 1:
+        res = loop.tick_parallel(parse_prs(args.prs, cfg), slots=slots)
+    else:
+        res = loop.tick(parse_prs(args.prs, cfg))
     blocked = [p["number"] for p in res["prs"] if p["status"] == "blocked"]
     res["blocked"] = blocked
     print(json.dumps(res, indent=2))
+    return 2 if blocked else 0
+
+
+def cmd_watch(args):
+    cfg = load_cfg(args)
+    if not cfg.get("repo"):
+        raise ValueError("--repo is required")
+    adapters = LiveAdapters(cfg["repo"], cfg)
+    slots = engine.clamp_slots(getattr(args, "slots", None) or cfg.get("review_slots") or engine.DEFAULT_SLOTS)
+    watcher = engine.ReviewWatcher(args.state, adapters, cfg, numbers=parse_prs(args.prs, cfg),
+                                   poll_seconds=float(getattr(args, "poll_seconds", 2.0) or 2.0), slots=slots)
+    started = watcher.run(max_seconds=getattr(args, "max_seconds", None))
+    loop = engine.PrReviewLoop(args.state, adapters, cfg)
+    status = loop.status()
+    blocked = [p["number"] for p in status["prs"] if p["status"] == "blocked"]
+    print(json.dumps({"ok": True, "slots": slots, "started": started, "blocked": blocked,
+                      "prs": status["prs"]}, indent=2))
     return 2 if blocked else 0
 
 
@@ -335,6 +375,15 @@ def main(argv=None):
     t.add_argument("--state", required=True, help="path to the JSON state file")
     t.add_argument("--config", default="", help="optional JSON config path")
     t.add_argument("--prs", default="", help="comma list; default: config priority_prs")
+    t.add_argument("--slots", type=int, default=0, help="parallel reviewer slots (default: config review_slots, 4)")
+    w = sub.add_parser("watch", help="poll for ready PRs and start each review immediately on a slot pool")
+    w.add_argument("--repo", default="")
+    w.add_argument("--state", required=True)
+    w.add_argument("--config", default="")
+    w.add_argument("--prs", default="")
+    w.add_argument("--slots", type=int, default=0, help="parallel reviewer slots (default: config review_slots, 4)")
+    w.add_argument("--poll-seconds", type=float, default=2.0, help="how often to check for ready PRs")
+    w.add_argument("--max-seconds", type=float, default=None, help="stop after this many seconds (default: run until all done)")
     p = sub.add_parser("plan", help="list open priority PRs (read-only)")
     p.add_argument("--repo", default="")
     p.add_argument("--config", default="")
@@ -348,6 +397,8 @@ def main(argv=None):
     try:
         if args.cmd == "tick":
             return cmd_tick(args)
+        if args.cmd == "watch":
+            return cmd_watch(args)
         if args.cmd == "plan":
             return cmd_plan(args)
         if args.cmd == "status":
