@@ -20,6 +20,7 @@ import review_loop_hook  # Auto-start the review loop for priority PRs (workflow
 import planner_speed  # Batch planner reads, short inbox backoff, tick timing (beside this file)
 import hyper_proactive  # hyper proactive round 2 (orchestrator side)
 import hyper_wire  # hyper active host loop wiring (PR #20): wake, routing order, workflow tick
+import self_heal  # self-healing tick: queue, gateways, blocked pieces, PR reviews, dispatcher log, goals
 DEFAULT_MANAGER = ["hermes", "chat", "-Q", "--provider", "custom:vercel", "-m", MODEL, "--reasoning", "max", "--reasoning", "max",
                    "--query-file", "{prompt_file}"]
 MAX_SUBAGENTS = 28  # 14 jobs per worker x 2 workers (NUC 2 + NUC 3); excess briefs wait in the queue until a worker has room
@@ -623,8 +624,9 @@ def read_json(p: Path, default=None, cache=None):
         return default
 
 
-def save_plan(root: Path, plan: dict, old=None, cache=None):
-    path = root / "orchestrator" / "plans" / f"{plan['work_id']}.json"
+def save_plan(root: Path, plan: dict, old=None, cache=None, path=None):
+    path = Path(path) if path is not None else root / "orchestrator" / "plans" / f"{plan['work_id']}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
     if old is None:
         old = read_json(path, {}, cache=cache) or {}
     seen = max(int(old.get("occurrence") or 0), int(plan.get("occurrence") or 0))
@@ -2564,6 +2566,50 @@ def piece_ready(plan: dict, b: dict, passed: dict) -> bool:
     return all(passed.get(s) for s in dep_stems(plan, b))
 
 
+def resume_route(root: Path, queue: Path, snapshots, log, reason: str = "", ctx=None) -> bool:
+    """Resume routing for the self-heal callback: re-run the live dispatch pass that advance()
+    uses (hyper_proactive.dispatch_ready) for every running plan and re-touch queued briefs so
+    the device-router picks them up again. Returns True once the re-trigger has run.
+
+    Uses the same guards as advance(): a fresh worker preflight every call (never a snapshot
+    health from earlier in the tick), the remaining shared slot allowance in ctx["budget"], and
+    it decrements that budget per dispatched brief so the shared cap holds across resumes too.
+    """
+    queued = 0
+    status_path = Path(queue).parent / "device-router-status.json"
+    for snap in snapshots or []:
+        plan, passed, write_brief = snap[0], snap[1], snap[2]
+        plan_path = snap[4] if len(snap) > 4 else None
+        if plan.get("state") != "running" or plan.get("hold"):
+            continue
+        try:
+            slots = (ctx or {}).get("budget")
+            health = (hyper_proactive.worker_preflight(status_path) if status_path.exists()
+                      else {"ok": True, "workers": [], "why": "no router status file; no slot limit"})
+            n = len(hyper_proactive.dispatch_ready(
+                plan, passed, queue, write_brief, slots=slots, health=health, now=_now(),
+                ready=lambda b, p=plan, ps=passed: piece_ready(p, b, ps), log=log))
+            if n:
+                # dispatch_ready marked the dispatched briefs queued=True in memory; persist the
+                # plan now so the next tick does not re-read queued=False and re-dispatch them.
+                save_plan(root, plan, path=plan_path)
+            queued += n
+            if ctx and ctx.get("budget") is not None:
+                ctx["budget"] = max(0, ctx["budget"] - n)
+        except Exception as e:
+            log(f"RESUME dispatch failed for {plan.get('work_id')}: {type(e).__name__}: {e}")
+    touched = 0
+    t = time.time()
+    for f in (sorted(Path(queue).glob("*.md")) if Path(queue).is_dir() else []):
+        try:
+            os.utime(f, (t, t))
+            touched += 1
+        except OSError:
+            pass
+    log(f"ROUTING resumed ({reason}): {queued} brief(s) dispatched, {touched} queued brief(s) re-signalled")
+    return True
+
+
 def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=None):
     """Queue the next due briefs and record finished or failed work.
 
@@ -2586,6 +2632,7 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
     index = find_folders(results_root, stems, cache=cache) if stems else {}
     review_cfg = review_settings(od, cache) if active else None
     queued_total = 0
+    dispatch_snapshots = []  # (plan, passed, write_brief, health) so resume can re-trigger dispatch
     for p, plan in active:
         prev = {"state": plan.get("state"), "occurrence": plan.get("occurrence")}  # for save_plan without re-reading
         review_gate.collect(plan, od / "reviews", stem_for, review_cfg)
@@ -2703,6 +2750,7 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
             n = len(hyper_proactive.dispatch_ready(
                 plan, passed, queue, _write_brief, slots=slots, health=health, now=_now(),
                 ready=lambda b: piece_ready(plan, b, passed), log=log))
+            dispatch_snapshots.append((plan, dict(passed), _write_brief, health, p))
             queued_total += n
             if ctx and ctx.get("budget") is not None:
                 ctx["budget"] = max(0, ctx["budget"] - n)
@@ -2739,6 +2787,13 @@ def advance(root: Path, queue: Path, results_root: Path, log, ctx=None, cache=No
 
     # Hyper active host tick: wake report, provider order and auto workflow over the live files.
     hyper_wire.host_tick(root, queue, results_root, log=log, now=time.time())
+    # Self-healing tick: inspect queue, both worker gateways, failed/blocked pieces, open PRs,
+    # dispatcher log and goals, then repair reversible failures (locks, intake, reviews, routing).
+    try:
+        self_heal.tick(root, queue, results_root, log=log, now=time.time(),
+                       resume=lambda reason: resume_route(root, queue, dispatch_snapshots, log, reason, ctx=ctx))
+    except Exception as e:
+        log(f"SELF-HEAL tick failed: {type(e).__name__}: {e}")
     return queued_total
 
 
