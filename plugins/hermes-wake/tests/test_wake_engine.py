@@ -177,6 +177,59 @@ class NudgeTest(EngineBase):
         # unchanged rescan is silent
         self.assertIsNone(e.poll())
 
+    def test_nudge_wake_carries_scan_change_and_saves_after_delivery(self):
+        import wake_signals as WS
+        now = [pt_ts(20, 0)]
+        calls = []
+        state = {"wake": False}
+        real_scan = WS.scan
+        real_save = WS.save_scan_state
+        import inspect
+        self.assertIn("save", inspect.signature(real_scan).parameters,
+                      "real wake_signals.scan must accept save= for peek scans")
+        self.assertTrue(callable(real_save), "real wake_signals.save_scan_state must exist")
+        self.assertGreaterEqual(len(inspect.signature(real_save).parameters), 2,
+                                "real save_scan_state must take (cfg, decision)")
+        saved = []
+        def fake_scan(cfg, now=None, save=True):
+            calls.append(save)
+            if state["wake"]:
+                return {"wake": True, "summary": "job_state: W-9 failed", "exempt": "broken",
+                        "signals": [{"type": "job_state", "milestone": True,
+                                     "text": "job_state: W-9 failed"}],
+                        "_state": {"results": "W-9 failed"}}
+            return {"wake": False, "summary": "", "signals": [], "_state": {}}
+        def fake_save(cfg, dec):
+            saved.append(dec)
+            return True
+        WS.scan = fake_scan
+        WS.save_scan_state = fake_save
+        try:
+            e = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
+                             snapshot_provider=lambda c: dict(self.snap), state_path=str(self.dir / "s.json"))
+            e.poll()
+            state["wake"] = True
+            e.nudge("boss_message:scan1", "hi")
+            now[0] += 1
+            out = e.poll()
+            self.assertTrue(out["fired"])
+            self.assertIn("job_state: W-9 failed", out["changes"])
+            self.assertIn("job_state: W-9 failed", self.sink.calls[-1][0])
+            self.assertEqual(calls[-1], False, "delivery must persist the scanned snapshot, not re-scan")
+            self.assertEqual(len(saved), 1, "scan state saved after delivery")
+            # failed delivery must not consume the scan milestone
+            state["wake"] = True
+            self.sink.ok = False
+            e.nudge("boss_message:scan2", "hi2")
+            now[0] += 1
+            fail = e.poll()
+            self.assertFalse(fail["fired"])
+            self.assertEqual(len(saved), 1, "failed delivery must not save scan state")
+        finally:
+            WS.scan = real_scan
+            WS.save_scan_state = real_save
+            self.sink.ok = True
+
     def test_result_nudge_fires(self):
         now = [pt_ts(20, 0)]
         e = E.WakeEngine(self.sink, cfg=self.cfg, clock=lambda: now[0], note_module=WN,
