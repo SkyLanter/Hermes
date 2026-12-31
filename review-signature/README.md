@@ -61,8 +61,10 @@ amend_trailer=False, jobs_md=None, ledger_path=LEDGER_PATH, run=None)`:
 - Ledger: `C:/AI/shared/review-ledger.jsonl`, append-only JSONL, one line per review, locked
   append. The lock names its host and pid: a same-host dead pid is broken at once; another
   host's lock is broken after 300 s. Malformed lines are skipped on read.
-- Dedupe key: `repo|sha12|reviewer_name|reviewer_model|verdict`. Same review twice is a no-op; a
-  new verdict, reviewer, model, repo or sha appends a new line.
+- Dedupe key: `repo|sha12|reviewer_name|reviewer_model|verdict|reviewed_at`. Same review twice
+  (same time) is a no-op; a new verdict, reviewer, model, repo, sha or later reviewed_at appends
+  a new line. Old 5-part keys (no `reviewed_at`) do not match new 6-part keys, so re-recording
+  an old review appends a duplicate row; harmless for tiering since the verdict is the same.
 - `reviewed_at` must carry a UTC offset; shapes with no seconds, fractional seconds or a space
   separator are normalized to `YYYY-MM-DDTHH:MM:SS+HH:MM` so the trailer always matches
   `^Reviewed-by: (?P<reviewer>.+?) (?P<model>\S+) (?P<at>...\d{2}:\d{2}:\d{2}(?:[+-]\d{2}:\d{2}|Z)) sha=(?P<sha12>[0-9a-f]{12}) verdict=(OK|FAIL)$`.
@@ -71,9 +73,13 @@ amend_trailer=False, jobs_md=None, ledger_path=LEDGER_PATH, run=None)`:
 - Pacific times use the US post-2007 DST rule (no tzdata dependency).
 - Re-review order: tier UNREVIEWED (no record for this sha, including stale: same PR reviewed
   at an older sha) by `committed_at` ascending, then FAIL oldest `reviewed_at` first, then OK
-  oldest first. Times compare as real instants across offsets. A change is FAIL if any
-  matching record at that sha is FAIL (both reviewers must say OK for OK); equal timestamps
-  pick the last ledger line; a change without a repo never matches a record.
+  oldest first. Times compare as real instants across offsets. The newest matching record per
+  reviewer at that sha (by `reviewed_at`, ties by ledger line) decides the tier: the tier is
+  FAIL if any reviewer's newest verdict is FAIL, so a same-reviewer corrected OK after an
+  earlier FAIL takes effect (DeepSeek FAIL then DeepSeek OK) while a later OK from a different
+  reviewer does not clear another reviewer's FAIL (DeepSeek FAIL then Sonnet OK stays FAIL); a
+  repeat verdict by the same reviewer at a new `reviewed_at` appends as its own ledger row. A
+  change without a repo never matches a record.
 - Ledger append is one binary write under the lock and repairs a missing final newline
   instead of gluing the new record onto the last line. `--ledger` is required on the CLI
   `add` command so a bare command can never write the live ledger. All free text in the PR

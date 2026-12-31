@@ -76,7 +76,7 @@ class RecordTests(Base):
         r = rec()
         self.assertEqual(r["sha12"], SHA[:12])
         self.assertEqual(r["schema"], "review-sig/1")
-        self.assertEqual(r["dedupe_key"], "SkyLanter/Hermes|%s|Opus|claude-opus-5-6|OK" % SHA[:12])
+        self.assertEqual(r["dedupe_key"], "SkyLanter/Hermes|%s|Opus|claude-opus-5-6|OK|%s" % (SHA[:12], r["reviewed_at"]))
         self.assertEqual(r["reviewed_at"], TS)
         self.assertEqual(r["source"], "NUC3")
 
@@ -236,13 +236,59 @@ class QueueTests(Base):
         out = rs.rereview_order([{"repo": "SkyLanter/Hermes", "sha12": SHA[:12], "pr_number": 4}], rows)
         self.assertEqual((out[0]["tier"], out[0]["verdict"]), ("FAIL", "FAIL"))
 
-    def test_any_fail_blocks_ok_tier(self):
-        a = rec(reviewer_name="Opus", verdict="OK")
-        b = rec(reviewer_name="DeepSeek", verdict="FAIL")
-        out = rs.rereview_order([{"repo": "SkyLanter/Hermes", "sha12": SHA[:12], "pr_number": 4}], [a, b])
-        self.assertEqual(out[0]["tier"], "FAIL")
+    def test_corrected_ok_after_fail_takes_effect(self):
+        """Same reviewer: DeepSeek FAIL then DeepSeek OK clears the tier."""
+        b = rec(reviewer_name="DeepSeek", reviewer_model="deepseek-v4.1-flash-1214", verdict="FAIL",
+                reviewed_at="2026-12-26T01:00:00-08:00")
+        a = rec(reviewer_name="DeepSeek", reviewer_model="deepseek-v4.1-flash-1214", verdict="OK",
+                reviewed_at="2026-12-26T01:20:13-08:00")
+        out = rs.rereview_order([{"repo": "SkyLanter/Hermes", "sha12": SHA[:12], "pr_number": 4}], [b, a])
+        self.assertEqual((out[0]["tier"], out[0]["verdict"]), ("OK", "OK"))
         out2 = rs.rereview_order([{"sha12": SHA[:12], "pr_number": 4}], [a])
         self.assertEqual(out2[0]["tier"], "UNREVIEWED")
+
+    def test_deepseek_fail_then_sonnet_ok_stays_fail(self):
+        """A later OK from a different reviewer never clears another reviewer's newest FAIL."""
+        d = rec(reviewer_name="DeepSeek", reviewer_model="deepseek-v4.1-flash-1214", verdict="FAIL",
+                reviewed_at="2026-12-26T01:00:00-08:00")
+        s = rec(reviewer_name="Sonnet", reviewer_model="claude-sonnet-5-6", verdict="OK",
+                reviewed_at="2026-12-26T01:20:00-08:00")
+        out = rs.rereview_order([{"repo": "SkyLanter/Hermes", "sha12": SHA[:12], "pr_number": 4}], [d, s])
+        self.assertEqual(out[0]["tier"], "FAIL")
+        self.assertEqual(out[0]["verdict"], "FAIL")
+        # Same reviewer corrected OK plus the other reviewer OK clears the tier.
+        d_ok = rec(reviewer_name="DeepSeek", reviewer_model="deepseek-v4.1-flash-1214", verdict="OK",
+                   reviewed_at="2026-12-26T01:30:00-08:00")
+        out2 = rs.rereview_order([{"repo": "SkyLanter/Hermes", "sha12": SHA[:12], "pr_number": 4}], [d, s, d_ok])
+        self.assertEqual(out2[0]["tier"], "OK")
+
+    def test_repeat_verdict_at_later_time_appends_and_decides_tier(self):
+        """FAIL -> OK -> FAIL for one reviewer keeps all rows; the last row wins."""
+        import tempfile
+        sql = os.path.join(tempfile.mkdtemp(), "ledger.jsonl")
+        for verdict, when in (("FAIL", "2026-12-26T01:00:00-08:00"), ("OK", "2026-12-26T01:10:00-08:00"),
+                              ("FAIL", "2026-12-26T01:20:00-08:00")):
+            res = rs.append_ledger(rec(verdict=verdict, reviewed_at=when), sql)
+            self.assertTrue(res["appended"], "a later verdict at a new time must append")
+        out = rs.rereview_order([{"repo": "SkyLanter/Hermes", "sha12": SHA[:12], "pr_number": 4}],
+                                rs.read_ledger(sql))
+        self.assertEqual((out[0]["tier"], out[0]["verdict"]), ("FAIL", "FAIL"))
+
+    def test_repeat_ok_after_fail_at_new_time_appends_and_clears(self):
+        import tempfile
+        sql = os.path.join(tempfile.mkdtemp(), "ledger.jsonl")
+        for verdict, when in (("OK", "2026-12-26T01:00:00-08:00"), ("FAIL", "2026-12-26T01:10:00-08:00"),
+                              ("OK", "2026-12-26T01:20:00-08:00")):
+            self.assertTrue(rs.append_ledger(rec(verdict=verdict, reviewed_at=when), sql)["appended"])
+        out = rs.rereview_order([{"repo": "SkyLanter/Hermes", "sha12": SHA[:12], "pr_number": 4}],
+                                rs.read_ledger(sql))
+        self.assertEqual((out[0]["tier"], out[0]["verdict"]), ("OK", "OK"))
+
+    def test_newest_fail_after_ok_stays_fail(self):
+        a = rec(reviewer_name="Opus", verdict="OK", reviewed_at="2026-12-26T01:00:00-08:00")
+        b = rec(reviewer_name="DeepSeek", verdict="FAIL", reviewed_at="2026-12-26T01:20:13-08:00")
+        out = rs.rereview_order([{"repo": "SkyLanter/Hermes", "sha12": SHA[:12], "pr_number": 4}], [a, b])
+        self.assertEqual((out[0]["tier"], out[0]["verdict"]), ("FAIL", "FAIL"))
 
     def test_current_sha_reviewed_is_not_stale(self):
         rows = [rec(reviewed_at="2026-12-20T10:00:00-08:00", commit_sha=SHA2),

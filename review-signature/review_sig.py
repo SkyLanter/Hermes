@@ -88,7 +88,7 @@ def validate(r):
             raise ValueError("%s must not contain '|'" % k)
     out["reviewed_at"] = parse_ts(out["reviewed_at"]).isoformat(timespec="seconds")
     out.update(schema=SCHEMA, pr_number=pr, sha12=sha[:12], notes=r.get("notes"), pr_url=r.get("pr_url"),
-               dedupe_key="%s|%s|%s|%s|%s" % (out["repo"], sha[:12], out["reviewer_name"], out["reviewer_model"], out["verdict"]))
+               dedupe_key="%s|%s|%s|%s|%s|%s" % (out["repo"], sha[:12], out["reviewer_name"], out["reviewer_model"], out["verdict"], out["reviewed_at"]))
     return {k: out[k] for k in FIELDS}
 
 
@@ -289,12 +289,25 @@ def rereview_order(changes, records=None):
                "reviewer_model": None, "verdict": None, "reviewed_at": None, "age_days": None,
                "stale": stale}
         if match:
-            show = max((m for m in match if m[2]["verdict"] == "FAIL"), key=lambda m: (m[0], m[1]),
-                       default=None) or max(match, key=lambda m: (m[0], m[1]))
-            latest = show[2]
+            # Take the newest row per reviewer (by reviewed_at, ties by ledger line). Under the
+            # two-review gate a FAIL from either reviewer sends the PR back, so the tier is FAIL
+            # if any reviewer's newest verdict is FAIL. A corrected OK after a FAIL only clears
+            # the tier for the same reviewer (DeepSeek FAIL then DeepSeek OK).
+            newest_by_reviewer = {}
+            for m in match:
+                who = m[2]["reviewer_name"]
+                if who not in newest_by_reviewer or (m[0], m[1]) > (newest_by_reviewer[who][0], newest_by_reviewer[who][1]):
+                    newest_by_reviewer[who] = m
+            newest = list(newest_by_reviewer.values())
+            fails = [m for m in newest if m[2]["verdict"] == "FAIL"]
+            if fails:
+                latest = max(fails, key=lambda m: (m[0], m[1]))[2]
+                row["tier"] = "FAIL"
+            else:
+                latest = max(newest, key=lambda m: (m[0], m[1]))[2]
+                row["tier"] = "OK"
             for k in ("reviewer_name", "reviewer_model", "verdict", "reviewed_at"):
                 row[k] = latest[k]
-            row["tier"] = "FAIL" if any(r["verdict"] == "FAIL" for _, _, r in match) else "OK"
             row["age_days"] = max(0, int((now - parse_ts(latest["reviewed_at"])).total_seconds() // 86400))
         out.append(row)
         src[id(row)] = c

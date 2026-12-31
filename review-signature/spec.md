@@ -36,7 +36,7 @@ One review = one JSON object. Field names are exact and fixed.
 | `source` | string | yes | actual hostname of the worker that recorded the review, e.g. `NUC3`. Default: `socket.gethostname()`. A caller may pass a more specific origin like `NUC3:orchestrator`, always starting with the hostname. |
 | `notes` | string or null | no | one short line, optional, no secrets. |
 | `pr_url` | string or null | no | PR URL when known. |
-| `dedupe_key` | string | yes (derived) | `repo + "|" + sha12 + "|" + reviewer_name + "|" + reviewer_model + "|" + verdict`, see 4.2. |
+| `dedupe_key` | string | yes (derived) | `repo + "|" + sha12 + "|" + reviewer_name + "|" + reviewer_model + "|" + verdict + "|" + reviewed_at`, see 4.2. |
 
 Validation rules enforced by `record()`:
 - `commit_sha` must be 40 lowercase hex chars; `sha12 = commit_sha[:12]`.
@@ -49,7 +49,7 @@ Validation rules enforced by `record()`:
 Example record:
 
 ```json
-{"schema":"review-sig/1","reviewer_name":"Opus","reviewer_model":"claude-opus-4-6","verdict":"OK","repo":"sassy-closet/shop","pr_number":42,"commit_sha":"3f9a1c0d2b7e4f5a6b8c9d0e1f2a3b4c5d6e7f80","sha12":"3f9a1c0d2b7e","reviewed_at":"2026-12-26T01:20:13-08:00","source":"NUC3","notes":null,"pr_url":null,"dedupe_key":"sassy-closet/shop|3f9a1c0d2b7e|Opus|claude-opus-4-6|OK"}
+{"schema":"review-sig/1","reviewer_name":"Opus","reviewer_model":"claude-opus-4-6","verdict":"OK","repo":"sassy-closet/shop","pr_number":42,"commit_sha":"3f9a1c0d2b7e4f5a6b8c9d0e1f2a3b4c5d6e7f80","sha12":"3f9a1c0d2b7e","reviewed_at":"2026-12-26T01:20:13-08:00","source":"NUC3","notes":null,"pr_url":null,"dedupe_key":"sassy-closet/shop|3f9a1c0d2b7e|Opus|claude-opus-4-6|OK|2026-12-26T01:20:13-08:00"}
 ```
 
 ## 4. Ledger
@@ -64,10 +64,11 @@ Example record:
 
 ### 4.2 Dedupe key
 
-Key = `repo` + `sha12` + `reviewer_name` + `verdict`, joined with a pipe: `"<repo>|<sha12>|<reviewer_name>|<reviewer_model>|<verdict>"`. `repo` was added after the independent review (F7) and `reviewer_model` after review round 2: without repo the same sha in two repos collided, and without model a different model under the same reviewer name silently reused the old record and attributed the signature to the wrong model. Time is deliberately NOT in the key. Behavior:
+Key = `repo` + `sha12` + `reviewer_name` + `reviewer_model` + `verdict` + `reviewed_at`, joined with a pipe: `"<repo>|<sha12>|<reviewer_name>|<reviewer_model>|<verdict>|<reviewed_at>"`. `repo` was added after the independent review (F7), `reviewer_model` after review round 2, and `reviewed_at` so a repeat verdict by the same reviewer at a later time appends as its own row. Behavior:
 - `append_ledger(record)` computes the key. If any existing line already has the same key, it is a no-op: it does not append and returns the existing record with `"appended": false`.
 - Otherwise it appends and returns the written record with `"appended": true`.
-- The same sha reviewed again by the same reviewer with a changed verdict has a new key (different verdict) and is appended as a new line. Review by a different reviewer is a new key. A re-review by the same reviewer with the same verdict at a later time is deduped and NOT appended; to force a fresh timestamp the caller must change reviewer_name or verdict, or keep a separate record outside the ledger. This is the stated tradeoff of the brief's dedupe key.
+- The same sha reviewed again by the same reviewer with a changed verdict has a new key (different verdict) and is appended as a new line. Review by a different reviewer is a new key. A re-review by the same reviewer with the same verdict at a later time has a new `reviewed_at`, so it also appends as a new line; only an exact repeat (same reviewer, verdict and `reviewed_at`) is a no-op. The newest matching row per reviewer at a sha decides the tier (see 6.3).
+- Migration note: the key format changed from a 5-part key (no `reviewed_at`) to the current 6-part key. Existing ledger lines written with the old 5-part key will not match newly computed 6-part keys, so re-recording an old review appends a duplicate row instead of deduping. This is harmless for tiering because the duplicate carries the same verdict and reviewer, and the newest row per reviewer still decides the tier. No rewrite of old lines is needed; the ledger stays append-only.
 
 ## 5. Visible signature formats
 
@@ -143,8 +144,8 @@ A record matches a change when `record.repo == change.repo` and `record.sha12 ==
 ### 6.3 Sort rules (highest priority first)
 
 1. Tier 0, UNREVIEWED: no matching record at all, or only STALE records (reviewed an older sha, current sha never reviewed). Sorted inside the tier by `committed_at` ascending (oldest unreviewed change first); missing `committed_at` sorts last inside the tier; tiebreak `sha12` ascending then `repo` ascending.
-2. Tier 1, FAIL: any matching record at the current sha has `verdict == FAIL` (both reviewers must say OK for a change to be OK). Sorted by the latest FAIL record's `reviewed_at` ascending (oldest failure first); tiebreak `sha12` ascending then `repo`.
-3. Tier 2, OK: matching records exist and none is FAIL. Sorted by the latest matching record's `reviewed_at` ascending (oldest signed off first, so Boss re-reviews the oldest signature first); tiebreak `sha12` ascending then `repo`. On equal `reviewed_at` values the last ledger line wins. A change with no `repo` never matches a record.
+2. Tier 1, FAIL: take the newest matching record per reviewer at the current sha (by `reviewed_at`, ties by ledger line), then the tier is FAIL if any reviewer's newest verdict is FAIL. A corrected OK after a FAIL clears the tier only for the same reviewer (DeepSeek FAIL then DeepSeek OK); a later OK from a different reviewer (DeepSeek FAIL then Sonnet OK) stays FAIL. Sorted by the latest FAIL record's `reviewed_at` ascending (oldest failure first); tiebreak `sha12` ascending then `repo`.
+3. Tier 2, OK: no reviewer's newest matching record at the current sha is FAIL (every reviewer's newest verdict is OK). Sorted by the latest matching record's `reviewed_at` ascending (oldest signed off first, so Boss re-reviews the oldest signature first); tiebreak `sha12` ascending then `repo`. On equal `reviewed_at` values the last ledger line wins. A change with no `repo` never matches a record.
 
 Each output row carries: `rank` (1-based), `tier` (`UNREVIEWED` | `FAIL` | `OK`), `repo`, `pr_number`, `sha12`, `title`, `status`, `reviewer_name`, `reviewer_model`, `verdict` (null for unreviewed), `reviewed_at` (null for unreviewed), `age_days` (whole days from `reviewed_at` to now, null when unreviewed), `stale` (bool).
 
@@ -205,14 +206,14 @@ Module `review_sig` (Python), constant `LEDGER_PATH = "C:/AI/shared/review-ledge
 ## 9. Tests the implementation pieces must include
 
 1. `record()` rejects bad verdict, bad sha length, naive timestamp; computes `sha12` and `dedupe_key` correctly.
-2. `append_ledger()` on a temp file: first append writes one line; same sha12+reviewer+verdict second call is a no-op (`appended: false`); changed verdict appends; changed reviewer appends; each line is valid JSON.
+2. `append_ledger()` on a temp file: first append writes one line; same sha12+reviewer+verdict+reviewed_at second call is a no-op (`appended: false`); changed verdict, changed reviewer, or a later `reviewed_at` appends; each line is valid JSON.
 3. `read_ledger()` returns records in order; missing file returns `[]`; malformed lines are skipped without crashing; a UTF-8 BOM does not drop the first line.
 4. `trailer_line()` matches the regex in 5.1 for both OK and FAIL and round-trips back to fields.
 5. `pr_comment_block()` contains reviewer, model, verdict, sha12, full sha, time with offset, source.
 6. `rereview_order()` places UNREVIEWED first (including stale-sha changes), then FAIL oldest `reviewed_at` first, then OK oldest `reviewed_at` first; ties break deterministically.
 7. `render_queue()` output matches the column layout and the summary counts equal the row counts.
 8. `publish_review(dry_run=True)` writes no files and makes no git or gh calls (asserted with a fake runner that records zero calls); returns the three payloads and `"applied": false`. `dry_run=False` covers the comment, marker-commit trailer and JOBS.md writers with a fake runner, including duplicate suppression, the failed comment pre-check and the master refusal.
-9. Ledger append repairs a missing final newline; equal timestamps pick the last line; any FAIL at the current sha keeps the change in the FAIL tier; `append_trailer` rejects a line with a trailing newline; notes mentions in the PR comment are neutralized; the CLI `add` without `--ledger` exits.
+9. Ledger append repairs a missing final newline; equal timestamps pick the last line; the newest record per reviewer at the current sha decides the tier (any reviewer's newest FAIL keeps the tier FAIL, and a same-reviewer corrected OK clears it) and a repeat verdict at a new reviewed_at appends; `append_trailer` rejects a line with a trailing newline; notes mentions in the PR comment are neutralized; the CLI `add` without `--ledger` exits.
 
 ## 10. Out of scope and safety
 
