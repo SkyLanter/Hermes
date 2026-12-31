@@ -1,0 +1,11 @@
+--- a/gateway/run_turn.py
++++ b/gateway/run_turn.py
+@@ -240,6 +240,8 @@
+                 _quick_key, run_generation, _run_start_session_id, _platform_name, _msg_start_time,
+                 persist_user_display_kind=prepared.persist_user_display_kind,
+                 reply_expected=event.reply_expected,
++                inbound_text=message_text,
++                is_internal=bool(getattr(event, "internal", False)),
+             )
+             if _intentional_silence:
+                 self._hmwa_pause_typing_after_silence(event, source)

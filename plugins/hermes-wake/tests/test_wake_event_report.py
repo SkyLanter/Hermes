@@ -226,5 +226,124 @@ class EventReportTest(B.EngineBase):
         self.assertEqual(parts2[1], "something is blocked")
 
 
+GUARD_DIR = ROOT.parents[1] / "patches" / "hermes-agent" / "wake-boss-line-delivery"
+if str(GUARD_DIR) not in sys.path:
+    sys.path.insert(0, str(GUARD_DIR))
+import wake_line_guard as G  # noqa: E402
+
+
+class DeliveryToChatTest(B.EngineBase):
+    """End-to-end from the wake prompt to the chat send through the gateway guard."""
+
+    def engine_for(self, sink, now, state_path=None):
+        return E.WakeEngine(sink, cfg=self.cfg, clock=lambda: now[0], note_module=B.WN,
+                            snapshot_provider=lambda c: dict(self.snap),
+                            state_path=str(state_path or (self.dir / "delivery-state.json")))
+
+    def _deliver_through_guard(self, prompt, model_reply, intentional_silence):
+        """Model the gateway delivery seam: the wake prompt is the CURRENT inbound text and
+        history holds only earlier turns, so the guard reads it from inbound_text."""
+        sends = []
+        verdict = G.apply_wake_line_guard(prompt, model_reply, intentional_silence,
+                                          is_internal=True)
+        response, silent = verdict if verdict is not None else (model_reply, intentional_silence)
+        if not silent and response:
+            sends.append(response)
+        return sends
+
+    def test_10_changed_state_reply_silent_token_still_sends_line_once(self):
+        prompts = []
+        now = [B.pt_ts(20, 0)]
+        self.snap["prs"] = {"items": [{"number": 58, "state": "open"}]}
+
+        def wake_sink(prompt, meta):
+            prompts.append(prompt)
+            return True
+
+        e = self.engine_for(wake_sink, now)
+        e.poll()
+        self.snap["prs"] = {"items": [{"number": 58, "state": "merged"}]}
+        now[0] += 300
+        out = e.poll()
+        self.assertTrue(out["fired"])
+        self.assertIn("WAKE_BOSS_LINE: a pull request went through", prompts[0])
+        # The hidden wake turn ends with the silence token: the line still goes out, once.
+        sends = self._deliver_through_guard(prompts[0], "[SILENT]", True)
+        self.assertEqual(sends, ["a pull request went through"])
+        self.assertEqual(len(sends), 1)
+
+    def test_11_unchanged_state_sends_nothing_even_if_model_writes_a_line(self):
+        now = [B.pt_ts(20, 0)]
+        e = self.engine_for(self.sink, now)
+        e.poll()
+        prompt = e._build_prompt("timer", now[0], None, "", {}, [], "")
+        self.assertIn("WAKE_BOSS_LINE: NONE", prompt)
+        self.assertEqual(self._deliver_through_guard(prompt, "a pull request went through", False), [])
+        # and the unchanged timer never even calls the wake sink
+        now[0] += 300
+        out = e.poll()
+        self.assertFalse(out["fired"])
+        self.assertEqual(len(self.sink.calls), 0)
+
+    def test_12_non_timer_path_does_not_repeat_unchanged_line(self):
+        now = [B.pt_ts(20, 0)]
+        e = self.engine_for(self.sink, now)
+        e.poll()
+        snap = dict(self.snap, prs={"items": [{"number": 58, "state": "merged"}]})
+        changes = ["prs.58.state: open -> merged"]
+        first = e._fire("nudge:ev-1", now[0] + 60, False, snapshot=snap, changes=changes,
+                        event_id="ev-1")
+        self.assertTrue(first["fired"])
+        self.assertEqual(first["boss_line"], "a pull request went through")
+        # A new nudge event with the same unchanged state still wakes for its own work,
+        # but Boss is not told the same line again.
+        second = e._fire("nudge:ev-2", now[0] + 120, False, snapshot=snap, changes=changes,
+                         event_id="ev-2")
+        self.assertTrue(second["fired"])
+        self.assertEqual(second["boss_line"], "")
+        prompt2 = self.sink.calls[1][0]
+        self.assertIn("WAKE_BOSS_LINE: NONE", prompt2)
+
+    def test_13_real_snapshot_producer_and_second_different_pr_merge(self):
+        """Changes come from the real SmartFilter snapshot diff, not hand-made strings."""
+        now = [B.pt_ts(20, 0)]
+        self.snap["prs"] = {"items": [{"number": 58, "state": "open", "review_state": "none"}]}
+        e = self.engine_for(self.sink, now)
+        e.poll()
+        # PR 58 merges: real producer diff feeds boss_event_line
+        self.snap["prs"] = {"items": [{"number": 58, "state": "merged", "review_state": "approved"}]}
+        now[0] += 300
+        first = e.poll()
+        self.assertTrue(first["fired"])
+        self.assertEqual(first["boss_line"], "a pull request went through")
+        self.assertIn("prs.items:", " ".join(first["changes"]))
+        # A second, different PR merges later: a fresh line is emitted even though the
+        # phrase is the same and PR 58 is still merged.
+        self.snap["prs"] = {"items": [
+            {"number": 58, "state": "merged", "review_state": "approved"},
+            {"number": 110, "state": "merged", "review_state": "approved"},
+        ]}
+        now[0] += 300
+        second = e.poll()
+        self.assertTrue(second["fired"])
+        self.assertEqual(second["boss_line"], "a pull request went through")
+        self.assertTrue(any("110" in c for c in second["changes"]), second["changes"])
+        self.assertNotEqual(second["changes"], first["changes"])
+        self.assertEqual(self.sink.calls[1][0].count("WAKE_BOSS_LINE: a pull request went through"), 1)
+
+    def test_14_silence_token_reply_on_no_line_wake_is_silent(self):
+        now = [B.pt_ts(20, 0)]
+        e = self.engine_for(self.sink, now)
+        prompt = e._build_prompt("timer", now[0], None, "", {}, [], "")
+        self.assertEqual(self._deliver_through_guard(prompt, "[SILENT]", True), [])
+
+    def test_15_normal_message_after_a_wake_is_never_replaced_or_blanked(self):
+        """Prior wake prompts live in history; a later user turn must pass through untouched."""
+        self.assertIsNone(G.apply_wake_line_guard(
+            "hey, what is the status?", "all good", False, is_internal=False))
+        self.assertIsNone(G.apply_wake_line_guard(
+            "hey, what is the status?", "all good", False, is_internal=True))
+
+
 if __name__ == "__main__":
     unittest.main()

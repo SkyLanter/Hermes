@@ -153,8 +153,8 @@ Every fired wake still must tell Boss something, even when he did not ask:
   nudge event pending (keeping the event's original kind), returns `suppressed: delivery_failed`
   with `delivery_error` and `retry_in`, and retries with a doubling backoff from
   `delivery_retry_seconds` (60 s, 120 s, 240 s, capped at 900 s). `CtxHost` records
-  `last_error` and `refused` when a core lacks the hidden seam instead of treating the wake as
-  delivered.
+  `last_error` and `refused` when the core refuses the injection, and `fallback_injections`
+  when the core takes no `hidden` keyword and the plain plugin injection was used.
 - `tests/test_wake_progress.py` is a contract test: its simulated wake turn reads the
   progress point from the prompt and echoes it, and the test asserts the prompt requires one
   plain line, forbids `[SILENT]` on that turn, and emits the line.
@@ -164,3 +164,49 @@ Every fired wake still must tell Boss something, even when he did not ask:
 The RESULTS headings cache in `FileNudgeSource` keys on `(mtime_ns, size)`. A same-length
 rewrite that lands inside one filesystem timestamp tick could be missed; the inbox scan is
 deliberately not cached so a new handoff always fires on the next poll.
+
+## Fix round 1 (reviewer notes): guaranteed delivery to chat
+
+Delivery no longer depends on the hidden turn repeating the line:
+
+- Prompt: `_build_prompt` writes `WAKE_BOSS_LINE: <plain line>` on its own line (or
+  `WAKE_BOSS_LINE: NONE` when the wake has no Boss line). The required-line wording stays and
+  now says the gateway sends the exact line after the turn even if the reply is `[SILENT]`.
+- Core guard (`patches/hermes-agent/wake-boss-line-delivery/`): `wake_line_guard.py` +
+  `gateway_turn_persistence.patch` + `gateway_run_turn.patch` +
+  `gateway_run_turn_runner.patch` run at the gateway delivery seam
+  (`_hmwa_shape_agent_response`). The guard reads the turn's CURRENT inbound text
+  (`prepared.message_text` passed as `inbound_text`) and the event's `internal` flag, never
+  `history` (history is the transcript from before this message, so it lacks the current
+  wake prompt and can hold an older wake prompt). Only an internal turn whose inbound text
+  starts with `[WAKE ` is touched. A wake with a required line delivers exactly that line
+  once (silent `[SILENT]`, empty, altered or exact reply), a wake with no line sends
+  nothing, and a later normal user message is untouched. Streaming is skipped for wake
+  prompts so the hidden turn cannot send text before the guard runs. The root cause quotes
+  of the installed core (silence tokens dropped for machinery turns, `inject_message`
+  without a `hidden` keyword, current message not in history) and the dry-run evidence are
+  in that folder's `README.md`, `EVIDENCE-NUC2.md` (round 1) and
+  `EVIDENCE-NUC3-ROUND2.md` (round 2).
+- Live core compatibility: `CtxHost.inject_hidden` tries `hidden=True`; on the installed core
+  (1.0.6+, no `hidden` keyword) it falls back to the plain plugin injection, which the gateway
+  runs as an internal machinery event (`gateway/run_plugin_injection.py` `internal=True`),
+  not a visible user line. `fallback_injections` counts those calls; `refused` still counts
+  real host failures.
+- Repeat suppression: the marker now hashes the change set and normalized snapshot only (not
+  the nudge event id). A timer with an unchanged state is suppressed (`repeat_state`); a
+  non-timer nudge with the same unchanged state still wakes for its own work but carries
+  `boss_line` empty (`WAKE_BOSS_LINE: NONE`). Only a delivered Boss line advances
+  `last_report_marker`, so a silent wake never hides the next real line. A second, different
+  PR merging changes both the change set and the snapshot hash and emits a fresh line.
+- Event producers: PR reviewed/merged/blocked come from `SmartFilter.diff` over the watcher
+  `prs` snapshot (collector or builtin snapshot); placeholders for PR values are
+  `prs.<field>: old -> new` and `prs.items: [old json -> new json]`. Problem / fix started /
+  fixed come from the same snapshot diff on job/PR state values and from the engine's
+  `quiet_exemption:broken` tag (quiet-hours broken check). `tests/test_wake_event_report.py`
+  test_13 runs a real `SmartFilter` snapshot diff (open PR to merged, then a second PR 110
+  merged) through `poll()` to the emitted line.
+- Tests: `tests/test_wake_event_report.py` now has 14 tests including `DeliveryToChatTest`
+  test_10 (changed state ending in `[SILENT]` still sends the line exactly once), test_11
+  (unchanged state sends nothing), test_12 (non-timer does not repeat), test_13 (real
+  producer + second different PR), test_14 (silent reply on a no-line wake).
+

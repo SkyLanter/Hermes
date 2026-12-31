@@ -1489,19 +1489,25 @@ class WakeEngine:
         progress = boss_progress_line(changes)
         boss_line = boss_event_line(changes)
         state_key = stable_hash(normalize(snapshot)) if snapshot else ""
-        marker = report_marker(changes, event_id, state=state_key)
-        if is_timer and boss_line and marker and marker == self.last_report_marker:
-            # Event-driven: the timer state did not change since the last delivered line.
-            # Nudge and restart wakes are keyed by their own event id and never suppressed here.
-            self.filter.commit(snapshot)
-            res = {"fired": False, "reason": reason, "suppressed": "repeat_state",
-                   "changes": list(changes), "at": fmt_pt(now), "note_status": note_status,
-                   "injected": False, "hidden": True, "progress_line": progress,
-                   "boss_line": boss_line, "sink_calls": self.sink_calls}
-            self.history.append(dict(res))
-            self._save_state()
-            return res
-        prompt = self._build_prompt(reason, now, note, note_status, snapshot, changes, results)
+        # The reported-state marker names the state and the change set only, never the nudge
+        # event id, so a new nudge with the same unchanged state cannot repeat the same line.
+        marker = report_marker(changes, state=state_key)
+        if boss_line and marker and marker == self.last_report_marker:
+            if is_timer:
+                # Event-driven: the timer state did not change since the last delivered line.
+                self.filter.commit(snapshot)
+                res = {"fired": False, "reason": reason, "suppressed": "repeat_state",
+                       "changes": list(changes), "at": fmt_pt(now), "note_status": note_status,
+                       "injected": False, "hidden": True, "progress_line": progress,
+                       "boss_line": boss_line, "sink_calls": self.sink_calls}
+                self.history.append(dict(res))
+                self._save_state()
+                return res
+            # Non-timer path (nudge/restart): the wake still runs for its own work, but Boss is
+            # not told the same state twice.
+            boss_line = ""
+        prompt = self._build_prompt(reason, now, note, note_status, snapshot, changes, results,
+                                    boss_line=boss_line)
         meta = {"hidden": True, "reason": reason, "changes": list(changes),
                 "progress_line": progress, "boss_line": boss_line,
                 "at": datetime.fromtimestamp(now, self.tz).isoformat(timespec="seconds")}
@@ -1557,7 +1563,10 @@ class WakeEngine:
             self._save_scan(nudge_scan)  # persist the snapshot this wake delivered, no re-read
         self.guard.record_wake(now)
         self.last_note_hash = self.notes.note_hash(note)
-        self.last_report_marker = marker
+        if boss_line:
+            # Only a delivered Boss line advances the reported-state marker, so a silent wake
+            # or an empty-line event never hides the next real line.
+            self.last_report_marker = marker
         res = {"fired": True, "reason": reason, "suppressed": None, "changes": changes,
                "at": fmt_pt(now), "note_status": note_status, "injected": ok,
                "hidden": True, "note_written": note_write, "progress_line": progress,
@@ -1577,9 +1586,11 @@ class WakeEngine:
         limit = int(self.cfg["max_note_chars"])
         return body[-limit:] if len(body) > limit else body
 
-    def _build_prompt(self, reason, now, note, note_status, snapshot, changes, results):
+    def _build_prompt(self, reason, now, note, note_status, snapshot, changes, results,
+                      boss_line=None):
         progress = boss_progress_line(changes)
-        boss_line = boss_event_line(changes)
+        if boss_line is None:
+            boss_line = boss_event_line(changes)
         change_text = "\n".join("- " + str(c) for c in changes) if changes else "NO CHANGE since the last wake."
         hype = next((str(c) for c in changes if str(c).startswith("Hyper: ")), "")
         if hype:
@@ -1601,9 +1612,14 @@ class WakeEngine:
             "(keep Boss's priorities and all task details).\n"
             "5) TELL BOSS NOW (required, do not wait to be asked):\n"
             f"- This wake fired because: {progress}.\n"
+            # Machine-readable line the gateway's wake_line_guard reads at the delivery seam
+            # (patches/hermes-agent/wake-boss-line-delivery). It sends this exact line once
+            # even if the reply below is silent, empty or altered.
+            f"WAKE_BOSS_LINE: {boss_line or 'NONE'}\n"
             + (f"- Open your reply with ONE short plain line to Boss about what changed or what you did "
                "(a merge, a verdict, a block, queue movement), in your own words. Plain words only: no ids, "
-               "no file paths, no costs, no lists. When a required plain line is given below, use it exactly.\n"
+               "no file paths, no costs, no lists. When a required plain line is given below, use it exactly. "
+               f"The gateway sends this exact line after this turn even if you reply {SILENT}.\n"
                f"- Never reply {SILENT}, never end with {SILENT}, and never stay silent on this wake.\n"
                f"- Required plain line (no ids, no paths, no costs, no token counts, no raw report text): "
                f"{boss_line}\n" if boss_line else

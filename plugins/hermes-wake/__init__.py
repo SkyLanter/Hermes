@@ -58,11 +58,14 @@ def _msg_event_id(text):
 
 
 class CtxHost:
-    """Only hidden delivery. No visible fallback: an older core without hidden=True refuses."""
+    """Hidden delivery only. Tries hidden=True; on a core without that keyword (1.0.6+),
+    falls back to the plain plugin injection, which the gateway runs as an internal
+    machinery event (internal=True), not a user line. No visible post_message anywhere."""
 
     def __init__(self, ctx):
         self.ctx = ctx
         self.refused = 0
+        self.fallback_injections = 0
         self.last_error = ""
 
     def inject_hidden(self, text):
@@ -74,11 +77,25 @@ class CtxHost:
             else:
                 ok = bool(self.ctx.inject_message(text, hidden=True))
         except TypeError:
-            # Core without the hidden seam: refuse cleanly and say why, so the engine can
-            # report delivery_failed and retry instead of treating the wake as delivered.
-            self.refused += 1
-            self.last_error = "core inject_message does not accept hidden=True"
-            return False
+            # Installed cores since 1.0.6 schedule plugin injection as an internal machinery
+            # event (gateway/run_plugin_injection.py: MessageEvent(internal=True)) and do not
+            # take a hidden keyword. Fall back to the plain call so the wake turn still runs
+            # as a hidden machinery turn instead of being refused forever.
+            try:
+                if key:
+                    ok = bool(self.ctx.inject_message(text, session_key=key))
+                else:
+                    ok = bool(self.ctx.inject_message(text))
+            except Exception as exc:
+                self.refused += 1
+                self.last_error = type(exc).__name__
+                return False
+            if not ok:
+                self.refused += 1
+                self.last_error = "host did not accept the plain plugin injection"
+                return False
+            self.fallback_injections += 1
+            return True
         except Exception as exc:
             # Any other host error is a refusal too, with its own cause recorded.
             self.refused += 1

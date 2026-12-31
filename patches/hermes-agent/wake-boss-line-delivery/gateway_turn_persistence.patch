@@ -1,0 +1,29 @@
+--- a/gateway/run_turn_persistence.py
++++ b/gateway/run_turn_persistence.py
+@@ -104,6 +104,8 @@
+         _quick_key, run_generation, _run_start_session_id, _platform_name, _msg_start_time,
+         persist_user_display_kind: Optional[str] = None,
+         reply_expected: Optional[bool] = None,
++        inbound_text: Optional[str] = None,
++        is_internal: bool = False,
+     ):
+         """Turn the raw agent result into the outbound text: sentinel/silence handling, response
+         logging, resume-pending clear, empty-response normalization, and identity-guarded
+@@ -191,6 +193,17 @@
+             if automatic_notices_allowed(source):
+                 response = _normalize_empty_agent_response(agent_result, response, history_len=len(history))
+             response = _sanitize_gateway_final_response(source.platform, response)
++
++        # Wake turns: send the required Boss line from code so a silent ([SILENT]), empty or
++        # altered model reply still reaches the chat exactly once; a wake with no line never
++        # sends. The guard reads this turn's current inbound text and internal flag, never
++        # history: history is the transcript from BEFORE this message, so the wake prompt is
++        # only in inbound_text (an old wake prompt in history must not touch a later turn).
++        from wake_line_guard import apply_wake_line_guard
++        _wake_verdict = apply_wake_line_guard(inbound_text, response, _intentional_silence,
++                                              is_internal=bool(is_internal))
++        if _wake_verdict is not None:
++            response, _intentional_silence = _wake_verdict
+ 
+         # The agent thread already updated the contextvar; propagate to SessionEntry + _save() only
+         # if the binding still points at the session this run was launched against.
