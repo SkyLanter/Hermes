@@ -164,3 +164,36 @@ Every fired wake still must tell Boss something, even when he did not ask:
 The RESULTS headings cache in `FileNudgeSource` keys on `(mtime_ns, size)`. A same-length
 rewrite that lands inside one filesystem timestamp tick could be missed; the inbox scan is
 deliberately not cached so a new handoff always fires on the next poll.
+
+## 2-minute wake acts on every wake (wake_act.py)
+
+Every 2-minute timer tick runs `wake_act.WakeActor.tick(snapshot, note, now)` (enabled by
+`wake_act_every_wake: true`, the plugin default in `__init__.py` and `settings.yaml`):
+
+1. Reads the wake playbook (`wake_playbook`, default
+   `C:/Users/skyla/Documents/HermesVault/03-NOTES/HERMES-WAKE-PLAYBOOK.md`, then
+   `01-RULES/PROACTIVE-PLAYBOOK.md`); its excerpt goes in the hidden wake prompt.
+2. Checks results (`RESULTS-FOR-HERMES.md` section states), the board (`JOBS.md` rows) and
+   the queue (router queued count, waiting inbox handoffs, `resultwatch` job dir states).
+3. Picks ONE next real action by priority: fix a down gateway, relaunch a blocked or stuck
+   job, retry a failed job, fix a blocked board row, dispatch queued or waiting work, or
+   start the next open todo when nothing is busy.
+4. Runs the wired executor (`wake_act`, falling back to `hyper_act`), or returns an
+   `ACT NOW` instruction for the hidden wake turn to perform when no executor is wired.
+   The wake prompt says: act first, then message Boss ONE short plain line only on a real
+   event; otherwise reply `[SILENT]`.
+
+Silence rule: no candidate, a handled candidate whose condition still holds, or a failed
+executor call leaves the tick suppressed (`no_change`, zero sink calls) and sends Boss no
+message. A handled candidate is forgotten once its condition clears. A failing executor is
+retried with backoff and, after 3 tries, reported once and skipped so lower-priority work
+still runs. A no-executor action is marked handled only after the wake is delivered. Board
+rows that need Boss are never acted on, and statuses match on whole words. The playbook
+falls back to the default vault playbooks when the configured file is missing. Tests:
+`tests/test_wake_act_every_wake.py` (9 cases: playbook read, results/board/queue checks,
+each action kind, action-on-wake then silence when unchanged, instruction without executor,
+delivery retry then handled, failed executor stays silent, no double report with
+HyperProactive, plugin defaults are 120 s with act-every-wake on) and
+`tests/test_wake_act_handled.py` (13 cases: handled retention, playbook fallback,
+router-queue dispatch, Needs Boss and whole-word board match, busy from board/results,
+executor backoff and report-once, confirm-delivered).
