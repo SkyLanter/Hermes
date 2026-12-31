@@ -255,6 +255,10 @@ def run(plan_file, settings_file, out_file, runner=subprocess.run, check_cli=Non
     tmp = out_file.with_name(out_file.name + ".tmp")
     tmp.write_text(json.dumps(body), encoding="utf-8")
     os.replace(tmp, out_file)
+    try:
+        out_file.with_name(out_file.name + ".lock").unlink()
+    except OSError:
+        pass
     return body
 
 
@@ -262,65 +266,144 @@ def run(plan_file, settings_file, out_file, runner=subprocess.run, check_cli=Non
 REVIEW_BUSY_TIMEOUT_S = 35 * 60
 
 
+# ---- API the orchestrator advance() loop calls through review_gate -------------------------------
+
+LOCK_STALE_S = 6 * 3600
+
+
 def busy(reviews_dir):
-    """True while a review started by launch() is still in flight (a .plan without its .json result)."""
+    """True when a review run inside reviews_dir is still in flight.
+
+    start() writes ``<out>.lock`` (holding the runner pid) and run() removes it when done; a lock
+    left by a killed process/reboot older than LOCK_STALE_S is ignored so it never blocks reviews
+    forever. A ``*.tmp`` / ``*.running`` marker also counts; a finished output alone is not busy.
+    """
     d = Path(reviews_dir)
-    if not d.is_dir():
+    try:
+        if not d.is_dir():
+            return False
+        for p in d.iterdir():
+            if not p.is_file():
+                continue
+            if p.name.endswith(".tmp") or p.name.endswith(".running"):
+                return True
+            if p.name.endswith(".plan"):
+                # a launch() snapshot without its .json result is still in flight
+                if not p.with_suffix(".json").exists():
+                    try:
+                        if time.time() - p.stat().st_mtime < REVIEW_BUSY_TIMEOUT_S:
+                            return True
+                    except OSError:
+                        pass
+                continue
+            if p.name.endswith(".lock"):
+                try:
+                    if time.time() - p.stat().st_mtime > LOCK_STALE_S:
+                        continue  # stale lock from a killed run/reboot
+                except OSError:
+                    continue
+                return True
+    except OSError:
         return False
-    now = time.time()
-    for plan_file in d.glob("*.plan"):
-        if plan_file.with_suffix(".json").exists():
-            continue
-        try:
-            age = now - plan_file.stat().st_mtime
-        except OSError:
-            continue
-        if age < REVIEW_BUSY_TIMEOUT_S:
-            return True
     return False
 
 
 def unsupported(cfg, reviewer=None):
-    """Why a reviewer cannot run (reviewer_slot rules), or None.
+    """Why these reviewer settings must not run, or None.
 
-    Accepts one reviewer dict, or a full settings dict with a reviewers list.
+    Accepts either one reviewer entry or a settings bundle with ``reviewers`` (the shape
+    reviewer_slot.reviewers_of normalizes) and reports the first unusable entry.
     """
-    rv = reviewer if reviewer is not None else cfg
+    target = reviewer if isinstance(reviewer, dict) else cfg
+    if not isinstance(target, dict):
+        return "reviewer settings missing"
     try:
-        if isinstance(rv, dict) and rv.get("reviewers") is not None:
-            cfgs = reviewer_slot.reviewers_of(rv)
+        if "reviewers" in target or ("provider" not in target and "model" not in target):
+            entries = reviewer_slot.reviewers_of(target)
         else:
-            cfgs = [rv]
+            entries = [target]
     except Exception as e:
-        return f"bad reviewer settings: {e}"
-    for one in cfgs:
-        why = reviewer_slot.unsupported(one)
+        return f"{type(e).__name__}: {e}"
+    if not entries:
+        return "no reviewers configured"
+    for rv in entries:
+        why = reviewer_slot.unsupported(rv)
         if why:
             return why
     return None
 
 
-def launch(od, plan, folders=None, settings=None):
-    """Start a detached review for plan under orchestrator folder od; returns the result path."""
-    od = Path(od)
-    if not isinstance(settings, dict):
-        settings = reviewer_slot.load(od / "reviewer.json")
-    r = plan.get("reviewer") or {}
-    out = od / "reviews" / f"{plan['work_id']}-r{r.get('round', 1)}-a{r.get('errors', 0)}.json"
-    start(od, plan, settings, out)
-    return out
-
 def start(root: Path, plan: dict, settings: dict, out_path: Path):
     """Default starter used by reviewer_gate: detached, returns at once."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    lock = out_path.with_name(out_path.name + ".lock")
+    lock.write_text(str(os.getpid()), encoding="utf-8")
     cfg = out_path.with_suffix(".settings")
     cfg.write_text(json.dumps(settings), encoding="utf-8")
     snap = out_path.with_suffix(".plan")
     snap.write_text(json.dumps(plan), encoding="utf-8")
     flags = (subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0
-    subprocess.Popen([sys.executable, str(Path(__file__)), str(snap), str(cfg), str(out_path)],
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     creationflags=flags, close_fds=True)
+    try:
+        subprocess.Popen([sys.executable, str(Path(__file__)), str(snap), str(cfg), str(out_path)],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=flags, close_fds=True)
+    except Exception:
+        try:
+            lock.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _default_settings():
+    p = Path(__file__).with_name("reviewer.json")
+    try:
+        return json.loads(p.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return {"enabled": False}
+
+
+def launch(od, plan, folders=None, settings=None, starter=None):
+    """Start a detached review for plan under od/reviews; returns the output path or None.
+
+    With review disabled (the shipped default) or no reviewers it does nothing. The review_gate
+    module owns verdict collection; launch only starts the runner it accepted.
+    """
+    settings = _default_settings() if settings is None else settings
+    if not isinstance(settings, dict) or not settings.get("enabled"):
+        return None
+    try:
+        reviewers = reviewer_slot.reviewers_of(settings)
+    except Exception:
+        return None
+    if not reviewers:
+        return None
+    od = Path(od)
+    reviews = od / "reviews"
+    reviews.mkdir(parents=True, exist_ok=True)
+    # Real plans carry work_id (not stem/name); the reviewer round and error/retry count
+    # (plan["reviewer"]["round"], plan["reviewer"]["errors"], or top-level round/review_round)
+    # are part of the key so plans and rounds never overwrite each other's verdict files.
+    stem = str(plan.get("stem") or plan.get("work_id") or plan.get("name") or "plan")
+    stem = re.sub(r"[^A-Za-z0-9_.-]", "-", stem)
+    rv = plan.get("reviewer") if isinstance(plan.get("reviewer"), dict) else {}
+    rnd = plan.get("review_round", plan.get("round"))
+    if rnd in (None, ""):
+        rnd = rv.get("round")
+    if rnd in (None, ""):
+        rnd = 1
+    errs = rv.get("errors")
+    if isinstance(errs, list):
+        errs = len(errs)
+    try:
+        errs = int(errs or 0)
+    except (TypeError, ValueError):
+        errs = 0
+    # Same key shape as reviewer_gate.verdict_path: <work_id>-r<round>-a<errors>.json
+    rnd = re.sub(r"[^A-Za-z0-9_.-]", "-", str(rnd))
+    out = reviews / f"{stem}-r{rnd}-a{errs}.json"
+    (starter or start)(od, plan, settings, out)
+    return out
 
 
 if __name__ == "__main__":
