@@ -154,6 +154,7 @@ class DispEnv:
         d.last_launch = {}
         d.reports = {}
         d.down_since = {}
+        d.pending_confirm_since = {}
         d.last_status_post = 0
         d.review = lambda c: None
         self.d = d
@@ -635,6 +636,57 @@ class TestDispatcherParallel(unittest.TestCase):
         d.collect(cfg)
         self.assertEqual(j["state"], "queued",
                          "non-list pending value is ignored (no crash, no substring match), guard requeues")
+
+    def test_51d_pending_stuck_after_worker_confirm_requeues(self):
+        cfg = make_cfg(DEV2)
+        j = mkjob("j1")
+        j.update({"state": "running", "device": "nuc2", "key": "j1__a1", "attempt": 1,
+                  "counted_attempts": 1, "started": time.time() - 600})
+        env, d, _ = self.make(cfg, [j], {"nuc2": 50, "nuc3": 50})
+        d.reports = {"nuc2": {"at": time.time() + 5, "ram": 50, "worker_alive": True, "jobs": {},
+                              "pending": ["j1__a1"]},
+                     "nuc3": {"at": time.time() + 5, "ram": 50, "worker_alive": True, "jobs": {}, "pending": []}}
+        d.pending_confirm_since["j1"] = time.time() - disp.PENDING_CONFIRM_S - 5
+        fresh = {"at": time.time() + 5, "ram": 50, "worker_alive": True, "jobs": {},
+                 "pending": ["j1__a1"], "hostname": "nuc2"}
+        with mock.patch.object(disp, "report", return_value=fresh) as rep:
+            d.collect(cfg)
+        self.assertEqual(rep.call_count, 1, "worker is asked once with a fresh report before requeue")
+        self.assertEqual(j["state"], "queued",
+                         "pending with no job entry after worker confirm is requeued, never held forever")
+
+    def test_51e_pending_confirm_with_job_entry_keeps_running(self):
+        cfg = make_cfg(DEV2)
+        j = mkjob("j1")
+        j.update({"state": "running", "device": "nuc2", "key": "j1__a1", "attempt": 1,
+                  "counted_attempts": 1, "started": time.time() - 600})
+        env, d, _ = self.make(cfg, [j], {"nuc2": 50, "nuc3": 50})
+        d.reports = {"nuc2": {"at": time.time() + 5, "ram": 50, "worker_alive": True, "jobs": {},
+                              "pending": ["j1__a1"]},
+                     "nuc3": {"at": time.time() + 5, "ram": 50, "worker_alive": True, "jobs": {}, "pending": []}}
+        d.pending_confirm_since["j1"] = time.time() - disp.PENDING_CONFIRM_S - 5
+        fresh = {"at": time.time() + 5, "ram": 50, "worker_alive": True,
+                 "jobs": {"j1__a1": {"state": "running", "last_activity": time.time()}},
+                 "pending": [], "hostname": "nuc2"}
+        with mock.patch.object(disp, "report", return_value=fresh) as rep:
+            d.collect(cfg)
+        self.assertEqual(rep.call_count, 1)
+        self.assertEqual(j["state"], "running", "a confirmed job entry keeps the job running")
+
+    def test_51f_pending_confirm_unreachable_worker_keeps_running(self):
+        cfg = make_cfg(DEV2)
+        j = mkjob("j1")
+        j.update({"state": "running", "device": "nuc2", "key": "j1__a1", "attempt": 1,
+                  "counted_attempts": 1, "started": time.time() - 600})
+        env, d, _ = self.make(cfg, [j], {"nuc2": 50, "nuc3": 50})
+        d.reports = {"nuc2": {"at": time.time() + 5, "ram": 50, "worker_alive": True, "jobs": {},
+                              "pending": ["j1__a1"]},
+                     "nuc3": {"at": time.time() + 5, "ram": 50, "worker_alive": True, "jobs": {}, "pending": []}}
+        d.pending_confirm_since["j1"] = time.time() - disp.PENDING_CONFIRM_S - 5
+        with mock.patch.object(disp, "report", return_value=None) as rep:
+            d.collect(cfg)
+        self.assertEqual(rep.call_count, 1)
+        self.assertEqual(j["state"], "running", "no confirm reply means no requeue")
 
     def test_53_dispatch_wait_rechecks_live_ram_and_launches_as_room_opens(self):
         cfg = make_cfg(DEV2, dispatch_wait_s=0.01, dispatch_wait_max_s=1.0)
