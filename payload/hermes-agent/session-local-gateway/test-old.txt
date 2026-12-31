@@ -1,0 +1,28 @@
+test_baseline_refuses_patched_uses_session_mirror (__main__.AttachRedGreenTests.test_baseline_refuses_patched_uses_session_mirror) ... FAIL
+test_failed_mirror_returns_original_refusal (__main__.DecisionTests.test_failed_mirror_returns_original_refusal) ... ok
+test_fallback_retargets_on_refusal (__main__.DecisionTests.test_fallback_retargets_on_refusal) ... ok
+test_mirror_ensure_sets_unmanaged_spawn_flag (__main__.DecisionTests.test_mirror_ensure_sets_unmanaged_spawn_flag) ... ok
+test_no_fallback_for_other_refusals (__main__.DecisionTests.test_no_fallback_for_other_refusals) ... ok
+test_no_session_no_fallback (__main__.DecisionTests.test_no_session_no_fallback) ... ok
+test_owner_in_other_session (__main__.DecisionTests.test_owner_in_other_session) ... ok
+test_refusal_predicate (__main__.DecisionTests.test_refusal_predicate) ... ok
+test_mirror_links_content_and_owns_control_files (__main__.MirrorTests.test_mirror_links_content_and_owns_control_files) ... ok
+test_mirror_location_for_root_home (__main__.MirrorTests.test_mirror_location_for_root_home) ... ok
+test_root_mirror_gives_each_profile_fresh_gateway_files (__main__.MirrorTests.test_root_mirror_gives_each_profile_fresh_gateway_files) ... ok
+
+======================================================================
+FAIL: test_baseline_refuses_patched_uses_session_mirror (__main__.AttachRedGreenTests.test_baseline_refuses_patched_uses_session_mirror)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\AI\jobs-local\20261228-014509-o-bee023dba43c-p1s1r1__a2\work\repo\payload\hermes-agent\session-local-gateway\test_gateway_session_isolate.py", line 265, in test_baseline_refuses_patched_uses_session_mirror
+    self.assertEqual(patched.receipt.state, "ready")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'inaccessible' != 'ready'
+- inaccessible
++ ready
+
+
+----------------------------------------------------------------------
+Ran 11 tests in 0.093s
+
+FAILED (failures=1)

@@ -67,6 +67,8 @@ jobs:
           python-version: "3.12"
       - name: Run hermes-wake unittest suite
         run: python -m unittest discover -s plugins/hermes-wake/tests -p "test_wake_*.py"
+      - name: Run session-local gateway fallback tests
+        run: python payload/hermes-agent/session-local-gateway/test_gateway_session_isolate.py
       - name: Run PR review loop engine unit tests
         run: python -m unittest discover -s orchestrator/tests -p "test_pr_review_loop.py" -v
 
