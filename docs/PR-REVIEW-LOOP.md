@@ -43,7 +43,8 @@ fix or `reset`).
 
 | Knob | Default | Meaning |
 | --- | --- | --- |
-| `max_fix_rounds` | 3 | Fix pushes requested per reviewer over the PR's life. When reached, the next FAIL blocks the PR. |
+| `max_fix_rounds` | 3 | Fix pushes requested per reviewer over the PR's life. When reached, the next FAIL blocks the PR unless the reviewer gave a hint. |
+| `max_hint_rounds` | 3 | Extra fix rounds per reviewer after `max_fix_rounds`, each driven by a reviewer hint (exact file, function and change). When reached, the PR blocks with the last hint in the reason. |
 | `max_review_attempts` | 3 | Review calls per reviewer per SHA (errors, timeouts, stale verdicts). |
 | `max_fix_attempts` | 2 | Tries for the fixer to push a new commit for one FAIL verdict. |
 | `max_merge_attempts` | 3 | Merge calls that failed or were not confirmed. |
@@ -69,6 +70,24 @@ neither is ever merged. The live PR producer for `workflow_auto` (the orchestrat
 must include `mergeable` and `mergeStateStatus` on each PR, because the gate fails closed when
 `mergeable` is missing or UNKNOWN. A merge is confirmed by re-reading the PR; an unconfirmed merge
 counts as a failed attempt.
+
+## Hint rounds after the fix cap
+
+A PR that hits `max_fix_rounds` does not stop at NEEDS HUMAN when the reviewer gave a
+concrete hint. The reviewer prompt asks for a `HINT:` line on every FIX verdict naming the
+exact file and function and the exact change (for example
+`HINT: orchestrator/foo.py:bar() - change X to Y`), and the prompt includes the failing
+checks so the hint can cover red CI. `LiveAdapters.review` returns that line as `hint` on
+the fail result; when the reviewer omits the line, `extract_hint` builds the hint from the
+first finding (its `file:line` plus the `To satisfy:` line) so a FIX verdict still carries
+what to change and where. When `fix_rounds` is at the cap and `hint` is non-empty and
+`hint_rounds < max_hint_rounds`, the engine opens another fix round: it stores the hint on
+the reviewer record, increments `hint_rounds`, and passes the hint to the fixer inside the
+notes text under `REVIEWER HINT (what to change and where):`. The fix push moves the head
+SHA, so the same-SHA rule sends the PR back to DeepSeek 1214 review, then Sonnet 5.6
+review, then the gated merge, repeating until CI is green and both reviews pass. A FAIL
+with no hint still blocks at the cap, and a PR that exhausts the hint rounds blocks with
+the last hint in `blocked_reason`.
 
 ## State file and resumability
 
@@ -162,7 +181,7 @@ Adapter object contract (methods the engine calls):
 | Method | Returns |
 | --- | --- |
 | `get_pr(number)` | `{number, title, state, isDraft, headRefOid, merged, checks: [{name, conclusion}], boss_ok, boss_ok_sha}` |
-| `review(reviewer, number, sha, pr)` | `{verdict: "pass"\|"fail"\|"error", sha: <reviewed sha>, detail, why}` |
+| `review(reviewer, number, sha, pr)` | `{verdict: "pass"\|"fail"\|"error", sha: <reviewed sha>, detail, why, hint}` (`hint` on fail) |
 | `fix(reviewer, number, sha, notes, pr)` | `{pushed: bool, new_sha, error}` (raise `FixerUnavailable` if no fixer) |
 | `merge(number, sha, pr)` | `{merged: bool, merge_sha, error}` |
 | `report(payload)` | appended once per `merged` or `blocked` event |
@@ -218,7 +237,7 @@ CLI.
 python -m unittest discover -s orchestrator/tests -p "test_pr_review_loop.py" -v
 ```
 
-62 tests cover: full PASS path on both reviewers and same SHA, DeepSeek FAIL then
+68 tests cover: full PASS path on both reviewers and same SHA, DeepSeek FAIL then
 fix push then re-review, Opus FAIL then fix push returning to DeepSeek on the new
 SHA, stale/wrong-SHA verdict rejection, head change between reviews and after a review
 error, every merge gate
@@ -226,7 +245,9 @@ error, every merge gate
 policy blocking cleanly), Boss OK author filtering, diff-cap refusal, prompt-dir and fixer
 notes cleanup, state lock concurrency/stale-takeover/heartbeat/reset/unreadable-lock and
 fresh-state read, retry caps (fix rounds, fix attempts, review attempts, merge attempts,
-transient get_pr errors), report retry after failure, fixer unavailable, state persistence
+transient get_pr errors), hint rounds after the fix cap (DeepSeek and Opus, hint carried
+into the fixer notes, hint cap block with last hint, no-hint block, CLI prompt asks for
+HINT and failing checks and parses the hint line), report retry after failure, fixer unavailable, state persistence
 and resume, corrupt state, lease busy/expiry, closed and already-merged PRs (merge commit
 oid), report-once, manual reset, multiple PRs, CLI contract helpers, and tick exit codes
 (0 progressing, 2 blocked, 1 usage error).
