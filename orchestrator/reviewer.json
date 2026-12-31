@@ -4,7 +4,7 @@
   "loop_on_no": true,
   "reviewers": [
     {"name": "deepseek-1214", "provider": "custom:openkodo", "model": "deepseek-v4.1-flash-1214", "cli": "hermes"},
-    {"name": "opus-5.6", "provider": "claude-cli", "model": "opus-5.6", "cli": "C:\\Users\\skyla\\.local\\bin\\claude.exe"}
+    {"name": "sonnet-5.6", "provider": "claude-cli", "model": "sonnet-5.6", "cli": "C:\\Users\\skyla\\.local\\bin\\claude.exe"}
   ],
   "fallback_model": null,
   "auto_review_scope": "code-pr-tuning",

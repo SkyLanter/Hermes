@@ -430,7 +430,7 @@ class OpusTests(unittest.TestCase):
         argv = seen["argv"]
         self.assertEqual(argv[0], "C:/bin/claude.exe")
         self.assertIn("-p", argv)
-        self.assertEqual(argv[argv.index("--model") + 1], "claude-opus-5-6")
+        self.assertEqual(argv[argv.index("--model") + 1], "claude-sonnet-5-6")
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "plan")
         self.assertEqual(argv[argv.index("--tools") + 1], "")
         self.assertIn("--strict-mcp-config", argv)
@@ -443,7 +443,7 @@ class OpusTests(unittest.TestCase):
         self.assertTrue(res["valid"])
         self.assertEqual(res["reviewed_sha"], SHA)
         self.assertIn("Missing test", res["findings"])
-        self.assertEqual(res["reviewer"], "opus-5.6")
+        self.assertEqual(res["reviewer"], "sonnet-5.6")
 
     def test_pass_parse(self):
         runner = FakeRunner(stdout=pass_text().encode())
@@ -487,14 +487,14 @@ class OpusTests(unittest.TestCase):
 
     def test_model_override_names_reviewer_from_model(self):
         runner = FakeRunner(stdout=pass_text().encode())
-        res = reviewers.run_opus_review("C:/repo", SHA, DIFF, model="claude-opus-4-5",
+        res = reviewers.run_opus_review("C:/repo", SHA, DIFF, model="claude-sonnet-4-5",
                                         runner=runner, cli="claude",
                                         which=lambda n: "C:/bin/claude.exe", exists=lambda p: True)
         self.assertEqual(res["verdict"], "PASS")
-        self.assertEqual(res["model"], "claude-opus-4-5")
-        self.assertEqual(res["reviewer"], "opus-4.5")
+        self.assertEqual(res["model"], "claude-sonnet-4-5")
+        self.assertEqual(res["reviewer"], "sonnet-4.5")
         argv = runner.calls[0]["argv"]
-        self.assertEqual(argv[argv.index("--model") + 1], "claude-opus-4-5")
+        self.assertEqual(argv[argv.index("--model") + 1], "claude-sonnet-4-5")
 
     def test_bare_cli_name_resolved_through_path(self):
         runner = FakeRunner(stdout=pass_text().encode())
@@ -564,11 +564,11 @@ class OpusTests(unittest.TestCase):
         self.assertEqual(res["verdict"], "ERROR")
         self.assertIn("Claude CLI not found", res["error"])
 
-    def test_non_opus_model_rejected(self):
-        res = reviewers.run_opus_review("C:/repo", SHA, DIFF, model="sonnet",
+    def test_non_sonnet_model_rejected(self):
+        res = reviewers.run_opus_review("C:/repo", SHA, DIFF, model="opus",
                                         cli="claude", exists=lambda p: True)
         self.assertEqual(res["verdict"], "ERROR")
-        self.assertIn("not an Opus model", res["error"])
+        self.assertIn("not a Sonnet model", res["error"])
 
     def test_nonzero_exit_is_error(self):
         runner = FakeRunner(stdout=b"", stderr=b"invalid model name", returncode=1)
@@ -642,18 +642,18 @@ class MainCliTests(unittest.TestCase):
         def fake(repo, sha, diff=None, **kw):
             seen.update(kw)
             return {"verdict": "FAIL", "valid": True, "sha": sha, "reviewed_sha": sha,
-                    "findings": "1. bad", "reviewer": "opus-5.6", "model": kw.get("model"),
+                    "findings": "1. bad", "reviewer": "sonnet-5.6", "model": kw.get("model"),
                     "reason": None, "raw": "", "error": None, "returncode": 0, "command": []}
 
         orig = reviewers.run_opus_review
         reviewers.run_opus_review = fake
         try:
             code, out = self._run_main(["--repo", "C:/repo", "--sha", SHA, "--reviewer", "opus",
-                                        "--model", "claude-opus-5-6"])
+                                        "--model", "claude-sonnet-5-6"])
         finally:
             reviewers.run_opus_review = orig
         self.assertEqual(code, 0)
-        self.assertEqual(seen["model"], "claude-opus-5-6")
+        self.assertEqual(seen["model"], "claude-sonnet-5-6")
         self.assertEqual(json.loads(out)["verdict"], "FAIL")
 
     def test_bad_sha_and_missing_diff_file_exit_2(self):

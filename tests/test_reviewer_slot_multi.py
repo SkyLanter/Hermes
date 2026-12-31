@@ -7,9 +7,9 @@ Default source dir: the repo orchestrator/ folder. Tests only.
 
 Contract pinned by these tests:
 - reviewer.json new shape: enabled bool, require_all bool (default true), reviewers list of
-  {name, provider, model, cli}. Generic fixtures below use opus-5.6 (claude-cli, claude.exe) and
+  {name, provider, model, cli}. Generic fixtures below use sonnet-5.6 (claude-cli, claude.exe) and
   codex (codex-cli, codex.cmd); the shipped orchestrator/reviewer.json (deepseek-1214 first on
-  custom:openkodo, then opus-5.6 on claude-cli) is pinned by Shipped tests.
+  custom:openkodo, then sonnet-5.6 on claude-cli) is pinned by Shipped tests.
 - reviewer_slot.load(path) accepts both shapes and rejects bad entries with a clear error;
   require_all defaults to true when absent (gate and runner apply that default, load keeps the
   file's own keys). Old single-entry files keep loading and line_for() output identical, and
@@ -33,7 +33,7 @@ import reviewer_gate
 
 CLAUDE = "C:/Users/skyla/.local/bin/claude.exe"
 CODEX = "C:/hermes/home/tools/node-26.12.1-win32-x64/codex.cmd"
-R1 = {"name": "opus-5.6", "provider": "claude-cli", "model": "opus-5.6", "cli": CLAUDE}
+R1 = {"name": "sonnet-5.6", "provider": "claude-cli", "model": "sonnet-5.6", "cli": CLAUDE}
 R2 = {"name": "codex", "provider": "codex-cli", "model": "codex", "cli": CODEX}
 BASE = {"fallback_model": None, "auto_review_scope": "code-pr-tuning",
         "when_limit_hit": "queue-until-reset", "max_fix_rounds": 3,
@@ -77,7 +77,7 @@ class Base(unittest.TestCase):
             sf.write_text(json.dumps(settings), encoding="utf-8")
 
             def runner(argv, **kw):
-                name = "opus-5.6" if any("claude" in a for a in argv) else "codex"
+                name = "sonnet-5.6" if any("claude" in a for a in argv) else "codex"
                 return SimpleNamespace(returncode=0, stdout=verdicts[name].encode(), stderr=b"")
 
             review_runner.run(pf, sf, out_path, runner=runner)
@@ -121,10 +121,10 @@ class TwoReviewers(Base):
         self.assertIs(cfg.get("require_all", True), True)
         # behavior with the key absent: one FIX verdict still blocks approval
         plan, first, second, _ = self.run_gate_twice(
-            raw, {"opus-5.6": "ok\nREVIEW: PASS", "codex": "bad\nREVIEW: FIX"})
+            raw, {"sonnet-5.6": "ok\nREVIEW: PASS", "codex": "bad\nREVIEW: FIX"})
         self.assertEqual((first, second), ("running", "running"))
         self.assertEqual(plan["reviewer"]["status"], "fix")
-        self.assertEqual(plan["reviewer"].get("verdicts"), {"opus-5.6": "pass", "codex": "fix"})
+        self.assertEqual(plan["reviewer"].get("verdicts"), {"sonnet-5.6": "pass", "codex": "fix"})
 
 
 class Malformed(Base):
@@ -163,7 +163,7 @@ class Gate(Base):
 
     def test_c_require_all_true_blocks_on_one_fix(self):
         plan, first, second, started = self.run_gate_twice(
-            NEW, {"opus-5.6": "ok\nREVIEW: PASS", "codex": "bad\nREVIEW: FIX"})
+            NEW, {"sonnet-5.6": "ok\nREVIEW: PASS", "codex": "bad\nREVIEW: FIX"})
         self.assertEqual(first, "running")
         self.assertEqual(len(started), 1, "review should have started once")
         self.assertEqual(plan["reviewer"]["status"], "fix")
@@ -171,21 +171,21 @@ class Gate(Base):
 
     def test_c2_require_all_true_approves_when_all_pass(self):
         plan, first, second, _ = self.run_gate_twice(
-            NEW, {"opus-5.6": "ok\nREVIEW: PASS", "codex": "ok\nREVIEW: PASS"})
+            NEW, {"sonnet-5.6": "ok\nREVIEW: PASS", "codex": "ok\nREVIEW: PASS"})
         self.assertEqual((first, second), ("running", "done"))
         self.assertEqual(plan["reviewer"]["status"], "pass")
 
     def test_d_require_all_false_one_ok_records_every_verdict(self):
         cfg = dict(NEW, require_all=False)
         plan, first, second, _ = self.run_gate_twice(
-            cfg, {"opus-5.6": "ok\nREVIEW: PASS", "codex": "bad\nREVIEW: FIX"})
+            cfg, {"sonnet-5.6": "ok\nREVIEW: PASS", "codex": "bad\nREVIEW: FIX"})
         self.assertEqual((first, second), ("running", "done"))
         self.assertEqual(plan["reviewer"]["status"], "pass")
         rec = plan["reviewer"].get("verdicts")
         self.assertIsInstance(rec, dict, "every verdict must be recorded by reviewer name")
-        self.assertEqual(set(rec), {"opus-5.6", "codex"})
+        self.assertEqual(set(rec), {"sonnet-5.6", "codex"})
         flat = {k: json.dumps(v).lower() for k, v in rec.items()}
-        self.assertIn("pass", flat["opus-5.6"])
+        self.assertIn("pass", flat["sonnet-5.6"])
         self.assertIn("fix", flat["codex"])
 
 
@@ -252,10 +252,10 @@ class Shipped(Base):
         self.assertIs(cfg["require_all"], True)
         self.assertIs(cfg["loop_on_no"], True)
         rs = reviewer_slot.reviewers_of(cfg)
-        self.assertEqual([r["name"] for r in rs], ["deepseek-1214", "opus-5.6"])
+        self.assertEqual([r["name"] for r in rs], ["deepseek-1214", "sonnet-5.6"])
         self.assertEqual((rs[0]["provider"], rs[0]["model"], rs[0]["cli"]),
                          ("custom:openkodo", "deepseek-v4.1-flash-1214", "hermes"))
-        self.assertEqual((rs[1]["provider"], rs[1]["model"]), ("claude-cli", "opus-5.6"))
+        self.assertEqual((rs[1]["provider"], rs[1]["model"]), ("claude-cli", "sonnet-5.6"))
 
     def test_hermes_reviewer_uses_query_file(self):
         import review_runner
@@ -282,7 +282,7 @@ class Shipped(Base):
             sf.write_text(json.dumps(settings), encoding="utf-8")
 
             def runner(argv, **kw):
-                name = "deepseek-1214" if "custom:openkodo" in argv else "opus-5.6"
+                name = "deepseek-1214" if "custom:openkodo" in argv else "sonnet-5.6"
                 order.append(name)
                 if "--query-file" in argv:
                     prompts.append(Path(argv[argv.index("--query-file") + 1]).read_bytes())
@@ -303,7 +303,7 @@ class Shipped(Base):
         self.assertEqual(outs, ["running", "running", "running", "done"])
         self.assertEqual(plan["reviewer"]["status"], "pass")
         self.assertEqual(len(order), 2 + 2)  # fix tick started no extra review
-        self.assertEqual(order, ["deepseek-1214", "opus-5.6", "deepseek-1214", "opus-5.6"])
+        self.assertEqual(order, ["deepseek-1214", "sonnet-5.6", "deepseek-1214", "sonnet-5.6"])
         self.assertEqual(logs, [("fix", 1)])
         self.assertEqual(len(prompts), 4)
         self.assertEqual(prompts[0], prompts[1])
@@ -317,9 +317,9 @@ class Shipped(Base):
         first = new["reviewers"][0]
         self.assertEqual((first["provider"], first["model"], first["cli"]),
                          ("claude-cli", "opus", reviewer_slot.CLAUDE_EXE))
-        self.assertEqual(new["reviewers"][1]["name"], "opus-5.6")
+        self.assertEqual(new["reviewers"][1]["name"], "sonnet-5.6")
         on = reviewer_slot.line_for(dict(cfg, enabled=True))
-        self.assertIn("2 reviewers (deepseek-1214, opus-5.6)", on)
+        self.assertIn("2 reviewers (deepseek-1214, sonnet-5.6)", on)
         self.assertNotIn("can't review", on)
 
     def test_off_works_with_malformed_reviewers(self):
@@ -381,7 +381,7 @@ class Shipped(Base):
             body = review_runner.run(pf, sf, out_path, runner=runner)
             self.assertEqual(body["status"], "ok")
             self.assertIs(body["approved"], True)
-            self.assertEqual(body["verdicts"]["opus-5.6"]["verdict"], "error")
+            self.assertEqual(body["verdicts"]["sonnet-5.6"]["verdict"], "error")
         for _ in range(2):
             outs.append(reviewer_gate.gate(self.root, plan, start, lambda m: None, lambda *a: None))
         self.assertEqual(outs, ["running", "done"])
@@ -432,14 +432,14 @@ class Shipped(Base):
         x = reviewer_slot.apply_choice(cfg, None, "codex-cli", None)
         first = x["reviewers"][0]
         self.assertEqual((first["provider"], first["model"], first["cli"]), ("codex-cli", "codex", "codex"))
-        self.assertEqual(x["reviewers"][1]["name"], "opus-5.6")
+        self.assertEqual(x["reviewers"][1]["name"], "sonnet-5.6")
 
     def test_opus_command_uses_canonical_model_id(self):
         import review_runner
         prompt = self.root / "p.md"
         prompt.write_text("Review this", encoding="utf-8")
         argv, stdin = review_runner.command(dict(R1), prompt)
-        self.assertEqual(argv[:4], [CLAUDE, "-p", "--model", "claude-opus-5-6"])
+        self.assertEqual(argv[:4], [CLAUDE, "-p", "--model", "claude-sonnet-5-6"])
         self.assertEqual(stdin, "Review this")
 
     def test_limit_verdicts_recorded_per_reviewer(self):
@@ -448,13 +448,13 @@ class Shipped(Base):
         def start(root, plan, settings, out_path):
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps({"status": "limit", "reset_at": 9999999999.0,
-                "verdicts": {"deepseek-1214": {"verdict": "limit"}, "opus-5.6": {"verdict": "error"}}}),
+                "verdicts": {"deepseek-1214": {"verdict": "limit"}, "sonnet-5.6": {"verdict": "error"}}}),
                 encoding="utf-8")
         out1 = reviewer_gate.gate(self.root, plan, start, lambda m: None, lambda *a: None, now=100.0)
         out2 = reviewer_gate.gate(self.root, plan, start, lambda m: None, lambda *a: None, now=101.0)
         self.assertEqual((out1, out2), ("running", "running"))
         self.assertEqual(plan["reviewer"]["status"], "waiting-limit")
-        self.assertEqual(plan["reviewer"]["verdicts"], {"deepseek-1214": "limit", "opus-5.6": "error"})
+        self.assertEqual(plan["reviewer"]["verdicts"], {"deepseek-1214": "limit", "sonnet-5.6": "error"})
 
     def test_cli_bad_settings_file_exits_1(self):
         import io
@@ -476,7 +476,7 @@ class Shipped(Base):
         def start(root, plan, settings, out_path):
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps({"status": "ok", "text": "x\nREVIEW: PASS",
-                "verdicts": ["deepseek-1214", "opus-5.6"]}), encoding="utf-8")
+                "verdicts": ["deepseek-1214", "sonnet-5.6"]}), encoding="utf-8")
 
         a = reviewer_gate.gate(self.root, plan, start, lambda m: None, lambda *a: None, now=100.0)
         b = reviewer_gate.gate(self.root, plan, start, lambda m: None, lambda *a: None, now=101.0)
@@ -489,7 +489,7 @@ class Shipped(Base):
         def start2(root, plan, settings, out_path):
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps({"status": "limit", "reset_at": "soon",
-                "verdicts": {"deepseek-1214": {"verdict": "limit"}, "opus-5.6": {"verdict": "limit"}}}),
+                "verdicts": {"deepseek-1214": {"verdict": "limit"}, "sonnet-5.6": {"verdict": "limit"}}}),
                 encoding="utf-8")
 
         a = reviewer_gate.gate(self.root, plan2, start2, lambda m: None, lambda *a: None, now=100.0)
@@ -524,16 +524,16 @@ class Shipped(Base):
         seen = []
 
         def runner(argv, **kw):
-            name = "opus-5.6" if any("claude" in a for a in argv) else "codex"
+            name = "sonnet-5.6" if any("claude" in a for a in argv) else "codex"
             seen.append(name)
-            if name == "opus-5.6":
+            if name == "sonnet-5.6":
                 raise FileNotFoundError("claude.exe missing")
             return SimpleNamespace(returncode=0, stdout=b"ok\nREVIEW: PASS", stderr=b"")
 
         body = review_runner.run(pf, self.root / "orchestrator" / "reviewer.json", out_f, runner=runner)
-        self.assertEqual(seen, ["opus-5.6", "codex"])
-        self.assertEqual(set(body["verdicts"]), {"opus-5.6", "codex"})
-        self.assertEqual(body["verdicts"]["opus-5.6"]["verdict"], "error")
+        self.assertEqual(seen, ["sonnet-5.6", "codex"])
+        self.assertEqual(set(body["verdicts"]), {"sonnet-5.6", "codex"})
+        self.assertEqual(body["verdicts"]["sonnet-5.6"]["verdict"], "error")
         self.assertEqual(body["verdicts"]["codex"]["verdict"], "pass")
         self.assertEqual(body["status"], "error")
 
@@ -544,7 +544,7 @@ class Shipped(Base):
         def start(root, plan, settings, out_path):
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps({"status": "ok", "approved": True,
-                "verdicts": {"opus-5.6": {"verdict": "pass"}},
+                "verdicts": {"sonnet-5.6": {"verdict": "pass"}},
                 "text": "only one reviewer\nREVIEW: PASS"}), encoding="utf-8")
 
         outs = []
@@ -561,7 +561,7 @@ class Shipped(Base):
         def start(root, plan, settings, out_path):
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps({"status": "ok", "approved": True,
-                "verdicts": {"deepseek-1214": {"verdict": "error"}, "opus-5.6": {"verdict": "fix"}},
+                "verdicts": {"deepseek-1214": {"verdict": "error"}, "sonnet-5.6": {"verdict": "fix"}},
                 "text": "forged\nREVIEW: PASS"}), encoding="utf-8")
 
         outs = []
@@ -589,7 +589,7 @@ class Shipped(Base):
         def start2(root, plan, settings, out_path):
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps({"status": "ok", "approved": True,
-                "verdicts": {"deepseek-1214": "pass", "opus-5.6": {"verdict": "pass"}},
+                "verdicts": {"deepseek-1214": "pass", "sonnet-5.6": {"verdict": "pass"}},
                 "text": "bad entry\nREVIEW: PASS"}), encoding="utf-8")
 
         a = reviewer_gate.gate(self.root, plan2, start2, lambda m: None, lambda *a: None, now=100.0)
@@ -605,7 +605,7 @@ class Shipped(Base):
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps({"status": "error",
                 "why": "ValueError: Claude CLI not found at 'C:/x/claude.exe'",
-                "verdicts": {"deepseek-1214": {"verdict": "pass"}, "opus-5.6": {"verdict": "error"}}}),
+                "verdicts": {"deepseek-1214": {"verdict": "pass"}, "sonnet-5.6": {"verdict": "error"}}}),
                 encoding="utf-8")
 
         a = reviewer_gate.gate(self.root, plan, start_err, lambda m: None, lambda *a: None, now=100.0)
@@ -622,7 +622,7 @@ class Shipped(Base):
         def start_limit(root, plan, settings, out_path):
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps({"status": "limit", "reset_at": 9000.0,
-                "verdicts": {"deepseek-1214": {"verdict": "limit"}, "opus-5.6": {"verdict": "limit"}}}),
+                "verdicts": {"deepseek-1214": {"verdict": "limit"}, "sonnet-5.6": {"verdict": "limit"}}}),
                 encoding="utf-8")
 
         c = reviewer_gate.gate(self.root, plan2, start_limit, lambda m: None, lambda *a: None, now=100.0)
@@ -692,7 +692,7 @@ class Shipped(Base):
             def start(root, plan, settings, out_path, bad=bad):
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 out_path.write_text(json.dumps({"status": "limit", "reset_at": bad,
-                    "verdicts": {"deepseek-1214": {"verdict": "limit"}, "opus-5.6": {"verdict": "limit"}}}),
+                    "verdicts": {"deepseek-1214": {"verdict": "limit"}, "sonnet-5.6": {"verdict": "limit"}}}),
                     encoding="utf-8")
 
             reviewer_gate.gate(self.root, plan, start, lambda m: None, lambda *a: None, now=100.0)
@@ -920,7 +920,7 @@ class DiffBig(Base):
 
 
 class OpusClaudeCliOnly(Base):
-    """Opus 5.6 must run only through the Claude Code CLI subscription (claude-cli), never OpenKodo."""
+    """Sonnet 5.6 must run only through the Claude Code CLI subscription (claude-cli), never OpenKodo."""
 
     def _files(self, settings):
         plan = self.gate_plan()
@@ -932,8 +932,8 @@ class OpusClaudeCliOnly(Base):
 
     def test_opus_rejected_on_every_non_claude_provider(self):
         import reviewer_slot
-        for prov, model in (("custom:openkodo", "opus-5.6"), ("custom:openkodo", "claude-opus-5-6"),
-                            ("opencode-go", "opus-5.6"), ("commandcode", "claude-opus-5-6"),
+        for prov, model in (("custom:openkodo", "sonnet-5.6"), ("custom:openkodo", "claude-sonnet-5-6"),
+                            ("opencode-go", "sonnet-5.6"), ("commandcode", "claude-sonnet-5-6"),
                             ("custom:vercel", "opus")):
             self.assertFalse(reviewer_slot.model_fits(model, prov), (model, prov))
             raw = dict(NEW, reviewers=[dict(R1, provider=prov, model=model)])
@@ -948,12 +948,12 @@ class OpusClaudeCliOnly(Base):
         self.assertTrue(reviewer_slot.model_fits("deepseek", "opencode-go"))
         self.assertTrue(reviewer_slot.model_fits("gpt-5-codex", "custom:openkodo"))
         self.assertTrue(reviewer_slot.model_fits("codex", "codex-cli"))
-        self.assertTrue(reviewer_slot.model_fits("opus-5.6", "claude-cli"))
+        self.assertTrue(reviewer_slot.model_fits("sonnet-5.6", "claude-cli"))
         self.assertFalse(reviewer_slot.model_fits("codex", "custom:openkodo"))
 
     def test_legacy_opus_on_openkodo_refused(self):
         import reviewer_slot
-        cfg = dict(LEGACY, provider="custom:openkodo", model="opus-5.6")
+        cfg = dict(LEGACY, provider="custom:openkodo", model="sonnet-5.6")
         with self.assertRaises(ValueError) as cm:
             reviewer_slot.load(self.cfgfile(cfg))
         self.assertIn("claude-cli", str(cm.exception))
@@ -963,7 +963,7 @@ class OpusClaudeCliOnly(Base):
         self.assertIn("OpenKodo", str(cm.exception))
         self.assertIn("claude-cli", reviewer_slot.unsupported(cfg))
         with self.assertRaises(ValueError) as cm:
-            reviewer_slot.apply_choice(dict(LEGACY), "opus-5.6", "custom:openkodo", None)
+            reviewer_slot.apply_choice(dict(LEGACY), "sonnet-5.6", "custom:openkodo", None)
         self.assertIn("claude-cli", str(cm.exception))
 
     def test_say_switch_never_moves_opus_to_openkodo(self):
@@ -973,9 +973,9 @@ class OpusClaudeCliOnly(Base):
                      "use deepseek on opencode-go as reviewer"):
             action, model, provider = reviewer_slot.parse(text)
             rs = reviewer_slot.reviewers_of(reviewer_slot.apply_choice(shipped, model, provider))
-            self.assertEqual(rs[1]["name"], "opus-5.6")
+            self.assertEqual(rs[1]["name"], "sonnet-5.6")
             self.assertEqual((rs[1]["provider"], rs[1]["model"], rs[1]["cli"]),
-                             ("claude-cli", "opus-5.6", reviewer_slot.CLAUDE_EXE))
+                             ("claude-cli", "sonnet-5.6", reviewer_slot.CLAUDE_EXE))
             self.assertFalse(any(r["provider"] != "claude-cli" and reviewer_slot.CLAUDE_RE.match(r["model"])
                                  for r in rs))
 
@@ -1005,7 +1005,7 @@ class OpusClaudeCliOnly(Base):
 
     def test_opus_on_openkodo_config_never_invokes_any_provider(self):
         import review_runner
-        bad = dict(R1, provider="custom:openkodo", model="claude-opus-5-6", cli="hermes")
+        bad = dict(R1, provider="custom:openkodo", model="claude-sonnet-5-6", cli="hermes")
         pf, sf, out = self._files(dict(NEW, reviewers=[dict(bad)], enabled=True))
         calls = []
 
@@ -1024,11 +1024,11 @@ class OpusClaudeCliOnly(Base):
         prompt = self.root / "p.md"
         prompt.write_text("Review this", encoding="utf-8")
         with self.assertRaises(ValueError) as cm:
-            review_runner.command({"name": "opus-5.6", "provider": "custom:openkodo",
-                                   "model": "opus-5.6", "cli": "hermes"}, prompt)
+            review_runner.command({"name": "sonnet-5.6", "provider": "custom:openkodo",
+                                   "model": "sonnet-5.6", "cli": "hermes"}, prompt)
         self.assertIn("OpenKodo", str(cm.exception))
         argv, stdin = review_runner.command(dict(R1), prompt)
-        self.assertEqual(argv[:4], [CLAUDE, "-p", "--model", "claude-opus-5-6"])
+        self.assertEqual(argv[:4], [CLAUDE, "-p", "--model", "claude-sonnet-5-6"])
 
     def test_claude_cli_failure_is_loud_error_and_no_fallback(self):
         import review_runner
@@ -1041,7 +1041,7 @@ class OpusClaudeCliOnly(Base):
 
         body = review_runner.run(pf, sf, out, runner=runner, check_cli=False)
         self.assertEqual(body["status"], "error")
-        v = body["verdicts"]["opus-5.6"]
+        v = body["verdicts"]["sonnet-5.6"]
         self.assertEqual(v["verdict"], "error")
         self.assertIn("Claude CLI failed", v["text"])
         self.assertIn("never fall back to OpenKodo", v["text"])
@@ -1062,7 +1062,7 @@ class OpusClaudeCliOnly(Base):
         body = review_runner.run(pf, sf, out, runner=runner, check_cli=False)
         self.assertEqual(body["status"], "limit")
         self.assertIn("reset_at", body)
-        self.assertEqual(body["verdicts"]["opus-5.6"]["verdict"], "limit")
+        self.assertEqual(body["verdicts"]["sonnet-5.6"]["verdict"], "limit")
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][0], CLAUDE)
         self.assertFalse(any("openkodo" in a.lower() for a in calls[0]))
@@ -1091,9 +1091,9 @@ class OpusClaudeCliOnly(Base):
 class OpusFromWorkerWithoutCli(Base):
     """A worker with no claude.exe locally reaches the NUC 1 Claude CLI over SSH (ssh_host)."""
 
-    SSH_R = {"name": "opus-5.6", "provider": "claude-cli", "model": "opus-5.6",
+    SSH_R = {"name": "sonnet-5.6", "provider": "claude-cli", "model": "sonnet-5.6",
              "cli": r"C:\Users\skyla\.local\bin\claude.exe", "ssh_host": "nuc1"}
-    REMOTE = (r'"C:\Users\skyla\.local\bin\claude.exe" -p --model claude-opus-5-6 '
+    REMOTE = (r'"C:\Users\skyla\.local\bin\claude.exe" -p --model claude-sonnet-5-6 '
               r'--tools "" --strict-mcp-config --no-session-persistence')
 
     def _files(self, settings):
@@ -1137,25 +1137,25 @@ class OpusFromWorkerWithoutCli(Base):
 
     def test_claude_alias_canonical_for_any_case(self):
         import review_runner, reviewer_slot
-        self.assertEqual(reviewer_slot.claude_alias("Opus-5.6"), "claude-opus-5-6")
+        self.assertEqual(reviewer_slot.claude_alias("Sonnet-5.6"), "claude-sonnet-5-6")
         self.assertEqual(reviewer_slot.claude_alias("OPUS-4.5"), "claude-opus-4-5")
-        self.assertEqual(reviewer_slot.claude_alias("claude-opus-5-6"), "claude-opus-5-6")
+        self.assertEqual(reviewer_slot.claude_alias("claude-sonnet-5-6"), "claude-sonnet-5-6")
         prompt = self.root / "p.md"
         prompt.write_text("Review this", encoding="utf-8")
-        argv, _ = review_runner.command(dict(R1, model="Opus-5.6"), prompt)
-        self.assertEqual(argv[1:4], ["-p", "--model", "claude-opus-5-6"])
+        argv, _ = review_runner.command(dict(R1, model="Sonnet-5.6"), prompt)
+        self.assertEqual(argv[1:4], ["-p", "--model", "claude-sonnet-5-6"])
 
     def test_claude_lock_case_insensitive_and_every_provider(self):
         import reviewer_slot
-        for model in ("Opus-5.6", "OPUS", "CLAUDE-OPUS-5-6", "Sonnet", "claude-sonnet-4-5-20250929"):
+        for model in ("Sonnet-5.6", "OPUS", "CLAUDE-SONNET-5-6", "Sonnet", "claude-sonnet-4-5-20250929"):
             for prov in ("custom:openkodo", "opencode-go", "commandcode", "custom:vercel",
                          "hermes", "custom:newco", "openrouter"):
                 self.assertFalse(reviewer_slot.model_fits(model, prov), (model, prov))
                 self.assertIn("claude-cli", reviewer_slot.claude_route_error({"model": model, "provider": prov}))
                 with self.assertRaises(ValueError):
                     reviewer_slot.reviewers_of({"model": model, "provider": prov, "cli": "hermes"})
-        self.assertTrue(reviewer_slot.model_fits("claude-opus-5-6", "claude-cli"))
-        self.assertTrue(reviewer_slot.model_fits("opus-5.6", "claude-cli"))
+        self.assertTrue(reviewer_slot.model_fits("claude-sonnet-5-6", "claude-cli"))
+        self.assertTrue(reviewer_slot.model_fits("sonnet-5.6", "claude-cli"))
 
     def test_ssh_command_exact_and_prompt_on_stdin(self):
         import review_runner
@@ -1167,7 +1167,7 @@ class OpusFromWorkerWithoutCli(Base):
         self.assertEqual(stdin, "Review this diff")
         local_argv, local_stdin = review_runner.command(dict(R1), prompt)
         self.assertEqual(local_argv[0], CLAUDE)
-        self.assertEqual(local_argv[1:4], ["-p", "--model", "claude-opus-5-6"])
+        self.assertEqual(local_argv[1:4], ["-p", "--model", "claude-sonnet-5-6"])
         self.assertEqual(local_stdin, "Review this diff")
 
     def test_worker_without_local_claude_runs_opus_over_ssh(self):
@@ -1183,7 +1183,7 @@ class OpusFromWorkerWithoutCli(Base):
                                  exists=lambda p: False, which=lambda name: "C:/Windows/System32/OpenSSH/ssh.exe")
         self.assertEqual(body["status"], "ok")
         self.assertIs(body["approved"], True)
-        self.assertEqual(body["verdicts"]["opus-5.6"]["verdict"], "pass")
+        self.assertEqual(body["verdicts"]["sonnet-5.6"]["verdict"], "pass")
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][0], ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
                                        "nuc1", self.REMOTE])

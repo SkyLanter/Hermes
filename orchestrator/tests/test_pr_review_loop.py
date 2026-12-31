@@ -626,7 +626,7 @@ class LiveAdapterTests(unittest.TestCase):
     def test_review_cleans_prompt_dir_when_command_fails(self):
         import tempfile as tf
         ad = self.cli.LiveAdapters("SkyLanter/Hermes", {"reviewers": {
-            "opus": {"provider": "custom:openkodo", "model": "opus-5.6", "cli": "claude"}}})
+            "opus": {"provider": "custom:openkodo", "model": "sonnet-5.6", "cli": "claude"}}})
         before = set(Path(tf.gettempdir()).glob("prloop-*"))
         from unittest import mock
         with mock.patch.object(self.cli, "_gh", lambda args, timeout=90: "diff"):
