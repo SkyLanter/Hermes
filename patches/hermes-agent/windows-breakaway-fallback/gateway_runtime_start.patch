@@ -1,0 +1,119 @@
+--- a/hermes_cli/gateway_runtime_start.py
++++ b/hermes_cli/gateway_runtime_start.py
+@@ -28,6 +28,23 @@
+     _noop_reap_in_background,
+ )
+ 
++_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
++
++
++def _windows_detach_flags_without_breakaway() -> int:
++    """Detach flags with no job breakaway, guarded for installs whose compat module lacks the helper.
++
++    Version drift must never stop this module from importing: if
++    ``hermes_cli._subprocess_compat.windows_detach_flags_without_breakaway`` is missing, strip
++    ``CREATE_BREAKAWAY_FROM_JOB`` from the normal detach flags locally.
++    """
++    compat = importlib.import_module("hermes_cli._subprocess_compat")
++    helper = getattr(compat, "windows_detach_flags_without_breakaway", None)
++    if helper is not None:
++        return helper()
++    kwargs = windows_detach_popen_kwargs()
++    return kwargs.get("creationflags", 0) & ~_CREATE_BREAKAWAY_FROM_JOB
++
+ 
+ # A detached gateway claiming any of these believes the service launched it: it skips the
+ # supervised-gateway conflict guard and races the unit (#73480).
+@@ -139,7 +156,11 @@
+ 
+ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: bool = False,
+                             force: bool = False, sessions_only: bool = False) -> subprocess.Popen | GatewayJob:
+-    """Request a daemon, not readiness. Refuse Windows no-breakaway fallback.
++    """Request a daemon, not readiness.
++
++    On Windows, if the detached spawn is refused with access denied (WinError 5) because the
++    parent job object forbids ``CREATE_BREAKAWAY_FROM_JOB``, retry once without the breakaway
++    bit so the gateway starts inside the parent job instead of failing the start.
+ 
+     No --replace, persistence, login changes, elevation, shell, or inherited stdio.
+     The gateway runtime's own exclusive ownership fence arbitrates racing starts.
+@@ -194,6 +215,7 @@
+         output = (logs / "gateway-stdio.log").open("ab", buffering=0)
+     except OSError as exc:
+         raise RuntimeStartError("stdio_log_unavailable", detail=os_refusal(exc)) from exc
++    fallback_used = False
+     with output:
+         remaining(deadline)  # a spent deadline is the caller's "deadline", not a refusal
+         try:
+@@ -202,15 +224,68 @@
+                                      # detached-spawn: ok — a gateway daemon launch must outlive its launcher
+                                      **windows_detach_popen_kwargs())
+         except OSError as exc:
+-            # Only CreateProcess's own refusal is the job's verdict.
+-            reason = "windows_breakaway_unavailable" if sys.platform == "win32" else "spawn_failed"
+-            raise RuntimeStartError(reason, detail=os_refusal(exc)) from exc
++            if sys.platform != "win32":
++                raise RuntimeStartError("spawn_failed", detail=os_refusal(exc)) from exc
++            # Only the job object's breakaway refusal (access denied) can be cured by dropping
++            # CREATE_BREAKAWAY_FROM_JOB. Any other spawn error (missing interpreter, bad path,
++            # WinError 2) is reported at once, never retried or blamed on breakaway.
++            if not _is_breakaway_access_denied(exc):
++                raise RuntimeStartError("spawn_failed", detail=os_refusal(exc)) from exc
++            # Windows may deny CREATE_BREAKAWAY_FROM_JOB (WinError 5) when the parent sits in a
++            # job object such as a worker job under Task Scheduler. Retry once without the
++            # breakaway bit so the gateway still starts inside the parent's job.
++            # Write the log warning through the same handle the child will inherit, before the
++            # retry starts: the child's own writes then always land after it, and a second handle
++            # opened later could be overwritten by the child's inherited file pointer on Windows.
++            try:
++                output.write((_BREAKAWAY_FALLBACK_LOG_WARNING + "\n").encode("utf-8"))
++            except OSError:
++                pass  # the stderr warning after a successful retry still reaches the caller
++            env[_WINDOWS_GATEWAY_BREAKAWAY_ENV] = "0"
++            try:
++                child = subprocess.Popen(command, cwd=root, env=env, close_fds=True,
++                                         stdin=subprocess.DEVNULL, stdout=output, stderr=output,
++                                         # detached-spawn: ok, same launch without breakaway
++                                         creationflags=_windows_detach_flags_without_breakaway())
++                fallback_used = True
++            except OSError as exc2:
++                first = os_refusal(exc) or "breakaway refused"
++                second = os_refusal(exc2) or "unknown error"
++                raise RuntimeStartError(
++                    "windows_breakaway_unavailable",
++                    detail=f"breakaway refused ({first}); retry without breakaway also failed ({second})",
++                ) from exc2
++    if fallback_used:
++        _warn_breakaway_fallback()
+     # The caller only polls the daemon while it starts. A dashboard or attached client can outlive
+     # an idle-exit daemon, which would then stay a zombie of that client.
+     reap_in_background(child)
+     return child
+ 
+ 
++_BREAKAWAY_FALLBACK_LOG_WARNING = (
++    "warning: Windows denied job-object breakaway, so the gateway is being started inside the "
++    "parent's job object. If that job uses kill-on-close, the gateway may die when the job ends."
++)
++_BREAKAWAY_FALLBACK_WARNING = (
++    "warning: Windows denied job-object breakaway, so the gateway was started inside the "
++    "parent's job object. If that job uses kill-on-close, the gateway may die when the job ends."
++)
++
++
++def _warn_breakaway_fallback() -> None:
++    """Tell the caller the gateway started inside the parent's job object, where kill-on-close can end it."""
++    print(_BREAKAWAY_FALLBACK_WARNING, file=sys.stderr)
++
++
++def _is_breakaway_access_denied(exc: OSError) -> bool:
++    """True only for Windows' access-denied refusal of ``CREATE_BREAKAWAY_FROM_JOB``."""
++    if getattr(exc, "winerror", None) == 5:
++        return True
++    detail = (getattr(exc, "strerror", None) or str(exc) or "").lower()
++    return "access is denied" in detail
++
++
+ def os_refusal(exc: OSError) -> str | None:
+     """The OS's own code and message (``WinError 5: Access is denied``), never the filename: it can
+     name a profile home."""

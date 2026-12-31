@@ -69,6 +69,8 @@ jobs:
         run: python -m unittest discover -s plugins/hermes-wake/tests -p "test_wake_*.py"
       - name: Run PR review loop engine unit tests
         run: python -m unittest discover -s orchestrator/tests -p "test_pr_review_loop.py" -v
+      - name: Run gateway Windows breakaway fallback tests
+        run: python -m unittest discover -s patches/hermes-agent/windows-breakaway-fallback -p "test_*.py" -v
 
   device-router-tests:
     name: python tests (device-router)
