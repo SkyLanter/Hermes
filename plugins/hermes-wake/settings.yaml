@@ -1,6 +1,6 @@
 # Staged defaults for the hermes-wake plugin (NOT live).
 # The plugin reads these defaults, then overrides with Hermes config entries.
-interval_seconds: 300
+interval_seconds: 120
 nudge_poll_seconds: 2.0
 quiet_start_hour: 22
 quiet_end_hour: 7
@@ -27,3 +27,7 @@ limits_opencode: "C:/hermes/home/cache/opencode-limit.txt"
 collector_bin: "C:/hermes/home/profiles/<profile>/plugins/hermes-wake/collector/wake-collector.exe"
 collector_config: ""
 collector_timeout_s: 15
+orchestrator_dir: ""
+hyper_handoff: true
+hyper_handled_ttl_seconds: 86400
+hyper_handled_max: 200

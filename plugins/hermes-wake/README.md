@@ -9,10 +9,10 @@ no vault note was created, no cron was touched. Staged on NUC3.
 - `plugin.yaml`: manifest_version 2, kind standalone, hooks pre_llm_call, pre_gateway_dispatch,
   on_session_start, on_session_end.
 - `__init__.py`: register(ctx). Loads config, builds a hidden-only sink, wires hooks (Boss message
-  nudge, wake/cron self-ignore), starts a 300 s timer thread, stops on ctx.on_unload.
+  nudge, wake/cron self-ignore), starts a 120 s timer thread, stops on ctx.on_unload.
   Delivery is ONE path: ctx.inject_message(text, hidden=True). No post_message anywhere.
 - `wake_engine.py`: host-agnostic engine.
-  - 5-minute timer (interval 300 s) plus instant nudges: Boss message, orchestrator handoff file,
+  - 2-minute timer (interval 120 s) plus instant nudges: Boss message, orchestrator handoff file,
     new RESULTS-FOR-HERMES.md heading.
   - Smart filter: normalized snapshot diff; volatile keys ignored; no change -> suppressed
     no_change and zero sink calls; first look sets a baseline without waking.

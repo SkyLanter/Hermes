@@ -28,11 +28,12 @@ def watch(s):
          "prs": sorted({"#" + str(x).lstrip("#") for x in items if x not in (None, "")}),
          "queued": (s.get("router") or {}).get("queued", 0)}
 class HyperProactive:
- def __init__(self, act=None, report=None, interval_seconds=HYPER_INTERVAL_SECONDS, clock=None, tz_offset=-8):
-  self.act, self.report = act, report
+ def __init__(self, act=None, report=None, interval_seconds=HYPER_INTERVAL_SECONDS, clock=None, tz_offset=-8, verbs=None):
+  self.act, self.report, self.verbs = act, report, dict(verbs or {})
   self.clock = clock or (lambda: datetime.now(timezone.utc).timestamp())
   self.tz = timezone(timedelta(hours=float(tz_offset)))
   self.handled, self.pending = set(), []
+  self.last_error, self.last_errors = "", []
  def candidates(self, view, note):
   out = [("gateway:" + g["name"], "fix", g["name"]) for g in view["gateways"] if not g["ok"]]
   blk = [j for j in view["queue"] if any(w in j["state"] for w in BLOCKED)]
@@ -47,15 +48,22 @@ class HyperProactive:
   view = watch(snapshot)
   cands = self.candidates(view, note)
   self.handled &= {c[0] for c in cands}  # forget handled keys once the condition cleared
+  self.last_error, self.last_errors = "", []
   actions = []
   for key, kind, target in cands:
    if key in self.handled: continue
    ok = True
+   err = ""
    if self.act is not None:
     try: ok = bool(self.act(kind, target))
-    except Exception: ok = False
+    except Exception as exc:
+     # Never swallow an act failure: record it, leave the key unhandled (retry), and say so.
+     ok = False
+     err = f"{kind} {target}: {type(exc).__name__}: {exc}"
+     self.last_errors.append(err)
    if ok: self.handled.add(key)
-   actions.append({"kind": kind, "target": target, "ok": ok})
+   actions.append({"kind": kind, "target": target, "ok": ok, **({"error": err} if err else {})})
+  self.last_error = "; ".join(self.last_errors)
   parts = []
   if self.act is None:
    # no action executor wired: the wake turn acts, so say what is needed, never claim it was done
@@ -64,8 +72,12 @@ class HyperProactive:
     if got: parts.append("needs " + verb + " " + ", ".join(got))
   else:
    for kind, verb in (("fix", "fixed"), ("relaunch", "relaunched"), ("start_next_todo", "started next todo")):
-    got = [a["target"] + ("" if a["ok"] else " (failed)") for a in actions if a["kind"] == kind]
+    verb = self.verbs.get(kind, verb)
+    got = [a["target"] for a in actions if a["kind"] == kind and a["ok"]]
     if got: parts.append(verb + " " + ", ".join(got))
+   for kind, label in (("fix", "fix"), ("relaunch", "relaunch"), ("start_next_todo", "start next todo")):
+    bad = [a["target"] for a in actions if a["kind"] == kind and not a["ok"]]
+    if bad: parts.append(label + " failed for " + ", ".join(bad))
   clock = datetime.fromtimestamp(float(now), self.tz).strftime("%H:%M:%S PT")
   line = txt("Hyper: " + "; ".join(parts) + " (" + clock + ")")[:REPORT_MAX] if actions else ""
   reported = bool(line) if self.report is None else False

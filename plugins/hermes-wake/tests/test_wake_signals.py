@@ -490,9 +490,10 @@ class TestJobDirAndQuietBroken(Base):
         self.assertTrue(eng.poll(NOON + 1).get("fired"))
         self.assertEqual(len(calls), 1)
         self.edit(self.results, "4/9", "5/9")
-        res = eng.poll(NOON + 300)
+        res = eng.poll(NOON + 120)  # 2-minute timer due, nudge window still holds for 1s
         self.assertFalse(res.get("fired")); self.assertEqual(res.get("suppressed"), "already_woke_this_window")
-        res2 = eng.poll(NOON + 601)
+        self.assertEqual(res.get("retry_in_s"), 1.0)
+        res2 = eng.poll(NOON + 121)  # retries the moment the window frees, not a full interval later
         self.assertTrue(res2.get("fired")); self.assertEqual(res2.get("reason"), "timer")
         self.assertEqual(len(calls), 2)
 

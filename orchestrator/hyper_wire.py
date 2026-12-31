@@ -17,6 +17,7 @@ drive one hyper-active tick:
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -24,6 +25,98 @@ from pathlib import Path
 
 REPO = "SkyLanter/Hermes"
 REVIEW_ACTIVE_MAX_S = 6 * 3600  # a review job with no status update for 6h is stale, not active
+# Real worker set only: the head "nuc" and non-worker devices (scar, acer) are never workers.
+WORKER_DEVICES = ("nuc2", "nuc3")
+WORKER_DOWN_WORDS = frozenset((
+    "down", "offline", "stopped", "dead", "unreachable", "missing",
+    "fail", "fails", "failed", "failing", "failure", "failures",
+    "error", "errors", "broken",
+))
+WORKER_UP_WORDS = frozenset(("up", "ready", "online", "ok"))
+# Every down word is negatable by a zero/no count so "0 stopped jobs" or "no failures" is not down.
+_DOWN_COUNTED_WORDS = WORKER_DOWN_WORDS
+_NEG_TOKENS = frozenset(("0", "no", "zero", "none", "without"))
+# A down word is followed by a numeric zero count ("failures: 0", "errors 0"), never a bare "no"
+# that starts an explanation like "offline, no heartbeat" or "dead, no ping".
+_ZERO_TOKENS = frozenset(("0", "0.0", "zero"))
+_FALSE_STRINGS = frozenset(("", "false", "no", "0", "off", "down", "none", "null"))
+_TOKEN_RE = re.compile(r"[a-z]+|[0-9]+(?:\.[0-9]+)?")
+
+
+def worker_state(value):
+    """Stable worker state for the wake diff: "up" or "down" only.
+
+    Whole-word token matching, so "broken" or "token" can never borrow the "ok" inside them,
+    and a zero count like "0 failed jobs, no errors" is not read as down. An explicit up/state
+    field wins, and dicts or numbers are normalized before classifying. RAM percent and job
+    counts change every pass and never matter. Text with no real health signal, and empty or
+    missing input, reads down (fail-safe: unknown output never hides an outage).
+    """
+    if isinstance(value, bool):
+        return "up" if value else "down"
+    if isinstance(value, (int, float)):
+        return "up"
+    if isinstance(value, dict):
+        for key in ("up", "healthy", "ok"):
+            v = value.get(key)
+            if isinstance(v, bool):
+                return "up" if v else "down"
+            if isinstance(v, str):
+                # String truthy/falsey field ("false", "no", "0", "" are down) wins over the token scan.
+                return "down" if v.strip().lower() in _FALSE_STRINGS else "up"
+            if isinstance(v, (int, float)):
+                return "up" if v else "down"
+        picked = ""
+        for key in ("state", "status", "text", "message"):
+            v = value.get(key)
+            if isinstance(v, str) and v.strip():
+                picked = v
+                break
+        if not picked:
+            parts = []
+            for k, v in sorted(value.items(), key=lambda kv: str(kv[0])):
+                if isinstance(v, (str, int, float)) and not isinstance(v, bool):
+                    parts.append(f"{k} {v}")
+            picked = " ".join(parts)
+        value = picked
+    if value is None:
+        return "down"
+    low = str(value).strip().lower()
+    if not low:
+        return "down"
+    toks = _TOKEN_RE.findall(low)
+    negated_health = False
+    for i, tok in enumerate(toks):
+        if tok not in WORKER_DOWN_WORDS:
+            continue
+        prev = toks[i - 1] if i > 0 else ""
+        nxt = toks[i + 1] if i + 1 < len(toks) else ""
+        # "0 jobs" after a word ("offline, 0 jobs") is its own count, not a negation of the
+        # word before it, so a following zero only negates when it is a trailing zero count.
+        nxt_neg = nxt in _ZERO_TOKENS and i + 2 >= len(toks)
+        if tok in _DOWN_COUNTED_WORDS and (prev in _NEG_TOKENS or nxt_neg):
+            negated_health = True
+            continue  # every down word is in the counted set now, so any zero/no count is negated
+        return "down"
+    if any(t in WORKER_UP_WORDS for t in toks):
+        return "up"
+    if "ram" in toks and any(t[0].isdigit() for t in toks):
+        return "up"
+    if negated_health:
+        return "up"
+    return "down"
+
+
+def worker_snapshot(devs):
+    """Workers snapshot for the wake diff: real workers only, values normalized by worker_state."""
+    out = {}
+    if isinstance(devs, dict):
+        for k, v in sorted(devs.items(), key=lambda kv: str(kv[0])):
+            name = str(k).strip()
+            if name.lower() not in WORKER_DEVICES:
+                continue
+            out[name] = worker_state(v)
+    return out
 
 
 class RateLimited(Exception):
@@ -256,10 +349,13 @@ def host_tick(root, queue, results_root=None, log=lambda m: None, now=None, call
         provs = _read_json(od / "providers.json", []) or []
         qdir = Path(queue)
         qfiles = sorted(x.name for x in qdir.glob("*.md")) if qdir.is_dir() else []
+        ds = _read_json(qdir.parent / "device-router-status.json", {}) or {}
+        devs = ds.get("devices") if isinstance(ds, dict) and isinstance(ds.get("devices"), dict) else {}
         snap = {
             "plans": {str(pl.get("work_id") or pl.get("id")): {"state": pl.get("state"), "note": pl.get("note") or ""}
                       for pl in plans},
             "queue": qfiles,
+            "workers": worker_snapshot(devs),
             "prs": {str(pr.get("number")): {"state": pr.get("state"), "draft": bool(pr.get("isDraft")),
                                            "head": pr.get("headRefOid")} for pr in prs},
         }
