@@ -5,7 +5,7 @@ use std::process::Command;
 use wake_collector::json::Json;
 use wake_collector::timept::unix_from_utc;
 use wise_spend::{
-    classify, estimate, plan_batches, plan_turn, remember_status, BatchError, CacheOutcome,
+    classify, estimate, plan_batches, plan_turn, remember_status, target_of, BatchError, CacheOutcome,
     ReadRequest, Scenario, Signal, StatusCache, Tier, DEFAULT_TTL_SECS,
 };
 
@@ -92,7 +92,7 @@ fn rule3_status_miss_then_hit_with_pt_stamp() {
     assert_eq!(stamp, "2026-12-26 02:00:00 PT");
 
     // The read ran: store the value with the same time.
-    remember_status(&mut cache, q, "done, job 731 finished", t(10, 0), DEFAULT_TTL_SECS);
+    remember_status(&mut cache, q, &target_of(&reads), "done, job 731 finished", t(10, 0), DEFAULT_TTL_SECS);
 
     let second = plan_turn(q, t(10, 3), &reads, &mut cache, &[], DEFAULT_TTL_SECS).unwrap();
     assert_eq!(second.cache, "hit");
@@ -110,7 +110,7 @@ fn rule3_status_cache_expires_after_ttl() {
     let mut cache = StatusCache::new();
     let reads = vec![r("job-state", None, 150)];
     let q = "is the job done";
-    remember_status(&mut cache, q, "done", t(10, 0), DEFAULT_TTL_SECS);
+    remember_status(&mut cache, q, &target_of(&reads), "done", t(10, 0), DEFAULT_TTL_SECS);
 
     let fresh = plan_turn(q, t(10, 10), &reads, &mut cache, &[], DEFAULT_TTL_SECS).unwrap();
     assert_eq!(fresh.cache, "hit");
@@ -133,7 +133,7 @@ fn rule3_status_question_without_listed_read_still_does_one_status_read() {
 #[test]
 fn rule3_cache_persists_through_json() {
     let mut cache = StatusCache::new();
-    remember_status(&mut cache, "is the job done?", "yes", t(10, 0), 600);
+    remember_status(&mut cache, "is the job done?", "job-state", "yes", t(10, 0), 600);
     let text = cache.to_json().to_pretty();
     let mut back = StatusCache::from_json(&Json::parse(&text).unwrap()).unwrap();
     let reads = vec![r("job-state", None, 150)];
@@ -407,9 +407,26 @@ fn pt_stamp_appears_once_in_why_text() {
     assert!(miss.why.ends_with(" PT"), "{}", miss.why);
     assert_eq!(miss.checked_at_pt.as_deref(), Some("2026-12-26 02:00:00 PT"));
     assert!(miss.why.ends_with(miss.checked_at_pt.as_deref().unwrap()), "{}", miss.why);
-    remember_status(&mut cache, "is the job done", "done", t(10, 0), DEFAULT_TTL_SECS);
+    remember_status(&mut cache, "is the job done", "", "done", t(10, 0), DEFAULT_TTL_SECS);
     let hit = plan_turn("is the job done", t(10, 1), &[], &mut cache, &[], DEFAULT_TTL_SECS).unwrap();
     assert!(!hit.why.contains("PT PT"), "{}", hit.why);
+}
+
+#[test]
+fn rule3_cache_key_includes_target() {
+    let mut cache = StatusCache::new();
+    let q = "is the job done";
+    let reads_a = vec![r("job-a", None, 150)];
+    let reads_b = vec![r("job-b", None, 150)];
+    let first = plan_turn(q, t(10, 0), &reads_a, &mut cache, &[], DEFAULT_TTL_SECS).unwrap();
+    assert_eq!(first.cache, "miss");
+    remember_status(&mut cache, q, &target_of(&reads_a), "job a done", t(10, 0), DEFAULT_TTL_SECS);
+    let hit_a = plan_turn(q, t(10, 3), &reads_a, &mut cache, &[], DEFAULT_TTL_SECS).unwrap();
+    assert_eq!(hit_a.cache, "hit");
+    assert_eq!(hit_a.cached_value.as_deref(), Some("job a done"));
+    let miss_b = plan_turn(q, t(10, 3), &reads_b, &mut cache, &[], DEFAULT_TTL_SECS).unwrap();
+    assert_eq!(miss_b.cache, "miss", "same question about another target must not hit");
+    assert!(miss_b.cached_value.is_none());
 }
 
 #[test]

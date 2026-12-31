@@ -38,6 +38,20 @@ pub struct StatusCache {
     pub entries: Vec<StatusEntry>,
 }
 
+/// Cache key for a question about a specific target: the question key plus the
+/// normalized target id, so the same question about another target never hits.
+pub fn normalize_key_for(question: &str, target: &str) -> String {
+    let q = normalize_key(question);
+    let t = normalize_key(target);
+    if t.is_empty() {
+        q
+    } else if q.is_empty() {
+        format!("@{}", t)
+    } else {
+        format!("{} @{}", q, t)
+    }
+}
+
 /// Cache key for a question: lowercase words joined by single spaces.
 pub fn normalize_key(question: &str) -> String {
     let mut out = String::new();
@@ -176,6 +190,16 @@ mod tests {
     fn key_normalization() {
         assert_eq!(normalize_key("Is the job DONE?"), "is the job done");
         assert_eq!(normalize_key("  status   of  PR #4 "), "status of pr 4");
+    }
+
+    #[test]
+    fn key_includes_target() {
+        assert_ne!(
+            normalize_key_for("is the job done", "job-1"),
+            normalize_key_for("is the job done", "job-2")
+        );
+        assert_eq!(normalize_key_for("is the job done", ""), normalize_key("is the job done"));
+        assert_eq!(normalize_key_for("Is the job DONE?", "Job-1"), "is the job done @job 1");
     }
 
     #[test]

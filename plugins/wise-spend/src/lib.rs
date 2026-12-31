@@ -273,6 +273,18 @@ impl Decision {
     }
 }
 
+/// Target key for a status question: the sorted unique read ids it names.
+pub fn target_of(reads: &[ReadRequest]) -> String {
+    let mut ids: Vec<&str> = reads
+        .iter()
+        .map(|r| r.id.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.join(",")
+}
+
 /// Plan one turn.
 ///
 /// `reads` are the reads this turn might want; `signals` are results of checks
@@ -322,7 +334,7 @@ pub fn plan_turn(
             d.deferred = later;
         }
         Tier::Status => {
-            let key = cache::normalize_key(question);
+            let key = cache::normalize_key_for(question, &target_of(reads));
             match cache.check(&key, now) {
                 CacheOutcome::Hit {
                     value,
@@ -386,11 +398,12 @@ pub fn plan_turn(
 pub fn remember_status(
     cache: &mut StatusCache,
     question: &str,
+    target: &str,
     value: &str,
     now: i64,
     ttl_secs: i64,
 ) {
-    let key = cache::normalize_key(question);
+    let key = cache::normalize_key_for(question, target);
     cache.store(&key, question, value, now, ttl_secs);
 }
 
