@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import sys
 import threading
+import time
 from pathlib import Path
 
 _PKG_DIR = Path(__file__).resolve().parent
@@ -53,8 +54,60 @@ DEFAULTS = dict(E.DEFAULTS, **{
 })
 
 
-def _msg_event_id(text):
-    return "boss_message:" + hashlib.sha256(str(text).encode("utf-8", "replace")).hexdigest()[:12]
+MSG_DEDUPE_SECONDS = 10.0
+# The gateway hook records the message when it arrives; the LLM hook reuses that id even
+# if the message waited longer than the duplicate window (for example behind an active turn).
+MSG_PAIR_SECONDS = 300.0
+
+_MSG_RECENT_EVENTS = {}
+_MSG_MINT_LOCK = threading.Lock()
+_MSG_MINT_SEQ = 0
+
+
+def _next_msg_mint_seq():
+    """Per-process counter so two fresh ids minted in the same millisecond stay unique."""
+    global _MSG_MINT_SEQ
+    with _MSG_MINT_LOCK:
+        _MSG_MINT_SEQ += 1
+        return _MSG_MINT_SEQ
+
+
+def _msg_hash(text):
+    return hashlib.sha256(str(text).encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def _msg_event_id(text, now=None, recent=None, role="gateway", force_new=False):
+    """Event id for one Boss message.
+
+    recent maps text hash -> (first_seen_ts, event_id, claimed_ts or None). The gateway
+    hook (role="gateway") creates the id and the first LLM hook (role="llm") reuses and
+    claims it (pairing window 300 s). A claimed id is reused only within 10 s of its
+    claim; a repeat later, or after a repeated gateway receipt, gets a fresh id.
+    force_new=True mints a fresh id instead of pairing when the unclaimed gateway id was
+    already delivered by the engine, so a new same-text LLM-only message is not lost.
+    """
+    h = _msg_hash(text)
+    now = time.time() if now is None else float(now)
+    if recent is None:
+        recent = _MSG_RECENT_EVENTS
+    hit = recent.get(h)
+    if role == "llm" and hit and not force_new:
+        claimed_ts = hit[2]
+        if claimed_ts is None and (now - hit[0]) < MSG_PAIR_SECONDS:
+            # First LLM hook for a gateway receipt: claim the id.
+            recent[h] = (hit[0], hit[1], now)
+            return hit[1]
+        if claimed_ts is not None and (now - claimed_ts) < MSG_DEDUPE_SECONDS:
+            # Retry / repeated hook call for the message just claimed.
+            return hit[1]
+    if role != "llm" and hit and hit[2] is None and (now - hit[0]) < MSG_DEDUPE_SECONDS:
+        return hit[1]
+    ev = "boss_message:%s:%d:%d" % (h, int(now * 1000), _next_msg_mint_seq())
+    recent[h] = (now, ev, now if role == "llm" else None)
+    if len(recent) > 64:
+        for key in sorted(recent, key=lambda k: recent[k][0])[:len(recent) - 64]:
+            recent.pop(key, None)
+    return ev
 
 
 class CtxHost:
@@ -135,12 +188,34 @@ def register(ctx):
         # Never swallow silently: prime() will re-prime the nudge source and report the fallback.
         engine.nudge_prime_error = f"{type(exc).__name__}: {exc}"
 
+    recent_messages = {}
+
+    def _llm_event_id(text, same_gateway=False):
+        # An unclaimed gateway receipt pairs with this LLM call. A gateway LLM hook
+        # (host platform is the adapter name: slack/telegram/discord/..., while local CLI
+        # and local platform are mapped to "cli") is the same message the gateway hook
+        # recorded, so it always reuses that id and the guard drops the second nudge
+        # regardless of turn timing. A local CLI message whose gateway receipt was never
+        # claimed: if the engine already delivered that gateway event, this may be a new
+        # same-text message whose gateway hook never ran (must not be lost), so mint a fresh id.
+        hit = recent_messages.get(_msg_hash(text))
+        force_new = False
+        if not same_gateway:
+            guard = getattr(engine, "guard", None)
+            if hit and hit[2] is None and guard is not None:
+                try:
+                    force_new = bool(guard.is_seen(hit[1]))
+                except Exception:
+                    force_new = False
+        return _msg_event_id(text, recent=recent_messages, role="llm", force_new=force_new)
+
     def pre_llm_call(user_message=None, platform=None, **_kw):
         try:
             text = user_message if isinstance(user_message, str) else ""
             if text and not text.lstrip().startswith(WAKE_PREFIX) and platform not in ("subagent", "cron"):
                 engine.set_turn_active(True)
-                engine.nudge(_msg_event_id(text), "boss message")
+                same_gateway = bool(platform) and platform not in ("cli", "local", "subagent", "cron")
+                engine.nudge(_llm_event_id(text, same_gateway=same_gateway), "boss message")
         except Exception:
             pass
         return None
@@ -149,7 +224,7 @@ def register(ctx):
         try:
             text = getattr(event, "text", None) if event is not None else None
             if isinstance(text, str) and text.strip() and not text.lstrip().startswith(WAKE_PREFIX):
-                engine.nudge(_msg_event_id(text), "boss message")
+                engine.nudge(_msg_event_id(text, recent=recent_messages), "boss message")
         except Exception:
             pass
         return None

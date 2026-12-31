@@ -61,6 +61,54 @@ no vault note was created, no cron was touched. Staged on NUC3.
 4. Note write-back self-trigger: the engine refreshes the note hash baseline after its own
    `(wake)` append so the next tick stays no_change (tested).
 
+## Event reporting and quiet-hours fixes
+
+What is new and what is a guard on existing behavior:
+
+1. Nudge deferral for blocked events already worked on main: an event blocked by
+   `nudge_cooldown`, or by an active turn for non-direct kinds (handoff, jobdir, result),
+   stayed in `pending` and fired on a later poll. This PR keeps that path and adds
+   regression tests (deferred handoff after an active turn, cooldown retry). Direct,
+   boss_message and timer nudges during an active turn are still consumed (main rule),
+   now covered by a test. A re-emitted duplicate event is logged in `history` once per
+   (event, reason) instead of on every poll.
+2. Burst handling also already worked on main (the rest of a burst stayed in `pending`);
+   kept as is and covered by a regression test.
+3. New fix: quiet-hour exemptions fire once per source per PT quiet night. Keys (todo id
+   + due date + night date, background id + text hash + night date, session line text +
+   night date, snapshot flag + night date) are kept in `quiet_exempt_seen` in insertion order
+   (newest 512) and persisted across restart, so an old overdue todo or stale "finished
+   report" line no longer wakes every tick; a still-open todo wakes once on the next
+   night. The night date is the PT date the quiet window started (`quiet_night_anchor`),
+   so 23:30 and 00:30 PT in the same quiet window share one key and a source wakes at
+   most once across midnight. Keys are
+   recorded only after a successful delivery, so a refused wake is retried. A still-true
+   snapshot flag wakes once per PT night like the other sources. Flag keys (for all nights)
+   are cleared and saved only when a successfully collected snapshot explicitly reports the
+   flag off, so true -> false -> true wakes again even after reload, while a missing field
+   or a failed/partial snapshot keeps the keys and cannot re-arm a same-night wake. A session line key ignores the heading, so the engine's own wake
+   write-back repeating a line under a new "(wake)" heading stays quiet the same night.
+   A new due item, changed item or new flag still wakes once.
+4. New fix: Boss message event ids use a 10 s duplicate window per text hash plus a
+   timestamp nonce. The gateway hook creates the id and the LLM hook claims it (pairing
+   window 300 s). A repeated gateway receipt after the earlier id was claimed, or later
+   than 10 s, gets a fresh id; an LLM-only repeat later than 10 s after its claim is a
+   new event too. Fresh ids carry a per-process sequence counter so two same-text events
+   minted in the same millisecond cannot collide. A gateway LLM hook (the host passes the
+   adapter name, e.g. slack or telegram; local CLI and the local platform map to "cli")
+   is the same message as the gateway receipt and always reuses its unclaimed id (when
+   still unclaimed within the pairing window), so the guard drops the second nudge regardless
+   of turn timing. A local CLI LLM hook ("cli") mints a fresh id when that gateway event was
+   already delivered, so a new same-text LLM-only message is not swallowed as a duplicate.
+   "todo" or "subs" sent again is a new event instead of a permanent duplicate (main's
+   content hash dropped repeats forever). One-argument calls use a module-level cache
+   pruned to 64 entries.
+5. Regression tests: `tests/test_wake_event_reporting.py` (43 cases). On main before the
+   fix the quiet-exemption and boss-message cases fail or error; deferred, burst,
+   consumed-nudge, duplicate-log, failed-delivery and bounded-log cases pass on main too
+   and guard that behavior. The nudge path marks an event seen only after a successful
+   delivery, and the deferral log is bounded to 512 (event, reason) entries.
+
 ## Main chat turn path speed (PR speed/wake-turn-path, staged only)
 
 Measured on NUC3 with a 1000-folder results fixture, a 96 KB RESULTS-FOR-HERMES.md and the real

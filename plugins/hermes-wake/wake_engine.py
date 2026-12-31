@@ -459,15 +459,25 @@ class WakeGuard:
         self.last_wake_at = None
         self.seen_events = OrderedDict()
 
+    def is_seen(self, event_id):
+        """True when this event id was already delivered (or is malformed)."""
+        return not event_id or event_id in self.seen_events
+
+    def mark_seen(self, event_id):
+        """Record an event id as delivered. Call only when the event actually fired."""
+        if not event_id:
+            return
+        self.seen_events[event_id] = True
+        while len(self.seen_events) > self.MAX_SEEN:
+            self.seen_events.popitem(last=False)
+
     def nudge_check(self, event_id):
         """(allowed, reason). Same event id is dropped forever; a new id is allowed."""
         if not event_id:
             return False, "empty_event"
         if event_id in self.seen_events:
             return False, "duplicate_event"
-        self.seen_events[event_id] = True
-        while len(self.seen_events) > self.MAX_SEEN:
-            self.seen_events.popitem(last=False)
+        self.mark_seen(event_id)
         return True, "new_event"
 
     def timer_block(self, now):
@@ -1020,42 +1030,107 @@ def _resultwatch_broken(old_snapshot, new_snapshot):
     return False
 
 
-def quiet_exemptions(note, snapshot, nudge_detail="", today=None):
-    """Return tags like ['quiet_exemption:finished_report', 'quiet_exemption:due_item']."""
-    tags = []
+def quiet_night_anchor(today, quiet_start_hour=22, quiet_end_hour=7):
+    """PT date of the evening that started the current quiet night.
+
+    Quiet hours span midnight (e.g. 22:00 to 07:00 PT), so a timestamp after
+    midnight still belongs to the night that began the day before. A date (not a
+    datetime) is returned unchanged.
+    """
+    if not isinstance(today, datetime):
+        return today
+    day = today.date()
+    start = int(quiet_start_hour) % 24
+    end = int(quiet_end_hour) % 24
+    if start > end and today.hour < end:
+        day = day - timedelta(days=1)
+    return day
+
+
+def _pop_key_prefix(mapping, prefix):
+    """Drop every key equal to `prefix` or starting with `prefix:` (all night dates)."""
+    popped = False
+    for key in list(mapping):
+        k = str(key)
+        if k == prefix or k.startswith(prefix + ":"):
+            mapping.pop(key, None)
+            popped = True
+    return popped
+
+
+def quiet_exemption_entries(note, snapshot, nudge_detail="", today=None,
+                            quiet_start_hour=22, quiet_end_hour=7, night_day=None):
+    """Return (tag, key) pairs for quiet-hour exemptions.
+
+    The key names one persistent source (a todo id + due date, a background item
+    id + text hash, a snapshot flag), so the engine can fire each exemption wake
+    once and not every timer tick for the rest of the night. A key of None marks a
+    one-shot source (scan decision, nudge detail) that the caller already consumed.
+    `today` is the real PT calendar date used for the `due <= today` check (a date
+    or a datetime; its calendar date is used). The keys use a separate `night_day`
+    date, the PT date the quiet night started, so 23:30 and 00:30 PT in one quiet
+    window share a key and a source wakes at most once across midnight. When
+    `night_day` is omitted it is anchored from a datetime `today` (or equals a
+    date `today`).
+    """
+    entries = []
     today = today or date.today()
+    cal_today = today.date() if isinstance(today, datetime) else today
+    if night_day is None:
+        night_day = quiet_night_anchor(today, quiet_start_hour, quiet_end_hour)
+    elif isinstance(night_day, datetime):
+        night_day = night_day.date()
+    night_iso = night_day.isoformat()  # PT quiet-night anchor: one wake per night across midnight
     snap = snapshot if isinstance(snapshot, dict) else {}
     exempt = snap.get("quiet_exempt") or snap.get("exemptions") or {}
     if isinstance(exempt, dict):
         if exempt.get("finished_report"):
-            tags.append("quiet_exemption:finished_report")
+            entries.append(("quiet_exemption:finished_report", "flag:finished_report:%s" % night_iso))
         if exempt.get("due_item"):
-            tags.append("quiet_exemption:due_item")
+            entries.append(("quiet_exemption:due_item", "flag:due_item:%s" % night_iso))
     blob = str(nudge_detail or "").lower()
-    if "finished report" in blob and "quiet_exemption:finished_report" not in tags:
-        tags.append("quiet_exemption:finished_report")
-    if "due item" in blob and "quiet_exemption:due_item" not in tags:
-        tags.append("quiet_exemption:due_item")
+    if "finished report" in blob:
+        entries.append(("quiet_exemption:finished_report", None))
+    if "due item" in blob:
+        entries.append(("quiet_exemption:due_item", None))
     if note is not None:
-        bg = getattr(note, "background", []) or []
-        if any("finished report" in str(getattr(b, "text", "")).lower() for b in bg):
-            if "quiet_exemption:finished_report" not in tags:
-                tags.append("quiet_exemption:finished_report")
-        for sn in getattr(note, "session_notes", []) or []:
-            text = " ".join(str(x) for x in getattr(sn, "body", []))
+        for b in getattr(note, "background", []) or []:
+            text = str(getattr(b, "text", ""))
             if "finished report" in text.lower():
-                if "quiet_exemption:finished_report" not in tags:
-                    tags.append("quiet_exemption:finished_report")
+                entries.append(("quiet_exemption:finished_report",
+                                "bg:%s:%s:%s" % (getattr(b, "id", ""), _sha(text, 12), night_iso)))
+        for sn in getattr(note, "session_notes", []) or []:
+            # Key each matching line by its text and PT date, not by its session heading:
+            # an engine write-back that repeats a line under a new "(wake)" / "(timer)"
+            # heading must not create a fresh key and wake again on every tick. The same
+            # line still wakes once on a later PT night because the date is part of the key.
+            for line in getattr(sn, "body", []) or []:
+                line_text = str(line)
+                if "finished report" in line_text.lower():
+                    entries.append(("quiet_exemption:finished_report",
+                                    "session:%s:%s" % (_sha(line_text.strip(), 16), night_iso)))
         for todo in getattr(note, "todos", []) or []:
             due = str(getattr(todo, "due", "none"))
             status = str(getattr(todo, "status", "open"))
             if status != "done" and due not in ("", "none"):
                 try:
-                    if date.fromisoformat(due) <= today:
-                        if "quiet_exemption:due_item" not in tags:
-                            tags.append("quiet_exemption:due_item")
+                    if date.fromisoformat(due) <= cal_today:
+                        entries.append(("quiet_exemption:due_item",
+                                        "due:%s:%s:%s" % (getattr(todo, "id", ""), due, night_iso)))
                 except ValueError:
                     pass
+    return entries
+
+
+def quiet_exemptions(note, snapshot, nudge_detail="", today=None,
+                     quiet_start_hour=22, quiet_end_hour=7):
+    """Return tags like ['quiet_exemption:finished_report', 'quiet_exemption:due_item']."""
+    tags = []
+    for tag, _key in quiet_exemption_entries(note, snapshot, nudge_detail, today=today,
+                                             quiet_start_hour=quiet_start_hour,
+                                             quiet_end_hour=quiet_end_hour):
+        if tag not in tags:
+            tags.append(tag)
     return tags
 
 
@@ -1099,6 +1174,7 @@ class WakeEngine:
         self.delivery_failures = 0
         self._deferred_logged = set()
         self.hyper_state = {}
+        self.quiet_exempt_seen = {}
         self.last_report_marker = ""
         self._load_state()
 
@@ -1139,6 +1215,10 @@ class WakeEngine:
             self.last_timer_check = st["last_timer_check"]
         if isinstance(st.get("hyper_active"), dict):
             self.hyper_state = st["hyper_active"]
+        qes = st.get("quiet_exempt_seen")
+        if isinstance(qes, list):
+            # Insertion order is kept (dict keys), so the 512-entry trim drops oldest first.
+            self.quiet_exempt_seen = {str(x): True for x in qes[-512:]}
         self.last_report_marker = str(st.get("last_report_marker") or "")
 
     def _save_state(self):
@@ -1164,6 +1244,7 @@ class WakeEngine:
                 "sink_calls": self.sink_calls,
                 "restart_pending": self.restart_pending,
                 "hyper_active": self.hyper_state,
+                "quiet_exempt_seen": list(self.quiet_exempt_seen)[-512:],
                 "last_report_marker": self.last_report_marker,
             }
             self.state_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
@@ -1291,44 +1372,56 @@ class WakeEngine:
             self.restart_pending = False
             return self._fire("restart", now, False, changes=["restart: came back online"])
 
-        # nudges: duplicate, turn, cooldown
+        # nudges: duplicate, turn, cooldown. An event that cannot fire now is kept in
+        # self.pending (never marked seen) and retried on the next poll; the rest of a
+        # burst is also kept so every event is delivered instead of only the first.
         events = self.nudges.poll() + self.pending
         self.pending = []
         cd = float(self.cfg.get("nudge_cooldown_seconds") or 0)
         blocked = None
         for idx, ev in enumerate(events):
-            ok, why = self.guard.nudge_check(ev["id"])
-            if ok:
-                busy = self._turn_busy(now)
-                if not busy and not (cd and self.guard.last_wake_at and now - self.guard.last_wake_at < cd):
-                    # Keep any events not yet examined for the next poll so one firing nudge
-                    # never drops the other nudges collected in the same poll.
-                    if idx + 1 < len(events):
-                        self.pending.extend(events[idx + 1:])
-                    self._deferred_logged = {k for k in self._deferred_logged if k[0] != ev["id"]}
-                    return self._fire(f"nudge:{ev['id']}", now, False,
-                                      nudge_detail=ev.get("detail", ""), event_id=ev["id"],
-                                      event_kind=ev.get("kind", "direct"))
-                why = "turn_active" if busy else "nudge_cooldown"
-                kind = ev.get("kind", "direct")
-                if why == "turn_active" and kind in ("boss_message", "direct", "timer"):
-                    # The active turn already handles Boss's message/direct nudge: consume it
-                    # so no extra wake fires after the turn has answered.
-                    self._deferred_logged = {k for k in self._deferred_logged if k[0] != ev["id"]}
-                else:
-                    # Not fired yet: keep the event pending and let a later poll try it again,
-                    # so cooldown or a busy turn never consumes a handoff or result nudge.
-                    self.guard.seen_events.pop(ev["id"], None)
-                    if not any(str(p.get("id")) == str(ev["id"]) for p in self.pending):
-                        self.pending.append({"id": ev["id"], "detail": ev.get("detail", ""),
-                                             "kind": kind})
-            blocked = {"fired": False, "reason": f"nudge:{ev['id']}", "suppressed": why, "changes": [],
+            eid = ev["id"]
+            if self.guard.is_seen(eid):
+                why = "empty_event" if not eid else "duplicate_event"
+                blocked = {"fired": False, "reason": f"nudge:{eid}", "suppressed": why, "changes": [],
+                           "at": fmt_pt(now), "injected": False, "hidden": True, "sink_calls": self.sink_calls}
+                # Log a duplicate once per (event, reason) so a re-emitted duplicate
+                # (gateway hook plus LLM hook) does not flood history on every poll.
+                self._log_deferred((eid, why), blocked)
+                continue
+            busy = self._turn_busy(now)
+            cooling = bool(cd and self.guard.last_wake_at and now - self.guard.last_wake_at < cd)
+            kind = ev.get("kind", "direct")
+            if not busy and not cooling:
+                # Keep any events not yet examined for the next poll so one firing nudge
+                # never drops the other nudges collected in the same poll.
+                if idx + 1 < len(events):
+                    self.pending.extend(events[idx + 1:])
+                self._deferred_logged = {k for k in self._deferred_logged if k[0] != eid}
+                res = self._fire(f"nudge:{eid}", now, False,
+                                 nudge_detail=ev.get("detail", ""), event_id=eid,
+                                 event_kind=kind)
+                if res and res.get("fired"):
+                    # Mark seen only after a successful delivery; on failure _fire put the
+                    # event back in pending so the next poll retries it.
+                    self.guard.mark_seen(eid)
+                    self._save_state()
+                return res
+            why = "turn_active" if busy else "nudge_cooldown"
+            if why == "turn_active" and kind in ("boss_message", "direct", "timer"):
+                # The active turn already handles Boss's message/direct nudge: consume it
+                # so no extra wake fires after the turn has answered.
+                self.guard.mark_seen(eid)
+                self._deferred_logged = {k for k in self._deferred_logged if k[0] != eid}
+            else:
+                # Not fired yet: keep the event pending and let a later poll try it again,
+                # so cooldown or a busy turn never consumes a handoff or result nudge.
+                if not any(str(q.get("id")) == str(eid) for q in self.pending):
+                    self.pending.append({"id": eid, "detail": ev.get("detail", ""), "kind": kind})
+            blocked = {"fired": False, "reason": f"nudge:{eid}", "suppressed": why, "changes": [],
                        "at": fmt_pt(now), "injected": False, "hidden": True, "sink_calls": self.sink_calls}
             # Log a deferral once per (event, reason), not on every poll while it stays blocked.
-            dkey = (ev["id"], why)
-            if dkey not in self._deferred_logged:
-                self._deferred_logged.add(dkey)
-                self.history.append(dict(blocked))
+            self._log_deferred((eid, why), blocked)
         if blocked is not None:
             self._save_state()
             return blocked
@@ -1357,10 +1450,49 @@ class WakeEngine:
         scan_summary = str((dec or {}).get("summary") or "")
         hres = self._hyper_tick(snap, note, now)  # 2-minute hyper wake: act first, then report
         hyper_line = str((hres or {}).get("report") or "")
+        # A snapshot exemption flag that is off again must forget its key, so the flag
+        # firing a second time later (true -> false -> true) wakes again.
+        # Clear flag keys only when a successfully collected snapshot explicitly reports
+        # the flag as off. A missing field or a failed/partial snapshot keeps the keys,
+        # so a still-true flag cannot wake a second time in the same quiet night.
+        exempt_present = ("quiet_exempt" in snap) or ("exemptions" in snap)
+        exempt_now = snap.get("quiet_exempt") or snap.get("exemptions") or {}
+        flagged = False
+        if exempt_present and not snap.get("error") and not snap.get("partial") and isinstance(exempt_now, dict):
+            if not exempt_now.get("finished_report"):
+                if _pop_key_prefix(self.quiet_exempt_seen, "flag:finished_report"):
+                    flagged = True
+            if not exempt_now.get("due_item"):
+                if _pop_key_prefix(self.quiet_exempt_seen, "flag:due_item"):
+                    flagged = True
+        if flagged:
+            # A cleared flag is new state again: drop the last report marker so
+            # true -> false -> true is not suppressed as a repeat (even after reload).
+            self.last_report_marker = ""
+            # Persist the pop now, so a restart cannot restore a flag key that was
+            # already cleared (true -> false -> true must wake again after a reload).
+            self._save_state()
 
         # quiet hours: timer suppressed unless exempt (finished report / due item / broken)
         if in_quiet_hours(now, self.cfg["quiet_start_hour"], self.cfg["quiet_end_hour"]):
-            tags = quiet_exemptions(note, snap, today=pt_now(now).date())
+            # Each persistent exemption source fires its quiet wake once; without this a
+            # single overdue todo or an old "finished report" note line would wake every
+            # timer tick for the whole night with nothing new to report.
+            tags = []
+            new_keys = []
+            pt = pt_now(now)
+            night_day = quiet_night_anchor(pt, self.cfg["quiet_start_hour"],
+                                           self.cfg["quiet_end_hour"])
+            for tag, key in quiet_exemption_entries(
+                    note, snap, today=pt.date(), night_day=night_day,
+                    quiet_start_hour=self.cfg["quiet_start_hour"],
+                    quiet_end_hour=self.cfg["quiet_end_hour"]):
+                if key is not None and key in self.quiet_exempt_seen:
+                    continue
+                if tag not in tags:
+                    tags.append(tag)
+                if key is not None:
+                    new_keys.append(key)
             _changed, qchanges, _qh = self.filter.diff(snap)
             other = [c for c in qchanges if not str(c).startswith("resultwatch")]
             broken = (scan_exempt == "broken"
@@ -1379,8 +1511,15 @@ class WakeEngine:
             changes = other + ([scan_summary] if scan_wake and scan_summary else []) + ([hyper_line] if hyper_line else []) + tags
             if note_changed:
                 changes.append("wake_note")
-            return self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
-                              note=note, note_status=note_status, nudge_detail=",".join(tags))
+            res = self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
+                             note=note, note_status=note_status, nudge_detail=",".join(tags),
+                             report_extra="|".join(new_keys))
+            if res and res.get("fired"):
+                # Record the exemption keys only after a successful delivery, so a refused
+                # wake is retried instead of being silently marked as already reported.
+                self._remember_exempt(new_keys)
+                self._save_state()
+            return res
 
         changed, changes, _h = self.filter.diff(snap)
         if dec is not None:
@@ -1401,6 +1540,26 @@ class WakeEngine:
 
         return self._fire("timer", now, is_timer=True, snapshot=snap, changes=changes,
                           note=note, note_status=note_status)
+
+    def _log_deferred(self, dkey, blocked):
+        """Append a once-per-(event, reason) suppressed history entry, bounded to 512."""
+        if dkey in self._deferred_logged:
+            return
+        self._deferred_logged.add(dkey)
+        self.history.append(dict(blocked))
+        if len(self._deferred_logged) > 512:
+            for k in self._deferred_logged:
+                if k != dkey:
+                    self._deferred_logged.discard(k)
+                    break
+
+    def _remember_exempt(self, keys):
+        """Remember quiet-exemption keys in insertion order, newest kept on trim."""
+        for k in keys or ():
+            self.quiet_exempt_seen.pop(k, None)
+            self.quiet_exempt_seen[k] = True
+        while len(self.quiet_exempt_seen) > 512:
+            self.quiet_exempt_seen.pop(next(iter(self.quiet_exempt_seen)))
 
     def _suppressed(self, why, now, snap, note_status, note=None):
         self.filter.commit(snap)
@@ -1447,7 +1606,8 @@ class WakeEngine:
 
     # ---- one wake ---- #
     def _fire(self, reason, now, is_timer, snapshot=None, changes=None,
-              note=None, note_status="", nudge_detail="", event_id="", event_kind="direct"):
+              note=None, note_status="", nudge_detail="", event_id="", event_kind="direct",
+              report_extra=""):
         block = self.guard.timer_block(now) if is_timer else None
         if block:
             return {"fired": False, "reason": reason, "suppressed": block, "changes": [],
@@ -1489,6 +1649,9 @@ class WakeEngine:
         progress = boss_progress_line(changes)
         boss_line = boss_event_line(changes)
         state_key = stable_hash(normalize(snapshot)) if snapshot else ""
+        if report_extra:
+            # A new quiet-exemption source is new state even when the change tags repeat.
+            state_key = state_key + "|" + report_extra
         marker = report_marker(changes, event_id, state=state_key)
         if is_timer and boss_line and marker and marker == self.last_report_marker:
             # Event-driven: the timer state did not change since the last delivered line.
@@ -1616,6 +1779,6 @@ class WakeEngine:
 __all__ = [
     "DEFAULTS", "WATCHER_FIELDS", "VOLATILE_KEYS", "PLUGIN_ID", "WAKE_PREFIX", "SILENT",
     "SmartFilter", "WakeGuard", "WakeNoteAdapter", "FileNudgeSource", "WakeEngine",
-    "in_quiet_hours", "quiet_exemptions", "normalize", "stable_hash", "diff_snapshots",
+    "in_quiet_hours", "quiet_exemptions", "quiet_exemption_entries", "quiet_night_anchor", "normalize", "stable_hash", "diff_snapshots",
     "builtin_snapshot", "collector_snapshot", "boss_progress_line", "boss_event_line",
-    "report_marker", "_read_tail",]
+    "report_marker", "_read_tail"]

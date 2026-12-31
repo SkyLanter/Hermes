@@ -148,6 +148,23 @@ class PluginEntryTest(PluginBase):
         self.assertEqual(len(self.ctx.injected), 1)
         print("register: 4 hooks, hidden inject calls=1, visible posts=0, duplicate dropped")
 
+    def test_1b_gateway_hook_poll_delivered_then_gateway_llm_hook_one_wake(self):
+        res = self.start()
+        eng = res["engine"]
+        t0 = time.time()
+        self.ctx.hooks["pre_gateway_dispatch"][0](event=FakeEvent("status please"))
+        r1 = eng.poll(now=t0 + 1)
+        self.assertTrue(r1["fired"])
+        self.assertEqual(len(self.ctx.injected), 1)
+        # Gateway LLM hook (the host passes the adapter name) for that same message after
+        # delivery, turn ends, next poll must stay a duplicate (exactly one sink call total).
+        self.ctx.hooks["pre_llm_call"][0](user_message="status please", platform="telegram")
+        eng.set_turn_active(False)
+        r2 = eng.poll(now=t0 + 2)
+        self.assertFalse(r2["fired"])
+        self.assertEqual(r2["suppressed"], "duplicate_event")
+        self.assertEqual(len(self.ctx.injected), 1)
+
     def test_2_pre_llm_call_ignores_wake_and_cron(self):
         res = self.start()
         self.ctx.hooks["pre_llm_call"][0](user_message="[WAKE hidden timer] stuff", platform="gateway")
