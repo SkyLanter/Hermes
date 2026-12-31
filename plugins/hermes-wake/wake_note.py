@@ -615,6 +615,103 @@ def _trim_raw(lines):
     return kept if any(x.strip() for x in kept) else []
 
 
+_LEGACY_ID_PRI_RE = re.compile(r"^(?P<id>[A-Za-z0-9][A-Za-z0-9_-]{0,39})\s+(?:\[(?P<pri>P[0-3])\])?\s*(?:\[boss:(?P<raw>[^\]]*)\])?\s*(?P<title>.*)$")
+_LEGACY_DUE_RE = re.compile(r"^(?P<title>.*?)\s*\(due\s+(?P<due>\d{4}-\d{2}-\d{2})\)\s*$")
+_LEGACY_PRI_RE = re.compile(r"^(?P<pri>P[0-3])\s*[:\-]?\s+(?P<title>.+)$")
+_LEGACY_DETAIL_H3 = re.compile(r"^###\s+(\S+)(?:\s+(.*))?$")
+_LEGACY_DETAIL_LINE = re.compile(r"^\s*[-*]?\s*(goal|steps|done_when|where|steps?)\s*:\s*(.+)$", re.I)
+
+
+def _legacy_todos(lines: list[str], detail_lines: Optional[list[str]] = None) -> tuple[list[Todo], list[TaskDetail]]:
+    """Read hand written / legacy todo lines into structured Todos (read-only view).
+
+    The original section text stays the source of truth on disk (raw_sections renders it
+    verbatim); these Todo/Detail objects only let the wake engine see Boss priorities, dues and
+    open items that were written in a plain form instead of the canonical 'id: ... | title: ...'
+    line. Canonical lines never reach this parser (strict parse_note accepts them first).
+    """
+    todos: list[Todo] = []
+    used: set[str] = set()
+    next_n = 101
+
+    def new_id() -> str:
+        nonlocal next_n
+        while f"t-{next_n}" in used:
+            next_n += 1
+        tid = f"t-{next_n}"  # deterministic, never collides with an id written in the note
+        next_n += 1
+        return tid
+
+    for raw in lines:
+        line = str(raw).strip()
+        if not line.startswith(("- ", "* ")):
+            continue
+        body = line[2:].strip()
+        status = "open"
+        if body.startswith("["):
+            close = body.find("]")
+            box = body[1:close] if close > 0 else ""
+            if box.strip().lower() in ("", "x"):
+                status = "done" if box.strip().lower() == "x" else "open"
+                body = body[close + 1:].strip()
+        if not body:
+            continue
+        priority, boss_set, raw_priority, tid, due = "none", False, "", "", "none"
+        due_m = _LEGACY_DUE_RE.match(body)
+        if due_m:
+            body, due = due_m.group("title").strip(), due_m.group("due")
+        id_m = _LEGACY_ID_PRI_RE.match(body)
+        if id_m and id_m.group("id").lower().startswith("t-") and (id_m.group("title") or id_m.group("pri")):
+            tid = id_m.group("id")
+            if id_m.group("pri"):
+                priority, boss_set, raw_priority = id_m.group("pri"), True, id_m.group("raw") or id_m.group("pri")
+            title = id_m.group("title").strip()
+        else:
+            pri_m = _LEGACY_PRI_RE.match(body)
+            if pri_m:
+                priority, boss_set, raw_priority = pri_m.group("pri"), True, pri_m.group("pri")
+                title = pri_m.group("title").strip()
+            else:
+                title = body
+        if not title and not tid:
+            continue
+        if not tid:
+            tid = new_id()
+        if tid in used:
+            continue
+        used.add(tid)
+        todos.append(Todo(id=tid, title=_one_line(title) or "(untitled)", priority=priority,
+                          boss_set=boss_set, boss_priority_raw=raw_priority, due=due, status=status))
+    details: list[TaskDetail] = []
+    cur: Optional[TaskDetail] = None
+    for raw in (detail_lines or []):
+        line = str(raw).rstrip()
+        h = _LEGACY_DETAIL_H3.match(line.strip())
+        if h and h.group(1) in used:
+            cur = TaskDetail(id=h.group(1), goal=_one_line((h.group(2) or "").strip()))
+            details.append(cur)
+            continue
+        if cur is None:
+            continue
+        m = _LEGACY_DETAIL_LINE.match(line)
+        if not m:
+            continue
+        key, value = m.group(1).lower(), _one_line(m.group(2))
+        if key == "goal":
+            cur.goal = value or cur.goal
+        elif key == "where":
+            cur.where = value
+        elif key == "done_when":
+            cur.done_when = value
+        elif key.startswith("step"):
+            cur.steps.append(value)
+    have = {d.id for d in details}
+    for t in todos:
+        if t.id not in have:
+            details.append(TaskDetail(id=t.id, goal=t.title))
+    return todos, details
+
+
 def merge_parse(text: str, updated: str = "", today: Optional[date] = None):
     """Lenient plugin parse: valid sections structured, free text kept verbatim."""
     try:
@@ -670,6 +767,13 @@ def merge_parse(text: str, updated: str = "", today: Optional[date] = None):
     ids = {t.id for t in note.todos}
     for d in note.details:
         d.archived = d.archived or d.id not in ids
+    if not note.todos and note.raw_sections.get("Priority Todos"):
+        legacy_todos, legacy_details = _legacy_todos(note.raw_sections["Priority Todos"],
+                                                     note.raw_sections.get("Task Details") or [])
+        if legacy_todos:
+            note.todos = legacy_todos
+            if not note.details:
+                note.details = legacy_details
     return note, True
 
 
