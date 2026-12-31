@@ -26,7 +26,9 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 STATE_SCHEMA = "hermes-pr-review-loop/1"
@@ -34,6 +36,11 @@ REVIEWERS = ("deepseek", "opus")
 STAGES = ("deepseek_review", "deepseek_fix", "opus_review", "opus_fix", "merge", "done", "blocked")
 MERGE_WAIT_REASONS = frozenset({"draft", "checks not green", "no boss ok on head sha", "merge conflict",
                                 "mergeability unknown"})
+# RouterPlus limits for parallel review calls: 20 requests in flight, 300 requests per minute.
+ROUTERPLUS_MAX_IN_FLIGHT = 20
+ROUTERPLUS_MAX_REQUESTS_PER_MIN = 300
+# Steps that did not move a PR forward; a drain pass with only these stops.
+NO_PROGRESS_EVENTS = frozenset({"busy", "merge_wait", "done", "blocked", "closed", "already_merged"})
 
 
 def merge_conflict(pr):
@@ -185,6 +192,34 @@ class StateLock:
                 tmp.unlink()
             except OSError:
                 pass
+
+
+class RateLimiter:
+    """Sliding-window request limiter: at most max_per_min requests in any window_s seconds.
+
+    Thread safe. clock and sleep are injectable so tests run without real waiting.
+    """
+
+    def __init__(self, max_per_min=ROUTERPLUS_MAX_REQUESTS_PER_MIN, window_s=60.0, clock=None, sleep=None):
+        self.max_per_min = max(1, int(max_per_min))
+        self.window_s = float(window_s)
+        self._clock = clock or time.monotonic
+        self._sleep = sleep or time.sleep
+        self._times = []
+        self._lock = threading.Lock()
+
+    def acquire(self):
+        while True:
+            with self._lock:
+                now = self._clock()
+                cutoff = now - self.window_s
+                while self._times and self._times[0] <= cutoff:
+                    self._times.pop(0)
+                if len(self._times) < self.max_per_min:
+                    self._times.append(now)
+                    return
+                wait_s = self._times[0] + self.window_s - now
+            self._sleep(max(0.01, wait_s))
 
 
 def _iso(ts):
@@ -418,6 +453,117 @@ class PrReviewLoop:
         finally:
             self._lock = None
 
+    def tick_parallel(self, numbers, max_workers=ROUTERPLUS_MAX_IN_FLIGHT,
+                      max_requests_per_min=ROUTERPLUS_MAX_REQUESTS_PER_MIN, limiter=None):
+        """Advance every listed PR by one step, running review calls in parallel.
+
+        Review calls for different PRs run concurrently up to max_workers (capped at
+        ROUTERPLUS_MAX_IN_FLIGHT = 20) and are paced by a sliding-window limiter (default
+        300 requests per minute). Fix and merge steps run one at a time after the review
+        batch, so state writes never race. The same-SHA, 3-round fix and conflict rules
+        are the same as tick().
+        """
+        max_workers = max(1, min(int(max_workers), ROUTERPLUS_MAX_IN_FLIGHT))
+        limiter = limiter or RateLimiter(max_requests_per_min)
+        try:
+            with StateLock(self.state_path, float(self.cfg.get("lock_stale_s") or 7200), self._t) as lock:
+                self._lock = lock
+                if self.state_path.exists():
+                    self.state = load_state(self.state_path)
+                order = [int(raw) for raw in numbers]
+                results = {}
+                jobs = []
+                deferred = []
+                for number in order:
+                    self._heartbeat()
+                    key = str(number)
+                    rec = self.state["prs"].get(key)
+                    if rec is None:
+                        rec = new_record(self.cfg.get("repo") or "", number)
+                        rec["created_at"] = _iso(self._t())
+                        self.state["prs"][key] = rec
+                    try:
+                        prep = self._prepare(rec, number)
+                    except Exception as exc:
+                        results[number] = self._block(rec, f"engine error: {type(exc).__name__}: {exc}")
+                        self._save()
+                        continue
+                    kind = prep.get("kind")
+                    if kind == "review":
+                        try:
+                            started = self._review_start(rec, number, prep["pr"], prep["sha"])
+                        except Exception as exc:
+                            results[number] = self._block(rec, f"engine error: {type(exc).__name__}: {exc}")
+                            self._save()
+                            continue
+                        if "job" in started:
+                            jobs.append(started["job"])
+                        else:
+                            results[number] = started["step"]
+                            self._save()
+                    elif kind in ("fix", "merge"):
+                        deferred.append((rec, number, prep))
+                    else:
+                        results[number] = prep["step"]
+                        self._save()
+                if jobs:
+                    self._run_review_jobs(jobs, results, max_workers, limiter)
+                for rec, number, prep in deferred:
+                    self._heartbeat()
+                    try:
+                        if prep["kind"] == "fix":
+                            step = self._do_fix(rec, number, prep["pr"], prep["sha"])
+                        else:
+                            step = self._do_merge(rec, number, prep["pr"], prep["sha"])
+                    except Exception as exc:
+                        step = self._block(rec, f"engine error: {type(exc).__name__}: {exc}")
+                    results[number] = step
+                    self._save()
+                return {"ok": True, "updated_at": _iso(self._t()),
+                        "prs": [self._summary(self.state["prs"][str(n)], results.get(n)) for n in order]}
+        except LockBusy as exc:
+            step = {"event": "busy", "detail": str(exc)}
+            summaries = []
+            for raw in numbers:
+                number = int(raw)
+                rec = self.state["prs"].get(str(number))
+                if rec is None:
+                    summaries.append({"number": number, "repo": self.cfg.get("repo") or "", "stage": None,
+                                      "status": "busy", "head_sha": None, "blocked_reason": None,
+                                      "deepseek": None, "opus": None, "merge": None, "step": step})
+                else:
+                    summaries.append(self._summary(rec, step))
+            return {"ok": True, "busy": True, "detail": str(exc), "updated_at": _iso(self._t()),
+                    "prs": summaries}
+        finally:
+            self._lock = None
+
+    def _run_review_jobs(self, jobs, results, max_workers, limiter):
+        """Run review adapter calls in parallel, then apply each verdict on this thread."""
+        def run(job):
+            limiter.acquire()
+            try:
+                res = self._call("review", job["rv"], job["number"], job["sha"], job["pr"]) or {}
+            except Exception as exc:
+                res = {"verdict": "error", "why": f"{type(exc).__name__}: {exc}"}
+            return job, res
+
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [pool.submit(run, job) for job in jobs]
+            pending = set(futures)
+            while pending:
+                done, pending = wait(pending, timeout=30)
+                self._heartbeat()  # keep the state lock fresh while long reviews run
+                for fut in done:
+                    job, res = fut.result()
+                    rec = job["rec"]
+                    try:
+                        step = self._review_finish(rec, job["number"], job["sha"], job["rv"], res)
+                    except Exception as exc:
+                        step = self._block(rec, f"engine error: {type(exc).__name__}: {exc}")
+                    results[job["number"]] = step
+                    self._save()
+
     def status(self):
         return {"ok": True, "updated_at": self.state.get("updated_at"),
                 "prs": [self._summary(rec, None) for _, rec in sorted(self.state["prs"].items())]}
@@ -454,15 +600,20 @@ class PrReviewLoop:
             raise StateError(f"PR {key} reset skipped: {exc}") from exc
 
     # -- state machine ---------------------------------------------------
-    def _advance(self, rec, number):
+    def _prepare(self, rec, number):
+        """Run the pre-dispatch checks for one PR.
+
+        Returns {"kind": "review"|"fix"|"merge", "pr": pr, "sha": sha} when the PR is ready
+        for that adapter step, otherwise {"step": {...}} with the terminal or no-op step.
+        """
         now = self._t()
         if rec["stage"] == "done":
             if rec.get("status") == "done":
                 self._report(rec, "merged")  # retries a failed report; no-op once reported
-            return {"event": "done", "detail": rec["status"]}
+            return {"step": {"event": "done", "detail": rec["status"]}}
         if rec["stage"] == "blocked":
             self._report(rec, "blocked")  # retries a failed report; no-op once reported
-            return {"event": "blocked", "detail": rec["blocked_reason"]}
+            return {"step": {"event": "blocked", "detail": rec["blocked_reason"]}}
         try:
             pr = self._call("get_pr", number)
         except Exception as exc:
@@ -470,18 +621,18 @@ class PrReviewLoop:
             cap = int(self.cfg.get("max_transient_errors") or 5)
             msg = f"{type(exc).__name__}: {exc}"
             if rec["transient_errors"] >= cap:
-                return self._block(rec, f"get_pr failed {rec['transient_errors']} times: {msg}")
+                return {"step": self._block(rec, f"get_pr failed {rec['transient_errors']} times: {msg}")}
             rec["last_error"] = msg[:300]
             rec["status"] = "pending"
             self._history(rec, "get_pr_error", rec["last_error"])
-            return {"event": "get_pr_error", "detail": rec["last_error"]}
+            return {"step": {"event": "get_pr_error", "detail": rec["last_error"]}}
         if not isinstance(pr, dict):
-            return self._block(rec, "PR not found")
+            return {"step": self._block(rec, "PR not found")}
         if rec.get("transient_errors"):
             rec["transient_errors"] = 0
         sha = str(pr.get("headRefOid") or "").strip()
         if not sha:
-            return self._block(rec, "PR head sha missing")
+            return {"step": self._block(rec, "PR head sha missing")}
         state = str(pr.get("state") or "OPEN").upper()
         merged = bool(pr.get("merged") or pr.get("mergedAt") or state == "MERGED")
         old_sha = str(rec.get("head_sha") or "")
@@ -495,18 +646,18 @@ class PrReviewLoop:
             if not any(h["event"] in ("merged", "already_merged") for h in rec["history"]):
                 self._history(rec, "already_merged", sha)
             self._report(rec, "merged")
-            return {"event": "merged", "detail": sha}
+            return {"step": {"event": "merged", "detail": sha}}
         if state != "OPEN":
             rec["stage"] = "done"
             rec["status"] = "closed"
             rec["lease"] = None
             self._history(rec, "closed", state)
-            return {"event": "closed", "detail": state}
+            return {"step": {"event": "closed", "detail": state}}
         if rec.get("lease") and rec["lease"].get("stage") == rec["stage"] and rec["lease"].get("sha") == sha:
             age = now - float(rec["lease"].get("at") or 0)
             if age < float(self.cfg["stale_lease_s"]):
                 rec["status"] = "running"
-                return {"event": "busy", "detail": rec["stage"]}
+                return {"step": {"event": "busy", "detail": rec["stage"]}}
             rec["lease"] = None
             self._history(rec, "lease_expired", f"{rec['stage']} {sha}")
             self._count_crash(rec, rec["stage"])
@@ -522,12 +673,23 @@ class PrReviewLoop:
                 rec["status"] = "pending"
                 self._history(rec, "head_changed", f"{old_sha} -> {sha}")
         if rec["stage"] in ("deepseek_review", "opus_review"):
-            return self._do_review(rec, number, pr, sha)
+            return {"kind": "review", "pr": pr, "sha": sha}
         if rec["stage"] in ("deepseek_fix", "opus_fix"):
-            return self._do_fix(rec, number, pr, sha)
+            return {"kind": "fix", "pr": pr, "sha": sha}
         if rec["stage"] == "merge":
-            return self._do_merge(rec, number, pr, sha)
-        return self._block(rec, f"unknown stage {rec['stage']}")
+            return {"kind": "merge", "pr": pr, "sha": sha}
+        return {"step": self._block(rec, f"unknown stage {rec['stage']}")}
+
+    def _advance(self, rec, number):
+        prep = self._prepare(rec, number)
+        kind = prep.get("kind")
+        if kind == "review":
+            return self._do_review(rec, number, prep["pr"], prep["sha"])
+        if kind == "fix":
+            return self._do_fix(rec, number, prep["pr"], prep["sha"])
+        if kind == "merge":
+            return self._do_merge(rec, number, prep["pr"], prep["sha"])
+        return prep["step"]
 
     def _count_crash(self, rec, stage):
         if stage in ("deepseek_review", "opus_review"):
@@ -539,27 +701,33 @@ class PrReviewLoop:
         elif stage == "merge":
             rec["merge"]["attempts"] += 1
 
-    def _do_review(self, rec, number, pr, sha):
+    def _review_start(self, rec, number, pr, sha):
+        """Validate and lease a review step.
+
+        Returns {"job": {...}} when the review adapter should be called, otherwise
+        {"step": {...}} with the no-op or blocked step.
+        """
         rv = "deepseek" if rec["stage"] == "deepseek_review" else "opus"
         r = rec[rv]
         cfg = self.cfg
         if r["attempts"] >= int(cfg["max_review_attempts"]):
-            return self._block(rec, f"{rv} review attempts cap ({cfg['max_review_attempts']})")
+            return {"step": self._block(rec, f"{rv} review attempts cap ({cfg['max_review_attempts']})")}
         if rv == "opus":
             ds = rec["deepseek"]
             if ds["verdict"] != "pass" or str(ds["sha"] or "") != sha:
                 rec["stage"] = "deepseek_review"
                 rec["status"] = "pending"
                 self._history(rec, "deepseek_pass_required", sha)
-                return {"event": "reroute", "detail": "no deepseek pass on this sha"}
+                return {"step": {"event": "reroute", "detail": "no deepseek pass on this sha"}}
         rec["lease"] = {"stage": rec["stage"], "sha": sha, "at": self._t()}
         rec["status"] = "running"
         self._save()
         self._heartbeat(rec)
-        try:
-            res = self._call("review", rv, number, sha, pr) or {}
-        except Exception as exc:
-            res = {"verdict": "error", "why": f"{type(exc).__name__}: {exc}"}
+        return {"job": {"rv": rv, "number": number, "sha": sha, "pr": pr, "rec": rec}}
+
+    def _review_finish(self, rec, number, sha, rv, res):
+        r = rec[rv]
+        cfg = self.cfg
         self._heartbeat(rec)
         rec["lease"] = None
         if not isinstance(res, dict):
@@ -598,6 +766,17 @@ class PrReviewLoop:
             return self._block(rec, f"{rv} review attempts cap ({cfg['max_review_attempts']})")
         rec["status"] = "pending"
         return {"event": f"{rv}_review_error", "detail": r["last_error"]}
+
+    def _do_review(self, rec, number, pr, sha):
+        started = self._review_start(rec, number, pr, sha)
+        if "step" in started:
+            return started["step"]
+        job = started["job"]
+        try:
+            res = self._call("review", job["rv"], number, sha, pr) or {}
+        except Exception as exc:
+            res = {"verdict": "error", "why": f"{type(exc).__name__}: {exc}"}
+        return self._review_finish(rec, number, sha, job["rv"], res)
 
     def _do_fix(self, rec, number, pr, sha):
         rv = "deepseek" if rec["stage"] == "deepseek_fix" else "opus"

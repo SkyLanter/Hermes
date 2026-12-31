@@ -251,3 +251,37 @@ In a full `python -m unittest discover -s orchestrator/tests -p "test_*.py"` run
 baseline 53f5acc and on main 892e8f2, so it is a pre-existing review-loop failure, not caused by
 dispatch or merge-gate changes. The in-scope suites pass clean on main: `tests/` 447 OK,
 `ci_lint.py` ok, `secret_scan.py` 0 hits.
+
+## Fast chain: parallel multi-PR drain (orchestrator/pr_chain.py)
+
+`pr_review_loop_cli.py tick` advances one step per PR per run, so a PR needs three or
+more scheduled runs (DeepSeek review, Sonnet review on the same head SHA, merge).
+`orchestrator/pr_chain.py drain` runs the same engine over every listed PR and repeats
+passes until no PR moves, so one run drains the whole queue.
+
+```
+python orchestrator/pr_chain.py drain --repo SkyLanter/Hermes --state <state.json> \
+    [--config <cfg.json>] [--prs 12,13,...] [--max-rounds 12] \
+    [--max-parallel 20] [--rate 300] [--max-seconds 0]
+```
+
+- Review calls for different PRs run in parallel inside the RouterPlus limits:
+  20 requests in flight (`--max-parallel`, capped at 20) and 300 requests per minute
+  (`--rate`, sliding 60 s window). Fix and merge steps run one at a time after each
+  review batch, so state writes never race.
+- Both reviews still run on the same head SHA (DeepSeek 1214 first, then Sonnet 5.6).
+  A verdict that names another SHA is discarded as `stale_review`; any head change
+  resets both reviewers and restarts from DeepSeek.
+- The 3-round fix rule, the conflict rule and the merge gate are unchanged (same
+  engine code as `tick`).
+- Exit codes: 0 = every PR is progressing, waiting or done, 2 = at least one PR is
+  blocked, 1 = usage/config/state error. stdout is one JSON object with `rounds`,
+  `acted`, `stop_reason` (`settled`, `max_rounds`, `max_seconds`, `busy`) and `prs`.
+- Recommended schedule: run `drain` every 1 minute from the HermesPrChain task instead
+  of `tick` every 5 minutes. One drain call already handles every ready PR in parallel,
+  so the queue drains in one or two runs instead of one PR per run.
+
+Tests: `python -m unittest discover -s orchestrator/tests -p "test_pr_chain.py" -v`
+(15 tests: multi-PR drain, parallel reviews across PRs, 20 in-flight cap, rate limiter,
+same-SHA stale verdict and head-change reset, 3-round fix cap, conflict rule, CLI exit
+codes).
