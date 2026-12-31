@@ -106,6 +106,8 @@ jobs:
           python-version: "3.12"
       - name: Run orchestrator self-loop test
         run: python -m unittest tests.test_orch_loop -v
+      - name: Run full pipeline zero-human-step e2e tests
+        run: python -m unittest tests.test_full_pipeline_e2e -v
   review-signature-gate-tests:
     name: review signature gate tests (workflow + merge gate)
     runs-on: ubuntu-latest

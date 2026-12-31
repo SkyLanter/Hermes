@@ -55,7 +55,7 @@ fix or `reset`).
 | `require_checks` | true | All status checks must be SUCCESS, SKIPPED or NEUTRAL and at least one check must exist. |
 | `priority_prs` | 12,13,15,20,24,25,26,27,28 | PR numbers the loop handles when `--prs` is not given. |
 | `repo` | `""` | `owner/name`, e.g. `SkyLanter/Hermes`. |
-| `reviewers` | from `orchestrator/reviewer.json` | deepseek and opus reviewer settings (provider, model, cli, ssh_host). |
+| `reviewers` | from `orchestrator/reviewer.json` | deepseek and Claude reviewer settings (provider, model, cli, ssh_host). The engine slot is still named `opus`; the shipped file fills it with sonnet-5.6. |
 | `fix_commands` | `{}` | Per reviewer argv template for the fixer. Without one, a FAIL blocks with "fixer unavailable". |
 | `report_file` | `<state>.reports.jsonl` | Where `report` appends one JSON line per merged or blocked PR. |
 

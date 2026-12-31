@@ -1025,5 +1025,92 @@ class CliTickTests(unittest.TestCase):
         self.assertIn("repo is required", json.loads(self.out.getvalue())["error"])
 
 
+class ShippedReviewerJsonSonnetTests(unittest.TestCase):
+    """The shipped reviewer.json puts claude-sonnet-5-6 in the engine's Claude ("opus") slot.
+    A loop review built from that config must route to run_sonnet_review (never
+    run_opus_review) and run the Claude CLI with --model claude-sonnet-5-6, giving a PASS."""
+
+    def test_loop_review_from_shipped_reviewer_json_uses_sonnet_dispatch(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        import pr_review_loop_cli as cli
+        import reviewers
+
+        shipped = json.loads((ORCH / "reviewer.json").read_text(encoding="utf-8"))
+        sonnet = [r for r in shipped["reviewers"] if "sonnet" in str(r.get("name") or "").lower()]
+        self.assertEqual(sonnet[0]["model"], "claude-sonnet-5-6")
+
+        cfg = cli.default_config(ORCH)
+        slot = cfg["reviewers"]["opus"]
+        self.assertEqual(slot["model"], "claude-sonnet-5-6")
+        self.assertEqual(slot["dispatch"], "run_sonnet_review")
+
+        ad = cli.LiveAdapters("SkyLanter/Hermes", cfg)
+        ad.review_exists = lambda p: True  # stub the CLI presence check
+        seen = {"argv": [], "sonnet": 0, "opus": 0}
+
+        def fake_run(argv, **kw):
+            seen["argv"].append(list(argv))
+            return SimpleNamespace(
+                returncode=0, stderr=b"",
+                stdout=f"REVIEWED-SHA: {SHA_A}\nVERDICT: PASS\nFINDINGS: none\n".encode())
+
+        ad.review_run = fake_run
+        real_sonnet, real_opus = reviewers.run_sonnet_review, reviewers.run_opus_review
+
+        def count_sonnet(*a, **k):
+            seen["sonnet"] += 1
+            return real_sonnet(*a, **k)
+
+        def no_opus(*a, **k):
+            seen["opus"] += 1
+            raise AssertionError("run_opus_review must not be called for claude-sonnet-5-6")
+
+        pr_json = json.dumps({"number": 68, "title": "T", "state": "OPEN", "isDraft": False,
+                              "headRefOid": SHA_A, "mergedAt": None, "body": "",
+                              "author": {"login": "SkyLanter"}, "comments": [],
+                              "statusCheckRollup": []})
+
+        def fake_gh(args, timeout=90):
+            if args[:2] == ["pr", "diff"]:
+                return "diff --git a/x b/x\n+hi\n"
+            return pr_json
+
+        reviewers.run_sonnet_review, reviewers.run_opus_review = count_sonnet, no_opus
+        try:
+            with mock.patch.object(cli, "_gh", fake_gh):
+                res = ad.review("opus", 68, SHA_A, {"title": "T", "body": ""})
+        finally:
+            reviewers.run_sonnet_review, reviewers.run_opus_review = real_sonnet, real_opus
+
+        self.assertEqual(seen["sonnet"], 1)
+        self.assertEqual(seen["opus"], 0)
+        self.assertEqual(res["verdict"], "pass")
+        self.assertEqual(res["sha"], SHA_A)
+        self.assertEqual(len(seen["argv"]), 1)
+        argv = seen["argv"][0]
+        self.assertIn("--model", argv)
+        self.assertEqual(argv[argv.index("--model") + 1], "claude-sonnet-5-6")
+
+    def test_run_claude_model_review_routes_by_model_name(self):
+        import reviewers
+
+        def sonnet(*a, **k):
+            return {"verdict": "PASS", "routed": "sonnet", "model": k.get("model")}
+
+        def opus(*a, **k):
+            return {"verdict": "PASS", "routed": "opus", "model": k.get("model")}
+
+        orig_s, orig_o = reviewers.run_sonnet_review, reviewers.run_opus_review
+        reviewers.run_sonnet_review, reviewers.run_opus_review = sonnet, opus
+        try:
+            r1 = reviewers.run_claude_model_review("r", SHA_A, "diff", model="claude-sonnet-5-6")
+            r2 = reviewers.run_claude_model_review("r", SHA_A, "diff", model="claude-opus-5-6")
+        finally:
+            reviewers.run_sonnet_review, reviewers.run_opus_review = orig_s, orig_o
+        self.assertEqual(r1["routed"], "sonnet")
+        self.assertEqual(r2["routed"], "opus")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
