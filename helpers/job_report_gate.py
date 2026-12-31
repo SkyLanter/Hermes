@@ -70,6 +70,7 @@ HEADING_RE = re.compile(r"^#{1,6}\s*")
 STATUS_FINISHED = "finished"
 STATUS_FAILED = "failed"
 STATUS_BLOCKED = "blocked"
+STATUS_UNFINISHED = "unfinished"
 
 PROMISE_SECTION_RE = re.compile(r"^#{1,6}\s*promises?\b", re.IGNORECASE)
 SECTION_RE = re.compile(r"^#{1,6}\s+")
@@ -170,7 +171,9 @@ def _trim(text: str, limit: int) -> str:
 
 
 def _message_hash(text: str) -> str:
-    norm = re.sub(r"\s+", " ", clean_plain(text)).strip().lower()
+    # Hash the raw words, not the cleaned line: clean_plain strips paths and job ids,
+    # so two different alerts that differ only by path or id must not collide.
+    norm = re.sub(r"\s+", " ", str(text or "")).strip().lower()
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
 
 
@@ -214,6 +217,10 @@ def classify_job(done: dict | None, result_text: str, brief_text: str = "") -> s
         return STATUS_FAILED
     if verdict_lower.startswith("verdict: pass"):
         return STATUS_FINISHED
+    if not status and not verdict_line:
+        return STATUS_UNFINISHED
+    if status in ("running", "queued", "pending", "in_progress", "in-progress", "started") and not verdict_line:
+        return STATUS_UNFINISHED
     return STATUS_FAILED
 
 
@@ -399,6 +406,8 @@ class ReportGate:
         job_key = str(job_id).strip()
         if not job_key:
             raise ValueError("job_id is required")
+        if str(status or "").strip().lower() == STATUS_UNFINISHED:
+            return Decision(send=False, reason="unfinished job", key=job_key)
         if job_key in self.state["reports"]:
             return Decision(send=False, reason="already reported", key=job_key)
         plain = clean_plain(message)
@@ -412,6 +421,8 @@ class ReportGate:
     def report_job_dir(self, job_dir: str | os.PathLike, now: datetime | None = None) -> tuple[JobSummary, Decision]:
         """Summarize a job folder and send its one plain report if not sent yet."""
         summary = summarize_job(job_dir, now=now)
+        if summary.status == STATUS_UNFINISHED:
+            return summary, Decision(send=False, reason="unfinished job", key=summary.job_id)
         decision = self.send_job_report(summary.job_id, summary.status, summary.message, now=now)
         return summary, decision
 
@@ -438,7 +449,7 @@ class ReportGate:
         if last is not None and now - last < window:
             return Decision(send=False, reason="duplicate alert inside 24h", key=key,
                             next_allowed=iso(last + window))
-        digest = _message_hash(plain)
+        digest = _message_hash(message)
         hlast = None
         try:
             if digest in self.state["alert_hashes"]:
@@ -460,7 +471,7 @@ class ReportGate:
         if not plain:
             raise ValueError("message is empty after cleaning")
         self.state["alerts"][key] = iso(now)
-        self.state["alert_hashes"][_message_hash(plain)] = iso(now)
+        self.state["alert_hashes"][_message_hash(message)] = iso(now)
         self._prune(now)
         self._save()
         return Decision(send=True, reason="first alert", message=plain, key=key)
@@ -555,7 +566,8 @@ def find_promises(text: str) -> list[Promise]:
             if line and not line.startswith("|"):
                 add(line, section=True)
             continue
-        if PROMISE_PREFIX_RE.match(MARKDOWN_RE.sub("", line)) or PROMISE_WILL_RE.search(line):
+        bare = re.sub(r"^(?:[-*\u2022]+|\d+[.)])\s*", "", line)
+        if PROMISE_PREFIX_RE.match(MARKDOWN_RE.sub("", bare)) or PROMISE_WILL_RE.search(line):
             if line.startswith("|"):
                 continue
             add(line)
