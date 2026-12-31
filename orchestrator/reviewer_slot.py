@@ -95,6 +95,42 @@ def claude_alias(model):
     return "claude-" + m.group(1) + "-" + m.group(2).replace(".", "-")
 
 
+def is_claude_model(model):
+    """True for any Opus/Sonnet/Haiku/Fable/claude-* name, including provider-prefixed ids
+    (anthropic/claude-opus-5.6), suffixed variants (claude-opus-5.6:thinking), dot-prefixed
+    ids (anthropic.claude-opus-5-6) and versionless aliases (opus-latest)."""
+    m = str(model or "").strip().lower()
+    if CLAUDE_RE.match(m):
+        return True
+    for part in re.split(r"[/:.]+", m):
+        if not part:
+            continue
+        if CLAUDE_RE.match(part):
+            return True
+        if re.match(r"^(?:opus|sonnet|haiku|fable|claude)(?![a-z])", part):
+            return True
+    return False
+
+
+CLAUDE_ID_RE = re.compile(
+    r"(?:claude-[a-z0-9]+(?:[.-][a-z0-9]+)*"
+    r"|(?:opus|sonnet|haiku|fable)(?:-\d+(?:[.-]\d+)*)?)",
+    re.IGNORECASE)
+
+
+def claude_cli_id(model):
+    """Canonical Claude CLI model id for a name, including provider/dot prefixed and :suffixed ids.
+    Provider prefixes (e.g. 'us.anthropic.', 'anthropic/') are stripped without cutting a decimal
+    model version, so 'us.anthropic.claude-opus-5.6' -> 'claude-opus-5-6'."""
+    raw = str(model or "").strip().lower()
+    m = raw.rsplit("/", 1)[-1].split(":", 1)[0]
+    hit = CLAUDE_ID_RE.search(m)
+    if hit:
+        part = hit.group(0)
+        return part.replace(".", "-") if part.startswith("claude-") else claude_alias(part)
+    return claude_alias(m)
+
+
 def model_fits(model, provider):
     """True when the model can run on the provider. A Claude model (Opus, Sonnet, Haiku, Fable,
     claude-* id) runs ONLY on the Claude Code CLI subscription (claude-cli), never on OpenKodo,
@@ -103,8 +139,8 @@ def model_fits(model, provider):
     if not isinstance(model, str) or not ID_RE.match(model):
         return False
     if provider == "claude-cli":
-        return bool(CLAUDE_RE.match(model))
-    if CLAUDE_RE.match(model):
+        return is_claude_model(model)
+    if is_claude_model(model):
         return False  # never route an Opus/Claude reviewer through OpenKodo or the refusal-router
     if provider == "codex-cli":
         return bool(CODEX_RE.match(model))
@@ -115,7 +151,7 @@ def claude_route_error(rv):
     """Why this reviewer may not run on its current route, or None.
     Opus/Claude models run only on the Claude Code CLI subscription (claude-cli)."""
     model, prov = rv.get("model"), rv.get("provider")
-    if CLAUDE_RE.match(str(model or "")) and prov != "claude-cli":
+    if is_claude_model(model) and prov != "claude-cli":
         return (f"Opus/Claude model {model!r} is set to provider {prov!r}; it only runs on the "
                 "Claude Code CLI subscription (claude-cli) and never on OpenKodo or the refusal-router")
     return None
@@ -199,7 +235,7 @@ def apply_choice(cfg, model=None, provider=None, cli=None):
         rs = reviewers_of(cfg)
         prior = rs[0]
         if model and not provider:
-            if CLAUDE_RE.match(model):
+            if is_claude_model(model):
                 provider = "claude-cli"
             elif model == "codex" or CODEX_RE.match(model):
                 provider = "codex-cli"
@@ -231,7 +267,7 @@ def apply_choice(cfg, model=None, provider=None, cli=None):
         return new
     picked = model is not None
     if model and not provider:
-        if CLAUDE_RE.match(model):
+        if is_claude_model(model):
             provider = "claude-cli"
         elif model == "codex":
             provider = "codex-cli"
@@ -276,7 +312,7 @@ def unsupported(cfg):
     if prov == "claude-cli":
         if os.path.normcase(os.path.normpath(str(cfg.get("cli") or ""))) != os.path.normcase(os.path.normpath(CLAUDE_EXE)):
             return "the reviewer program is not the tested Claude CLI"
-        if not CLAUDE_RE.match(str(cfg.get("model"))):
+        if not is_claude_model(str(cfg.get("model"))):
             return "Claude CLI only runs Claude models"
     if prov == "codex-cli":
         m = str(cfg.get("model"))

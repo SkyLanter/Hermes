@@ -38,7 +38,7 @@ def claude_cli_error(rv: dict, exists=os.path.isfile, which=shutil.which):
     Opus never falls back to OpenKodo or the refusal-router. With ssh_host set, the CLI lives on
     that host and only the local ssh client is required."""
     model, prov = rv.get("model"), rv.get("provider")
-    if prov != "claude-cli" and not reviewer_slot.CLAUDE_RE.match(str(model or "")):
+    if prov != "claude-cli" and not reviewer_slot.is_claude_model(model):
         return None
     why = reviewer_slot.claude_route_error(rv)
     if why:
@@ -71,10 +71,10 @@ def command(settings: dict, prompt_file: Path):
     """(argv, stdin text or None)."""
     prov, model = settings["provider"], settings["model"]
     if prov == "claude-cli":
-        if not reviewer_slot.CLAUDE_RE.match(str(model or "")):
+        if not reviewer_slot.is_claude_model(model):
             raise ValueError("Claude CLI only runs Claude models")
         cli = settings.get("cli") or "claude"
-        args = ["-p", "--model", reviewer_slot.claude_alias(model), "--tools", "",
+        args = ["-p", "--model", reviewer_slot.claude_cli_id(model), "--tools", "",
                 "--strict-mcp-config", "--no-session-persistence"]
         prompt = prompt_file.read_text(encoding="utf-8")
         host = settings.get("ssh_host")
@@ -223,7 +223,7 @@ def run(plan_file, settings_file, out_file, runner=subprocess.run, check_cli=Non
                 verdict = (("fix" if w[-1] == "REVIEW: FIX" else "pass") if r.returncode == 0 and w and w[-1] in (
                     "REVIEW: PASS", "REVIEW: FIX") and not (w[-1] == "REVIEW: PASS" and "REVIEW: FIX" in w) else (
                     "limit" if LIMIT_RE.search(out + r.stderr.decode("utf-8", "replace")) else "error"))
-                if (rv["provider"] == "claude-cli" or reviewer_slot.CLAUDE_RE.match(str(rv["model"]))) and (
+                if (rv["provider"] == "claude-cli" or reviewer_slot.is_claude_model(rv["model"])) and (
                         verdict == "error"):
                     verdict = "error"  # a Claude CLI real failure is loud, never a fallback to OpenKodo
                     # A usage-limit answer stays verdict "limit" so the gate queues until reset.
@@ -233,7 +233,7 @@ def run(plan_file, settings_file, out_file, runner=subprocess.run, check_cli=Non
             except Exception as e:  # one bad reviewer never stops the others; it is recorded as not OK
                 verdict = "error"
                 out = f"reviewer call failed: {type(e).__name__}: {e}"
-                if rv["provider"] == "claude-cli" or reviewer_slot.CLAUDE_RE.match(str(rv["model"])):
+                if rv["provider"] == "claude-cli" or reviewer_slot.is_claude_model(rv["model"]):
                     out = (f"Claude CLI failed for {rv['name']}: {type(e).__name__}: {e}. "
                            "Opus reviews run only on the Claude CLI subscription and never fall back to OpenKodo.")
             verdicts[rv["name"]] = {"verdict": verdict, "text": out}
@@ -248,6 +248,12 @@ def run(plan_file, settings_file, out_file, runner=subprocess.run, check_cli=Non
                 approved = False  # any no sends the diff back for a fix round and re-review
             body = {"status": "ok" if approved or len(votes) == len(reviewers) else "error", "approved": approved,
                     "verdicts": verdicts}
+            if body["status"] == "error":
+                errs = [f"{name}: {str(v.get('text', '')).strip()[:240]}"
+                        for name, v in verdicts.items() if v.get("verdict") == "error"]
+                if errs:
+                    # Gate reads top-level "why" to raise a blocker signal; never leave it empty.
+                    body["why"] = "; ".join(errs)[:600]
             if body["status"] == "ok":
                 body["text"] = "\n\n".join(texts) + "\n" + ("REVIEW: PASS" if approved else "REVIEW: FIX")
     except Exception as e:
