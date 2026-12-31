@@ -14,7 +14,7 @@ section 2).
 ## Files
 
 - `review_sig.py`: the whole system (core, formatters, adapter, CLI).
-- `test_review_sig.py`: 29 tests, temp ledgers only, never writes the real ledger.
+- `test_review_sig.py`: 32 tests, temp ledgers only, never writes the real ledger.
 - `spec.md`: the design spec, updated for the fixes listed below.
 
 ## Quick start
@@ -72,8 +72,9 @@ amend_trailer=False, jobs_md=None, ledger_path=LEDGER_PATH, run=None)`:
 - Re-review order: tier UNREVIEWED (no record for this sha, including stale: same PR reviewed
   at an older sha) by `committed_at` ascending, then FAIL oldest `reviewed_at` first, then OK
   oldest first. Times compare as real instants across offsets. A change is FAIL if any
-  matching record at that sha is FAIL (both reviewers must say OK for OK); equal timestamps
-  pick the last ledger line; a change without a repo never matches a record.
+  reviewer's current verdict (latest row per reviewer at that sha) is FAIL (both reviewers
+  must say OK for OK); equal timestamps pick the last ledger line; a change without a repo
+  never matches a record.
 - Ledger append is one binary write under the lock and repairs a missing final newline
   instead of gluing the new record onto the last line. `--ledger` is required on the CLI
   `add` command so a bare command can never write the live ledger. All free text in the PR

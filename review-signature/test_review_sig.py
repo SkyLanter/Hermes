@@ -236,6 +236,18 @@ class QueueTests(Base):
         out = rs.rereview_order([{"repo": "SkyLanter/Hermes", "sha12": SHA[:12], "pr_number": 4}], rows)
         self.assertEqual((out[0]["tier"], out[0]["verdict"]), ("FAIL", "FAIL"))
 
+    def test_corrected_ok_after_older_fail_wins(self):
+        a = rec(reviewer_name="Opus", verdict="FAIL", reviewed_at="2026-12-22T00:00:00-08:00")
+        b = rec(reviewer_name="Opus", verdict="OK", reviewed_at="2026-12-22T01:00:00-08:00")
+        out = rs.rereview_order([{"repo": "SkyLanter/Hermes", "sha12": SHA[:12], "pr_number": 4}], [a, b])
+        self.assertEqual((out[0]["tier"], out[0]["verdict"]), ("OK", "OK"))
+
+    def test_later_fail_overrides_older_ok(self):
+        a = rec(reviewer_name="Opus", verdict="OK", reviewed_at="2026-12-22T00:00:00-08:00")
+        b = rec(reviewer_name="Opus", verdict="FAIL", reviewed_at="2026-12-22T01:00:00-08:00")
+        out = rs.rereview_order([{"repo": "SkyLanter/Hermes", "sha12": SHA[:12], "pr_number": 4}], [a, b])
+        self.assertEqual((out[0]["tier"], out[0]["verdict"]), ("FAIL", "FAIL"))
+
     def test_any_fail_blocks_ok_tier(self):
         a = rec(reviewer_name="Opus", verdict="OK")
         b = rec(reviewer_name="DeepSeek", verdict="FAIL")
@@ -243,6 +255,17 @@ class QueueTests(Base):
         self.assertEqual(out[0]["tier"], "FAIL")
         out2 = rs.rereview_order([{"sha12": SHA[:12], "pr_number": 4}], [a])
         self.assertEqual(out2[0]["tier"], "UNREVIEWED")
+
+    def test_later_ok_from_other_reviewer_does_not_cancel_fail(self):
+        t0 = "2026-12-22T00:00:00-08:00"
+        t1 = "2026-12-22T01:00:00-08:00"
+        a = rec(reviewer_name="DeepSeek", reviewer_model="deepseek-v4.1-flash-1214", verdict="FAIL", reviewed_at=t0)
+        b = rec(reviewer_name="Sonnet", reviewer_model="claude-sonnet-5-6", verdict="OK", reviewed_at=t1)
+        out = rs.rereview_order([{"repo": "SkyLanter/Hermes", "sha12": SHA[:12], "pr_number": 4}], [a, b])
+        self.assertEqual(out[0]["tier"], "FAIL")
+        self.assertEqual(out[0]["reviewer_name"], "DeepSeek")
+        self.assertEqual(out[0]["verdict"], "FAIL")
+        self.assertEqual(out[0]["reviewed_at"], t0)
 
     def test_current_sha_reviewed_is_not_stale(self):
         rows = [rec(reviewed_at="2026-12-20T10:00:00-08:00", commit_sha=SHA2),
