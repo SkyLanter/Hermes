@@ -130,6 +130,39 @@ class WorkflowAutoConflictTests(unittest.TestCase):
             self.assertTrue(wa.mergeability_unknown(pr), extra)
             self.assertTrue(eng.mergeability_unknown(pr), extra)
 
+    def test_record_without_mergeability_fields_is_blocked(self):
+        # A record with no mergeability keys at all (an older producer that
+        # never fetched them) is unknown, not safe: missing data must never be
+        # treated as mergeable, so the gate waits and auto-merge never fires.
+        pr = pr_obj()
+        for key in ("mergeable", "mergeStateStatus", "mergeable_state", "mergeableStatus"):
+            pr.pop(key, None)
+        self.assertTrue(wa.mergeability_unknown(pr))
+        self.assertTrue(eng.mergeability_unknown(pr))
+        self.assertEqual(wa.merge_block_reason(pr, {}, SIG_PASS_DICT, self.checks(), now=1000),
+                         "mergeability unknown")
+
+        class GH:
+            def __init__(self):
+                self.calls = []
+            def merge(self, number, sha):
+                self.calls.append((number, sha))
+            def get_pr(self, number):
+                return {"state": "MERGED", "merged": True}
+        gh = GH()
+        merged = wa.auto_merge([pr], {"20": SIG_PASS_DICT}, {}, gh,
+                               checks_for=lambda n, s: self.checks(), now=1000)
+        self.assertEqual(merged, [])
+        self.assertEqual(gh.calls, [])
+
+    def test_legacy_record_with_conflict_flag_still_blocks(self):
+        pr = pr_obj()
+        for key in ("mergeable", "mergeStateStatus"):
+            pr.pop(key, None)
+        pr["has_conflict"] = True
+        self.assertEqual(wa.merge_block_reason(pr, {}, SIG_PASS_DICT, self.checks(), now=1000),
+                         "merge conflict")
+
     def test_known_merge_state_with_unknown_mergeable_still_waits(self):
         for state in ("CLEAN", "BLOCKED"):
             self.assertEqual(

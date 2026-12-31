@@ -291,8 +291,11 @@ def merge_conflict(pr):
 def mergeability_unknown(pr):
     """True when GitHub has not reported a usable mergeability answer yet.
 
-    Fail closed: a missing, null or "UNKNOWN" mergeable with an empty or
+    Fail closed: a null or "UNKNOWN" mergeable with an empty or
     "UNKNOWN" merge state means the gate must wait, never attempt a merge.
+    A record that carries none of the mergeability keys at all (e.g. an older
+    producer that never fetched the field) is also unknown: missing data is
+    never treated as mergeable, so the gate waits.
     """
     if not isinstance(pr, dict):
         return True
