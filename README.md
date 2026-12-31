@@ -9,7 +9,7 @@ Private repository for the Hermes pieces Boss cares about. Everything here is re
 - `plugins/cost-footer/`: the cost footer plugin (code, prices table, tests, refresh helper script) and its settings file `cost-footer.json`, which holds only the enabled flag and no keys.
 - `plugins/wise-spend/`: token-wise spending planner (Rust crate, zero external crates, tests, CLI, 16-turn before/after token estimate). Staged prebuild, not installed; see its README.
 - `orchestrator/`: orchestrator scripts (handoff.py, orchestrator.py) and the reviewer slot script (reviewer_slot_live.py).
-- `scripts/admin/`: Windows admin setup scripts (`admin-setup-hermes.ps1`, which raises Hermes scheduled tasks to Highest) and the Startup folder launchers that start Hermes, the device router and Syncthing elevated (`startup-vbs/`).
+- `scripts/admin/`: Windows admin setup scripts (`admin-setup-hermes.ps1`, which raises Hermes scheduled tasks to Highest), the Startup folder launchers (`startup-vbs/`; the device-router worker launcher starts it non-elevated in the normal interactive desktop session, see `docs/WORKER-START-BREAKAWAY.md`), and the worker start installer (`worker-start/install-worker-start.ps1`).
 - `review-signature/`: review signature system (ledger, commit trailer, PR comment block, re-review queue).
 - `rules/rules.md`: Boss's standing rules for Hermes (copied from the Obsidian vault, Hermes/Memory/rules.md).
 - `vault/JOBS.md`: the Hermes job board note (copied from the Obsidian vault, Hermes/JOBS.md).

@@ -87,10 +87,27 @@ jobs:
       # Job working directory is the repo root (no working-directory set), same as tests/test_dispatcher_never_idle.py above.
       - name: Run same-pass parallel launch proof test
         run: python device-router/tests/test_same_pass_parallel_launch.py -v
+      - name: Run worker start breakaway tests
+        run: python device-router/tests/test_worker_breakaway.py -v
       - name: Run same-pass dispatch fanout proof test
         run: python device-router/tests/test_same_pass_dispatch_fanout.py -v
       - name: Run RAM gate and gateway spawn tests
         run: python device-router/tests/test_ram_gate_and_gateway_spawn.py
+
+  worker-start-windows:
+    name: worker start breakaway tests (windows)
+    runs-on: windows-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Run worker start breakaway tests (job object, cscript, installer)
+        run: python device-router/tests/test_worker_breakaway.py -v
 
   orchestrator-tests:
     name: python tests (orchestrator loop)
