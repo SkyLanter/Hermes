@@ -275,5 +275,64 @@ class ReportToObsidianResultPasses(_CheckCase):
         )
 
 
+class QuotedFailureExamplesAndReverseZeroCounts(_CheckCase):
+    """A passing report may quote literal failure examples in backticks; plain real failures still block."""
+
+    def test_failed_zero_exact_and_zero_failed_exact_pass(self):
+        self.assertPasses("Verdict: PASS\n\nFAILED 0\n")
+        self.assertPasses("Verdict: PASS\n\n0 failed\n")
+
+    def test_failed_zero_reverse_paren_counts_pass(self):
+        self.assertPasses(
+            "Verdict: PASS\n\nFAILED (0 failures)\nFAILED (0 failed, 0 skipped)\n"
+        )
+
+    def test_backticked_failure_examples_in_prose_pass(self):
+        self.assertPasses(
+            "Verdict: PASS\n\n"
+            "- the gate passes `FAILED 0` and `0 failed`, and still blocks `FAILED tests/x.py::t` and `FAILED 1`.\n"
+        )
+
+    def test_plain_real_failure_still_blocks_even_after_zero_count_line(self):
+        self.assertFails(
+            "Verdict: PASS\n\nFAILED 0\nFAILED tests/x.py::t\n",
+            "reports a failed check",
+        )
+
+    def test_backticked_label_result_blocks(self):
+        # A real backticked test result after a label is not a quoted example.
+        self.assertFails(
+            "Verdict: PASS\n\nTests: `FAILED 3`\n",
+            "reports a failed check",
+        )
+
+    def test_standalone_backticked_failure_blocks(self):
+        self.assertFails(
+            "Verdict: PASS\n\n`FAILED tests/x.py::t`\n",
+            "reports a failed check",
+        )
+
+    def test_backticked_result_in_sentence_blocks(self):
+        self.assertFails(
+            "Verdict: PASS\n\nThe test output was `FAILED 3`.\n",
+            "reports a failed check",
+        )
+
+    def test_backticked_heading_failure_blocks(self):
+        self.assertFails(
+            "Verdict: PASS\n\n## `FAILED 3`\n\nBody.\n",
+            "heading reports failure",
+        )
+
+    def test_backticked_zero_count_result_still_passes(self):
+        self.assertPasses("Verdict: PASS\n\nTests: `FAILED 0`\n")
+
+    def test_quoted_examples_in_explanatory_prose_pass(self):
+        self.assertPasses(
+            "Verdict: PASS\n\n"
+            "The gate exempts quoted examples such as `FAILED 3` and `FAILED tests/x.py::t`.\n"
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
