@@ -67,6 +67,8 @@ jobs:
           python-version: "3.12"
       - name: Run hermes-wake unittest suite
         run: python -m unittest discover -s plugins/hermes-wake/tests -p "test_wake_*.py"
+      - name: Run local-channel plugin tests (skipped when the Hermes agent package is absent)
+        run: python -m unittest discover -s plugins/local-channel/tests -p "test_local_*.py" -v
       - name: Run PR review loop engine unit tests
         run: python -m unittest discover -s orchestrator/tests -p "test_pr_review_loop.py" -v
 

@@ -1,0 +1,15 @@
+name: local-channel
+label: Local channel
+kind: platform
+version: 1.0.0
+description: >
+  Registers the "local" platform so an enabled platforms.local entry in config.yaml
+  loads an adapter instead of logging "No adapter available for local" and staying
+  in retrying / adapter_unavailable forever. The adapter is the runtime-owned
+  LocalSessionAdapter (gateway/session_local.py), bound lazily to the gateway's
+  session authority because the platform registry builds adapters before the
+  authority exists. No credentials or extra dependencies are needed.
+author: SkyLanter
+requires_hermes: ">=1.1.0"
+provides_tools: []
+provides_hooks: []
